@@ -218,6 +218,8 @@ interface DriveItemDao {
                         THEN createdTimeEpochMs + 200000000000000
                     WHEN thumbnailLink IS NOT NULL AND thumbnailLink != ''
                         THEN createdTimeEpochMs + 100000000000000
+                    WHEN mediaType != 'VIDEO'
+                        THEN createdTimeEpochMs + 50000000000000
                     ELSE createdTimeEpochMs
                 END
             ) AS latestEpochMs
@@ -227,6 +229,9 @@ interface DriveItemDao {
         """
     )
     fun observeParentCoverSummaries(): Flow<List<ParentCoverSummaryRow>>
+
+    @Query("SELECT DISTINCT parentId FROM drive_items WHERE trashed = 0 AND parentId IS NOT NULL")
+    suspend fun getNonEmptyParentIds(): List<String>
 
     @Query("SELECT COUNT(*) FROM drive_items WHERE parentId = :parentId AND trashed = 0")
     suspend fun getChildCount(parentId: String): Int

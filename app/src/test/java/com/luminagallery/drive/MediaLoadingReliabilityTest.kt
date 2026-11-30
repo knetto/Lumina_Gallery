@@ -1,17 +1,26 @@
 package com.luminagallery.drive
 
+import com.luminagallery.drive.data.local.dao.LightFolderRow
 import com.luminagallery.drive.data.remote.DriveConstants
+import com.luminagallery.drive.data.remote.auth.DriveAuthException
+import com.luminagallery.drive.data.remote.dto.DriveFileDto
+import com.luminagallery.drive.data.repository.DriveMapper
 import com.luminagallery.drive.data.repository.DriveThumbnailFetcher
 import com.luminagallery.drive.data.repository.DriveThumbnailKeyer
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
 import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.LocalMediaThumbnailFetcher
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import retrofit2.HttpException
+import retrofit2.Response
+import java.io.IOException
 
 /**
  * Unit tests verifying fast Google Drive delta sync decisions, self-healing thumbnail caching,
@@ -147,5 +156,77 @@ class MediaLoadingReliabilityTest {
         assertEquals(DriveConstants.stableThumbDiskKey("abc"), req0.fileId.let { DriveConstants.stableThumbDiskKey(it) })
         assertNotEquals(req0, req1)
         assertTrue(keyer.toString().isNotBlank())
+    }
+
+    @Test
+    fun findEmptyLeafFolderIdsInSubtrees_detectsUnscannedSubfoldersAcrossNestedTrees() {
+        val folders = listOf(
+            LightFolderRow("root_vacations", null, "Vacations", 100L),
+            LightFolderRow("sub_italy", "root_vacations", "Italy", 200L),
+            LightFolderRow("sub_spain", "root_vacations", "Spain", 300L),
+            LightFolderRow("sub_japan", "root_vacations", "Japan", 400L),
+            LightFolderRow("sub_tokyo", "sub_japan", "Tokyo", 500L),
+            LightFolderRow("sub_kyoto", "sub_japan", "Kyoto", 600L),
+            LightFolderRow("unpinned_other", null, "Other", 700L)
+        )
+        // Italy and Tokyo already loaded their photos; Spain and Kyoto are still unscanned empty shells!
+        val nonEmptyParents = setOf("root_vacations", "sub_italy", "sub_japan", "sub_tokyo")
+
+        val emptyLeaves = GalleryRepository.findEmptyLeafFolderIdsInSubtrees(
+            rootIds = listOf("root_vacations"),
+            allFolders = folders,
+            nonEmptyParentIds = nonEmptyParents
+        )
+        assertEquals(setOf("sub_spain", "sub_kyoto"), emptyLeaves.toSet())
+    }
+
+    @Test
+    fun driveTransientErrorClassifier_retriesRateLimitsAndServerErrorsButNotAuthFailures() {
+        assertTrue(GalleryRepository.isTransientDriveError(IOException("timeout")))
+        val http429 = HttpException(
+            Response.error<String>(429, "rate limit".toResponseBody("text/plain".toMediaType()))
+        )
+        val http503 = HttpException(
+            Response.error<String>(503, "unavailable".toResponseBody("text/plain".toMediaType()))
+        )
+        val http403RateLimit = HttpException(
+            Response.error<String>(
+                403,
+                """{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}""".toResponseBody("application/json".toMediaType())
+            )
+        )
+        val http403Forbidden = HttpException(
+            Response.error<String>(
+                403,
+                """{"error":{"errors":[{"reason":"forbidden"}]}}""".toResponseBody("application/json".toMediaType())
+            )
+        )
+        val http404 = HttpException(
+            Response.error<String>(404, "not found".toResponseBody("text/plain".toMediaType()))
+        )
+
+        assertTrue(GalleryRepository.isTransientDriveError(http429))
+        assertTrue(GalleryRepository.isTransientDriveError(http503))
+        assertTrue(GalleryRepository.isTransientDriveError(http403RateLimit))
+        assertFalse(GalleryRepository.isTransientDriveError(http403Forbidden))
+        assertFalse(GalleryRepository.isTransientDriveError(http404))
+        assertFalse(GalleryRepository.isTransientDriveError(DriveAuthException("sign in required")))
+    }
+
+    @Test
+    fun driveMapper_preservesQueriedParentIdForMultiParentSharedDriveItems() {
+        val dto = DriveFileDto(
+            id = "photo_123",
+            name = "IMG_0001.JPG",
+            mimeType = "image/jpeg",
+            parents = listOf("unrelated_legacy_parent", "queried_subfolder"),
+            thumbnailLink = "https://lh3.googleusercontent.com/d/photo_123=s220"
+        )
+        val entity = DriveMapper.dtoToEntity(dto, fallbackParentId = "queried_subfolder")
+        assertEquals("queried_subfolder", entity.parentId)
+
+        // When no fallback matches, falls back cleanly to first parent
+        val singleParent = DriveMapper.dtoToEntity(dto, fallbackParentId = null)
+        assertEquals("unrelated_legacy_parent", singleParent.parentId)
     }
 }

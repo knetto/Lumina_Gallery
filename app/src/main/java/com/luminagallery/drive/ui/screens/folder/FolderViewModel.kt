@@ -613,7 +613,7 @@ class FolderViewModel(
             val result = if (viewModeFlow.value == FolderViewMode.FLATTENED) {
                 syncUseCase.syncFolderTree(activeId)
             } else {
-                syncUseCase.syncFolder(activeId, force = !silent).map { Unit }
+                syncUseCase.syncFolderAndEnsureSubfolders(activeId, force = !silent)
             }
             result.onFailure { err ->
                 if (!silent) {

@@ -18,8 +18,14 @@ class SyncGalleryUseCase(
     suspend fun syncFolder(folderId: String, force: Boolean = true): Result<List<String>> =
         repository.syncFolderChildren(folderId, force = force)
 
+    suspend fun syncFolderAndEnsureSubfolders(folderId: String, force: Boolean = false): Result<Unit> =
+        repository.syncFolderAndEnsureSubfolders(folderId, force = force)
+
     suspend fun syncFolderTree(rootFolderId: String): Result<Unit> =
         repository.syncFolderTree(rootFolderId)
+
+    fun launchFolderTreeSync(rootFolderId: String) =
+        repository.launchFolderTreeSync(rootFolderId)
 }
 
 class ManageRootsUseCase(

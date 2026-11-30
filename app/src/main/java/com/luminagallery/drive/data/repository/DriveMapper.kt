@@ -80,9 +80,13 @@ object DriveMapper {
         val effectiveCreatedMs = resolvedTimestamp.epochMs
         val effectiveModifiedMs = modifiedEpochMs ?: createdEpochMs ?: 0L
 
+        val resolvedParentId = when {
+            fallbackParentId != null && (dto.parents.isEmpty() || fallbackParentId in dto.parents) -> fallbackParentId
+            else -> dto.parents.firstOrNull() ?: fallbackParentId
+        }
         return DriveItemEntity(
             id = dto.id,
-            parentId = dto.parents.firstOrNull() ?: fallbackParentId,
+            parentId = resolvedParentId,
             name = dto.name.ifBlank { "Untitled" },
             mimeType = effectiveMimeType,
             isFolder = isFolder,

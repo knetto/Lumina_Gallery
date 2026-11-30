@@ -35,6 +35,7 @@ import com.luminagallery.drive.data.local.PreferencesManager
 import com.luminagallery.drive.data.local.dao.LightFaceRow
 import com.luminagallery.drive.data.local.dao.IndexedItemStampRow
 import com.luminagallery.drive.data.local.dao.ClusterFaceRow
+import com.luminagallery.drive.data.local.dao.ChildFaceLocation
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
@@ -433,7 +434,8 @@ class SmartRecognitionManager(
                         item = item,
                         pass1MlFaces = detectedFaces,
                         wholePhotoMlLabels = rawMlLabels,
-                        wholePhotoAnimal = wholeAnimal
+                        wholePhotoAnimal = wholeAnimal,
+                        nearbyChildBox = if (skipYoungChildren) null else nearbyChildBoxForPhoto(item)
                     )
                     val processedHumanFaces: List<DetectedFaceEntity>
                     try {
@@ -808,7 +810,7 @@ class SmartRecognitionManager(
             val version = metaPrefs.getInt(KEY_FACE_DETECTION_BACKFILL_VERSION, 0)
             val indexed = if (version < CURRENT_FACE_DETECTION_BACKFILL_VERSION) {
                 val cutoff = metaPrefs.getLong(KEY_FACE_BACKFILL_CUTOFF_MS, System.currentTimeMillis())
-                faceUpgradePlan(allEligible, smartDao.getAllSmartIndex(), version, cutoff).upToDateCount
+                faceUpgradePlan(allEligible, smartDao.getAllSmartIndex(), version, cutoff, loadChildPhotoBurst(allEligible)).upToDateCount
             } else {
                 val stamps = smartDao.getIndexedItemStamps().associate { it.itemId to it.dateModifiedMs }
                 total - filterUnindexedItems(allEligible, stamps).size
@@ -1197,12 +1199,16 @@ class SmartRecognitionManager(
             // false positives from unnamed, unpinned human clusters (never touches named/pinned people!)
             pruneExistingInanimateFalseFacesIfNeeded()
 
+            var childBurstForRun: ChildPhotoBurst? = null
+            suspend fun childBurst(): ChildPhotoBurst = childBurstForRun ?: loadChildPhotoBurst(allEligible).also { childBurstForRun = it }
+
             // One-time non-destructive backfill re-checking pre-update indexed photos for newly
             // detectable faces (BlazeFace Full-Range, neon monochrome, neighbor-band, tilt rescue,
             // 3×2 crowded group tiling, and video frames) while preserving every existing person,
             // face, name, favorite, hidden state, combined cluster, and user exclusion!
             val backfillOutcome = backfillMissedFacesFromIndexedPhotosIfNeeded(
                 allEligible = allEligible,
+                loadBurst = ::childBurst,
                 includeDrive = includeDrive,
                 maxItemsPerRun = maxNewItemsPerRun,
                 respectWifiOnlyForDrive = respectWifiOnlyForDrive,
@@ -1333,6 +1339,8 @@ class SmartRecognitionManager(
             val savedMemoryLookup = loadSavedMemoryLookup()
             val cityByItemId = loadCityByItemIdMap()
             val inMemoryClusters = loadInMemoryClustersWithContext()
+
+            val burst = childBurst()
 
             var processedInQueue = 0
             var newlyIndexedCount = 0
@@ -1478,7 +1486,8 @@ class SmartRecognitionManager(
                         item = item,
                         pass1MlFaces = detectedFaces,
                         wholePhotoMlLabels = rawMlLabels,
-                        wholePhotoAnimal = wholeAnimal
+                        wholePhotoAnimal = wholeAnimal,
+                        nearbyChildBox = if (skipYoungChildren) null else burst.nearbyBox(item)
                     )
                     val processedHumanFaces: List<DetectedFaceEntity>
                     try {
@@ -1497,6 +1506,7 @@ class SmartRecognitionManager(
                             photoCity = cityByItemId[item.id]
                         )
                         acceptedFaces = processedHumanFaces.size
+                        if (!skipYoungChildren) recordChildLocation(burst, item, processedHumanFaces, inMemoryClusters)
                         pendingFacesBatch.addAll(processedHumanFaces)
                     } finally {
                         if (groupDetection.ownsWorkingBitmap) {
@@ -2207,7 +2217,8 @@ class SmartRecognitionManager(
         pass1MlFaces: List<Face>,
         wholePhotoMlLabels: List<Pair<String, Float>>,
         wholePhotoAnimal: AnimalTaxonomy.Analysis? = null,
-        forceDeepRescue: Boolean = false
+        forceDeepRescue: Boolean = false,
+        nearbyChildBox: PersonMemoryEngine.FaceBox? = null
     ): GroupDetectionResult {
         val pass1Candidates = pass1MlFaces.map { FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(it) }
         val baseW = baseBitmap.width.toFloat().coerceAtLeast(1f)
@@ -2317,7 +2328,10 @@ class SmartRecognitionManager(
             (preTileMerged.size <= 1 && hasHumanOrGroupCue && !confirmedPortrait) ||
             (preTileMerged.isEmpty() && !item.isVideo && !isPureAnimalOrDocScene)
 
-        if (!shouldTile) {
+        val missingChildBox = nearbyChildBox?.takeUnless { box ->
+            isPureAnimalOrDocScene || preTileMerged.any { PersonMemoryEngine.computeIoU(it.toNormalizedBox(baseW, baseH), box) >= 0.20f }
+        }
+        if (!shouldTile && missingChildBox == null) {
             return GroupDetectionResult(
                 workingBitmap = baseBitmap,
                 ownsWorkingBitmap = false,
@@ -2354,24 +2368,25 @@ class SmartRecognitionManager(
         }
 
         val lacksForegroundFace = scaledPass1.none { it.width >= workBitmap.width * 0.12f }
-        val baseTiles = FaceClusteringEngine.computeGroupTileRegions(
+        val baseTiles = if (shouldTile) FaceClusteringEngine.computeGroupTileRegions(
             imageWidth = workBitmap.width,
             imageHeight = workBitmap.height,
             faceCountPass1 = scaledPass1.size,
             hasSmallFaces = hasTinyFaces || hasSmallSingleFace,
             includeCenterPortraitTile = forceDeepRescue || lacksForegroundFace
-        )
+        ) else emptyList()
         // Focused horizontal neighbor-band tile: whenever 1+ small/medium faces are detected (e.g.
         // 3 boys huddled side-by-side under an arch), zoom straight onto their eye-level row so
         // adjacent faces reach ~180px wide and NEVER get missed beside a sibling's head/hands!
-        val neighborBandTile = FaceClusteringEngine.computeNeighborBandTileRegion(
+        val neighborBandTile = if (shouldTile) FaceClusteringEngine.computeNeighborBandTileRegion(
             imageWidth = workBitmap.width,
             imageHeight = workBitmap.height,
             detectedBoxes = scaledPass1.map {
                 it.toNormalizedBox(workBitmap.width.toFloat(), workBitmap.height.toFloat())
             }
-        )
-        val tiles = if (neighborBandTile != null) (baseTiles + neighborBandTile).distinct() else baseTiles
+        ) else null
+        val childTile = missingChildBox?.let { ChildPhotoBurst.searchTile(it, workBitmap.width, workBitmap.height) }
+        val tiles = (baseTiles + listOfNotNull(neighborBandTile, childTile)).distinct()
         if (tiles.isEmpty()) {
             return GroupDetectionResult(
                 workingBitmap = workBitmap,
@@ -3780,6 +3795,7 @@ class SmartRecognitionManager(
      */
     private suspend fun backfillMissedFacesFromIndexedPhotosIfNeeded(
         allEligible: List<MediaItem>,
+        loadBurst: suspend () -> ChildPhotoBurst,
         includeDrive: Boolean,
         maxItemsPerRun: Int,
         respectWifiOnlyForDrive: Boolean,
@@ -3809,7 +3825,8 @@ class SmartRecognitionManager(
             nowCutoff
         }
 
-        val plan = faceUpgradePlan(allEligible, smartEntries, previousVersion, cutoffMs)
+        val burst = loadBurst()
+        val plan = faceUpgradePlan(allEligible, smartEntries, previousVersion, cutoffMs, burst)
         val eligiblePairs = plan.photosToRecheck
         val hasDeferredDriveEntries = !includeDrive && smartEntries.any { it.isDriveItem && it.indexedAtEpochMs < cutoffMs }
         if (eligiblePairs.isEmpty()) {
@@ -3969,7 +3986,8 @@ class SmartRecognitionManager(
                     item = item,
                     pass1MlFaces = pass1Faces,
                     wholePhotoMlLabels = rawMlLabels,
-                    wholePhotoAnimal = wholeAnimal
+                    wholePhotoAnimal = wholeAnimal,
+                    nearbyChildBox = if (skipYoungChildren) null else burst.nearbyBox(item)
                 )
                 val newlyAddedHumans: List<DetectedFaceEntity>
                 try {
@@ -4004,6 +4022,7 @@ class SmartRecognitionManager(
                         emptyList()
                     }
                     if (newlyAddedHumans.isNotEmpty()) {
+                        if (!skipYoungChildren) recordChildLocation(burst, item, newlyAddedHumans, inMemoryClusters)
                         pendingFacesBatch.addAll(newlyAddedHumans)
                         facesAddedSinceConsolidation = true
                         for (f in newlyAddedHumans) {
@@ -5507,7 +5526,8 @@ class SmartRecognitionManager(
                     pass1MlFaces = detectedFaces,
                     wholePhotoMlLabels = rawMlLabels,
                     wholePhotoAnimal = wholeAnimal,
-                    forceDeepRescue = true
+                    forceDeepRescue = true,
+                    nearbyChildBox = if (skipYoungChildren) null else nearbyChildBoxForPhoto(item)
                 )
                 val freshFaces = ArrayList<DetectedFaceEntity>(groupDetection.candidates.size + 4)
                 val processedHumanFaces: List<DetectedFaceEntity>
@@ -6967,17 +6987,22 @@ class SmartRecognitionManager(
         val frameMemory = savedMemoryLookup.copy(anchorsByItemId = mapOf(
             item.id to savedMemoryLookup.anchorsByItemId[item.id].orEmpty().filter { it.isExcluded }
         ))
+        val scannedFrames = ArrayList<Bitmap>(extraFrames.size)
         try {
             for ((frameIdx, frameBmp) in extraFrames.withIndex()) {
+                // Closest-sync seeks can return the exact same keyframe for several sample times.
+                if (scannedFrames.any(frameBmp::sameAs)) continue
                 val frameSuffix = "_v${frameIdx + 1}"
                 val inputImage = InputImage.fromBitmap(frameBmp, 0)
-                val mlFaces = runCatching {
+                val faceResult = runCatching {
                     Tasks.await(faceDetector.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
-                }.getOrDefault(emptyList())
-                val rawMlLabels = runCatching {
+                }
+                val labelResult = runCatching {
                     Tasks.await(imageLabeler.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                         .map { it.text to it.confidence }
-                }.getOrDefault(emptyList())
+                }
+                val mlFaces = faceResult.getOrDefault(emptyList())
+                val rawMlLabels = labelResult.getOrDefault(emptyList())
                 val wholeProbs = objectEngine.classifyProbabilities(frameBmp)
                 val wholeAnimal = wholeProbs?.let { AnimalTaxonomy.analyze(it) }
 
@@ -7055,6 +7080,7 @@ class SmartRecognitionManager(
                     previousFramePersonIds = seenIds
                 )
                 collected.addAll(newVideoDetections(frameHumans + framePets, seenIds, faceEngine::deleteCropFile))
+                if (faceResult.isSuccess && labelResult.isSuccess && wholeProbs != null) scannedFrames.add(frameBmp)
             }
         } finally {
             for (bmp in extraFrames) {
@@ -7316,12 +7342,58 @@ class SmartRecognitionManager(
         }
     }
 
+    private suspend fun loadChildPhotoBurst(eligible: List<MediaItem>): ChildPhotoBurst {
+        val burst = ChildPhotoBurst()
+        if (preferencesManager.latestPreferences.skipYoungChildrenInPeople) return burst
+        val locations = smartDao.getChildFaceLocations().groupBy { it.itemId }
+        if (locations.isEmpty()) return burst
+        for (item in eligible) {
+            locations[item.id]?.forEach { burst.recordLocation(item, it) }
+        }
+        return burst
+    }
+
+    private fun ChildPhotoBurst.recordLocation(item: MediaItem, row: ChildFaceLocation) {
+        if (item.createdTimeEpochMs == row.photoEpochMs) {
+            record(item, PersonMemoryEngine.FaceBox(row.bboxLeft, row.bboxTop, row.bboxRight, row.bboxBottom))
+        }
+    }
+
+    private suspend fun nearbyChildBoxForPhoto(item: MediaItem): PersonMemoryEngine.FaceBox? {
+        if (item.parentId == null || item.isVideo || item.dateRecoveredFromFilename || item.createdTimeEpochMs <= 0L) return null
+        val epoch = item.createdTimeEpochMs
+        val rows = smartDao.getChildFaceLocations(epoch - ChildPhotoBurst.WINDOW_MS, epoch + ChildPhotoBurst.WINDOW_MS)
+        val burst = ChildPhotoBurst()
+        for ((id, locations) in rows.groupBy { it.itemId }) {
+            // Same-time imports cannot supply a position hint.
+            if (id != item.id && locations.first().photoEpochMs == epoch) continue
+            val source = if (item.isLocal) {
+                localMediaRepository.getCachedMediaById()[id]?.takeUnless { HiddenLockedFolderManager.isHiddenFileUri(it.localContentUri) }
+            } else {
+                driveItemDao.getById(id)?.takeIf { !it.trashed && it.parentId == item.parentId }?.let(DriveMapper::entityToMediaItem)
+            } ?: continue
+            if (source.parentId == item.parentId) locations.forEach { burst.recordLocation(source, it) }
+        }
+        return burst.nearbyBox(item)
+    }
+
+    private fun recordChildLocation(
+        burst: ChildPhotoBurst, item: MediaItem, faces: List<DetectedFaceEntity>, clusters: Map<String, MutableClusterState>
+    ) {
+        faces.asSequence().filter {
+            it.ageBand == PersonClusterEntity.AGE_INFANT_OR_TODDLER && !it.isExcludedByUser && clusters[it.personId]?.entity?.isHidden == false
+        }.sortedByDescending { it.qualityScore }.forEach {
+            burst.record(item, PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom))
+        }
+    }
+
     private fun faceUpgradePlan(
-        eligible: List<MediaItem>, entries: List<PhotoSmartIndexEntity>, version: Int, cutoff: Long
+        eligible: List<MediaItem>, entries: List<PhotoSmartIndexEntity>, version: Int, cutoff: Long, burst: ChildPhotoBurst
     ): FaceUpgradePlan {
         val previousCutoff = if (version >= 1) 0L else metaPrefs.getLong(KEY_V1_FACE_BACKFILL_CUTOFF_MS, Long.MAX_VALUE)
         val familyCutoff = if (version >= 2) 0L else metaPrefs.getLong(KEY_V2_FACE_BACKFILL_CUTOFF_MS, cutoff)
-        return planFaceDetectionUpgrade(eligible, entries, previousCutoff, cutoff, familyCutoff)
+        val failedDecodeCutoff = if (version >= 3) 0L else metaPrefs.getLong(KEY_V3_FACE_BACKFILL_CUTOFF_MS, cutoff)
+        return planFaceDetectionUpgrade(eligible, entries, previousCutoff, cutoff, familyCutoff, failedDecodeCutoff, burst)
     }
 
     private data class SavedMemoryLookup(
@@ -7519,7 +7591,8 @@ class SmartRecognitionManager(
         private const val KEY_FACE_DETECTION_BACKFILL_VERSION = "smart_face_detection_backfill_version"
         private const val KEY_V1_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_ms"
         private const val KEY_V2_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v2_ms"
-        private const val KEY_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v3_ms"
+        private const val KEY_V3_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v3_ms"
+        private const val KEY_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v4_ms"
         private const val KEY_REJECTED_MERGE_PAIRS = "rejected_merge_pairs"
         private const val KEY_PRESERVED_PROFILES = "preserved_person_profiles_json"
         private const val CURRENT_AI_INDEX_VERSION = 5
@@ -7527,7 +7600,7 @@ class SmartRecognitionManager(
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 2
         private const val CURRENT_INANIMATE_PRUNE_VERSION = 2
-        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 3
+        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 4
 
         private fun isPetFaceId(faceId: String): Boolean = faceId.contains("_pet")
 
@@ -7686,7 +7759,9 @@ class SmartRecognitionManager(
             entries: List<PhotoSmartIndexEntity>,
             previousCutoff: Long,
             cutoff: Long,
-            familyCutoff: Long = cutoff
+            familyCutoff: Long = cutoff,
+            failedDecodeCutoff: Long = cutoff,
+            burst: ChildPhotoBurst? = null
         ): FaceUpgradePlan {
             val entriesById = entries.associateBy { it.itemId }
             val pending = ArrayList<Pair<MediaItem, PhotoSmartIndexEntity>>()
@@ -7696,7 +7771,11 @@ class SmartRecognitionManager(
                 if (entry.dateModifiedMs != item.createdTimeEpochMs) continue
                 val possibleFailedDecode = !entry.isDriveItem && entry.faceCount == 0 &&
                     entry.labelsCsv.isBlank() && entry.labelSearchTokens.isBlank()
-                if (possibleFailedDecode && entry.indexedAtEpochMs < cutoff) {
+                if (possibleFailedDecode && entry.indexedAtEpochMs < failedDecodeCutoff) {
+                    pending.add(item to entry)
+                    continue
+                }
+                if (entry.indexedAtEpochMs < cutoff && entry.faceCount <= 1 && burst?.nearbyBox(item) != null) {
                     pending.add(item to entry)
                     continue
                 }

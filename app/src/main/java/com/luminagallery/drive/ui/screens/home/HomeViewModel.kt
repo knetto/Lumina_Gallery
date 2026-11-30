@@ -914,7 +914,7 @@ class HomeViewModel(
                     )
                 }
                 snackbarFlow.value = "Added \"${pinnedFolder.name}\" — syncing in background"
-                launch { syncUseCase.syncFolderTree(pinnedFolder.id) }
+                syncUseCase.launchFolderTreeSync(pinnedFolder.id)
             }.onFailure { err ->
                 rootPickerFlow.update {
                     it.copy(
@@ -957,7 +957,7 @@ class HomeViewModel(
             val nowPinned = manageRootsUseCase.togglePin(folder)
             if (nowPinned) {
                 snackbarFlow.value = "Added \"${folder.name}\" to Albums"
-                launch { syncUseCase.syncFolderTree(folder.id) }
+                syncUseCase.launchFolderTreeSync(folder.id)
             } else {
                 snackbarFlow.value = "Removed \"${folder.name}\""
             }

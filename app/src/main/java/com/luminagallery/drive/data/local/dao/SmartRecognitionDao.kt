@@ -29,6 +29,15 @@ data class ClusterFaceRow(
 
 data class FaceEmbeddingRow(val faceId: String, val embeddingBlob: ByteArray)
 
+data class ChildFaceLocation(
+    val itemId: String,
+    val photoEpochMs: Long,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float
+)
+
 /**
  * Lightweight face projection omitting the 768-byte `embeddingBlob` so People, PersonDetail,
  * Search, and Viewer load 10–20× faster with near-zero SQLite / GC overhead.
@@ -90,6 +99,15 @@ interface SmartRecognitionDao {
 
     @Query("SELECT faceId, itemId, personId, qualityScore, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveLightFacesSync(): List<LightFaceRow>
+
+    @Query("""
+        SELECT f.itemId, f.photoEpochMs, f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom
+        FROM detected_faces f JOIN person_clusters p ON p.personId = f.personId
+        WHERE f.isExcludedByUser = 0 AND p.isHidden = 0 AND p.entityKind = 'HUMAN'
+          AND f.ageBand = 'INFANT_OR_TODDLER' AND f.photoEpochMs BETWEEN :start AND :end
+        ORDER BY f.itemId, f.qualityScore DESC, f.faceId
+    """)
+    suspend fun getChildFaceLocations(start: Long = 1L, end: Long = Long.MAX_VALUE): List<ChildFaceLocation>
 
     @Query("SELECT * FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveFacesSync(): List<DetectedFaceEntity>

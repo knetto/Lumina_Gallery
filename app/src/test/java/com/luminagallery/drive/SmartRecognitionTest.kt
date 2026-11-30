@@ -16,6 +16,7 @@ import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonMemoryEntity
 import com.luminagallery.drive.data.repository.ai.AnimalTaxonomy
 import com.luminagallery.drive.data.repository.ai.BlazeFaceFullRangeDecoder
+import com.luminagallery.drive.data.repository.ai.ChildPhotoBurst
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
@@ -37,6 +38,65 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 class SmartRecognitionTest {
+
+    private fun burstPhoto(id: String, time: Long) = MediaItem(
+        id = id, parentId = "camera", name = "$id.jpg", mimeType = "image/jpeg",
+        mediaType = MediaType.PHOTO, sizeBytes = 1000, createdTimeEpochMs = time,
+        monthYearLabel = "", fullDateLabel = "", thumbnailLink = null,
+        width = 1200, height = 900, rotation = 0, durationMillis = null,
+        exif = ExifMetadata(null, null, null, null, null, null, null, null), isLocal = true
+    )
+
+    @Test
+    fun nearbyChildCropRequiresDifferentCaptureTimesAndCompatiblePhotosInTheSameAlbum() {
+        val burst = ChildPhotoBurst()
+        val first = burstPhoto("first", 70_000)
+        val target = burstPhoto("next", 78_000)
+        val box = PersonMemoryEngine.FaceBox(0.82f, 0.72f, 0.96f, 0.88f)
+        val secondBox = PersonMemoryEngine.FaceBox(0.20f, 0.30f, 0.32f, 0.45f)
+        burst.record(first, box)
+        assertNull(burst.nearbyBox(first))
+        assertNull(burst.nearbyBox(target.copy(createdTimeEpochMs = first.createdTimeEpochMs)))
+        assertEquals(box, burst.nearbyBox(target))
+        assertEquals(box, burst.nearbyBox(target.copy(createdTimeEpochMs = 40_000)))
+        assertNull(burst.nearbyBox(target.copy(createdTimeEpochMs = 39_999)))
+        assertNull(burst.nearbyBox(target.copy(parentId = "other")))
+        assertNull(burst.nearbyBox(target.copy(isLocal = false)))
+        assertNull(burst.nearbyBox(target.copy(rotation = 90)))
+        assertNull(burst.nearbyBox(target.copy(mediaType = MediaType.VIDEO)))
+        assertNull(burst.nearbyBox(target.copy(dateRecoveredFromFilename = true)))
+        burst.record(burstPhoto("rotated", 77_000).copy(rotation = 90), secondBox)
+        assertEquals(box, burst.nearbyBox(target))
+        burst.record(burstPhoto("closer", 80_000), secondBox)
+        assertEquals(secondBox, burst.nearbyBox(target))
+        val tile = requireNotNull(ChildPhotoBurst.searchTile(box, 1200, 900))
+        assertTrue(tile.left >= 0 && tile.top >= 0 && tile.right <= 1200 && tile.bottom <= 900)
+        assertTrue(tile.left <= box.left * 1200 && tile.right >= box.right * 1200)
+        assertTrue(tile.top <= box.top * 900 && tile.bottom >= box.bottom * 900)
+        assertNull(ChildPhotoBurst.searchTile(box, 120, 90))
+    }
+
+    @Test
+    fun burstUpgradeRechecksOnlyNearbyUnderDetectedPhotosAndResumesFromCheckpoint() {
+        val seed = burstPhoto("seed", 100_000)
+        val burst = ChildPhotoBurst()
+        burst.record(seed, PersonMemoryEngine.FaceBox(0.1f, 0.2f, 0.2f, 0.3f))
+        val items = listOf(seed, burstPhoto("adultOnly", 102_000), burstPhoto("noFace", 105_000),
+            burstPhoto("group", 110_000), burstPhoto("distant", 150_000), burstPhoto("done", 112_000))
+        val entries = items.map {
+            PhotoSmartIndexEntity(it.id, it.createdTimeEpochMs, when (it.id) {
+                "group" -> 2
+                "noFace" -> 0
+                else -> 1
+            }, "Photo", "", false, if (it.id == "done") 501L else 100L)
+        }
+        val plan = SmartRecognitionManager.planFaceDetectionUpgrade(items, entries, 0, 500, 0, 0, burst)
+        assertEquals(listOf("adultOnly", "noFace"), plan.photosToRecheck.map { it.first.id })
+        assertEquals(4, plan.upToDateCount)
+        val resumed = entries.map { if (it.itemId == "adultOnly") it.copy(indexedAtEpochMs = 501L) else it }
+        val remaining = SmartRecognitionManager.planFaceDetectionUpgrade(items, resumed, 0, 500, 0, 0, burst)
+        assertEquals(listOf("noFace"), remaining.photosToRecheck.map { it.first.id })
+    }
 
     @Test
     fun referencePhotosPreferSeveralMomentsAndSkipDuplicatePhotosAndInvalidEmbeddings() {

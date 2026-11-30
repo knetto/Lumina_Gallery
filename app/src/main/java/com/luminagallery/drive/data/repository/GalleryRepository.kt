@@ -18,12 +18,15 @@ import com.luminagallery.drive.domain.model.ExifMetadata
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.MediaType
 import com.luminagallery.drive.domain.model.SyncStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -36,14 +39,17 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import retrofit2.HttpException
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Single source of truth implementing Stale-While-Revalidate:
@@ -100,6 +106,8 @@ class GalleryRepository(
     private val folderMediaCache = ConcurrentHashMap<String, List<MediaItem>>()
     private val subfoldersCache = ConcurrentHashMap<String, List<DriveFolder>>()
     private val lastFolderSyncEpochMs = ConcurrentHashMap<String, Long>()
+    private val confirmedEmptyFolderSyncEpochMs = ConcurrentHashMap<String, Long>()
+    private val inflightSubtreeSyncJobs = ConcurrentHashMap<String, Job>()
     private val driveRichExifCache = ConcurrentHashMap<String, ExifMetadata>()
 
     /**
@@ -619,12 +627,13 @@ class GalleryRepository(
                     if (deltaSucceeded) {
                         // Ensure any newly restored pinned root has its folder node & initial subtree indexed
                         val pinnedRoots = pinnedRootDao.getAll()
-                        val missingNodes = coroutineScope {
+                        val missingNodes = supervisorScope {
                             pinnedRoots.map { root ->
                                 async(Dispatchers.IO) {
                                     if (itemDao.getById(root.folderId) == null) {
-                                        runCatching { driveApi.getFile(root.folderId) }.getOrNull()
-                                            ?.let { DriveMapper.dtoToEntity(it) }
+                                        runCatching {
+                                            executeDriveApiWithRetry { driveApi.getFile(root.folderId) }
+                                        }.getOrNull()?.let { DriveMapper.dtoToEntity(it) }
                                     } else {
                                         null
                                     }
@@ -635,11 +644,33 @@ class GalleryRepository(
                             itemDao.upsertAll(missingNodes)
                         }
 
+                        // Sync any pinned root whose full recursive tree never finished (`lastSyncedEpochMs == null`)
+                        // OR currently has 0 cached children in Room (never block on `getChildCount == 0` when
+                        // a previous partial scan only populated top-level subfolder shells!).
                         val rootsNeedingTree = pinnedRoots.filter { root ->
-                            root.lastSyncedEpochMs == null && itemDao.getChildCount(root.folderId) == 0
+                            root.lastSyncedEpochMs == null || itemDao.getChildCount(root.folderId) == 0
                         }.map { it.folderId }
                         if (rootsNeedingTree.isNotEmpty()) {
-                            syncFolderTreesParallel(rootsNeedingTree)
+                            syncFolderTreesParallel(rootsNeedingTree, markPinnedRootsSynced = true)
+                        }
+
+                        // Self-healing sweep: detect any nested subfolders across all pinned trees that
+                        // currently look empty in Room (e.g., from an earlier interrupted scan or 429)
+                        // so their covers & media counts populate automatically without opening each one!
+                        val allFolders = itemDao.getAllFoldersLightSync()
+                        val nonEmptyParents = itemDao.getNonEmptyParentIds().toHashSet()
+                        val now = System.currentTimeMillis()
+                        val alreadyScannedRootSet = rootsNeedingTree.toHashSet()
+                        val unscannedLeaves = findEmptyLeafFolderIdsInSubtrees(
+                            rootIds = pinnedRoots.map { it.folderId },
+                            allFolders = allFolders,
+                            nonEmptyParentIds = nonEmptyParents
+                        ).filterNot { folderId ->
+                            folderId in alreadyScannedRootSet ||
+                                isRecentlyConfirmedEmpty(folderId, now)
+                        }
+                        if (unscannedLeaves.isNotEmpty()) {
+                            syncFolderTreesParallel(unscannedLeaves, markPinnedRootsSynced = false)
                         }
                     }
                 } else {
@@ -658,8 +689,8 @@ class GalleryRepository(
     /**
      * Syncs a single folder's direct children with complete `nextPageToken` pagination,
      * reconciling additions, updates, and removals atomically inside a Room transaction.
-     * When `force = false` (background silent refresh on folder open), skips redundant network
-     * calls if this folder was already synced recently.
+     * Note: NEVER marks `pinned_roots.lastSyncedEpochMs` here because single-level sync does
+     * not scan nested subfolders!
      */
     suspend fun syncFolderChildren(
         folderId: String,
@@ -678,12 +709,106 @@ class GalleryRepository(
             runCatching {
                 val remote = fetchFolderChildrenRemote(folderId)
                 persistFolderBatches(listOf(remote.batch))
-                pinnedRootDao.updateLastSynced(folderId, System.currentTimeMillis())
+                if (remote.batch.entities.isEmpty()) {
+                    confirmedEmptyFolderSyncEpochMs[folderId] = System.currentTimeMillis()
+                } else {
+                    confirmedEmptyFolderSyncEpochMs.remove(folderId)
+                }
                 remote.childSubfolderIds
             }.onFailure { e ->
                 lastSyncErrorFlow.value = e.message
             }
         }
+
+    /**
+     * Syncs [folderId]'s direct children immediately AND ensures its nested subfolders also have
+     * their photos & cover thumbnails loaded automatically (on app-scoped [repoScope] so navigating
+     * away never leaves half-loaded gray subfolder cards!).
+     *
+     *  - On normal folder open (`force = false`): heals any child/descendant subfolders under
+     *    [folderId] that currently have 0 cached items in Room.
+     *  - On explicit pull-to-refresh (`force = true`): refreshes the full subtree under [folderId].
+     */
+    suspend fun syncFolderAndEnsureSubfolders(
+        folderId: String,
+        force: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!networkMonitor.isOnline()) {
+            return@withContext Result.success(Unit)
+        }
+        val directResult = syncFolderChildren(folderId, force = force)
+        if (directResult.isFailure) {
+            return@withContext Result.failure(directResult.exceptionOrNull() ?: IOException("Sync failed"))
+        }
+
+        val allFolders = itemDao.getAllFoldersLightSync()
+        val nonEmptyParents = itemDao.getNonEmptyParentIds().toHashSet()
+        val now = System.currentTimeMillis()
+        val targets = if (force) {
+            // Pull-to-refresh: refresh all direct subfolders recursively so every cover & count is fresh
+            confirmedEmptyFolderSyncEpochMs.remove(folderId)
+            val directSubfolders = allFolders.filter { it.parentId == folderId }.map { it.id }
+            directSubfolders.forEach { confirmedEmptyFolderSyncEpochMs.remove(it) }
+            directSubfolders
+        } else {
+            findEmptyLeafFolderIdsInSubtrees(
+                rootIds = listOf(folderId),
+                allFolders = allFolders,
+                nonEmptyParentIds = nonEmptyParents
+            ).filterNot { it == folderId || isRecentlyConfirmedEmpty(it, now) }
+        }
+
+        if (targets.isNotEmpty()) {
+            if (force) {
+                runCatching {
+                    syncFolderTreesParallel(targets, markPinnedRootsSynced = false)
+                }
+            } else {
+                launchSubfolderHealingInBackground(scopeKey = "sub_$folderId", folderIds = targets)
+            }
+        }
+        Result.success(Unit)
+    }
+
+    /**
+     * Launches a full recursive tree scan on [repoScope] (surviving ViewModel/screen navigation)
+     * so pinning a Drive folder always finishes populating every nested subfolder and cover!
+     */
+    fun launchFolderTreeSync(rootFolderId: String) {
+        if (!networkMonitor.isOnline()) return
+        val existing = inflightSubtreeSyncJobs[rootFolderId]
+        if (existing?.isActive == true) return
+        val job = repoScope.launch(Dispatchers.IO) {
+            try {
+                syncFolderTreesParallel(listOf(rootFolderId), markPinnedRootsSynced = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastSyncErrorFlow.value = e.message
+            } finally {
+                inflightSubtreeSyncJobs.remove(rootFolderId)
+            }
+        }
+        inflightSubtreeSyncJobs[rootFolderId] = job
+    }
+
+    private fun launchSubfolderHealingInBackground(scopeKey: String, folderIds: List<String>) {
+        if (folderIds.isEmpty() || !networkMonitor.isOnline()) return
+        val existing = inflightSubtreeSyncJobs[scopeKey]
+        if (existing?.isActive == true) return
+        val job = repoScope.launch(Dispatchers.IO) {
+            try {
+                syncFolderTreesParallel(folderIds, markPinnedRootsSynced = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Silent background cover healing; next sync will retry any transient errors
+            } finally {
+                inflightSubtreeSyncJobs.remove(scopeKey)
+            }
+        }
+        inflightSubtreeSyncJobs[scopeKey] = job
+    }
 
     /**
      * Recursively indexes an entire nested Drive folder hierarchy (folder-inside-folder)
@@ -695,7 +820,8 @@ class GalleryRepository(
                 return@withContext Result.success(Unit)
             }
             runCatching {
-                syncFolderTreesParallel(listOf(rootFolderId))
+                val isPinnedRoot = pinnedRootDao.getAll().any { it.folderId == rootFolderId }
+                syncFolderTreesParallel(listOf(rootFolderId), markPinnedRootsSynced = isPinnedRoot)
             }.onFailure { e ->
                 lastSyncErrorFlow.value = e.message
             }
@@ -873,18 +999,54 @@ class GalleryRepository(
             unpinRootFolder(folder.id)
             false
         } else {
-            pinnedRootDao.upsert(
-                PinnedRootEntity(
-                    folderId = folder.id,
-                    displayName = folder.name,
-                    pinnedAtEpochMs = System.currentTimeMillis()
+            database.withTransaction {
+                if (itemDao.getById(folder.id) == null) {
+                    itemDao.upsert(
+                        DriveItemEntity(
+                            id = folder.id,
+                            parentId = folder.parentId,
+                            name = folder.name,
+                            mimeType = DriveConstants.FOLDER_MIME_TYPE,
+                            isFolder = true,
+                            mediaType = "FOLDER",
+                            sizeBytes = 0L,
+                            createdTimeIso = null,
+                            createdTimeEpochMs = folder.modifiedTimeEpochMs,
+                            modifiedTimeIso = null,
+                            modifiedTimeEpochMs = folder.modifiedTimeEpochMs,
+                            thumbnailLink = folder.coverThumbnailLink,
+                            width = null,
+                            height = null,
+                            rotation = null,
+                            durationMillis = null,
+                            cameraMake = null,
+                            cameraModel = null,
+                            lens = null,
+                            aperture = null,
+                            exposureTime = null,
+                            isoSpeed = null,
+                            focalLength = null,
+                            dateTakenIso = null,
+                            trashed = false
+                        )
+                    )
+                }
+                pinnedRootDao.upsert(
+                    PinnedRootEntity(
+                        folderId = folder.id,
+                        displayName = folder.name,
+                        pinnedAtEpochMs = System.currentTimeMillis(),
+                        lastSyncedEpochMs = null
+                    )
                 )
-            )
+            }
+            confirmedEmptyFolderSyncEpochMs.remove(folder.id)
             true
         }
     }
 
     suspend fun unpinRootFolder(folderId: String) = withContext(Dispatchers.IO) {
+        inflightSubtreeSyncJobs.remove(folderId)?.cancel()
         database.withTransaction {
             pinnedRootDao.deleteById(folderId)
             pruneUnreferencedDriveItemsLocked()
@@ -892,9 +1054,12 @@ class GalleryRepository(
         folderMediaCache.clear()
         subfoldersCache.clear()
         lastFolderSyncEpochMs.clear()
+        confirmedEmptyFolderSyncEpochMs.clear()
     }
 
     suspend fun resetMetadataCache() = withContext(Dispatchers.IO) {
+        inflightSubtreeSyncJobs.values.forEach { it.cancel() }
+        inflightSubtreeSyncJobs.clear()
         database.withTransaction {
             itemDao.clearAll()
             syncStateDao.clear()
@@ -902,11 +1067,14 @@ class GalleryRepository(
         folderMediaCache.clear()
         subfoldersCache.clear()
         lastFolderSyncEpochMs.clear()
+        confirmedEmptyFolderSyncEpochMs.clear()
         latestFolderParentById = emptyMap()
     }
 
     /** Clears all Google Drive metadata, pinned roots, Drive favorites, and caches on sign-out. */
     suspend fun clearDriveAccountData() = withContext(Dispatchers.IO) {
+        inflightSubtreeSyncJobs.values.forEach { it.cancel() }
+        inflightSubtreeSyncJobs.clear()
         database.withTransaction {
             itemDao.clearAll()
             pinnedRootDao.clearAll()
@@ -916,6 +1084,7 @@ class GalleryRepository(
         folderMediaCache.clear()
         subfoldersCache.clear()
         lastFolderSyncEpochMs.clear()
+        confirmedEmptyFolderSyncEpochMs.clear()
         latestFolderParentById = emptyMap()
         lastSyncErrorFlow.value = null
     }
@@ -945,11 +1114,12 @@ class GalleryRepository(
 
         if (pinnedRoots.isNotEmpty()) {
             // Fetch all pinned root folder nodes in parallel for recursive breadcrumbs
-            val rootEntities = coroutineScope {
+            val rootEntities = supervisorScope {
                 pinnedRoots.map { root ->
                     async(Dispatchers.IO) {
-                        runCatching { driveApi.getFile(root.folderId) }.getOrNull()
-                            ?.let { DriveMapper.dtoToEntity(it) }
+                        runCatching {
+                            executeDriveApiWithRetry { driveApi.getFile(root.folderId) }
+                        }.getOrNull()?.let { DriveMapper.dtoToEntity(it) }
                     }
                 }.awaitAll().filterNotNull()
             }
@@ -957,8 +1127,8 @@ class GalleryRepository(
                 itemDao.upsertAll(rootEntities)
             }
 
-            // Scan all pinned roots and nested subfolders concurrently with batched Room commits
-            syncFolderTreesParallel(pinnedRoots.map { it.folderId })
+            // Scan all pinned roots and nested subfolders concurrently with fault-isolated commits
+            syncFolderTreesParallel(pinnedRoots.map { it.folderId }, markPinnedRootsSynced = true)
 
             database.withTransaction {
                 pruneUnreferencedDriveItemsLocked()
@@ -1074,51 +1244,83 @@ class GalleryRepository(
         val childSubfolderIds: List<String>
     )
 
+    private fun isRecentlyConfirmedEmpty(folderId: String, nowEpochMs: Long): Boolean {
+        val verifiedAt = confirmedEmptyFolderSyncEpochMs[folderId] ?: return false
+        return (nowEpochMs - verifiedAt) < CONFIRMED_EMPTY_FOLDER_COOLDOWN_MS
+    }
+
     /**
-     * Walks one or more Drive folder trees concurrently using dynamic HTTP/2 work-stealing
-     * (no level-by-level barrier stalls behind huge folders!) and commits Room transactions in
-     * batches so album rollups don't thrash on every single subfolder.
+     * Walks one or more Drive folder trees concurrently using fault-isolated `supervisorScope`
+     * workers (so a single forbidden or transiently failing subfolder NEVER cancels sibling
+     * folders!), bounded concurrency (5 in-flight requests to avoid Drive 429 bursts), and eager
+     * Room flushes (`depth <= 1` and every 4 folders) so subfolder thumbnails pop in live!
      */
-    private suspend fun syncFolderTreesParallel(rootFolderIds: List<String>) {
+    private suspend fun syncFolderTreesParallel(
+        rootFolderIds: List<String>,
+        markPinnedRootsSynced: Boolean = true
+    ) {
         if (rootFolderIds.isEmpty()) return
         val semaphore = Semaphore(MAX_CONCURRENT_FOLDER_SCANS)
         val visited = ConcurrentHashMap.newKeySet<String>()
         val pendingBatches = ConcurrentLinkedQueue<FolderSyncBatch>()
         val flushMutex = Mutex()
+        val failuresByRoot = ConcurrentHashMap<String, AtomicInteger>()
+        rootFolderIds.forEach { failuresByRoot[it] = AtomicInteger(0) }
 
-        suspend fun walkFolder(folderId: String, depth: Int) {
+        suspend fun walkFolder(rootOriginId: String, folderId: String, depth: Int) {
             if (depth >= MAX_FOLDER_DEPTH || !visited.add(folderId)) return
-            val remote = semaphore.withPermit {
-                fetchFolderChildrenRemote(folderId)
+            val remote = try {
+                semaphore.withPermit {
+                    fetchFolderChildrenRemote(folderId)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                // Auth exceptions abort the sync cleanly; per-folder errors are isolated so siblings keep loading
+                if (e is com.luminagallery.drive.data.remote.auth.DriveAuthException) throw e
+                failuresByRoot[rootOriginId]?.incrementAndGet()
+                return
             }
+
+            if (remote.batch.entities.isEmpty()) {
+                confirmedEmptyFolderSyncEpochMs[folderId] = System.currentTimeMillis()
+            } else {
+                confirmedEmptyFolderSyncEpochMs.remove(folderId)
+            }
+
             pendingBatches.add(remote.batch)
-            // Flush top-level folders immediately so album covers appear fast; batch deeper levels
-            if (depth == 0 || pendingBatches.size >= FOLDER_DB_FLUSH_BATCH_SIZE) {
+            // Flush root & direct child subfolders immediately so album covers & counts paint fast!
+            if (depth <= 1 || pendingBatches.size >= FOLDER_DB_FLUSH_BATCH_SIZE) {
                 flushPendingBatches(pendingBatches, flushMutex)
             }
             if (remote.childSubfolderIds.isNotEmpty()) {
-                coroutineScope {
+                supervisorScope {
                     remote.childSubfolderIds.forEach { childId ->
                         launch(Dispatchers.IO) {
-                            walkFolder(childId, depth + 1)
+                            walkFolder(rootOriginId, childId, depth + 1)
                         }
                     }
                 }
             }
         }
 
-        coroutineScope {
+        supervisorScope {
             rootFolderIds.forEach { rootId ->
                 launch(Dispatchers.IO) {
-                    walkFolder(rootId, depth = 0)
+                    walkFolder(rootOriginId = rootId, folderId = rootId, depth = 0)
                 }
             }
         }
 
         flushPendingBatches(pendingBatches, flushMutex)
-        val now = System.currentTimeMillis()
-        for (rootId in rootFolderIds) {
-            pinnedRootDao.updateLastSynced(rootId, now)
+        if (markPinnedRootsSynced) {
+            val now = System.currentTimeMillis()
+            for (rootId in rootFolderIds) {
+                // Only stamp root as fully synced when zero folders in its subtree failed!
+                if ((failuresByRoot[rootId]?.get() ?: 0) == 0) {
+                    pinnedRootDao.updateLastSynced(rootId, now)
+                }
+            }
         }
     }
 
@@ -1188,9 +1390,35 @@ class GalleryRepository(
         }
     }
 
+    private suspend fun <T> executeDriveApiWithRetry(
+        maxAttempts: Int = 3,
+        block: suspend () -> T
+    ): T {
+        var attempt = 0
+        var lastErr: Throwable? = null
+        while (attempt < maxAttempts) {
+            if (attempt > 0) {
+                delay(if (attempt == 1) 400L else 1_100L)
+            }
+            try {
+                return block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                lastErr = e
+                if (!isTransientDriveError(e) || attempt == maxAttempts - 1) {
+                    throw e
+                }
+            }
+            attempt++
+        }
+        throw lastErr ?: IOException("Drive API request failed")
+    }
+
     /**
      * Exhaustive pagination loop across `nextPageToken` so folders with 1,000+ or 50,000+
-     * items are indexed completely without truncation.
+     * items are indexed completely without truncation, with automatic retry on transient
+     * Google Drive 429 rate-limit / 5xx errors.
      */
     private suspend fun fetchAllPages(
         query: String,
@@ -1200,13 +1428,15 @@ class GalleryRepository(
         val results = mutableListOf<DriveFileDto>()
         var nextPageToken: String? = null
         do {
-            val response = driveApi.listFiles(
-                query = query,
-                fields = fields,
-                pageSize = DriveConstants.DEFAULT_PAGE_SIZE,
-                pageToken = nextPageToken,
-                orderBy = orderBy
-            )
+            val response = executeDriveApiWithRetry {
+                driveApi.listFiles(
+                    query = query,
+                    fields = fields,
+                    pageSize = DriveConstants.DEFAULT_PAGE_SIZE,
+                    pageToken = nextPageToken,
+                    orderBy = orderBy
+                )
+            }
             results.addAll(response.files)
             nextPageToken = response.nextPageToken
         } while (!nextPageToken.isNullOrBlank())
@@ -1214,11 +1444,69 @@ class GalleryRepository(
     }
 
     internal companion object {
-        const val MAX_CONCURRENT_FOLDER_SCANS = 8
-        const val FOLDER_DB_FLUSH_BATCH_SIZE = 10
+        const val MAX_CONCURRENT_FOLDER_SCANS = 5
+        const val FOLDER_DB_FLUSH_BATCH_SIZE = 4
         const val MAX_FOLDER_DEPTH = 32
         const val SQLITE_MAX_BIND_PARAMS = 450
         const val SILENT_FOLDER_SYNC_COOLDOWN_MS = 120_000L
+        const val CONFIRMED_EMPTY_FOLDER_COOLDOWN_MS = 30L * 60L * 1000L
+
+        internal fun isTransientDriveError(error: Throwable?): Boolean {
+            if (error == null) return false
+            if (error is com.luminagallery.drive.data.remote.auth.DriveAuthException) return false
+            if (error is IOException) return true
+            if (error is HttpException) {
+                val code = error.code()
+                if (code == 429 || code == 500 || code == 502 || code == 503 || code == 504) return true
+                // Google Drive often returns HTTP 403 with userRateLimitExceeded / rateLimitExceeded
+                if (code == 403) {
+                    val body = runCatching { error.response()?.errorBody()?.string() }.getOrNull().orEmpty()
+                    if (body.contains("rateLimit", ignoreCase = true) ||
+                        body.contains("quota", ignoreCase = true)
+                    ) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        /**
+         * Traverses the cached folder tree rooted at [rootIds] and returns all reachable folder IDs
+         * that currently have zero children (neither child folders nor child media) in Room.
+         * Used to automatically heal partially-synced Drive trees where subfolder shells exist
+         * without their photos or cover thumbnails!
+         */
+        internal fun findEmptyLeafFolderIdsInSubtrees(
+            rootIds: Collection<String>,
+            allFolders: List<LightFolderRow>,
+            nonEmptyParentIds: Set<String>
+        ): List<String> {
+            if (rootIds.isEmpty()) return emptyList()
+            val childrenByParent = HashMap<String, MutableList<String>>(allFolders.size)
+            for (f in allFolders) {
+                val p = f.parentId ?: continue
+                childrenByParent.getOrPut(p) { mutableListOf() }.add(f.id)
+            }
+            val visited = HashSet<String>()
+            val queue = ArrayDeque<String>()
+            for (rootId in rootIds) {
+                if (visited.add(rootId)) queue.add(rootId)
+            }
+            val emptyLeaves = ArrayList<String>()
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                val childFolders = childrenByParent[cur].orEmpty()
+                if (childFolders.isEmpty() && cur !in nonEmptyParentIds) {
+                    emptyLeaves.add(cur)
+                } else {
+                    for (childId in childFolders) {
+                        if (visited.add(childId)) queue.add(childId)
+                    }
+                }
+            }
+            return emptyLeaves
+        }
 
         internal fun shouldUseDeltaSync(
             forceFullRescan: Boolean,

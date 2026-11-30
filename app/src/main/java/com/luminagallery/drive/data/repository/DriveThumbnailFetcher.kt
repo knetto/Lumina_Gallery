@@ -142,7 +142,13 @@ class DriveThumbnailFetcher(
                 requestedMaxPx = targetPx
             )
             if (freshUrl != null) {
-                val freshOutcome = fetchImageBytes(freshUrl, skipAuth = false)
+                var freshOutcome = fetchImageBytes(freshUrl, skipAuth = false)
+                if (freshOutcome is DownloadOutcome.Failed &&
+                    (freshOutcome.code == -1 || freshOutcome.code == 429 || freshOutcome.code >= 500)
+                ) {
+                    delay(300L)
+                    freshOutcome = fetchImageBytes(freshUrl, skipAuth = false)
+                }
                 if (freshOutcome is DownloadOutcome.Success) {
                     return persistAndReturn(freshOutcome.bytes, freshOutcome.mimeType, diskKey)
                 }
@@ -324,6 +330,7 @@ class DriveThumbnailFetcher(
 
     class RefreshCoordinator {
         val fetchSemaphore = Semaphore(MAX_CONCURRENT_THUMB_FETCHES)
+        private val refreshApiSemaphore = Semaphore(MAX_CONCURRENT_LINK_REFRESHES)
         val freshLinkCache = ConcurrentHashMap<String, String>()
         private val inflightRefreshes = ConcurrentHashMap<String, Deferred<String?>>()
         private val pendingDbUpdates = ConcurrentHashMap<String, String>()
@@ -347,12 +354,29 @@ class DriveThumbnailFetcher(
             }
 
             return try {
-                val fresh = runCatching {
-                    driveApi.getFile(
-                        fileId = fileId,
-                        fields = REFRESH_THUMB_FIELDS
-                    ).thumbnailLink?.takeIf { it.isNotBlank() }
-                }.getOrNull()
+                var fresh: String? = null
+                var attempt = 0
+                while (attempt < 3 && fresh == null) {
+                    if (attempt > 0) {
+                        delay(if (attempt == 1) 350L else 900L)
+                    }
+                    val callResult = runCatching {
+                        refreshApiSemaphore.withPermit {
+                            driveApi.getFile(
+                                fileId = fileId,
+                                fields = REFRESH_THUMB_FIELDS
+                            ).thumbnailLink?.takeIf { it.isNotBlank() }
+                        }
+                    }
+                    if (callResult.isSuccess) {
+                        fresh = callResult.getOrNull()
+                        break
+                    }
+                    val err = callResult.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (!GalleryRepository.isTransientDriveError(err)) break
+                    attempt++
+                }
 
                 if (fresh != null) {
                     if (freshLinkCache.size > MAX_MEMORY_LINK_CACHE) freshLinkCache.clear()
@@ -438,6 +462,7 @@ class DriveThumbnailFetcher(
     internal companion object {
         private const val REFRESH_THUMB_FIELDS = "id,thumbnailLink"
         private const val MAX_CONCURRENT_THUMB_FETCHES = 18
+        private const val MAX_CONCURRENT_LINK_REFRESHES = 5
         internal const val MAX_THUMBNAIL_BYTES = 4L * 1024L * 1024L
         private const val MIN_VALID_IMAGE_BYTES = 32
         private const val MAX_MEMORY_LINK_CACHE = 4_000
