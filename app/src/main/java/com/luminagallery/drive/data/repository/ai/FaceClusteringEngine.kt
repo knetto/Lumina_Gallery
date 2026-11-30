@@ -99,8 +99,9 @@ object FaceClusteringEngine {
     /** Minimum normalized face bounding-box width relative to image width (solo vs group photo). */
     const val MIN_RELATIVE_FACE_SIZE: Float = 0.032f
     const val GROUP_MIN_RELATIVE_FACE_SIZE: Float = 0.020f
+    const val FOREGROUND_FACE_REL_WIDTH: Float = 0.085f
 
-    /** Head pose limits (degrees): slightly wider in confirmed group photos where edge faces turn inward. */
+    /** Head pose limits (degrees): slightly wider in confirmed group photos & clear foreground subjects. */
     const val MAX_ABS_EULER_Y: Float = 38f
     const val MAX_ABS_EULER_X: Float = 30f
     const val GROUP_MAX_ABS_EULER_Y: Float = 44f
@@ -108,8 +109,24 @@ object FaceClusteringEngine {
 
     /** Extended 3/4 side-profile recovery (attach-only to established people, 0 centroid drift). */
     const val SIDE_PROFILE_MAX_EULER_Y: Float = 52f
+    const val SIDE_PROFILE_FOREGROUND_MAX_EULER_Y: Float = 56f
     const val SIDE_PROFILE_MIN_RAW_SIM: Float = 0.64f
     const val SIDE_PROFILE_MIN_EFF_SIM: Float = 0.68f
+
+    /** Background passerby attach-only guard: never spawn random tourist/stranger clusters behind main subjects. */
+    const val BACKGROUND_PASSERBY_MIN_RAW_SIM: Float = 0.65f
+    const val BACKGROUND_PASSERBY_MIN_EFF_SIM: Float = 0.68f
+
+    enum class FaceSalienceTier {
+        PRIMARY_SUBJECT,
+        BACKGROUND_PASSERBY
+    }
+
+    data class FaceSalienceInput(
+        val index: Int,
+        val box: PersonMemoryEngine.FaceBox,
+        val sharpnessScore: Float = 0f
+    )
 
     data class Point2D(val x: Float, val y: Float)
 
@@ -297,7 +314,8 @@ object FaceClusteringEngine {
         val photoEpochMs: Long = 0L,
         val forbiddenPersonIds: Set<String> = emptySet(),
         val context: PhotoMatchContext = PhotoMatchContext(photoEpochMs = photoEpochMs),
-        val isSideProfileOnly: Boolean = false
+        val isSideProfileOnly: Boolean = false,
+        val isBackgroundPasserby: Boolean = false
     )
 
     data class MatchResult(
@@ -398,32 +416,44 @@ object FaceClusteringEngine {
         mouth: Point2D?,
         hasClassification: Boolean,
         minFacePx: Float = 52f,
-        isGroupPhoto: Boolean = false
+        isGroupPhoto: Boolean = false,
+        allowPartialForegroundLandmarks: Boolean = false
     ): Boolean {
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
+        val relWidth = if (imageWidthPx > 0f) w / imageWidthPx else 0f
+        val isLargeForeground = relWidth >= FOREGROUND_FACE_REL_WIDTH && w >= 64f
         val effectiveMinPx = if (isGroupPhoto) minOf(minFacePx, 34f) else minFacePx
         val effectiveMinRel = if (isGroupPhoto) GROUP_MIN_RELATIVE_FACE_SIZE else MIN_RELATIVE_FACE_SIZE
-        val maxYaw = if (isGroupPhoto) GROUP_MAX_ABS_EULER_Y else MAX_ABS_EULER_Y
-        val maxPitch = if (isGroupPhoto) GROUP_MAX_ABS_EULER_X else MAX_ABS_EULER_X
+        val maxYaw = if (isGroupPhoto || isLargeForeground) GROUP_MAX_ABS_EULER_Y else MAX_ABS_EULER_Y
+        val maxPitch = if (isGroupPhoto || isLargeForeground) GROUP_MAX_ABS_EULER_X else MAX_ABS_EULER_X
 
         if (w < effectiveMinPx || h < effectiveMinPx) return false
-        if (imageWidthPx > 0f && (w / imageWidthPx) < effectiveMinRel) return false
+        if (imageWidthPx > 0f && relWidth < effectiveMinRel) return false
         val aspect = w / h.coerceAtLeast(1f)
         if (aspect !in 0.56f..1.52f) return false
         if (abs(eulerY) > maxYaw || abs(eulerX) > maxPitch) return false
-        if (!isGroupPhoto && !hasClassification) return false
+        // ML Kit often omits eye-open/smile probabilities on sunglasses, shadowed portraits, or babies;
+        // never drop a clear foreground subject or group face purely for missing classification!
+        if (!isGroupPhoto && !isLargeForeground && !hasClassification) return false
 
-        // Require all 4 primary human landmarks (both eyes, nose, and mouth)
-        if (eyeA == null || eyeB == null || nose == null || mouth == null) return false
+        // Always require both eyes. By default require all 4 primary landmarks (blocks animals with
+        // missing mouth). In non-animal scenes, large foreground subjects may pass with 3 landmarks
+        // (eyes + nose or eyes + mouth) so a hand/cup/scarf over mouth never hides the main subject!
+        if (eyeA == null || eyeB == null) return false
+        val allowThreeLandmarks = allowPartialForegroundLandmarks && isLargeForeground
+        if (!allowThreeLandmarks && (nose == null || mouth == null)) return false
+        if (nose == null && mouth == null) return false
 
-        // Verify every landmark sits cleanly inside the face bounding box (+14% margin)
+        // Verify every present landmark sits cleanly inside the face bounding box (+14% margin)
         val marginX = w * 0.14f
         val marginY = h * 0.14f
         fun inBox(p: Point2D): Boolean =
             p.x in (bboxLeft - marginX)..(bboxRight + marginX) &&
                 p.y in (bboxTop - marginY)..(bboxBottom + marginY)
-        if (!inBox(eyeA) || !inBox(eyeB) || !inBox(nose) || !inBox(mouth)) return false
+        if (!inBox(eyeA) || !inBox(eyeB)) return false
+        if (nose != null && !inBox(nose)) return false
+        if (mouth != null && !inBox(mouth)) return false
 
         // Orient viewer-left -> viewer-right eye vector
         val (leftEye, rightEye) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
@@ -440,24 +470,30 @@ object FaceClusteringEngine {
         val midEyeX = (leftEye.x + rightEye.x) * 0.5f
         val midEyeY = (leftEye.y + rightEye.y) * 0.5f
 
-        val noseRelX = (nose.x - midEyeX) * ux + (nose.y - midEyeY) * uy
-        val noseRelY = (nose.x - midEyeX) * vx + (nose.y - midEyeY) * vy
-        val mouthRelX = (mouth.x - midEyeX) * ux + (mouth.y - midEyeY) * uy
-        val mouthRelY = (mouth.x - midEyeX) * vx + (mouth.y - midEyeY) * vy
+        var noseRelY: Float? = null
+        if (nose != null) {
+            val nx = (nose.x - midEyeX) * ux + (nose.y - midEyeY) * uy
+            val ny = (nose.x - midEyeX) * vx + (nose.y - midEyeY) * vy
+            // Nose must lie below eye line & reasonably centered horizontally
+            if (ny < eyeDist * 0.10f || ny > eyeDist * 1.42f) return false
+            if (abs(nx) > eyeDist * 0.70f) return false
+            noseRelY = ny
+        }
 
-        // Nose must lie below eye line & reasonably centered horizontally
-        if (noseRelY < eyeDist * 0.10f || noseRelY > eyeDist * 1.42f) return false
-        if (abs(noseRelX) > eyeDist * 0.70f) return false
-
-        // Mouth must lie strictly below the nose & reasonably centered horizontally
-        if (mouthRelY <= noseRelY + eyeDist * 0.08f || mouthRelY > eyeDist * 2.45f) return false
-        if (abs(mouthRelX) > eyeDist * 0.74f) return false
+        if (mouth != null) {
+            val mx = (mouth.x - midEyeX) * ux + (mouth.y - midEyeY) * uy
+            val my = (mouth.x - midEyeX) * vx + (mouth.y - midEyeY) * vy
+            // Mouth must lie strictly below the nose (or clearly below the eyes when nose is occluded)
+            val minMouthY = if (noseRelY != null) noseRelY + eyeDist * 0.08f else eyeDist * 0.55f
+            if (my <= minMouthY || my > eyeDist * 2.45f) return false
+            if (abs(mx) > eyeDist * 0.74f) return false
+        }
 
         return true
     }
 
     /**
-     * Secondary geometry gate for candid 3/4 side-profile faces (`38°..52°` yaw) that failed the
+     * Secondary geometry gate for candid 3/4 side-profile faces (`38°..56°` yaw) that failed the
      * primary frontal gate. Faces passing ONLY this gate are treated as attach-only (`0` centroid
      * drift, never create new clusters, strict high-confidence match to established people only).
      */
@@ -475,16 +511,21 @@ object FaceClusteringEngine {
         mouth: Point2D?,
         minFacePx: Float = 46f
     ): Boolean {
-        val absYaw = abs(eulerY)
-        if (absYaw <= MAX_ABS_EULER_Y || absYaw > SIDE_PROFILE_MAX_EULER_Y) return false
-        if (abs(eulerX) > GROUP_MAX_ABS_EULER_X) return false
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
+        val relWidth = if (imageWidthPx > 0f) w / imageWidthPx else 0f
+        val isLargeForeground = relWidth >= FOREGROUND_FACE_REL_WIDTH && w >= 68f
+        val maxYaw = if (isLargeForeground) SIDE_PROFILE_FOREGROUND_MAX_EULER_Y else SIDE_PROFILE_MAX_EULER_Y
+        val absYaw = abs(eulerY)
+        if (absYaw <= MAX_ABS_EULER_Y || absYaw > maxYaw) return false
+        if (abs(eulerX) > GROUP_MAX_ABS_EULER_X) return false
         if (w < minFacePx || h < minFacePx) return false
-        if (imageWidthPx > 0f && (w / imageWidthPx) < MIN_RELATIVE_FACE_SIZE) return false
+        if (imageWidthPx > 0f && relWidth < MIN_RELATIVE_FACE_SIZE) return false
         val aspect = w / h.coerceAtLeast(1f)
         if (aspect !in 0.54f..1.52f) return false
-        if (eyeA == null || eyeB == null || nose == null || mouth == null) return false
+        if (eyeA == null || eyeB == null) return false
+        if (!isLargeForeground && (nose == null || mouth == null)) return false
+        if (nose == null && mouth == null) return false
 
         val (leftEye, rightEye) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
         val ex = rightEye.x - leftEye.x
@@ -493,8 +534,93 @@ object FaceClusteringEngine {
         // Foreshortened inter-ocular distance on 3/4 turn can be slightly narrower
         if (eyeDist < w * 0.14f || eyeDist > w * 0.68f) return false
         val midEyeY = (leftEye.y + rightEye.y) * 0.5f
-        if (nose.y <= midEyeY || mouth.y <= nose.y) return false
+        if (nose != null && nose.y <= midEyeY) return false
+        if (mouth != null && mouth.y <= (nose?.y ?: midEyeY)) return false
         return true
+    }
+
+    /**
+     * Rejects very low-resolution, blurry, out-of-focus, or barely noticeable background smudges
+     * before they can ever pollute People or tag random background ghosts.
+     *
+     * Sharp, well-defined faces in genuine group photos pass cleanly; unreadable blurred or
+     * washed-out low-res background faces are dropped outright.
+     */
+    fun isFaceTooBlurryOrLowRes(
+        faceWidthPx: Float,
+        faceHeightPx: Float,
+        imageWidthPx: Float,
+        sharpnessScore: Float,
+        contrastScore: Float,
+        isGroupPhoto: Boolean
+    ): Boolean {
+        val minSidePx = min(faceWidthPx, faceHeightPx)
+        val relWidth = if (imageWidthPx > 0f) faceWidthPx / imageWidthPx else 0f
+
+        // 1. Completely out-of-focus bokeh / unreadable blur smudge at any size
+        if (sharpnessScore > 0f && sharpnessScore < 6.5f) return true
+
+        // 2. Washed-out, shadowed, or barely visible ghost face with minimal tonal contrast
+        if (contrastScore > 0f && contrastScore < 13f && (relWidth < 0.085f || sharpnessScore < 12f)) {
+            return true
+        }
+
+        // 3. Low-resolution + soft/blurry background head
+        val smallPixelFloor = if (isGroupPhoto) 48f else 62f
+        val smallRelFloor = if (isGroupPhoto) 0.045f else 0.058f
+        if ((minSidePx < smallPixelFloor || relWidth < smallRelFloor) &&
+            sharpnessScore > 0f && sharpnessScore < 12.5f
+        ) {
+            return true
+        }
+
+        // 4. Tiny distant face requires genuinely crisp focus & strong contrast to survive
+        if ((relWidth in 0.001f..0.032f || minSidePx < 40f) &&
+            ((sharpnessScore > 0f && sharpnessScore < 16.5f) || (contrastScore > 0f && contrastScore < 20f))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Classifies detected faces in a photo into [FaceSalienceTier.PRIMARY_SUBJECT] vs
+     * [FaceSalienceTier.BACKGROUND_PASSERBY] so tiny/blurred tourists behind foreground subjects
+     * never spawn random stranger clusters, while every member of a genuine group photo stays primary.
+     */
+    fun classifyFaceSalience(faces: List<FaceSalienceInput>): Map<Int, FaceSalienceTier> {
+        if (faces.isEmpty()) return emptyMap()
+        val maxRelWidth = faces.maxOf { it.box.width }
+        var maxForegroundSharpness = 0f
+        for (f in faces) {
+            if (f.box.width >= maxRelWidth * 0.55f && f.sharpnessScore > maxForegroundSharpness) {
+                maxForegroundSharpness = f.sharpnessScore
+            }
+        }
+        val result = HashMap<Int, FaceSalienceTier>(faces.size * 2)
+        for (f in faces) {
+            val relW = f.box.width
+            val dwarfedByForeground = maxRelWidth >= 0.085f &&
+                relW < maxRelWidth * 0.40f &&
+                relW < 0.068f
+            val bokehBlurredBackground = maxForegroundSharpness >= 18f &&
+                relW < maxRelWidth * 0.65f &&
+                relW < 0.085f &&
+                f.sharpnessScore > 0f &&
+                f.sharpnessScore < maxForegroundSharpness * 0.42f
+            val nearOuterBorder = f.box.centerX < 0.08f || f.box.centerX > 0.92f ||
+                f.box.centerY < 0.08f || f.box.centerY > 0.92f
+            val tinyStrayInNonGroup = faces.size <= 2 &&
+                relW < 0.048f &&
+                ((f.sharpnessScore > 0f && f.sharpnessScore < 18f) || nearOuterBorder)
+
+            result[f.index] = if (dwarfedByForeground || bokehBlurredBackground || tinyStrayInNonGroup) {
+                FaceSalienceTier.BACKGROUND_PASSERBY
+            } else {
+                FaceSalienceTier.PRIMARY_SUBJECT
+            }
+        }
+        return result
     }
 
     /**
@@ -651,11 +777,12 @@ object FaceClusteringEngine {
         imageWidth: Int,
         imageHeight: Int,
         faceCountPass1: Int,
-        hasSmallFaces: Boolean
+        hasSmallFaces: Boolean,
+        includeCenterPortraitTile: Boolean = false
     ): List<TileRegion> {
         if (imageWidth < 360 || imageHeight < 360) return emptyList()
         val aspect = imageWidth.toFloat() / imageHeight.toFloat()
-        return when {
+        val baseTiles = when {
             aspect >= 1.75f -> {
                 // Wide group photo / panorama: 3 overlapping horizontal bands (48% width each)
                 val tileW = (imageWidth * 0.48f).roundToInt().coerceIn(240, imageWidth)
@@ -665,7 +792,7 @@ object FaceClusteringEngine {
                     TileRegion(0, 0, tileW, imageHeight),
                     TileRegion(midX, 0, tileW, imageHeight),
                     TileRegion(rightX, 0, tileW, imageHeight)
-                ).distinct()
+                )
             }
             faceCountPass1 >= 3 || hasSmallFaces -> {
                 // Crowded or distant group shot: 2×2 overlapping tiles (60% width × 60% height -> 20% overlap)
@@ -678,7 +805,7 @@ object FaceClusteringEngine {
                     TileRegion(rightX, 0, tileW, tileH),
                     TileRegion(0, bottomY, tileW, tileH),
                     TileRegion(rightX, bottomY, tileW, tileH)
-                ).distinct()
+                )
             }
             imageWidth >= imageHeight -> {
                 // Moderate landscape group: 2×1 overlapping horizontal halves (62% width -> 24% overlap)
@@ -687,7 +814,7 @@ object FaceClusteringEngine {
                 listOf(
                     TileRegion(0, 0, tileW, imageHeight),
                     TileRegion(rightX, 0, tileW, imageHeight)
-                ).distinct()
+                )
             }
             else -> {
                 // Moderate portrait group: 1×2 overlapping vertical halves (62% height -> 24% overlap)
@@ -696,9 +823,17 @@ object FaceClusteringEngine {
                 listOf(
                     TileRegion(0, 0, imageWidth, tileH),
                     TileRegion(0, bottomY, imageWidth, tileH)
-                ).distinct()
+                )
             }
         }
+        if (!includeCenterPortraitTile) return baseTiles.distinct()
+        // Upper-center portrait tile ensures a centered main foreground subject is NEVER bisected
+        // by 2×2 interior tile seams when Pass 1 only detected small background faces!
+        val cw = (imageWidth * 0.72f).roundToInt().coerceIn(240, imageWidth)
+        val ch = (imageHeight * 0.72f).roundToInt().coerceIn(240, imageHeight)
+        val cx = ((imageWidth - cw) * 0.5f).roundToInt().coerceAtLeast(0)
+        val cy = (imageHeight * 0.06f).roundToInt().coerceIn(0, (imageHeight - ch).coerceAtLeast(0))
+        return (baseTiles + TileRegion(cx, cy, cw, ch)).distinct()
     }
 
     /**
@@ -1437,7 +1572,8 @@ object FaceClusteringEngine {
         photoEpochMs: Long = 0L,
         requireAmbiguityMargin: Boolean = true,
         context: PhotoMatchContext = PhotoMatchContext(photoEpochMs = photoEpochMs),
-        isSideProfileOnly: Boolean = false
+        isSideProfileOnly: Boolean = false,
+        isBackgroundPasserby: Boolean = false
     ): MatchResult? {
         if (embedding.isEmpty() || candidates.isEmpty()) return null
         val effectiveContext = if (context.photoEpochMs <= 0L && photoEpochMs > 0L) {
@@ -1454,6 +1590,7 @@ object FaceClusteringEngine {
         for (candidate in candidates) {
             if (candidate.personId in forbiddenPersonIds) continue
             if (isSideProfileOnly && candidate.sampleCount < 2) continue
+            if (isBackgroundPasserby && !candidate.isNamed && candidate.sampleCount < 3) continue
             val eval = evaluateFaceAgainstCandidate(
                 embedding = embedding,
                 faceAgeBand = faceAgeBand,
@@ -1463,7 +1600,9 @@ object FaceClusteringEngine {
             )
             val passesSideProfile = !isSideProfileOnly ||
                 (eval.rawSim >= SIDE_PROFILE_MIN_RAW_SIM && eval.effectiveSim >= SIDE_PROFILE_MIN_EFF_SIM)
-            if (eval.eligible && passesSideProfile) {
+            val passesBackgroundPasserby = !isBackgroundPasserby ||
+                (eval.rawSim >= BACKGROUND_PASSERBY_MIN_RAW_SIM && eval.effectiveSim >= BACKGROUND_PASSERBY_MIN_EFF_SIM)
+            if (eval.eligible && passesSideProfile && passesBackgroundPasserby) {
                 if (eval.effectiveSim > bestEffSim) {
                     if (bestEffSim > runnerUpEffSim) runnerUpEffSim = bestEffSim
                     bestEffSim = eval.effectiveSim
@@ -1488,6 +1627,37 @@ object FaceClusteringEngine {
             }
         }
         return MatchResult(personId = winner.personId, similarity = bestEffSim)
+    }
+
+    /**
+     * Ranks candidate people/pets by highest cosine similarity against all stored multi-age
+     * prototypes + global centroid for interactive user face/pet relinking in Viewer.
+     */
+    fun rankCandidateClustersForFace(
+        embedding: FloatArray,
+        candidates: List<ClusterCandidate>,
+        forbiddenPersonIds: Set<String> = emptySet(),
+        limit: Int = 8
+    ): List<MatchResult> {
+        if (embedding.isEmpty() || candidates.isEmpty() || limit <= 0) return emptyList()
+        val scored = ArrayList<MatchResult>(candidates.size)
+        for (c in candidates) {
+            if (c.personId in forbiddenPersonIds) continue
+            var bestSim = if (c.centroid.size == embedding.size) {
+                cosineSimilarity(embedding, c.centroid)
+            } else -1f
+            for (p in c.prototypes) {
+                if (p.embedding.size == embedding.size) {
+                    val s = cosineSimilarity(embedding, p.embedding)
+                    if (s > bestSim) bestSim = s
+                }
+            }
+            if (bestSim > 0f) {
+                scored.add(MatchResult(personId = c.personId, similarity = bestSim.coerceIn(0f, 1f)))
+            }
+        }
+        scored.sortByDescending { it.similarity }
+        return if (scored.size <= limit) scored else scored.subList(0, limit)
     }
 
     /**
@@ -1529,7 +1699,8 @@ object FaceClusteringEngine {
                     photoEpochMs = face.photoEpochMs,
                     requireAmbiguityMargin = true,
                     context = face.context,
-                    isSideProfileOnly = face.isSideProfileOnly
+                    isSideProfileOnly = face.isSideProfileOnly,
+                    isBackgroundPasserby = face.isBackgroundPasserby
                 ) ?: continue
 
                 val prev = chosenMatch

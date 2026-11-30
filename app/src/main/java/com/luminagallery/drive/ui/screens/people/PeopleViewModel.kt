@@ -426,6 +426,8 @@ class PeopleViewModel(
             target.isNamed && !dragged.isNamed -> target to dragged
             dragged.isNamed && !target.isNamed -> dragged to target
             target.isNamed && dragged.isNamed -> target to dragged
+            !target.isYouth && dragged.isYouth -> target to dragged
+            !dragged.isYouth && target.isYouth -> dragged to target
             dragged.photoCount > target.photoCount -> dragged to target
             else -> target to dragged
         }
@@ -787,15 +789,38 @@ class PersonDetailViewModel(
 
     fun combineWithPersons(otherPersonIds: List<String>) {
         if (otherPersonIds.isEmpty()) return
+        val current = uiState.value.person
+        val selectedSummaries = uiState.value.otherPersons.filter { it.personId in otherPersonIds }
+        val isCrossAgeMerge = current != null && selectedSummaries.any { it.ageBand != current.ageBand }
         viewModelScope.launch {
-            smartRecognitionManager.mergePersons(
-                targetPersonId = personId,
-                sourcePersonIds = otherPersonIds
-            )
-            snackbarFlow.value = if (otherPersonIds.size == 1) {
-                "Combined 1 group into this person"
+            // If viewing an unnamed baby/child and combining with a single named adult, merge the
+            // child cluster INTO the named adult so the adult keeps their cover & name while
+            // preserving separate multi-age prototypes for both eras!
+            val singleNamedAdultTarget = if (current != null && current.isYouth && !current.isNamed && selectedSummaries.size == 1) {
+                selectedSummaries.first().takeIf { !it.isYouth && it.isNamed }
+            } else null
+
+            if (singleNamedAdultTarget != null) {
+                smartRecognitionManager.mergePersons(
+                    targetPersonId = singleNamedAdultTarget.personId,
+                    sourcePersonIds = listOf(personId),
+                    isUserInitiated = true
+                )
+                snackbarFlow.value = "Combined into ${singleNamedAdultTarget.displayTitle} · age templates kept"
+                mergedAwayFlow.value = true
             } else {
-                "Combined ${otherPersonIds.size} groups into this person"
+                smartRecognitionManager.mergePersons(
+                    targetPersonId = personId,
+                    sourcePersonIds = otherPersonIds,
+                    isUserInitiated = true
+                )
+                val kindLabel = if (current?.isPet == true) "pet" else "person"
+                val suffix = if (isCrossAgeMerge) " · age templates kept" else ""
+                snackbarFlow.value = if (otherPersonIds.size == 1) {
+                    "Combined 1 group into this $kindLabel$suffix"
+                } else {
+                    "Combined ${otherPersonIds.size} groups into this $kindLabel$suffix"
+                }
             }
         }
     }

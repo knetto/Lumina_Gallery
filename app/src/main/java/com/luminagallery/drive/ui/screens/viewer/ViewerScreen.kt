@@ -173,6 +173,7 @@ import com.luminagallery.drive.data.repository.ExtractedPhotoText
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.MotionPhotoInfo
 import com.luminagallery.drive.data.repository.WallpaperTarget
+import com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
 import com.luminagallery.drive.ui.components.FormatUtils
@@ -189,6 +190,7 @@ import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.ui.components.topViewerScrim
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -457,9 +459,42 @@ fun ViewerScreen(
     val isMediaDragged by remember(dismissDrag) {
         derivedStateOf { dismissDrag.offsetPx > 1f || abs(dismissDrag.offsetX) > 1f }
     }
-    val showChromeNow = chromeVisible && !isMediaDragged && !isRectMorphing
+    var showFaceOverlay by remember(currentItem.id) { mutableStateOf(false) }
+    var isRescanningOverlayPhoto by remember(currentItem.id) { mutableStateOf(false) }
+    var scanningOverlayFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
+    var scanningOverlayTapNorm by remember(currentItem.id) { mutableStateOf<Offset?>(null) }
+    var activeTargetedFaceScan by remember(currentItem.id) { mutableStateOf<TargetedFaceScanResult?>(null) }
+
+    val overlayDetectedFaces by remember(currentItem.id, showFaceOverlay) {
+        if (showFaceOverlay && !currentItem.isVideo) {
+            appContainer.smartRecognitionManager.observeFacesForPhoto(currentItem.id)
+        } else {
+            flowOf(emptyList())
+        }
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val allPersonsForOverlay by appContainer.smartRecognitionManager.allPersonsFlow
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val overlayFaceItems = remember(overlayDetectedFaces, allPersonsForOverlay) {
+        val byId = allPersonsForOverlay.associateBy { it.personId }
+        buildOverlayFaceItems(overlayDetectedFaces, byId)
+    }
+
+    LaunchedEffect(showFaceOverlay, currentItem.id) {
+        if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
+        val alreadyIndexed = appContainer.smartRecognitionManager.getCachedSmartIndexMap()[currentItem.id] != null
+        if (!alreadyIndexed) {
+            isRescanningOverlayPhoto = true
+            try {
+                appContainer.smartRecognitionManager.analyzePhotoOnDemand(currentItem)
+            } finally {
+                isRescanningOverlayPhoto = false
+            }
+        }
+    }
+
+    val showChromeNow = chromeVisible && !isMediaDragged && !isRectMorphing && !showFaceOverlay
     val isViewerClosing = animatedVisibilityScope.transition.targetState == EnterExitState.PostExit
-    val allowVerticalGestures by rememberUpdatedState(!isRectMorphing && !isViewerClosing)
+    val allowVerticalGestures by rememberUpdatedState(!isRectMorphing && !isViewerClosing && !showFaceOverlay)
     val allowSwipeDismiss by rememberUpdatedState(prefs.swipeDownToDismiss && !isViewerClosing)
     val latestOnDismiss by rememberUpdatedState(onDismiss)
     val latestIsViewerClosing by rememberUpdatedState(isViewerClosing)
@@ -491,7 +526,7 @@ fun ViewerScreen(
     // Hiding the controls during a drag must leave the media's layout and scale pivot in place.
     val bottomDockClearance by animateDpAsState(
         targetValue = when {
-            !chromeVisible || currentItem.isVideo -> 0.dp
+            !chromeVisible || currentItem.isVideo || showFaceOverlay -> 0.dp
             showFilmstrip -> 118.dp
             else -> 60.dp
         },
@@ -576,7 +611,7 @@ fun ViewerScreen(
             HorizontalPager(
                 state = pagerState,
                 key = { index -> items.getOrNull(index)?.id ?: "page_$index" },
-                userScrollEnabled = !isCurrentPageZoomed && !isMediaDragged,
+                userScrollEnabled = !isCurrentPageZoomed && !isMediaDragged && !showFaceOverlay,
                 beyondViewportPageCount = 1,
                 modifier = Modifier
                     .fillMaxSize()
@@ -638,6 +673,13 @@ fun ViewerScreen(
                             if (isActivePage) isPlayingMotionPhoto = playing
                         },
                         onTap = { chromeVisible = !chromeVisible },
+                        onLongPressInspectFaces = {
+                            if (isActivePage && !pageItem.isRaw) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                isPlayingMotionPhoto = false
+                                showFaceOverlay = true
+                            }
+                        },
                         onZoomStateChanged = { zoomed ->
                             if (isActivePage) isCurrentPageZoomed = zoomed
                         },
@@ -646,6 +688,89 @@ fun ViewerScreen(
                         }
                     )
                 }
+            }
+
+            AnimatedVisibility(
+                visible = showFaceOverlay && !currentItem.isVideo,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(150))
+            ) {
+                ViewerFaceHighlightOverlay(
+                    faces = overlayFaceItems,
+                    imageRect = fittedRect,
+                    viewportWidthPx = viewportWidth,
+                    viewportHeightPx = viewportHeight,
+                    isRescanningPhoto = isRescanningOverlayPhoto,
+                    scanningFaceId = scanningOverlayFaceId,
+                    scanningTapNorm = scanningOverlayTapNorm,
+                    hasMotionPhoto = currentMotionInfo != null,
+                    onPlayMotionPhoto = { isPlayingMotionPhoto = true },
+                    onRescanWholePhoto = {
+                        val targetItem = currentItem
+                        coroutineScope.launch {
+                            isRescanningOverlayPhoto = true
+                            try {
+                                val count = appContainer.smartRecognitionManager.rescanPhotoDeep(targetItem)
+                                if (latestVisibleItem.id == targetItem.id) {
+                                    viewModel.showMessage(
+                                        if (count > 0) "Rescanned · $count detected" else "Rescanned · Tap any face to scan manually"
+                                    )
+                                }
+                            } finally {
+                                isRescanningOverlayPhoto = false
+                            }
+                        }
+                    },
+                    onTapExistingFace = { tappedFace ->
+                        val targetItem = currentItem
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coroutineScope.launch {
+                            scanningOverlayFaceId = tappedFace.faceId
+                            try {
+                                val result = appContainer.smartRecognitionManager.rescanFaceOrPetRegion(
+                                    item = targetItem,
+                                    existingFaceId = tappedFace.faceId
+                                )
+                                if (latestVisibleItem.id == targetItem.id) {
+                                    if (result != null) {
+                                        activeTargetedFaceScan = result
+                                    } else {
+                                        viewModel.showMessage("Could not inspect this face")
+                                    }
+                                }
+                            } finally {
+                                scanningOverlayFaceId = null
+                            }
+                        }
+                    },
+                    onTapMissedFace = { normX, normY ->
+                        val targetItem = currentItem
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coroutineScope.launch {
+                            scanningOverlayTapNorm = Offset(normX, normY)
+                            try {
+                                val result = appContainer.smartRecognitionManager.rescanFaceOrPetRegion(
+                                    item = targetItem,
+                                    tapNormX = normX,
+                                    tapNormY = normY
+                                )
+                                if (latestVisibleItem.id == targetItem.id) {
+                                    if (result != null) {
+                                        activeTargetedFaceScan = result
+                                    } else {
+                                        viewModel.showMessage("Could not decode photo for face scan")
+                                    }
+                                }
+                            } finally {
+                                scanningOverlayTapNorm = null
+                            }
+                        }
+                    },
+                    onDismiss = {
+                        showFaceOverlay = false
+                        activeTargetedFaceScan = null
+                    }
+                )
             }
         }
 
@@ -1210,6 +1335,59 @@ fun ViewerScreen(
                     searchFn(tag)
                 }
             }
+        )
+    }
+
+    activeTargetedFaceScan?.let { scanResult ->
+        val targetItem = currentItem
+        FaceRescanLinkBottomSheet(
+            scanResult = scanResult,
+            allPersons = allPersonsForOverlay,
+            onLinkToExistingPerson = { destPersonId ->
+                activeTargetedFaceScan = null
+                coroutineScope.launch {
+                    val linkedId = appContainer.smartRecognitionManager.linkScannedFaceToPerson(
+                        item = targetItem,
+                        scanResult = scanResult,
+                        targetPersonId = destPersonId
+                    )
+                    if (linkedId != null) {
+                        val destName = allPersonsForOverlay.firstOrNull { it.personId == linkedId }
+                            ?.name?.takeIf { it.isNotBlank() } ?: "person"
+                        viewModel.showMessage("Linked face to $destName")
+                    }
+                }
+            },
+            onCreateAndLinkPerson = { newName, kind ->
+                activeTargetedFaceScan = null
+                coroutineScope.launch {
+                    val linkedId = appContainer.smartRecognitionManager.linkScannedFaceToPerson(
+                        item = targetItem,
+                        scanResult = scanResult,
+                        targetPersonId = null,
+                        newName = newName,
+                        newEntityKind = kind
+                    )
+                    if (linkedId != null) {
+                        viewModel.showMessage("Linked face to $newName")
+                    }
+                }
+            },
+            onOpenPersonAlbum = onOpenPerson?.let { openFn ->
+                { pid ->
+                    activeTargetedFaceScan = null
+                    showFaceOverlay = false
+                    openFn(pid)
+                }
+            },
+            onRemoveDetection = { faceIdToRemove ->
+                activeTargetedFaceScan = null
+                coroutineScope.launch {
+                    appContainer.smartRecognitionManager.excludeSingleFaceDetection(faceIdToRemove)
+                    viewModel.showMessage("Removed face detection")
+                }
+            },
+            onDismiss = { activeTargetedFaceScan = null }
         )
     }
 
@@ -1827,6 +2005,7 @@ private fun ZoomablePhotoPage(
     isPlayingMotion: Boolean = false,
     onMotionPlayStateChanged: (Boolean) -> Unit = {},
     onTap: () -> Unit,
+    onLongPressInspectFaces: () -> Unit = {},
     onZoomStateChanged: (Boolean) -> Unit,
     onImageAspectResolved: (Float) -> Unit = {},
     modifier: Modifier = Modifier
@@ -1968,7 +2147,7 @@ private fun ZoomablePhotoPage(
         }
     }
 
-    val latestMotionInfo by rememberUpdatedState(motionPhotoInfo)
+    val latestOnLongPressInspectFaces by rememberUpdatedState(onLongPressInspectFaces)
 
     // Clamp pan strictly to the actual fitted image bounds (never allowing panning into black letterbox voids)
     fun clampOffset(x: Float, y: Float, scale: Float): Offset {
@@ -1990,8 +2169,8 @@ private fun ZoomablePhotoPage(
                 detectTapGestures(
                     onTap = { onTap() },
                     onLongPress = {
-                        if (latestMotionInfo != null && scaleAnim.value <= 1.05f) {
-                            onMotionPlayStateChanged(true)
+                        if (scaleAnim.value <= 1.05f) {
+                            latestOnLongPressInspectFaces()
                         }
                     },
                     onDoubleTap = { tapOffset ->

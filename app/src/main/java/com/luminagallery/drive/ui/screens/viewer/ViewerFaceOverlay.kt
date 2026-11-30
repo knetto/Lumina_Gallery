@@ -1,0 +1,1141 @@
+package com.luminagallery.drive.ui.screens.viewer
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.MotionPhotosOn
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Pets
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import com.luminagallery.drive.LocalGalleryImageLoader
+import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.repository.ai.InteractiveFaceCandidateMatch
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult
+import com.luminagallery.drive.ui.components.OneUiMotion
+import java.io.File
+import kotlin.math.roundToInt
+
+@Immutable
+data class OverlayFaceItem(
+    val faceId: String,
+    val personId: String?,
+    val displayName: String,
+    val isNamed: Boolean,
+    val isPet: Boolean,
+    val entityKind: String,
+    val cropPath: String?,
+    val normalizedBox: PersonMemoryEngine.FaceBox
+) {
+    /** Full-frame manual tags (from EXIF sheet) render as bottom chips instead of giant boxes. */
+    val isFullFrameManualTag: Boolean
+        get() = normalizedBox.width >= 0.85f && normalizedBox.height >= 0.85f
+}
+
+/**
+ * Pure-Kotlin coordinate mapping, hit-testing, and safe label positioning math for the
+ * interactive Viewer Face & Pet highlight overlay (100% JVM unit-testable).
+ */
+internal object FaceOverlayGeometry {
+
+    fun mapNormalizedBoxToScreen(
+        box: PersonMemoryEngine.FaceBox,
+        imageRect: Rect
+    ): Rect {
+        val left = imageRect.left + box.left.coerceIn(0f, 1f) * imageRect.width
+        val top = imageRect.top + box.top.coerceIn(0f, 1f) * imageRect.height
+        val right = imageRect.left + box.right.coerceIn(0f, 1f) * imageRect.width
+        val bottom = imageRect.top + box.bottom.coerceIn(0f, 1f) * imageRect.height
+        return Rect(
+            left = minOf(left, right),
+            top = minOf(top, bottom),
+            right = maxOf(left, right),
+            bottom = maxOf(top, bottom)
+        )
+    }
+
+    /**
+     * Converts a screen tap inside [imageRect] to normalized `[0..1]` photo coordinates,
+     * returning `null` if the user tapped outside the photo (e.g. in black letterbox bars).
+     */
+    fun mapScreenTapToNormalized(
+        tap: Offset,
+        imageRect: Rect
+    ): Offset? {
+        if (imageRect.width <= 1f || imageRect.height <= 1f) return null
+        if (tap.x < imageRect.left || tap.x > imageRect.right ||
+            tap.y < imageRect.top || tap.y > imageRect.bottom
+        ) {
+            return null
+        }
+        return Offset(
+            x = ((tap.x - imageRect.left) / imageRect.width).coerceIn(0f, 1f),
+            y = ((tap.y - imageRect.top) / imageRect.height).coerceIn(0f, 1f)
+        )
+    }
+
+    /**
+     * Hit-tests localized face/pet boxes with generous [touchPaddingPx], preferring the smallest
+     * matching box so tightly packed group-photo faces or a person inside a pet frame hit accurately.
+     */
+    fun hitTestFaceBox(
+        tap: Offset,
+        items: List<OverlayFaceItem>,
+        imageRect: Rect,
+        touchPaddingPx: Float
+    ): OverlayFaceItem? {
+        var best: OverlayFaceItem? = null
+        var bestArea = Float.MAX_VALUE
+        for (item in items) {
+            if (item.isFullFrameManualTag) continue
+            val r = mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+            if (tap.x >= r.left - touchPaddingPx &&
+                tap.x <= r.right + touchPaddingPx &&
+                tap.y >= r.top - touchPaddingPx &&
+                tap.y <= r.bottom + touchPaddingPx
+            ) {
+                val area = (r.width * r.height).coerceAtLeast(1f)
+                if (area < bestArea) {
+                    bestArea = area
+                    best = item
+                }
+            }
+        }
+        return best
+    }
+
+    /**
+     * Computes the top-left screen anchor for a floating frosted name pill directly beneath
+     * [faceRect] (or flipped cleanly above if near the bottom safe zone), clamped within the viewport.
+     */
+    fun computeNamePillAnchor(
+        faceRect: Rect,
+        pillWidthPx: Float,
+        pillHeightPx: Float,
+        viewportWidth: Float,
+        viewportHeight: Float,
+        gapPx: Float,
+        topSafePx: Float,
+        bottomSafePx: Float,
+        sideMarginPx: Float = 16f
+    ): Offset {
+        val maxX = (viewportWidth - pillWidthPx - sideMarginPx).coerceAtLeast(sideMarginPx)
+        val x = (faceRect.center.x - pillWidthPx * 0.5f).coerceIn(sideMarginPx, maxX)
+        val preferredBelowY = faceRect.bottom + gapPx
+        val maxAllowedY = (viewportHeight - bottomSafePx - pillHeightPx).coerceAtLeast(topSafePx)
+        val y = if (preferredBelowY <= maxAllowedY) {
+            preferredBelowY
+        } else {
+            (faceRect.top - gapPx - pillHeightPx).coerceIn(topSafePx, maxAllowedY)
+        }
+        return Offset(x, y)
+    }
+}
+
+internal fun buildOverlayFaceItems(
+    faces: List<DetectedFaceEntity>,
+    personsById: Map<String, PersonClusterEntity>
+): List<OverlayFaceItem> = faces
+    .filterNot { it.isExcludedByUser }
+    .map { face ->
+        val person = face.personId?.let { personsById[it] }
+        val kind = person?.entityKind ?: PersonClusterEntity.KIND_HUMAN
+        val isPet = kind != PersonClusterEntity.KIND_HUMAN
+        val rawName = person?.name?.trim().orEmpty()
+        val displayName = rawName.ifBlank {
+            if (isPet) PetRecognitionEngine.PetSpecies.labelForEntityKind(kind) else "Unnamed"
+        }
+        OverlayFaceItem(
+            faceId = face.faceId,
+            personId = face.personId,
+            displayName = displayName,
+            isNamed = rawName.isNotEmpty(),
+            isPet = isPet,
+            entityKind = kind,
+            cropPath = face.cropPath ?: person?.coverCropPath,
+            normalizedBox = PersonMemoryEngine.FaceBox(
+                left = face.bboxLeft,
+                top = face.bboxTop,
+                right = face.bboxRight,
+                bottom = face.bboxBottom
+            )
+        )
+    }
+
+@Composable
+internal fun ViewerFaceHighlightOverlay(
+    faces: List<OverlayFaceItem>,
+    imageRect: Rect,
+    viewportWidthPx: Float,
+    viewportHeightPx: Float,
+    isRescanningPhoto: Boolean,
+    scanningFaceId: String?,
+    scanningTapNorm: Offset?,
+    hasMotionPhoto: Boolean,
+    onPlayMotionPhoto: () -> Unit,
+    onRescanWholePhoto: () -> Unit,
+    onTapExistingFace: (OverlayFaceItem) -> Unit,
+    onTapMissedFace: (normX: Float, normY: Float) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    BackHandler(enabled = true) { onDismiss() }
+
+    val density = LocalDensity.current
+    val imageLoader = LocalGalleryImageLoader.current
+    val popAnim = remember { Animatable(0.90f) }
+    LaunchedEffect(Unit) {
+        popAnim.animateTo(1f, OneUiMotion.fluidSpring())
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "faceOverlayPulse")
+    val pulsePhase by pulseTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(720, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "facePulseAlpha"
+    )
+
+    val localizedFaces = remember(faces) { faces.filterNot { it.isFullFrameManualTag } }
+    val manualTagFaces = remember(faces) { faces.filter { it.isFullFrameManualTag } }
+    val touchPaddingPx = with(density) { 18.dp.toPx() }
+    val gapPx = with(density) { 8.dp.toPx() }
+    val topSafePx = with(density) { 88.dp.toPx() }
+    val bottomSafePx = with(density) { 112.dp.toPx() }
+    val estPillHeightPx = with(density) { 32.dp.toPx() }
+    val accentPrimary = MaterialTheme.colorScheme.primary
+    val petAccent = Color(0xFFFFCA6B)
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.26f))
+            .pointerInput(localizedFaces, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm) {
+                detectTapGestures { tapOffset ->
+                    if (isRescanningPhoto || scanningFaceId != null || scanningTapNorm != null) {
+                        return@detectTapGestures
+                    }
+                    val hit = FaceOverlayGeometry.hitTestFaceBox(
+                        tap = tapOffset,
+                        items = localizedFaces,
+                        imageRect = imageRect,
+                        touchPaddingPx = touchPaddingPx
+                    )
+                    if (hit != null) {
+                        onTapExistingFace(hit)
+                    } else {
+                        val norm = FaceOverlayGeometry.mapScreenTapToNormalized(tapOffset, imageRect)
+                        if (norm != null) {
+                            onTapMissedFace(norm.x, norm.y)
+                        } else {
+                            onDismiss()
+                        }
+                    }
+                }
+            }
+    ) {
+        // 1. Crisp HyperOS Corner-Bracket Face & Pet Highlights + Scanning Reticle
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val s = popAnim.value
+                    scaleX = s
+                    scaleY = s
+                }
+        ) {
+            val strokePx = 2.6.dp.toPx()
+            val cornerRadPx = 12.dp.toPx()
+
+            for (item in localizedFaces) {
+                val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+                if (r.width < 4f || r.height < 4f) continue
+                val isScanningThis = scanningFaceId == item.faceId
+                val baseColor = when {
+                    isScanningThis -> accentPrimary
+                    item.isPet -> petAccent
+                    else -> Color.White
+                }
+                val activeAlpha = if (isScanningThis) pulsePhase else 0.94f
+
+                // Soft frosted highlight wash inside frame
+                drawRoundRect(
+                    color = baseColor.copy(alpha = if (isScanningThis) 0.20f * pulsePhase else 0.08f),
+                    topLeft = Offset(r.left, r.top),
+                    size = Size(r.width, r.height),
+                    cornerRadius = CornerRadius(cornerRadPx, cornerRadPx)
+                )
+                // Subtle full outline
+                drawRoundRect(
+                    color = baseColor.copy(alpha = activeAlpha * 0.35f),
+                    topLeft = Offset(r.left, r.top),
+                    size = Size(r.width, r.height),
+                    cornerRadius = CornerRadius(cornerRadPx, cornerRadPx),
+                    style = Stroke(width = 1.dp.toPx())
+                )
+
+                // Prominent luminous rounded corner brackets (HyperOS / Apple Photos visual language)
+                val arm = (minOf(r.width, r.height) * 0.26f).coerceIn(10.dp.toPx(), 24.dp.toPx())
+                val cr = minOf(cornerRadPx, arm * 0.72f)
+                val bracketStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+                val bracketColor = baseColor.copy(alpha = activeAlpha)
+
+                // Top-left
+                drawPath(
+                    Path().apply {
+                        moveTo(r.left, r.top + arm)
+                        lineTo(r.left, r.top + cr)
+                        quadraticTo(r.left, r.top, r.left + cr, r.top)
+                        lineTo(r.left + arm, r.top)
+                    },
+                    color = bracketColor,
+                    style = bracketStroke
+                )
+                // Top-right
+                drawPath(
+                    Path().apply {
+                        moveTo(r.right - arm, r.top)
+                        lineTo(r.right - cr, r.top)
+                        quadraticTo(r.right, r.top, r.right, r.top + cr)
+                        lineTo(r.right, r.top + arm)
+                    },
+                    color = bracketColor,
+                    style = bracketStroke
+                )
+                // Bottom-left
+                drawPath(
+                    Path().apply {
+                        moveTo(r.left, r.bottom - arm)
+                        lineTo(r.left, r.bottom - cr)
+                        quadraticTo(r.left, r.bottom, r.left + cr, r.bottom)
+                        lineTo(r.left + arm, r.bottom)
+                    },
+                    color = bracketColor,
+                    style = bracketStroke
+                )
+                // Bottom-right
+                drawPath(
+                    Path().apply {
+                        moveTo(r.right - arm, r.bottom)
+                        lineTo(r.right - cr, r.bottom)
+                        quadraticTo(r.right, r.bottom, r.right, r.bottom - cr)
+                        lineTo(r.right, r.bottom - arm)
+                    },
+                    color = bracketColor,
+                    style = bracketStroke
+                )
+            }
+
+            // Animated pulsing reticle when user taps an undetected/missed face
+            if (scanningTapNorm != null) {
+                val cx = imageRect.left + scanningTapNorm.x * imageRect.width
+                val cy = imageRect.top + scanningTapNorm.y * imageRect.height
+                val radius = (30.dp.toPx() + 8.dp.toPx() * pulsePhase)
+                drawCircle(
+                    color = accentPrimary.copy(alpha = 0.22f * pulsePhase),
+                    radius = radius,
+                    center = Offset(cx, cy)
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.92f),
+                    radius = radius * 0.78f,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 2.4.dp.toPx())
+                )
+            }
+        }
+
+        // 2. Floating Frosted Name Pills anchored cleanly to each detected face / pet
+        for (item in localizedFaces) {
+            val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+            if (r.width < 4f || r.height < 4f) continue
+            val isScanningThis = scanningFaceId == item.faceId
+            val estPillWidthPx = with(density) {
+                (item.displayName.length.coerceIn(5, 16) * 8.2f + 46f).dp.toPx()
+            }
+            val anchor = FaceOverlayGeometry.computeNamePillAnchor(
+                faceRect = r,
+                pillWidthPx = estPillWidthPx,
+                pillHeightPx = estPillHeightPx,
+                viewportWidth = viewportWidthPx,
+                viewportHeight = viewportHeightPx,
+                gapPx = gapPx,
+                topSafePx = topSafePx,
+                bottomSafePx = bottomSafePx
+            )
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (isScanningThis) {
+                    accentPrimary.copy(alpha = 0.92f)
+                } else {
+                    Color(0xD916181D)
+                },
+                modifier = Modifier
+                    .offset { IntOffset(anchor.x.roundToInt(), anchor.y.roundToInt()) }
+                    .widthIn(max = 168.dp)
+                    .border(
+                        width = 0.9.dp,
+                        color = if (item.isPet) petAccent.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.34f),
+                        shape = RoundedCornerShape(50)
+                    )
+                    .clip(RoundedCornerShape(50))
+                    .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                        onTapExistingFace(item)
+                    }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (isScanningThis) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = Color.White
+                        )
+                    } else if (item.isPet) {
+                        Icon(
+                            imageVector = Icons.Rounded.Pets,
+                            contentDescription = null,
+                            tint = petAccent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    } else if (!item.cropPath.isNullOrBlank()) {
+                        AsyncImage(
+                            model = File(item.cropPath),
+                            imageLoader = imageLoader,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Person,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Text(
+                        text = if (isScanningThis) "Scanning…" else item.displayName,
+                        color = if (item.isNamed || isScanningThis) Color.White else Color.White.copy(alpha = 0.86f),
+                        fontSize = 12.sp,
+                        fontWeight = if (item.isNamed) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // 3. Sleek Floating Top Control Bar
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = Color(0xCC14161B),
+                modifier = Modifier.border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    if (isRescanningPhoto || scanningTapNorm != null || scanningFaceId != null) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Face,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    val countLabel = when {
+                        isRescanningPhoto -> "Rescanning photo…"
+                        scanningTapNorm != null -> "Scanning face…"
+                        scanningFaceId != null -> "Rescanning face…"
+                        faces.isEmpty() -> "No faces yet"
+                        faces.size == 1 -> "1 detected"
+                        else -> "${faces.size} detected"
+                    }
+                    Text(
+                        text = countLabel,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (hasMotionPhoto) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xCC14161B),
+                        modifier = Modifier
+                            .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                onDismiss()
+                                onPlayMotionPhoto()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MotionPhotosOn,
+                                contentDescription = "Play Motion Photo",
+                                tint = Color.White,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text("Motion", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0xCC14161B),
+                    modifier = Modifier
+                        .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                            onRescanWholePhoto()
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Rescan photo",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text("Rescan", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color.White.copy(alpha = 0.92f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onDismiss() }
+                ) {
+                    Text(
+                        text = "Done",
+                        color = Color(0xFF111317),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
+
+        // 4. Floating Bottom Hint & Manual Tag Chips
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (manualTagFaces.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (tag in manualTagFaces) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xD916181D),
+                            modifier = Modifier
+                                .border(0.8.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onTapExistingFace(tag) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (tag.isPet) Icons.Rounded.Pets else Icons.Rounded.Person,
+                                    contentDescription = null,
+                                    tint = if (tag.isPet) petAccent else Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = tag.displayName,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = Color(0xBF121418),
+                modifier = Modifier.border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+            ) {
+                Text(
+                    text = "Tap a highlighted face to rescan & link · Tap any missed face to scan it",
+                    color = Color.White.copy(alpha = 0.88f),
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun FaceRescanLinkBottomSheet(
+    scanResult: TargetedFaceScanResult,
+    allPersons: List<PersonClusterEntity>,
+    onLinkToExistingPerson: (personId: String) -> Unit,
+    onCreateAndLinkPerson: (name: String, entityKind: String) -> Unit,
+    onOpenPersonAlbum: ((personId: String) -> Unit)?,
+    onRemoveDetection: ((faceId: String) -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    val imageLoader = LocalGalleryImageLoader.current
+    var searchText by remember(scanResult.existingFaceId, scanResult.box) { mutableStateOf("") }
+    var selectedNewKind by remember(scanResult.entityKind) { mutableStateOf(scanResult.entityKind) }
+
+    val currentPerson = remember(scanResult.currentPersonId, allPersons) {
+        scanResult.currentPersonId?.let { cid -> allPersons.firstOrNull { it.personId == cid } }
+    }
+    val topAiMatches = remember(scanResult.rankedMatches) {
+        scanResult.rankedMatches.filter { it.similarity >= 0.36f }.take(6)
+    }
+    val topMatchIds = remember(topAiMatches) { topAiMatches.mapTo(HashSet()) { it.personId } }
+
+    val filteredOthers = remember(allPersons, searchText, topMatchIds, scanResult.entityKind) {
+        val q = searchText.trim().lowercase()
+        allPersons
+            .filterNot { it.isHidden }
+            .filter { p ->
+                if (q.isNotEmpty()) {
+                    p.name.lowercase().contains(q) ||
+                        (p.isPet && PetRecognitionEngine.PetSpecies.labelForEntityKind(p.entityKind).lowercase().contains(q))
+                } else {
+                    p.personId !in topMatchIds
+                }
+            }
+            .sortedWith(
+                compareBy<PersonClusterEntity> { if (it.isPet == scanResult.isPet) 0 else 1 }
+                    .thenByDescending { it.isFavorite }
+                    .thenBy { if (it.name.isNotBlank()) 0 else 1 }
+                    .thenByDescending { it.sampleCount }
+                    .thenBy { it.name.lowercase() }
+            )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Header with freshly rescanned crop preview + quick actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(62.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.75f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (!scanResult.cropPath.isNullOrBlank()) {
+                        AsyncImage(
+                            model = File(scanResult.cropPath),
+                            imageLoader = imageLoader,
+                            contentDescription = "Detected face",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (scanResult.isPet) Icons.Rounded.Pets else Icons.Rounded.Face,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = if (currentPerson != null) {
+                            currentPerson.name.ifBlank {
+                                if (currentPerson.isPet) {
+                                    PetRecognitionEngine.PetSpecies.labelForEntityKind(currentPerson.entityKind)
+                                } else {
+                                    "Unnamed person"
+                                }
+                            }
+                        } else if (scanResult.isPet) {
+                            "Link detected pet"
+                        } else {
+                            "Link detected face"
+                        },
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = scanResult.statusLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2
+                    )
+                }
+
+                if (currentPerson != null && onOpenPersonAlbum != null) {
+                    TextButton(
+                        onClick = { onOpenPersonAlbum(currentPerson.personId) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = "Open album",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Album", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            // Search / Create input
+            OutlinedTextField(
+                value = searchText,
+                onValueChange = { searchText = it },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                leadingIcon = {
+                    Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                trailingIcon = if (searchText.isNotEmpty()) {
+                    {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Clear",
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { searchText = "" }
+                        )
+                    }
+                } else null,
+                placeholder = { Text("Search people/pets or type new name…") },
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            // Create brand-new person/pet directly from typed name
+            val trimmed = searchText.trim()
+            if (trimmed.isNotEmpty()) {
+                val kindOptions = listOf(
+                    PersonClusterEntity.KIND_HUMAN to "Person",
+                    PersonClusterEntity.KIND_PET_DOG to "Dog",
+                    PersonClusterEntity.KIND_PET_CAT to "Cat",
+                    PersonClusterEntity.KIND_PET_RABBIT to "Rabbit",
+                    PersonClusterEntity.KIND_PET_SMALL to "Small pet",
+                    PersonClusterEntity.KIND_PET_BIRD to "Bird"
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for ((kindKey, kindLabel) in kindOptions) {
+                            FilterChip(
+                                selected = selectedNewKind == kindKey,
+                                onClick = { selectedNewKind = kindKey },
+                                label = { Text(kindLabel, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onCreateAndLinkPerson(trimmed, selectedNewKind) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "Create & link \"$trimmed\"",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Ranked AI Matches + All People/Pets List
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (trimmed.isEmpty() && topAiMatches.isNotEmpty()) {
+                    item(key = "header_ai_matches") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "Best AI matches",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    items(topAiMatches, key = { "ai_${it.personId}" }) { match ->
+                        CandidatePersonLinkRow(
+                            title = match.displayTitle,
+                            subtitle = if (match.isPet) {
+                                "${PetRecognitionEngine.PetSpecies.labelForEntityKind(match.entityKind)} · ${match.photoCount} photos"
+                            } else {
+                                "${match.photoCount} photos"
+                            },
+                            cropPath = match.coverCropPath,
+                            isPet = match.isPet,
+                            isCurrent = match.personId == scanResult.currentPersonId,
+                            similarity = match.similarity,
+                            onClick = { onLinkToExistingPerson(match.personId) }
+                        )
+                    }
+                    if (filteredOthers.isNotEmpty()) {
+                        item(key = "header_all_others") {
+                            Text(
+                                text = "All people & pets",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                items(filteredOthers, key = { "all_${it.personId}" }) { person ->
+                    CandidatePersonLinkRow(
+                        title = person.name.ifBlank {
+                            if (person.isPet) {
+                                PetRecognitionEngine.PetSpecies.labelForEntityKind(person.entityKind)
+                            } else {
+                                "Unnamed"
+                            }
+                        },
+                        subtitle = if (person.isPet) {
+                            "${PetRecognitionEngine.PetSpecies.labelForEntityKind(person.entityKind)} · ${person.sampleCount} photos"
+                        } else {
+                            "${person.sampleCount} photos"
+                        },
+                        cropPath = person.coverCropPath,
+                        isPet = person.isPet,
+                        isCurrent = person.personId == scanResult.currentPersonId,
+                        similarity = null,
+                        onClick = { onLinkToExistingPerson(person.personId) }
+                    )
+                }
+            }
+
+            // Optional "Remove false detection" footer for existing boxes
+            val existingId = scanResult.existingFaceId
+            if (existingId != null && onRemoveDetection != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = { onRemoveDetection(existingId) }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Remove this detection",
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CandidatePersonLinkRow(
+    title: String,
+    subtitle: String,
+    cropPath: String?,
+    isPet: Boolean,
+    isCurrent: Boolean,
+    similarity: Float?,
+    onClick: () -> Unit
+) {
+    val imageLoader = LocalGalleryImageLoader.current
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (isCurrent) {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.62f)
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!cropPath.isNullOrBlank()) {
+                    AsyncImage(
+                        model = File(cropPath),
+                        imageLoader = imageLoader,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isPet) Icons.Rounded.Pets else Icons.Rounded.Person,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+
+            if (isCurrent) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Linked",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            } else if (similarity != null && similarity > 0.35f) {
+                val pct = (similarity * 100f).roundToInt().coerceIn(36, 99)
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (pct >= 62) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    }
+                ) {
+                    Text(
+                        text = "$pct%",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (pct >= 62) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+    }
+}

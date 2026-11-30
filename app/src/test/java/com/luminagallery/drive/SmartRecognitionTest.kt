@@ -1974,4 +1974,196 @@ class SmartRecognitionTest {
         assertEquals(4, longClipFrames.size)
         assertTrue(longClipFrames.first() < longClipFrames.last())
     }
+
+    @Test
+    fun foregroundSalience_filtersTinyAndBlurredBackgroundStrangersWhilePreservingGroupPhotos() {
+        // 1. Portrait with main foreground subject (18% width, sharp) + tiny background tourist (3.8% width)
+        //    + portrait-mode bokeh bystander (6.2% width, very blurry)
+        val portraitSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0,
+                    box = PersonMemoryEngine.FaceBox(0.32f, 0.18f, 0.50f, 0.42f),
+                    sharpnessScore = 54f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1,
+                    box = PersonMemoryEngine.FaceBox(0.78f, 0.34f, 0.818f, 0.39f),
+                    sharpnessScore = 40f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 2,
+                    box = PersonMemoryEngine.FaceBox(0.10f, 0.30f, 0.162f, 0.39f),
+                    sharpnessScore = 9f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, portraitSalience[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, portraitSalience[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, portraitSalience[2])
+
+        // 2. Genuine 5-person group photo at uniform distance (6%..8.2% widths, sharp) -> ALL stay primary!
+        val groupInputs = listOf(0.08f, 0.24f, 0.42f, 0.60f, 0.78f).mapIndexed { i, x ->
+            val w = 0.064f + (i % 2) * 0.014f
+            FaceClusteringEngine.FaceSalienceInput(
+                index = i,
+                box = PersonMemoryEngine.FaceBox(x, 0.28f, x + w, 0.40f),
+                sharpnessScore = 36f
+            )
+        }
+        val groupSalience = FaceClusteringEngine.classifyFaceSalience(groupInputs)
+        assertTrue(groupSalience.values.all { it == FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT })
+
+        // 3. Background passerby attaches ONLY to an established/named person at high similarity,
+        //    never to a 1-photo tentative cluster or weak match.
+        val momVec = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val momCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_mom",
+            centroid = momVec,
+            sampleCount = 6,
+            isNamed = true
+        )
+        val strangerCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_stranger",
+            centroid = momVec,
+            sampleCount = 1,
+            isNamed = false
+        )
+        val bgStrongVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.75f, 0.66f, 0f, 0f)) // ~0.75 cosine
+        val bgWeakVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.60f, 0.80f, 0f, 0f)) // 0.60 cosine
+        assertEquals(
+            "p_mom",
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = bgStrongVec,
+                candidates = listOf(momCluster),
+                isBackgroundPasserby = true
+            )?.personId
+        )
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = bgWeakVec,
+                candidates = listOf(momCluster),
+                isBackgroundPasserby = true
+            )
+        )
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = bgStrongVec,
+                candidates = listOf(strangerCluster),
+                isBackgroundPasserby = true
+            )
+        )
+    }
+
+    @Test
+    fun foregroundGate_keepsLargeMainSubjectWithMissingMouthOrClassificationAndRanksCandidates() {
+        // Large foreground subject (180px on 1280px photo = 14% width) wearing sunglasses
+        // (hasClassification = false) and holding a coffee cup over mouth (mouth = null) MUST PASS!
+        assertTrue(
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 420f,
+                bboxTop = 180f,
+                bboxRight = 600f,
+                bboxBottom = 400f,
+                imageWidthPx = 1280f,
+                eulerY = 12f,
+                eulerX = 4f,
+                eyeA = FaceClusteringEngine.Point2D(472f, 255f),
+                eyeB = FaceClusteringEngine.Point2D(548f, 255f),
+                nose = FaceClusteringEngine.Point2D(510f, 308f),
+                mouth = null,
+                hasClassification = false,
+                minFacePx = 44f,
+                isGroupPhoto = false,
+                allowPartialForegroundLandmarks = true
+            )
+        )
+
+        // Even with partial landmarks enabled for foreground, small non-group faces missing mouth or
+        // classification must STILL be rejected to avoid noise
+        assertFalse(
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 100f,
+                bboxTop = 100f,
+                bboxRight = 154f,
+                bboxBottom = 166f,
+                imageWidthPx = 1280f,
+                eulerY = 4f,
+                eulerX = 2f,
+                eyeA = FaceClusteringEngine.Point2D(115f, 122f),
+                eyeB = FaceClusteringEngine.Point2D(139f, 122f),
+                nose = FaceClusteringEngine.Point2D(127f, 138f),
+                mouth = null,
+                hasClassification = false,
+                minFacePx = 44f,
+                isGroupPhoto = false,
+                allowPartialForegroundLandmarks = true
+            )
+        )
+
+        // Center portrait rescue tile ensures a centered main subject is never split by 2x2 seams
+        val tilesWithoutCenter = FaceClusteringEngine.computeGroupTileRegions(1600, 1200, 1, hasSmallFaces = true)
+        val tilesWithCenter = FaceClusteringEngine.computeGroupTileRegions(
+            1600, 1200, 1, hasSmallFaces = true, includeCenterPortraitTile = true
+        )
+        assertEquals(tilesWithoutCenter.size + 1, tilesWithCenter.size)
+        val centerTile = tilesWithCenter.last()
+        assertTrue(centerTile.left < 800 && centerTile.right > 800)
+        assertTrue(centerTile.top < 600 && centerTile.bottom > 600)
+
+        // Interactive candidate ranking sorts by highest prototype/centroid similarity
+        val query = FaceClusteringEngine.l2Normalize(floatArrayOf(0.95f, 0.31f, 0f, 0f))
+        val c1 = FaceClusteringEngine.ClusterCandidate("p_a", FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 1f, 0f, 0f)), 4, true)
+        val c2 = FaceClusteringEngine.ClusterCandidate("p_b", FaceClusteringEngine.l2Normalize(floatArrayOf(0.96f, 0.28f, 0f, 0f)), 4, true)
+        val c3 = FaceClusteringEngine.ClusterCandidate("p_c", FaceClusteringEngine.l2Normalize(floatArrayOf(0.70f, 0.71f, 0f, 0f)), 4, true)
+        val ranked = FaceClusteringEngine.rankCandidateClustersForFace(query, listOf(c1, c2, c3), limit = 3)
+        assertEquals(listOf("p_b", "p_c", "p_a"), ranked.map { it.personId })
+        assertTrue(ranked[0].similarity > 0.99f)
+    }
+
+    @Test
+    fun blurryAndLowResBackgroundGate_dropsUnreadableSmudgesWhileKeepingSharpGroupAndMainFaces() {
+        // 1. Heavily blurred bokeh background face (even medium size) -> DROPPED
+        assertTrue(
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 80f, faceHeightPx = 92f, imageWidthPx = 1280f,
+                sharpnessScore = 4.8f, contrastScore = 24f, isGroupPhoto = false
+            )
+        )
+        // 2. Low-res soft distant background face in group scene -> DROPPED
+        assertTrue(
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 42f, faceHeightPx = 46f, imageWidthPx = 1280f,
+                sharpnessScore = 9.5f, contrastScore = 22f, isGroupPhoto = true
+            )
+        )
+        // 3. Washed-out barely visible ghost face (ultra-low contrast) -> DROPPED
+        assertTrue(
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 64f, faceHeightPx = 74f, imageWidthPx = 1280f,
+                sharpnessScore = 13.0f, contrastScore = 9.5f, isGroupPhoto = true
+            )
+        )
+        // 4. Tiny speck (< 3.2% width) without crisp sharpness -> DROPPED
+        assertTrue(
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 38f, faceHeightPx = 42f, imageWidthPx = 1400f,
+                sharpnessScore = 14.0f, contrastScore = 24f, isGroupPhoto = true
+            )
+        )
+        // 5. Crisp in-focus group-photo member (52px, sharp & well-contrasted) -> KEPT
+        assertFalse(
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 56f, faceHeightPx = 64f, imageWidthPx = 1280f,
+                sharpnessScore = 24.0f, contrastScore = 36f, isGroupPhoto = true
+            )
+        )
+        // 6. Main foreground portrait -> KEPT
+        assertFalse(
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 220f, faceHeightPx = 250f, imageWidthPx = 1280f,
+                sharpnessScore = 28.0f, contrastScore = 42f, isGroupPhoto = false
+            )
+        )
+    }
 }

@@ -3,6 +3,7 @@ package com.luminagallery.drive
 import androidx.activity.BackEventCompat
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
 import com.luminagallery.drive.ui.components.OneUiMotion
@@ -12,6 +13,8 @@ import com.luminagallery.drive.ui.components.morphClipRect
 import com.luminagallery.drive.ui.components.morphScale
 import com.luminagallery.drive.ui.components.returnMorphScrollDelta
 import com.luminagallery.drive.ui.screens.stories.StoryMorphMath
+import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
+import com.luminagallery.drive.ui.screens.viewer.OverlayFaceItem
 import com.luminagallery.drive.ui.screens.viewer.ViewerDismissDrag
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -312,5 +315,71 @@ class MotionPolishTest {
         assertEquals(cardRect.top, closeEnd.translationY + closeEnd.clipTop * closeEnd.scale, 0.5f)
         assertEquals(cardRect.right, closeEnd.translationX + closeEnd.clipRight * closeEnd.scale, 0.5f)
         assertEquals(cardRect.bottom, closeEnd.translationY + closeEnd.clipBottom * closeEnd.scale, 0.5f)
+    }
+
+    @Test
+    fun faceOverlayGeometry_mapsBoxesHitTestsSmallestAndClampsEdgeNamePills() {
+        val imageRect = Rect(0f, 400f, 1000f, 1200f) // landscape 1000x800 photo centered in 1000x1600 screen
+        val faceBox = PersonMemoryEngine.FaceBox(0.20f, 0.25f, 0.40f, 0.50f)
+        val screenRect = FaceOverlayGeometry.mapNormalizedBoxToScreen(faceBox, imageRect)
+        assertEquals(200f, screenRect.left, 0.1f)
+        assertEquals(600f, screenRect.top, 0.1f)
+        assertEquals(400f, screenRect.right, 0.1f)
+        assertEquals(800f, screenRect.bottom, 0.1f)
+
+        // Screen tap inside image maps to normalized coords; tap in letterbox returns null
+        val insideTap = FaceOverlayGeometry.mapScreenTapToNormalized(Offset(500f, 800f), imageRect)
+        assertNotNull(insideTap)
+        assertEquals(0.5f, insideTap?.x ?: -1f, 0.001f)
+        assertEquals(0.5f, insideTap?.y ?: -1f, 0.001f)
+        assertNull(FaceOverlayGeometry.mapScreenTapToNormalized(Offset(500f, 120f), imageRect))
+
+        // Hit-testing ignores full-frame manual tags and prefers smaller tight face inside larger pet box
+        val manualFullTag = OverlayFaceItem(
+            faceId = "f_manual", personId = "p0", displayName = "Manual", isNamed = true,
+            isPet = false, entityKind = "HUMAN", cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)
+        )
+        val largePet = OverlayFaceItem(
+            faceId = "f_pet", personId = "p1", displayName = "Max", isNamed = true,
+            isPet = true, entityKind = "PET_DOG", cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.15f, 0.20f, 0.55f, 0.70f)
+        )
+        val smallHuman = OverlayFaceItem(
+            faceId = "f_human", personId = "p2", displayName = "Alex", isNamed = true,
+            isPet = false, entityKind = "HUMAN", cropPath = null,
+            normalizedBox = faceBox
+        )
+        val hit = FaceOverlayGeometry.hitTestFaceBox(
+            tap = Offset(300f, 700f),
+            items = listOf(manualFullTag, largePet, smallHuman),
+            imageRect = imageRect,
+            touchPaddingPx = 24f
+        )
+        assertEquals("f_human", hit?.faceId)
+        assertNull(
+            FaceOverlayGeometry.hitTestFaceBox(
+                tap = Offset(850f, 1050f),
+                items = listOf(manualFullTag, largePet, smallHuman),
+                imageRect = imageRect,
+                touchPaddingPx = 24f
+            )
+        )
+
+        // Edge pill clamping: face near right & bottom edges stays inside screen and flips above box
+        val bottomRightFace = Rect(880f, 1420f, 990f, 1540f)
+        val pillAnchor = FaceOverlayGeometry.computeNamePillAnchor(
+            faceRect = bottomRightFace,
+            pillWidthPx = 240f,
+            pillHeightPx = 64f,
+            viewportWidth = 1000f,
+            viewportHeight = 1600f,
+            gapPx = 12f,
+            topSafePx = 120f,
+            bottomSafePx = 140f,
+            sideMarginPx = 16f
+        )
+        assertTrue("Pill must not clip past right edge: x=${pillAnchor.x}", pillAnchor.x + 240f <= 1000f - 16f + 0.5f)
+        assertTrue("Pill must flip above near-bottom face: y=${pillAnchor.y}", pillAnchor.y < bottomRightFace.top)
     }
 }

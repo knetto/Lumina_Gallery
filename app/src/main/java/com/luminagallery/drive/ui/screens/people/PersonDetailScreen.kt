@@ -46,7 +46,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ChildCare
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Groups
@@ -157,8 +156,7 @@ fun PersonDetailScreen(
 
     var showRenameDialog by remember { mutableStateOf(false) }
     var showCombineSheet by remember { mutableStateOf(false) }
-    var showLinkEarlierSheet by remember { mutableStateOf(false) }
-    var previewLinkPersonId by remember { mutableStateOf<String?>(null) }
+    var previewCombinePersonId by remember { mutableStateOf<String?>(null) }
     var showWrongPersonSheet by remember { mutableStateOf(false) }
     var showCoverPickerSheet by remember { mutableStateOf(false) }
     var showCollagePdfSheet by remember { mutableStateOf(false) }
@@ -443,32 +441,6 @@ fun PersonDetailScreen(
                                             label = { Text(if (person.isFavorite) "Pinned" else "Pin") }
                                         )
                                     }
-                                    if (uiState.linkableEarlierCandidates.isNotEmpty()) {
-                                        item(key = "act_link_earlier") {
-                                            AssistChip(
-                                                onClick = { showLinkEarlierSheet = true },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.ChildCare,
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                },
-                                                label = {
-                                                    val linkChipLabel = when {
-                                                        person.entityKind == com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_PET_DOG ->
-                                                            "Link puppy / earlier"
-                                                        person.entityKind == com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_PET_CAT ->
-                                                            "Link kitten / earlier"
-                                                        person.isPet -> "Link earlier photos"
-                                                        person.isYouth -> "Link to adult"
-                                                        else -> "Link baby / earlier"
-                                                    }
-                                                    Text(linkChipLabel)
-                                                }
-                                            )
-                                        }
-                                    }
                                     if (sameKindOtherPersons.isNotEmpty()) {
                                         item(key = "act_combine") {
                                             AssistChip(
@@ -718,117 +690,44 @@ fun PersonDetailScreen(
         )
     }
 
-    // Visual "Combine with…" Bottom Sheet
+    // Unified "Combine with…" Bottom Sheet (handles same-age merges AND baby/earlier-age linking seamlessly!)
     if (showCombineSheet && person != null) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        var pickedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-
-        ModalBottomSheet(
-            onDismissRequest = { showCombineSheet = false },
-            sheetState = sheetState,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Combine with ${person.displayTitle}",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                        )
-                        Text(
-                            text = "Select one or more groups showing the same person",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Button(
-                        enabled = pickedIds.isNotEmpty(),
-                        onClick = {
-                            showCombineSheet = false
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.combineWithPersons(pickedIds.toList())
-                        },
-                        shape = RoundedCornerShape(18.dp)
-                    ) {
-                        Text(
-                            text = if (pickedIds.isEmpty()) "Combine" else "Combine (${pickedIds.size})",
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(4),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 380.dp)
-                ) {
-                    items(sameKindOtherPersons, key = { it.personId }) { candidate ->
-                        val picked = candidate.personId in pickedIds
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    pickedIds = if (picked) pickedIds - candidate.personId else pickedIds + candidate.personId
-                                }
-                                .padding(4.dp)
-                        ) {
-                            PersonAvatar(
-                                cropPath = candidate.coverCropPath,
-                                contentDescription = candidate.displayTitle,
-                                size = 66.dp,
-                                isSelected = picked,
-                                isPet = candidate.isPet
-                            )
-                            Spacer(Modifier.height(5.dp))
-                            Text(
-                                text = candidate.displayTitle,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center
-                            )
-                            Text(
-                                text = "${candidate.photoCount}",
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-            }
-        }
-    }
-
-    // Link Baby / Childhood / Earlier-Age Photos Bottom Sheet
-    if (showLinkEarlierSheet && person != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         var pickedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
         var searchQuery by remember { mutableStateOf("") }
 
-        val filteredLinkCandidates = remember(uiState.linkableEarlierCandidates, searchQuery) {
+        val unifiedCombineCandidates = remember(uiState.linkableEarlierCandidates, sameKindOtherPersons) {
+            val rankedIds = uiState.linkableEarlierCandidates.mapTo(HashSet()) { it.person.personId }
+            val fallbackExtras = sameKindOtherPersons
+                .filter { it.personId !in rankedIds }
+                .map { other ->
+                    val parts = buildList {
+                        when {
+                            other.isPet -> other.petSpeciesLabel?.let { add(it) }
+                            other.isInfantOrToddler -> add("Baby / Toddler")
+                            other.isYoungChild -> add("Child")
+                        }
+                        other.yearSpanLabel?.let { add(it) }
+                        add(if (other.photoCount == 1) "1 photo" else "${other.photoCount} photos")
+                    }
+                    LinkableAgeCandidateUi(
+                        person = other,
+                        sharedFamilyCount = 0,
+                        isEarlierEra = false,
+                        isYouthCluster = other.isYouth,
+                        isRecommended = false,
+                        subtitleHint = parts.joinToString(" · ")
+                    )
+                }
+            uiState.linkableEarlierCandidates + fallbackExtras
+        }
+
+        val filteredCombineCandidates = remember(unifiedCombineCandidates, searchQuery) {
             val q = searchQuery.trim()
             if (q.isEmpty()) {
-                uiState.linkableEarlierCandidates
+                unifiedCombineCandidates
             } else {
-                uiState.linkableEarlierCandidates.filter { cand ->
+                unifiedCombineCandidates.filter { cand ->
                     cand.person.displayTitle.contains(q, ignoreCase = true) ||
                         cand.subtitleHint.contains(q, ignoreCase = true) ||
                         (cand.person.yearSpanLabel?.contains(q, ignoreCase = true) == true)
@@ -838,8 +737,8 @@ fun PersonDetailScreen(
 
         ModalBottomSheet(
             onDismissRequest = {
-                showLinkEarlierSheet = false
-                previewLinkPersonId = null
+                showCombineSheet = false
+                previewCombinePersonId = null
             },
             sheetState = sheetState,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
@@ -864,15 +763,15 @@ fun PersonDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Text(
-                            text = if (person.isYouth) {
-                                "Link ${person.displayTitle} to an adult"
-                            } else {
-                                "Link baby & earlier photos"
-                            },
+                            text = "Combine with ${person.displayTitle}",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                         )
                         Text(
-                            text = "Keeps separate templates for each age so future baby and adult photos both recognize automatically.",
+                            text = if (person.isPet) {
+                                "Select groups showing the same pet — keeps separate templates across ages."
+                            } else {
+                                "Select groups of the same person (including baby or earlier photos) — separate age templates are kept automatically."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -881,21 +780,21 @@ fun PersonDetailScreen(
                         enabled = pickedIds.isNotEmpty(),
                         onClick = {
                             val selected = pickedIds.toList()
-                            showLinkEarlierSheet = false
-                            previewLinkPersonId = null
+                            showCombineSheet = false
+                            previewCombinePersonId = null
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.linkEarlierAgeClusters(selected)
+                            viewModel.combineWithPersons(selected)
                         },
                         shape = RoundedCornerShape(18.dp)
                     ) {
                         Text(
-                            text = if (pickedIds.isEmpty()) "Link" else "Link (${pickedIds.size})",
+                            text = if (pickedIds.isEmpty()) "Combine" else "Combine (${pickedIds.size})",
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
 
-                if (uiState.linkableEarlierCandidates.size > 5) {
+                if (unifiedCombineCandidates.size > 5) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
@@ -925,12 +824,12 @@ fun PersonDetailScreen(
                 }
 
                 Text(
-                    text = "Tap a person to select · tap the zoom icon or portrait to inspect full photos first",
+                    text = "Tap a row to select · tap a portrait or zoom icon to inspect full photos first",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
 
-                if (filteredLinkCandidates.isEmpty()) {
+                if (filteredCombineCandidates.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -938,7 +837,7 @@ fun PersonDetailScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "No matching people found",
+                            text = "No matching groups found",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -951,7 +850,7 @@ fun PersonDetailScreen(
                             .heightIn(max = 400.dp)
                     ) {
                         lazyRowItems(
-                            items = filteredLinkCandidates,
+                            items = filteredCombineCandidates,
                             key = { it.person.personId }
                         ) { cand ->
                             val picked = cand.person.personId in pickedIds
@@ -994,7 +893,7 @@ fun PersonDetailScreen(
                                             .clip(CircleShape)
                                             .clickable {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                previewLinkPersonId = cand.person.personId
+                                                previewCombinePersonId = cand.person.personId
                                             }
                                     ) {
                                         PersonAvatar(
@@ -1071,7 +970,7 @@ fun PersonDetailScreen(
                                     IconButton(
                                         onClick = {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            previewLinkPersonId = cand.person.personId
+                                            previewCombinePersonId = cand.person.personId
                                         },
                                         modifier = Modifier.size(34.dp)
                                     ) {
@@ -1102,9 +1001,9 @@ fun PersonDetailScreen(
             }
         }
 
-        previewLinkPersonId?.let { targetId ->
-            val previewPeople = remember(filteredLinkCandidates) {
-                filteredLinkCandidates.map { it.person }
+        previewCombinePersonId?.let { targetId ->
+            val previewPeople = remember(filteredCombineCandidates) {
+                filteredCombineCandidates.map { it.person }
             }
             val startIdx = previewPeople.indexOfFirst { it.personId == targetId }
             if (startIdx >= 0) {
@@ -1112,7 +1011,7 @@ fun PersonDetailScreen(
                     people = previewPeople,
                     initialPersonIndex = startIdx,
                     getPhotosForPerson = viewModel::getPhotosForPerson,
-                    onDismiss = { previewLinkPersonId = null }
+                    onDismiss = { previewCombinePersonId = null }
                 )
             }
         }

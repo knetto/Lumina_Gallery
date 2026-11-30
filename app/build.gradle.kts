@@ -115,6 +115,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Compress native .so libs inside the APK so GitHub OTA updates stay ~50 MB (well below 100 MB cap)
+            useLegacyPackaging = true
+        }
         resources {
             excludes += setOf(
                 "META-INF/DEPENDENCIES",
