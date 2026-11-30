@@ -2485,4 +2485,415 @@ class SmartRecognitionTest {
             studioPortrait > largerBlurryBlinking + 0.25f
         )
     }
+
+    @Test
+    fun fullBodyPortraitScanParity_acceptsSolo46PxFaceWithoutClassificationAndFusesNeuralConfidence() {
+        // 1. Solo 768x1024 full-body portrait (cosplay/travel): 46px face (~6% width), all 4 landmarks
+        //    present, ML Kit omitted eye-open/smile classification -> MUST PASS Gate 1!
+        assertTrue(
+            "Solo full-body 46px face with all 4 clean landmarks must pass Gate 1 even without classification",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 220f,
+                bboxTop = 450f,
+                bboxRight = 266f,
+                bboxBottom = 504f,
+                imageWidthPx = 768f,
+                eulerY = 5f,
+                eulerX = 2f,
+                eyeA = FaceClusteringEngine.Point2D(234f, 470f),
+                eyeB = FaceClusteringEngine.Point2D(252f, 470f),
+                nose = FaceClusteringEngine.Point2D(243f, 481f),
+                mouth = FaceClusteringEngine.Point2D(243f, 493f),
+                hasClassification = false,
+                minFacePx = 36f,
+                isGroupPhoto = false,
+                allowPartialForegroundLandmarks = true
+            )
+        )
+
+        // 2. Smooth-skinned full-body portrait (50px wide on 768px, sharpness 9.8, contrast 28) -> MUST NOT drop as blurry!
+        assertFalse(
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 50f,
+                faceHeightPx = 56f,
+                imageWidthPx = 768f,
+                sharpnessScore = 9.8f,
+                contrastScore = 28f,
+                isGroupPhoto = false
+            )
+        )
+
+        // 3. Solo 1-face full-body subject (4.5% width) stays PRIMARY_SUBJECT so it isn't silently dropped!
+        val soloSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0,
+                    box = PersonMemoryEngine.FaceBox(0.30f, 0.44f, 0.345f, 0.50f),
+                    sharpnessScore = 13f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, soloSalience[0])
+
+        // 4. NMS mergeDuplicate preserves BlazeFace's neuralConfidence onto the winning ML Kit candidate
+        val mlKitCand = FaceEmbeddingEngine.DetectedFaceCandidate(
+            left = 220f, top = 450f, right = 266f, bottom = 504f,
+            eulerX = 2f, eulerY = 5f, eulerZ = 0f,
+            leftEye = FaceClusteringEngine.Point2D(234f, 470f),
+            rightEye = FaceClusteringEngine.Point2D(252f, 470f),
+            nose = FaceClusteringEngine.Point2D(243f, 481f),
+            mouthLeft = FaceClusteringEngine.Point2D(236f, 493f),
+            mouthRight = FaceClusteringEngine.Point2D(250f, 493f),
+            mouthBottom = FaceClusteringEngine.Point2D(243f, 495f),
+            leftEyeOpenProb = 0.9f, rightEyeOpenProb = 0.9f, smilingProb = 0.6f,
+            neuralConfidence = null
+        )
+        val blazeCand = mlKitCand.copy(
+            leftEyeOpenProb = null, rightEyeOpenProb = null, smilingProb = null,
+            neuralConfidence = 0.91f
+        )
+        val fused = FaceClusteringEngine.deduplicateDetectedFaces(
+            items = listOf(mlKitCand, blazeCand),
+            boxOf = { it.toNormalizedBox(768f, 1024f) },
+            scoreOf = { if (it.hasClassification) 20f else 18f },
+            mergeDuplicate = { kept, dup ->
+                kept.copy(neuralConfidence = maxOf(kept.neuralConfidence ?: 0f, dup.neuralConfidence ?: 0f))
+            }
+        )
+        assertEquals(1, fused.size)
+        assertTrue(fused[0].hasClassification)
+        assertEquals(0.91f, fused[0].neuralConfidence ?: 0f, 1e-4f)
+
+        // 5. Dual BlazeFace-confirmed human cosplayer (neuralFaceConfidence = 0.88) survives Gate 2
+        //    even if ML Kit's generic crop labeler missed human tags on a small crop in front of banners!
+        assertFalse(
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Poster" to 0.55f, "Art" to 0.50f),
+                cropImageNetLabels = listOf("kimono" to 0.28f),
+                wholePhotoMlKitLabels = listOf("Toy" to 0.80f, "Balloon" to 0.72f),
+                neuralFaceConfidence = 0.88f
+            )
+        )
+    }
+
+    @Test
+    fun huddledGroupNeighborBandAndNeonEdgeCroppedCloseup_recoverAllFacesAccurately() {
+        // 1. Photo 1 scenario (3 huddled boys under arch, 1024x683): middle boy found in Pass 1 ->
+        //    computeNeighborBandTileRegion MUST frame ALL 3 boys (left=43..52%, mid=55..63%, right=61..69%)!
+        val middleBoy = PersonMemoryEngine.FaceBox(0.55f, 0.11f, 0.63f, 0.24f)
+        val band = FaceClusteringEngine.computeNeighborBandTileRegion(1024, 683, listOf(middleBoy))
+        assertNotNull("Neighbor-band tile must be created around small/medium Pass-1 face", band)
+        assertTrue("Band must cover left boy (x=440..532)", band!!.left <= 430 && band.right >= 710)
+        assertTrue("Band must cover upper eye-level row (y=55..165)", band.top <= 50 && band.bottom >= 170)
+
+        // Huddled right boy (8% width) partially occluded mouth in group photo passes Gate 1
+        assertTrue(
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 625f, bboxTop = 55f, bboxRight = 707f, bboxBottom = 143f,
+                imageWidthPx = 1024f, eulerY = 8f, eulerX = 3f,
+                eyeA = FaceClusteringEngine.Point2D(648f, 92f),
+                eyeB = FaceClusteringEngine.Point2D(684f, 92f),
+                nose = FaceClusteringEngine.Point2D(666f, 110f),
+                mouth = null,
+                hasClassification = true,
+                minFacePx = 34f,
+                isGroupPhoto = true,
+                allowPartialForegroundLandmarks = true
+            )
+        )
+
+        // Roll-invariant BlazeFace yaw estimator: a head rolled 25° looking straight at camera still reports ~0° yaw!
+        val rad = Math.toRadians(25.0)
+        val c = cos(rad).toFloat()
+        val s = sin(rad).toFloat()
+        fun rot(dx: Float, dy: Float) = FaceClusteringEngine.Point2D(500f + dx * c - dy * s, 300f + dx * s + dy * c)
+        val rolledYaw = BlazeFaceFullRangeDecoder.estimateYawDegrees(
+            eyeA = rot(-20f, -12f),
+            eyeB = rot(20f, -12f),
+            nose = rot(0f, 14f),
+            earA = rot(-42f, -4f),
+            earB = rot(42f, -4f)
+        )
+        assertTrue("Tilted frontal face must have near-0° yaw, got $rolledYaw", kotlin.math.abs(rolledYaw) < 3f)
+
+        // 2. Photo 2 scenario (neon blue/purple close-up selfie, 768x1024, RGB=(99.9, 12.5, 136.4)):
+        assertTrue(FaceClusteringEngine.isExtremeColorCast(meanR = 99.9f, meanG = 12.5f, meanB = 136.4f))
+        assertFalse(FaceClusteringEngine.isExtremeColorCast(meanR = 136.0f, meanG = 126.4f, meanB = 120.8f))
+
+        // Channel-balanced monochrome stretches dim purple-blue pixels into high-contrast neutral gray (R=G=B)
+        val purplePixels = IntArray(64) { idx ->
+            val v = 40 + (idx * 3).coerceAtMost(180)
+            (0xFF shl 24) or ((v * 3 / 4) shl 16) or (10 shl 8) or v
+        }
+        val mono = FaceClusteringEngine.convertToChannelBalancedMonochrome(purplePixels)
+        val firstR = (mono.first() ushr 16) and 0xFF
+        val firstG = (mono.first() ushr 8) and 0xFF
+        val firstB = mono.first() and 0xFF
+        val lastR = (mono.last() ushr 16) and 0xFF
+        assertEquals("Neutralized pixel must be grayscale R=G", firstR, firstG)
+        assertEquals("Neutralized pixel must be grayscale G=B", firstG, firstB)
+        assertTrue("Auto-contrast stretch must expand dynamic range: $firstR..$lastR", lastR - firstR >= 180)
+
+        // Giant edge-cropped close-up face on left (453x963, aspect 0.47, touching left edge, 42° wide-angle yaw) MUST PASS Gate 1 & Blur Gate!
+        assertTrue(
+            "Giant edge-cropped close-up selfie must pass Gate 1",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 0f, bboxTop = 20f, bboxRight = 453f, bboxBottom = 983f,
+                imageWidthPx = 768f, eulerY = 42f, eulerX = 8f,
+                eyeA = FaceClusteringEngine.Point2D(62f, 205f),
+                eyeB = FaceClusteringEngine.Point2D(390f, 315f),
+                nose = FaceClusteringEngine.Point2D(310f, 445f),
+                mouth = FaceClusteringEngine.Point2D(290f, 675f),
+                hasClassification = false,
+                minFacePx = 36f,
+                isGroupPhoto = true,
+                allowPartialForegroundLandmarks = true
+            )
+        )
+        assertFalse(
+            "Giant neon-lit foreground close-up with soft contrast (11.5) must NOT be dropped as background ghost",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 453f, faceHeightPx = 963f, imageWidthPx = 768f,
+                sharpnessScore = 11.0f, contrastScore = 11.5f, isGroupPhoto = true
+            )
+        )
+    }
+
+    @Test
+    fun waterproofEdgeCases_neonEmbeddingColorBalance360AndSingleEyeAlignmentMatchingOutfits3x2TilingAndBackfill() {
+        // 1. Neon / heavily purple-lit face crop MUST neutralize color cast inside stabilizeFaceCropPixelsIfNeeded
+        fun packRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        val neonCrop = IntArray(128) { idx ->
+            val v = 45 + (idx * 170) / 127
+            packRgb((v * 0.78f).toInt(), 14, v)
+        }
+        val neutralized = FaceEmbeddingEngine.stabilizeFaceCropPixelsIfNeeded(neonCrop)
+        assertFalse("Neon crop must not pass through untouched", neutralized === neonCrop)
+        val meanR = neutralized.map { (it ushr 16) and 0xFF }.average().toFloat()
+        val meanG = neutralized.map { (it ushr 8) and 0xFF }.average().toFloat()
+        val meanB = neutralized.map { it and 0xFF }.average().toFloat()
+        assertFalse(
+            "Neutralized neon crop must no longer have extreme color cast (R=$meanR, G=$meanG, B=$meanB)",
+            FaceClusteringEngine.isExtremeColorCast(meanR, meanG, meanB)
+        )
+        assertTrue("Dead green channel must be restored for MobileFaceNet (was 14, now $meanG)", meanG > 90f)
+
+        // Normal daylight skin-tone portrait must remain zero-allocation untouched
+        val daylightCrop = IntArray(128) { idx ->
+            val v = 24 + (idx * 208) / 127
+            packRgb(v, (v * 0.92f).toInt(), (v * 0.85f).toInt())
+        }
+        assertTrue(
+            "Daylight portrait must pass through untouched",
+            FaceEmbeddingEngine.stabilizeFaceCropPixelsIfNeeded(daylightCrop) === daylightCrop
+        )
+
+        // 2. 360° anatomical eye ordering & Procrustes alignment on a 90° lying-down baby AND 180° upside-down head
+        fun rotateAround(p: FaceClusteringEngine.Point2D, cx: Float, cy: Float, deg: Double): FaceClusteringEngine.Point2D {
+            val r = Math.toRadians(deg)
+            val dx = p.x - cx
+            val dy = p.y - cy
+            return FaceClusteringEngine.Point2D(
+                x = (cx + dx * cos(r) - dy * sin(r)).toFloat(),
+                y = (cy + dx * sin(r) + dy * cos(r)).toFloat()
+            )
+        }
+        val uprightL = FaceClusteringEngine.Point2D(260f, 250f)
+        val uprightR = FaceClusteringEngine.Point2D(340f, 250f)
+        val uprightNose = FaceClusteringEngine.Point2D(300f, 295f)
+        val uprightMouthL = FaceClusteringEngine.Point2D(272f, 336f)
+        val uprightMouthR = FaceClusteringEngine.Point2D(328f, 336f)
+        val uprightMouthB = FaceClusteringEngine.Point2D(300f, 340f)
+
+        for (angle in doubleArrayOf(90.0, -90.0, 180.0)) {
+            val eL = rotateAround(uprightL, 300f, 300f, angle)
+            val eR = rotateAround(uprightR, 300f, 300f, angle)
+            val nose = rotateAround(uprightNose, 300f, 300f, angle)
+            val mL = rotateAround(uprightMouthL, 300f, 300f, angle)
+            val mR = rotateAround(uprightMouthR, 300f, 300f, angle)
+            val mB = rotateAround(uprightMouthB, 300f, 300f, angle)
+
+            // Even if detector swaps eyeA/eyeB, anatomical ordering recovers exact viewer-left -> viewer-right!
+            val (orderedL, orderedR) = FaceClusteringEngine.orderAnatomicalEyePair(eR, eL, nose, mB)
+            assertEquals("Angle $angle viewerLeft.x", eL.x, orderedL.x, 0.05f)
+            assertEquals("Angle $angle viewerLeft.y", eL.y, orderedL.y, 0.05f)
+            assertEquals("Angle $angle viewerRight.x", eR.x, orderedR.x, 0.05f)
+            assertEquals("Angle $angle viewerRight.y", eR.y, orderedR.y, 0.05f)
+
+            val pairs = FaceClusteringEngine.buildCanonicalAlignmentPointPairs(
+                eyeA = eR, eyeB = eL, nose = nose, mouthLeft = mR, mouthRight = mL, mouthBottom = mB
+            )
+            assertNotNull("Expected 5-point alignment pairs at $angle°", pairs)
+            val xform = FaceClusteringEngine.solveSimilarityTransform(pairs!!.srcPoints, pairs.dstPoints, 112)
+            assertNotNull("Expected valid similarity transform at $angle°", xform)
+            val mappedNoseX = xform!!.a * nose.x - xform.b * nose.y + xform.tx
+            val mappedNoseY = xform.b * nose.x + xform.a * nose.y + xform.ty
+            assertEquals("Aligned nose X at $angle°", FaceClusteringEngine.CANONICAL_112_NOSE.x, mappedNoseX, 4.5f)
+            assertEquals("Aligned nose Y at $angle°", FaceClusteringEngine.CANONICAL_112_NOSE.y, mappedNoseY, 4.5f)
+
+            // Lying-down face MUST pass Gate 1 when allowLargeRoll = true
+            assertTrue(
+                "Rotated face at $angle° must pass Gate 1 with allowLargeRoll = true",
+                FaceClusteringEngine.isHumanFaceGeometryValid(
+                    bboxLeft = 200f, bboxTop = 200f, bboxRight = 400f, bboxBottom = 400f,
+                    imageWidthPx = 800f, eulerY = 4f, eulerX = 2f,
+                    eyeA = eR, eyeB = eL, nose = nose, mouth = mB,
+                    hasClassification = true,
+                    allowLargeRoll = true
+                )
+            )
+        }
+
+        // 3. Single-eye + nose + mouth 3-point Procrustes alignment for border-cropped selfies
+        val singleRightEyePairs = FaceClusteringEngine.buildCanonicalAlignmentPointPairs(
+            eyeA = null,
+            eyeB = uprightR,
+            nose = uprightNose,
+            mouthLeft = null,
+            mouthRight = null,
+            mouthBottom = uprightMouthB
+        )
+        assertNotNull("Single visible right eye + nose + mouth must yield 3-point alignment", singleRightEyePairs)
+        assertEquals(3, singleRightEyePairs!!.srcPoints.size)
+        assertEquals(FaceClusteringEngine.CANONICAL_112_RIGHT_EYE, singleRightEyePairs.dstPoints[0])
+        val singleLeftEyePairs = FaceClusteringEngine.buildCanonicalAlignmentPointPairs(
+            eyeA = uprightL,
+            eyeB = null,
+            nose = uprightNose,
+            mouthLeft = null,
+            mouthRight = null,
+            mouthBottom = uprightMouthB
+        )
+        assertNotNull("Single visible left eye + nose + mouth must yield 3-point alignment", singleLeftEyePairs)
+        assertEquals(FaceClusteringEngine.CANONICAL_112_LEFT_EYE, singleLeftEyePairs!!.dstPoints[0])
+
+        // 4. Matching-outfit distinctiveness guard: matching hoodies on 2 brothers suppress clothing Re-ID bonus!
+        fun unitVec(dim: Int, vararg entries: Pair<Int, Float>): FloatArray {
+            val v = FloatArray(dim)
+            for ((i, x) in entries) v[i] = x
+            return FaceClusteringEngine.l2Normalize(v)
+        }
+        val matchingRedHoodie = unitVec(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 0 to 0.85f, 10 to 0.52f)
+        val uniqueGreenJacket = unitVec(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 3 to 0.90f, 11 to 0.43f)
+        val outingEpoch = 1_760_000_000_000L
+        val brotherAEmb = unitVec(128, 0 to 1.0f)
+        val brotherBEmb = unitVec(128, 0 to 0.50f, 1 to 0.866f)
+        val borderlineShotNearA = unitVec(128, 0 to 0.56f, 2 to 0.828f) // raw cosine to A = 0.56 (< 0.58 threshold!)
+
+        val brotherA = FaceClusteringEngine.ClusterCandidate(
+            personId = "brother_a",
+            centroid = brotherAEmb,
+            sampleCount = 4,
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(
+                    epochMs = outingEpoch,
+                    albumId = "trip",
+                    torsoDescriptor = matchingRedHoodie
+                )
+            )
+        )
+        val brotherB = FaceClusteringEngine.ClusterCandidate(
+            personId = "brother_b",
+            centroid = brotherBEmb,
+            sampleCount = 4,
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(
+                    epochMs = outingEpoch + 60_000L,
+                    albumId = "trip",
+                    torsoDescriptor = matchingRedHoodie
+                )
+            )
+        )
+        val uniqueContext = FaceClusteringEngine.PhotoMatchContext(
+            photoEpochMs = outingEpoch + 30 * 60_000L,
+            albumId = "trip",
+            torsoDescriptor = matchingRedHoodie
+        )
+        // With ONLY brother A wearing the hoodie -> clothing Re-ID lifts 0.56 over 0.58 and matches brother A
+        assertFalse(FaceClusteringEngine.isOutingOutfitAmbiguousAcrossPeople(matchingRedHoodie, uniqueContext, listOf(brotherA)))
+        val matchedUnique = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = borderlineShotNearA,
+            candidates = listOf(brotherA),
+            context = uniqueContext
+        )
+        assertEquals("Unique outfit should enable clothing Re-ID bridge", "brother_a", matchedUnique?.personId)
+
+        // When BOTH brother A and brother B wear matching hoodies -> clothing bonus MUST be suppressed!
+        assertTrue(FaceClusteringEngine.isOutingOutfitAmbiguousAcrossPeople(matchingRedHoodie, uniqueContext, listOf(brotherA, brotherB)))
+        val matchedAmbiguous = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = borderlineShotNearA,
+            candidates = listOf(brotherA, brotherB),
+            context = uniqueContext
+        )
+        assertNull("Matching hoodies across two siblings must suppress clothing Re-ID bias", matchedAmbiguous)
+
+        // Same-photo matching hoodies in assignPhotoFacesToClusters also suppress clothing bonus on photo #1
+        val samePhotoMatches = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                FaceClusteringEngine.PhotoFaceForAssignment(
+                    faceIndex = 0,
+                    embedding = borderlineShotNearA,
+                    qualityScore = 0.75f,
+                    photoEpochMs = outingEpoch + 30 * 60_000L,
+                    context = uniqueContext
+                ),
+                FaceClusteringEngine.PhotoFaceForAssignment(
+                    faceIndex = 1,
+                    embedding = unitVec(128, 3 to 1.0f),
+                    qualityScore = 0.75f,
+                    photoEpochMs = outingEpoch + 30 * 60_000L,
+                    context = uniqueContext
+                )
+            ),
+            candidates = listOf(brotherA)
+        )
+        assertTrue(
+            "Same-photo matching outfits must suppress clothing Re-ID bias even when only 1 sibling cluster exists",
+            samePhotoMatches.isEmpty()
+        )
+        // Meanwhile a different unique outfit in the same outing is NOT flagged ambiguous
+        assertFalse(
+            FaceClusteringEngine.isOutingOutfitAmbiguousAcrossPeople(
+                uniqueGreenJacket,
+                uniqueContext.copy(torsoDescriptor = uniqueGreenJacket),
+                listOf(brotherA, brotherB)
+            )
+        )
+
+        // 5. Crowded 6+ person group photo escalates to fine 3×2 overlapping tiles
+        val crowdedTiles = FaceClusteringEngine.computeGroupTileRegions(
+            imageWidth = 1600,
+            imageHeight = 1200,
+            faceCountPass1 = 6,
+            hasSmallFaces = true
+        )
+        assertEquals("6+ person crowded group must generate 3×2 = 6 tiles", 6, crowdedTiles.size)
+        assertTrue("3×2 tiles must overlap horizontally", crowdedTiles[0].right > crowdedTiles[1].left + 60)
+        assertTrue("3×2 tiles must overlap vertically", crowdedTiles[0].bottom > crowdedTiles[3].top + 60)
+
+        // 6. Non-destructive missed-face backfill keeps ONLY novel faces & never duplicates/resurrects existing ones
+        val existingMiddleBoy = PersonMemoryEngine.FaceBox(0.55f, 0.08f, 0.63f, 0.23f)
+        val excludedGhostBox = PersonMemoryEngine.FaceBox(0.05f, 0.10f, 0.12f, 0.22f)
+        val boy1 = PersonMemoryEngine.FaceBox(0.43f, 0.08f, 0.51f, 0.23f)
+        val boy2Redetected = PersonMemoryEngine.FaceBox(0.555f, 0.082f, 0.632f, 0.228f)
+        val boy3 = PersonMemoryEngine.FaceBox(0.61f, 0.07f, 0.69f, 0.21f)
+        val ghostRedetected = PersonMemoryEngine.FaceBox(0.055f, 0.105f, 0.118f, 0.215f)
+        val novel = FaceClusteringEngine.filterNewlyDiscoveredFaceCandidates(
+            candidates = listOf(
+                "boy1" to boy1,
+                "boy2" to boy2Redetected,
+                "boy3" to boy3,
+                "ghost" to ghostRedetected
+            ),
+            existingBoxes = listOf(existingMiddleBoy, excludedGhostBox),
+            boxOf = { it.second }
+        )
+        assertEquals(
+            "Backfill must add ONLY boy1 and boy3 without duplicating boy2 or resurrecting excluded ghost",
+            listOf("boy1", "boy3"),
+            novel.map { it.first }
+        )
+    }
 }

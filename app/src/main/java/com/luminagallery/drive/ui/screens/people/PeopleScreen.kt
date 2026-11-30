@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,6 +33,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -116,9 +118,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -2194,9 +2201,17 @@ internal fun PersonFullPhotoPreviewDialog(
     val context = LocalContext.current
     val appContainer = LocalAppContainer.current
     val imageLoader = LocalGalleryImageLoader.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val dialogReveal = remember { Animatable(0f) }
     var isDismissing by remember { mutableStateOf(false) }
+    val allPersonsById by appContainer.smartRecognitionManager.allPersonsFlow
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val personsNameMap = remember(allPersonsById) {
+        allPersonsById.associate { it.personId to it.name }
+    }
+    val activePersonBlue = Color(0xFF3B8BFF)
+    val otherFaceGray = Color(0xFFA8B0BC)
 
     LaunchedEffect(Unit) {
         dialogReveal.animateTo(1f, tween(220, easing = OneUiMotion.FluidEasing))
@@ -2327,7 +2342,16 @@ internal fun PersonFullPhotoPreviewDialog(
                             .build()
                     }
 
-                    Box(
+                    val pageFaces by remember(item.id) {
+                        appContainer.smartRecognitionManager.observeFacesForPhoto(item.id)
+                    }.collectAsStateWithLifecycle(initialValue = emptyList())
+                    var intrinsicSize by remember(item.id) {
+                        val fw = (item.effectiveWidth ?: 0).toFloat()
+                        val fh = (item.effectiveHeight ?: 0).toFloat()
+                        mutableStateOf(if (fw > 0f && fh > 0f) Size(fw, fh) else Size.Unspecified)
+                    }
+
+                    BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxSize()
                             .onSizeChanged { containerSize = it }
@@ -2385,11 +2409,10 @@ internal fun PersonFullPhotoPreviewDialog(
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        AsyncImage(
-                            model = request,
-                            imageLoader = imageLoader,
-                            contentDescription = item.name,
-                            contentScale = ContentScale.Fit,
+                        val containerW = constraints.maxWidth.toFloat()
+                        val containerH = constraints.maxHeight.toFloat()
+
+                        Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
@@ -2398,7 +2421,187 @@ internal fun PersonFullPhotoPreviewDialog(
                                     translationX = panXAnim.value
                                     translationY = panYAnim.value
                                 }
-                        )
+                        ) {
+                            AsyncImage(
+                                model = request,
+                                imageLoader = imageLoader,
+                                contentDescription = item.name,
+                                contentScale = ContentScale.Fit,
+                                onSuccess = { success ->
+                                    val s = success.painter.intrinsicSize
+                                    if (s.width.isFinite() && s.height.isFinite() && s.width > 0f && s.height > 0f) {
+                                        intrinsicSize = s
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            // Face highlight overlay: active person in crisp vibrant blue, all other people in muted gray!
+                            if (intrinsicSize != Size.Unspecified &&
+                                intrinsicSize.width > 0f &&
+                                intrinsicSize.height > 0f &&
+                                pageFaces.isNotEmpty()
+                            ) {
+                                val localizedFaces = remember(pageFaces, containerW, containerH, intrinsicSize, activePerson.personId) {
+                                    pageFaces.mapNotNull { f ->
+                                        val isFullFrameManual = f.bboxLeft <= 0.05f && f.bboxTop <= 0.05f &&
+                                            f.bboxRight >= 0.95f && f.bboxBottom >= 0.95f
+                                        if (isFullFrameManual) return@mapNotNull null
+                                        val rect = computeFittedFaceRect(
+                                            containerW = containerW,
+                                            containerH = containerH,
+                                            imageW = intrinsicSize.width,
+                                            imageH = intrinsicSize.height,
+                                            bboxLeft = f.bboxLeft,
+                                            bboxTop = f.bboxTop,
+                                            bboxRight = f.bboxRight,
+                                            bboxBottom = f.bboxBottom
+                                        ) ?: return@mapNotNull null
+                                        Triple(f, rect, f.personId == activePerson.personId)
+                                    }.sortedBy { if (it.third) 1 else 0 } // Draw active blue face on top
+                                }
+
+                                if (localizedFaces.isNotEmpty()) {
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        val cornerRadPx = 11.dp.toPx()
+                                        val activeStrokePx = 2.8.dp.toPx()
+                                        val inactiveStrokePx = 1.9.dp.toPx()
+                                        val glowStrokePx = 6.dp.toPx()
+
+                                        for ((_, r, isActiveFace) in localizedFaces) {
+                                            val arm = (minOf(r.width, r.height) * 0.26f).coerceIn(9.dp.toPx(), 22.dp.toPx())
+                                            val cr = minOf(cornerRadPx, arm * 0.72f)
+                                            val baseColor = if (isActiveFace) activePersonBlue else otherFaceGray
+                                            val strokeWidth = if (isActiveFace) activeStrokePx else inactiveStrokePx
+
+                                            if (isActiveFace) {
+                                                // Soft blue wash + outer glow so active person stands out unmistakably
+                                                drawRoundRect(
+                                                    color = activePersonBlue.copy(alpha = 0.14f),
+                                                    topLeft = Offset(r.left, r.top),
+                                                    size = Size(r.width, r.height),
+                                                    cornerRadius = CornerRadius(cr, cr)
+                                                )
+                                                drawRoundRect(
+                                                    color = activePersonBlue.copy(alpha = 0.30f),
+                                                    topLeft = Offset(r.left, r.top),
+                                                    size = Size(r.width, r.height),
+                                                    cornerRadius = CornerRadius(cr, cr),
+                                                    style = Stroke(width = glowStrokePx)
+                                                )
+                                            } else {
+                                                drawRoundRect(
+                                                    color = otherFaceGray.copy(alpha = 0.06f),
+                                                    topLeft = Offset(r.left, r.top),
+                                                    size = Size(r.width, r.height),
+                                                    cornerRadius = CornerRadius(cr, cr)
+                                                )
+                                            }
+                                            drawRoundRect(
+                                                color = baseColor.copy(alpha = if (isActiveFace) 0.55f else 0.42f),
+                                                topLeft = Offset(r.left, r.top),
+                                                size = Size(r.width, r.height),
+                                                cornerRadius = CornerRadius(cr, cr),
+                                                style = Stroke(width = 1.dp.toPx())
+                                            )
+
+                                            val bracketStroke = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                                            val bracketColor = baseColor.copy(alpha = if (isActiveFace) 0.98f else 0.78f)
+                                            val rightX = r.left + r.width
+                                            val bottomY = r.top + r.height
+                                            drawPath(
+                                                Path().apply {
+                                                    moveTo(r.left, r.top + arm)
+                                                    lineTo(r.left, r.top + cr)
+                                                    quadraticTo(r.left, r.top, r.left + cr, r.top)
+                                                    lineTo(r.left + arm, r.top)
+                                                },
+                                                color = bracketColor,
+                                                style = bracketStroke
+                                            )
+                                            drawPath(
+                                                Path().apply {
+                                                    moveTo(rightX - arm, r.top)
+                                                    lineTo(rightX - cr, r.top)
+                                                    quadraticTo(rightX, r.top, rightX, r.top + cr)
+                                                    lineTo(rightX, r.top + arm)
+                                                },
+                                                color = bracketColor,
+                                                style = bracketStroke
+                                            )
+                                            drawPath(
+                                                Path().apply {
+                                                    moveTo(r.left, bottomY - arm)
+                                                    lineTo(r.left, bottomY - cr)
+                                                    quadraticTo(r.left, bottomY, r.left + cr, bottomY)
+                                                    lineTo(r.left + arm, bottomY)
+                                                },
+                                                color = bracketColor,
+                                                style = bracketStroke
+                                            )
+                                            drawPath(
+                                                Path().apply {
+                                                    moveTo(rightX - arm, bottomY)
+                                                    lineTo(rightX - cr, bottomY)
+                                                    quadraticTo(rightX, bottomY, rightX, bottomY - cr)
+                                                    lineTo(rightX, bottomY - arm)
+                                                },
+                                                color = bracketColor,
+                                                style = bracketStroke
+                                            )
+                                        }
+                                    }
+
+                                    // Floating name tags: active face in blue pill, other faces in subtle gray pill
+                                    val pillGapPx = with(density) { 6.dp.toPx() }
+                                    val pillTopSafe = with(density) { 96.dp.toPx() }
+                                    val pillBottomSafe = with(density) { 104.dp.toPx() }
+                                    val pillH = with(density) { 24.dp.toPx() }
+                                    for ((face, r, isActiveFace) in localizedFaces) {
+                                        val label = if (isActiveFace) {
+                                            activePerson.displayTitle
+                                        } else {
+                                            face.personId?.let { personsNameMap[it] }?.takeIf { it.isNotBlank() } ?: continue
+                                        }
+                                        val estW = with(density) { (label.length.coerceIn(4, 15) * 7.2f + 22f).dp.toPx() }
+                                        val px = (r.left + r.width * 0.5f - estW * 0.5f)
+                                            .coerceIn(pillGapPx, (containerW - estW - pillGapPx).coerceAtLeast(pillGapPx))
+                                        val belowY = r.top + r.height + pillGapPx
+                                        val py = if (belowY + pillH <= containerH - pillBottomSafe) {
+                                            belowY
+                                        } else {
+                                            (r.top - pillH - pillGapPx).coerceAtLeast(pillTopSafe)
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = if (isActiveFace) activePersonBlue else Color(0xCC242830),
+                                            shadowElevation = if (isActiveFace) 4.dp else 1.dp,
+                                            modifier = Modifier
+                                                .offset { IntOffset(px.roundToInt(), py.roundToInt()) }
+                                                .border(
+                                                    width = if (isActiveFace) 1.dp else 0.7.dp,
+                                                    color = if (isActiveFace) {
+                                                        Color.White.copy(alpha = 0.55f)
+                                                    } else {
+                                                        otherFaceGray.copy(alpha = 0.45f)
+                                                    },
+                                                    shape = RoundedCornerShape(50)
+                                                )
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                color = if (isActiveFace) Color.White else Color(0xFFD5DAE2),
+                                                fontSize = 11.sp,
+                                                fontWeight = if (isActiveFace) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2477,7 +2680,7 @@ internal fun PersonFullPhotoPreviewDialog(
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = if (isActive) {
-                                    MaterialTheme.colorScheme.primaryContainer
+                                    activePersonBlue
                                 } else {
                                     Color.White.copy(alpha = 0.14f)
                                 },
@@ -2486,9 +2689,9 @@ internal fun PersonFullPhotoPreviewDialog(
                                     .border(
                                         width = if (isActive) 1.5.dp else 0.7.dp,
                                         color = if (isActive) {
-                                            MaterialTheme.colorScheme.primary
+                                            Color.White.copy(alpha = 0.65f)
                                         } else {
-                                            Color.White.copy(alpha = 0.25f)
+                                            otherFaceGray.copy(alpha = 0.35f)
                                         },
                                         shape = RoundedCornerShape(50)
                                     )
@@ -2510,20 +2713,16 @@ internal fun PersonFullPhotoPreviewDialog(
                                             text = person.displayTitle,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = if (isActive) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                Color.White
-                                            },
+                                            color = if (isActive) Color.White else Color(0xFFD5DAE2),
                                             maxLines = 1
                                         )
                                         Text(
                                             text = if (person.photoCount == 1) "1 photo" else "${person.photoCount} photos",
                                             fontSize = 10.sp,
                                             color = if (isActive) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+                                                Color.White.copy(alpha = 0.84f)
                                             } else {
-                                                Color.White.copy(alpha = 0.72f)
+                                                Color.White.copy(alpha = 0.65f)
                                             },
                                             maxLines = 1
                                         )

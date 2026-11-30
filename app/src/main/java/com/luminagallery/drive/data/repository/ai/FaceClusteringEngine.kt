@@ -97,7 +97,7 @@ object FaceClusteringEngine {
     )
 
     /** Minimum normalized face bounding-box width relative to image width (solo vs group photo). */
-    const val MIN_RELATIVE_FACE_SIZE: Float = 0.032f
+    const val MIN_RELATIVE_FACE_SIZE: Float = 0.030f
     const val GROUP_MIN_RELATIVE_FACE_SIZE: Float = 0.020f
     const val FOREGROUND_FACE_REL_WIDTH: Float = 0.085f
 
@@ -433,16 +433,147 @@ object FaceClusteringEngine {
         return SimilarityTransform2D(a = a, b = b, tx = tx, ty = ty)
     }
 
+    data class AlignmentPointPairs(
+        val srcPoints: List<Point2D>,
+        val dstPoints: List<Point2D>
+    )
+
+    /**
+     * Orders two detected eyes into `(viewerLeftEye, viewerRightEye)` reliably across the full
+     * 360° roll range (including lying-down babies, couch/bed selfies, and upside-down playful
+     * shots) by checking the 2D orientation cross product `(eyeB - eyeA) × (lowerAnchor - eyeMid) > 0`.
+     * Falls back to X-ordering (`eyeA.x <= eyeB.x`) when neither nose nor mouth is provided.
+     */
+    fun orderAnatomicalEyePair(
+        eyeA: Point2D,
+        eyeB: Point2D,
+        nose: Point2D? = null,
+        mouth: Point2D? = null
+    ): Pair<Point2D, Point2D> {
+        val anchor = when {
+            nose != null && mouth != null -> Point2D(
+                x = nose.x * 0.35f + mouth.x * 0.65f,
+                y = nose.y * 0.35f + mouth.y * 0.65f
+            )
+            mouth != null -> mouth
+            else -> nose
+        }
+        if (anchor != null) {
+            val midX = (eyeA.x + eyeB.x) * 0.5f
+            val midY = (eyeA.y + eyeB.y) * 0.5f
+            val cross = (eyeB.x - eyeA.x) * (anchor.y - midY) - (eyeB.y - eyeA.y) * (anchor.x - midX)
+            if (abs(cross) > 1e-2f) {
+                return if (cross > 0f) eyeA to eyeB else eyeB to eyeA
+            }
+        }
+        return if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+    }
+
+    /**
+     * Builds canonical InsightFace `112×112` Procrustes landmark correspondences:
+     *  - Full 2-eye alignment (2 to 5 points) using 360°-safe [orderAnatomicalEyePair] and
+     *    eye-axis-aligned mouth corner ordering so sideways/lying-down/upside-down faces rotate
+     *    cleanly upright without swapping eyes or lips.
+     *  - Single-eye + nose + mouth 3-point Procrustes alignment for extreme edge-cropped close-up
+     *    selfies where one eye is outside the photo border, inferring left vs. right eye from the
+     *    rotation-invariant `(singleEye - nose) × (mouth - nose)` sign.
+     */
+    fun buildCanonicalAlignmentPointPairs(
+        eyeA: Point2D?,
+        eyeB: Point2D?,
+        nose: Point2D?,
+        mouthLeft: Point2D?,
+        mouthRight: Point2D?,
+        mouthBottom: Point2D?,
+        templateScaleFactor: Float = 1.0f
+    ): AlignmentPointPairs? {
+        fun scaleCanonical(p: Point2D): Point2D {
+            if (templateScaleFactor == 1.0f) return p
+            val cx = 56f
+            val cy = 56f
+            return Point2D(
+                x = cx + (p.x - cx) * templateScaleFactor,
+                y = cy + (p.y - cy) * templateScaleFactor
+            )
+        }
+
+        val mouthCenter = when {
+            mouthLeft != null && mouthRight != null -> Point2D(
+                x = (mouthLeft.x + mouthRight.x) * 0.5f,
+                y = (mouthLeft.y + mouthRight.y) * 0.5f
+            )
+            else -> mouthBottom
+        }
+
+        if (eyeA != null && eyeB != null) {
+            val (viewerLeftEye, viewerRightEye) = orderAnatomicalEyePair(eyeA, eyeB, nose, mouthCenter)
+            val srcPts = mutableListOf(viewerLeftEye, viewerRightEye)
+            val dstPts = mutableListOf(
+                scaleCanonical(CANONICAL_112_LEFT_EYE),
+                scaleCanonical(CANONICAL_112_RIGHT_EYE)
+            )
+            if (nose != null) {
+                srcPts.add(nose)
+                dstPts.add(scaleCanonical(CANONICAL_112_NOSE))
+            }
+            if (mouthLeft != null && mouthRight != null) {
+                val ex = viewerRightEye.x - viewerLeftEye.x
+                val ey = viewerRightEye.y - viewerLeftEye.y
+                val dot = (mouthRight.x - mouthLeft.x) * ex + (mouthRight.y - mouthLeft.y) * ey
+                val (vMouthL, vMouthR) = if (dot >= 0f) mouthLeft to mouthRight else mouthRight to mouthLeft
+                srcPts.add(vMouthL)
+                srcPts.add(vMouthR)
+                dstPts.add(scaleCanonical(CANONICAL_112_MOUTH_LEFT))
+                dstPts.add(scaleCanonical(CANONICAL_112_MOUTH_RIGHT))
+            } else if (mouthBottom != null) {
+                srcPts.add(mouthBottom)
+                dstPts.add(scaleCanonical(CANONICAL_112_MOUTH_CENTER))
+            }
+            return AlignmentPointPairs(srcPts, dstPts)
+        }
+
+        // Single-eye + nose + mouth 3-point Procrustes alignment for border-cropped close-up selfies
+        val singleEye = eyeA ?: eyeB
+        if (singleEye != null && nose != null && mouthCenter != null) {
+            val vx = singleEye.x - nose.x
+            val vy = singleEye.y - nose.y
+            val dx = mouthCenter.x - nose.x
+            val dy = mouthCenter.y - nose.y
+            val vLen = hypot(vx.toDouble(), vy.toDouble()).toFloat()
+            val dLen = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            val cross = vx * dy - vy * dx
+            if (vLen >= 4f && dLen >= 4f && abs(cross) >= vLen * dLen * 0.20f) {
+                val canonicalEye = if (cross < 0f) CANONICAL_112_LEFT_EYE else CANONICAL_112_RIGHT_EYE
+                return AlignmentPointPairs(
+                    srcPoints = listOf(singleEye, nose, mouthCenter),
+                    dstPoints = listOf(
+                        scaleCanonical(canonicalEye),
+                        scaleCanonical(CANONICAL_112_NOSE),
+                        scaleCanonical(CANONICAL_112_MOUTH_CENTER)
+                    )
+                )
+            }
+        }
+        return null
+    }
+
     /**
      * Computes eye-line roll angle in degrees from two eyes regardless of which one ML Kit labeled
-     * LEFT_EYE vs RIGHT_EYE (always orienting from viewer-left smaller X to viewer-right larger X).
+     * LEFT_EYE vs RIGHT_EYE. When [nose] or [mouth] is supplied, uses 360°-safe anatomical eye
+     * ordering so lying-down or upside-down heads compute the true roll up to `±maxAbsDegrees`.
      */
-    fun computeUprightEyeRollDegrees(eyeA: Point2D, eyeB: Point2D): Float {
-        val (viewerLeft, viewerRight) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+    fun computeUprightEyeRollDegrees(
+        eyeA: Point2D,
+        eyeB: Point2D,
+        nose: Point2D? = null,
+        mouth: Point2D? = null,
+        maxAbsDegrees: Float = 45f
+    ): Float {
+        val (viewerLeft, viewerRight) = orderAnatomicalEyePair(eyeA, eyeB, nose, mouth)
         val dx = (viewerRight.x - viewerLeft.x).toDouble()
         val dy = (viewerRight.y - viewerLeft.y).toDouble()
         if (hypot(dx, dy) < 4.0) return 0f
-        return Math.toDegrees(kotlin.math.atan2(dy, dx)).toFloat().coerceIn(-45f, 45f)
+        return Math.toDegrees(kotlin.math.atan2(dy, dx)).toFloat().coerceIn(-maxAbsDegrees, maxAbsDegrees)
     }
 
     /**
@@ -468,31 +599,55 @@ object FaceClusteringEngine {
         hasClassification: Boolean,
         minFacePx: Float = 52f,
         isGroupPhoto: Boolean = false,
-        allowPartialForegroundLandmarks: Boolean = false
+        allowPartialForegroundLandmarks: Boolean = false,
+        allowLargeRoll: Boolean = false
     ): Boolean {
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
         val relWidth = if (imageWidthPx > 0f) w / imageWidthPx else 0f
         val isLargeForeground = relWidth >= FOREGROUND_FACE_REL_WIDTH && w >= 64f
+        val isGiantCloseup = relWidth >= 0.24f && w >= 120f
+        val touchesHorizontalBorder = imageWidthPx > 0f &&
+            (bboxLeft <= imageWidthPx * 0.035f || bboxRight >= imageWidthPx * 0.965f)
         val effectiveMinPx = if (isGroupPhoto) minOf(minFacePx, 34f) else minFacePx
         val effectiveMinRel = if (isGroupPhoto) GROUP_MIN_RELATIVE_FACE_SIZE else MIN_RELATIVE_FACE_SIZE
-        val maxYaw = if (isGroupPhoto || isLargeForeground) GROUP_MAX_ABS_EULER_Y else MAX_ABS_EULER_Y
-        val maxPitch = if (isGroupPhoto || isLargeForeground) GROUP_MAX_ABS_EULER_X else MAX_ABS_EULER_X
+        val maxYaw = when {
+            isGiantCloseup -> 50f
+            isGroupPhoto || isLargeForeground -> GROUP_MAX_ABS_EULER_Y
+            else -> MAX_ABS_EULER_Y
+        }
+        val maxPitch = when {
+            isGiantCloseup -> 38f
+            isGroupPhoto || isLargeForeground -> GROUP_MAX_ABS_EULER_X
+            else -> MAX_ABS_EULER_X
+        }
 
         if (w < effectiveMinPx || h < effectiveMinPx) return false
         if (imageWidthPx > 0f && relWidth < effectiveMinRel) return false
         val aspect = w / h.coerceAtLeast(1f)
-        if (aspect !in 0.56f..1.52f) return false
+        val minAspect = if (isGiantCloseup && touchesHorizontalBorder) 0.40f else 0.56f
+        val maxAspect = if (isGiantCloseup && touchesHorizontalBorder) 1.65f else 1.52f
+        if (aspect !in minAspect..maxAspect) return false
         if (abs(eulerY) > maxYaw || abs(eulerX) > maxPitch) return false
-        // ML Kit often omits eye-open/smile probabilities on sunglasses, shadowed portraits, or babies;
-        // never drop a clear foreground subject or group face purely for missing classification!
-        if (!isGroupPhoto && !isLargeForeground && !hasClassification) return false
+        // ML Kit routinely omits eye-open/smile probabilities on full-body portraits (40–75px),
+        // sunglasses, shadowed portraits, or babies; only require classification when full 4-landmark
+        // confirmation is ALSO missing on a non-foreground non-group face!
+        val hasAllFourLandmarks = eyeA != null && eyeB != null && nose != null && mouth != null
+        if (!isGroupPhoto && !isLargeForeground && !hasClassification && !hasAllFourLandmarks) return false
 
-        // Always require both eyes. By default require all 4 primary landmarks (blocks animals with
-        // missing mouth). In non-animal scenes, large foreground subjects may pass with 3 landmarks
-        // (eyes + nose or eyes + mouth) so a hand/cup/scarf over mouth never hides the main subject!
-        if (eyeA == null || eyeB == null) return false
-        val allowThreeLandmarks = allowPartialForegroundLandmarks && isLargeForeground
+        // Always require both eyes unless a giant edge-cropped close-up selfie has one eye clipped off-frame.
+        // In non-animal scenes, allow 3 landmarks (eyes + nose or eyes + mouth) for foreground subjects
+        // AND huddled group faces where a shoulder/hand/wide laugh obscures the mouth!
+        val presentEyeCount = (if (eyeA != null) 1 else 0) + (if (eyeB != null) 1 else 0)
+        val allowEdgeCroppedSingleEye = allowPartialForegroundLandmarks &&
+            isGiantCloseup &&
+            touchesHorizontalBorder &&
+            (hasClassification || w >= 180f)
+        if (presentEyeCount < 2 && !(allowEdgeCroppedSingleEye && presentEyeCount == 1 && nose != null && mouth != null)) {
+            return false
+        }
+        val allowThreeLandmarks = allowPartialForegroundLandmarks &&
+            (isLargeForeground || (relWidth >= 0.075f && w >= 58f) || (isGroupPhoto && (hasClassification || w >= 48f)))
         if (!allowThreeLandmarks && (nose == null || mouth == null)) return false
         if (nose == null && mouth == null) return false
 
@@ -502,32 +657,54 @@ object FaceClusteringEngine {
         fun inBox(p: Point2D): Boolean =
             p.x in (bboxLeft - marginX)..(bboxRight + marginX) &&
                 p.y in (bboxTop - marginY)..(bboxBottom + marginY)
-        if (!inBox(eyeA) || !inBox(eyeB)) return false
+        if (eyeA != null && !inBox(eyeA)) return false
+        if (eyeB != null && !inBox(eyeB)) return false
         if (nose != null && !inBox(nose)) return false
         if (mouth != null && !inBox(mouth)) return false
 
-        // Orient viewer-left -> viewer-right eye vector
-        val (leftEye, rightEye) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+        // Edge-cropped giant close-up with 1 visible eye + nose + mouth: verify vertical order cleanly
+        if (eyeA == null || eyeB == null) {
+            val singleEye = eyeA ?: eyeB ?: return false
+            val n = nose ?: return false
+            val m = mouth ?: return false
+            return n.y > singleEye.y + h * 0.05f && m.y > n.y + h * 0.05f
+        }
+
+        // Orient viewer-left -> viewer-right eye vector (360°-safe when candidate comes from a rotated/lying-down pass)
+        val (leftEye, rightEye) = if (allowLargeRoll) {
+            orderAnatomicalEyePair(eyeA, eyeB, nose, mouth)
+        } else {
+            if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+        }
         val ex = rightEye.x - leftEye.x
         val ey = rightEye.y - leftEye.y
         val eyeDist = hypot(ex.toDouble(), ey.toDouble()).toFloat()
-        if (eyeDist < w * 0.19f || eyeDist > w * 0.68f) return false
-
-        // Orthonormal basis aligned with the face: u = left->right across eyes, v = downward perpendicular
+        if (eyeDist < 4f) return false
         val ux = ex / eyeDist
         val uy = ey / eyeDist
+        val boxSpanAlongEyes = if (allowLargeRoll) {
+            (abs(ux) * w + abs(uy) * h).coerceAtLeast(min(w, h))
+        } else {
+            w
+        }
+        val maxEyeDistRatio = if (isGiantCloseup && touchesHorizontalBorder) 0.80f else 0.68f
+        if (eyeDist < boxSpanAlongEyes * 0.19f || eyeDist > boxSpanAlongEyes * maxEyeDistRatio) return false
+
+        // Orthonormal basis aligned with the face: u = left->right across eyes, v = downward perpendicular
         val vx = -uy
         val vy = ux
         val midEyeX = (leftEye.x + rightEye.x) * 0.5f
         val midEyeY = (leftEye.y + rightEye.y) * 0.5f
+        val maxNoseXRatio = if (isGiantCloseup) 0.90f else 0.70f
+        val maxMouthXRatio = if (isGiantCloseup) 0.95f else 0.74f
 
         var noseRelY: Float? = null
         if (nose != null) {
             val nx = (nose.x - midEyeX) * ux + (nose.y - midEyeY) * uy
             val ny = (nose.x - midEyeX) * vx + (nose.y - midEyeY) * vy
             // Nose must lie below eye line & reasonably centered horizontally
-            if (ny < eyeDist * 0.10f || ny > eyeDist * 1.42f) return false
-            if (abs(nx) > eyeDist * 0.70f) return false
+            if (ny < eyeDist * 0.10f || ny > eyeDist * 1.48f) return false
+            if (abs(nx) > eyeDist * maxNoseXRatio) return false
             noseRelY = ny
         }
 
@@ -536,8 +713,8 @@ object FaceClusteringEngine {
             val my = (mouth.x - midEyeX) * vx + (mouth.y - midEyeY) * vy
             // Mouth must lie strictly below the nose (or clearly below the eyes when nose is occluded)
             val minMouthY = if (noseRelY != null) noseRelY + eyeDist * 0.08f else eyeDist * 0.55f
-            if (my <= minMouthY || my > eyeDist * 2.45f) return false
-            if (abs(mx) > eyeDist * 0.74f) return false
+            if (my <= minMouthY || my > eyeDist * 2.55f) return false
+            if (abs(mx) > eyeDist * maxMouthXRatio) return false
         }
 
         return true
@@ -609,18 +786,23 @@ object FaceClusteringEngine {
         val relWidth = if (imageWidthPx > 0f) faceWidthPx / imageWidthPx else 0f
 
         // 1. Completely out-of-focus bokeh / unreadable blur smudge at any size
-        if (sharpnessScore > 0f && sharpnessScore < 6.5f) return true
+        val minSharpFloor = if (relWidth >= 0.20f) 5.5f else 6.5f
+        if (sharpnessScore > 0f && sharpnessScore < minSharpFloor) return true
 
         // 2. Washed-out, shadowed, or barely visible ghost face with minimal tonal contrast
-        if (contrastScore > 0f && contrastScore < 13f && (relWidth < 0.085f || sharpnessScore < 12f)) {
+        //    (exempt large foreground close-ups >= 20% width under dim/neon club lighting!)
+        if (relWidth < 0.20f && contrastScore > 0f && contrastScore < 13f &&
+            (relWidth < 0.085f || sharpnessScore < 12f)
+        ) {
             return true
         }
 
-        // 3. Low-resolution + soft/blurry background head
-        val smallPixelFloor = if (isGroupPhoto) 48f else 62f
-        val smallRelFloor = if (isGroupPhoto) 0.045f else 0.058f
+        // 3. Low-resolution + soft/blurry background head (calibrated so crisp 48–60px full-body
+        //    portraits with smooth skin are preserved while genuinely blurry background heads drop)
+        val smallPixelFloor = 48f
+        val smallRelFloor = if (isGroupPhoto) 0.042f else 0.046f
         if ((minSidePx < smallPixelFloor || relWidth < smallRelFloor) &&
-            sharpnessScore > 0f && sharpnessScore < 12.5f
+            sharpnessScore > 0f && sharpnessScore < 11.5f
         ) {
             return true
         }
@@ -661,9 +843,15 @@ object FaceClusteringEngine {
                 f.sharpnessScore < maxForegroundSharpness * 0.42f
             val nearOuterBorder = f.box.centerX < 0.08f || f.box.centerX > 0.92f ||
                 f.box.centerY < 0.08f || f.box.centerY > 0.92f
-            val tinyStrayInNonGroup = faces.size <= 2 &&
-                relW < 0.048f &&
-                ((f.sharpnessScore > 0f && f.sharpnessScore < 18f) || nearOuterBorder)
+            // In a solo 1-face photo, there is NO larger foreground subject dwarfing the person:
+            // preserve full-body subjects (4%–8% width) and only treat extreme tiny edge specks as passersby.
+            val tinyStrayInNonGroup = if (faces.size == 1) {
+                relW < 0.036f && ((f.sharpnessScore > 0f && f.sharpnessScore < 14f) || nearOuterBorder)
+            } else {
+                faces.size <= 2 &&
+                    relW < 0.048f &&
+                    ((f.sharpnessScore > 0f && f.sharpnessScore < 18f) || nearOuterBorder)
+            }
 
             result[f.index] = if (dwarfedByForeground || bokehBlurredBackground || tinyStrayInNonGroup) {
                 FaceSalienceTier.BACKGROUND_PASSERBY
@@ -800,7 +988,7 @@ object FaceClusteringEngine {
     ): Float {
         if (abs(eulerX) > 16f || eyeA == null || eyeB == null || nose == null || mouth == null) return 0f
         if (bboxWidth <= 0f || bboxHeight <= 0f) return 0f
-        val (leftEye, rightEye) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+        val (leftEye, rightEye) = orderAnatomicalEyePair(eyeA, eyeB, nose, mouth)
         val ex = rightEye.x - leftEye.x
         val ey = rightEye.y - leftEye.y
         val eyeDist = hypot(ex.toDouble(), ey.toDouble()).toFloat()
@@ -834,6 +1022,24 @@ object FaceClusteringEngine {
         if (imageWidth < 360 || imageHeight < 360) return emptyList()
         val aspect = imageWidth.toFloat() / imageHeight.toFloat()
         val baseTiles = when {
+            faceCountPass1 >= 6 && imageWidth >= 720 && imageHeight >= 480 -> {
+                // Very crowded group / class / wedding photo (6+ faces): 3×2 overlapping fine grid
+                // (42% width × 58% height -> ~13% horizontal & ~16% vertical overlap) so back-row heads
+                // reach ~2.4× resolution without falling into interior seams!
+                val tileW = (imageWidth * 0.42f).roundToInt().coerceIn(240, imageWidth)
+                val tileH = (imageHeight * 0.58f).roundToInt().coerceIn(240, imageHeight)
+                val midX = ((imageWidth - tileW) * 0.5f).roundToInt().coerceAtLeast(0)
+                val rightX = (imageWidth - tileW).coerceAtLeast(0)
+                val bottomY = (imageHeight - tileH).coerceAtLeast(0)
+                listOf(
+                    TileRegion(0, 0, tileW, tileH),
+                    TileRegion(midX, 0, tileW, tileH),
+                    TileRegion(rightX, 0, tileW, tileH),
+                    TileRegion(0, bottomY, tileW, tileH),
+                    TileRegion(midX, bottomY, tileW, tileH),
+                    TileRegion(rightX, bottomY, tileW, tileH)
+                )
+            }
             aspect >= 1.75f -> {
                 // Wide group photo / panorama: 3 overlapping horizontal bands (48% width each)
                 val tileW = (imageWidth * 0.48f).roundToInt().coerceIn(240, imageWidth)
@@ -888,6 +1094,120 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Computes a focused horizontal neighbor-band crop centered on the eye-level row of already-found
+     * face(s) so huddled shoulder-to-shoulder people standing right beside a detected face (e.g.
+     * 3 kids/friends side-by-side under an arch) get zoomed to ~160–220px per face in one crisp tile!
+     */
+    fun computeNeighborBandTileRegion(
+        imageWidth: Int,
+        imageHeight: Int,
+        detectedBoxes: List<PersonMemoryEngine.FaceBox>
+    ): TileRegion? {
+        if (imageWidth < 240 || imageHeight < 240 || detectedBoxes.isEmpty()) return null
+        val avgW = detectedBoxes.map { it.width }.average().toFloat()
+        val avgH = detectedBoxes.map { it.height }.average().toFloat()
+        // Only needed when faces are small/medium (< 22% width); huge close-ups use the padded closeup pass!
+        if (avgW <= 0.01f || avgW >= 0.22f || avgH <= 0.01f) return null
+
+        val minL = detectedBoxes.minOf { it.left }
+        val maxR = detectedBoxes.maxOf { it.right }
+        val minT = detectedBoxes.minOf { it.top }
+        val maxB = detectedBoxes.maxOf { it.bottom }
+
+        val bandL = ((minL - avgW * 3.2f).coerceAtLeast(0f) * imageWidth).roundToInt()
+        val bandR = ((maxR + avgW * 3.2f).coerceAtMost(1f) * imageWidth).roundToInt()
+        val bandT = ((minT - avgH * 1.15f).coerceAtLeast(0f) * imageHeight).roundToInt()
+        val bandB = ((maxB + avgH * 1.35f).coerceAtMost(1f) * imageHeight).roundToInt()
+
+        val w = (bandR - bandL).coerceAtMost(imageWidth)
+        val h = (bandB - bandT).coerceAtMost(imageHeight)
+        if (w < 160 || h < 120) return null
+        // Skip if the band already covers almost the entire photo (no meaningful zoom gain)
+        if (w >= imageWidth * 0.90f && h >= imageHeight * 0.85f) return null
+        return TileRegion(left = bandL, top = bandT, width = w, height = h)
+    }
+
+    /**
+     * Detects extreme monochromatic LED / neon / club / concert color-cast lighting (e.g. heavy
+     * blue/purple lighting where green collapses to ~10% of blue) so a channel-balanced monochrome
+     * rescue pass can recover faces that RGB skin-tone detectors miss!
+     */
+    fun isExtremeColorCast(meanR: Float, meanG: Float, meanB: Float): Boolean {
+        val maxC = max(meanR, max(meanG, meanB))
+        val minC = min(meanR, min(meanG, meanB))
+        if (maxC < 35f) return false
+        return (minC / maxC) < 0.45f
+    }
+
+    /**
+     * Converts an ARGB pixel buffer with extreme neon/colored lighting into an energy-weighted,
+     * percentile auto-leveled neutral grayscale ARGB buffer (R=G=B) so dead color channels (e.g.
+     * G=12 under purple LEDs) stop destroying facial contrast for ML Kit & BlazeFace!
+     */
+    fun convertToChannelBalancedMonochrome(pixels: IntArray): IntArray {
+        if (pixels.isEmpty()) return pixels
+        var sumR = 0.0
+        var sumG = 0.0
+        var sumB = 0.0
+        val stride = (pixels.size / 2048).coerceAtLeast(1)
+        var count = 0
+        var i = 0
+        while (i < pixels.size) {
+            val px = pixels[i]
+            sumR += (px ushr 16) and 0xFF
+            sumG += (px ushr 8) and 0xFF
+            sumB += px and 0xFF
+            count++
+            i += stride
+        }
+        val invCount = 1.0 / count.coerceAtLeast(1)
+        val mR = (sumR * invCount).toFloat().coerceAtLeast(1f)
+        val mG = (sumG * invCount).toFloat().coerceAtLeast(1f)
+        val mB = (sumB * invCount).toFloat().coerceAtLeast(1f)
+        val total = mR + mG + mB
+        // Weight each channel proportionally to its actual light energy so active LED channels carry full detail
+        val wR = mR / total
+        val wG = mG / total
+        val wB = mB / total
+
+        val rawGray = IntArray(pixels.size)
+        val hist = IntArray(256)
+        for (idx in pixels.indices) {
+            val px = pixels[idx]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val v = (r * wR + g * wG + b * wB).roundToInt().coerceIn(0, 255)
+            rawGray[idx] = v
+            hist[v]++
+        }
+
+        // Robust 2nd..98th percentile contrast stretch to [16..240]
+        val lowTarget = (pixels.size * 0.02f).toInt()
+        val highTarget = (pixels.size * 0.98f).toInt()
+        var acc = 0
+        var pLow = 0
+        var pHigh = 255
+        var foundLow = false
+        for (bin in 0..255) {
+            acc += hist[bin]
+            if (!foundLow && acc >= lowTarget) {
+                pLow = bin
+                foundLow = true
+            }
+            if (acc >= highTarget) {
+                pHigh = bin
+                break
+            }
+        }
+        val span = (pHigh - pLow).coerceAtLeast(16).toFloat()
+        return IntArray(pixels.size) { idx ->
+            val stretched = (((rawGray[idx] - pLow) / span) * 224f + 16f).roundToInt().coerceIn(0, 255)
+            (0xFF shl 24) or (stretched shl 16) or (stretched shl 8) or stretched
+        }
+    }
+
+    /**
      * Returns true if a face box detected inside [tile] is cut off by an *interior* edge of the tile
      * (meaning the overlapping neighbor tile sees the whole face intact). Faces touching the actual
      * outer boundary of the full photo are NOT considered clipped.
@@ -916,7 +1236,8 @@ object FaceClusteringEngine {
     fun <T> deduplicateDetectedFaces(
         items: List<T>,
         boxOf: (T) -> PersonMemoryEngine.FaceBox,
-        scoreOf: (T) -> Float
+        scoreOf: (T) -> Float,
+        mergeDuplicate: ((kept: T, duplicate: T) -> T)? = null
     ): List<T> {
         if (items.size <= 1) return items
         val sorted = items.sortedByDescending(scoreOf)
@@ -925,20 +1246,55 @@ object FaceClusteringEngine {
         for (candidate in sorted) {
             val box = boxOf(candidate)
             if (!box.isValidBox) continue
-            val isDuplicate = keptBoxes.any { existing ->
+            var dupIdx = -1
+            for (k in keptBoxes.indices) {
+                val existing = keptBoxes[k]
                 val iou = PersonMemoryEngine.computeIoU(box, existing)
-                if (iou >= 0.35f) return@any true
-                val areaRatio = if (existing.area > 1e-6f) box.area / existing.area else 0f
-                areaRatio in 0.35f..2.85f &&
-                    PersonMemoryEngine.containsPoint(existing, box.centerX, box.centerY) &&
-                    PersonMemoryEngine.containsPoint(box, existing.centerX, existing.centerY)
+                val isMatch = if (iou >= 0.42f) {
+                    true
+                } else {
+                    val areaRatio = if (existing.area > 1e-6f) box.area / existing.area else 0f
+                    areaRatio in 0.35f..2.85f &&
+                        PersonMemoryEngine.containsPoint(existing, box.centerX, box.centerY) &&
+                        PersonMemoryEngine.containsPoint(box, existing.centerX, existing.centerY)
+                }
+                if (isMatch) {
+                    dupIdx = k
+                    break
+                }
             }
-            if (!isDuplicate) {
+            if (dupIdx < 0) {
                 kept.add(candidate)
                 keptBoxes.add(box)
+            } else if (mergeDuplicate != null) {
+                kept[dupIdx] = mergeDuplicate(kept[dupIdx], candidate)
             }
         }
         return kept
+    }
+
+    /**
+     * Filters newly detected face candidates down to ONLY those that do not overlap any already
+     * recorded face box on the same photo (active or user-excluded). Used by the non-destructive
+     * missed-face backfill so existing faces, user assignments, and exclusions are never duplicated
+     * or resurrected.
+     */
+    fun <T> filterNewlyDiscoveredFaceCandidates(
+        candidates: List<T>,
+        existingBoxes: List<PersonMemoryEngine.FaceBox>,
+        boxOf: (T) -> PersonMemoryEngine.FaceBox,
+        overlapIouThreshold: Float = 0.28f
+    ): List<T> {
+        if (candidates.isEmpty() || existingBoxes.isEmpty()) return candidates
+        return candidates.filter { cand ->
+            val box = boxOf(cand)
+            if (!box.isValidBox) return@filter false
+            existingBoxes.none { existing ->
+                PersonMemoryEngine.computeIoU(box, existing) >= overlapIouThreshold ||
+                    PersonMemoryEngine.containsPoint(existing, box.centerX, box.centerY) ||
+                    PersonMemoryEngine.containsPoint(box, existing.centerX, existing.centerY)
+            }
+        }
     }
 
     fun encodeEmbedding(vector: FloatArray): ByteArray {
@@ -1571,6 +1927,49 @@ object FaceClusteringEngine {
         return cosineSimilarity(a, b).coerceIn(0f, 1f)
     }
 
+    internal const val TORSO_SHARED_OUTFIT_CONFLICT_COSINE = 0.75f
+
+    /**
+     * Distinctiveness guard for outing clothing Re-ID: returns `true` when `>= 2` distinct people
+     * wore a very similar outfit (`torsoSim >= 0.75`) during the same outing window (e.g. siblings
+     * in matching hoodies, sports jerseys, school uniforms, or couples in matching shirts).
+     * When true, clothing is NOT unique to one individual and the torso bonus is suppressed so
+     * look-alike siblings in matching outfits are never biased onto each other's cluster!
+     */
+    fun isOutingOutfitAmbiguousAcrossPeople(
+        queryTorso: FloatArray?,
+        context: PhotoMatchContext,
+        candidates: List<ClusterCandidate>
+    ): Boolean {
+        if (queryTorso == null || queryTorso.size != TORSO_DESCRIPTOR_DIM || context.photoEpochMs <= 0L) {
+            return false
+        }
+        val cleanAlbum = context.albumId?.takeIf { it.isNotBlank() }
+        val cleanCity = context.city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+        var matchingPeopleCount = 0
+        for (c in candidates) {
+            if (c.entityKind != PersonClusterEntity.KIND_HUMAN || c.recentMoments.isEmpty()) continue
+            var matchedThisPerson = false
+            for (moment in c.recentMoments) {
+                val mTorso = moment.torsoDescriptor ?: continue
+                if (moment.epochMs <= 0L) continue
+                val dt = abs(context.photoEpochMs - moment.epochMs)
+                val sameAlbum = cleanAlbum != null && moment.albumId == cleanAlbum
+                val sameCity = cleanCity != null && moment.city?.trim()?.lowercase(Locale.US) == cleanCity
+                val maxWin = if (sameAlbum || sameCity) TORSO_ALBUM_WINDOW_MS else TORSO_OUTING_WINDOW_MS
+                if (dt <= maxWin && computeTorsoSimilarity(queryTorso, mTorso) >= TORSO_SHARED_OUTFIT_CONFLICT_COSINE) {
+                    matchedThisPerson = true
+                    break
+                }
+            }
+            if (matchedThisPerson) {
+                matchingPeopleCount++
+                if (matchingPeopleCount >= 2) return true
+            }
+        }
+        return false
+    }
+
     /**
      * Computes a strictly bounded context similarity boost:
      *  - Youth faces (`<= 0.070f`): tight burst / same-outing / same-day+city temporal proximity
@@ -1859,10 +2258,18 @@ object FaceClusteringEngine {
         isBackgroundPasserby: Boolean = false
     ): MatchResult? {
         if (embedding.isEmpty() || candidates.isEmpty()) return null
-        val effectiveContext = if (context.photoEpochMs <= 0L && photoEpochMs > 0L) {
+        val baseContext = if (context.photoEpochMs <= 0L && photoEpochMs > 0L) {
             context.copy(photoEpochMs = photoEpochMs)
         } else {
             context
+        }
+        // Suppress outing clothing Re-ID whenever >= 2 distinct people wore matching outfits in the same outing!
+        val effectiveContext = if (baseContext.torsoDescriptor != null &&
+            isOutingOutfitAmbiguousAcrossPeople(baseContext.torsoDescriptor, baseContext, candidates)
+        ) {
+            baseContext.copy(torsoDescriptor = null)
+        } else {
+            baseContext
         }
         var bestCandidate: ClusterCandidate? = null
         var bestMatchedBand = FaceAgeBand.STANDARD
@@ -1963,7 +2370,26 @@ object FaceClusteringEngine {
         if (faces.isEmpty() || candidates.isEmpty()) return emptyMap()
         val assigned = LinkedHashMap<Int, MatchResult>(faces.size)
         val usedPersonIds = HashSet<String>(alreadyUsedPersonIds)
-        val remaining = faces.toMutableList()
+        // If >= 2 faces in THIS photo wear matching outfits (e.g. siblings in matching hoodies or
+        // teammates in uniforms), suppress their torso clothing Re-ID bonus immediately on photo #1!
+        val sharedOutfitFaceIndices = HashSet<Int>()
+        for (i in faces.indices) {
+            val torsoA = faces[i].context.torsoDescriptor ?: continue
+            for (j in (i + 1) until faces.size) {
+                val torsoB = faces[j].context.torsoDescriptor ?: continue
+                if (computeTorsoSimilarity(torsoA, torsoB) >= TORSO_SHARED_OUTFIT_CONFLICT_COSINE) {
+                    sharedOutfitFaceIndices.add(faces[i].faceIndex)
+                    sharedOutfitFaceIndices.add(faces[j].faceIndex)
+                }
+            }
+        }
+        val remaining = faces.mapTo(ArrayList(faces.size)) { f ->
+            if (f.faceIndex in sharedOutfitFaceIndices && f.context.torsoDescriptor != null) {
+                f.copy(context = f.context.copy(torsoDescriptor = null))
+            } else {
+                f
+            }
+        }
 
         while (remaining.isNotEmpty()) {
             var chosenFaceIdxInList = -1

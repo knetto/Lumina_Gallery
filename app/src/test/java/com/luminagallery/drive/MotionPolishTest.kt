@@ -3,6 +3,7 @@ package com.luminagallery.drive
 import androidx.activity.BackEventCompat
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import com.luminagallery.drive.data.repository.LiveTextWord
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
@@ -14,6 +15,7 @@ import com.luminagallery.drive.ui.components.morphScale
 import com.luminagallery.drive.ui.components.returnMorphScrollDelta
 import com.luminagallery.drive.ui.screens.stories.StoryMorphMath
 import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
+import com.luminagallery.drive.ui.screens.viewer.LiveTextGeometry
 import com.luminagallery.drive.ui.screens.viewer.OverlayFaceItem
 import com.luminagallery.drive.ui.screens.viewer.ViewerDismissDrag
 import org.junit.Assert.assertEquals
@@ -430,5 +432,50 @@ class MotionPolishTest {
         assertEquals(initial.centerX, scaledUp.centerX, 0.001f)
         assertEquals(initial.centerY, scaledUp.centerY, 0.001f)
         assertEquals(0.25f, scaledUp.width, 0.001f)
+    }
+
+    @Test
+    fun liveTextGeometry_hitTestsWordsTracksMultilineDragBuildsParagraphTextAndExtractsUrls() {
+        val imageRect = Rect(0f, 100f, 1000f, 1100f) // 1000x1000 fitted image
+        val words = listOf(
+            LiveTextWord(0, blockIndex = 0, lineIndex = 0, wordIndexInLine = 0, text = "Hello", left = 0.10f, top = 0.20f, right = 0.25f, bottom = 0.25f),
+            LiveTextWord(1, blockIndex = 0, lineIndex = 0, wordIndexInLine = 1, text = "world", left = 0.28f, top = 0.20f, right = 0.44f, bottom = 0.25f),
+            LiveTextWord(2, blockIndex = 0, lineIndex = 1, wordIndexInLine = 0, text = "Visit", left = 0.10f, top = 0.28f, right = 0.22f, bottom = 0.33f),
+            LiveTextWord(3, blockIndex = 0, lineIndex = 1, wordIndexInLine = 1, text = "www.lumina.app.", left = 0.25f, top = 0.28f, right = 0.55f, bottom = 0.33f),
+            LiveTextWord(4, blockIndex = 1, lineIndex = 2, wordIndexInLine = 0, text = "Footer", left = 0.10f, top = 0.60f, right = 0.26f, bottom = 0.65f)
+        )
+
+        // 1. Direct word hit, padded hit, and blank-area miss
+        assertEquals(1, LiveTextGeometry.hitTestWord(Offset(350f, 325f), words, imageRect, paddingPx = 20f))
+        assertEquals(0, LiveTextGeometry.hitTestWord(Offset(88f, 325f), words, imageRect, paddingPx = 20f))
+        assertNull(LiveTextGeometry.hitTestWord(Offset(850f, 950f), words, imageRect, paddingPx = 20f))
+
+        // 2. Dragging across lines resolves reading-order word cleanly
+        assertEquals(3, LiveTextGeometry.findNearestWordForDrag(Offset(420f, 405f), words, imageRect))
+        assertEquals(4, LiveTextGeometry.findNearestWordForDrag(Offset(180f, 725f), words, imageRect))
+
+        // 3. Selected text preserves spaces within line, \n between lines, and \n\n between blocks
+        assertEquals("Hello world", LiveTextGeometry.buildSelectedText(words, 0..1))
+        assertEquals("Hello world\nVisit www.lumina.app.\n\nFooter", LiveTextGeometry.buildSelectedText(words, 0..4))
+        assertEquals("world\nVisit", LiveTextGeometry.buildSelectedText(words, 2..1)) // handles reversed range too!
+
+        // 4. Start & end teardrop handles hit-test accurately
+        val firstR = LiveTextGeometry.mapWordToScreen(words[0], imageRect)
+        val lastR = LiveTextGeometry.mapWordToScreen(words[3], imageRect)
+        val (startH, endH) = LiveTextGeometry.computeHandleCenters(firstR, lastR, handleOffsetPx = 24f)
+        assertEquals(
+            LiveTextGeometry.SelectionDragMode.START_HANDLE,
+            LiveTextGeometry.hitTestSelectionHandle(startH + Offset(4f, 2f), startH, endH, hitRadiusPx = 40f)
+        )
+        assertEquals(
+            LiveTextGeometry.SelectionDragMode.END_HANDLE,
+            LiveTextGeometry.hitTestSelectionHandle(endH - Offset(3f, 4f), startH, endH, hitRadiusPx = 40f)
+        )
+        assertNull(LiveTextGeometry.hitTestSelectionHandle(Offset(900f, 900f), startH, endH, hitRadiusPx = 40f))
+
+        // 5. Smart URL extraction normalizes www. links and strips trailing punctuation
+        assertEquals("https://www.lumina.app", LiveTextGeometry.extractFirstUrl("Visit www.lumina.app."))
+        assertEquals("https://example.org/docs", LiveTextGeometry.extractFirstUrl("See https://example.org/docs, thanks!"))
+        assertNull(LiveTextGeometry.extractFirstUrl("Just plain photo text"))
     }
 }

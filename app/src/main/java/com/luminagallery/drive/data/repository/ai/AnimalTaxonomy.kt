@@ -278,10 +278,12 @@ object AnimalTaxonomy {
         wholePhoto: Analysis?,
         mlKitHumanConfidence: Float = 0f,
         hasMlKitCropLabels: Boolean = false,
-        isConfirmedHumanGroupScene: Boolean = false
+        isConfirmedHumanGroupScene: Boolean = false,
+        neuralFaceConfidence: Float = 0f
     ): Boolean {
         val mlKitBoost = if (mlKitHumanConfidence >= 0.50f) mlKitHumanConfidence * 0.40f else 0f
-        val humanEvidence = maxOf(crop.humanCueMass, mlKitBoost)
+        val neuralBoost = if (neuralFaceConfidence >= 0.68f) neuralFaceConfidence * 0.36f else 0f
+        val humanEvidence = maxOf(crop.humanCueMass, mlKitBoost, neuralBoost)
         // Monkeys / apes are by far the most common false positive for a human face detector.
         if (crop.primateMass >= 0.10f && crop.primateMass > humanEvidence * 0.8f) return true
         // Any clearly animal crop (dogs, cats, birds ... summed over all breeds / species).
@@ -289,9 +291,8 @@ object AnimalTaxonomy {
         // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles
         if (crop.fakeFaceMass >= 0.22f && crop.fakeFaceMass > humanEvidence) return true
         // Purely inanimate object crop where ML Kit ran and saw zero strong human portrait cues.
-        // In confirmed multi-person group photos, smaller upscaled crops often include background walls
-        // or tables so we skip this generic inanimate-mass check unless fakeFace/animal cues appear.
-        if (!isConfirmedHumanGroupScene && hasMlKitCropLabels &&
+        // Skip when neural BlazeFace Full-Range strongly confirmed a real face (>= 0.76f) or in group photos.
+        if (!isConfirmedHumanGroupScene && neuralFaceConfidence < 0.76f && hasMlKitCropLabels &&
             mlKitHumanConfidence < 0.48f && crop.humanCueMass < 0.12f && crop.inanimateObjectMass >= 0.62f
         ) {
             return true

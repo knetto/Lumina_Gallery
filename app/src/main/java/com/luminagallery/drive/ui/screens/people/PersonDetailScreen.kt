@@ -1640,8 +1640,8 @@ private fun FaceHighlightedPhotoOverlay(
     val container = LocalAppContainer.current
     val imageLoader = LocalGalleryImageLoader.current
     val density = LocalDensity.current
-    val primaryColor = MaterialTheme.colorScheme.primary
-    val onPrimaryColor = MaterialTheme.colorScheme.onPrimary
+    val activePersonBlue = Color(0xFF3B8BFF)
+    val otherFaceGray = Color(0xFFA8B0BC)
 
     val item = info.photo
     val imageModel = remember(item.id, item.localContentUri, item.thumbnailLink) {
@@ -1731,7 +1731,13 @@ private fun FaceHighlightedPhotoOverlay(
                 for ((_, rect) in otherRects) {
                     val cr = CornerRadius(min(cornerPx, min(rect.width, rect.height) * 0.25f))
                     drawRoundRect(
-                        color = Color.White.copy(alpha = 0.65f),
+                        color = otherFaceGray.copy(alpha = 0.06f),
+                        topLeft = Offset(rect.left, rect.top),
+                        size = Size(rect.width, rect.height),
+                        cornerRadius = cr
+                    )
+                    drawRoundRect(
+                        color = otherFaceGray.copy(alpha = 0.72f),
                         topLeft = Offset(rect.left, rect.top),
                         size = Size(rect.width, rect.height),
                         cornerRadius = cr,
@@ -1741,17 +1747,23 @@ private fun FaceHighlightedPhotoOverlay(
 
                 for ((_, rect) in currentRects) {
                     val cr = CornerRadius(min(cornerPx, min(rect.width, rect.height) * 0.25f))
-                    // Soft outer highlight halo
                     drawRoundRect(
-                        color = primaryColor.copy(alpha = 0.34f),
+                        color = activePersonBlue.copy(alpha = 0.14f),
+                        topLeft = Offset(rect.left, rect.top),
+                        size = Size(rect.width, rect.height),
+                        cornerRadius = cr
+                    )
+                    // Soft outer blue highlight halo
+                    drawRoundRect(
+                        color = activePersonBlue.copy(alpha = 0.34f),
                         topLeft = Offset(rect.left, rect.top),
                         size = Size(rect.width, rect.height),
                         cornerRadius = cr,
                         style = Stroke(width = primaryGlow)
                     )
-                    // Crisp inner primary frame
+                    // Crisp inner blue frame
                     drawRoundRect(
-                        color = primaryColor,
+                        color = activePersonBlue,
                         topLeft = Offset(rect.left, rect.top),
                         size = Size(rect.width, rect.height),
                         cornerRadius = cr,
@@ -1760,7 +1772,7 @@ private fun FaceHighlightedPhotoOverlay(
                 }
             }
 
-            // Translucent name tags under other faces in group photos
+            // Muted gray name tags under other faces in group photos
             val pillMarginPx = with(density) { 4.dp.toPx() }
             val approxPillW = with(density) { if (compactLabels) 90.dp.toPx() else 120.dp.toPx() }
             val approxPillH = with(density) { 22.dp.toPx() }
@@ -1777,12 +1789,14 @@ private fun FaceHighlightedPhotoOverlay(
                 }
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = Color(0xB8000000),
-                    modifier = Modifier.offset { IntOffset(pillX.roundToInt(), pillY.roundToInt()) }
+                    color = Color(0xCC242830),
+                    modifier = Modifier
+                        .offset { IntOffset(pillX.roundToInt(), pillY.roundToInt()) }
+                        .border(0.7.dp, otherFaceGray.copy(alpha = 0.45f), RoundedCornerShape(50))
                 ) {
                     Text(
                         text = label,
-                        color = Color.White,
+                        color = Color(0xFFD5DAE2),
                         fontSize = if (compactLabels) 9.5.sp else 11.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -1792,7 +1806,7 @@ private fun FaceHighlightedPhotoOverlay(
                 }
             }
 
-            // Bold accent pill on the exact face detected as the current person
+            // Vibrant blue pill on the exact face detected as the current person
             val targetPillW = with(density) { if (compactLabels) 118.dp.toPx() else 168.dp.toPx() }
             for ((_, rect) in currentRects) {
                 val pillX = (rect.left + rect.width * 0.5f - targetPillW * 0.5f)
@@ -1805,13 +1819,13 @@ private fun FaceHighlightedPhotoOverlay(
                 }
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = primaryColor,
+                    color = activePersonBlue,
                     shadowElevation = 4.dp,
                     modifier = Modifier.offset { IntOffset(pillX.roundToInt(), pillY.roundToInt()) }
                 ) {
                     Text(
                         text = if (compactLabels) currentPersonName else "Detected as $currentPersonName",
-                        color = onPrimaryColor,
+                        color = Color.White,
                         fontSize = if (compactLabels) 10.sp else 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,

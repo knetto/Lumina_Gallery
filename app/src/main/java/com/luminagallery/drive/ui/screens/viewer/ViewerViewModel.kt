@@ -80,6 +80,8 @@ class ViewerViewModel(
     private val initialTappedItem: MediaItem? = null
 ) : ViewModel() {
 
+    val activePersonIds: Set<String> = launchContext.personIds.toSet()
+
     private val isExportingFlow = MutableStateFlow(false)
     private val activePathFlow = MutableStateFlow("Google Drive")
     private val activeExifItemFlow = MutableStateFlow<MediaItem?>(null)

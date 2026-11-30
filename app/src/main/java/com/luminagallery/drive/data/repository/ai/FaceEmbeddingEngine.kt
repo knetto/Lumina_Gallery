@@ -225,48 +225,21 @@ class FaceEmbeddingEngine(private val context: Context) {
         outputSize: Int = inputWidth,
         templateScaleFactor: Float = 1.0f
     ): Bitmap? = runCatching {
-        val eye1 = candidate.leftEye
-        val eye2 = candidate.rightEye
-        val nose = candidate.nose
-        val mouthL = candidate.mouthLeft
-        val mouthR = candidate.mouthRight
-        val mouthB = candidate.mouthBottom
-
-        fun scaleCanonical(p: FaceClusteringEngine.Point2D): FaceClusteringEngine.Point2D {
-            if (templateScaleFactor == 1.0f) return p
-            val cx = 56f
-            val cy = 56f
-            return FaceClusteringEngine.Point2D(
-                x = cx + (p.x - cx) * templateScaleFactor,
-                y = cy + (p.y - cy) * templateScaleFactor
+        val pairs = FaceClusteringEngine.buildCanonicalAlignmentPointPairs(
+            eyeA = candidate.leftEye,
+            eyeB = candidate.rightEye,
+            nose = candidate.nose,
+            mouthLeft = candidate.mouthLeft,
+            mouthRight = candidate.mouthRight,
+            mouthBottom = candidate.mouthBottom,
+            templateScaleFactor = templateScaleFactor
+        )
+        if (pairs != null) {
+            val transform = FaceClusteringEngine.solveSimilarityTransform(
+                srcPoints = pairs.srcPoints,
+                dstPoints = pairs.dstPoints,
+                outputSize = outputSize
             )
-        }
-
-        if (eye1 != null && eye2 != null) {
-            // Always sort viewer-left (smaller x) -> viewer-right (larger x)
-            val (viewerLeftEye, viewerRightEye) = if (eye1.x <= eye2.x) eye1 to eye2 else eye2 to eye1
-
-            val srcPts = mutableListOf(viewerLeftEye, viewerRightEye)
-            val dstPts = mutableListOf(
-                scaleCanonical(FaceClusteringEngine.CANONICAL_112_LEFT_EYE),
-                scaleCanonical(FaceClusteringEngine.CANONICAL_112_RIGHT_EYE)
-            )
-            if (nose != null) {
-                srcPts.add(nose)
-                dstPts.add(scaleCanonical(FaceClusteringEngine.CANONICAL_112_NOSE))
-            }
-            if (mouthL != null && mouthR != null) {
-                val (vMouthL, vMouthR) = if (mouthL.x <= mouthR.x) mouthL to mouthR else mouthR to mouthL
-                srcPts.add(vMouthL)
-                srcPts.add(vMouthR)
-                dstPts.add(scaleCanonical(FaceClusteringEngine.CANONICAL_112_MOUTH_LEFT))
-                dstPts.add(scaleCanonical(FaceClusteringEngine.CANONICAL_112_MOUTH_RIGHT))
-            } else if (mouthB != null) {
-                srcPts.add(mouthB)
-                dstPts.add(scaleCanonical(FaceClusteringEngine.CANONICAL_112_MOUTH_CENTER))
-            }
-
-            val transform = FaceClusteringEngine.solveSimilarityTransform(srcPts, dstPts, outputSize)
             if (transform != null) {
                 val out = Bitmap.createBitmap(outputSize, outputSize, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(out)
@@ -311,10 +284,17 @@ class FaceEmbeddingEngine(private val context: Context) {
 
         val eye1 = candidate.leftEye
         val eye2 = candidate.rightEye
+        val mouthAnchor = candidate.primaryMouthPoint
         val rollDegrees = if (eye1 != null && eye2 != null) {
-            FaceClusteringEngine.computeUprightEyeRollDegrees(eye1, eye2)
+            FaceClusteringEngine.computeUprightEyeRollDegrees(
+                eyeA = eye1,
+                eyeB = eye2,
+                nose = candidate.nose,
+                mouth = mouthAnchor,
+                maxAbsDegrees = if (candidate.nose != null || mouthAnchor != null) 180f else 45f
+            )
         } else {
-            (-candidate.eulerZ).coerceIn(-45f, 45f)
+            (-candidate.eulerZ).coerceIn(-180f, 180f)
         }
 
         val verticalBiasPx = if (paddingFactor > 1.4f) -baseSize * 0.08f else 0f
@@ -587,22 +567,56 @@ class FaceEmbeddingEngine(private val context: Context) {
         const val AVATAR_SIZE_PX = 192
 
         /**
-         * Gentle luminance-percentile contrast stabilization for under-exposed indoor baby photos,
-         * harsh backlit shadows, or washed-out old scanned childhood photographs.
+         * Gentle luminance-percentile contrast & extreme-color-cast stabilization for under-exposed
+         * indoor baby photos, harsh backlit shadows, washed-out old scans, and neon/club LED lighting.
          *
-         * Well-exposed photos (`p95 - p5 >= 115`, `p5 <= 55`, `p95 >= 185`) are returned untouched
-         * with zero allocation so modern sharp portraits stay 100% unaltered.
+         * Well-exposed natural-color portraits (`p95 - p5 >= 115`, `p5 <= 55`, `p95 >= 185`, and no
+         * extreme monochrome color cast) are returned untouched with zero allocation.
          */
         internal fun stabilizeFaceCropPixelsIfNeeded(pixels: IntArray): IntArray {
             if (pixels.isEmpty()) return pixels
             val hist = IntArray(256)
+            var sumR = 0L
+            var sumG = 0L
+            var sumB = 0L
             for (px in pixels) {
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
+                sumR += r
+                sumG += g
+                sumB += b
                 val lum = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
                 hist[lum]++
             }
+            val invN = 1f / pixels.size.toFloat()
+            val meanR = sumR * invN
+            val meanG = sumG * invN
+            val meanB = sumB * invN
+            val extremeColorCast = FaceClusteringEngine.isExtremeColorCast(meanR, meanG, meanB)
+            if (extremeColorCast) {
+                val maxC = max(meanR, max(meanG, meanB)).coerceAtLeast(1f)
+                val minC = minOf(meanR, minOf(meanG, meanB))
+                val ratio = minC / maxC
+                val severity = ((0.45f - ratio) / 0.27f).coerceIn(0.35f, 1.0f)
+                val monoBlend = (0.55f + 0.35f * severity).coerceIn(0.55f, 0.90f)
+                val mono = FaceClusteringEngine.convertToChannelBalancedMonochrome(pixels)
+                val out = IntArray(pixels.size)
+                for (i in pixels.indices) {
+                    val px = pixels[i]
+                    val a = px and 0xFF000000.toInt()
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    val m = (mono[i] shr 16) and 0xFF
+                    val nr = (r + (m - r) * monoBlend).roundToInt().coerceIn(0, 255)
+                    val ng = (g + (m - g) * monoBlend).roundToInt().coerceIn(0, 255)
+                    val nb = (b + (m - b) * monoBlend).roundToInt().coerceIn(0, 255)
+                    out[i] = a or (nr shl 16) or (ng shl 8) or nb
+                }
+                return out
+            }
+
             val lowTarget = (pixels.size * 0.05f).toInt()
             val highTarget = (pixels.size * 0.95f).toInt()
             var acc = 0

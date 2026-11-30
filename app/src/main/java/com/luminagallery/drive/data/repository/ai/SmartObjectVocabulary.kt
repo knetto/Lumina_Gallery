@@ -143,7 +143,8 @@ object SmartObjectVocabulary {
         cropMlKitLabels: List<Pair<String, Float>>,
         cropImageNetLabels: List<Pair<String, Float>>,
         wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList(),
-        isConfirmedHumanGroupScene: Boolean = false
+        isConfirmedHumanGroupScene: Boolean = false,
+        neuralFaceConfidence: Float = 0f
     ): Boolean {
         var maxHardVeto = 0f
         var maxSoftVeto = 0f
@@ -207,23 +208,25 @@ object SmartObjectVocabulary {
             }
         }
         // 1B. Soft background/cosplay veto (posters, cartoons, comics, dolls, plastic):
-        //     vetoes non-human / weak crops, but NEVER kills a face strongly confirmed as human by ML Kit!
+        //     vetoes non-human / weak crops, but NEVER kills a face strongly confirmed as human by ML Kit
+        //     or MediaPipe BlazeFace Full-Range!
+        val stronglyConfirmedHuman = maxMlKitHumanConf >= 0.65f || neuralFaceConfidence >= 0.76f
         if (maxSoftVeto >= 0.22f) {
-            val stronglyConfirmedHuman = maxMlKitHumanConf >= 0.65f
             if (!stronglyConfirmedHuman && (maxSoftVeto >= 0.35f || !mlKitHasAnyHuman || maxSoftVeto >= maxHumanConfirm * 0.60f)) {
                 return true
             }
-            if (stronglyConfirmedHuman && maxSoftVeto >= 0.78f && maxSoftVeto > maxMlKitHumanConf) {
+            if (stronglyConfirmedHuman && maxSoftVeto >= 0.78f && maxSoftVeto > maxOf(maxMlKitHumanConf, neuralFaceConfidence)) {
                 return true
             }
         }
 
         // 2. ML Kit ran on the tight upright face crop and saw ZERO human cues while confidently seeing
         //    inanimate materials/objects (e.g. Plastic, Product, Metal, Wood, Art, Toy, Tableware) or ImageNet objects!
-        //    In confirmed multi-person group photos, smaller soft faces frequently pick up surrounding
-        //    walls/tables/clothing without a direct animal/toy hit, so avoid dropping real group members.
+        //    Skip when BlazeFace Full-Range strongly confirmed a real face (>= 0.76f) or in group photos.
         val topImageNetConf = cropImageNetLabels.firstOrNull()?.second ?: 0f
-        if (!isConfirmedHumanGroupScene && cropMlKitLabels.isNotEmpty() && !mlKitHasAnyHuman && maxHumanConfirm < 0.25f) {
+        if (!isConfirmedHumanGroupScene && neuralFaceConfidence < 0.76f &&
+            cropMlKitLabels.isNotEmpty() && !mlKitHasAnyHuman && maxHumanConfirm < 0.25f
+        ) {
             if (maxInanimateNoHumanConf >= 0.52f || inanimateNoHumanCount >= 2 || topImageNetConf >= 0.25f) {
                 return true
             }
@@ -231,7 +234,7 @@ object SmartObjectVocabulary {
 
         // 3. Whole-photo context veto: when the entire photo is clearly a 3D print, toy, figurine,
         //    statue, sculpture, or plastic product with zero human labels in the scene AND weak human cues on the crop.
-        if (wholePhotoMlKitLabels.isNotEmpty() && maxMlKitHumanConf < 0.52f && maxHumanConfirm < 0.35f) {
+        if (wholePhotoMlKitLabels.isNotEmpty() && !stronglyConfirmedHuman && maxMlKitHumanConf < 0.52f && maxHumanConfirm < 0.35f) {
             var wholeHuman = 0f
             var wholeStrongInanimate = 0f
             for ((raw, conf) in wholePhotoMlKitLabels) {

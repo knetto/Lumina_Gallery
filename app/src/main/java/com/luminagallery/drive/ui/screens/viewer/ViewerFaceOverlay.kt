@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.MotionPhotosOn
 import androidx.compose.material.icons.rounded.Person
@@ -52,6 +53,8 @@ import androidx.compose.material.icons.rounded.Pets
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -347,6 +350,8 @@ internal fun ViewerFaceHighlightOverlay(
     scanningFaceId: String?,
     scanningTapNorm: Offset?,
     previewLockedBox: PersonMemoryEngine.FaceBox? = null,
+    activePersonIds: Set<String> = emptySet(),
+    activeFaceId: String? = null,
     adjustingBox: PersonMemoryEngine.FaceBox? = null,
     onAdjustingBoxChanged: (PersonMemoryEngine.FaceBox) -> Unit = {},
     onConfirmAdjustedBox: (PersonMemoryEngine.FaceBox) -> Unit = {},
@@ -355,6 +360,7 @@ internal fun ViewerFaceHighlightOverlay(
     hasMotionPhoto: Boolean,
     onPlayMotionPhoto: () -> Unit,
     onRescanWholePhoto: () -> Unit,
+    onSwitchToLiveText: (() -> Unit)? = null,
     onTapExistingFace: (OverlayFaceItem) -> Unit,
     onTapMissedFace: (normX: Float, normY: Float) -> Unit,
     onDismiss: () -> Unit,
@@ -390,9 +396,19 @@ internal fun ViewerFaceHighlightOverlay(
     val topSafePx = with(density) { 88.dp.toPx() }
     val bottomSafePx = with(density) { 112.dp.toPx() }
     val estPillHeightPx = with(density) { 32.dp.toPx() }
-    val accentPrimary = MaterialTheme.colorScheme.primary
+    val activePersonBlue = Color(0xFF3B8BFF)
+    val inactiveFaceGray = Color(0xFFA8B0BC)
     val cyanHighlight = Color(0xFF56CCF2)
     val petAccent = Color(0xFFFFCA6B)
+    val hasActiveFocus = activePersonIds.isNotEmpty() || activeFaceId != null || scanningFaceId != null
+    val orderedLocalizedFaces = remember(localizedFaces, activePersonIds, activeFaceId, scanningFaceId) {
+        localizedFaces.sortedBy { face ->
+            val isActive = (face.personId != null && face.personId in activePersonIds) ||
+                face.faceId == activeFaceId ||
+                face.faceId == scanningFaceId
+            if (isActive) 1 else 0
+        }
+    }
 
     var activeAdjustHandle by remember { mutableStateOf(FaceOverlayGeometry.BoxDragHandle.MOVE) }
     var latestAdjustBoxRef by remember { mutableStateOf(adjustingBox) }
@@ -466,40 +482,70 @@ internal fun ViewerFaceHighlightOverlay(
                     scaleY = s
                 }
         ) {
-            val strokePx = 2.6.dp.toPx()
+            val activeStrokePx = 2.8.dp.toPx()
+            val inactiveStrokePx = 2.0.dp.toPx()
+            val activeGlowPx = 6.dp.toPx()
             val cornerRadPx = 12.dp.toPx()
 
-            for (item in localizedFaces) {
+            for (item in orderedLocalizedFaces) {
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
                 if (r.width < 4f || r.height < 4f) continue
                 val isScanningThis = scanningFaceId == item.faceId
+                val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
+                    item.faceId == activeFaceId ||
+                    isScanningThis
                 val baseColor = when {
-                    isScanningThis -> accentPrimary
+                    isActivePerson -> activePersonBlue
+                    hasActiveFocus -> inactiveFaceGray
                     item.isPet -> petAccent
                     else -> Color.White
                 }
-                val activeAlpha = if (isScanningThis) pulsePhase else 0.94f
+                val activeAlpha = when {
+                    isScanningThis -> pulsePhase
+                    isActivePerson -> 0.98f
+                    hasActiveFocus -> 0.78f
+                    else -> 0.94f
+                }
 
-                // Soft frosted highlight wash inside frame
+                // Soft highlight wash inside frame (vibrant blue glow for active person, muted gray for others)
                 drawRoundRect(
-                    color = baseColor.copy(alpha = if (isScanningThis) 0.20f * pulsePhase else 0.08f),
+                    color = baseColor.copy(
+                        alpha = when {
+                            isScanningThis -> 0.22f * pulsePhase
+                            isActivePerson -> 0.14f
+                            hasActiveFocus -> 0.05f
+                            else -> 0.08f
+                        }
+                    ),
                     topLeft = Offset(r.left, r.top),
                     size = Size(r.width, r.height),
                     cornerRadius = CornerRadius(cornerRadPx, cornerRadPx)
                 )
+                if (isActivePerson) {
+                    drawRoundRect(
+                        color = activePersonBlue.copy(alpha = 0.28f),
+                        topLeft = Offset(r.left, r.top),
+                        size = Size(r.width, r.height),
+                        cornerRadius = CornerRadius(cornerRadPx, cornerRadPx),
+                        style = Stroke(width = activeGlowPx)
+                    )
+                }
                 // Subtle full outline
                 drawRoundRect(
-                    color = baseColor.copy(alpha = activeAlpha * 0.35f),
+                    color = baseColor.copy(alpha = activeAlpha * if (isActivePerson) 0.55f else 0.35f),
                     topLeft = Offset(r.left, r.top),
                     size = Size(r.width, r.height),
                     cornerRadius = CornerRadius(cornerRadPx, cornerRadPx),
                     style = Stroke(width = 1.dp.toPx())
                 )
 
-                // Prominent luminous rounded corner brackets (HyperOS / Apple Photos visual language)
+                // Prominent luminous rounded corner brackets (active person in blue, rest in gray)
                 val arm = (minOf(r.width, r.height) * 0.26f).coerceIn(10.dp.toPx(), 24.dp.toPx())
                 val cr = minOf(cornerRadPx, arm * 0.72f)
-                val bracketStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+                val bracketStroke = Stroke(
+                    width = if (isActivePerson || !hasActiveFocus) activeStrokePx else inactiveStrokePx,
+                    cap = StrokeCap.Round
+                )
                 val bracketColor = baseColor.copy(alpha = activeAlpha)
 
                 // Top-left
@@ -620,10 +666,13 @@ internal fun ViewerFaceHighlightOverlay(
         }
 
         // 2. Floating Frosted Name Pills anchored cleanly to each detected face / pet (hidden while adjusting box)
-        if (adjustingBox == null) for (item in localizedFaces) {
+        if (adjustingBox == null) for (item in orderedLocalizedFaces) {
             val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
             if (r.width < 4f || r.height < 4f) continue
             val isScanningThis = scanningFaceId == item.faceId
+            val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
+                item.faceId == activeFaceId ||
+                isScanningThis
             val estPillWidthPx = with(density) {
                 (item.displayName.length.coerceIn(5, 16) * 8.2f + 46f).dp.toPx()
             }
@@ -639,17 +688,22 @@ internal fun ViewerFaceHighlightOverlay(
             )
             Surface(
                 shape = RoundedCornerShape(50),
-                color = if (isScanningThis) {
-                    accentPrimary.copy(alpha = 0.92f)
-                } else {
-                    Color(0xD916181D)
+                color = when {
+                    isActivePerson -> activePersonBlue.copy(alpha = 0.94f)
+                    hasActiveFocus -> Color(0xCC242830)
+                    else -> Color(0xD916181D)
                 },
                 modifier = Modifier
                     .offset { IntOffset(anchor.x.roundToInt(), anchor.y.roundToInt()) }
                     .widthIn(max = 168.dp)
                     .border(
-                        width = 0.9.dp,
-                        color = if (item.isPet) petAccent.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.34f),
+                        width = if (isActivePerson) 1.1.dp else 0.8.dp,
+                        color = when {
+                            isActivePerson -> Color.White.copy(alpha = 0.62f)
+                            hasActiveFocus -> inactiveFaceGray.copy(alpha = 0.45f)
+                            item.isPet -> petAccent.copy(alpha = 0.72f)
+                            else -> Color.White.copy(alpha = 0.34f)
+                        },
                         shape = RoundedCornerShape(50)
                     )
                     .clip(RoundedCornerShape(50))
@@ -672,7 +726,11 @@ internal fun ViewerFaceHighlightOverlay(
                         Icon(
                             imageVector = Icons.Rounded.Pets,
                             contentDescription = null,
-                            tint = petAccent,
+                            tint = when {
+                                isActivePerson -> Color.White
+                                hasActiveFocus -> inactiveFaceGray
+                                else -> petAccent
+                            },
                             modifier = Modifier.size(14.dp)
                         )
                     } else if (!item.cropPath.isNullOrBlank()) {
@@ -689,15 +747,24 @@ internal fun ViewerFaceHighlightOverlay(
                         Icon(
                             imageVector = Icons.Rounded.Person,
                             contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.85f),
+                            tint = if (isActivePerson) Color.White else inactiveFaceGray,
                             modifier = Modifier.size(14.dp)
                         )
                     }
                     Text(
                         text = if (isScanningThis) "Scanning…" else item.displayName,
-                        color = if (item.isNamed || isScanningThis) Color.White else Color.White.copy(alpha = 0.86f),
+                        color = when {
+                            isActivePerson -> Color.White
+                            hasActiveFocus -> Color(0xFFD5DAE2)
+                            item.isNamed -> Color.White
+                            else -> Color.White.copy(alpha = 0.86f)
+                        },
                         fontSize = 12.sp,
-                        fontWeight = if (item.isNamed) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = when {
+                            isActivePerson -> FontWeight.Bold
+                            item.isNamed && !hasActiveFocus -> FontWeight.SemiBold
+                            else -> FontWeight.Medium
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -782,6 +849,32 @@ internal fun ViewerFaceHighlightOverlay(
                                 Icon(
                                     imageVector = Icons.Rounded.MotionPhotosOn,
                                     contentDescription = "Play Motion Photo",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (onSwitchToLiveText != null) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xCC14161B),
+                            modifier = Modifier
+                                .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                                    onSwitchToLiveText()
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.TextFields,
+                                    contentDescription = "Select text in photo",
                                     tint = Color.White,
                                     modifier = Modifier.size(15.dp)
                                 )
@@ -1059,11 +1152,68 @@ internal fun FaceRescanLinkBottomSheet(
             )
     }
 
+    val canLink = scanResult.foundByDetector || scanResult.existingFaceId != null
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
+        if (!canLink) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.errorContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+                Text(
+                    text = "No face or pet detected",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+                Text(
+                    text = "Couldn't detect a clear face or pet in that spot. Tap directly on a face or adjust the search box to scan again.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Close")
+                    }
+                    Button(onClick = onAdjustBox) {
+                        Icon(
+                            imageVector = Icons.Rounded.CropFree,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Adjust & retry", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+            return@ModalBottomSheet
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()

@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.ViewGroup
@@ -61,7 +62,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
@@ -169,7 +169,7 @@ import coil3.size.Precision
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.remote.DriveConstants
-import com.luminagallery.drive.data.repository.ExtractedPhotoText
+import com.luminagallery.drive.data.repository.LiveTextResult
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.MotionPhotoInfo
 import com.luminagallery.drive.data.repository.WallpaperTarget
@@ -242,7 +242,6 @@ fun ViewerScreen(
     var currentMotionInfo by remember { mutableStateOf<MotionPhotoInfo?>(null) }
     var isPlayingMotionPhoto by remember { mutableStateOf(false) }
     var isApplyingQuickAction by remember { mutableStateOf(false) }
-    var extractedTextResult by remember { mutableStateOf<ExtractedPhotoText?>(null) }
     var trashConfirmItem by remember { mutableStateOf<MediaItem?>(null) }
 
     val prefs = uiState.preferences
@@ -467,6 +466,10 @@ fun ViewerScreen(
     var activeTargetedFaceScan by remember(currentItem.id) { mutableStateOf<TargetedFaceScanResult?>(null) }
     var adjustingFaceBox by remember(currentItem.id) { mutableStateOf<PersonMemoryEngine.FaceBox?>(null) }
     var adjustingExistingFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
+    var activeLiveText by remember(currentItem.id) { mutableStateOf<LiveTextResult?>(null) }
+    var liveTextInitialWordIdx by remember(currentItem.id) { mutableStateOf<Int?>(null) }
+    val isLiveTextActive = activeLiveText != null
+    val isOverlayActive = showFaceOverlay || isLiveTextActive
 
     val overlayDetectedFaces by remember(currentItem.id, showFaceOverlay) {
         if (showFaceOverlay && !currentItem.isVideo) {
@@ -495,9 +498,9 @@ fun ViewerScreen(
         }
     }
 
-    val showChromeNow = chromeVisible && !isMediaDragged && !isRectMorphing && !showFaceOverlay
+    val showChromeNow = chromeVisible && !isMediaDragged && !isRectMorphing && !isOverlayActive
     val isViewerClosing = animatedVisibilityScope.transition.targetState == EnterExitState.PostExit
-    val allowVerticalGestures by rememberUpdatedState(!isRectMorphing && !isViewerClosing && !showFaceOverlay)
+    val allowVerticalGestures by rememberUpdatedState(!isRectMorphing && !isViewerClosing && !isOverlayActive)
     val allowSwipeDismiss by rememberUpdatedState(prefs.swipeDownToDismiss && !isViewerClosing)
     val latestOnDismiss by rememberUpdatedState(onDismiss)
     val latestIsViewerClosing by rememberUpdatedState(isViewerClosing)
@@ -505,6 +508,38 @@ fun ViewerScreen(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val originTracker = LocalAlbumTransitionOrigin.current
+
+    fun openLiveTextOverlayFor(target: MediaItem, initialWordIdx: Int? = null) {
+        if (target.isVideo) return
+        coroutineScope.launch {
+            isApplyingQuickAction = true
+            try {
+                appContainer.ocrIndexerManager.extractLiveTextForViewer(target)
+                    .onSuccess { live ->
+                        if (latestVisibleItem.id != target.id) return@onSuccess
+                        if (!live.hasText) {
+                            viewModel.showMessage("No text detected in this photo")
+                        } else {
+                            showFaceOverlay = false
+                            activeTargetedFaceScan = null
+                            adjustingFaceBox = null
+                            adjustingExistingFaceId = null
+                            isPlayingMotionPhoto = false
+                            liveTextInitialWordIdx = initialWordIdx
+                            activeLiveText = live
+                        }
+                    }
+                    .onFailure { error ->
+                        Log.w("ViewerScreen", "Photo live text recognition failed", error)
+                        if (latestVisibleItem.id == target.id) {
+                            viewModel.showMessage("Could not read text in this photo")
+                        }
+                    }
+            } finally {
+                isApplyingQuickAction = false
+            }
+        }
+    }
 
     // Keep track of our own registered provider lambdas so nested Viewers never wipe each other.
     val ownRectProviderRef = remember { arrayOf<(() -> Rect?)?>(null) }
@@ -529,7 +564,7 @@ fun ViewerScreen(
     // Hiding the controls during a drag must leave the media's layout and scale pivot in place.
     val bottomDockClearance by animateDpAsState(
         targetValue = when {
-            !chromeVisible || currentItem.isVideo || showFaceOverlay -> 0.dp
+            !chromeVisible || currentItem.isVideo || isOverlayActive -> 0.dp
             showFilmstrip -> 118.dp
             else -> 60.dp
         },
@@ -611,10 +646,12 @@ fun ViewerScreen(
                 originTracker.viewerCornerRadiusPxProvider = cornerFn
             }
 
+            val latestFittedRect by rememberUpdatedState(fittedRect)
+
             HorizontalPager(
                 state = pagerState,
                 key = { index -> items.getOrNull(index)?.id ?: "page_$index" },
-                userScrollEnabled = !isCurrentPageZoomed && !isMediaDragged && !showFaceOverlay,
+                userScrollEnabled = !isCurrentPageZoomed && !isMediaDragged && !isOverlayActive,
                 beyondViewportPageCount = 1,
                 modifier = Modifier
                     .fillMaxSize()
@@ -676,11 +713,71 @@ fun ViewerScreen(
                             if (isActivePage) isPlayingMotionPhoto = playing
                         },
                         onTap = { chromeVisible = !chromeVisible },
-                        onLongPressInspectFaces = {
-                            if (isActivePage && !pageItem.isRaw) {
+                        onLongPressInspectPhoto = { pressOffset ->
+                            if (isActivePage && !pageItem.isRaw && !isApplyingQuickAction) {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 isPlayingMotionPhoto = false
-                                showFaceOverlay = true
+                                val target = pageItem
+                                val rectAtPress = latestFittedRect
+                                val facePadPx = with(density) { 14.dp.toPx() }
+                                val textPadPx = with(density) { 26.dp.toPx() }
+                                coroutineScope.launch {
+                                    // 1. If the user held directly on a known face or pet box -> open Face Overlay immediately!
+                                    val knownFaces = appContainer.smartRecognitionManager
+                                        .getActiveFacesForPhotos(listOf(target.id))
+                                    val byId = allPersonsForOverlay.associateBy { it.personId }
+                                    val knownItems = buildOverlayFaceItems(knownFaces, byId)
+                                        .filterNot { it.isFullFrameManualTag }
+                                    val hitFace = FaceOverlayGeometry.hitTestFaceBox(
+                                        tap = pressOffset,
+                                        items = knownItems,
+                                        imageRect = rectAtPress,
+                                        touchPaddingPx = facePadPx
+                                    )
+                                    if (hitFace != null) {
+                                        if (latestVisibleItem.id == target.id) {
+                                            activeLiveText = null
+                                            showFaceOverlay = true
+                                        }
+                                        return@launch
+                                    }
+
+                                    // 2. Otherwise check Live Text under the user's finger (0ms if cached, ~100ms on first hold)
+                                    val liveRes = appContainer.ocrIndexerManager
+                                        .extractLiveTextForViewer(target)
+                                        .getOrNull()
+                                    if (latestVisibleItem.id != target.id) return@launch
+
+                                    if (liveRes != null && liveRes.hasText) {
+                                        val hitWord = LiveTextGeometry.hitTestWord(
+                                            screenPoint = pressOffset,
+                                            words = liveRes.words,
+                                            imageRect = rectAtPress,
+                                            paddingPx = textPadPx
+                                        )
+                                        // Open Google Lens / Samsung Live Text directly when holding on text
+                                        // (or holding anywhere on a text-only photo/screenshot with zero faces!)
+                                        if (hitWord != null || (knownItems.isEmpty() && liveRes.words.size >= 4)) {
+                                            val initialIdx = hitWord ?: LiveTextGeometry.hitTestWord(
+                                                screenPoint = pressOffset,
+                                                words = liveRes.words,
+                                                imageRect = rectAtPress,
+                                                paddingPx = textPadPx * 2f
+                                            )
+                                            showFaceOverlay = false
+                                            activeTargetedFaceScan = null
+                                            adjustingFaceBox = null
+                                            adjustingExistingFaceId = null
+                                            liveTextInitialWordIdx = initialIdx
+                                            activeLiveText = liveRes
+                                            return@launch
+                                        }
+                                    }
+
+                                    // 3. No text under finger -> open interactive Face & Pet Highlight Overlay
+                                    activeLiveText = null
+                                    showFaceOverlay = true
+                                }
                             }
                         },
                         onZoomStateChanged = { zoomed ->
@@ -707,6 +804,8 @@ fun ViewerScreen(
                     scanningFaceId = scanningOverlayFaceId,
                     scanningTapNorm = scanningOverlayTapNorm,
                     previewLockedBox = activeTargetedFaceScan?.box,
+                    activePersonIds = viewModel.activePersonIds,
+                    activeFaceId = activeTargetedFaceScan?.existingFaceId,
                     adjustingBox = adjustingFaceBox,
                     onAdjustingBoxChanged = { updated -> adjustingFaceBox = updated },
                     onConfirmAdjustedBox = { confirmedBox ->
@@ -724,10 +823,12 @@ fun ViewerScreen(
                                     explicitBox = confirmedBox
                                 )
                                 if (latestVisibleItem.id == targetItem.id) {
-                                    if (result != null) {
+                                    if (result != null && (result.foundByDetector || linkedFaceId != null)) {
                                         activeTargetedFaceScan = result
                                     } else {
-                                        viewModel.showMessage("Could not scan selected region")
+                                        adjustingFaceBox = confirmedBox
+                                        adjustingExistingFaceId = linkedFaceId
+                                        viewModel.showMessage("No face or pet detected in that box — adjust onto a face or pet")
                                     }
                                 }
                             } finally {
@@ -763,6 +864,9 @@ fun ViewerScreen(
                             }
                         }
                     },
+                    onSwitchToLiveText = {
+                        openLiveTextOverlayFor(currentItem)
+                    },
                     onTapExistingFace = { tappedFace ->
                         val targetItem = currentItem
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -797,8 +901,10 @@ fun ViewerScreen(
                                     tapNormY = normY
                                 )
                                 if (latestVisibleItem.id == targetItem.id) {
-                                    if (result != null) {
+                                    if (result != null && result.foundByDetector) {
                                         activeTargetedFaceScan = result
+                                    } else if (result != null) {
+                                        viewModel.showMessage("No face or pet detected there — tap directly on a face or use + Add")
                                     } else {
                                         viewModel.showMessage("Could not decode photo for face scan")
                                     }
@@ -815,6 +921,65 @@ fun ViewerScreen(
                         adjustingExistingFaceId = null
                     }
                 )
+            }
+
+            AnimatedVisibility(
+                visible = activeLiveText != null && !currentItem.isVideo,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(140))
+            ) {
+                val live = activeLiveText
+                if (live != null) {
+                    ViewerLiveTextOverlay(
+                        liveText = live,
+                        initialSelectedWordIndex = liveTextInitialWordIdx,
+                        imageRect = fittedRect,
+                        viewportWidthPx = viewportWidth,
+                        viewportHeightPx = viewportHeight,
+                        onCopyText = { textToCopy ->
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("Photo text", textToCopy))
+                            viewModel.showMessage("Copied text to clipboard")
+                        },
+                        onShareText = { textToShare ->
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, textToShare)
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(shareIntent, "Share text"))
+                            }
+                        },
+                        onOpenUrl = { url ->
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }.onFailure {
+                                viewModel.showMessage("Could not open link")
+                            }
+                        },
+                        onSearchWeb = { queryText ->
+                            val encoded = Uri.encode(queryText.take(200))
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$encoded"))
+                                )
+                            }.onFailure {
+                                viewModel.showMessage("Could not open web search")
+                            }
+                        },
+                        onSwitchToFaces = if (!currentItem.isRaw) {
+                            {
+                                activeLiveText = null
+                                liveTextInitialWordIdx = null
+                                showFaceOverlay = true
+                            }
+                        } else null,
+                        onDismiss = {
+                            activeLiveText = null
+                            liveTextInitialWordIdx = null
+                        }
+                    )
+                }
             }
         }
 
@@ -904,35 +1069,11 @@ fun ViewerScreen(
 
                 if (!currentItem.isVideo && !isApplyingQuickAction) {
                     IconButton(
-                        onClick = {
-                            val target = currentItem
-                            coroutineScope.launch {
-                                isApplyingQuickAction = true
-                                try {
-                                    appContainer.ocrIndexerManager.extractTextForViewer(target)
-                                        .onSuccess { extracted ->
-                                            if (latestVisibleItem.id != target.id) return@onSuccess
-                                            if (extracted.fullText.isBlank()) {
-                                                viewModel.showMessage("No text detected in this photo")
-                                            } else {
-                                                extractedTextResult = extracted
-                                            }
-                                        }
-                                        .onFailure { error ->
-                                            Log.w("ViewerScreen", "Photo text recognition failed", error)
-                                            if (latestVisibleItem.id == target.id) {
-                                                viewModel.showMessage("Could not read text in this photo")
-                                            }
-                                        }
-                                } finally {
-                                    isApplyingQuickAction = false
-                                }
-                            }
-                        }
+                        onClick = { openLiveTextOverlayFor(currentItem) }
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DocumentScanner,
-                            contentDescription = "Extract text from photo",
+                            contentDescription = "Select text in photo",
                             tint = Color.White,
                             modifier = Modifier.size(22.dp)
                         )
@@ -1440,117 +1581,6 @@ fun ViewerScreen(
         )
     }
 
-    extractedTextResult?.let { scanned ->
-        ModalBottomSheet(
-            onDismissRequest = { extractedTextResult = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Text in photo",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(
-                            onClick = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                clipboard?.setPrimaryClip(ClipData.newPlainText("Photo text", scanned.fullText))
-                                extractedTextResult = null
-                                viewModel.showMessage("Copied all text to clipboard")
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ContentCopy,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Copy all", fontWeight = FontWeight.SemiBold)
-                        }
-                        TextButton(
-                            onClick = {
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, scanned.fullText)
-                                }
-                                context.startActivity(Intent.createChooser(shareIntent, "Share text"))
-                                extractedTextResult = null
-                            }
-                        ) {
-                            Text("Share")
-                        }
-                    }
-                }
-
-                Text(
-                    text = "Tap any block to copy it, or highlight specific words below:",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(260.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    scanned.blocks.forEach { block ->
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.Top,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                SelectionContainer(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = block,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.padding(vertical = 2.dp)
-                                    )
-                                }
-                                IconButton(
-                                    onClick = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        clipboard?.setPrimaryClip(ClipData.newPlainText("Photo text", block))
-                                        viewModel.showMessage("Copied block to clipboard")
-                                    }
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = "Copy text block",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     if (showWallpaperSheet) {
         ModalBottomSheet(
             onDismissRequest = { showWallpaperSheet = false },
@@ -2054,7 +2084,7 @@ private fun ZoomablePhotoPage(
     isPlayingMotion: Boolean = false,
     onMotionPlayStateChanged: (Boolean) -> Unit = {},
     onTap: () -> Unit,
-    onLongPressInspectFaces: () -> Unit = {},
+    onLongPressInspectPhoto: (Offset) -> Unit = {},
     onZoomStateChanged: (Boolean) -> Unit,
     onImageAspectResolved: (Float) -> Unit = {},
     modifier: Modifier = Modifier
@@ -2196,7 +2226,7 @@ private fun ZoomablePhotoPage(
         }
     }
 
-    val latestOnLongPressInspectFaces by rememberUpdatedState(onLongPressInspectFaces)
+    val latestOnLongPressInspectPhoto by rememberUpdatedState(onLongPressInspectPhoto)
 
     // Clamp pan strictly to the actual fitted image bounds (never allowing panning into black letterbox voids)
     fun clampOffset(x: Float, y: Float, scale: Float): Offset {
@@ -2217,9 +2247,9 @@ private fun ZoomablePhotoPage(
             .pointerInput(item.id) {
                 detectTapGestures(
                     onTap = { onTap() },
-                    onLongPress = {
+                    onLongPress = { pressOffset ->
                         if (scaleAnim.value <= 1.05f) {
-                            latestOnLongPressInspectFaces()
+                            latestOnLongPressInspectPhoto(pressOffset)
                         }
                     },
                     onDoubleTap = { tapOffset ->

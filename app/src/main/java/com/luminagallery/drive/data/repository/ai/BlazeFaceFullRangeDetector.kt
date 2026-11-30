@@ -31,7 +31,7 @@ object BlazeFaceFullRangeDecoder {
     const val NUM_ANCHORS: Int = GRID_SIZE * GRID_SIZE
     const val NUM_COORDS: Int = 16 // [xc, yc, w, h, 6 * (kx, ky)]
     const val DEFAULT_MIN_SCORE: Float = 0.62f
-    const val NMS_IOU_THRESHOLD: Float = 0.30f
+    const val NMS_IOU_THRESHOLD: Float = 0.38f
 
     data class LetterboxSpec(
         val drawLeft: Float,
@@ -190,7 +190,8 @@ object BlazeFaceFullRangeDecoder {
 
     /**
      * Estimates head yaw angle in degrees (`-65°..+65°`) from MediaPipe's 6 keypoints using
-     * horizontal nose asymmetry relative to the ear-to-ear (or eye-to-eye) span.
+     * roll-invariant nose projection onto the ear-to-ear (or eye-to-eye) unit axis so tilted/rolled
+     * heads never pick up false yaw angles!
      */
     internal fun estimateYawDegrees(
         eyeA: FaceClusteringEngine.Point2D,
@@ -200,17 +201,29 @@ object BlazeFaceFullRangeDecoder {
         earB: FaceClusteringEngine.Point2D
     ): Float {
         val (lEar, rEar) = if (earA.x <= earB.x) earA to earB else earB to earA
-        val earSpan = hypot((rEar.x - lEar.x).toDouble(), (rEar.y - lEar.y).toDouble()).toFloat()
+        val earDx = rEar.x - lEar.x
+        val earDy = rEar.y - lEar.y
+        val earSpan = hypot(earDx.toDouble(), earDy.toDouble()).toFloat()
         if (earSpan >= 12f) {
+            val ux = earDx / earSpan
+            val uy = earDy / earSpan
             val midEarX = (lEar.x + rEar.x) * 0.5f
-            val asymmetry = ((nose.x - midEarX) / (earSpan * 0.5f)).coerceIn(-1f, 1f)
+            val midEarY = (lEar.y + rEar.y) * 0.5f
+            val projAlongEarAxis = (nose.x - midEarX) * ux + (nose.y - midEarY) * uy
+            val asymmetry = (projAlongEarAxis / (earSpan * 0.5f)).coerceIn(-1f, 1f)
             return (asymmetry * 58f).coerceIn(-65f, 65f)
         }
         val (lEye, rEye) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
-        val eyeSpan = hypot((rEye.x - lEye.x).toDouble(), (rEye.y - lEye.y).toDouble()).toFloat()
+        val eyeDx = rEye.x - lEye.x
+        val eyeDy = rEye.y - lEye.y
+        val eyeSpan = hypot(eyeDx.toDouble(), eyeDy.toDouble()).toFloat()
         if (eyeSpan < 6f) return 0f
+        val ux = eyeDx / eyeSpan
+        val uy = eyeDy / eyeSpan
         val midEyeX = (lEye.x + rEye.x) * 0.5f
-        val asymmetry = ((nose.x - midEyeX) / (eyeSpan * 0.5f)).coerceIn(-1f, 1f)
+        val midEyeY = (lEye.y + rEye.y) * 0.5f
+        val projAlongEyeAxis = (nose.x - midEyeX) * ux + (nose.y - midEyeY) * uy
+        val asymmetry = (projAlongEyeAxis / (eyeSpan * 0.5f)).coerceIn(-1f, 1f)
         return (asymmetry * 48f).coerceIn(-65f, 65f)
     }
 

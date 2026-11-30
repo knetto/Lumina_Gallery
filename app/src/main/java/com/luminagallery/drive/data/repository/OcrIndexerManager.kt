@@ -7,6 +7,7 @@ import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
+import android.util.LruCache
 import androidx.compose.runtime.Immutable
 import androidx.exifinterface.media.ExifInterface
 import com.google.android.gms.tasks.Tasks
@@ -44,6 +45,49 @@ data class ExtractedPhotoText(
     val blocks: List<String>
 )
 
+@Immutable
+data class LiveTextWord(
+    val globalIndex: Int,
+    val blockIndex: Int,
+    val lineIndex: Int,
+    val wordIndexInLine: Int,
+    val text: String,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val angleDeg: Float = 0f
+) {
+    val centerX: Float get() = (left + right) * 0.5f
+    val centerY: Float get() = (top + bottom) * 0.5f
+    val width: Float get() = (right - left).coerceAtLeast(0f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0f)
+}
+
+@Immutable
+data class LiveTextLine(
+    val blockIndex: Int,
+    val lineIndex: Int,
+    val text: String,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val angleDeg: Float = 0f,
+    val firstWordIndex: Int,
+    val lastWordIndex: Int
+)
+
+@Immutable
+data class LiveTextResult(
+    val itemId: String,
+    val fullText: String,
+    val words: List<LiveTextWord>,
+    val lines: List<LiveTextLine>
+) {
+    val hasText: Boolean get() = words.isNotEmpty() && fullText.isNotBlank()
+}
+
 /**
  * 100% offline, zero-server On-Device OCR engine powered by Google ML Kit Text Recognition:
  *  - Indexes text inside Screenshots, Documents, Downloads, WhatsApp, and Photos into Room
@@ -64,6 +108,13 @@ class OcrIndexerManager(
 
     private val _progress = MutableStateFlow(OcrIndexProgress())
     val progress: StateFlow<OcrIndexProgress> = _progress.asStateFlow()
+
+    private val liveTextCache = LruCache<String, LiveTextResult>(16)
+
+    private fun liveTextCacheKey(item: MediaItem): String = "${item.id}:${item.createdTimeEpochMs}"
+
+    fun getCachedLiveText(item: MediaItem): LiveTextResult? =
+        liveTextCache.get(liveTextCacheKey(item))
 
     /**
      * Progressively scans unindexed local images (prioritizing Screenshots & Documents first)
@@ -138,26 +189,137 @@ class OcrIndexerManager(
     }
 
     /**
-     * Instant on-demand OCR for the Viewer's "Scan text (T)" Live Text feature.
-     * Supports both local MediaStore photos and Google Drive photos, caching results to Room.
+     * Instant spatial on-demand OCR for Samsung Gallery / Google Lens-style in-image Live Text:
+     * returns normalized `(0..1)` bounding boxes & tilt angles for every detected word and line,
+     * caches results in memory (`0ms` repeat opens) and persists searchable text in Room.
      */
-    suspend fun extractTextForViewer(item: MediaItem): Result<ExtractedPhotoText> =
+    suspend fun extractLiveTextForViewer(item: MediaItem): Result<LiveTextResult> =
         withContext(Dispatchers.IO) {
             runCatching {
                 require(!item.isVideo) { "Text recognition is available for photos only" }
-                val bitmap = decodeOcrBitmap(item)
+                val cacheKey = liveTextCacheKey(item)
+                liveTextCache.get(cacheKey)?.let { return@runCatching it }
+
+                val bitmap = decodeOcrBitmap(item, maxDimPx = MAX_VIEWER_LIVE_TEXT_DIM_PX)
                     ?: throw IllegalStateException("Could not decode image for text recognition")
                 try {
+                    val imgW = bitmap.width.toFloat().coerceAtLeast(1f)
+                    val imgH = bitmap.height.toFloat().coerceAtLeast(1f)
                     val result = Tasks.await(
                         recognizer.process(InputImage.fromBitmap(bitmap, 0)),
                         OCR_TIMEOUT_SEC,
                         TimeUnit.SECONDS
                     )
-                    val blocks = result.textBlocks
-                        .map { it.text.trim() }
-                        .filter { it.isNotBlank() }
-                    val fullText = blocks.joinToString("\n\n")
-                    // Cache in Room so this photo becomes instantly searchable too!
+                    val words = ArrayList<LiveTextWord>(64)
+                    val lines = ArrayList<LiveTextLine>(24)
+                    val blockTexts = ArrayList<String>(result.textBlocks.size)
+
+                    val sortedBlocks = result.textBlocks.sortedWith(
+                        compareBy<com.google.mlkit.vision.text.Text.TextBlock> {
+                            it.boundingBox?.top ?: Int.MAX_VALUE
+                        }.thenBy {
+                            it.boundingBox?.left ?: Int.MAX_VALUE
+                        }
+                    )
+
+                    var globalLineIdx = 0
+                    for ((blockIdx, block) in sortedBlocks.withIndex()) {
+                        val sortedLines = block.lines.sortedWith(
+                            compareBy<com.google.mlkit.vision.text.Text.Line> {
+                                it.boundingBox?.top ?: Int.MAX_VALUE
+                            }.thenBy {
+                                it.boundingBox?.left ?: Int.MAX_VALUE
+                            }
+                        )
+                        val lineStrings = ArrayList<String>(sortedLines.size)
+                        for (line in sortedLines) {
+                            val lineBox = line.boundingBox ?: continue
+                            val lineText = line.text.trim()
+                            if (lineText.isEmpty()) continue
+                            val lineAngle = line.angle.takeIf { it.isFinite() }?.coerceIn(-45f, 45f) ?: 0f
+
+                            val firstWordIndex = words.size
+                            val sortedElements = line.elements.sortedBy { it.boundingBox?.left ?: Int.MAX_VALUE }
+                            var wordIdxInLine = 0
+                            for (elem in sortedElements) {
+                                val elemText = elem.text.trim()
+                                val eb = elem.boundingBox ?: continue
+                                if (elemText.isEmpty()) continue
+                                val l = (eb.left / imgW).coerceIn(0f, 1f)
+                                val t = (eb.top / imgH).coerceIn(0f, 1f)
+                                val r = (eb.right / imgW).coerceIn(l, 1f)
+                                val b = (eb.bottom / imgH).coerceIn(t, 1f)
+                                if (r - l < 0.002f || b - t < 0.002f) continue
+                                words.add(
+                                    LiveTextWord(
+                                        globalIndex = words.size,
+                                        blockIndex = blockIdx,
+                                        lineIndex = globalLineIdx,
+                                        wordIndexInLine = wordIdxInLine++,
+                                        text = elemText,
+                                        left = l,
+                                        top = t,
+                                        right = r,
+                                        bottom = b,
+                                        angleDeg = elem.angle.takeIf { it.isFinite() }?.coerceIn(-45f, 45f) ?: lineAngle
+                                    )
+                                )
+                            }
+
+                            // Fallback if ML Kit returned a line with no element boxes
+                            if (words.size == firstWordIndex) {
+                                val l = (lineBox.left / imgW).coerceIn(0f, 1f)
+                                val t = (lineBox.top / imgH).coerceIn(0f, 1f)
+                                val r = (lineBox.right / imgW).coerceIn(l, 1f)
+                                val b = (lineBox.bottom / imgH).coerceIn(t, 1f)
+                                if (r - l >= 0.002f && b - t >= 0.002f) {
+                                    words.add(
+                                        LiveTextWord(
+                                            globalIndex = words.size,
+                                            blockIndex = blockIdx,
+                                            lineIndex = globalLineIdx,
+                                            wordIndexInLine = 0,
+                                            text = lineText,
+                                            left = l,
+                                            top = t,
+                                            right = r,
+                                            bottom = b,
+                                            angleDeg = lineAngle
+                                        )
+                                    )
+                                }
+                            }
+
+                            if (words.size > firstWordIndex) {
+                                val lastWordIndex = words.size - 1
+                                val ll = (lineBox.left / imgW).coerceIn(0f, 1f)
+                                val lt = (lineBox.top / imgH).coerceIn(0f, 1f)
+                                val lr = (lineBox.right / imgW).coerceIn(ll, 1f)
+                                val lb = (lineBox.bottom / imgH).coerceIn(lt, 1f)
+                                lines.add(
+                                    LiveTextLine(
+                                        blockIndex = blockIdx,
+                                        lineIndex = globalLineIdx,
+                                        text = lineText,
+                                        left = ll,
+                                        top = lt,
+                                        right = lr,
+                                        bottom = lb,
+                                        angleDeg = lineAngle,
+                                        firstWordIndex = firstWordIndex,
+                                        lastWordIndex = lastWordIndex
+                                    )
+                                )
+                                lineStrings.add(lineText)
+                                globalLineIdx++
+                            }
+                        }
+                        if (lineStrings.isNotEmpty()) {
+                            blockTexts.add(lineStrings.joinToString("\n"))
+                        }
+                    }
+
+                    val fullText = blockTexts.joinToString("\n\n")
                     extrasDao.upsertOcrEntry(
                         PhotoOcrEntity(
                             itemId = item.id,
@@ -166,11 +328,30 @@ class OcrIndexerManager(
                             hasText = fullText.isNotBlank()
                         )
                     )
-                    ExtractedPhotoText(fullText = fullText, blocks = blocks)
+                    LiveTextResult(
+                        itemId = item.id,
+                        fullText = fullText,
+                        words = words,
+                        lines = lines
+                    ).also { liveTextCache.put(cacheKey, it) }
                 } finally {
                     bitmap.recycle()
                 }
             }
+        }
+
+    /**
+     * Instant on-demand OCR for the Viewer's "Scan text (T)" Live Text feature.
+     * Supports both local MediaStore photos and Google Drive photos, caching results to Room.
+     */
+    suspend fun extractTextForViewer(item: MediaItem): Result<ExtractedPhotoText> =
+        extractLiveTextForViewer(item).map { live ->
+            ExtractedPhotoText(
+                fullText = live.fullText,
+                blocks = live.lines.groupBy { it.blockIndex }.values.map { blockLines ->
+                    blockLines.joinToString("\n") { it.text }
+                }.filter { it.isNotBlank() }
+            )
         }
 
     private fun scanSingleLocalItem(item: MediaItem): PhotoOcrEntity? {
@@ -198,34 +379,34 @@ class OcrIndexerManager(
         )
     }
 
-    private suspend fun decodeOcrBitmap(item: MediaItem): Bitmap? {
+    private suspend fun decodeOcrBitmap(item: MediaItem, maxDimPx: Int = MAX_OCR_DIMENSION_PX): Bitmap? {
         if (item.isLocal && !item.localContentUri.isNullOrBlank()) {
-            return decodeLocalOcrBitmap(Uri.parse(item.localContentUri))
+            return decodeLocalOcrBitmap(Uri.parse(item.localContentUri), maxDimPx)
         }
         val offlinePath = offlineMediaManager.getOfflineFilePath(item.id)
         if (!offlinePath.isNullOrBlank()) {
             val f = File(offlinePath)
-            if (f.exists()) return decodeFileScaled(f)
+            if (f.exists()) return decodeFileScaled(f, maxDimPx)
         }
         val tmp = File(context.cacheDir, "ocr_tmp_${item.id.take(10)}_${System.currentTimeMillis()}.jpg")
         return try {
             driveApi.downloadFile(item.id).use { body ->
                 tmp.outputStream().use { out -> body.byteStream().copyTo(out) }
             }
-            decodeFileScaled(tmp)
+            decodeFileScaled(tmp, maxDimPx)
         } finally {
             runCatching { tmp.delete() }
         }
     }
 
-    private fun decodeLocalOcrBitmap(uri: Uri): Bitmap? = runCatching {
+    private fun decodeLocalOcrBitmap(uri: Uri, maxDimPx: Int = MAX_OCR_DIMENSION_PX): Bitmap? = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val src = ImageDecoder.createSource(context.contentResolver, uri)
             ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 val maxDim = maxOf(info.size.width, info.size.height)
-                if (maxDim > MAX_OCR_DIMENSION_PX) {
-                    val scale = MAX_OCR_DIMENSION_PX.toFloat() / maxDim
+                if (maxDim > maxDimPx) {
+                    val scale = maxDimPx.toFloat() / maxDim
                     decoder.setTargetSize(
                         (info.size.width * scale).toInt().coerceAtLeast(1),
                         (info.size.height * scale).toInt().coerceAtLeast(1)
@@ -237,7 +418,7 @@ class OcrIndexerManager(
             context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, bounds)
             }
-            val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, MAX_OCR_DIMENSION_PX)
+            val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimPx)
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
             val raw = context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
@@ -258,14 +439,14 @@ class OcrIndexerManager(
         }
     }.getOrNull()
 
-    private fun decodeFileScaled(file: File): Bitmap? = runCatching {
+    private fun decodeFileScaled(file: File, maxDimPx: Int = MAX_OCR_DIMENSION_PX): Bitmap? = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val src = ImageDecoder.createSource(file)
             ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 val maxDim = maxOf(info.size.width, info.size.height)
-                if (maxDim > MAX_OCR_DIMENSION_PX) {
-                    val scale = MAX_OCR_DIMENSION_PX.toFloat() / maxDim
+                if (maxDim > maxDimPx) {
+                    val scale = maxDimPx.toFloat() / maxDim
                     decoder.setTargetSize(
                         (info.size.width * scale).toInt().coerceAtLeast(1),
                         (info.size.height * scale).toInt().coerceAtLeast(1)
@@ -275,7 +456,7 @@ class OcrIndexerManager(
         } else {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
-            val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, MAX_OCR_DIMENSION_PX)
+            val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimPx)
             BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
         }
     }.getOrNull()
@@ -305,6 +486,7 @@ class OcrIndexerManager(
 
     companion object {
         private const val MAX_OCR_DIMENSION_PX = 1280
+        private const val MAX_VIEWER_LIVE_TEXT_DIM_PX = 1920
         private const val OCR_TIMEOUT_SEC = 10L
         private const val MAX_STORED_CHARS = 2400
 
