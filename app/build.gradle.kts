@@ -221,6 +221,7 @@ dependencies {
     implementation(libs.mlkit.text.recognition)
     implementation(libs.play.services.mlkit.face.detection)
     implementation(libs.play.services.mlkit.image.labeling)
+    implementation(libs.mlkit.objectDetection)
     implementation(libs.litert)
 
     // JVM Unit Tests

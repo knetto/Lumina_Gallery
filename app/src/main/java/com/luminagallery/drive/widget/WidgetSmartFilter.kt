@@ -21,11 +21,8 @@ internal data class WidgetPersonOption(
     val photoCount: Int get() = photoIds.size
 
     val displayName: String
-        get() = name.trim().takeIf { it.isNotEmpty() } ?: when (entityKind) {
-            PersonClusterEntity.KIND_PET_DOG -> "Dog"
-            PersonClusterEntity.KIND_PET_CAT -> "Cat"
-            else -> "Person"
-        }
+        get() = name.trim().takeIf { it.isNotEmpty() }
+            ?: if (isPet) PetRecognitionEngine.PetSpecies.labelForEntityKind(entityKind) else "Person"
 }
 
 internal enum class WidgetTagKind {
@@ -552,11 +549,8 @@ internal object WidgetSmartFilter {
         val names = selectedPersonIds.distinct().mapNotNull { selId ->
             val cluster = resolveClusterForSelection(selId, selectedPersonMemoryIds, byId, byMem)
                 ?: return@mapNotNull null
-            cluster.name.trim().takeIf { it.isNotEmpty() } ?: when (cluster.entityKind) {
-                PersonClusterEntity.KIND_PET_DOG -> "Dog"
-                PersonClusterEntity.KIND_PET_CAT -> "Cat"
-                else -> "Person"
-            }
+            cluster.name.trim().takeIf { it.isNotEmpty() }
+                ?: if (cluster.isPet) PetRecognitionEngine.PetSpecies.labelForEntityKind(cluster.entityKind) else "Person"
         }
         return formatPeopleNames(names, matchMode, fallbackCount = selectedPersonIds.distinct().size)
     }

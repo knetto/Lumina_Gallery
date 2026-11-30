@@ -97,7 +97,7 @@ class PeopleViewModel(
             val entity = entityById[s.personId] ?: return@mapNotNull null
             val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
             if (centroid.isEmpty()) return@mapNotNull null
-            val protos = if (!entity.isPet && entity.prototypesBlob.isNotEmpty()) {
+            val protos = if (entity.prototypesBlob.isNotEmpty()) {
                 FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
             } else {
                 emptyList()
@@ -558,8 +558,8 @@ class PersonDetailViewModel(
         }
         val activeCompanion = companionId?.let { cid -> companions.firstOrNull { it.personId == cid } }
 
-        // Rank linkable baby / childhood / earlier-self candidates for human profiles
-        val linkableEarlier = if (current != null && !current.isPet) {
+        // Rank linkable earlier-age / baby / puppy / kitten candidates for both people & same-species pets
+        val linkableEarlier = if (current != null) {
             val entityById = rawPersons.associateBy { it.personId }
             val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
                 persons = rawPersons,
@@ -569,7 +569,7 @@ class PersonDetailViewModel(
                 val entity = entityById[summary.personId] ?: return null
                 val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
                 if (centroid.isEmpty()) return null
-                val protos = if (!entity.isPet && entity.prototypesBlob.isNotEmpty()) {
+                val protos = if (entity.prototypesBlob.isNotEmpty()) {
                     FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
                 } else emptyList()
                 return FaceClusteringEngine.ClusterCandidate(
@@ -589,16 +589,17 @@ class PersonDetailViewModel(
             }
 
             val currentCand = toClusterCandidate(current)
-            val otherHumanById = others.filter { !it.isPet }.associateBy { it.personId }
-            val otherCands = otherHumanById.values.mapNotNull(::toClusterCandidate)
+            val sameKindById = others.filter { it.entityKind == current.entityKind }.associateBy { it.personId }
+            val otherCands = sameKindById.values.mapNotNull(::toClusterCandidate)
             if (currentCand != null && otherCands.isNotEmpty()) {
                 FaceClusteringEngine.rankLinkableEarlierCandidates(
                     target = currentCand,
                     otherClusters = otherCands,
                     rejectedPairs = rejectedPairs
                 ).mapNotNull { rec ->
-                    val summary = otherHumanById[rec.personId] ?: return@mapNotNull null
+                    val summary = sameKindById[rec.personId] ?: return@mapNotNull null
                     val ageTag = when {
+                        summary.isPet -> summary.petSpeciesLabel
                         summary.isInfantOrToddler -> "Baby / Toddler"
                         summary.isYoungChild -> "Child"
                         else -> null
@@ -606,13 +607,13 @@ class PersonDetailViewModel(
                     val parts = buildList {
                         if (ageTag != null) add(ageTag)
                         summary.yearSpanLabel?.let { add(it) }
-                        if (rec.sharedFamilyCount > 0) add("Same family")
+                        if (rec.sharedFamilyCount > 0) add(if (current.isPet) "Same owner" else "Same family")
                         add(if (summary.photoCount == 1) "1 photo" else "${summary.photoCount} photos")
                     }
                     val recommended = rec.sharedFamilyCount > 0 ||
                         rec.isEarlierEra ||
                         (rec.isYouthCluster && !current.isYouth) ||
-                        rec.visualSimilarity >= 0.42f
+                        rec.visualSimilarity >= (if (current.isPet) 0.62f else 0.42f)
                     LinkableAgeCandidateUi(
                         person = summary,
                         sharedFamilyCount = rec.sharedFamilyCount,

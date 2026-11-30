@@ -120,6 +120,9 @@ interface SmartRecognitionDao {
     @Query("UPDATE detected_faces SET personId = NULL, isExcludedByUser = 1 WHERE itemId IN (:itemIds) AND personId = :personId")
     suspend fun excludePhotosFromPerson(itemIds: List<String>, personId: String)
 
+    @Query("DELETE FROM detected_faces WHERE faceId IN (:faceIds)")
+    suspend fun deleteFacesByIds(faceIds: List<String>)
+
     @Query("DELETE FROM detected_faces WHERE itemId IN (:itemIds)")
     suspend fun deleteFacesForPhotos(itemIds: List<String>)
 

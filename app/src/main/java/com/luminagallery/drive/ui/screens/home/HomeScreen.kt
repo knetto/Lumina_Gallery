@@ -259,6 +259,75 @@ fun HomeScreen(
         }
     }
 
+    // Proactively pre-warm top thumbnails of Favorites, Videos, and Trash once Home settles (and again
+    // the moment the ≡ Menu opens) so opening any of those screens paints on Frame 0 with zero delay!
+    fun prewarmSpecialScreens(maxPerSection: Int) {
+        val loader = appContainer.coilCacheManager.currentImageLoader
+        val highRes = uiState.highResThumbnailsAllowed
+        val blocked = appContainer.galleryRepository.expandBlockedFolderIds(
+            appContainer.galleryExtrasRepository.latestLockedAlbumIds +
+                appContainer.galleryExtrasRepository.latestHiddenAlbumIds
+        )
+        val localById = appContainer.localMediaRepository.getCachedMediaById()
+        val driveById = appContainer.galleryRepository.getCachedMediaById()
+        val topFavorites = appContainer.galleryExtrasRepository.latestFavoriteItemIds
+            .mapNotNull { id ->
+                val item = localById[id] ?: driveById[id]
+                if (item != null && item.parentId !in blocked) item else null
+            }
+            .sortedByDescending { it.createdTimeEpochMs }
+            .take(maxPerSection)
+        val topVideos = com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+            first = appContainer.localMediaRepository.getCachedAlbumMedia(
+                com.luminagallery.drive.data.local.LocalMediaRepository.LOCAL_BUCKET_VIDEOS
+            ),
+            second = appContainer.galleryRepository.getCachedAllVideos(),
+            blockedIds = blocked,
+            limit = maxPerSection
+        )
+        val topTrash = appContainer.localMediaRepository.getCachedTrashedMedia().take(maxPerSection)
+        if (topFavorites.isNotEmpty()) {
+            com.luminagallery.drive.ui.components.prefetchAlbumThumbnails(
+                context = context.applicationContext,
+                imageLoader = loader,
+                items = topFavorites,
+                isUnmeteredWifi = highRes,
+                maxItems = maxPerSection
+            )
+        }
+        if (topVideos.isNotEmpty()) {
+            com.luminagallery.drive.ui.components.prefetchAlbumThumbnails(
+                context = context.applicationContext,
+                imageLoader = loader,
+                items = topVideos,
+                isUnmeteredWifi = highRes,
+                maxItems = maxPerSection
+            )
+        }
+        if (topTrash.isNotEmpty()) {
+            com.luminagallery.drive.ui.components.prefetchAlbumThumbnails(
+                context = context.applicationContext,
+                imageLoader = loader,
+                items = topTrash,
+                isUnmeteredWifi = highRes,
+                maxItems = maxPerSection
+            )
+        }
+    }
+
+    LaunchedEffect(uiState.localPictures.isNotEmpty(), uiState.highResThumbnailsAllowed) {
+        if (uiState.localPictures.isNotEmpty()) {
+            kotlinx.coroutines.delay(650L)
+            prewarmSpecialScreens(maxPerSection = 16)
+        }
+    }
+
+    LaunchedEffect(showSamsungMenuSheet) {
+        if (showSamsungMenuSheet) {
+            prewarmSpecialScreens(maxPerSection = 20)
+        }
+    }
+
     val trashLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->

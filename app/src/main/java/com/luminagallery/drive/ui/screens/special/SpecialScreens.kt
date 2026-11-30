@@ -110,6 +110,7 @@ import com.luminagallery.drive.ui.components.TrashConfirmMode
 import com.luminagallery.drive.ui.components.oneUiClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
@@ -149,14 +150,13 @@ fun SpecialCollectionScreen(
                 container.galleryExtrasRepository.latestHiddenAlbumIds
         )
         when (filter) {
-            SpecialGalleryFilter.VIDEOS -> {
-                val localVideos = container.localMediaRepository
-                    .getCachedAlbumMedia(com.luminagallery.drive.data.local.LocalMediaRepository.LOCAL_BUCKET_VIDEOS)
-                val driveVideos = container.galleryRepository.getCachedAllVideos()
-                (localVideos + driveVideos)
-                    .filterNot { it.parentId in blockedIds }
-                    .sortedByDescending { it.createdTimeEpochMs }
-            }
+            SpecialGalleryFilter.VIDEOS ->
+                com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+                    first = container.localMediaRepository
+                        .getCachedAlbumMedia(com.luminagallery.drive.data.local.LocalMediaRepository.LOCAL_BUCKET_VIDEOS),
+                    second = container.galleryRepository.getCachedAllVideos(),
+                    blockedIds = blockedIds
+                )
 
             SpecialGalleryFilter.FAVORITES -> {
                 val favIds = container.galleryExtrasRepository.latestFavoriteItemIds
@@ -172,17 +172,16 @@ fun SpecialCollectionScreen(
                 }
             }
 
-            SpecialGalleryFilter.RECENT -> {
-                val localTop = container.localMediaRepository.getCachedAllMedia()
-                    .asSequence().filterNot { it.parentId in blockedIds }.take(300).toList()
-                val driveTop = container.galleryRepository.getCachedAllMedia()
-                    .asSequence().filterNot { it.parentId in blockedIds }.take(300).toList()
-                (localTop + driveTop)
-                    .sortedByDescending { it.createdTimeEpochMs }
-                    .take(300)
-            }
+            SpecialGalleryFilter.RECENT ->
+                com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+                    first = container.localMediaRepository.getCachedAllMedia(),
+                    second = container.galleryRepository.getCachedAllMedia(),
+                    blockedIds = blockedIds,
+                    limit = 300
+                )
 
-            SpecialGalleryFilter.TRASH -> emptyList()
+            SpecialGalleryFilter.TRASH ->
+                container.localMediaRepository.getCachedTrashedMedia()
         }
     }
 
@@ -196,29 +195,29 @@ fun SpecialCollectionScreen(
                 container.galleryExtrasRepository.excludedAlbumIdsFlow
             ) { localVideos, driveVideos, excludedIds ->
                 val blockedIds = container.galleryRepository.expandBlockedFolderIds(excludedIds)
-                (localVideos + driveVideos)
-                    .filterNot { it.parentId in blockedIds }
-                    .sortedByDescending { it.createdTimeEpochMs }
-            }.flowOn(Dispatchers.Default)
+                com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+                    first = localVideos,
+                    second = driveVideos,
+                    blockedIds = blockedIds
+                )
+            }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
             SpecialGalleryFilter.FAVORITES -> combine(
-                container.localMediaRepository.observeAllLocalMedia(),
-                container.galleryRepository.searchMedia("", null, null, null),
+                container.localMediaRepository.observeLocalMediaById(),
+                container.galleryRepository.observeDriveMediaById(),
                 container.galleryExtrasRepository.favoriteItemIdsFlow,
                 container.galleryExtrasRepository.excludedAlbumIdsFlow
-            ) { local, drive, favIds, excludedIds ->
+            ) { localById, driveById, favIds, excludedIds ->
                 if (favIds.isEmpty()) return@combine emptyList()
                 val blockedIds = container.galleryRepository.expandBlockedFolderIds(excludedIds)
-                val out = ArrayList<MediaItem>(favIds.size.coerceAtMost(256))
-                for (item in local) {
-                    if (item.id in favIds && item.parentId !in blockedIds) out.add(item)
-                }
-                for (item in drive) {
-                    if (item.id in favIds && item.parentId !in blockedIds) out.add(item)
+                val out = ArrayList<MediaItem>(favIds.size)
+                for (id in favIds) {
+                    val item = localById[id] ?: driveById[id] ?: continue
+                    if (item.parentId !in blockedIds) out.add(item)
                 }
                 out.sortByDescending { it.createdTimeEpochMs }
                 out
-            }.flowOn(Dispatchers.Default)
+            }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
             SpecialGalleryFilter.RECENT -> combine(
                 container.localMediaRepository.observeAllLocalMedia(),
@@ -226,19 +225,21 @@ fun SpecialCollectionScreen(
                 container.galleryExtrasRepository.excludedAlbumIdsFlow
             ) { local, drive, excludedIds ->
                 val blockedIds = container.galleryRepository.expandBlockedFolderIds(excludedIds)
-                val localTop = local.asSequence().filterNot { it.parentId in blockedIds }.take(300).toList()
-                val driveTop = drive.asSequence().filterNot { it.parentId in blockedIds }.take(300).toList()
-                (localTop + driveTop)
-                    .sortedByDescending { it.createdTimeEpochMs }
-                    .take(300)
-            }.flowOn(Dispatchers.Default)
+                com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+                    first = local,
+                    second = drive,
+                    blockedIds = blockedIds,
+                    limit = 300
+                )
+            }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
             SpecialGalleryFilter.TRASH ->
-                container.localMediaRepository.observeTrashedLocalMedia()
+                container.localMediaRepository.observeTrashedLocalMedia().distinctUntilChanged()
         }
     }
 
     val mediaItems by itemsFlow.collectAsStateWithLifecycle(initialValue = initialItems)
+    val mediaBreakdownText = remember(mediaItems) { FormatUtils.formatMediaBreakdown(mediaItems) }
     var selectedTrashIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingSender by remember { mutableStateOf<IntentSender?>(null) }
     var pendingMessage by remember { mutableStateOf<String?>(null) }
@@ -281,7 +282,7 @@ fun SpecialCollectionScreen(
                             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
                         )
                         Text(
-                            text = FormatUtils.formatMediaBreakdown(mediaItems),
+                            text = mediaBreakdownText,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -412,7 +413,8 @@ fun SpecialCollectionScreen(
                         ) {
                             items(
                                 items = mediaItems,
-                                key = { it.id }
+                                key = { it.id },
+                                contentType = { if (it.isVideo) "video" else "photo" }
                             ) { item ->
                                 val isTrashSelected = item.id in selectedTrashIds
                                 val trashSelectionActive = filter == SpecialGalleryFilter.TRASH && selectedTrashIds.isNotEmpty()

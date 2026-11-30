@@ -178,6 +178,12 @@ class GalleryRepository(
 
     fun getCachedMediaById(): Map<String, MediaItem> = sharedDriveMediaSnapshot.value.byId
 
+    fun observeDriveMediaById(): Flow<Map<String, MediaItem>> =
+        sharedDriveMediaSnapshot
+            .filter { it.isLoaded }
+            .map { it.byId }
+            .distinctUntilChanged()
+
     fun getCachedPinnedRoots(): List<DriveFolder> = latestPinnedRoots
 
     fun getCachedFolderMedia(parentId: String): List<MediaItem>? {
@@ -1219,5 +1225,39 @@ class GalleryRepository(
             initialScanComplete: Boolean,
             changesStartPageToken: String?
         ): Boolean = !forceFullRescan && initialScanComplete && !changesStartPageToken.isNullOrBlank()
+
+        /**
+         * O(N) linear merge of two already descending-by-timestamp media lists (e.g. local + Drive
+         * videos or recent items) with blocked-folder filtering and optional prefix limit — avoids
+         * allocating intermediate combined arrays and running O(N log N) TimSort on every screen open!
+         */
+        internal fun mergeSortedMediaDesc(
+            first: List<MediaItem>,
+            second: List<MediaItem>,
+            blockedIds: Set<String> = emptySet(),
+            limit: Int = Int.MAX_VALUE
+        ): List<MediaItem> {
+            if (limit <= 0 || (first.isEmpty() && second.isEmpty())) return emptyList()
+            val maxSize = minOf(first.size + second.size, limit)
+            val out = ArrayList<MediaItem>(maxSize.coerceAtMost(512))
+            var i = 0
+            var j = 0
+            while (out.size < limit && (i < first.size || j < second.size)) {
+                while (i < first.size && first[i].parentId in blockedIds) i++
+                while (j < second.size && second[j].parentId in blockedIds) j++
+                if (i >= first.size && j >= second.size) break
+                val takeFirst = when {
+                    j >= second.size -> true
+                    i >= first.size -> false
+                    else -> first[i].createdTimeEpochMs >= second[j].createdTimeEpochMs
+                }
+                if (takeFirst) {
+                    out.add(first[i++])
+                } else {
+                    out.add(second[j++])
+                }
+            }
+            return out
+        }
     }
 }

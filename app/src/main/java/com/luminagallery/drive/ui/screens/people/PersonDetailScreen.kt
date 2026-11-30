@@ -380,7 +380,11 @@ fun PersonDetailScreen(
                                         driveCount > 0 -> "${uiState.photos.size} photos on Google Drive"
                                         else -> if (uiState.photos.size == 1) "1 photo" else "${uiState.photos.size} photos"
                                     }
-                                    val originSummary = person.yearSpanLabel?.let { "$originBase · $it" } ?: originBase
+                                    val originSummary = buildList {
+                                        person.petSpeciesLabel?.takeIf { person.isNamed }?.let { add(it) }
+                                        add(originBase)
+                                        person.yearSpanLabel?.let { add(it) }
+                                    }.joinToString(" · ")
                                     Text(
                                         text = originSummary,
                                         style = MaterialTheme.typography.bodySmall,
@@ -404,7 +408,11 @@ fun PersonDetailScreen(
                                                     modifier = Modifier.size(13.dp)
                                                 )
                                                 Text(
-                                                    text = "Multi-age recognition active · baby & adult templates",
+                                                    text = if (person.isPet) {
+                                                        "Multi-template pet recognition active · lighting & growth"
+                                                    } else {
+                                                        "Multi-age recognition active · baby & adult templates"
+                                                    },
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                                 )
@@ -435,7 +443,7 @@ fun PersonDetailScreen(
                                             label = { Text(if (person.isFavorite) "Pinned" else "Pin") }
                                         )
                                     }
-                                    if (!person.isPet && uiState.linkableEarlierCandidates.isNotEmpty()) {
+                                    if (uiState.linkableEarlierCandidates.isNotEmpty()) {
                                         item(key = "act_link_earlier") {
                                             AssistChip(
                                                 onClick = { showLinkEarlierSheet = true },
@@ -447,7 +455,16 @@ fun PersonDetailScreen(
                                                     )
                                                 },
                                                 label = {
-                                                    Text(if (person.isYouth) "Link to adult" else "Link baby / earlier")
+                                                    val linkChipLabel = when {
+                                                        person.entityKind == com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_PET_DOG ->
+                                                            "Link puppy / earlier"
+                                                        person.entityKind == com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_PET_CAT ->
+                                                            "Link kitten / earlier"
+                                                        person.isPet -> "Link earlier photos"
+                                                        person.isYouth -> "Link to adult"
+                                                        else -> "Link baby / earlier"
+                                                    }
+                                                    Text(linkChipLabel)
                                                 }
                                             )
                                         }

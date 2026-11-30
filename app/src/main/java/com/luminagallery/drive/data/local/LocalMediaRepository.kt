@@ -88,11 +88,16 @@ class LocalMediaRepository(
     @Volatile
     private var latestLocalAlbums: List<DriveFolder> = emptyList()
 
+    @Volatile
+    private var latestTrashedMedia: List<MediaItem> = emptyList()
+
     fun getCachedLocalAlbums(): List<DriveFolder> = latestLocalAlbums
 
     fun getCachedAllMedia(): List<MediaItem> = latestAllMedia
 
     fun getCachedMediaById(): Map<String, MediaItem> = latestMediaById
+
+    fun getCachedTrashedMedia(): List<MediaItem> = latestTrashedMedia
 
     fun getCachedAlbumMedia(bucketId: String): List<MediaItem> = when (bucketId) {
         LOCAL_BUCKET_ALL -> latestAllMedia
@@ -104,6 +109,7 @@ class LocalMediaRepository(
         repoScope.launch {
             launch { sharedIndexedLocalMedia.collect {} }
             launch { sharedSystemFavoriteIds.collect {} }
+            launch { sharedTrashedLocalMedia.collect {} }
         }
     }
 
@@ -122,6 +128,7 @@ class LocalMediaRepository(
     private data class IndexedLocalMedia(
         val allItems: List<MediaItem>,
         val videos: List<MediaItem>,
+        val byId: Map<String, MediaItem>,
         val byBucket: Map<String, List<MediaItem>>,
         val albums: List<DriveFolder>
     )
@@ -146,7 +153,7 @@ class LocalMediaRepository(
                 latestVideosMedia = emptyList()
                 latestMediaByBucket = emptyMap()
                 latestLocalAlbums = emptyList()
-                return@map IndexedLocalMedia(emptyList(), emptyList(), emptyMap(), emptyList())
+                return@map IndexedLocalMedia(emptyList(), emptyList(), emptyMap(), emptyMap(), emptyList())
             }
 
             val grouped = LinkedHashMap<String, MutableList<MediaItem>>()
@@ -212,6 +219,7 @@ class LocalMediaRepository(
             IndexedLocalMedia(
                 allItems = allItems,
                 videos = videos,
+                byId = byId,
                 byBucket = grouped,
                 albums = albums
             )
@@ -224,6 +232,24 @@ class LocalMediaRepository(
         )
 
     private val sharedAllLocalMedia: Flow<List<MediaItem>> = sharedIndexedLocalMedia.map { it.allItems }
+
+    private val sharedTrashedLocalMedia: Flow<List<MediaItem>> = sharedMediaStoreTriggers
+        .conflate()
+        .map {
+            val items = if (!hasMediaPermission() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                emptyList()
+            } else {
+                queryLocalMedia(trashedOnly = true)
+            }
+            latestTrashedMedia = items
+            items
+        }
+        .flowOn(Dispatchers.IO)
+        .shareIn(
+            scope = repoScope,
+            started = SharingStarted.Lazily,
+            replay = 1
+        )
 
     private val sharedSystemFavoriteIds: Flow<Set<String>> = sharedMediaStoreTriggers
         .conflate()
@@ -302,16 +328,9 @@ class LocalMediaRepository(
 
     fun observeAllLocalMedia(): Flow<List<MediaItem>> = sharedAllLocalMedia
 
-    fun observeTrashedLocalMedia(): Flow<List<MediaItem>> = sharedMediaStoreTriggers
-        .conflate()
-        .map {
-            if (!hasMediaPermission() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                emptyList()
-            } else {
-                queryLocalMedia(trashedOnly = true)
-            }
-        }
-        .flowOn(Dispatchers.IO)
+    fun observeLocalMediaById(): Flow<Map<String, MediaItem>> = sharedIndexedLocalMedia.map { it.byId }
+
+    fun observeTrashedLocalMedia(): Flow<List<MediaItem>> = sharedTrashedLocalMedia
 
     fun observeSystemFavoriteLocalIds(): Flow<Set<String>> = sharedSystemFavoriteIds
 

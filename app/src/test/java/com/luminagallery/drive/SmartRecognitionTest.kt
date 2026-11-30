@@ -1661,4 +1661,317 @@ class SmartRecognitionTest {
         assertEquals("2004", PersonSummary.formatYearSpan(jul2004, jul2004 + 86_400_000L))
         assertEquals("2004–2025", PersonSummary.formatYearSpan(jul2004, jul2025))
     }
+
+    @Test
+    fun petRecognition_detectsRabbitsHamstersGuineaPigsAndParrotsWhileBlockingWildRodentsAndWildBirds() {
+        fun probsOf(vararg pairs: Pair<Int, Float>): FloatArray = FloatArray(1000).apply {
+            for ((idx, v) in pairs) this[idx] = v
+        }
+
+        // 1. Domestic Rabbit / Bunny (wood rabbit 330 + Angora 332) -> RABBIT
+        val bunnyProbs = probsOf(330 to 0.44f, 332 to 0.34f)
+        val bunnyDet = PetRecognitionEngine.detectDomesticPet(
+            probs = bunnyProbs,
+            analysis = AnimalTaxonomy.analyze(bunnyProbs),
+            mlKitLabels = listOf("Rabbit" to 0.88f, "Pet" to 0.72f)
+        )
+        assertEquals(PetRecognitionEngine.PetSpecies.RABBIT, bunnyDet?.species)
+
+        // 2. Hamster (333) & Guinea pig (338) -> SMALL_PET
+        val hamsterProbs = probsOf(333 to 0.74f)
+        assertEquals(
+            PetRecognitionEngine.PetSpecies.SMALL_PET,
+            PetRecognitionEngine.detectDomesticPet(
+                probs = hamsterProbs,
+                analysis = AnimalTaxonomy.analyze(hamsterProbs),
+                mlKitLabels = listOf("Hamster" to 0.85f, "Pet" to 0.70f)
+            )?.species
+        )
+        val guineaPigProbs = probsOf(338 to 0.72f)
+        assertEquals(
+            PetRecognitionEngine.PetSpecies.SMALL_PET,
+            PetRecognitionEngine.detectDomesticPet(
+                probs = guineaPigProbs,
+                analysis = AnimalTaxonomy.analyze(guineaPigProbs),
+                mlKitLabels = listOf("Guinea pig" to 0.82f)
+            )?.species
+        )
+
+        // 3. Wild rodents (fox squirrel 335, beaver 337, porcupine 334) -> STRICTLY REJECTED!
+        for (wildIdx in listOf(334, 335, 336, 337)) {
+            val wildProbs = probsOf(wildIdx to 0.86f)
+            assertNull(
+                "Wild rodent class $wildIdx must never be grouped as a pet",
+                PetRecognitionEngine.detectDomesticPet(wildProbs, AnimalTaxonomy.analyze(wildProbs))
+            )
+        }
+
+        // 4. Pet Parrot (macaw 88 / African grey 87) -> BIRD, while wild outdoor birds (bald eagle 22, flamingo 130) -> REJECTED!
+        val macawProbs = probsOf(88 to 0.78f, 89 to 0.08f)
+        assertEquals(
+            PetRecognitionEngine.PetSpecies.BIRD,
+            PetRecognitionEngine.detectDomesticPet(
+                probs = macawProbs,
+                analysis = AnimalTaxonomy.analyze(macawProbs),
+                mlKitLabels = listOf("Parrot" to 0.90f, "Bird" to 0.92f)
+            )?.species
+        )
+        val eagleProbs = probsOf(22 to 0.85f)
+        assertNull(
+            PetRecognitionEngine.detectDomesticPet(eagleProbs, AnimalTaxonomy.analyze(eagleProbs), listOf("Bird" to 0.92f))
+        )
+        val flamingoProbs = probsOf(130 to 0.88f)
+        assertNull(
+            PetRecognitionEngine.detectDomesticPet(flamingoProbs, AnimalTaxonomy.analyze(flamingoProbs), listOf("Bird" to 0.90f))
+        )
+    }
+
+    @Test
+    fun petSpatialCoatReId_separatesTwoBunniesAndTuxedoVsBlackCatWhileMatchingSamePet() {
+        fun pack(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        fun bandedPixels(topRgb: Triple<Int, Int, Int>, midRgb: Triple<Int, Int, Int>, botRgb: Triple<Int, Int, Int>, size: Int = 64): IntArray {
+            return IntArray(size * size) { idx ->
+                val y = idx / size
+                val fy = y.toFloat() / size
+                val (r, g, b) = when {
+                    fy < 0.37f -> topRgb
+                    fy < 0.66f -> midRgb
+                    else -> botRgb
+                }
+                pack(r, g, b)
+            }
+        }
+        fun probsOf(vararg pairs: Pair<Int, Float>): FloatArray = FloatArray(1000).apply {
+            for ((idx, v) in pairs) this[idx] = v
+        }
+
+        val rabbitProbs = probsOf(330 to 0.55f, 332 to 0.28f)
+        val brownEarBunnyA = bandedPixels(Triple(115, 72, 42), Triple(240, 238, 234), Triple(242, 240, 236))
+        val brownEarBunnyB = bandedPixels(Triple(108, 66, 38), Triple(232, 230, 224), Triple(235, 232, 228))
+        val solidWhiteBunny = bandedPixels(Triple(244, 242, 240), Triple(242, 240, 238), Triple(240, 238, 236))
+
+        val embBunnyA = PetRecognitionEngine.buildPetEmbedding(
+            PetRecognitionEngine.PetSpecies.RABBIT,
+            rabbitProbs,
+            PetRecognitionEngine.computeCoatColorDescriptor(brownEarBunnyA, 64, 64),
+            PetRecognitionEngine.computeSpatialCoatDescriptor(brownEarBunnyA, 64, 64)
+        )
+        val embBunnyB = PetRecognitionEngine.buildPetEmbedding(
+            PetRecognitionEngine.PetSpecies.RABBIT,
+            rabbitProbs,
+            PetRecognitionEngine.computeCoatColorDescriptor(brownEarBunnyB, 64, 64),
+            PetRecognitionEngine.computeSpatialCoatDescriptor(brownEarBunnyB, 64, 64)
+        )
+        val embSolidWhite = PetRecognitionEngine.buildPetEmbedding(
+            PetRecognitionEngine.PetSpecies.RABBIT,
+            rabbitProbs,
+            PetRecognitionEngine.computeCoatColorDescriptor(solidWhiteBunny, 64, 64),
+            PetRecognitionEngine.computeSpatialCoatDescriptor(solidWhiteBunny, 64, 64)
+        )
+
+        val sameBunnySim = FaceClusteringEngine.cosineSimilarity(embBunnyA, embBunnyB)
+        val diffBunnySim = FaceClusteringEngine.cosineSimilarity(embBunnyA, embSolidWhite)
+        assertEquals(PetRecognitionEngine.PET_EMBEDDING_DIM, embBunnyA.size)
+        assertTrue("Same brown-eared bunny across lighting should match ($sameBunnySim)", sameBunnySim >= PetRecognitionEngine.PET_SINGLETON_MATCH_THRESHOLD)
+        assertTrue("Brown-eared bunny vs solid white bunny should stay separate ($diffBunnySim)", diffBunnySim < PetRecognitionEngine.PET_CLUSTER_MATCH_THRESHOLD)
+
+        // Tuxedo cat (black head + white chest) vs solid black cat -> separated cleanly by spatial zones!
+        val catProbs = probsOf(281 to 0.62f, 285 to 0.18f)
+        val tuxedoPixels = bandedPixels(Triple(24, 24, 28), Triple(34, 34, 38), Triple(242, 242, 244))
+        val solidBlackPixels = bandedPixels(Triple(22, 22, 26), Triple(24, 24, 28), Triple(20, 20, 24))
+        val embTuxedo = PetRecognitionEngine.buildPetEmbedding(
+            PetRecognitionEngine.PetSpecies.CAT,
+            catProbs,
+            PetRecognitionEngine.computeCoatColorDescriptor(tuxedoPixels, 64, 64),
+            PetRecognitionEngine.computeSpatialCoatDescriptor(tuxedoPixels, 64, 64)
+        )
+        val embBlack = PetRecognitionEngine.buildPetEmbedding(
+            PetRecognitionEngine.PetSpecies.CAT,
+            catProbs,
+            PetRecognitionEngine.computeCoatColorDescriptor(solidBlackPixels, 64, 64),
+            PetRecognitionEngine.computeSpatialCoatDescriptor(solidBlackPixels, 64, 64)
+        )
+        val tuxedoVsBlack = FaceClusteringEngine.cosineSimilarity(embTuxedo, embBlack)
+        assertTrue("Tuxedo cat and solid black cat must not merge ($tuxedoVsBlack)", tuxedoVsBlack < PetRecognitionEngine.PET_CLUSTER_MATCH_THRESHOLD)
+    }
+
+    @Test
+    fun multiPetLocalizationNmsContextAndOneToOneAssignment_handleMultiplePetsCleanly() {
+        val minMs = 60L * 1000L
+        val t0 = 1_735_689_600_000L
+
+        // 1. Trigger gate: skips pure landscape/food, triggers on person holding a small bunny (animalMass = 0.08)
+        assertFalse(PetRecognitionEngine.shouldRunMultiPetLocalization(null, listOf("Food" to 0.92f, "Pizza" to 0.85f)))
+        assertTrue(PetRecognitionEngine.shouldRunMultiPetLocalization(null, listOf("Rabbit" to 0.62f, "Person" to 0.91f), humanFaceCount = 1))
+        assertFalse(PetRecognitionEngine.shouldRunMultiPetLocalization(null, listOf("Lion" to 0.88f, "Safari" to 0.80f)))
+
+        // 2. Candidate region generator drops pure human face boxes & preserves two distinct pet object boxes
+        val humanFace = PersonMemoryEngine.FaceBox(0.35f, 0.10f, 0.55f, 0.35f)
+        val bunnyBox1 = PersonMemoryEngine.FaceBox(0.08f, 0.45f, 0.42f, 0.88f)
+        val bunnyBox2 = PersonMemoryEngine.FaceBox(0.56f, 0.46f, 0.92f, 0.90f)
+        val regions = PetRecognitionEngine.computePetCandidateRegions(
+            imageWidth = 1280,
+            imageHeight = 960,
+            mlKitObjectBoxes = listOf(humanFace, bunnyBox1, bunnyBox2),
+            humanFaceBoxes = listOf(humanFace)
+        )
+        assertTrue("Both tight bunny object boxes must be kept", regions.count { it.fromObjectDetector } == 2)
+        assertFalse("Pure human face box must be filtered out", regions.any { PersonMemoryEngine.computeIoU(it.box, humanFace) > 0.5f })
+
+        // 3. NMS deduplicates overlapping duplicate of Bunny 1 while keeping Bunny 2 & Cat sitting beside them!
+        data class PetDet(val id: String, val box: PersonMemoryEngine.FaceBox, val sp: PetRecognitionEngine.PetSpecies, val score: Float)
+        val deduped = PetRecognitionEngine.deduplicatePetDetections(
+            items = listOf(
+                PetDet("b1_obj", bunnyBox1, PetRecognitionEngine.PetSpecies.RABBIT, 0.92f),
+                PetDet("b1_tile", PersonMemoryEngine.FaceBox(0.02f, 0.40f, 0.48f, 0.92f), PetRecognitionEngine.PetSpecies.RABBIT, 0.78f),
+                PetDet("b2_obj", bunnyBox2, PetRecognitionEngine.PetSpecies.RABBIT, 0.89f)
+            ),
+            boxOf = { it.box },
+            speciesOf = { it.sp },
+            scoreOf = { it.score }
+        )
+        assertEquals(setOf("b1_obj", "b2_obj"), deduped.map { it.id }.toSet())
+
+        // 4. Optimal 1-to-1 multi-pet assignment + multi-prototype + burst/owner context boost
+        fun petVec(x: Float, y: Float, z: Float = 0f): FloatArray {
+            val arr = FloatArray(PetRecognitionEngine.PET_EMBEDDING_DIM)
+            arr[0] = x; arr[1] = y; arr[2] = z
+            return FaceClusteringEngine.l2Normalize(arr)
+        }
+
+        val bunny1Vec = petVec(1f, 0f)
+        val bunny2Vec = petVec(0f, 1f)
+        val bunny1Cluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "pet_bunny_1",
+            centroid = bunny1Vec,
+            sampleCount = 4,
+            isNamed = true,
+            entityKind = PersonClusterEntity.KIND_PET_RABBIT,
+            companionAdultCounts = mapOf("p_owner" to 3),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(t0, "alb_home", "Utrecht")),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(bunny1Vec, minEpochMs = t0, maxEpochMs = t0, sampleCount = 4))
+        )
+        val bunny2Cluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "pet_bunny_2",
+            centroid = bunny2Vec,
+            sampleCount = 4,
+            isNamed = true,
+            entityKind = PersonClusterEntity.KIND_PET_RABBIT,
+            companionAdultCounts = mapOf("p_owner" to 3),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(t0, "alb_home", "Utrecht")),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(bunny2Vec, minEpochMs = t0, maxEpochMs = t0, sampleCount = 4))
+        )
+
+        // Bunny 1 in dim side-angle (rawSim = 0.72 < 0.76 bar, above 0.68 visual floor) gets burst+owner boost (+0.055 -> 0.775 >= 0.76)!
+        val dimBunny1 = petVec(0.72f, 0.05f, 0.692f)
+        val sharpBunny2 = petVec(0.05f, 0.96f, 0.275f)
+        val ctx = FaceClusteringEngine.PhotoMatchContext(t0 + 4 * minMs, "alb_home", "Utrecht", setOf("p_owner"))
+
+        val assigned = PetRecognitionEngine.assignPhotoPetsToClusters(
+            pets = listOf(
+                PetRecognitionEngine.PhotoPetForAssignment(0, PetRecognitionEngine.PetSpecies.RABBIT, dimBunny1, 0.65f, ctx),
+                PetRecognitionEngine.PhotoPetForAssignment(1, PetRecognitionEngine.PetSpecies.RABBIT, sharpBunny2, 0.90f, ctx)
+            ),
+            candidates = listOf(bunny1Cluster, bunny2Cluster)
+        )
+        assertEquals("pet_bunny_1", assigned[0]?.personId)
+        assertEquals("pet_bunny_2", assigned[1]?.personId)
+
+        // Two nearly identical bunnies sharing owner + burst: ambiguous query (rawSim ~0.80 vs ~0.78) must be BLOCKED!
+        val twinBunnyB = bunny1Cluster.copy(
+            personId = "pet_bunny_twin",
+            centroid = petVec(0.90f, 0.436f),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(petVec(0.90f, 0.436f), minEpochMs = t0, maxEpochMs = t0, sampleCount = 4))
+        )
+        val ambiguousBunny = petVec(0.80f, 0.16f, 0.578f)
+        assertNull(
+            PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetRecognitionEngine.PetSpecies.RABBIT,
+                embedding = ambiguousBunny,
+                candidates = listOf(bunny1Cluster, twinBunnyB),
+                context = ctx
+            )
+        )
+    }
+
+    @Test
+    fun adultBurstContextSideProfileRecoveryAndVideoKeyframePlanner_boostRecallSafely() {
+        val minMs = 60L * 1000L
+        val t0 = 1_735_689_600_000L
+        val alexVec = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val alexSunglassesVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.56f, 0.828f, 0f, 0f)) // rawSim 0.56 (< 0.58 adult bar, >= 0.52 floor)
+        val alexCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_alex",
+            centroid = alexVec,
+            sampleCount = 6,
+            isNamed = true,
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(t0, "cam", "Amsterdam"))
+        )
+
+        // 1. Adult 5-minute burst bridges sunglasses candid (0.56 + 0.035 = 0.595 >= 0.58), while 30 minutes later stays blocked!
+        val burstMatch = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = alexSunglassesVec,
+            candidates = listOf(alexCluster),
+            photoEpochMs = t0 + 2 * minMs,
+            context = FaceClusteringEngine.PhotoMatchContext(t0 + 2 * minMs, "cam", "Amsterdam")
+        )
+        assertEquals("p_alex", burstMatch?.personId)
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = alexSunglassesVec,
+                candidates = listOf(alexCluster),
+                photoEpochMs = t0 + 30 * minMs,
+                context = FaceClusteringEngine.PhotoMatchContext(t0 + 30 * minMs, "cam", "Amsterdam")
+            )
+        )
+
+        // 2. 3/4 side-profile recovery gate accepts 46° turn, rejects 60° turn, and ONLY attaches to established (2+) clusters!
+        assertTrue(
+            FaceClusteringEngine.isSideProfileRecoveryValid(
+                bboxLeft = 200f, bboxTop = 200f, bboxRight = 320f, bboxBottom = 340f,
+                imageWidthPx = 1000f, eulerY = 46f, eulerX = 6f,
+                eyeA = FaceClusteringEngine.Point2D(240f, 250f),
+                eyeB = FaceClusteringEngine.Point2D(280f, 250f),
+                nose = FaceClusteringEngine.Point2D(272f, 282f),
+                mouth = FaceClusteringEngine.Point2D(268f, 308f)
+            )
+        )
+        assertFalse(
+            FaceClusteringEngine.isSideProfileRecoveryValid(
+                bboxLeft = 200f, bboxTop = 200f, bboxRight = 320f, bboxBottom = 340f,
+                imageWidthPx = 1000f, eulerY = 60f, eulerX = 6f,
+                eyeA = FaceClusteringEngine.Point2D(240f, 250f),
+                eyeB = FaceClusteringEngine.Point2D(280f, 250f),
+                nose = FaceClusteringEngine.Point2D(272f, 282f),
+                mouth = FaceClusteringEngine.Point2D(268f, 308f)
+            )
+        )
+        val sideProfileVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.72f, 0.694f, 0f, 0f))
+        assertEquals(
+            "p_alex",
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = sideProfileVec,
+                candidates = listOf(alexCluster),
+                isSideProfileOnly = true
+            )?.personId
+        )
+        val singletonCluster = alexCluster.copy(personId = "p_single", sampleCount = 1)
+        assertNull(
+            "Side-profile recovery must never attach to unestablished 1-photo singleton clusters",
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = sideProfileVec,
+                candidates = listOf(singletonCluster),
+                isSideProfileOnly = true
+            )
+        )
+
+        // 3. Multi-frame video timestamp planner scales cleanly with clip duration
+        assertEquals(1, FaceClusteringEngine.computeVideoSampleTimesUs(1_200L).size)
+        assertEquals(3, FaceClusteringEngine.computeVideoSampleTimesUs(6_000L).size)
+        val longClipFrames = FaceClusteringEngine.computeVideoSampleTimesUs(20_000L)
+        assertEquals(4, longClipFrames.size)
+        assertTrue(longClipFrames.first() < longClipFrames.last())
+    }
 }

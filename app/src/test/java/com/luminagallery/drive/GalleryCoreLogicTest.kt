@@ -26,6 +26,7 @@ import com.luminagallery.drive.data.repository.CloudSavedPerson
 import com.luminagallery.drive.data.repository.CollageLayoutMath
 import com.luminagallery.drive.data.repository.CollageLayoutMode
 import com.luminagallery.drive.data.repository.DriveMapper
+import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.LocalAlbumCloudMatcher
 import com.luminagallery.drive.data.repository.LocalFileOperationsManager
 import com.luminagallery.drive.data.repository.MediaExportManager
@@ -810,5 +811,52 @@ class GalleryCoreLogicTest {
         assertTrue(mergedAlex.isFavorite)
         assertEquals(setOf("drive_p1", "local_42"), mergedAlex.anchors.map { it.itemId }.toSet())
         assertEquals(1, merged.savedPersonRejections.size)
+    }
+
+    @Test
+    fun mergeSortedMediaDesc_mergesPreSortedLocalAndDriveListsLinearlyWithBlockedAndLimit() {
+        fun video(id: String, parentId: String, createdMs: Long, isLocal: Boolean) = MediaItem(
+            id = id,
+            parentId = parentId,
+            name = "$id.mp4",
+            mimeType = "video/mp4",
+            mediaType = MediaType.VIDEO,
+            sizeBytes = 10_000_000L,
+            createdTimeEpochMs = createdMs,
+            monthYearLabel = "Nov 2026",
+            fullDateLabel = "Nov 23, 2026",
+            thumbnailLink = null,
+            width = 1920,
+            height = 1080,
+            rotation = 0,
+            durationMillis = 12_000L,
+            exif = ExifMetadata(null, null, null, null, null, null, null, null),
+            isLocal = isLocal
+        )
+
+        val localVideos = listOf(
+            video("loc_500", "bucket_cam", 500L, true),
+            video("loc_400", "bucket_hidden", 400L, true),
+            video("loc_300", "bucket_cam", 300L, true),
+            video("loc_100", "bucket_cam", 100L, true)
+        )
+        val driveVideos = listOf(
+            video("drv_450", "drive_pub", 450L, false),
+            video("drv_300", "drive_pub", 300L, false),
+            video("drv_250", "drive_locked", 250L, false),
+            video("drv_200", "drive_pub", 200L, false)
+        )
+
+        val blocked = setOf("bucket_hidden", "drive_locked")
+        val mergedAll = GalleryRepository.mergeSortedMediaDesc(localVideos, driveVideos, blocked)
+        assertEquals(
+            listOf("loc_500", "drv_450", "loc_300", "drv_300", "drv_200", "loc_100"),
+            mergedAll.map { it.id }
+        )
+
+        val top3 = GalleryRepository.mergeSortedMediaDesc(localVideos, driveVideos, blocked, limit = 3)
+        assertEquals(listOf("loc_500", "drv_450", "loc_300"), top3.map { it.id })
+
+        assertTrue(GalleryRepository.mergeSortedMediaDesc(localVideos, driveVideos, blocked, limit = 0).isEmpty())
     }
 }

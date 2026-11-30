@@ -73,6 +73,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Pets
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
@@ -83,6 +84,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -207,6 +209,7 @@ fun PeopleScreen(
     var showRebuildConfirmDialog by remember { mutableStateOf(false) }
     var renameTargetPerson by remember { mutableStateOf<PersonSummary?>(null) }
     var fullPhotoPreview by remember { mutableStateOf<PersonPhotoPreviewRequest?>(null) }
+    var categoryFilter by remember { mutableStateOf(0) } // 0 = All, 1 = People, 2 = Pets
 
     // Drag-to-combine state (hold & drag any person circle onto another person circle)
     var draggedPerson by remember { mutableStateOf<PersonSummary?>(null) }
@@ -231,17 +234,29 @@ fun PeopleScreen(
         viewModel.clearSnackbar()
     }
 
-    val activeList = if (uiState.showHiddenSection) uiState.hiddenPersons else uiState.visiblePersons
+    val rawActiveList = if (uiState.showHiddenSection) uiState.hiddenPersons else uiState.visiblePersons
+    val humanCount = remember(rawActiveList) { rawActiveList.count { !it.isPet } }
+    val petCount = remember(rawActiveList) { rawActiveList.count { it.isPet } }
+    val showCategoryChips = !uiState.showHiddenSection && humanCount > 0 && petCount > 0
+    val effectiveFilter = if (showCategoryChips) categoryFilter else 0
+    val activeList = remember(rawActiveList, effectiveFilter) {
+        when (effectiveFilter) {
+            1 -> rawActiveList.filterNot { it.isPet }
+            2 -> rawActiveList.filter { it.isPet }
+            else -> rawActiveList
+        }
+    }
     val activeById = remember(activeList) { activeList.associateBy { it.personId } }
 
     val returnMorphMarginPx = remember(density) { with(density) { 12.dp.roundToPx() } }
-    LaunchedEffect(lastViewedPersonId, activeList, uiState.showHiddenSection, uiState.isSelectionMode, uiState.mergeSuggestions, uiState.progress) {
+    LaunchedEffect(lastViewedPersonId, activeList, uiState.showHiddenSection, uiState.isSelectionMode, uiState.mergeSuggestions, uiState.progress, showCategoryChips) {
         val targetId = lastViewedPersonId ?: return@LaunchedEffect
         val visibleIdx = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == targetId }?.index
         val targetIndex = visibleIdx ?: run {
             val prog = uiState.progress
             var offset = 0
             if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0) offset += 1
+            if (showCategoryChips) offset += 1
             if (!uiState.showHiddenSection && !uiState.isSelectionMode && uiState.mergeSuggestions.isNotEmpty()) offset += 1
             val recurring = if (uiState.showHiddenSection) {
                 activeList
@@ -568,6 +583,61 @@ fun PeopleScreen(
                             onScanAll = startBackgroundScan,
                             onPause = viewModel::pauseScan
                         )
+                    }
+                }
+
+                // Clean All / People / Pets filter chips (shown automatically once both people & pets exist)
+                if (showCategoryChips) {
+                    item(key = "people_pet_filter_bar", span = { GridItemSpan(maxLineSpan) }) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            item(key = "filter_all") {
+                                FilterChip(
+                                    selected = effectiveFilter == 0,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        categoryFilter = 0
+                                    },
+                                    label = { Text("All (${rawActiveList.size})") }
+                                )
+                            }
+                            item(key = "filter_people") {
+                                FilterChip(
+                                    selected = effectiveFilter == 1,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        categoryFilter = 1
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Face,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = { Text("People ($humanCount)") }
+                                )
+                            }
+                            item(key = "filter_pets") {
+                                FilterChip(
+                                    selected = effectiveFilter == 2,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        categoryFilter = 2
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Pets,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = { Text("Pets ($petCount)") }
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1704,6 +1774,7 @@ private fun PersonGridCard(
             text = when {
                 isDropTarget -> "Drop to combine"
                 person.isNamed -> person.name
+                person.isPet -> person.petSpeciesLabel ?: "Pet"
                 else -> "Add name"
             },
             fontSize = 13.5.sp,
@@ -1717,11 +1788,18 @@ private fun PersonGridCard(
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center
         )
+        val countLabel = if (person.photoCount == 1) "1 photo" else "${person.photoCount} photos"
+        val metaLine = if (person.isPet && person.isNamed && person.petSpeciesLabel != null) {
+            "${person.petSpeciesLabel} · ${person.photoCount}"
+        } else {
+            countLabel
+        }
         Text(
-            text = if (person.photoCount == 1) "1 photo" else "${person.photoCount} photos",
+            text = metaLine,
             fontSize = 11.5.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

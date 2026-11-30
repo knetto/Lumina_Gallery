@@ -624,20 +624,26 @@ fun LuminaNavGraph(
                                                 if (item != null && item.parentId !in blocked) item else null
                                             }
                                             .sortedByDescending { it.createdTimeEpochMs }
+                                            .take(24)
                                     }
                                     SpecialGalleryFilter.VIDEOS ->
-                                        (container.localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_VIDEOS) +
-                                            container.galleryRepository.getCachedAllVideos())
-                                            .filterNot { it.parentId in blocked }
-                                            .sortedByDescending { it.createdTimeEpochMs }
+                                        com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+                                            first = container.localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_VIDEOS),
+                                            second = container.galleryRepository.getCachedAllVideos(),
+                                            blockedIds = blocked,
+                                            limit = 24
+                                        )
                                     SpecialGalleryFilter.RECENT ->
-                                        (container.localMediaRepository.getCachedAllMedia().take(24) +
-                                            container.galleryRepository.getCachedAllMedia().take(24))
-                                            .filterNot { it.parentId in blocked }
-                                            .sortedByDescending { it.createdTimeEpochMs }
-                                    SpecialGalleryFilter.TRASH -> emptyList()
+                                        com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+                                            first = container.localMediaRepository.getCachedAllMedia(),
+                                            second = container.galleryRepository.getCachedAllMedia(),
+                                            blockedIds = blocked,
+                                            limit = 24
+                                        )
+                                    SpecialGalleryFilter.TRASH ->
+                                        container.localMediaRepository.getCachedTrashedMedia().take(24)
                                 }
-                                prefetchAlbumThumbnails(appContext, imageLoader, previewItems, highRes, maxItems = 20)
+                                prefetchAlbumThumbnails(appContext, imageLoader, previewItems, highRes, maxItems = 24)
                                 navController.navigate(SpecialCollectionRoute(filter.name))
                             },
                             onOpenLocations = {

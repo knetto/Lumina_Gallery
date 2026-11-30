@@ -9,34 +9,51 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Pure-Kotlin domestic pet recognition & clustering engine built specifically for grouping
- * unmistakable household **cats** and **dogs** alongside People — while strictly excluding
- * wildlife (lions, tigers, cheetahs, wolves, foxes, monkeys, birds, zoo animals, etc.) and
- * hiding 1-photo stray encounters until a pet appears across multiple photos.
+ * Pure-Kotlin domestic pet recognition, multi-pet localization, spatial coat Re-ID, and
+ * multi-prototype clustering engine supporting unmistakable household **dogs**, **cats**,
+ * **rabbits/bunnies**, **small furry pets** (hamsters & guinea pigs), and **pet parrots** —
+ * while strictly excluding wildlife (lions, tigers, cheetahs, wolves, foxes, monkeys, bears,
+ * wild rodents, outdoor wild birds, zoo animals, etc.) and hiding 1-photo stray encounters.
  */
 object PetRecognitionEngine {
 
     /**
      * Pets are ONLY surfaced in People & Search once they appear in at least this many photos
-     * (unless explicitly named or pinned by the user), keeping 1-shot street dogs/cats out.
+     * (unless explicitly named or pinned by the user), keeping 1-shot stray sightings out.
      */
     const val MIN_PET_PHOTOS_TO_SHOW: Int = 2
 
-    /** 118 ImageNet domestic dog breed slots + 42 center-weighted coat/fur appearance slots. */
+    /** 118 breed/species slots + 42 center-weighted global coat slots + 64 spatial marking zones = 224 dims. */
     const val PET_BREED_SLOTS: Int = 118
     const val PET_COAT_SLOTS: Int = 42
-    const val PET_EMBEDDING_DIM: Int = PET_BREED_SLOTS + PET_COAT_SLOTS // 160 (distinct from 192-dim MobileFaceNet)
+    const val PET_SPATIAL_SLOTS: Int = 64
+    const val PET_EMBEDDING_DIM: Int = PET_BREED_SLOTS + PET_COAT_SLOTS + PET_SPATIAL_SLOTS // 224 (distinct from 192-dim MobileFaceNet)
 
-    /** Strict cosine similarity thresholds for clustering individual dogs & cats. */
-    const val PET_SINGLETON_MATCH_THRESHOLD: Float = 0.80f
-    const val PET_CLUSTER_MATCH_THRESHOLD: Float = 0.77f
+    /** Cosine similarity thresholds for clustering individual pets cleanly without mixing look-alikes. */
+    const val PET_SINGLETON_MATCH_THRESHOLD: Float = 0.79f
+    const val PET_CLUSTER_MATCH_THRESHOLD: Float = 0.76f
     const val PET_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.84f
-    const val PET_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.68f
+    const val PET_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.66f
+
+    /** Ambiguity & context-boost guards for multi-pet households (prevents two similar pets from mixing). */
+    const val PET_AMBIGUITY_MARGIN: Float = 0.055f
+    const val PET_AMBIGUITY_BYPASS_RAW_SIM: Float = 0.87f
+    const val PET_CONTEXT_VISUAL_FLOOR: Float = 0.68f
+    const val MAX_PET_CONTEXT_BONUS: Float = 0.055f
+
+    /** Maximum distinct pet detections accepted from a single photo. */
+    const val MAX_PETS_PER_PHOTO: Int = 5
 
     private const val DOG_INDEX_START = 151
     private const val DOG_INDEX_END = 268 // 118 domestic dog breeds
     private const val CAT_INDEX_START = 281
     private const val CAT_INDEX_END = 285 // 5 domestic house-cat classes
+    private const val RABBIT_INDEX_START = 330
+    private const val RABBIT_INDEX_END = 332 // wood rabbit, hare, Angora
+    private val SMALL_PET_INDICES = intArrayOf(333 /* hamster */, 338 /* guinea pig */)
+    private val WILD_RODENT_INDICES = intArrayOf(334 /* porcupine */, 335 /* fox squirrel */, 336 /* marmot */, 337 /* beaver */)
+    private const val PARROT_INDEX_START = 87
+    private const val PARROT_INDEX_END = 90 // African grey, macaw, sulphur-crested cockatoo, lorikeet
 
     /** Explicit wildlife / zoo ML Kit cues that veto pet grouping (protects wildlife photographers). */
     private val WILDLIFE_VETO_MLKIT_LABELS: Set<String> = setOf(
@@ -45,15 +62,40 @@ object PetRecognitionEngine {
         "monkey", "primate", "ape", "gorilla", "chimpanzee", "orangutan", "baboon", "macaque", "lemur",
         "bear", "panda", "elephant", "giraffe", "zebra", "rhino", "rhinoceros", "hippo", "hippopotamus",
         "deer", "elk", "moose", "antelope", "gazelle", "bison", "buffalo", "camel", "kangaroo", "koala",
-        "wildlife", "zoo", "safari", "fauna", "wild animal", "bird of prey", "raptor"
+        "squirrel", "chipmunk", "beaver", "porcupine", "raccoon", "otter", "badger", "hedgehog",
+        "wildlife", "zoo", "safari", "fauna", "wild animal", "bird of prey", "raptor",
+        "eagle", "hawk", "owl", "falcon", "vulture", "seagull", "pigeon", "duck", "goose", "swan", "flamingo", "penguin"
+    )
+
+    /** ML Kit cues indicating a photo likely contains at least one pet/animal (triggers multi-box scan). */
+    private val MULTI_PET_TRIGGER_MLKIT_LABELS: Set<String> = setOf(
+        "dog", "puppy", "dog breed", "hound", "terrier", "retriever",
+        "cat", "kitten", "feline",
+        "rabbit", "bunny", "hare", "rabbits and hares",
+        "hamster", "guinea pig", "rodent",
+        "parrot", "macaw", "cockatoo", "parakeet", "budgie", "lovebird", "cockatiel",
+        "pet", "animal", "mammal", "fur", "paw", "whiskers", "snout", "carnivore", "vertebrate"
     )
 
     private val DOG_CONFIRM_MLKIT_LABELS: Set<String> = setOf("dog", "puppy", "dog breed", "pet", "hound", "terrier", "retriever")
     private val CAT_CONFIRM_MLKIT_LABELS: Set<String> = setOf("cat", "kitten", "pet", "feline")
+    private val RABBIT_CONFIRM_MLKIT_LABELS: Set<String> = setOf("rabbit", "bunny", "hare", "rabbits and hares", "pet", "mammal", "fur")
+    private val SMALL_PET_CONFIRM_MLKIT_LABELS: Set<String> = setOf("hamster", "guinea pig", "rodent", "pet", "mammal", "fur")
+    private val BIRD_CONFIRM_MLKIT_LABELS: Set<String> = setOf("parrot", "macaw", "cockatoo", "parakeet", "budgie", "cockatiel", "lovebird", "pet", "bird")
 
     enum class PetSpecies(val entityKind: String, val displayLabel: String) {
         DOG(PersonClusterEntity.KIND_PET_DOG, "Dog"),
-        CAT(PersonClusterEntity.KIND_PET_CAT, "Cat")
+        CAT(PersonClusterEntity.KIND_PET_CAT, "Cat"),
+        RABBIT(PersonClusterEntity.KIND_PET_RABBIT, "Rabbit"),
+        SMALL_PET(PersonClusterEntity.KIND_PET_SMALL, "Small Pet"),
+        BIRD(PersonClusterEntity.KIND_PET_BIRD, "Pet Bird");
+
+        companion object {
+            fun fromEntityKind(kind: String?): PetSpecies? = entries.firstOrNull { it.entityKind == kind }
+
+            fun labelForEntityKind(kind: String): String =
+                fromEntityKind(kind)?.displayLabel ?: "Pet"
+        }
     }
 
     data class PetDetection(
@@ -62,55 +104,309 @@ object PetRecognitionEngine {
     )
 
     /**
-     * Strict domestic-pet gate. Returns `DOG` or `CAT` ONLY when ImageNet-1k overwhelmingly
-     * identifies a domestic dog or house cat with zero wild-species ambiguity (lions, cheetahs,
-     * wolves, foxes, monkeys, bears, zoo/safari photos are all strictly rejected).
+     * Normalized `[0..1]` region proposal for localized pet detection.
+     * `fromObjectDetector = true` indicates a tight bounding box from ML Kit Object Detection
+     * (preferred over wide tile crops during NMS when confidence is similar).
+     */
+    data class PetProposalRegion(
+        val box: PersonMemoryEngine.FaceBox,
+        val fromObjectDetector: Boolean = false
+    )
+
+    data class PhotoPetForAssignment(
+        val petIndex: Int,
+        val species: PetSpecies,
+        val embedding: FloatArray,
+        val qualityScore: Float = 0.7f,
+        val context: FaceClusteringEngine.PhotoMatchContext = FaceClusteringEngine.PhotoMatchContext()
+    )
+
+    /**
+     * Returns true when a photo has enough animal/pet evidence to warrant running multi-object
+     * localization & crop classification. Landscapes, food, documents, and pure-human portraits
+     * return false immediately with zero extra compute!
+     */
+    fun shouldRunMultiPetLocalization(
+        wholeAnimal: AnimalTaxonomy.Analysis?,
+        rawMlLabels: List<Pair<String, Float>>,
+        humanFaceCount: Int = 0
+    ): Boolean {
+        val lowerMl = rawMlLabels.map { it.first.trim().lowercase(Locale.US) to it.second }
+        // Fast skip on unmistakable wildlife/zoo scenes
+        if (lowerMl.any { (lbl, conf) -> conf >= 0.55f && lbl in WILDLIFE_VETO_MLKIT_LABELS }) {
+            return false
+        }
+        if (lowerMl.any { (lbl, conf) -> conf >= 0.38f && lbl in MULTI_PET_TRIGGER_MLKIT_LABELS }) {
+            return true
+        }
+        val animalMass = wholeAnimal?.animalMass ?: 0f
+        if (animalMass >= 0.12f) return true
+        // When people are in the photo (e.g. holding a bunny or cat), even a modest 7% animal mass triggers localization!
+        if (humanFaceCount >= 1 && animalMass >= 0.07f) return true
+        return false
+    }
+
+    /**
+     * Builds deduplicated candidate boxes for multi-pet localization by combining:
+     *  1. Tight ML Kit Object Detection boxes (excluding boxes that are strictly a detected human face),
+     *  2. Overlapping split/quadrant proposals when multiple animals or mixed human+pet scenes could
+     *     have been merged into a single object box, and
+     *  3. A whole/center square fallback when no object box fired.
+     */
+    fun computePetCandidateRegions(
+        imageWidth: Int,
+        imageHeight: Int,
+        mlKitObjectBoxes: List<PersonMemoryEngine.FaceBox>,
+        humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        wholeAnimal: AnimalTaxonomy.Analysis? = null,
+        maxProposals: Int = 9
+    ): List<PetProposalRegion> {
+        if (imageWidth < 64 || imageHeight < 64) return emptyList()
+        val proposals = ArrayList<PetProposalRegion>(maxProposals + 4)
+
+        fun isPureHumanFaceBox(box: PersonMemoryEngine.FaceBox): Boolean {
+            if (humanFaceBoxes.isEmpty()) return false
+            val boxArea = box.area.coerceAtLeast(1e-6f)
+            return humanFaceBoxes.any { face ->
+                val iou = PersonMemoryEngine.computeIoU(box, face)
+                val inter = computeIntersectionArea(box, face)
+                iou >= 0.42f || (inter / boxArea >= 0.58f && boxArea <= face.area * 2.2f)
+            }
+        }
+
+        fun expandAndClamp(box: PersonMemoryEngine.FaceBox, padFraction: Float = 0.08f): PersonMemoryEngine.FaceBox {
+            val w = (box.right - box.left).coerceAtLeast(0.01f)
+            val h = (box.bottom - box.top).coerceAtLeast(0.01f)
+            val padX = w * padFraction
+            val padY = h * padFraction
+            return PersonMemoryEngine.FaceBox(
+                left = (box.left - padX).coerceIn(0f, 1f),
+                top = (box.top - padY).coerceIn(0f, 1f),
+                right = (box.right + padX).coerceIn(0f, 1f),
+                bottom = (box.bottom + padY).coerceIn(0f, 1f)
+            )
+        }
+
+        fun addIfNovel(region: PetProposalRegion) {
+            val b = region.box
+            val w = b.right - b.left
+            val h = b.bottom - b.top
+            if (w < 0.09f || h < 0.09f) return
+            if (isPureHumanFaceBox(b)) return
+            if (proposals.any { PersonMemoryEngine.computeIoU(it.box, b) >= 0.78f }) return
+            proposals.add(region)
+        }
+
+        // 1. Tight ML Kit Object Detection boxes first (highest framing accuracy)
+        for (rawBox in mlKitObjectBoxes) {
+            val w = rawBox.right - rawBox.left
+            val h = rawBox.bottom - rawBox.top
+            // Skip whole-frame boxes (> 88% of entire photo) here — handled by split/fallback logic below
+            if (w * h > 0.86f) continue
+            addIfNovel(PetProposalRegion(expandAndClamp(rawBox, 0.08f), fromObjectDetector = true))
+        }
+
+        // 2. When <= 1 tight object box was found (e.g., two cuddling cats/bunnies merged into one box,
+        //    or ML Kit missed a pet beside a person), add smart overlapping halves/quadrants!
+        val hasMixedAnimalMass = wholeAnimal != null && wholeAnimal.runnerUpMass >= 0.07f
+        val needSplitRegions = proposals.size <= 1 || hasMixedAnimalMass || humanFaceBoxes.isNotEmpty()
+        if (needSplitRegions) {
+            val aspect = imageWidth.toFloat() / imageHeight.toFloat().coerceAtLeast(1f)
+            if (aspect >= 1.15f) {
+                // Landscape: left half, right half, center square
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0f, 0.04f, 0.58f, 0.98f)))
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.42f, 0.04f, 1f, 0.98f)))
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.20f, 0.08f, 0.80f, 0.96f)))
+            } else if (aspect <= 0.87f) {
+                // Portrait: top/mid/bottom overlapping regions (pets often sit in the lower half beside owners!)
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.03f, 0f, 0.97f, 0.58f)))
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.03f, 0.42f, 0.97f, 1f)))
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0f, 0.35f, 0.56f, 0.98f)))
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.44f, 0.35f, 1f, 0.98f)))
+            } else {
+                // Near-square: left/right + bottom-left/bottom-right
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0f, 0.08f, 0.56f, 0.96f)))
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.44f, 0.08f, 1f, 0.96f)))
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.10f, 0.40f, 0.90f, 1f)))
+            }
+        }
+
+        return proposals.take(maxProposals)
+    }
+
+    /**
+     * NMS deduplication for multi-pet detections in one photo:
+     * collapses overlapping proposals of the SAME pet (preferring tighter, higher-confidence boxes)
+     * while preserving multiple adjacent pets (e.g., two bunnies or dog + cat sitting side-by-side).
+     */
+    fun <T> deduplicatePetDetections(
+        items: List<T>,
+        boxOf: (T) -> PersonMemoryEngine.FaceBox,
+        speciesOf: (T) -> PetSpecies,
+        scoreOf: (T) -> Float,
+        maxKeep: Int = MAX_PETS_PER_PHOTO
+    ): List<T> {
+        if (items.size <= 1) return items
+        val sorted = items.sortedByDescending(scoreOf)
+        val kept = ArrayList<T>(min(sorted.size, maxKeep))
+        for (cand in sorted) {
+            val candBox = boxOf(cand)
+            val candSpecies = speciesOf(cand)
+            val candArea = candBox.area.coerceAtLeast(1e-6f)
+            val isDuplicate = kept.any { existing ->
+                val exBox = boxOf(existing)
+                val iou = PersonMemoryEngine.computeIoU(candBox, exBox)
+                if (iou >= 0.40f) return@any true
+                val inter = computeIntersectionArea(candBox, exBox)
+                val minArea = min(candArea, exBox.area.coerceAtLeast(1e-6f))
+                val containment = inter / minArea
+                // Same-species high containment means one box is just a looser crop around the same pet;
+                // different species require stricter overlap so a cat curled next to a dog stays separate!
+                if (speciesOf(existing) == candSpecies) {
+                    containment >= 0.65f
+                } else {
+                    containment >= 0.80f
+                }
+            }
+            if (!isDuplicate) {
+                kept.add(cand)
+                if (kept.size >= maxKeep) break
+            }
+        }
+        return kept
+    }
+
+    private fun computeIntersectionArea(a: PersonMemoryEngine.FaceBox, b: PersonMemoryEngine.FaceBox): Float {
+        val ix1 = max(a.left, b.left)
+        val iy1 = max(a.top, b.top)
+        val ix2 = min(a.right, b.right)
+        val iy2 = min(a.bottom, b.bottom)
+        if (ix2 <= ix1 || iy2 <= iy1) return 0f
+        return (ix2 - ix1) * (iy2 - iy1)
+    }
+
+    /**
+     * Strict domestic-pet gate. Returns `DOG`, `CAT`, `RABBIT`, `SMALL_PET` (hamster / guinea pig),
+     * or `BIRD` (pet parrot) ONLY when ImageNet-1k overwhelmingly identifies a domestic household pet
+     * with zero wild-species ambiguity (lions, cheetahs, wolves, foxes, monkeys, bears, wild squirrels,
+     * beavers, outdoor wild birds, and zoo/safari photos are all strictly rejected).
      */
     fun detectDomesticPet(
         probs: FloatArray,
         analysis: AnimalTaxonomy.Analysis,
-        mlKitLabels: List<Pair<String, Float>> = emptyList()
+        mlKitLabels: List<Pair<String, Float>> = emptyList(),
+        isLocalizedCrop: Boolean = false
     ): PetDetection? {
-        if (probs.size <= CAT_INDEX_END) return null
+        if (probs.size <= 338) return null
         val dom = analysis.dominant ?: return null
-        val species = when (dom) {
-            AnimalTaxonomy.Group.DOG -> PetSpecies.DOG
-            AnimalTaxonomy.Group.CAT -> PetSpecies.CAT
-            else -> return null
-        }
 
-        // Veto if ML Kit explicitly detects wildlife / zoo / big cats / wild canines / primates
+        // Veto if ML Kit explicitly detects wildlife / zoo / big cats / wild canines / primates / wild birds
         val lowerMl = mlKitLabels.map { it.first.trim().lowercase(Locale.US) to it.second }
         if (lowerMl.any { (lbl, conf) -> conf >= 0.48f && lbl in WILDLIFE_VETO_MLKIT_LABELS }) {
             return null
         }
 
-        // Strictly reject ambiguous wild look-alikes using ImageNet taxonomic group masses
+        // Universal wild-species vetoes
         if (analysis.primateMass >= 0.05f) return null
         if (analysis.massOf(AnimalTaxonomy.Group.BEAR) >= 0.05f) return null
-        if (analysis.massOf(AnimalTaxonomy.Group.BIRD) >= 0.08f) return null
-        when (species) {
-            PetSpecies.CAT -> {
-                if (analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.08f) return null
-                if (analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) >= 0.06f) return null
-            }
-            PetSpecies.DOG -> {
-                if (analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) >= 0.08f) return null
-                if (analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.06f) return null
-            }
-        }
+        if (analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) >= 0.05f) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.ZEBRA) >= 0.05f) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.REPTILE) >= 0.08f) return null
 
-        // Must clearly dominate every runner-up animal group
-        if (analysis.runnerUpMass > 0f && analysis.dominantMass < analysis.runnerUpMass * 2.5f) {
+        val minLead = if (isLocalizedCrop) 2.2f else 2.5f
+        if (analysis.runnerUpMass > 0f && analysis.dominantMass < analysis.runnerUpMass * minLead) {
             return null
         }
 
-        val confirmSet = if (species == PetSpecies.DOG) DOG_CONFIRM_MLKIT_LABELS else CAT_CONFIRM_MLKIT_LABELS
-        val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.55f && lbl in confirmSet }
-        val minRequiredMass = if (mlConfirmed) 0.52f else 0.66f
-        if (analysis.dominantMass < minRequiredMass) return null
+        return when (dom) {
+            AnimalTaxonomy.Group.DOG -> {
+                if (analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) >= 0.08f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.06f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.BIRD) >= 0.08f) return null
+                val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.52f && lbl in DOG_CONFIRM_MLKIT_LABELS }
+                val minRequired = when {
+                    isLocalizedCrop && mlConfirmed -> 0.48f
+                    mlConfirmed -> 0.52f
+                    isLocalizedCrop -> 0.60f
+                    else -> 0.66f
+                }
+                if (analysis.dominantMass < minRequired) null
+                else PetDetection(PetSpecies.DOG, analysis.dominantMass)
+            }
 
-        return PetDetection(species = species, confidence = analysis.dominantMass)
+            AnimalTaxonomy.Group.CAT -> {
+                if (analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.08f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) >= 0.06f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.BIRD) >= 0.08f) return null
+                val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.52f && lbl in CAT_CONFIRM_MLKIT_LABELS }
+                val minRequired = when {
+                    isLocalizedCrop && mlConfirmed -> 0.48f
+                    mlConfirmed -> 0.52f
+                    isLocalizedCrop -> 0.60f
+                    else -> 0.66f
+                }
+                if (analysis.dominantMass < minRequired) null
+                else PetDetection(PetSpecies.CAT, analysis.dominantMass)
+            }
+
+            AnimalTaxonomy.Group.RABBIT -> {
+                if (analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) >= 0.06f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.06f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.RODENT) >= 0.12f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.DOG) >= 0.10f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.CAT) >= 0.10f) return null
+                val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.48f && lbl in RABBIT_CONFIRM_MLKIT_LABELS }
+                val minRequired = when {
+                    isLocalizedCrop && mlConfirmed -> 0.46f
+                    mlConfirmed -> 0.50f
+                    isLocalizedCrop -> 0.58f
+                    else -> 0.64f
+                }
+                if (analysis.dominantMass < minRequired) null
+                else PetDetection(PetSpecies.RABBIT, analysis.dominantMass)
+            }
+
+            AnimalTaxonomy.Group.RODENT -> {
+                // ONLY accept unmistakably domestic hamsters (333) & guinea pigs (338);
+                // strictly reject squirrels (335), beavers (337), marmots (336), and porcupines (334)!
+                var domesticMass = 0f
+                for (idx in SMALL_PET_INDICES) domesticMass += probs[idx].coerceAtLeast(0f)
+                var wildRodentMass = 0f
+                for (idx in WILD_RODENT_INDICES) wildRodentMass += probs[idx].coerceAtLeast(0f)
+                if (wildRodentMass >= 0.08f || (wildRodentMass > 0f && domesticMass < wildRodentMass * 3.5f)) {
+                    return null
+                }
+                val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.48f && lbl in SMALL_PET_CONFIRM_MLKIT_LABELS }
+                val minRequired = when {
+                    isLocalizedCrop && mlConfirmed -> 0.48f
+                    mlConfirmed -> 0.52f
+                    isLocalizedCrop -> 0.60f
+                    else -> 0.66f
+                }
+                if (domesticMass < minRequired) null
+                else PetDetection(PetSpecies.SMALL_PET, domesticMass)
+            }
+
+            AnimalTaxonomy.Group.BIRD -> {
+                // ONLY accept domestic pet parrots (African grey, macaw, cockatoo, lorikeet);
+                // strictly reject wild birds, ducks, gulls, raptors, owls, and pigeons!
+                var parrotMass = 0f
+                for (idx in PARROT_INDEX_START..PARROT_INDEX_END) parrotMass += probs[idx].coerceAtLeast(0f)
+                val nonParrotBirdMass = (analysis.massOf(AnimalTaxonomy.Group.BIRD) - parrotMass).coerceAtLeast(0f)
+                if (nonParrotBirdMass >= 0.12f || analysis.parrotShareOfBirds < 0.72f) return null
+                val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.48f && lbl in BIRD_CONFIRM_MLKIT_LABELS }
+                val minRequired = when {
+                    isLocalizedCrop && mlConfirmed -> 0.52f
+                    mlConfirmed -> 0.56f
+                    isLocalizedCrop -> 0.64f
+                    else -> 0.70f
+                }
+                if (parrotMass < minRequired) null
+                else PetDetection(PetSpecies.BIRD, parrotMass)
+            }
+
+            else -> null
+        }
     }
 
     /**
@@ -130,14 +426,11 @@ object PetRecognitionEngine {
     }
 
     /**
-     * Extracts a 42-dimensional center-weighted perceptual fur/coat descriptor from ARGB pixels
+     * Extracts a 42-dimensional center-weighted perceptual fur/coat/plumage descriptor from ARGB pixels
      * of a pet crop:
-     *  - 24 hue × saturation bins (captures orange ginger vs cream vs brown vs blue-grey fur)
+     *  - 24 hue × saturation bins (captures orange ginger vs cream vs brown vs blue-grey fur/feathers)
      *  - 12 lightness bins (captures black vs charcoal vs silver vs white coats)
      *  - 6 coat contrast & color-variance stats (distinguishes solid vs striped/tabby/spotted/tuxedo)
-     *
-     * Pixels are weighted by a 2D Gaussian centered on the crop so background walls/grass have
-     * minimal influence on matching the same pet across different locations.
      */
     fun computeCoatColorDescriptor(argbPixels: IntArray, width: Int, height: Int): FloatArray {
         val out = FloatArray(PET_COAT_SLOTS)
@@ -182,7 +475,6 @@ object PetRecognitionEngine {
                     else -> 60f * (((r - g) / delta) + 4f)
                 }.let { if (it < 0f) it + 360f else it }
 
-                // 12 hue buckets x 2 saturation tiers (muted warm/cool fur vs vivid fur) = 24 bins
                 val hueBin = ((hueDeg / 30f).toInt()).coerceIn(0, 11)
                 if (sat >= 0.14f) {
                     val satTier = if (sat >= 0.40f) 1 else 0
@@ -190,7 +482,6 @@ object PetRecognitionEngine {
                     out[bin] += (w * sat).toFloat()
                 }
 
-                // 12 luminance bins (slots 24..35)
                 val lumBin = (lum * 12f).toInt().coerceIn(0, 11)
                 out[24 + lumBin] += w.toFloat()
 
@@ -225,7 +516,6 @@ object PetRecognitionEngine {
             out[41] = if (edgeWeight > 1e-6) ((edgeSum / edgeWeight) * 4.0).toFloat().coerceIn(0f, 1f) else 0f
         }
 
-        // Hellinger (sqrt) on histogram bins reduces illumination sensitivity
         for (i in 0 until 36) {
             out[i] = sqrt(out[i].coerceAtLeast(0f))
         }
@@ -233,13 +523,170 @@ object PetRecognitionEngine {
     }
 
     /**
-     * Builds an L2-normalized 160-dim appearance embedding for an individual dog or cat,
-     * combining ImageNet fine-grained breed distribution + center-weighted coat color/pattern.
+     * Extracts a 64-dimensional **spatial coat & marking descriptor** that divides the pet crop
+     * into 3 vertical body bands (**upper/ears-head**, **middle/face**, **lower/chest-body**) plus
+     * bi-color, spotting, and left-vs-right patch asymmetry features.
+     *
+     * Crucial for multi-pet households: separates a white bunny with brown ears from a solid white
+     * bunny, a tuxedo cat (dark head + white chest) from a solid black cat, or two tabby/spotted pets!
+     */
+    fun computeSpatialCoatDescriptor(argbPixels: IntArray, width: Int, height: Int): FloatArray {
+        val out = FloatArray(PET_SPATIAL_SLOTS)
+        if (width <= 0 || height <= 0 || argbPixels.size < width * height) return out
+
+        val zoneWeights = DoubleArray(3)
+        val zoneLumSum = DoubleArray(3)
+        val zoneSatSum = DoubleArray(3)
+        val zoneDarkSum = DoubleArray(3)
+        val zoneLightSum = DoubleArray(3)
+        val zoneEdgeSum = DoubleArray(3)
+        val zoneEdgeW = DoubleArray(3)
+
+        var leftLumSum = 0.0
+        var rightLumSum = 0.0
+        var leftSatSum = 0.0
+        var rightSatSum = 0.0
+        var leftW = 0.0
+        var rightW = 0.0
+
+        val step = max(1, min(width, height) / 48)
+        val invW = 1f / (width - 1).coerceAtLeast(1)
+        val invH = 1f / (height - 1).coerceAtLeast(1)
+
+        for (y in 0 until height step step) {
+            val fy = y * invH
+            if (fy < 0.08f || fy > 0.95f) continue
+            val zone = when {
+                fy < 0.37f -> 0 // Ears / head crown
+                fy < 0.66f -> 1 // Face / muzzle / cheeks
+                else -> 2       // Chest / bib / body
+            }
+            val zoneBase = zone * 16
+            val rowOffset = y * width
+
+            for (x in 0 until width step step) {
+                val fx = x * invW
+                if (fx < 0.12f || fx > 0.88f) continue
+                // Horizontal Gaussian favors the pet body over side background strips
+                val nx = (fx - 0.5f) / 0.38f
+                val w = exp((-nx * nx * 1.4).coerceAtLeast(-8.0))
+
+                val px = argbPixels[rowOffset + x]
+                val r = ((px shr 16) and 0xFF) / 255f
+                val g = ((px shr 8) and 0xFF) / 255f
+                val b = (px and 0xFF) / 255f
+
+                val maxC = maxOf(r, g, b)
+                val minC = minOf(r, g, b)
+                val delta = maxC - minC
+                val sat = if (maxC > 1e-4f) delta / maxC else 0f
+                val lum = 0.299f * r + 0.587f * g + 0.114f * b
+
+                val hueDeg = when {
+                    delta < 1e-4f -> 0f
+                    maxC == r -> 60f * (((g - b) / delta) % 6f)
+                    maxC == g -> 60f * (((b - r) / delta) + 2f)
+                    else -> 60f * (((r - g) / delta) + 4f)
+                }.let { if (it < 0f) it + 360f else it }
+
+                // 8 hue bins (slots 0..7 in each zone)
+                if (sat >= 0.14f) {
+                    val hBin = ((hueDeg / 45f).toInt()).coerceIn(0, 7)
+                    out[zoneBase + hBin] += (w * sat).toFloat()
+                }
+                // 6 lightness bins (slots 8..13 in each zone)
+                val lBin = (lum * 6f).toInt().coerceIn(0, 5)
+                out[zoneBase + 8 + lBin] += w.toFloat()
+
+                zoneWeights[zone] += w
+                zoneLumSum[zone] += w * lum
+                zoneSatSum[zone] += w * sat
+                if (lum < 0.26f) zoneDarkSum[zone] += w
+                if (lum > 0.72f) zoneLightSum[zone] += w
+
+                if (fx < 0.5f) {
+                    leftLumSum += w * lum
+                    leftSatSum += w * sat
+                    leftW += w
+                } else {
+                    rightLumSum += w * lum
+                    rightSatSum += w * sat
+                    rightW += w
+                }
+
+                if (x + step < width) {
+                    val pxNext = argbPixels[rowOffset + x + step]
+                    val lumNext = 0.299f * (((pxNext shr 16) and 0xFF) / 255f) +
+                        0.587f * (((pxNext shr 8) and 0xFF) / 255f) +
+                        0.114f * ((pxNext and 0xFF) / 255f)
+                    zoneEdgeSum[zone] += w * abs(lum - lumNext)
+                    zoneEdgeW[zone] += w
+                }
+            }
+        }
+
+        val zLum = FloatArray(3)
+        val zSat = FloatArray(3)
+        val zDark = FloatArray(3)
+        val zLight = FloatArray(3)
+        val zEdge = FloatArray(3)
+        for (z in 0 until 3) {
+            val base = z * 16
+            val wz = zoneWeights[z]
+            if (wz > 1e-6) {
+                val inv = (1.0 / wz).toFloat()
+                for (i in 0 until 14) {
+                    out[base + i] = sqrt((out[base + i] * inv).coerceAtLeast(0f))
+                }
+                zLum[z] = (zoneLumSum[z] / wz).toFloat()
+                zSat[z] = (zoneSatSum[z] / wz).toFloat()
+                zDark[z] = (zoneDarkSum[z] / wz).toFloat()
+                zLight[z] = (zoneLightSum[z] / wz).toFloat()
+                zEdge[z] = if (zoneEdgeW[z] > 1e-6) ((zoneEdgeSum[z] / zoneEdgeW[z]) * 4.0).toFloat().coerceIn(0f, 1f) else 0f
+                out[base + 14] = zDark[z]
+                out[base + 15] = zLight[z]
+            }
+        }
+
+        // Cross-zone marking, bi-color, & asymmetry summary (slots 48..63)
+        val totalDark = (zDark[0] + zDark[1] + zDark[2]) / 3f
+        val totalLight = (zLight[0] + zLight[1] + zLight[2]) / 3f
+        val leftLum = if (leftW > 1e-6) (leftLumSum / leftW).toFloat() else 0.5f
+        val rightLum = if (rightW > 1e-6) (rightLumSum / rightW).toFloat() else 0.5f
+        val leftSat = if (leftW > 1e-6) (leftSatSum / leftW).toFloat() else 0f
+        val rightSat = if (rightW > 1e-6) (rightSatSum / rightW).toFloat() else 0f
+
+        out[48] = zLum[0]
+        out[49] = zLum[1]
+        out[50] = zLum[2]
+        out[51] = ((zLum[0] - zLum[2]) * 2.4f).coerceIn(-1.4f, 1.4f) // Head vs chest brightness (tuxedo / Dutch bunny!)
+        out[52] = ((zLum[1] - zLum[0]) * 2.4f).coerceIn(-1.4f, 1.4f) // Face vs ears brightness (brown-eared white bunny!)
+        out[53] = ((zLum[2] - zLum[1]) * 2.0f).coerceIn(-1.2f, 1.2f) // Chest vs face brightness
+        out[54] = zSat[0] * 1.4f
+        out[55] = zSat[1] * 1.4f
+        out[56] = zSat[2] * 1.4f
+        out[57] = ((zSat[0] - zSat[2]) * 2.4f).coerceIn(-1.4f, 1.4f) // Colored head/ears vs plain chest
+        out[58] = zEdge[0]
+        out[59] = zEdge[1]
+        out[60] = zEdge[2]
+        out[61] = (min(totalDark, totalLight) * 2.6f).coerceIn(0f, 1.3f) // Bi-color / tuxedo / spotted index
+        out[62] = (abs(leftLum - rightLum) * 2.6f).coerceIn(0f, 1.3f)    // Patch / calico asymmetry
+        out[63] = (abs(leftSat - rightSat) * 2.6f).coerceIn(0f, 1.3f)    // Color-patch asymmetry
+
+        return FaceClusteringEngine.l2Normalize(out)
+    }
+
+    /**
+     * Builds an L2-normalized 224-dim appearance embedding for an individual pet combining:
+     *  - ImageNet fine-grained breed/species distribution (118 slots)
+     *  - Center-weighted global fur/coat/plumage descriptor (42 slots)
+     *  - Spatial head/face/chest & marking/spotting descriptor (64 slots)
      */
     fun buildPetEmbedding(
         species: PetSpecies,
         probs: FloatArray,
-        coatDescriptor: FloatArray
+        coatDescriptor: FloatArray,
+        spatialDescriptor: FloatArray = FloatArray(PET_SPATIAL_SLOTS)
     ): FloatArray {
         val breedRaw = FloatArray(PET_BREED_SLOTS)
         when (species) {
@@ -255,6 +702,26 @@ object PetRecognitionEngine {
                     breedRaw[idx - CAT_INDEX_START] = sqrt(probs[idx].coerceAtLeast(0f))
                 }
             }
+            PetSpecies.RABBIT -> {
+                val end = minOf(RABBIT_INDEX_END, probs.lastIndex)
+                for (idx in RABBIT_INDEX_START..end) {
+                    breedRaw[idx - RABBIT_INDEX_START] = sqrt(probs[idx].coerceAtLeast(0f))
+                }
+            }
+            PetSpecies.SMALL_PET -> {
+                for (i in SMALL_PET_INDICES.indices) {
+                    val idx = SMALL_PET_INDICES[i]
+                    if (idx <= probs.lastIndex) {
+                        breedRaw[i] = sqrt(probs[idx].coerceAtLeast(0f))
+                    }
+                }
+            }
+            PetSpecies.BIRD -> {
+                val end = minOf(PARROT_INDEX_END, probs.lastIndex)
+                for (idx in PARROT_INDEX_START..end) {
+                    breedRaw[idx - PARROT_INDEX_START] = sqrt(probs[idx].coerceAtLeast(0f))
+                }
+            }
         }
         val breedNorm = FaceClusteringEngine.l2Normalize(breedRaw)
         val coatNorm = if (coatDescriptor.size == PET_COAT_SLOTS) {
@@ -262,10 +729,28 @@ object PetRecognitionEngine {
         } else {
             FloatArray(PET_COAT_SLOTS)
         }
+        val hasSpatial = spatialDescriptor.size == PET_SPATIAL_SLOTS && spatialDescriptor.any { it != 0f }
+        val spatialNorm = if (hasSpatial) {
+            FaceClusteringEngine.l2Normalize(spatialDescriptor)
+        } else {
+            FloatArray(PET_SPATIAL_SLOTS)
+        }
 
-        // Dogs have 118 fine-grained ImageNet breeds; cats have only 5 classes so coat color carries more weight.
-        val breedWeight = if (species == PetSpecies.DOG) 0.72f else 0.42f
-        val coatWeight = if (species == PetSpecies.DOG) 0.28f else 0.58f
+        // Dogs have 118 fine-grained ImageNet breeds; cats/bunnies/small pets have only 2–5 generic classes so spatial coat markings carry primary identity.
+        val (breedWeight, coatWeight, spatialWeight) = if (hasSpatial) {
+            when (species) {
+                PetSpecies.DOG -> Triple(0.54f, 0.22f, 0.24f)
+                PetSpecies.CAT -> Triple(0.22f, 0.32f, 0.46f)
+                PetSpecies.RABBIT, PetSpecies.SMALL_PET -> Triple(0.15f, 0.30f, 0.50f)
+                PetSpecies.BIRD -> Triple(0.34f, 0.34f, 0.32f)
+            }
+        } else {
+            when (species) {
+                PetSpecies.DOG -> Triple(0.72f, 0.28f, 0f)
+                PetSpecies.BIRD -> Triple(0.50f, 0.50f, 0f)
+                else -> Triple(0.42f, 0.58f, 0f)
+            }
+        }
 
         val combined = FloatArray(PET_EMBEDDING_DIM)
         for (i in 0 until PET_BREED_SLOTS) {
@@ -274,36 +759,174 @@ object PetRecognitionEngine {
         for (i in 0 until PET_COAT_SLOTS) {
             combined[PET_BREED_SLOTS + i] = coatNorm[i] * coatWeight
         }
+        if (hasSpatial) {
+            val spatialOffset = PET_BREED_SLOTS + PET_COAT_SLOTS
+            for (i in 0 until PET_SPATIAL_SLOTS) {
+                combined[spatialOffset + i] = spatialNorm[i] * spatialWeight
+            }
+        }
         return FaceClusteringEngine.l2Normalize(combined)
     }
 
     /**
-     * Finds the best matching existing pet cluster of the exact same [species].
+     * Bounded context boost (`<= 0.055f`) for pets photographed in the same camera burst, same
+     * outing/home city, or alongside the same recognized human owner(s). Gated by a hard visual
+     * sanity floor so a different pet at the same home/park is never cross-merged!
+     */
+    fun computePetContextBonus(
+        context: FaceClusteringEngine.PhotoMatchContext,
+        candidate: FaceClusteringEngine.ClusterCandidate,
+        rawVisualSimilarity: Float
+    ): Float {
+        if (rawVisualSimilarity < PET_CONTEXT_VISUAL_FLOOR) return 0f
+
+        var burstBonus = 0f
+        if (context.photoEpochMs > 0L && candidate.recentMoments.isNotEmpty()) {
+            val cleanAlbum = context.albumId?.takeIf { it.isNotBlank() }
+            val cleanCity = context.city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+            for (moment in candidate.recentMoments) {
+                if (moment.epochMs <= 0L) continue
+                val dt = abs(context.photoEpochMs - moment.epochMs)
+                val sameAlbum = cleanAlbum != null && moment.albumId == cleanAlbum
+                val sameCity = cleanCity != null && moment.city?.trim()?.lowercase(Locale.US) == cleanCity
+                val b = when {
+                    dt <= FaceClusteringEngine.BURST_WINDOW_MS && (sameAlbum || sameCity) -> 0.040f
+                    dt <= FaceClusteringEngine.BURST_WINDOW_MS -> 0.032f
+                    dt <= FaceClusteringEngine.OUTING_WINDOW_MS && (sameAlbum || sameCity) -> 0.025f
+                    dt <= FaceClusteringEngine.SAME_DAY_WINDOW_MS && sameAlbum && sameCity -> 0.018f
+                    else -> 0f
+                }
+                if (b > burstBonus) burstBonus = b
+            }
+        }
+
+        var ownerBonus = 0f
+        if (context.coOccurringAdultIds.isNotEmpty() && candidate.companionAdultCounts.isNotEmpty()) {
+            val minCo = if (candidate.sampleCount <= 2) 1 else 2
+            var sharedOwners = 0
+            for (ownerId in context.coOccurringAdultIds) {
+                if ((candidate.companionAdultCounts[ownerId] ?: 0) >= minCo) sharedOwners++
+            }
+            ownerBonus = when {
+                sharedOwners >= 2 -> 0.030f
+                sharedOwners == 1 -> 0.020f
+                else -> 0f
+            }
+        }
+
+        return (burstBonus + ownerBonus).coerceAtMost(MAX_PET_CONTEXT_BONUS)
+    }
+
+    /**
+     * Finds the best matching existing pet cluster of the exact same [species], evaluating every
+     * multi-prototype template in each candidate alongside burst/owner context and ambiguity margin
+     * protection (comparing raw visual similarity against the bypass ceiling so shared owner/burst
+     * context can never mix two look-alike pets!).
      */
     fun findBestMatchingPetCluster(
         species: PetSpecies,
         embedding: FloatArray,
         candidates: List<FaceClusteringEngine.ClusterCandidate>,
-        forbiddenPersonIds: Set<String> = emptySet()
+        forbiddenPersonIds: Set<String> = emptySet(),
+        context: FaceClusteringEngine.PhotoMatchContext = FaceClusteringEngine.PhotoMatchContext(),
+        requireAmbiguityMargin: Boolean = true
     ): FaceClusteringEngine.MatchResult? {
         if (embedding.size != PET_EMBEDDING_DIM || candidates.isEmpty()) return null
         var bestId: String? = null
-        var bestSim = -1f
+        var bestEffSim = -1f
+        var bestRawSim = -1f
+        var runnerUpEffSim = -1f
+
         for (candidate in candidates) {
             if (candidate.entityKind != species.entityKind) continue
             if (candidate.personId in forbiddenPersonIds) continue
-            if (candidate.centroid.size != embedding.size) continue
-            val sim = FaceClusteringEngine.cosineSimilarity(embedding, candidate.centroid)
+
+            val protos = candidate.prototypes.filter { it.embedding.size == embedding.size }
+            var bestCandRaw = -1f
+            if (protos.isNotEmpty()) {
+                for (p in protos) {
+                    val s = FaceClusteringEngine.cosineSimilarity(embedding, p.embedding)
+                    if (s > bestCandRaw) bestCandRaw = s
+                }
+            } else if (candidate.centroid.size == embedding.size) {
+                bestCandRaw = FaceClusteringEngine.cosineSimilarity(embedding, candidate.centroid)
+            }
+            if (bestCandRaw < 0f) continue
+
+            val bonus = computePetContextBonus(context, candidate, bestCandRaw)
+            val effSim = (bestCandRaw + bonus).coerceAtMost(1f)
             val required = if (candidate.sampleCount <= 1) {
                 PET_SINGLETON_MATCH_THRESHOLD
             } else {
                 PET_CLUSTER_MATCH_THRESHOLD
             }
-            if (sim >= required && sim > bestSim) {
-                bestSim = sim
-                bestId = candidate.personId
+
+            if (effSim >= required) {
+                if (effSim > bestEffSim) {
+                    if (bestEffSim > runnerUpEffSim) runnerUpEffSim = bestEffSim
+                    bestEffSim = effSim
+                    bestRawSim = bestCandRaw
+                    bestId = candidate.personId
+                } else if (effSim > runnerUpEffSim) {
+                    runnerUpEffSim = effSim
+                }
+            } else if (effSim > runnerUpEffSim) {
+                runnerUpEffSim = effSim
             }
         }
-        return bestId?.let { FaceClusteringEngine.MatchResult(personId = it, similarity = bestSim) }
+
+        val winnerId = bestId ?: return null
+        if (requireAmbiguityMargin && runnerUpEffSim > 0f) {
+            if (bestRawSim < PET_AMBIGUITY_BYPASS_RAW_SIM && (bestEffSim - runnerUpEffSim) < PET_AMBIGUITY_MARGIN) {
+                return null
+            }
+        }
+        return FaceClusteringEngine.MatchResult(personId = winnerId, similarity = bestEffSim)
+    }
+
+    /**
+     * Optimal 1-to-1 per-photo pet matcher for multi-pet photos (e.g., two dogs, two bunnies, or
+     * cat + dog in one frame). Iteratively locks in the strongest `(petCrop, petCluster)` pair first
+     * and removes claimed clusters from remaining pets' pools so two pets in the same photo never
+     * collapse into the same cluster!
+     */
+    fun assignPhotoPetsToClusters(
+        pets: List<PhotoPetForAssignment>,
+        candidates: List<FaceClusteringEngine.ClusterCandidate>,
+        alreadyUsedPersonIds: Set<String> = emptySet()
+    ): Map<Int, FaceClusteringEngine.MatchResult> {
+        if (pets.isEmpty() || candidates.isEmpty()) return emptyMap()
+        val assigned = LinkedHashMap<Int, FaceClusteringEngine.MatchResult>(pets.size)
+        val usedPersonIds = HashSet<String>(alreadyUsedPersonIds)
+        val remaining = pets.toMutableList()
+
+        while (remaining.isNotEmpty()) {
+            var chosenIdx = -1
+            var chosenPet: PhotoPetForAssignment? = null
+            var chosenMatch: FaceClusteringEngine.MatchResult? = null
+
+            for (i in remaining.indices) {
+                val pet = remaining[i]
+                val match = findBestMatchingPetCluster(
+                    species = pet.species,
+                    embedding = pet.embedding,
+                    candidates = candidates,
+                    forbiddenPersonIds = usedPersonIds,
+                    context = pet.context,
+                    requireAmbiguityMargin = true
+                ) ?: continue
+                if (chosenMatch == null || match.similarity > chosenMatch.similarity) {
+                    chosenIdx = i
+                    chosenPet = pet
+                    chosenMatch = match
+                }
+            }
+
+            if (chosenIdx < 0 || chosenPet == null || chosenMatch == null) break
+            assigned[chosenPet.petIndex] = chosenMatch
+            usedPersonIds.add(chosenMatch.personId)
+            remaining.removeAt(chosenIdx)
+        }
+        return assigned
     }
 }

@@ -1,5 +1,6 @@
 package com.luminagallery.drive
 
+import androidx.activity.BackEventCompat
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
@@ -10,6 +11,7 @@ import com.luminagallery.drive.ui.components.PredictiveSeekHandoff
 import com.luminagallery.drive.ui.components.morphClipRect
 import com.luminagallery.drive.ui.components.morphScale
 import com.luminagallery.drive.ui.components.returnMorphScrollDelta
+import com.luminagallery.drive.ui.screens.stories.StoryMorphMath
 import com.luminagallery.drive.ui.screens.viewer.ViewerDismissDrag
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -201,5 +203,114 @@ class MotionPolishTest {
         tracker.notePush(dimBackground = false)
         assertEquals(PopTransitionMode.NONE, tracker.activePopMode)
         assertFalse(tracker.lastNavWasPop)
+    }
+
+    @Test
+    fun storyMorphMath_openPredictiveDragAndCloseLandPixelExactWithoutStretch() {
+        val cw = 1080f
+        val ch = 2400f
+        val fullRect = Rect(0f, 0f, cw, ch)
+        // Compact story card (156dp x 192dp scaled ~3x -> 468x576)
+        val cardRect = Rect(60f, 1100f, 528f, 1676f)
+        val cardCornerPx = 66f
+
+        // 1. Open t = 0f maps visible clipped bounds EXACTLY onto cardRect with uniform cover scale
+        val openStart = StoryMorphMath.computeRectMorphTransform(
+            containerW = cw,
+            containerH = ch,
+            fromRect = cardRect,
+            toRect = fullRect,
+            fromCornerPx = cardCornerPx,
+            toCornerPx = 0f,
+            progress = 0f,
+            isClosing = false,
+            hasOrigin = true
+        )
+        assertEquals(cardRect.left, openStart.translationX + openStart.clipLeft * openStart.scale, 0.5f)
+        assertEquals(cardRect.top, openStart.translationY + openStart.clipTop * openStart.scale, 0.5f)
+        assertEquals(cardRect.right, openStart.translationX + openStart.clipRight * openStart.scale, 0.5f)
+        assertEquals(cardRect.bottom, openStart.translationY + openStart.clipBottom * openStart.scale, 0.5f)
+        assertEquals(cardCornerPx, openStart.localCornerRadiusPx * openStart.scale, 0.5f)
+        assertEquals(0f, openStart.chromeAlpha, 0.001f)
+        assertEquals(1f, openStart.contentAlpha, 0.001f)
+        assertTrue(openStart.needsClip)
+
+        // 2. Open t = 1f fills screen cleanly with no clip and full chrome
+        val openEnd = StoryMorphMath.computeRectMorphTransform(
+            containerW = cw,
+            containerH = ch,
+            fromRect = cardRect,
+            toRect = fullRect,
+            fromCornerPx = cardCornerPx,
+            toCornerPx = 0f,
+            progress = 1f,
+            isClosing = false,
+            hasOrigin = true
+        )
+        assertEquals(1f, openEnd.scale, 0.001f)
+        assertEquals(0f, openEnd.translationX, 0.001f)
+        assertEquals(0f, openEnd.translationY, 0.001f)
+        assertEquals(1f, openEnd.chromeAlpha, 0.001f)
+        assertFalse(openEnd.needsClip)
+
+        // 3. Predictive back preview drifts away from swiped edge & shrinks smoothly
+        val (leftPbRect, leftEased) = StoryMorphMath.computePredictiveBackRect(cw, ch, 0.5f, BackEventCompat.EDGE_LEFT)
+        val (rightPbRect, _) = StoryMorphMath.computePredictiveBackRect(cw, ch, 0.5f, BackEventCompat.EDGE_RIGHT)
+        assertTrue(leftEased > 0f)
+        assertTrue(leftPbRect.width < cw)
+        assertTrue(leftPbRect.center.x > cw * 0.5f)
+        assertTrue(rightPbRect.center.x < cw * 0.5f)
+
+        // 4. Close starting from dragged rect lands pixel-exact on cardRect with monotonic backdrop fade
+        val (dragRect, dragFrac) = StoryMorphMath.computeDraggedRect(cw, ch, dragOffsetX = 40f, dragOffsetY = 210f)
+        val releaseBackdrop = StoryMorphMath.MAX_BACKDROP_ALPHA * (1f - dragFrac * 0.88f)
+        val closeStart = StoryMorphMath.computeRectMorphTransform(
+            containerW = cw,
+            containerH = ch,
+            fromRect = dragRect,
+            toRect = cardRect,
+            fromCornerPx = 78f * dragFrac,
+            toCornerPx = cardCornerPx,
+            progress = 0f,
+            isClosing = true,
+            hasOrigin = true,
+            fromBackdropAlpha = releaseBackdrop,
+            fromChromeAlpha = 0f
+        )
+        val closeMid = StoryMorphMath.computeRectMorphTransform(
+            containerW = cw,
+            containerH = ch,
+            fromRect = dragRect,
+            toRect = cardRect,
+            fromCornerPx = 78f * dragFrac,
+            toCornerPx = cardCornerPx,
+            progress = 0.5f,
+            isClosing = true,
+            hasOrigin = true,
+            fromBackdropAlpha = releaseBackdrop,
+            fromChromeAlpha = 0f
+        )
+        val closeEnd = StoryMorphMath.computeRectMorphTransform(
+            containerW = cw,
+            containerH = ch,
+            fromRect = dragRect,
+            toRect = cardRect,
+            fromCornerPx = 78f * dragFrac,
+            toCornerPx = cardCornerPx,
+            progress = 1f,
+            isClosing = true,
+            hasOrigin = true,
+            fromBackdropAlpha = releaseBackdrop,
+            fromChromeAlpha = 0f
+        )
+        assertEquals(releaseBackdrop, closeStart.backdropAlpha, 0.001f)
+        assertTrue(closeMid.backdropAlpha < closeStart.backdropAlpha)
+        assertEquals(0f, closeEnd.backdropAlpha, 0.001f)
+        assertEquals(0f, closeMid.chromeAlpha, 0.001f)
+        assertEquals(1f, closeEnd.contentAlpha, 0.001f)
+        assertEquals(cardRect.left, closeEnd.translationX + closeEnd.clipLeft * closeEnd.scale, 0.5f)
+        assertEquals(cardRect.top, closeEnd.translationY + closeEnd.clipTop * closeEnd.scale, 0.5f)
+        assertEquals(cardRect.right, closeEnd.translationX + closeEnd.clipRight * closeEnd.scale, 0.5f)
+        assertEquals(cardRect.bottom, closeEnd.translationY + closeEnd.clipBottom * closeEnd.scale, 0.5f)
     }
 }

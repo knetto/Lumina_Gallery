@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PersonRemove
+import androidx.compose.material.icons.rounded.Pets
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.ShutterSpeed
 import androidx.compose.material.icons.rounded.SlowMotionVideo
@@ -69,6 +70,7 @@ import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -105,7 +107,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.luminagallery.drive.LocalAppContainer
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.remote.DriveConstants
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.domain.model.ExifMetadata
 import com.luminagallery.drive.domain.model.MediaItem
@@ -158,6 +162,7 @@ fun ExifMetadataBottomSheet(
     var quickRenamePersonId by remember { mutableStateOf<String?>(null) }
     var quickRenameInitial by remember { mutableStateOf("") }
     var moveFaceIdAndCurrentPerson by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showManualTagDialog by remember { mutableStateOf(false) }
 
     // Async rich metadata hydration (EXIF specs, video telemetry, GPS + detailed address, Drive details)
     var liveExif by remember(item.id) { mutableStateOf(item.exif) }
@@ -571,77 +576,125 @@ fun ExifMetadataBottomSheet(
                     .filter { it.isNotEmpty() }
                 if (indexed.isNotEmpty()) indexed else onDemandLabels
             }
-            if (photoPersons.isNotEmpty() || detectedLabels.isNotEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = cardColor,
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = cardColor,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(0.7.dp, hairlineBorder, RoundedCornerShape(24.dp))
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(0.7.dp, hairlineBorder, RoundedCornerShape(24.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        if (photoPersons.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Face,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = when {
+                                    photoPersons.isEmpty() -> "People & pets"
+                                    photoPersons.size == 1 -> "In this photo"
+                                    else -> "People & pets in this photo"
+                                },
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showManualTagDialog = true
+                                }
+                        ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Face,
-                                    contentDescription = null,
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "Tag person or pet",
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                                 Text(
-                                    text = if (photoPersons.size == 1) "Person in this photo" else "People in this photo",
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    text = "Tag",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.primary
                                 )
                             }
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                items(photoPersons, key = { it.first.personId }) { (person, faceId, crop) ->
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .clickable {
-                                                actionTargetFace = Triple(faceId, person.personId, person.name)
-                                            }
-                                            .padding(4.dp)
-                                    ) {
-                                        PersonAvatar(
-                                            cropPath = crop,
-                                            contentDescription = person.name.ifBlank { "Unnamed" },
-                                            size = 54.dp,
-                                            isFavorite = person.isFavorite
-                                        )
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(
-                                            text = person.name.ifBlank { "Add name" },
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontWeight = if (person.name.isNotBlank()) FontWeight.SemiBold else FontWeight.Medium
-                                            ),
-                                            color = if (person.name.isNotBlank()) {
-                                                MaterialTheme.colorScheme.onSurface
-                                            } else {
-                                                MaterialTheme.colorScheme.primary
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
+                        }
+                    }
+
+                    if (photoPersons.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(photoPersons, key = { it.first.personId }) { (person, faceId, crop) ->
+                                val fallbackLabel = if (person.isPet) {
+                                    PetRecognitionEngine.PetSpecies.labelForEntityKind(person.entityKind)
+                                } else {
+                                    "Add name"
+                                }
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            actionTargetFace = Triple(faceId, person.personId, person.name)
+                                        }
+                                        .padding(4.dp)
+                                ) {
+                                    PersonAvatar(
+                                        cropPath = crop,
+                                        contentDescription = person.name.ifBlank { fallbackLabel },
+                                        size = 54.dp,
+                                        isFavorite = person.isFavorite,
+                                        isPet = person.isPet
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = person.name.ifBlank { fallbackLabel },
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (person.name.isNotBlank()) FontWeight.SemiBold else FontWeight.Medium
+                                        ),
+                                        color = if (person.name.isNotBlank()) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
+                    } else {
+                        Text(
+                            text = "No faces or pets detected yet — tap + Tag to link a missed person or pet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
 
-                        if (detectedLabels.isNotEmpty()) {
-                            if (photoPersons.isNotEmpty()) {
-                                HorizontalDivider(thickness = 0.6.dp, color = hairlineBorder)
-                            }
+                    if (detectedLabels.isNotEmpty()) {
+                        HorizontalDivider(thickness = 0.6.dp, color = hairlineBorder)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -731,7 +784,7 @@ fun ExifMetadataBottomSheet(
                         }
                     }
                 }
-            } else if (isAnalyzingSmart) {
+            if (isAnalyzingSmart && photoPersons.isEmpty() && detectedLabels.isEmpty()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1201,6 +1254,178 @@ fun ExifMetadataBottomSheet(
             },
             confirmButton = {
                 TextButton(onClick = { moveFaceIdAndCurrentPerson = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // Manual "Tag a Person or Pet" Picker (handles missed profiles, sunglasses, pets under blankets, etc.)
+    if (showManualTagDialog) {
+        val alreadyTaggedIds = remember(detectedFaces) {
+            detectedFaces.mapNotNullTo(HashSet()) { it.personId }
+        }
+        val taggableAll = remember(allPersons, alreadyTaggedIds) {
+            allPersons.filter { !it.isHidden && it.personId !in alreadyTaggedIds }
+        }
+        var searchQuery by remember { mutableStateOf("") }
+        var newNameDraft by remember { mutableStateOf("") }
+        var selectedNewKind by remember { mutableStateOf(PersonClusterEntity.KIND_HUMAN) }
+        val filteredTaggable = remember(taggableAll, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isEmpty()) taggableAll
+            else taggableAll.filter { p ->
+                val label = p.name.ifBlank {
+                    if (p.isPet) PetRecognitionEngine.PetSpecies.labelForEntityKind(p.entityKind) else "Unnamed"
+                }
+                label.contains(q, ignoreCase = true)
+            }
+        }
+        val kindOptions = remember {
+            listOf(
+                PersonClusterEntity.KIND_HUMAN to "Person",
+                PersonClusterEntity.KIND_PET_DOG to "Dog",
+                PersonClusterEntity.KIND_PET_CAT to "Cat",
+                PersonClusterEntity.KIND_PET_RABBIT to "Rabbit",
+                PersonClusterEntity.KIND_PET_SMALL to "Small Pet",
+                PersonClusterEntity.KIND_PET_BIRD to "Pet Bird"
+            )
+        }
+
+        AlertDialog(
+            onDismissRequest = { showManualTagDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(26.dp),
+            title = { Text("Tag a person or pet", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (taggableAll.size >= 6) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Search people & pets…") },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (filteredTaggable.isNotEmpty()) {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp)
+                        ) {
+                            gridItems(filteredTaggable, key = { "tag_${it.personId}" }) { dest ->
+                                val title = dest.name.ifBlank {
+                                    if (dest.isPet) PetRecognitionEngine.PetSpecies.labelForEntityKind(dest.entityKind) else "Unnamed"
+                                }
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            showManualTagDialog = false
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            scope.launch {
+                                                container.smartRecognitionManager.manuallyTagPersonInPhoto(
+                                                    item = item,
+                                                    targetPersonId = dest.personId
+                                                )
+                                                onCopiedMessage("Tagged $title in this photo")
+                                            }
+                                        }
+                                        .padding(4.dp)
+                                ) {
+                                    PersonAvatar(
+                                        cropPath = dest.coverCropPath,
+                                        contentDescription = title,
+                                        size = 54.dp,
+                                        isPet = dest.isPet
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
+                    } else if (taggableAll.isNotEmpty()) {
+                        Text(
+                            text = "No matching people or pets",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                    Text(
+                        text = "Or create new",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(kindOptions, key = { it.first }) { (kind, label) ->
+                            FilterChip(
+                                selected = selectedNewKind == kind,
+                                onClick = { selectedNewKind = kind },
+                                leadingIcon = if (kind != PersonClusterEntity.KIND_HUMAN) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Pets,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                } else null,
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = newNameDraft,
+                            onValueChange = { newNameDraft = it },
+                            placeholder = { Text("Name (e.g. Bella, Bunny)…") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            enabled = newNameDraft.isNotBlank(),
+                            onClick = {
+                                val chosenName = newNameDraft.trim()
+                                val chosenKind = selectedNewKind
+                                showManualTagDialog = false
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                scope.launch {
+                                    container.smartRecognitionManager.manuallyTagPersonInPhoto(
+                                        item = item,
+                                        targetPersonId = null,
+                                        newName = chosenName,
+                                        entityKind = chosenKind
+                                    )
+                                    onCopiedMessage("Tagged $chosenName in this photo")
+                                }
+                            }
+                        ) {
+                            Text("Add", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showManualTagDialog = false }) { Text("Cancel") }
             }
         )
     }

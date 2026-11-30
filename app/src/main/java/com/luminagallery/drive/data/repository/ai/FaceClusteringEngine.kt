@@ -106,6 +106,11 @@ object FaceClusteringEngine {
     const val GROUP_MAX_ABS_EULER_Y: Float = 44f
     const val GROUP_MAX_ABS_EULER_X: Float = 34f
 
+    /** Extended 3/4 side-profile recovery (attach-only to established people, 0 centroid drift). */
+    const val SIDE_PROFILE_MAX_EULER_Y: Float = 52f
+    const val SIDE_PROFILE_MIN_RAW_SIM: Float = 0.64f
+    const val SIDE_PROFILE_MIN_EFF_SIM: Float = 0.68f
+
     data class Point2D(val x: Float, val y: Float)
 
     data class TileRegion(
@@ -158,11 +163,14 @@ object FaceClusteringEngine {
     const val CHILD_PROTOTYPE_BUCKET_MS: Long = 180L * 24L * 60L * 60L * 1000L // 6 months
     const val ADULT_PROTOTYPE_BUCKET_MS: Long = 5L * 365L * 24L * 60L * 60L * 1000L // 5 years
 
-    /** Bounded context-boost limits (burst, outing, parent co-occurrence) for youth faces. */
+    /** Bounded context-boost limits (burst, outing, parent co-occurrence) for youth & adult bursts. */
     const val BURST_WINDOW_MS: Long = 15L * 60L * 1000L // 15 minutes
+    const val ADULT_BURST_WINDOW_MS: Long = 5L * 60L * 1000L // 5 minutes tight camera burst for adults
     const val OUTING_WINDOW_MS: Long = 6L * 60L * 60L * 1000L // 6 hours
     const val SAME_DAY_WINDOW_MS: Long = 24L * 60L * 60L * 1000L // 24 hours
     const val MAX_CONTEXT_SIMILARITY_BONUS: Float = 0.070f
+    const val MAX_ADULT_BURST_BONUS: Float = 0.035f
+    const val ADULT_BURST_VISUAL_FLOOR: Float = 0.52f
     const val INFANT_CONTEXT_VISUAL_FLOOR: Float = 0.62f
     const val CHILD_CONTEXT_VISUAL_FLOOR: Float = 0.56f
 
@@ -288,7 +296,8 @@ object FaceClusteringEngine {
         val ageBand: FaceAgeBand = FaceAgeBand.STANDARD,
         val photoEpochMs: Long = 0L,
         val forbiddenPersonIds: Set<String> = emptySet(),
-        val context: PhotoMatchContext = PhotoMatchContext(photoEpochMs = photoEpochMs)
+        val context: PhotoMatchContext = PhotoMatchContext(photoEpochMs = photoEpochMs),
+        val isSideProfileOnly: Boolean = false
     )
 
     data class MatchResult(
@@ -445,6 +454,63 @@ object FaceClusteringEngine {
         if (abs(mouthRelX) > eyeDist * 0.74f) return false
 
         return true
+    }
+
+    /**
+     * Secondary geometry gate for candid 3/4 side-profile faces (`38°..52°` yaw) that failed the
+     * primary frontal gate. Faces passing ONLY this gate are treated as attach-only (`0` centroid
+     * drift, never create new clusters, strict high-confidence match to established people only).
+     */
+    fun isSideProfileRecoveryValid(
+        bboxLeft: Float,
+        bboxTop: Float,
+        bboxRight: Float,
+        bboxBottom: Float,
+        imageWidthPx: Float,
+        eulerY: Float,
+        eulerX: Float,
+        eyeA: Point2D?,
+        eyeB: Point2D?,
+        nose: Point2D?,
+        mouth: Point2D?,
+        minFacePx: Float = 46f
+    ): Boolean {
+        val absYaw = abs(eulerY)
+        if (absYaw <= MAX_ABS_EULER_Y || absYaw > SIDE_PROFILE_MAX_EULER_Y) return false
+        if (abs(eulerX) > GROUP_MAX_ABS_EULER_X) return false
+        val w = bboxRight - bboxLeft
+        val h = bboxBottom - bboxTop
+        if (w < minFacePx || h < minFacePx) return false
+        if (imageWidthPx > 0f && (w / imageWidthPx) < MIN_RELATIVE_FACE_SIZE) return false
+        val aspect = w / h.coerceAtLeast(1f)
+        if (aspect !in 0.54f..1.52f) return false
+        if (eyeA == null || eyeB == null || nose == null || mouth == null) return false
+
+        val (leftEye, rightEye) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+        val ex = rightEye.x - leftEye.x
+        val ey = rightEye.y - leftEye.y
+        val eyeDist = hypot(ex.toDouble(), ey.toDouble()).toFloat()
+        // Foreshortened inter-ocular distance on 3/4 turn can be slightly narrower
+        if (eyeDist < w * 0.14f || eyeDist > w * 0.68f) return false
+        val midEyeY = (leftEye.y + rightEye.y) * 0.5f
+        if (nose.y <= midEyeY || mouth.y <= nose.y) return false
+        return true
+    }
+
+    /**
+     * Computes 1–4 evenly spaced microsecond keyframe sample timestamps for local video scanning
+     * so people and pets who appear mid-video (not just in the opening 0.5s thumbnail) are caught.
+     */
+    fun computeVideoSampleTimesUs(durationMs: Long): List<Long> {
+        if (durationMs <= 0L) return listOf(500_000L)
+        if (durationMs < 2_500L) {
+            return listOf((durationMs * 500L).coerceAtMost(500_000L))
+        }
+        val fractions = when {
+            durationMs < 9_000L -> floatArrayOf(0.15f, 0.50f, 0.82f)
+            else -> floatArrayOf(0.12f, 0.38f, 0.64f, 0.86f)
+        }
+        return fractions.map { f -> (durationMs * f).toLong().coerceAtLeast(0L) * 1_000L }.distinct()
     }
 
     private val CROP_INFANT_LABELS = setOf("baby", "infant", "toddler", "newborn")
@@ -1119,12 +1185,14 @@ object FaceClusteringEngine {
     }
 
     /**
-     * Computes a strictly bounded context similarity boost (`<= 0.070f`) for youth faces based on:
-     *  - tight burst / same-outing / same-day+city temporal proximity, and
-     *  - shared parent/caregiver adult co-occurrence.
+     * Computes a strictly bounded context similarity boost:
+     *  - Youth faces (`<= 0.070f`): tight burst / same-outing / same-day+city temporal proximity
+     *    and shared parent/caregiver adult co-occurrence.
+     *  - Adult faces (`<= 0.035f`): tight 5-minute camera burst ONLY (helps sunglasses, mid-laugh,
+     *    or candid 3/4 angles taken seconds from a clear frontal photo without weakening safety).
      *
-     * Never boosts faces below the visual sanity floor so unrelated babies at the same party or
-     * with shared parents cannot falsely cross-merge.
+     * Never boosts faces below the visual sanity floor so unrelated people/babies at the same event
+     * cannot falsely cross-merge.
      */
     fun computeContextSimilarityBonus(
         faceAgeBand: FaceAgeBand,
@@ -1133,7 +1201,23 @@ object FaceClusteringEngine {
         candidate: ClusterCandidate,
         rawVisualSimilarity: Float
     ): Float {
-        if (!faceAgeBand.isYouth && !matchedPrototypeBand.isYouth) return 0f
+        if (!faceAgeBand.isYouth && !matchedPrototypeBand.isYouth) {
+            if (rawVisualSimilarity < ADULT_BURST_VISUAL_FLOOR) return 0f
+            if (context.photoEpochMs <= 0L || candidate.recentMoments.isEmpty()) return 0f
+            val cleanAlbum = context.albumId?.takeIf { it.isNotBlank() }
+            val cleanCity = context.city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+            var adultBurst = 0f
+            for (moment in candidate.recentMoments) {
+                if (moment.epochMs <= 0L) continue
+                val dt = abs(context.photoEpochMs - moment.epochMs)
+                if (dt > ADULT_BURST_WINDOW_MS) continue
+                val sameAlbum = cleanAlbum != null && moment.albumId == cleanAlbum
+                val sameCity = cleanCity != null && moment.city?.trim()?.lowercase(Locale.US) == cleanCity
+                val b = if (sameAlbum || sameCity) MAX_ADULT_BURST_BONUS else 0.025f
+                if (b > adultBurst) adultBurst = b
+            }
+            return adultBurst
+        }
         val visualFloor = if (faceAgeBand == FaceAgeBand.INFANT_OR_TODDLER ||
             matchedPrototypeBand == FaceAgeBand.INFANT_OR_TODDLER
         ) {
@@ -1352,7 +1436,8 @@ object FaceClusteringEngine {
         faceQuality: Float = 0.7f,
         photoEpochMs: Long = 0L,
         requireAmbiguityMargin: Boolean = true,
-        context: PhotoMatchContext = PhotoMatchContext(photoEpochMs = photoEpochMs)
+        context: PhotoMatchContext = PhotoMatchContext(photoEpochMs = photoEpochMs),
+        isSideProfileOnly: Boolean = false
     ): MatchResult? {
         if (embedding.isEmpty() || candidates.isEmpty()) return null
         val effectiveContext = if (context.photoEpochMs <= 0L && photoEpochMs > 0L) {
@@ -1368,6 +1453,7 @@ object FaceClusteringEngine {
 
         for (candidate in candidates) {
             if (candidate.personId in forbiddenPersonIds) continue
+            if (isSideProfileOnly && candidate.sampleCount < 2) continue
             val eval = evaluateFaceAgainstCandidate(
                 embedding = embedding,
                 faceAgeBand = faceAgeBand,
@@ -1375,7 +1461,9 @@ object FaceClusteringEngine {
                 context = effectiveContext,
                 candidate = candidate
             )
-            if (eval.eligible) {
+            val passesSideProfile = !isSideProfileOnly ||
+                (eval.rawSim >= SIDE_PROFILE_MIN_RAW_SIM && eval.effectiveSim >= SIDE_PROFILE_MIN_EFF_SIM)
+            if (eval.eligible && passesSideProfile) {
                 if (eval.effectiveSim > bestEffSim) {
                     if (bestEffSim > runnerUpEffSim) runnerUpEffSim = bestEffSim
                     bestEffSim = eval.effectiveSim
@@ -1440,7 +1528,8 @@ object FaceClusteringEngine {
                     faceQuality = face.qualityScore,
                     photoEpochMs = face.photoEpochMs,
                     requireAmbiguityMargin = true,
-                    context = face.context
+                    context = face.context,
+                    isSideProfileOnly = face.isSideProfileOnly
                 ) ?: continue
 
                 val prev = chosenMatch
@@ -1667,7 +1756,7 @@ object FaceClusteringEngine {
                 if (a.photoIds.isNotEmpty() && b.photoIds.any { it in a.photoIds }) continue
 
                 val isHuman = a.entityKind == PersonClusterEntity.KIND_HUMAN
-                val sim = if (isHuman) bestPrototypePairSimilarity(a, b) else cosineSimilarity(a.centroid, b.centroid)
+                val sim = bestPrototypePairSimilarity(a, b)
                 if (sim < 0f) continue
 
                 if (!isHuman) {
@@ -1764,7 +1853,7 @@ object FaceClusteringEngine {
         val out = ArrayList<LinkCandidateRecommendation>(otherClusters.size)
         for (cand in otherClusters) {
             if (cand.personId == target.personId) continue
-            if (cand.entityKind != PersonClusterEntity.KIND_HUMAN) continue
+            if (cand.entityKind != target.entityKind) continue
             if (isRejectedPair(target, cand, rejectedPairs)) continue
             if (target.photoIds.isNotEmpty() && cand.photoIds.any { it in target.photoIds }) continue
 

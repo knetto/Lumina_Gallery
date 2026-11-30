@@ -131,24 +131,27 @@ class ViewerViewModel(
 
         launchContext.specialFilter != null -> when (launchContext.specialFilter) {
             SpecialGalleryFilter.VIDEOS -> combine(
-                localMediaRepository.observeAllLocalMedia(),
+                localMediaRepository.observeLocalAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_VIDEOS),
                 repository.searchMedia("", MediaType.VIDEO, null, null),
                 excludedAlbumIdsFlow
-            ) { local, drive, excluded ->
-                (local.filter { it.isVideo } + drive)
-                    .filterNot { it.parentId in excluded }
-                    .sortedByDescending { it.createdTimeEpochMs }
+            ) { localVideos, driveVideos, excluded ->
+                GalleryRepository.mergeSortedMediaDesc(localVideos, driveVideos, excluded)
             }.flowOn(Dispatchers.Default)
 
             SpecialGalleryFilter.FAVORITES -> combine(
-                localMediaRepository.observeAllLocalMedia(),
-                repository.searchMedia("", null, null, null),
+                localMediaRepository.observeLocalMediaById(),
+                repository.observeDriveMediaById(),
                 extrasRepository.favoriteItemIdsFlow,
                 excludedAlbumIdsFlow
-            ) { local, drive, favIds, excluded ->
-                (local + drive)
-                    .filter { it.id in favIds && it.parentId !in excluded }
-                    .sortedByDescending { it.createdTimeEpochMs }
+            ) { localById, driveById, favIds, excluded ->
+                if (favIds.isEmpty()) return@combine emptyList()
+                val out = ArrayList<MediaItem>(favIds.size)
+                for (id in favIds) {
+                    val item = localById[id] ?: driveById[id] ?: continue
+                    if (item.parentId !in excluded) out.add(item)
+                }
+                out.sortByDescending { it.createdTimeEpochMs }
+                out
             }.flowOn(Dispatchers.Default)
 
             SpecialGalleryFilter.RECENT -> combine(
@@ -156,10 +159,7 @@ class ViewerViewModel(
                 repository.searchMedia("", null, null, null),
                 excludedAlbumIdsFlow
             ) { local, drive, excluded ->
-                (local + drive)
-                    .filterNot { it.parentId in excluded }
-                    .sortedByDescending { it.createdTimeEpochMs }
-                    .take(300)
+                GalleryRepository.mergeSortedMediaDesc(local, drive, excluded, limit = 300)
             }.flowOn(Dispatchers.Default)
 
             SpecialGalleryFilter.TRASH -> localMediaRepository.observeTrashedLocalMedia()
@@ -433,19 +433,20 @@ class ViewerViewModel(
                 }.sortedByDescending { it.createdTimeEpochMs }
             }
             launchContext.specialFilter == SpecialGalleryFilter.VIDEOS ->
-                (localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_VIDEOS) +
-                    repository.getCachedAllVideos())
-                    .filterNot { it.parentId in excluded }
-                    .sortedByDescending { it.createdTimeEpochMs }
-            launchContext.specialFilter == SpecialGalleryFilter.RECENT -> {
-                val localTop = localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_ALL)
-                    .asSequence().filterNot { it.parentId in excluded }.take(300).toList()
-                val driveTop = repository.getCachedAllMedia()
-                    .asSequence().filterNot { it.parentId in excluded }.take(300).toList()
-                (localTop + driveTop)
-                    .sortedByDescending { it.createdTimeEpochMs }
-                    .take(300)
-            }
+                GalleryRepository.mergeSortedMediaDesc(
+                    first = localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_VIDEOS),
+                    second = repository.getCachedAllVideos(),
+                    blockedIds = excluded
+                )
+            launchContext.specialFilter == SpecialGalleryFilter.RECENT ->
+                GalleryRepository.mergeSortedMediaDesc(
+                    first = localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_ALL),
+                    second = repository.getCachedAllMedia(),
+                    blockedIds = excluded,
+                    limit = 300
+                )
+            launchContext.specialFilter == SpecialGalleryFilter.TRASH ->
+                localMediaRepository.getCachedTrashedMedia()
             launchContext.specialFilter != null || launchContext.isSearchMode -> emptyList()
             launchContext.folderId == LocalMediaRepository.LOCAL_BUCKET_ALL ->
                 localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_ALL)

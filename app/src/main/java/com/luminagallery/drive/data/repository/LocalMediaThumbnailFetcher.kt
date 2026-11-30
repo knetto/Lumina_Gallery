@@ -74,13 +74,21 @@ class LocalMediaThumbnailKeyer : Keyer<LocalThumbnailRequest> {
 class LocalMediaThumbnailFetcher(
     private val context: Context,
     private val data: LocalThumbnailRequest,
-    private val options: Options
+    private val options: Options,
+    private val imageLoader: ImageLoader
 ) : Fetcher {
 
     override suspend fun fetch(): FetchResult {
         coroutineContext.ensureActive()
         val uri = Uri.parse(data.contentUri)
         val targetSize = resolveTargetSize(options)
+        val videoDiskKey = if (data.isVideo) "local_vid_thumb:${data.contentUri}" else null
+
+        // Step 0 (Videos): Instant <2ms Coil DiskCache fast path so opening the Videos tab never
+        // re-runs slow MediaMetadataRetriever / MediaProvider video decoding across sessions!
+        if (videoDiskKey != null && data.retryAttempt == 0 && options.diskCachePolicy.readEnabled) {
+            readValidVideoDiskSnapshot(videoDiskKey)?.let { return it }
+        }
 
         // Direct file:// thumbnails (hidden locked .folders bypassed by MediaStore)
         if (uri.scheme == "file") {
@@ -90,11 +98,11 @@ class LocalMediaThumbnailFetcher(
                 throw IOException("Local file no longer exists: ${file.name}")
             }
 
-            val decoded = decodeSemaphore.withPermit {
-                coroutineContext.ensureActive()
-                decodeLocalFileThumbnail(file, targetSize, skipOsCache = data.retryAttempt > 0)
-            }
+            val decoded = decodeLocalFileThumbnail(file, targetSize, skipOsCache = data.retryAttempt > 0)
             if (decoded.isValidThumbnail()) {
+                if (videoDiskKey != null && options.diskCachePolicy.writeEnabled) {
+                    persistVideoThumbToDisk(decoded!!, videoDiskKey)
+                }
                 return ImageFetchResult(
                     image = decoded!!.asImage(),
                     isSampled = true,
@@ -116,11 +124,11 @@ class LocalMediaThumbnailFetcher(
         }
 
         // Standard content:// MediaStore thumbnails
-        val decodedBitmap = decodeSemaphore.withPermit {
-            coroutineContext.ensureActive()
-            decodeContentUriThumbnail(uri, targetSize, skipOsCache = data.retryAttempt > 0)
-        }
+        val decodedBitmap = decodeContentUriThumbnail(uri, targetSize, skipOsCache = data.retryAttempt > 0)
         if (decodedBitmap.isValidThumbnail()) {
+            if (videoDiskKey != null && options.diskCachePolicy.writeEnabled) {
+                persistVideoThumbToDisk(decodedBitmap!!, videoDiskKey)
+            }
             return ImageFetchResult(
                 image = decodedBitmap!!.asImage(),
                 isSampled = true,
@@ -144,39 +152,96 @@ class LocalMediaThumbnailFetcher(
         )
     }
 
+    private fun readValidVideoDiskSnapshot(diskKey: String): SourceFetchResult? {
+        val snapshot = runCatching { imageLoader.diskCache?.openSnapshot(diskKey) }.getOrNull()
+            ?: return null
+        val sizeBytes = runCatching {
+            options.fileSystem.metadataOrNull(snapshot.data)?.size ?: 0L
+        }.getOrDefault(0L)
+        if (sizeBytes < MIN_VALID_THUMB_BYTES) {
+            runCatching { snapshot.close() }
+            return null
+        }
+        return SourceFetchResult(
+            source = ImageSource(
+                file = snapshot.data,
+                fileSystem = options.fileSystem,
+                diskCacheKey = diskKey,
+                closeable = snapshot
+            ),
+            mimeType = "image/jpeg",
+            dataSource = DataSource.DISK
+        )
+    }
+
+    private fun persistVideoThumbToDisk(bitmap: Bitmap, diskKey: String) {
+        val diskCache = imageLoader.diskCache ?: return
+        val editor = runCatching { diskCache.openEditor(diskKey) }.getOrNull() ?: return
+        var committed = false
+        try {
+            options.fileSystem.write(editor.data) {
+                val baos = java.io.ByteArrayOutputStream(16_384)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                val bytes = baos.toByteArray()
+                if (bytes.size >= MIN_VALID_THUMB_BYTES) {
+                    write(bytes)
+                    committed = true
+                }
+            }
+            if (committed) {
+                editor.commit()
+            } else {
+                editor.abort()
+            }
+        } catch (_: Throwable) {
+            runCatching { editor.abort() }
+        }
+    }
+
     private suspend fun decodeLocalFileThumbnail(
         file: File,
         targetSize: Size,
         skipOsCache: Boolean
     ): Bitmap? {
         if (!skipOsCache && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val signal = CancellationSignal()
-            val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) signal.cancel()
-            }
-            try {
-                val bmp = if (data.isVideo) {
-                    ThumbnailUtils.createVideoThumbnail(file, targetSize, signal)
-                } else {
-                    ThumbnailUtils.createImageThumbnail(file, targetSize, signal)
-                }
-                if (bmp.isValidThumbnail()) return bmp
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (canceled: OperationCanceledException) {
-                throw CancellationException("File thumbnail canceled", canceled)
-            } catch (_: Throwable) {
+            val osBmp = decodeSemaphore.withPermit {
                 coroutineContext.ensureActive()
-            } finally {
-                handle?.dispose()
+                val signal = CancellationSignal()
+                val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) signal.cancel()
+                }
+                try {
+                    val bmp = if (data.isVideo) {
+                        ThumbnailUtils.createVideoThumbnail(file, targetSize, signal)
+                    } else {
+                        ThumbnailUtils.createImageThumbnail(file, targetSize, signal)
+                    }
+                    if (bmp.isValidThumbnail()) bmp else null
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (canceled: OperationCanceledException) {
+                    throw CancellationException("File thumbnail canceled", canceled)
+                } catch (_: Throwable) {
+                    coroutineContext.ensureActive()
+                    null
+                } finally {
+                    handle?.dispose()
+                }
             }
+            if (osBmp.isValidThumbnail()) return osBmp
         }
 
         coroutineContext.ensureActive()
         return if (data.isVideo) {
-            decodeVideoFrameFromFile(file, targetSize)
+            videoFallbackSemaphore.withPermit {
+                coroutineContext.ensureActive()
+                decodeVideoFrameFromFile(file, targetSize)
+            }
         } else {
-            decodeImageFromFile(file, targetSize)
+            decodeSemaphore.withPermit {
+                coroutineContext.ensureActive()
+                decodeImageFromFile(file, targetSize)
+            }
         }
     }
 
@@ -189,31 +254,42 @@ class LocalMediaThumbnailFetcher(
 
         // Stage 1: Hardware-cached Android 10+ MediaStore thumbnail store (~1-4 ms)
         if (!skipOsCache && !isGenericFileUri && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val signal = CancellationSignal()
-            val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) signal.cancel()
-            }
-            try {
-                val bitmap = context.contentResolver.loadThumbnail(uri, targetSize, signal)
-                if (bitmap.isValidThumbnail()) return bitmap
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (canceled: OperationCanceledException) {
-                throw CancellationException("Thumbnail load canceled", canceled)
-            } catch (_: Throwable) {
+            val osBmp = decodeSemaphore.withPermit {
                 coroutineContext.ensureActive()
-            } finally {
-                handle?.dispose()
+                val signal = CancellationSignal()
+                val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) signal.cancel()
+                }
+                try {
+                    val bitmap = context.contentResolver.loadThumbnail(uri, targetSize, signal)
+                    if (bitmap.isValidThumbnail()) bitmap else null
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (canceled: OperationCanceledException) {
+                    throw CancellationException("Thumbnail load canceled", canceled)
+                } catch (_: Throwable) {
+                    coroutineContext.ensureActive()
+                    null
+                } finally {
+                    handle?.dispose()
+                }
             }
+            if (osBmp.isValidThumbnail()) return osBmp
         }
 
         coroutineContext.ensureActive()
 
-        // Stage 2: Direct scaled decode (never leaves a tile gray when MediaStore cache misses/throttles)
+        // Stage 2: Direct scaled decode (separate semaphore for heavy video fallback so fast thumbs never stall!)
         return if (data.isVideo) {
-            decodeVideoFrameFromUri(uri, targetSize)
+            videoFallbackSemaphore.withPermit {
+                coroutineContext.ensureActive()
+                decodeVideoFrameFromUri(uri, targetSize)
+            }
         } else {
-            decodeImageFromUri(uri, targetSize)
+            decodeSemaphore.withPermit {
+                coroutineContext.ensureActive()
+                decodeImageFromUri(uri, targetSize)
+            }
         }
     }
 
@@ -384,7 +460,8 @@ class LocalMediaThumbnailFetcher(
         ): Fetcher = LocalMediaThumbnailFetcher(
             context = context.applicationContext,
             data = data,
-            options = options
+            options = options,
+            imageLoader = imageLoader
         )
     }
 
@@ -392,11 +469,15 @@ class LocalMediaThumbnailFetcher(
         private const val MIN_THUMB_PX = 160
         private const val DEFAULT_THUMB_PX = 384
         private const val MAX_THUMB_PX = 512
-        private const val MAX_CONCURRENT_LOCAL_DECODES = 6
+        private const val MIN_VALID_THUMB_BYTES = 128L
+        private const val MAX_CONCURRENT_LOCAL_DECODES = 8
+        private const val MAX_CONCURRENT_VIDEO_FALLBACK_DECODES = 3
         private val VIDEO_FRAME_TIMES_US = longArrayOf(500_000L, -1L, 0L)
 
         // Shared bounded semaphore prevents 30-60 simultaneous MediaProvider IPC calls during 120Hz flings
         private val decodeSemaphore = Semaphore(MAX_CONCURRENT_LOCAL_DECODES)
+        // Separate semaphore for heavy MediaMetadataRetriever fallback so slow videos never starve fast thumbnails
+        private val videoFallbackSemaphore = Semaphore(MAX_CONCURRENT_VIDEO_FALLBACK_DECODES)
 
         internal fun computeInSampleSize(srcWidth: Int, srcHeight: Int, targetMaxSide: Int): Int {
             val largest = max(srcWidth, srcHeight)
