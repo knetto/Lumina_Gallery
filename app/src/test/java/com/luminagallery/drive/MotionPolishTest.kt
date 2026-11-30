@@ -382,4 +382,53 @@ class MotionPolishTest {
         assertTrue("Pill must not clip past right edge: x=${pillAnchor.x}", pillAnchor.x + 240f <= 1000f - 16f + 0.5f)
         assertTrue("Pill must flip above near-bottom face: y=${pillAnchor.y}", pillAnchor.y < bottomRightFace.top)
     }
+
+    @Test
+    fun faceOverlayAdjustBox_movesResizesClampsAndHitsCornerHandles() {
+        val imageRect = Rect(0f, 200f, 1000f, 1200f) // 1000x1000 image
+        val initial = PersonMemoryEngine.FaceBox(0.30f, 0.30f, 0.50f, 0.50f)
+        val screenRect = FaceOverlayGeometry.mapNormalizedBoxToScreen(initial, imageRect)
+
+        // Corner hit testing detects all 4 handles & interior move
+        assertEquals(
+            FaceOverlayGeometry.BoxDragHandle.TOP_LEFT,
+            FaceOverlayGeometry.hitTestAdjustHandle(Offset(screenRect.left + 4f, screenRect.top + 4f), screenRect, 36f)
+        )
+        assertEquals(
+            FaceOverlayGeometry.BoxDragHandle.BOTTOM_RIGHT,
+            FaceOverlayGeometry.hitTestAdjustHandle(Offset(screenRect.right - 2f, screenRect.bottom - 2f), screenRect, 36f)
+        )
+        assertEquals(
+            FaceOverlayGeometry.BoxDragHandle.MOVE,
+            FaceOverlayGeometry.hitTestAdjustHandle(screenRect.center, screenRect, 36f)
+        )
+
+        // Moving box right & down updates cleanly and clamps inside [0..1]
+        val moved = FaceOverlayGeometry.applyBoxDragDelta(
+            box = initial,
+            handle = FaceOverlayGeometry.BoxDragHandle.MOVE,
+            deltaScreen = Offset(900f, 900f),
+            imageRect = imageRect
+        )
+        assertEquals(0.80f, moved.left, 0.001f)
+        assertEquals(1.00f, moved.right, 0.001f)
+        assertEquals(0.80f, moved.top, 0.001f)
+        assertEquals(1.00f, moved.bottom, 0.001f)
+
+        // Corner drag never collapses below minimum span (0.035f)
+        val shrunk = FaceOverlayGeometry.applyBoxDragDelta(
+            box = initial,
+            handle = FaceOverlayGeometry.BoxDragHandle.TOP_LEFT,
+            deltaScreen = Offset(500f, 500f),
+            imageRect = imageRect
+        )
+        assertTrue(shrunk.width >= 0.034f)
+        assertTrue(shrunk.height >= 0.034f)
+
+        // Centered scale expands & shrinks around the exact box center
+        val scaledUp = FaceOverlayGeometry.scaleBoxCentered(initial, 1.25f)
+        assertEquals(initial.centerX, scaledUp.centerX, 0.001f)
+        assertEquals(initial.centerY, scaledUp.centerY, 0.001f)
+        assertEquals(0.25f, scaledUp.width, 0.001f)
+    }
 }

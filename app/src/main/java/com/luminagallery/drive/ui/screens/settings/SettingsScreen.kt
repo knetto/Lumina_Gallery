@@ -578,6 +578,15 @@ fun SettingsScreen(
                     OneUiDivider()
 
                     OneUiActionRow(
+                        title = "Clean up blurry background faces",
+                        subtitle = "Removes old unnamed 1-photo low-res background detections without touching named people",
+                        enabled = !smartProg.isIndexing,
+                        onClick = viewModel::pruneBlurryBackgroundFaces
+                    )
+
+                    OneUiDivider()
+
+                    OneUiActionRow(
                         title = "Rebuild People, Pets & Objects",
                         subtitle = "Re-scan from scratch while keeping saved names & combined groups",
                         onClick = { showRebuildAiDialog = true }

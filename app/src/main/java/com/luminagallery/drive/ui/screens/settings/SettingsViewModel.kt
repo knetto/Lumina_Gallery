@@ -230,6 +230,17 @@ class SettingsViewModel(
         snackbarFlow.value = "Paused recognition scan"
     }
 
+    fun pruneBlurryBackgroundFaces() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val removed = smartRecognitionManager.pruneLowQualityUnnamedBackgroundFaces()
+            snackbarFlow.value = when {
+                removed <= 0 -> "No blurry background faces found to clean up"
+                removed == 1 -> "Cleaned up 1 blurry background face"
+                else -> "Cleaned up $removed blurry background faces"
+            }
+        }
+    }
+
     fun rebuildSmartRecognitionIndex() {
         viewModelScope.launch(Dispatchers.IO) {
             smartRecognitionManager.pauseActiveScan()

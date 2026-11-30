@@ -4,6 +4,7 @@ import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonMemoryEntity
 import com.luminagallery.drive.data.repository.ai.AnimalTaxonomy
+import com.luminagallery.drive.data.repository.ai.BlazeFaceFullRangeDecoder
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
@@ -424,6 +425,11 @@ class SmartRecognitionTest {
         val faceBytes = faceModel.readBytes()
         assertTrue("mobilefacenet.tflite should be > 1 MB", faceBytes.size > 1_000_000)
         assertEquals("TFL3", String(faceBytes, 4, 4, Charsets.US_ASCII))
+
+        val blazeModel = findAsset("face_detection_full_range.tflite")
+        val blazeBytes = blazeModel.readBytes()
+        assertTrue("face_detection_full_range.tflite should be > 900 KB", blazeBytes.size > 900_000)
+        assertEquals("TFL3", String(blazeBytes, 4, 4, Charsets.US_ASCII))
 
         val objModel = findAsset("efficientnet_lite2.tflite")
         val objBytes = objModel.readBytes()
@@ -1331,12 +1337,12 @@ class SmartRecognitionTest {
             }
         }
 
-        // 3. Incremental updatePrototypeBank when full (6 slots) compacts same-ageBand pairs
+        // 3. Incremental updatePrototypeBank when full (8 slots) compacts same-ageBand pairs
         //    and NEVER collapses the lone adult prototype into a baby prototype!
         var bank = listOf(
             FaceClusteringEngine.FacePrototype(adultVec, FaceClusteringEngine.FaceAgeBand.STANDARD, yr2025, yr2025, 10)
         )
-        repeat(6) { q ->
+        repeat(FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON) { q ->
             bank = FaceClusteringEngine.updatePrototypeBank(
                 existing = bank,
                 newEmbedding = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 0.9f, 0.1f * (q + 1), 0f)),
@@ -2164,6 +2170,319 @@ class SmartRecognitionTest {
                 faceWidthPx = 220f, faceHeightPx = 250f, imageWidthPx = 1280f,
                 sharpnessScore = 28.0f, contrastScore = 42f, isGroupPhoto = false
             )
+        )
+    }
+
+    @Test
+    fun cosplayerNextToGiantPlushAndPoster_isKeptWhileRealPlushOrToyStillVetoed() {
+        fun probsOf(vararg pairs: Pair<Int, Float>): FloatArray = FloatArray(1000).apply {
+            for ((idx, v) in pairs) this[idx] = v
+        }
+
+        // Giant inflatable Totoro fills whole photo -> high wholePhoto.fakeFaceMass (balloon 417 + teddy 850)
+        val giantTotoroWhole = AnimalTaxonomy.analyze(probsOf(417 to 0.35f, 850 to 0.28f))
+        // Real cosplayer face crop: ML Kit confirms real human face, crop itself has no toy/animal mass
+        val cosplayerCrop = AnimalTaxonomy.analyze(probsOf(614 to 0.25f /* kimono */, 903 to 0.10f /* wig */))
+        assertFalse(
+            "Real person posing next to a giant plush/balloon must NEVER be vetoed",
+            AnimalTaxonomy.isNonHumanFace(
+                crop = cosplayerCrop,
+                wholePhoto = giantTotoroWhole,
+                mlKitHumanConfidence = 0.82f,
+                hasMlKitCropLabels = true
+            )
+        )
+        assertFalse(
+            "Confirmed human cosplayer in front of a printed banner/poster must NOT be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Face" to 0.88f, "Person" to 0.80f, "Poster" to 0.54f),
+                cropImageNetLabels = listOf("comic book" to 0.32f, "kimono" to 0.24f),
+                wholePhotoMlKitLabels = listOf("Toy" to 0.80f, "Balloon" to 0.72f, "Plush" to 0.68f)
+            )
+        )
+
+        // Meanwhile, the giant Totoro plush face itself MUST still be vetoed!
+        val totoroFaceCrop = AnimalTaxonomy.analyze(probsOf(850 to 0.42f, 417 to 0.22f))
+        assertTrue(
+            AnimalTaxonomy.isNonHumanFace(
+                crop = totoroFaceCrop,
+                wholePhoto = giantTotoroWhole,
+                mlKitHumanConfidence = 0.10f,
+                hasMlKitCropLabels = true
+            )
+        )
+        assertTrue(
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Plush" to 0.82f, "Toy" to 0.75f),
+                cropImageNetLabels = listOf("teddy" to 0.45f),
+                wholePhotoMlKitLabels = listOf("Toy" to 0.80f, "Balloon" to 0.72f)
+            )
+        )
+    }
+
+    @Test
+    fun blazeFaceFullRangeDecoder_decodesAnchorsLetterboxWeightedNmsAndPoseAccurately() {
+        // 1. Anchor generator matches MediaPipe's exact 48x48 = 2304 SSD grid
+        val anchors = BlazeFaceFullRangeDecoder.generateAnchorCenters()
+        assertEquals(BlazeFaceFullRangeDecoder.NUM_ANCHORS * 2, anchors.size)
+        assertEquals(0.5f / 48f, anchors[0], 1e-5f)
+        assertEquals(0.5f / 48f, anchors[1], 1e-5f)
+        assertEquals(47.5f / 48f, anchors[anchors.size - 2], 1e-5f)
+        assertEquals(47.5f / 48f, anchors[anchors.size - 1], 1e-5f)
+
+        // 2. Portrait photo (768x1024) letterbox pads left/right symmetrically and fills full 192 height
+        val portraitLb = BlazeFaceFullRangeDecoder.computeLetterbox(768, 1024)
+        assertEquals(192f, portraitLb.drawHeight, 0.01f)
+        assertEquals(144f, portraitLb.drawWidth, 0.01f)
+        assertEquals(24f, portraitLb.drawLeft, 0.01f)
+        assertEquals(0f, portraitLb.drawTop, 0.01f)
+
+        // 3. Synthetic full-range face detection at grid cell (24, 24) + overlapping duplicate -> weighted NMS collapses to 1 crisp face
+        val regressors = Array(BlazeFaceFullRangeDecoder.NUM_ANCHORS) { FloatArray(BlazeFaceFullRangeDecoder.NUM_COORDS) }
+        val scores = Array(BlazeFaceFullRangeDecoder.NUM_ANCHORS) { floatArrayOf(-12f) }
+        val idxA = 24 * 48 + 24
+        val idxB = 24 * 48 + 25 // adjacent overlapping cell
+        scores[idxA][0] = 3.2f // sigmoid ~ 0.96
+        regressors[idxA] = floatArrayOf(
+            0f, 0f, 36f, 36f,      // box centered at anchor, 36px in 192-space
+            -7f, -4f,              // right eye (viewer left)
+            7f, -4f,               // left eye (viewer right)
+            0f, 2f,                // nose centered -> ~0° yaw
+            0f, 9f,                // mouth
+            -14f, 0f,              // right ear
+            14f, 0f                // left ear
+        )
+        scores[idxB][0] = 2.1f // sigmoid ~ 0.89, overlapping box
+        regressors[idxB] = floatArrayOf(
+            -4f, 0f, 36f, 36f,
+            -11f, -4f,
+            3f, -4f,
+            -4f, 2f,
+            -4f, 9f,
+            -18f, 0f,
+            10f, 0f
+        )
+
+        val decoded = BlazeFaceFullRangeDecoder.decodeDetections(
+            regressors = regressors,
+            scores = scores,
+            sourceWidth = 768,
+            sourceHeight = 1024,
+            minScore = 0.62f
+        )
+        assertEquals("Weighted NMS must merge adjacent overlapping detections of the same face", 1, decoded.size)
+        val face = decoded[0]
+        assertTrue("Confidence should be > 0.9", face.score > 0.9f)
+        assertTrue("Unprojected center should sit near center of 768x1024 photo", ((face.left + face.right) * 0.5f) in 360f..420f)
+        assertTrue("Unprojected vertical center should sit near 512", ((face.top + face.bottom) * 0.5f) in 495f..545f)
+        assertTrue("Frontal symmetric keypoints should yield near-0° yaw", kotlin.math.abs(face.estimatedEulerY) < 8f)
+        assertTrue("Level eyes should yield near-0° roll", kotlin.math.abs(face.estimatedEulerZ) < 5f)
+    }
+
+    @Test
+    fun appearanceDiverseSubPrototypes_keepCrispCosplayAndGlassesTemplatesUpTo8Slots() {
+        val now = 1_751_328_000_000L
+        val everyday = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        // Cosplay look: same era, cosine ~ 0.64 (< 0.72 merge bar) -> MUST open its own crisp sub-prototype!
+        val cosplay = FaceClusteringEngine.l2Normalize(floatArrayOf(0.64f, 0.768f, 0f, 0f))
+        val sunglasses = FaceClusteringEngine.l2Normalize(floatArrayOf(0.63f, 0f, 0.776f, 0f))
+
+        var bank = listOf(
+            FaceClusteringEngine.FacePrototype(everyday, FaceClusteringEngine.FaceAgeBand.STANDARD, now, now, 10)
+        )
+        bank = FaceClusteringEngine.updatePrototypeBank(bank, cosplay, FaceClusteringEngine.FaceAgeBand.STANDARD, now + 3_600_000L)
+        bank = FaceClusteringEngine.updatePrototypeBank(bank, sunglasses, FaceClusteringEngine.FaceAgeBand.STANDARD, now + 7_200_000L)
+
+        assertEquals(8, FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
+        assertEquals("Distinct everyday, cosplay, and sunglasses looks should stay crisp separate sub-prototypes", 3, bank.size)
+        assertTrue(bank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, everyday) > 0.99f })
+        assertTrue(bank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, cosplay) > 0.99f })
+        assertTrue(bank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, sunglasses) > 0.99f })
+
+        // Rebuilding bank from mixed everyday + cosplay seeds must preserve crisp prototypes for BOTH looks
+        val mixedSeeds = buildList {
+            repeat(6) {
+                add(FaceClusteringEngine.FacePrototypeSeed(everyday, FaceClusteringEngine.FaceAgeBand.STANDARD, now, 0.85f))
+            }
+            repeat(3) {
+                add(FaceClusteringEngine.FacePrototypeSeed(cosplay, FaceClusteringEngine.FaceAgeBand.STANDARD, now + 10_000L, 0.82f))
+            }
+        }
+        val rebuilt = FaceClusteringEngine.buildPrototypeBankFromFaces(mixedSeeds, maxPrototypes = 4)
+        assertTrue(rebuilt.any { FaceClusteringEngine.cosineSimilarity(it.embedding, everyday) > 0.98f })
+        assertTrue(rebuilt.any { FaceClusteringEngine.cosineSimilarity(it.embedding, cosplay) > 0.98f })
+    }
+
+    @Test
+    fun prototypeGraphConsolidationAndOutlierPruning_reuniteDiverseSplitsAndEjectDriftedOutliersSafely() {
+        val everyday = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val cosplay = FaceClusteringEngine.l2Normalize(floatArrayOf(0.55f, 0.835f, 0f, 0f))
+        val cosplaySplit = FaceClusteringEngine.l2Normalize(floatArrayOf(0.58f, 0.814f, 0f, 0f)) // ~0.999 to cosplay proto, 0.58 to everyday centroid!
+
+        // 1. Prototype-aware auto-consolidation reunites an unnamed cosplay split with the main person who has a cosplay sub-prototype
+        val mainCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_main",
+            centroid = everyday,
+            sampleCount = 12,
+            isNamed = true,
+            photoIds = setOf("a1", "a2"),
+            prototypes = listOf(
+                FaceClusteringEngine.FacePrototype(everyday, FaceClusteringEngine.FaceAgeBand.STANDARD, 0L, 0L, 10),
+                FaceClusteringEngine.FacePrototype(cosplay, FaceClusteringEngine.FaceAgeBand.STANDARD, 0L, 0L, 2)
+            )
+        )
+        val splitCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_split",
+            centroid = cosplaySplit,
+            sampleCount = 2,
+            isNamed = false,
+            photoIds = setOf("c1", "c2"),
+            prototypes = listOf(
+                FaceClusteringEngine.FacePrototype(cosplaySplit, FaceClusteringEngine.FaceAgeBand.STANDARD, 0L, 0L, 2)
+            )
+        )
+        val merges = FaceClusteringEngine.findAutoConsolidationPairs(listOf(mainCluster, splitCluster))
+        assertEquals(1, merges.size)
+        assertEquals("p_main", merges[0].targetPersonId)
+        assertEquals("p_split", merges[0].sourcePersonId)
+
+        // 2. Self-healing outlier pruning ejects ONE drifted stranger while sparing 2-photo linked sub-eras!
+        val stranger = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 0f, 1f, 0f))
+        val clusterWithOutlier = listOf(
+            "f1" to FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0.02f, 0f, 0f)),
+            "f2" to FaceClusteringEngine.l2Normalize(floatArrayOf(0.99f, 0.10f, 0f, 0f)),
+            "f3" to FaceClusteringEngine.l2Normalize(floatArrayOf(0.98f, -0.12f, 0f, 0f)),
+            "f4" to FaceClusteringEngine.l2Normalize(floatArrayOf(0.99f, 0.05f, 0f, 0f)),
+            "f5" to FaceClusteringEngine.l2Normalize(floatArrayOf(0.97f, -0.08f, 0f, 0f)),
+            "f_stranger" to stranger
+        )
+        assertEquals(listOf("f_stranger"), FaceClusteringEngine.findOutlierFaceIds(clusterWithOutlier))
+
+        // Linked 2-photo baby/cosplay subgroup protects each other via bestPeerSim -> 0 false ejections!
+        val linkedBaby1 = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 0f, 0.99f, 0.14f))
+        val linkedBaby2 = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 0f, 0.98f, -0.10f))
+        val clusterWithLinkedEra = clusterWithOutlier.dropLast(1) + listOf("b1" to linkedBaby1, "b2" to linkedBaby2)
+        assertTrue(
+            "2+ photo linked sub-era must NEVER be falsely ejected as outliers",
+            FaceClusteringEngine.findOutlierFaceIds(clusterWithLinkedEra).isEmpty()
+        )
+    }
+
+    @Test
+    fun outingTorsoClothingReId_recoversTurnedAwaySameOutingAndExpiresAfterOuting() {
+        fun pack(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        fun outfitPatch(topRgb: Triple<Int, Int, Int>, botRgb: Triple<Int, Int, Int>): IntArray {
+            val size = 32
+            val px = IntArray(size * size)
+            for (y in 0 until size) {
+                val (r, g, b) = if (y < size / 2) topRgb else botRgb
+                for (x in 0 until size) px[y * size + x] = pack(r, g, b)
+            }
+            return px
+        }
+
+        // Distinctive red/white cosplay outfit vs dark blue jacket
+        val redWhiteCosplay = FaceClusteringEngine.computeTorsoClothingDescriptor(
+            outfitPatch(Triple(235, 235, 235), Triple(210, 35, 40)), 32, 32
+        )
+        val sameCosplay = FaceClusteringEngine.computeTorsoClothingDescriptor(
+            outfitPatch(Triple(225, 225, 228), Triple(198, 42, 46)), 32, 32
+        )
+        val blueJacket = FaceClusteringEngine.computeTorsoClothingDescriptor(
+            outfitPatch(Triple(28, 55, 165), Triple(24, 48, 150)), 32, 32
+        )
+        assertEquals(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, redWhiteCosplay.size)
+        assertTrue(FaceClusteringEngine.computeTorsoSimilarity(redWhiteCosplay, sameCosplay) > 0.92f)
+        assertTrue(FaceClusteringEngine.computeTorsoSimilarity(redWhiteCosplay, blueJacket) < 0.25f)
+
+        val t0 = 1_751_328_000_000L
+        val hrMs = 60L * 60L * 1000L
+        val girlVec = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        // Turned-away convention candid: raw face sim 0.54 (< 0.58 adult bar, >= 0.50 torso floor)
+        val candidVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.54f, 0.8416f, 0f, 0f))
+        val cluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_cosplayer",
+            centroid = girlVec,
+            sampleCount = 5,
+            isNamed = true,
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(t0, "comic_con", "Utrecht", torsoDescriptor = redWhiteCosplay)
+            )
+        )
+
+        // 1. Same outfit 90 minutes later at the same event -> matches cleanly with rawVisualSimilarity preserved!
+        val outingMatch = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = candidVec,
+            candidates = listOf(cluster),
+            photoEpochMs = t0 + (1.5 * hrMs).toLong(),
+            context = FaceClusteringEngine.PhotoMatchContext(
+                photoEpochMs = t0 + (1.5 * hrMs).toLong(),
+                albumId = "comic_con",
+                city = "Utrecht",
+                torsoDescriptor = sameCosplay
+            )
+        )
+        assertEquals("p_cosplayer", outingMatch?.personId)
+        assertTrue((outingMatch?.rawVisualSimilarity ?: 1f) < FaceClusteringEngine.CLUSTER_MATCH_THRESHOLD)
+
+        // 2. Different outfit at the same event -> NO torso boost -> stays cleanly blocked!
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = candidVec,
+                candidates = listOf(cluster),
+                photoEpochMs = t0 + (1.5 * hrMs).toLong(),
+                context = FaceClusteringEngine.PhotoMatchContext(
+                    photoEpochMs = t0 + (1.5 * hrMs).toLong(),
+                    albumId = "comic_con",
+                    city = "Utrecht",
+                    torsoDescriptor = blueJacket
+                )
+            )
+        )
+
+        // 3. Same outfit 3 days later -> outing window expired -> stays cleanly blocked!
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = candidVec,
+                candidates = listOf(cluster),
+                photoEpochMs = t0 + 72 * hrMs,
+                context = FaceClusteringEngine.PhotoMatchContext(
+                    photoEpochMs = t0 + 72 * hrMs,
+                    albumId = "comic_con",
+                    city = "Utrecht",
+                    torsoDescriptor = sameCosplay
+                )
+            )
+        )
+    }
+
+    @Test
+    fun studioCoverAvatarScoring_prefersSharpFrontalOpenEyesOverLargerBlurryOrBlinkingFace() {
+        val studioPortrait = FaceClusteringEngine.computeFaceQualityScore(
+            faceWidthPx = 220f,
+            faceHeightPx = 240f,
+            imageWidthPx = 1000f,
+            eulerY = 4f,
+            eulerX = 2f,
+            leftEyeOpen = 0.94f,
+            rightEyeOpen = 0.92f,
+            smilingProb = 0.78f,
+            sharpnessScore = 34f
+        )
+        val largerBlurryBlinking = FaceClusteringEngine.computeFaceQualityScore(
+            faceWidthPx = 380f,
+            faceHeightPx = 410f,
+            imageWidthPx = 1000f,
+            eulerY = 20f,
+            eulerX = 12f,
+            leftEyeOpen = 0.12f,
+            rightEyeOpen = 0.18f,
+            smilingProb = 0.15f,
+            sharpnessScore = 10f
+        )
+        assertTrue(
+            "Studio sharp frontal open-eyes portrait ($studioPortrait) must decisively outrank larger blurry blinking shot ($largerBlurryBlinking)",
+            studioPortrait > largerBlurryBlinking + 0.25f
         )
     }
 }

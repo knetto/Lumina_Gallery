@@ -280,7 +280,7 @@ object AnimalTaxonomy {
         hasMlKitCropLabels: Boolean = false,
         isConfirmedHumanGroupScene: Boolean = false
     ): Boolean {
-        val mlKitBoost = if (mlKitHumanConfidence >= 0.65f) mlKitHumanConfidence * 0.40f else 0f
+        val mlKitBoost = if (mlKitHumanConfidence >= 0.50f) mlKitHumanConfidence * 0.40f else 0f
         val humanEvidence = maxOf(crop.humanCueMass, mlKitBoost)
         // Monkeys / apes are by far the most common false positive for a human face detector.
         if (crop.primateMass >= 0.10f && crop.primateMass > humanEvidence * 0.8f) return true
@@ -301,8 +301,13 @@ object AnimalTaxonomy {
             if (wholePhoto.primateMass >= 0.45f && crop.animalMass >= 0.05f && humanEvidence < 0.15f) return true
             // Pet close-up where the crop still leans animal.
             if (wholePhoto.animalMass >= 0.75f && crop.animalMass >= 0.15f && humanEvidence < 0.10f) return true
-            // Photo dominated by a statue, toy, figurine, 3D printer, pottery, or mask with no strong human evidence
-            if (wholePhoto.fakeFaceMass >= 0.35f && humanEvidence < 0.20f) return true
+            // Photo dominated by a statue, giant plush/balloon (e.g. Totoro), toy, or 3D print:
+            // ONLY veto a face inside it when the face crop itself lacks human cues or leans fake/animal
+            // so a real person posing beside a giant plush/statue is NEVER discarded!
+            val cropLooksNonHuman = crop.fakeFaceMass >= 0.10f ||
+                crop.animalMass >= 0.10f ||
+                (hasMlKitCropLabels && mlKitHumanConfidence < 0.48f)
+            if (wholePhoto.fakeFaceMass >= 0.35f && humanEvidence < 0.20f && cropLooksNonHuman) return true
         }
         return false
     }

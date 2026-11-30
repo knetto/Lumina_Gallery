@@ -12,6 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -42,12 +43,14 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.MotionPhotosOn
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Pets
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -213,6 +216,95 @@ internal object FaceOverlayGeometry {
         }
         return Offset(x, y)
     }
+
+    enum class BoxDragHandle { MOVE, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT }
+
+    /**
+     * Classifies which corner handle (or interior move zone) a touch [point] hits on [boxRect]
+     * during on-photo Adjust Box mode.
+     */
+    fun hitTestAdjustHandle(
+        point: Offset,
+        boxRect: Rect,
+        handleRadiusPx: Float
+    ): BoxDragHandle {
+        val corners = listOf(
+            BoxDragHandle.TOP_LEFT to Offset(boxRect.left, boxRect.top),
+            BoxDragHandle.TOP_RIGHT to Offset(boxRect.right, boxRect.top),
+            BoxDragHandle.BOTTOM_LEFT to Offset(boxRect.left, boxRect.bottom),
+            BoxDragHandle.BOTTOM_RIGHT to Offset(boxRect.right, boxRect.bottom)
+        )
+        var best: BoxDragHandle? = null
+        var bestDist = handleRadiusPx
+        for ((handle, corner) in corners) {
+            val d = kotlin.math.hypot((point.x - corner.x).toDouble(), (point.y - corner.y).toDouble()).toFloat()
+            if (d <= bestDist) {
+                bestDist = d
+                best = handle
+            }
+        }
+        return best ?: BoxDragHandle.MOVE
+    }
+
+    /**
+     * Applies a screen-pixel drag delta to a normalized `[0..1]` face box while strictly preserving
+     * minimum (`0.035f`) and maximum (`0.88f`) dimensions and keeping the box inside `[0..1]`.
+     */
+    fun applyBoxDragDelta(
+        box: PersonMemoryEngine.FaceBox,
+        handle: BoxDragHandle,
+        deltaScreen: Offset,
+        imageRect: Rect,
+        minSpan: Float = 0.035f,
+        maxSpan: Float = 0.88f
+    ): PersonMemoryEngine.FaceBox {
+        if (imageRect.width <= 1f || imageRect.height <= 1f) return box
+        val dx = deltaScreen.x / imageRect.width
+        val dy = deltaScreen.y / imageRect.height
+        return when (handle) {
+            BoxDragHandle.MOVE -> {
+                val w = box.width.coerceIn(minSpan, maxSpan)
+                val h = box.height.coerceIn(minSpan, maxSpan)
+                val nl = (box.left + dx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                val nt = (box.top + dy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                PersonMemoryEngine.FaceBox(nl, nt, (nl + w).coerceAtMost(1f), (nt + h).coerceAtMost(1f))
+            }
+            BoxDragHandle.TOP_LEFT -> {
+                val nl = (box.left + dx).coerceIn((box.right - maxSpan).coerceAtLeast(0f), (box.right - minSpan).coerceAtLeast(0f))
+                val nt = (box.top + dy).coerceIn((box.bottom - maxSpan).coerceAtLeast(0f), (box.bottom - minSpan).coerceAtLeast(0f))
+                PersonMemoryEngine.FaceBox(nl, nt, box.right, box.bottom)
+            }
+            BoxDragHandle.TOP_RIGHT -> {
+                val nr = (box.right + dx).coerceIn((box.left + minSpan).coerceAtMost(1f), (box.left + maxSpan).coerceAtMost(1f))
+                val nt = (box.top + dy).coerceIn((box.bottom - maxSpan).coerceAtLeast(0f), (box.bottom - minSpan).coerceAtLeast(0f))
+                PersonMemoryEngine.FaceBox(box.left, nt, nr, box.bottom)
+            }
+            BoxDragHandle.BOTTOM_LEFT -> {
+                val nl = (box.left + dx).coerceIn((box.right - maxSpan).coerceAtLeast(0f), (box.right - minSpan).coerceAtLeast(0f))
+                val nb = (box.bottom + dy).coerceIn((box.top + minSpan).coerceAtMost(1f), (box.top + maxSpan).coerceAtMost(1f))
+                PersonMemoryEngine.FaceBox(nl, box.top, box.right, nb)
+            }
+            BoxDragHandle.BOTTOM_RIGHT -> {
+                val nr = (box.right + dx).coerceIn((box.left + minSpan).coerceAtMost(1f), (box.left + maxSpan).coerceAtMost(1f))
+                val nb = (box.bottom + dy).coerceIn((box.top + minSpan).coerceAtMost(1f), (box.top + maxSpan).coerceAtMost(1f))
+                PersonMemoryEngine.FaceBox(box.left, box.top, nr, nb)
+            }
+        }
+    }
+
+    /** Scales a normalized face box uniformly around its center for quick `-` / `+` fine tuning. */
+    fun scaleBoxCentered(
+        box: PersonMemoryEngine.FaceBox,
+        factor: Float,
+        minSpan: Float = 0.035f,
+        maxSpan: Float = 0.88f
+    ): PersonMemoryEngine.FaceBox {
+        val nw = (box.width * factor).coerceIn(minSpan, maxSpan)
+        val nh = (box.height * factor).coerceIn(minSpan, maxSpan)
+        val nl = (box.centerX - nw * 0.5f).coerceIn(0f, (1f - nw).coerceAtLeast(0f))
+        val nt = (box.centerY - nh * 0.5f).coerceIn(0f, (1f - nh).coerceAtLeast(0f))
+        return PersonMemoryEngine.FaceBox(nl, nt, (nl + nw).coerceAtMost(1f), (nt + nh).coerceAtMost(1f))
+    }
 }
 
 internal fun buildOverlayFaceItems(
@@ -254,6 +346,12 @@ internal fun ViewerFaceHighlightOverlay(
     isRescanningPhoto: Boolean,
     scanningFaceId: String?,
     scanningTapNorm: Offset?,
+    previewLockedBox: PersonMemoryEngine.FaceBox? = null,
+    adjustingBox: PersonMemoryEngine.FaceBox? = null,
+    onAdjustingBoxChanged: (PersonMemoryEngine.FaceBox) -> Unit = {},
+    onConfirmAdjustedBox: (PersonMemoryEngine.FaceBox) -> Unit = {},
+    onCancelAdjustBox: () -> Unit = {},
+    onStartAddFaceBox: () -> Unit = {},
     hasMotionPhoto: Boolean,
     onPlayMotionPhoto: () -> Unit,
     onRescanWholePhoto: () -> Unit,
@@ -262,7 +360,9 @@ internal fun ViewerFaceHighlightOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    BackHandler(enabled = true) { onDismiss() }
+    BackHandler(enabled = true) {
+        if (adjustingBox != null) onCancelAdjustBox() else onDismiss()
+    }
 
     val density = LocalDensity.current
     val imageLoader = LocalGalleryImageLoader.current
@@ -285,40 +385,76 @@ internal fun ViewerFaceHighlightOverlay(
     val localizedFaces = remember(faces) { faces.filterNot { it.isFullFrameManualTag } }
     val manualTagFaces = remember(faces) { faces.filter { it.isFullFrameManualTag } }
     val touchPaddingPx = with(density) { 18.dp.toPx() }
+    val handleRadiusPx = with(density) { 30.dp.toPx() }
     val gapPx = with(density) { 8.dp.toPx() }
     val topSafePx = with(density) { 88.dp.toPx() }
     val bottomSafePx = with(density) { 112.dp.toPx() }
     val estPillHeightPx = with(density) { 32.dp.toPx() }
     val accentPrimary = MaterialTheme.colorScheme.primary
+    val cyanHighlight = Color(0xFF56CCF2)
     val petAccent = Color(0xFFFFCA6B)
+
+    var activeAdjustHandle by remember { mutableStateOf(FaceOverlayGeometry.BoxDragHandle.MOVE) }
+    var latestAdjustBoxRef by remember { mutableStateOf(adjustingBox) }
+    latestAdjustBoxRef = adjustingBox
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.26f))
-            .pointerInput(localizedFaces, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm) {
-                detectTapGestures { tapOffset ->
-                    if (isRescanningPhoto || scanningFaceId != null || scanningTapNorm != null) {
-                        return@detectTapGestures
+            .background(Color.Black.copy(alpha = if (adjustingBox != null) 0.34f else 0.26f))
+            .then(
+                if (adjustingBox != null) {
+                    Modifier.pointerInput(imageRect) {
+                        detectDragGestures(
+                            onDragStart = { startPos ->
+                                val box = latestAdjustBoxRef ?: return@detectDragGestures
+                                val screenRect = FaceOverlayGeometry.mapNormalizedBoxToScreen(box, imageRect)
+                                activeAdjustHandle = FaceOverlayGeometry.hitTestAdjustHandle(
+                                    point = startPos,
+                                    boxRect = screenRect,
+                                    handleRadiusPx = handleRadiusPx
+                                )
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                val box = latestAdjustBoxRef ?: return@detectDragGestures
+                                val updated = FaceOverlayGeometry.applyBoxDragDelta(
+                                    box = box,
+                                    handle = activeAdjustHandle,
+                                    deltaScreen = dragAmount,
+                                    imageRect = imageRect
+                                )
+                                latestAdjustBoxRef = updated
+                                onAdjustingBoxChanged(updated)
+                            }
+                        )
                     }
-                    val hit = FaceOverlayGeometry.hitTestFaceBox(
-                        tap = tapOffset,
-                        items = localizedFaces,
-                        imageRect = imageRect,
-                        touchPaddingPx = touchPaddingPx
-                    )
-                    if (hit != null) {
-                        onTapExistingFace(hit)
-                    } else {
-                        val norm = FaceOverlayGeometry.mapScreenTapToNormalized(tapOffset, imageRect)
-                        if (norm != null) {
-                            onTapMissedFace(norm.x, norm.y)
-                        } else {
-                            onDismiss()
+                } else {
+                    Modifier.pointerInput(localizedFaces, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm) {
+                        detectTapGestures { tapOffset ->
+                            if (isRescanningPhoto || scanningFaceId != null || scanningTapNorm != null) {
+                                return@detectTapGestures
+                            }
+                            val hit = FaceOverlayGeometry.hitTestFaceBox(
+                                tap = tapOffset,
+                                items = localizedFaces,
+                                imageRect = imageRect,
+                                touchPaddingPx = touchPaddingPx
+                            )
+                            if (hit != null) {
+                                onTapExistingFace(hit)
+                            } else {
+                                val norm = FaceOverlayGeometry.mapScreenTapToNormalized(tapOffset, imageRect)
+                                if (norm != null) {
+                                    onTapMissedFace(norm.x, norm.y)
+                                } else {
+                                    onDismiss()
+                                }
+                            }
                         }
                     }
                 }
-            }
+            )
     ) {
         // 1. Crisp HyperOS Corner-Bracket Face & Pet Highlights + Scanning Reticle
         Canvas(
@@ -418,7 +554,7 @@ internal fun ViewerFaceHighlightOverlay(
                 val cy = imageRect.top + scanningTapNorm.y * imageRect.height
                 val radius = (30.dp.toPx() + 8.dp.toPx() * pulsePhase)
                 drawCircle(
-                    color = accentPrimary.copy(alpha = 0.22f * pulsePhase),
+                    color = cyanHighlight.copy(alpha = 0.22f * pulsePhase),
                     radius = radius,
                     center = Offset(cx, cy)
                 )
@@ -429,10 +565,62 @@ internal fun ViewerFaceHighlightOverlay(
                     style = Stroke(width = 2.4.dp.toPx())
                 )
             }
+
+            // Live glowing cyan preview box while Link Face sheet is open
+            if (previewLockedBox != null && adjustingBox == null) {
+                val pr = FaceOverlayGeometry.mapNormalizedBoxToScreen(previewLockedBox, imageRect)
+                if (pr.width >= 4f && pr.height >= 4f) {
+                    drawRoundRect(
+                        color = cyanHighlight.copy(alpha = 0.16f),
+                        topLeft = Offset(pr.left, pr.top),
+                        size = Size(pr.width, pr.height),
+                        cornerRadius = CornerRadius(cornerRadPx, cornerRadPx)
+                    )
+                    drawRoundRect(
+                        color = cyanHighlight,
+                        topLeft = Offset(pr.left, pr.top),
+                        size = Size(pr.width, pr.height),
+                        cornerRadius = CornerRadius(cornerRadPx, cornerRadPx),
+                        style = Stroke(width = 2.6.dp.toPx())
+                    )
+                }
+            }
+
+            // Interactive draggable & resizable face frame when in Adjust Box mode
+            if (adjustingBox != null) {
+                val ar = FaceOverlayGeometry.mapNormalizedBoxToScreen(adjustingBox, imageRect)
+                if (ar.width >= 4f && ar.height >= 4f) {
+                    drawRoundRect(
+                        color = cyanHighlight.copy(alpha = 0.14f),
+                        topLeft = Offset(ar.left, ar.top),
+                        size = Size(ar.width, ar.height),
+                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
+                    )
+                    drawRoundRect(
+                        color = cyanHighlight,
+                        topLeft = Offset(ar.left, ar.top),
+                        size = Size(ar.width, ar.height),
+                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
+                        style = Stroke(width = 2.5.dp.toPx())
+                    )
+                    val dotOuter = 7.5.dp.toPx()
+                    val dotInner = 4.2.dp.toPx()
+                    val corners = listOf(
+                        Offset(ar.left, ar.top),
+                        Offset(ar.right, ar.top),
+                        Offset(ar.left, ar.bottom),
+                        Offset(ar.right, ar.bottom)
+                    )
+                    for (c in corners) {
+                        drawCircle(color = cyanHighlight, radius = dotOuter, center = c)
+                        drawCircle(color = Color.White, radius = dotInner, center = c)
+                    }
+                }
+            }
         }
 
-        // 2. Floating Frosted Name Pills anchored cleanly to each detected face / pet
-        for (item in localizedFaces) {
+        // 2. Floating Frosted Name Pills anchored cleanly to each detected face / pet (hidden while adjusting box)
+        if (adjustingBox == null) for (item in localizedFaces) {
             val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
             if (r.width < 4f || r.height < 4f) continue
             val isScanningThis = scanningFaceId == item.faceId
@@ -552,6 +740,7 @@ internal fun ViewerFaceHighlightOverlay(
                         )
                     }
                     val countLabel = when {
+                        adjustingBox != null -> "Drag box over face"
                         isRescanningPhoto -> "Rescanning photo…"
                         scanningTapNorm != null -> "Scanning face…"
                         scanningFaceId != null -> "Rescanning face…"
@@ -568,20 +757,71 @@ internal fun ViewerFaceHighlightOverlay(
                 }
             }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (hasMotionPhoto) {
+            if (adjustingBox == null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (hasMotionPhoto) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xCC14161B),
+                            modifier = Modifier
+                                .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    onDismiss()
+                                    onPlayMotionPhoto()
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MotionPhotosOn,
+                                    contentDescription = "Play Motion Photo",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
+
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = Color(0xCC14161B),
                         modifier = Modifier
                             .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                             .clip(RoundedCornerShape(50))
-                            .clickable {
-                                onDismiss()
-                                onPlayMotionPhoto()
+                            .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                                onStartAddFaceBox()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Add face box",
+                                tint = Color.White,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text("Add", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xCC14161B),
+                        modifier = Modifier
+                            .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(50))
+                            .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                                onRescanWholePhoto()
                             }
                     ) {
                         Row(
@@ -590,60 +830,35 @@ internal fun ViewerFaceHighlightOverlay(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.MotionPhotosOn,
-                                contentDescription = "Play Motion Photo",
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Rescan photo",
                                 tint = Color.White,
                                 modifier = Modifier.size(15.dp)
                             )
-                            Text("Motion", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Rescan", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                }
 
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = Color(0xCC14161B),
-                    modifier = Modifier
-                        .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
-                        .clip(RoundedCornerShape(50))
-                        .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
-                            onRescanWholePhoto()
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.White.copy(alpha = 0.92f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onDismiss() }
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Rescan photo",
-                            tint = Color.White,
-                            modifier = Modifier.size(15.dp)
+                        Text(
+                            text = "Done",
+                            color = Color(0xFF111317),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
-                        Text("Rescan", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                     }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = Color.White.copy(alpha = 0.92f),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable { onDismiss() }
-                ) {
-                    Text(
-                        text = "Done",
-                        color = Color(0xFF111317),
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
-                    )
                 }
             }
         }
 
-        // 4. Floating Bottom Hint & Manual Tag Chips
+        // 4. Floating Bottom Controls (Adjust Box Controls OR Standard Hint & Manual Tag Chips)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -653,56 +868,147 @@ internal fun ViewerFaceHighlightOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (manualTagFaces.isNotEmpty()) {
+            if (adjustingBox != null) {
                 Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    for (tag in manualTagFaces) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = Color(0xD916181D),
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xD916181D),
+                        modifier = Modifier
+                            .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onCancelAdjustBox() }
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xD916181D),
+                        modifier = Modifier
+                            .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                onAdjustingBoxChanged(FaceOverlayGeometry.scaleBoxCentered(adjustingBox, 0.82f))
+                            }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Remove,
+                            contentDescription = "Smaller box",
+                            tint = Color.White,
                             modifier = Modifier
-                                .border(0.8.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(50))
-                                .clip(RoundedCornerShape(50))
-                                .clickable { onTapExistingFace(tag) }
+                                .padding(horizontal = 11.dp, vertical = 8.dp)
+                                .size(18.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xD916181D),
+                        modifier = Modifier
+                            .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                onAdjustingBoxChanged(FaceOverlayGeometry.scaleBoxCentered(adjustingBox, 1.22f))
+                            }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Larger box",
+                            tint = Color.White,
+                            modifier = Modifier
+                                .padding(horizontal = 11.dp, vertical = 8.dp)
+                                .size(18.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = cyanHighlight,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onConfirmAdjustedBox(adjustingBox) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = Color(0xFF0A141A),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Scan & Link",
+                                color = Color(0xFF0A141A),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            } else {
+                if (manualTagFaces.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (tag in manualTagFaces) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xD916181D),
+                                modifier = Modifier
+                                    .border(0.8.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(50))
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { onTapExistingFace(tag) }
                             ) {
-                                Icon(
-                                    imageVector = if (tag.isPet) Icons.Rounded.Pets else Icons.Rounded.Person,
-                                    contentDescription = null,
-                                    tint = if (tag.isPet) petAccent else Color.White,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = tag.displayName,
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (tag.isPet) Icons.Rounded.Pets else Icons.Rounded.Person,
+                                        contentDescription = null,
+                                        tint = if (tag.isPet) petAccent else Color.White,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = tag.displayName,
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = Color(0xBF121418),
-                modifier = Modifier.border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
-            ) {
-                Text(
-                    text = "Tap a highlighted face to rescan & link · Tap any missed face to scan it",
-                    color = Color.White.copy(alpha = 0.88f),
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0xBF121418),
+                    modifier = Modifier.border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+                ) {
+                    Text(
+                        text = "Tap a highlighted face to relink · Tap any missed face or + Add to scan it",
+                        color = Color.White.copy(alpha = 0.88f),
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                    )
+                }
             }
         }
     }
@@ -715,6 +1021,7 @@ internal fun FaceRescanLinkBottomSheet(
     allPersons: List<PersonClusterEntity>,
     onLinkToExistingPerson: (personId: String) -> Unit,
     onCreateAndLinkPerson: (name: String, entityKind: String) -> Unit,
+    onAdjustBox: () -> Unit,
     onOpenPersonAlbum: ((personId: String) -> Unit)?,
     onRemoveDetection: ((faceId: String) -> Unit)?,
     onDismiss: () -> Unit
@@ -824,18 +1131,32 @@ internal fun FaceRescanLinkBottomSheet(
                     )
                 }
 
-                if (currentPerson != null && onOpenPersonAlbum != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
-                        onClick = { onOpenPersonAlbum(currentPerson.personId) },
+                        onClick = onAdjustBox,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                            contentDescription = "Open album",
+                            imageVector = Icons.Rounded.CropFree,
+                            contentDescription = "Adjust box",
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("Album", fontWeight = FontWeight.SemiBold)
+                        Text("Adjust", fontWeight = FontWeight.SemiBold)
+                    }
+                    if (currentPerson != null && onOpenPersonAlbum != null) {
+                        TextButton(
+                            onClick = { onOpenPersonAlbum(currentPerson.personId) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = "Open album",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Album", fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -939,7 +1260,7 @@ internal fun FaceRescanLinkBottomSheet(
                                 modifier = Modifier.size(15.dp)
                             )
                             Text(
-                                text = "Best AI matches",
+                                text = if (scanResult.foundByDetector) "Best AI matches" else "Suggested matches (preview)",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = MaterialTheme.colorScheme.primary
                             )

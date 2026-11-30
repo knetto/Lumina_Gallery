@@ -113,7 +113,8 @@ class FaceEmbeddingEngine(private val context: Context) {
         val leftEyeOpenProb: Float?,
         val rightEyeOpenProb: Float?,
         val smilingProb: Float?,
-        val sourceTileScale: Float = 1f
+        val sourceTileScale: Float = 1f,
+        val neuralConfidence: Float? = null
     ) {
         val width: Float get() = (right - left).coerceAtLeast(0f)
         val height: Float get() = (bottom - top).coerceAtLeast(0f)

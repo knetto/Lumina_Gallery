@@ -173,6 +173,7 @@ import com.luminagallery.drive.data.repository.ExtractedPhotoText
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.MotionPhotoInfo
 import com.luminagallery.drive.data.repository.WallpaperTarget
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
@@ -464,6 +465,8 @@ fun ViewerScreen(
     var scanningOverlayFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
     var scanningOverlayTapNorm by remember(currentItem.id) { mutableStateOf<Offset?>(null) }
     var activeTargetedFaceScan by remember(currentItem.id) { mutableStateOf<TargetedFaceScanResult?>(null) }
+    var adjustingFaceBox by remember(currentItem.id) { mutableStateOf<PersonMemoryEngine.FaceBox?>(null) }
+    var adjustingExistingFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
 
     val overlayDetectedFaces by remember(currentItem.id, showFaceOverlay) {
         if (showFaceOverlay && !currentItem.isVideo) {
@@ -703,6 +706,45 @@ fun ViewerScreen(
                     isRescanningPhoto = isRescanningOverlayPhoto,
                     scanningFaceId = scanningOverlayFaceId,
                     scanningTapNorm = scanningOverlayTapNorm,
+                    previewLockedBox = activeTargetedFaceScan?.box,
+                    adjustingBox = adjustingFaceBox,
+                    onAdjustingBoxChanged = { updated -> adjustingFaceBox = updated },
+                    onConfirmAdjustedBox = { confirmedBox ->
+                        val targetItem = currentItem
+                        val linkedFaceId = adjustingExistingFaceId
+                        adjustingFaceBox = null
+                        adjustingExistingFaceId = null
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coroutineScope.launch {
+                            scanningOverlayTapNorm = Offset(confirmedBox.centerX, confirmedBox.centerY)
+                            try {
+                                val result = appContainer.smartRecognitionManager.rescanFaceOrPetRegion(
+                                    item = targetItem,
+                                    existingFaceId = linkedFaceId,
+                                    explicitBox = confirmedBox
+                                )
+                                if (latestVisibleItem.id == targetItem.id) {
+                                    if (result != null) {
+                                        activeTargetedFaceScan = result
+                                    } else {
+                                        viewModel.showMessage("Could not scan selected region")
+                                    }
+                                }
+                            } finally {
+                                scanningOverlayTapNorm = null
+                            }
+                        }
+                    },
+                    onCancelAdjustBox = {
+                        adjustingFaceBox = null
+                        adjustingExistingFaceId = null
+                    },
+                    onStartAddFaceBox = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        activeTargetedFaceScan = null
+                        adjustingExistingFaceId = null
+                        adjustingFaceBox = PersonMemoryEngine.FaceBox(0.38f, 0.34f, 0.62f, 0.56f)
+                    },
                     hasMotionPhoto = currentMotionInfo != null,
                     onPlayMotionPhoto = { isPlayingMotionPhoto = true },
                     onRescanWholePhoto = {
@@ -769,6 +811,8 @@ fun ViewerScreen(
                     onDismiss = {
                         showFaceOverlay = false
                         activeTargetedFaceScan = null
+                        adjustingFaceBox = null
+                        adjustingExistingFaceId = null
                     }
                 )
             }
@@ -1372,6 +1416,11 @@ fun ViewerScreen(
                         viewModel.showMessage("Linked face to $newName")
                     }
                 }
+            },
+            onAdjustBox = {
+                adjustingFaceBox = scanResult.box
+                adjustingExistingFaceId = scanResult.existingFaceId
+                activeTargetedFaceScan = null
             },
             onOpenPersonAlbum = onOpenPerson?.let { openFn ->
                 { pid ->

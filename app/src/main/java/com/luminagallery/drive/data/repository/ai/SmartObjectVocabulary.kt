@@ -121,6 +121,18 @@ object SmartObjectVocabulary {
     )
 
     /**
+     * Background / cosplay / stylistic keywords that frequently bleed into a real human's face crop
+     * when posing in front of printed banners/posters or wearing anime cosplay. Still veto weak or
+     * zero-human-cue crops, but NEVER override a face strongly confirmed as human by ML Kit!
+     */
+    private val SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS: Set<String> = setOf(
+        "poster", "book jacket", "comic", "comics", "comic book", "cartoon", "anime", "manga",
+        "fictional character", "animation", "illustration", "drawing", "painting", "sketch",
+        "graffiti", "visual arts", "craft", "doll", "toy", "balloon", "plastic", "tableware",
+        "kitchenware", "lampshade", "table lamp", "pot", "vase", "coffee mug"
+    )
+
+    /**
      * Checks ML Kit + EfficientNet-Lite2 classifications run directly on a `160x160` candidate
      * face crop (plus optional whole-photo ML Kit context) and vetoes parrots, pets, animals,
      * 3D prints, figurines, toys, statues, cartoons, and inanimate pareidolia noise.
@@ -133,7 +145,8 @@ object SmartObjectVocabulary {
         wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList(),
         isConfirmedHumanGroupScene: Boolean = false
     ): Boolean {
-        var maxAnimalOrObjectVeto = 0f
+        var maxHardVeto = 0f
+        var maxSoftVeto = 0f
         var maxHumanConfirm = 0f
         var maxInanimateNoHumanConf = 0f
         var inanimateNoHumanCount = 0
@@ -141,12 +154,17 @@ object SmartObjectVocabulary {
         for ((raw, conf) in cropImageNetLabels) {
             val lower = raw.trim().lowercase(Locale.US)
             if (matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
-                if (conf > maxAnimalOrObjectVeto) maxAnimalOrObjectVeto = conf
+                if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS) {
+                    if (conf > maxSoftVeto) maxSoftVeto = conf
+                } else {
+                    if (conf > maxHardVeto) maxHardVeto = conf
+                }
             }
             if (lower in HUMAN_FACE_CONFIRM_KEYWORDS ||
                 lower.contains("sunglass") ||
                 lower.contains("lipstick") ||
                 lower.contains("wig") ||
+                lower.contains("kimono") ||
                 lower.contains("groom") ||
                 lower.contains("bride") ||
                 lower.contains("bow tie") ||
@@ -165,7 +183,11 @@ object SmartObjectVocabulary {
         for ((raw, conf) in cropMlKitLabels) {
             val lower = raw.trim().lowercase(Locale.US)
             if (matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS) && conf >= 0.45f) {
-                if (conf > maxAnimalOrObjectVeto) maxAnimalOrObjectVeto = conf
+                if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS) {
+                    if (conf > maxSoftVeto) maxSoftVeto = conf
+                } else {
+                    if (conf > maxHardVeto) maxHardVeto = conf
+                }
             }
             if (lower in INANIMATE_NO_HUMAN_MLKIT_LABELS && conf >= 0.45f) {
                 inanimateNoHumanCount++
@@ -178,10 +200,20 @@ object SmartObjectVocabulary {
             }
         }
 
-        // 1. Direct animal / parrot / pet / 3D print / toy / statue / cartoon veto!
-        if (maxAnimalOrObjectVeto >= 0.20f) {
-            // Even if ML Kit weakly hallucinated "Eye" or "Face", a clear bird/pet/toy/3D-print prediction vetoes it
-            if (maxAnimalOrObjectVeto >= 0.35f || !mlKitHasAnyHuman || maxAnimalOrObjectVeto >= maxHumanConfirm * 0.55f) {
+        // 1A. Hard non-human veto (animals, birds, pets, monkeys, statues, masks, plushies, 3D prints)
+        if (maxHardVeto >= 0.20f) {
+            if (maxHardVeto >= 0.35f || !mlKitHasAnyHuman || maxHardVeto >= maxHumanConfirm * 0.55f) {
+                return true
+            }
+        }
+        // 1B. Soft background/cosplay veto (posters, cartoons, comics, dolls, plastic):
+        //     vetoes non-human / weak crops, but NEVER kills a face strongly confirmed as human by ML Kit!
+        if (maxSoftVeto >= 0.22f) {
+            val stronglyConfirmedHuman = maxMlKitHumanConf >= 0.65f
+            if (!stronglyConfirmedHuman && (maxSoftVeto >= 0.35f || !mlKitHasAnyHuman || maxSoftVeto >= maxHumanConfirm * 0.60f)) {
+                return true
+            }
+            if (stronglyConfirmedHuman && maxSoftVeto >= 0.78f && maxSoftVeto > maxMlKitHumanConf) {
                 return true
             }
         }
@@ -199,7 +231,7 @@ object SmartObjectVocabulary {
 
         // 3. Whole-photo context veto: when the entire photo is clearly a 3D print, toy, figurine,
         //    statue, sculpture, or plastic product with zero human labels in the scene AND weak human cues on the crop.
-        if (wholePhotoMlKitLabels.isNotEmpty() && maxMlKitHumanConf < 0.58f && maxHumanConfirm < 0.35f) {
+        if (wholePhotoMlKitLabels.isNotEmpty() && maxMlKitHumanConf < 0.52f && maxHumanConfirm < 0.35f) {
             var wholeHuman = 0f
             var wholeStrongInanimate = 0f
             for ((raw, conf) in wholePhotoMlKitLabels) {
