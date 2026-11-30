@@ -3,11 +3,10 @@ package com.luminagallery.drive.ui.navigation
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
@@ -84,6 +83,7 @@ import com.luminagallery.drive.ui.screens.viewer.ExternalMediaViewerOverlay
 import com.luminagallery.drive.ui.screens.viewer.ViewerLaunchContext
 import com.luminagallery.drive.ui.screens.viewer.ViewerScreen
 import com.luminagallery.drive.ui.screens.viewer.ViewerViewModel
+import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -167,13 +167,24 @@ private fun pageSlideSpec() = tween<IntOffset>(
     easing = OneUiMotion.PageSlideEasing
 )
 
-/** Keeps the outgoing screen fully composed & visible for [durationMillis] without moving it. */
-private fun holdStillExit(durationMillis: Int): ExitTransition =
-    fadeOut(tween(durationMillis, easing = LinearEasing), targetAlpha = 0.99f)
+/**
+ * Keeps the outgoing screen fully composed & untouched until every transition (including the
+ * morph frame's own draw-phase animation) has finished. Unlike the old near-opaque fadeOut hold
+ * trick this never pushes the whole page into an offscreen alpha layer (a sub-pixel RenderNode
+ * scale is free), so grids stay at 120 Hz.
+ */
+private fun holdStillExit(): ExitTransition =
+    scaleOut(tween(OneUiMotion.MORPH_CLOSE_MS, easing = LinearEasing), targetScale = 0.9999f)
 
-/** Keeps the incoming morph screen alive while HyperOsRectMorphFrame drives the real visuals. */
-private fun holdStillEnter(durationMillis: Int): EnterTransition =
-    fadeIn(tween(durationMillis, easing = LinearEasing), initialAlpha = 0.99f)
+/** Incoming morph screen: HyperOsRectMorphFrame drives all visuals (and the transition duration). */
+private fun holdStillEnter(): EnterTransition = EnterTransition.None
+
+/**
+ * If the NavHost still reports more than one visible entry this long after the last change (and no
+ * back gesture is being held), the transition is considered stuck (e.g. a tiny cancelled predictive
+ * back flick). Back presses then go straight through instead of being queued forever.
+ */
+private const val NAV_TRANSITION_STUCK_TIMEOUT_MS = 900L
 
 private fun NavDestination.isMorphRoute(): Boolean =
     hasRoute<ViewerRoute>() || hasRoute<FolderRoute>() || hasRoute<CollectionRoute>()
@@ -233,17 +244,30 @@ fun LuminaNavGraph(
     val visibleEntries by navController.visibleEntries.collectAsStateWithLifecycle()
     var pendingBackPops by remember { mutableIntStateOf(0) }
 
+    // Self-healing guard: a transition that never reports completion (cancelled micro back-flick,
+    // interrupted seek, app backgrounded mid-animation...) must never swallow back presses forever.
+    val transitionInFlight = visibleEntries.size > 1
+    var navTransitionStuck by remember { mutableStateOf(false) }
+    LaunchedEffect(transitionInFlight, visibleEntries.lastOrNull()?.id, originTracker.backGestureActive) {
+        navTransitionStuck = false
+        if (transitionInFlight && !originTracker.backGestureActive) {
+            delay(NAV_TRANSITION_STUCK_TIMEOUT_MS)
+            navTransitionStuck = true
+        }
+    }
+
     fun safePopBackStack() {
         if (navController.previousBackStackEntry == null) {
             pendingBackPops = 0
             return
         }
         val inFlight = navController.visibleEntries.value.size > 1
-        if (inFlight) {
+        if (inFlight && !navTransitionStuck) {
             if (pendingBackPops < 2) {
                 pendingBackPops += 1
             }
         } else {
+            pendingBackPops = 0
             navController.popBackStack()
         }
     }
@@ -254,17 +278,27 @@ fun LuminaNavGraph(
     LaunchedEffect(navigationEventOwner) {
         navigationEventOwner?.navigationEventDispatcher?.transitionState?.collect { state ->
             if (state is NavigationEventTransitionState.InProgress) {
-                originTracker.onBackGesture(active = true, swipeEdge = state.latestEvent.swipeEdge)
+                originTracker.onBackGesture(
+                    active = true,
+                    swipeEdge = state.latestEvent.swipeEdge,
+                    touchY = state.latestEvent.touchY
+                )
             } else {
                 originTracker.onBackGesture(active = false, swipeEdge = 0)
             }
         }
     }
 
-    LaunchedEffect(visibleEntries.size, pendingBackPops) {
-        if (visibleEntries.size <= 1 && pendingBackPops > 0) {
+    LaunchedEffect(visibleEntries.size, pendingBackPops, navTransitionStuck) {
+        if (pendingBackPops <= 0) return@LaunchedEffect
+        if (navController.previousBackStackEntry == null) {
+            pendingBackPops = 0
+            return@LaunchedEffect
+        }
+        if (visibleEntries.size <= 1 || navTransitionStuck) {
             withFrameNanos { }
-            if (navController.visibleEntries.value.size <= 1 && navController.previousBackStackEntry != null) {
+            val settled = navController.visibleEntries.value.size <= 1
+            if (navController.previousBackStackEntry != null && (settled || navTransitionStuck)) {
                 pendingBackPops -= 1
                 navController.popBackStack()
             } else if (navController.previousBackStackEntry == null) {
@@ -396,7 +430,7 @@ fun LuminaNavGraph(
                     if (toMorphRoute) {
                         // Grid / album list stays perfectly still while the tapped card blooms open
                         // (exact HyperOS behaviour, keeps the recorded tile rects valid for the return trip).
-                        holdStillExit(OneUiMotion.MORPH_OPEN_MS)
+                        holdStillExit()
                     } else {
                         // Underlying page drifts left a quarter width under a soft depth scrim
                         slideOutHorizontally(pageSlideSpec()) { -it / 4 }
@@ -649,13 +683,13 @@ fun LuminaNavGraph(
                 composable<CollectionRoute>(
                     enterTransition = {
                         originTracker.setMorphEnabled(targetState.id, true)
-                        holdStillEnter(OneUiMotion.MORPH_OPEN_MS)
+                        holdStillEnter()
                     },
                     exitTransition = null,
                     popEnterTransition = null,
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
-                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
+                        holdStillExit()
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<CollectionRoute>()
@@ -707,13 +741,13 @@ fun LuminaNavGraph(
                 composable<FolderRoute>(
                     enterTransition = {
                         originTracker.setMorphEnabled(targetState.id, true)
-                        holdStillEnter(OneUiMotion.MORPH_OPEN_MS)
+                        holdStillEnter()
                     },
                     exitTransition = null,
                     popEnterTransition = null,
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
-                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
+                        holdStillExit()
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<FolderRoute>()
@@ -853,7 +887,7 @@ fun LuminaNavGraph(
                 composable<ViewerRoute>(
                     enterTransition = {
                         originTracker.setMorphEnabled(targetState.id, true)
-                        holdStillEnter(OneUiMotion.MORPH_OPEN_MS)
+                        holdStillEnter()
                     },
                     exitTransition = {
                         // Viewer -> Editor: regular HyperOS page push
@@ -868,7 +902,7 @@ fun LuminaNavGraph(
                     },
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
-                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
+                        holdStillExit()
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<ViewerRoute>()
@@ -928,6 +962,7 @@ fun LuminaNavGraph(
                         previewMinScale = 0.78f,
                         previewCornerRadius = 18.dp,
                         previewBackdropDrop = 0.85f,
+                        previewFollowFinger = 0.55f,
                         sourceRectProvider = { originTracker.viewerContentRectProvider?.invoke() },
                         backdropAlphaProvider = { originTracker.viewerBackdropAlphaProvider?.invoke() ?: 1f }
                     ) { isRectMorphing ->
@@ -1015,7 +1050,11 @@ fun LuminaNavGraph(
             // album morph routes) tracks the thumb live. Only while a transition is already running do
             // we intercept back presses and queue them, so back-to-back closes (photo -> album) play
             // both animations cleanly one after the other instead of cutting the first one short.
-            BackHandler(enabled = visibleEntries.size > 1) {
+            // Never intercept while a gesture is being held (the NavHost owns it) or when the
+            // transition is stuck (the press must go through so back can never "break").
+            BackHandler(
+                enabled = transitionInFlight && !navTransitionStuck && !originTracker.backGestureActive
+            ) {
                 safePopBackStack()
             }
 

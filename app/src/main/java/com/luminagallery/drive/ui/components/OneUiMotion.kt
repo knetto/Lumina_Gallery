@@ -30,12 +30,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,10 +50,12 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.lerp
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
@@ -78,6 +82,7 @@ import com.luminagallery.drive.data.remote.DriveConstants
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.domain.model.AlbumCoverPreview
 import com.luminagallery.drive.domain.model.MediaItem
+import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.pow
@@ -398,8 +403,27 @@ class AlbumTransitionOriginTracker {
     var backGestureEdge: Int = 0
         private set
 
-    fun onBackGesture(active: Boolean, swipeEdge: Int) {
-        if (active) backGestureEdge = swipeEdge
+    /** Finger Y where the current / last back gesture started (px, window coordinates). */
+    private var backGestureStartY = Float.NaN
+
+    /** Latest finger Y of the current / last back gesture. Snapshot state so cards re-draw on move. */
+    private var backGestureTouchY by mutableFloatStateOf(Float.NaN)
+
+    /** Vertical finger travel of the current / last back gesture (0 when unknown). */
+    fun backGestureDeltaY(): Float {
+        val start = backGestureStartY
+        val now = backGestureTouchY
+        return if (start.isFinite() && now.isFinite()) now - start else 0f
+    }
+
+    fun onBackGesture(active: Boolean, swipeEdge: Int, touchY: Float = Float.NaN) {
+        if (active) {
+            if (!backGestureActive) {
+                backGestureStartY = touchY
+            }
+            backGestureEdge = swipeEdge
+            backGestureTouchY = touchY
+        }
         if (backGestureActive != active) backGestureActive = active
     }
 
@@ -611,18 +635,46 @@ private fun Modifier.hyperOsPageMotion(
         translationX = span * (visual - eased)
     }
     .drawWithContent {
-        drawContent()
-        if (!enabled() || !tracker.dimBackgroundPage) return@drawWithContent
-        val visual = motion.visualProgress() ?: return@drawWithContent
+        if (!enabled() || !tracker.dimBackgroundPage) {
+            drawContent()
+            return@drawWithContent
+        }
+        val visual = motion.visualProgress()
+        if (visual == null) {
+            drawContent()
+            return@drawWithContent
+        }
         val entering = motion.isEntering
         val isUnderneath = if (tracker.lastNavWasPop) entering else !entering
-        if (!isUnderneath) return@drawWithContent
+        if (!isUnderneath) {
+            // iOS / HyperOS depth cue: the sliding top page casts a soft shadow onto the page
+            // below along its leading edge (drawn just outside its own bounds).
+            val shadowWidth = PAGE_EDGE_SHADOW_WIDTH.toPx()
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = PAGE_EDGE_SHADOW_ALPHA)),
+                    startX = -shadowWidth,
+                    endX = 0f
+                ),
+                topLeft = Offset(-shadowWidth, 0f),
+                size = Size(shadowWidth, size.height)
+            )
+            drawContent()
+            return@drawWithContent
+        }
+        drawContent()
         // Underneath page: fully dimmed while covered, clearing as it comes back into focus.
         val f = if (entering) 1f - visual else visual
         if (f > 0.003f) {
             drawRect(Color.Black.copy(alpha = (OneUiMotion.PAGE_DIM_ALPHA * f).coerceIn(0f, 1f)))
         }
     }
+
+private val PAGE_EDGE_SHADOW_WIDTH = 18.dp
+private const val PAGE_EDGE_SHADOW_ALPHA = 0.16f
+
+/** Extra time past the open duration before a morph that never settled is treated as finished. */
+private const val MORPH_STUCK_GRACE_MS = 650L
 
 /** Draw-phase pose of a rect morph. */
 private class MorphPose(
@@ -679,6 +731,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     previewMinScale: Float = 0.86f,
     previewCornerRadius: Dp = 28.dp,
     previewBackdropDrop: Float = 0.55f,
+    previewFollowFinger: Float = 0.3f,
     sourceRectProvider: (() -> Rect?)? = null,
     backdropAlphaProvider: () -> Float = { 1f },
     content: @Composable (isMorphing: Boolean) -> Unit
@@ -714,16 +767,35 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
 
     val animTransition = transition
     val seekHandoff = remember(entryId) { PredictiveSeekHandoff() }
+
+    // Self-healing open: if the enter transition never reports completion (interrupted / stuck
+    // NavHost seek), stop treating the screen as "morphing" so the photo renders full-screen and the
+    // viewer's controls come back instead of staying hidden forever.
+    val openInFlight = animTransition.targetState == EnterExitState.Visible &&
+        animTransition.currentState != EnterExitState.Visible
+    var openWatchdogFired by remember(entryId) { mutableStateOf(false) }
+    LaunchedEffect(entryId, openInFlight) {
+        openWatchdogFired = false
+        if (openInFlight) {
+            delay(OneUiMotion.MORPH_OPEN_MS + MORPH_STUCK_GRACE_MS)
+            openWatchdogFired = true
+        }
+    }
+    val morphActiveFor: () -> Boolean = {
+        originTracker.isMorphEnabled(entryId) &&
+            !(openWatchdogFired && animTransition.targetState == EnterExitState.Visible)
+    }
+
     val isTransitionActive by remember(entryId, animTransition) {
         derivedStateOf {
             (animTransition.currentState != EnterExitState.Visible ||
                 animTransition.targetState != EnterExitState.Visible) &&
-                originTracker.isMorphEnabled(entryId)
+                morphActiveFor()
         }
     }
     val isMorphing by remember(entryId, animTransition) {
         derivedStateOf {
-            originTracker.isMorphEnabled(entryId) &&
+            morphActiveFor() &&
                 (morphProgressState.value > 0.002f || isTransitionActive)
         }
     }
@@ -734,7 +806,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     val shouldHideSource by remember(entryId, targetKey, hideSourceWhileMorphing, canSolidlyHandOff, animTransition) {
         derivedStateOf {
             if (!hideSourceWhileMorphing || !canSolidlyHandOff || targetKey == null) return@derivedStateOf false
-            if (!originTracker.isMorphEnabled(entryId)) return@derivedStateOf false
+            if (!morphActiveFor()) return@derivedStateOf false
             if (!isTransitionActive) return@derivedStateOf false
             val t = morphProgressState.value.coerceIn(0f, 1f)
             val isClosingNow = animTransition.targetState == EnterExitState.PostExit
@@ -805,8 +877,14 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 NavigationEvent.EDGE_RIGHT -> -1f
                 else -> 0f
             }
-            scaleAboutCenter(contentFrame, 1f - (1f - previewMinScale) * pose.previewStart)
-                .translate(w * 0.045f * pose.previewStart * edgeDirection, 0f)
+            val scaled = scaleAboutCenter(contentFrame, 1f - (1f - previewMinScale) * pose.previewStart)
+            // Card follows the thumb vertically (damped), easing in/out with the preview amount so
+            // the release / cancel continue from the exact pose without any jump.
+            val followRamp = (pose.previewStart / 0.22f).coerceIn(0f, 1f)
+            val follow = followRamp * followRamp * (3f - 2f * followRamp)
+            val dy = (originTracker.backGestureDeltaY() * previewFollowFinger)
+                .coerceIn(-h * 0.14f, h * 0.14f) * follow
+            scaled.translate(w * 0.045f * pose.previewStart * edgeDirection, dy)
         } else {
             contentFrame
         }
@@ -850,7 +928,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 modifier = Modifier
                     .fillMaxSize()
                     .drawBehind {
-                        if (!originTracker.isMorphEnabled(entryId)) return@drawBehind
+                        if (!morphActiveFor()) return@drawBehind
                         val pose = resolvePose()
                         if (pose.isRest && !isTransitionActive) return@drawBehind
                         val e = pose.flight
@@ -868,7 +946,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 .fillMaxSize()
                 .onSizeChanged { frameSize.value = it }
                 .graphicsLayer {
-                    if (!originTracker.isMorphEnabled(entryId)) return@graphicsLayer
+                    if (!morphActiveFor()) return@graphicsLayer
                     val pose = resolvePose()
                     if (pose.isRest) return@graphicsLayer
 

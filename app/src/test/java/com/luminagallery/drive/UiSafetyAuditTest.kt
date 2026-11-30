@@ -93,6 +93,26 @@ class UiSafetyAuditTest {
     }
 
     @Test
+    fun navGraph_backQueueCanNeverSwallowBackPressesForever() {
+        val navGraph = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/navigation/LuminaNavGraph.kt"
+        ).readText()
+        assertFalse(
+            "BackHandler gated only on visibleEntries.size swallows back forever when a transition gets stuck",
+            navGraph.contains("BackHandler(enabled = visibleEntries.size > 1)")
+        )
+        assertTrue(
+            "Global back interceptor must bypass stuck transitions",
+            navGraph.contains("!navTransitionStuck")
+        )
+        assertFalse(
+            "fadeOut(targetAlpha = 0.99f) holds force full-page offscreen layers (janky morphs)",
+            navGraph.contains("targetAlpha = 0.99f")
+        )
+    }
+
+    @Test
     fun navGraph_hasNoDelayedAlbumPopFadeOut() {
         val navGraph = File(
             projectSrcRoot(),

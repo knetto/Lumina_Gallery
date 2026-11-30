@@ -17,7 +17,6 @@ import androidx.annotation.OptIn as MediaOptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterExitState
-import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -182,6 +181,7 @@ import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.ui.components.topViewerScrim
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
@@ -452,6 +452,7 @@ fun ViewerScreen(
     val allowVerticalGestures by rememberUpdatedState(!isRectMorphing && !isViewerClosing)
     val allowSwipeDismiss by rememberUpdatedState(prefs.swipeDownToDismiss && !isViewerClosing)
     val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestIsViewerClosing by rememberUpdatedState(isViewerClosing)
     val latestVisibleItem by rememberUpdatedState(currentItem)
     val haptic = LocalHapticFeedback.current
     val originTracker = LocalAlbumTransitionOrigin.current
@@ -507,7 +508,15 @@ fun ViewerScreen(
                     scope = coroutineScope,
                     canStart = { allowVerticalGestures && !isCurrentPageZoomed && !pagerState.isScrollInProgress },
                     canDismiss = { allowSwipeDismiss },
-                    onDismiss = { latestOnDismiss() },
+                    onDismiss = {
+                        latestOnDismiss()
+                        // Safety net: if the close never starts (navigation busy / blocked), spring the
+                        // photo back so the viewer never stays stuck half-dragged without controls.
+                        coroutineScope.launch {
+                            delay(VIEWER_DISMISS_FALLBACK_MS)
+                            if (!latestIsViewerClosing) dismissDrag.settle(coroutineScope)
+                        }
+                    },
                     onDetails = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.openExifSheet(latestVisibleItem)
@@ -578,7 +587,8 @@ fun ViewerScreen(
             visible = showChromeNow,
             enter = fadeIn(tween(150)),
             exit = if (isRectMorphing) {
-                ExitTransition.None
+                // Quick dissolve as the photo lifts into the back-gesture card (no hard pop).
+                fadeOut(tween(90))
             } else {
                 fadeOut(tween(150)) + slideOutVertically { -it / 2 }
             },
@@ -930,7 +940,8 @@ fun ViewerScreen(
             visible = showChromeNow,
             enter = fadeIn(tween(150)),
             exit = if (isRectMorphing) {
-                ExitTransition.None
+                // Quick dissolve as the photo lifts into the back-gesture card (no hard pop).
+                fadeOut(tween(90))
             } else {
                 fadeOut(tween(150)) + slideOutVertically { it / 2 }
             },
@@ -2120,3 +2131,5 @@ private fun fittedViewerContentRect(
     val top = (areaHeight - fittedH) * 0.5f
     return Rect(left, top, left + fittedW, top + fittedH)
 }
+
+private const val VIEWER_DISMISS_FALLBACK_MS = 1_200L
