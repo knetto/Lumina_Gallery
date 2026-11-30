@@ -2896,4 +2896,73 @@ class SmartRecognitionTest {
             novel.map { it.first }
         )
     }
+
+    @Test
+    fun directTapOnWallRejectsDistantOrExistingFacesWhileExplicitAddManualSquareAllowsLinking() {
+        val portraitFace = PersonMemoryEngine.FaceBox(0.30f, 0.20f, 0.55f, 0.55f)
+        val missedFriend = PersonMemoryEngine.FaceBox(0.68f, 0.28f, 0.78f, 0.42f)
+
+        // 1. Clicking a wall 15% away from a portrait face MUST NOT match that face!
+        assertFalse(
+            "Wall tap 15% away from face must return false (nothing detected)",
+            FaceClusteringEngine.doesDirectTapMatchUndetectedFace(
+                tapNormX = 0.14f,
+                tapNormY = 0.35f,
+                candidateBox = portraitFace,
+                existingPhotoFaceBoxes = emptyList()
+            )
+        )
+        // 2. Clicking near an ALREADY-detected face must NOT silently hijack it as a newly detected face
+        assertFalse(
+            "Already-detected face overlapping candidate must be ignored on empty-area tap",
+            FaceClusteringEngine.doesDirectTapMatchUndetectedFace(
+                tapNormX = 0.42f,
+                tapNormY = 0.36f,
+                candidateBox = portraitFace,
+                existingPhotoFaceBoxes = listOf(portraitFace)
+            )
+        )
+        // 3. Tapping directly on an undetected missed face (or right at its edge) matches cleanly
+        assertTrue(
+            "Direct tap on an undetected face must match",
+            FaceClusteringEngine.doesDirectTapMatchUndetectedFace(
+                tapNormX = 0.73f,
+                tapNormY = 0.34f,
+                candidateBox = missedFriend,
+                existingPhotoFaceBoxes = listOf(portraitFace)
+            )
+        )
+        assertTrue(
+            "Slightly off-edge finger tap on missed face must match within small margin",
+            FaceClusteringEngine.doesDirectTapMatchUndetectedFace(
+                tapNormX = 0.665f,
+                tapNormY = 0.34f,
+                candidateBox = missedFriend,
+                existingPhotoFaceBoxes = listOf(portraitFace)
+            )
+        )
+
+        // 4. TargetedFaceScanResult.canLink strictly separates wall taps vs explicit + Add manual squares
+        val wallTapEmpty = com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult(
+            box = PersonMemoryEngine.FaceBox(0.10f, 0.10f, 0.22f, 0.22f),
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            existingFaceId = null,
+            currentPersonId = null,
+            embedding = null,
+            cropPath = null,
+            qualityScore = 0f,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            foundByDetector = false,
+            isManualBoxSelection = false,
+            rankedMatches = emptyList(),
+            statusLabel = "Nothing detected here"
+        )
+        assertFalse("Undetected direct tap on wall must NEVER be linkable", wallTapEmpty.canLink)
+
+        val explicitAddManualSquare = wallTapEmpty.copy(
+            isManualBoxSelection = true,
+            statusLabel = "Manual square · Choose who to link"
+        )
+        assertTrue("Explicit + Add drawn/clicked square MUST be linkable even if nothing detected", explicitAddManualSquare.canLink)
+    }
 }

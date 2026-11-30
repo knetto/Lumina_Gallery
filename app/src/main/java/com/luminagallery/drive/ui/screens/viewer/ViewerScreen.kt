@@ -464,6 +464,7 @@ fun ViewerScreen(
     var scanningOverlayFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
     var scanningOverlayTapNorm by remember(currentItem.id) { mutableStateOf<Offset?>(null) }
     var activeTargetedFaceScan by remember(currentItem.id) { mutableStateOf<TargetedFaceScanResult?>(null) }
+    var isManualAddBoxMode by remember(currentItem.id) { mutableStateOf(false) }
     var adjustingFaceBox by remember(currentItem.id) { mutableStateOf<PersonMemoryEngine.FaceBox?>(null) }
     var adjustingExistingFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
     var activeLiveText by remember(currentItem.id) { mutableStateOf<LiveTextResult?>(null) }
@@ -522,6 +523,7 @@ fun ViewerScreen(
                         } else {
                             showFaceOverlay = false
                             activeTargetedFaceScan = null
+                            isManualAddBoxMode = false
                             adjustingFaceBox = null
                             adjustingExistingFaceId = null
                             isPlayingMotionPhoto = false
@@ -766,6 +768,7 @@ fun ViewerScreen(
                                             )
                                             showFaceOverlay = false
                                             activeTargetedFaceScan = null
+                                            isManualAddBoxMode = false
                                             adjustingFaceBox = null
                                             adjustingExistingFaceId = null
                                             liveTextInitialWordIdx = initialIdx
@@ -806,11 +809,14 @@ fun ViewerScreen(
                     previewLockedBox = activeTargetedFaceScan?.box,
                     activePersonIds = viewModel.activePersonIds,
                     activeFaceId = activeTargetedFaceScan?.existingFaceId,
+                    isAddBoxMode = isManualAddBoxMode,
                     adjustingBox = adjustingFaceBox,
                     onAdjustingBoxChanged = { updated -> adjustingFaceBox = updated },
                     onConfirmAdjustedBox = { confirmedBox ->
                         val targetItem = currentItem
                         val linkedFaceId = adjustingExistingFaceId
+                        val allowManualOverride = isManualAddBoxMode
+                        isManualAddBoxMode = false
                         adjustingFaceBox = null
                         adjustingExistingFaceId = null
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -820,15 +826,17 @@ fun ViewerScreen(
                                 val result = appContainer.smartRecognitionManager.rescanFaceOrPetRegion(
                                     item = targetItem,
                                     existingFaceId = linkedFaceId,
-                                    explicitBox = confirmedBox
+                                    explicitBox = confirmedBox,
+                                    allowManualBoxLink = allowManualOverride
                                 )
                                 if (latestVisibleItem.id == targetItem.id) {
-                                    if (result != null && (result.foundByDetector || linkedFaceId != null)) {
+                                    if (result != null && result.canLink) {
                                         activeTargetedFaceScan = result
                                     } else {
+                                        isManualAddBoxMode = allowManualOverride
                                         adjustingFaceBox = confirmedBox
                                         adjustingExistingFaceId = linkedFaceId
-                                        viewModel.showMessage("No face or pet detected in that box — adjust onto a face or pet")
+                                        viewModel.showMessage("Nothing detected in that box — adjust onto a face or use + Add")
                                     }
                                 }
                             } finally {
@@ -837,6 +845,7 @@ fun ViewerScreen(
                         }
                     },
                     onCancelAdjustBox = {
+                        isManualAddBoxMode = false
                         adjustingFaceBox = null
                         adjustingExistingFaceId = null
                     },
@@ -844,7 +853,8 @@ fun ViewerScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         activeTargetedFaceScan = null
                         adjustingExistingFaceId = null
-                        adjustingFaceBox = PersonMemoryEngine.FaceBox(0.38f, 0.34f, 0.62f, 0.56f)
+                        adjustingFaceBox = null
+                        isManualAddBoxMode = true
                     },
                     hasMotionPhoto = currentMotionInfo != null,
                     onPlayMotionPhoto = { isPlayingMotionPhoto = true },
@@ -898,13 +908,14 @@ fun ViewerScreen(
                                 val result = appContainer.smartRecognitionManager.rescanFaceOrPetRegion(
                                     item = targetItem,
                                     tapNormX = normX,
-                                    tapNormY = normY
+                                    tapNormY = normY,
+                                    allowManualBoxLink = false
                                 )
                                 if (latestVisibleItem.id == targetItem.id) {
                                     if (result != null && result.foundByDetector) {
                                         activeTargetedFaceScan = result
                                     } else if (result != null) {
-                                        viewModel.showMessage("No face or pet detected there — tap directly on a face or use + Add")
+                                        viewModel.showMessage("Nothing detected here — tap directly on a face or use + Add")
                                     } else {
                                         viewModel.showMessage("Could not decode photo for face scan")
                                     }
@@ -917,6 +928,7 @@ fun ViewerScreen(
                     onDismiss = {
                         showFaceOverlay = false
                         activeTargetedFaceScan = null
+                        isManualAddBoxMode = false
                         adjustingFaceBox = null
                         adjustingExistingFaceId = null
                     }
@@ -1559,6 +1571,7 @@ fun ViewerScreen(
                 }
             },
             onAdjustBox = {
+                isManualAddBoxMode = scanResult.isManualBoxSelection
                 adjustingFaceBox = scanResult.box
                 adjustingExistingFaceId = scanResult.existingFaceId
                 activeTargetedFaceScan = null

@@ -432,6 +432,28 @@ class MotionPolishTest {
         assertEquals(initial.centerX, scaledUp.centerX, 0.001f)
         assertEquals(initial.centerY, scaledUp.centerY, 0.001f)
         assertEquals(0.25f, scaledUp.width, 0.001f)
+
+        // "+ Add" click-to-place square centers cleanly on tap and returns null outside imageRect
+        val tappedBox = FaceOverlayGeometry.createBoxCenteredAtTap(Offset(500f, 700f), imageRect)
+        assertNotNull(tappedBox)
+        assertEquals(0.50f, tappedBox?.centerX ?: -1f, 0.001f)
+        assertEquals(0.50f, tappedBox?.centerY ?: -1f, 0.001f)
+        assertNull(FaceOverlayGeometry.createBoxCenteredAtTap(Offset(500f, 50f), imageRect))
+
+        // "+ Add" drag-to-draw square maps both forward and reversed corner drags cleanly
+        val drawnForward = FaceOverlayGeometry.createBoxFromDragPoints(Offset(200f, 400f), Offset(450f, 650f), imageRect)
+        val drawnReverse = FaceOverlayGeometry.createBoxFromDragPoints(Offset(450f, 650f), Offset(200f, 400f), imageRect)
+        assertNotNull(drawnForward)
+        assertEquals(0.20f, drawnForward?.left ?: -1f, 0.001f)
+        assertEquals(0.45f, drawnForward?.right ?: -1f, 0.001f)
+        assertEquals(0.20f, drawnForward?.top ?: -1f, 0.001f)
+        assertEquals(0.45f, drawnForward?.bottom ?: -1f, 0.001f)
+        assertEquals(drawnForward, drawnReverse)
+
+        // Point-on-box hit check distinguishes box interior/handles vs outside photo area
+        assertTrue(FaceOverlayGeometry.isPointOnBoxOrHandles(screenRect.center, screenRect, 30f))
+        assertTrue(FaceOverlayGeometry.isPointOnBoxOrHandles(Offset(screenRect.left - 18f, screenRect.top - 18f), screenRect, 30f))
+        assertFalse(FaceOverlayGeometry.isPointOnBoxOrHandles(Offset(900f, 1100f), screenRect, 30f))
     }
 
     @Test

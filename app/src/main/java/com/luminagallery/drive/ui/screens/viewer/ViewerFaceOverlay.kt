@@ -12,8 +12,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -86,6 +89,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -308,6 +312,67 @@ internal object FaceOverlayGeometry {
         val nt = (box.centerY - nh * 0.5f).coerceIn(0f, (1f - nh).coerceAtLeast(0f))
         return PersonMemoryEngine.FaceBox(nl, nt, (nl + nw).coerceAtMost(1f), (nt + nh).coerceAtMost(1f))
     }
+
+    /** Returns true if [point] touches the interior or any corner handle of [boxRect]. */
+    fun isPointOnBoxOrHandles(
+        point: Offset,
+        boxRect: Rect,
+        handleRadiusPx: Float
+    ): Boolean {
+        val pad = handleRadiusPx.coerceAtLeast(14f)
+        return point.x >= (boxRect.left - pad) &&
+            point.x <= (boxRect.right + pad) &&
+            point.y >= (boxRect.top - pad) &&
+            point.y <= (boxRect.bottom + pad)
+    }
+
+    /**
+     * Places a visually square normalized `[0..1]` box centered at a screen click [tapScreen]
+     * inside [imageRect] (used when the user clicks after tapping `+ Add`).
+     */
+    fun createBoxCenteredAtTap(
+        tapScreen: Offset,
+        imageRect: Rect,
+        defaultRelShortSide: Float = 0.16f
+    ): PersonMemoryEngine.FaceBox? {
+        val norm = mapScreenTapToNormalized(tapScreen, imageRect) ?: return null
+        val shortPx = minOf(imageRect.width, imageRect.height)
+        val sidePx = shortPx * defaultRelShortSide
+        val w = (sidePx / imageRect.width).coerceIn(0.06f, 0.42f)
+        val h = (sidePx / imageRect.height).coerceIn(0.06f, 0.42f)
+        val l = (norm.x - w * 0.5f).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+        val t = (norm.y - h * 0.5f).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+        return PersonMemoryEngine.FaceBox(l, t, (l + w).coerceAtMost(1f), (t + h).coerceAtMost(1f))
+    }
+
+    /**
+     * Converts a corner-to-corner screen drag `[startScreen -> endScreen]` inside [imageRect] into
+     * a clamped normalized `[0..1]` square/rectangle (used when drawing a box in `+ Add` mode).
+     */
+    fun createBoxFromDragPoints(
+        startScreen: Offset,
+        endScreen: Offset,
+        imageRect: Rect,
+        minSpan: Float = 0.045f,
+        maxSpan: Float = 0.88f
+    ): PersonMemoryEngine.FaceBox? {
+        if (imageRect.width <= 1f || imageRect.height <= 1f) return null
+        val sx = ((startScreen.x - imageRect.left) / imageRect.width).coerceIn(0f, 1f)
+        val sy = ((startScreen.y - imageRect.top) / imageRect.height).coerceIn(0f, 1f)
+        val ex = ((endScreen.x - imageRect.left) / imageRect.width).coerceIn(0f, 1f)
+        val ey = ((endScreen.y - imageRect.top) / imageRect.height).coerceIn(0f, 1f)
+        val rawL = minOf(sx, ex)
+        val rawR = maxOf(sx, ex)
+        val rawT = minOf(sy, ey)
+        val rawB = maxOf(sy, ey)
+        val w = (rawR - rawL).coerceIn(minSpan, maxSpan)
+        val h = (rawB - rawT).coerceIn(minSpan, maxSpan)
+        val cx = (rawL + rawR) * 0.5f
+        val cy = (rawT + rawB) * 0.5f
+        val l = (cx - w * 0.5f).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+        val t = (cy - h * 0.5f).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+        return PersonMemoryEngine.FaceBox(l, t, (l + w).coerceAtMost(1f), (t + h).coerceAtMost(1f))
+    }
 }
 
 internal fun buildOverlayFaceItems(
@@ -352,6 +417,7 @@ internal fun ViewerFaceHighlightOverlay(
     previewLockedBox: PersonMemoryEngine.FaceBox? = null,
     activePersonIds: Set<String> = emptySet(),
     activeFaceId: String? = null,
+    isAddBoxMode: Boolean = false,
     adjustingBox: PersonMemoryEngine.FaceBox? = null,
     onAdjustingBoxChanged: (PersonMemoryEngine.FaceBox) -> Unit = {},
     onConfirmAdjustedBox: (PersonMemoryEngine.FaceBox) -> Unit = {},
@@ -366,8 +432,9 @@ internal fun ViewerFaceHighlightOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isBoxEditorActive = isAddBoxMode || adjustingBox != null
     BackHandler(enabled = true) {
-        if (adjustingBox != null) onCancelAdjustBox() else onDismiss()
+        if (isBoxEditorActive) onCancelAdjustBox() else onDismiss()
     }
 
     val density = LocalDensity.current
@@ -410,40 +477,101 @@ internal fun ViewerFaceHighlightOverlay(
         }
     }
 
-    var activeAdjustHandle by remember { mutableStateOf(FaceOverlayGeometry.BoxDragHandle.MOVE) }
     var latestAdjustBoxRef by remember { mutableStateOf(adjustingBox) }
     latestAdjustBoxRef = adjustingBox
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = if (adjustingBox != null) 0.34f else 0.26f))
+            .background(Color.Black.copy(alpha = if (isBoxEditorActive) 0.34f else 0.26f))
             .then(
-                if (adjustingBox != null) {
-                    Modifier.pointerInput(imageRect) {
-                        detectDragGestures(
-                            onDragStart = { startPos ->
-                                val box = latestAdjustBoxRef ?: return@detectDragGestures
-                                val screenRect = FaceOverlayGeometry.mapNormalizedBoxToScreen(box, imageRect)
-                                activeAdjustHandle = FaceOverlayGeometry.hitTestAdjustHandle(
-                                    point = startPos,
-                                    boxRect = screenRect,
+                if (isBoxEditorActive) {
+                    Modifier.pointerInput(imageRect, isAddBoxMode) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            val downPos = down.position
+                            val existingBox = latestAdjustBoxRef
+                            val existingScreenRect = existingBox?.let {
+                                FaceOverlayGeometry.mapNormalizedBoxToScreen(it, imageRect)
+                            }
+                            val touchingExisting = existingScreenRect != null &&
+                                FaceOverlayGeometry.isPointOnBoxOrHandles(downPos, existingScreenRect, handleRadiusPx)
+                            val drawingFresh = existingBox == null || (isAddBoxMode && !touchingExisting)
+                            val dragHandle = if (!drawingFresh && existingScreenRect != null) {
+                                FaceOverlayGeometry.hitTestAdjustHandle(
+                                    point = downPos,
+                                    boxRect = existingScreenRect,
                                     handleRadiusPx = handleRadiusPx
                                 )
-                            },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                val box = latestAdjustBoxRef ?: return@detectDragGestures
-                                val updated = FaceOverlayGeometry.applyBoxDragDelta(
-                                    box = box,
-                                    handle = activeAdjustHandle,
-                                    deltaScreen = dragAmount,
-                                    imageRect = imageRect
-                                )
-                                latestAdjustBoxRef = updated
-                                onAdjustingBoxChanged(updated)
+                            } else {
+                                FaceOverlayGeometry.BoxDragHandle.MOVE
                             }
-                        )
+
+                            var dragged = false
+                            val slopChange = awaitTouchSlopOrCancellation(down.id) { change, overSlop ->
+                                change.consume()
+                                dragged = true
+                                if (drawingFresh) {
+                                    val drawn = FaceOverlayGeometry.createBoxFromDragPoints(
+                                        startScreen = downPos,
+                                        endScreen = change.position,
+                                        imageRect = imageRect
+                                    )
+                                    if (drawn != null) {
+                                        latestAdjustBoxRef = drawn
+                                        onAdjustingBoxChanged(drawn)
+                                    }
+                                } else {
+                                    val cur = latestAdjustBoxRef
+                                    if (cur != null) {
+                                        val updated = FaceOverlayGeometry.applyBoxDragDelta(
+                                            box = cur,
+                                            handle = dragHandle,
+                                            deltaScreen = overSlop,
+                                            imageRect = imageRect
+                                        )
+                                        latestAdjustBoxRef = updated
+                                        onAdjustingBoxChanged(updated)
+                                    }
+                                }
+                            }
+                            if (slopChange != null) {
+                                drag(slopChange.id) { change ->
+                                    val delta = change.positionChange()
+                                    change.consume()
+                                    if (drawingFresh) {
+                                        val drawn = FaceOverlayGeometry.createBoxFromDragPoints(
+                                            startScreen = downPos,
+                                            endScreen = change.position,
+                                            imageRect = imageRect
+                                        )
+                                        if (drawn != null) {
+                                            latestAdjustBoxRef = drawn
+                                            onAdjustingBoxChanged(drawn)
+                                        }
+                                    } else {
+                                        val cur = latestAdjustBoxRef
+                                        if (cur != null) {
+                                            val updated = FaceOverlayGeometry.applyBoxDragDelta(
+                                                box = cur,
+                                                handle = dragHandle,
+                                                deltaScreen = delta,
+                                                imageRect = imageRect
+                                            )
+                                            latestAdjustBoxRef = updated
+                                            onAdjustingBoxChanged(updated)
+                                        }
+                                    }
+                                }
+                            } else if (!dragged && isAddBoxMode) {
+                                // Click/tap in "+ Add" mode -> place a crisp square right where user tapped!
+                                val tappedBox = FaceOverlayGeometry.createBoxCenteredAtTap(downPos, imageRect)
+                                if (tappedBox != null) {
+                                    latestAdjustBoxRef = tappedBox
+                                    onAdjustingBoxChanged(tappedBox)
+                                }
+                            }
+                        }
                     }
                 } else {
                     Modifier.pointerInput(localizedFaces, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm) {
@@ -665,8 +793,8 @@ internal fun ViewerFaceHighlightOverlay(
             }
         }
 
-        // 2. Floating Frosted Name Pills anchored cleanly to each detected face / pet (hidden while adjusting box)
-        if (adjustingBox == null) for (item in orderedLocalizedFaces) {
+        // 2. Floating Frosted Name Pills anchored cleanly to each detected face / pet (hidden while drawing/adjusting box)
+        if (!isBoxEditorActive) for (item in orderedLocalizedFaces) {
             val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
             if (r.width < 4f || r.height < 4f) continue
             val isScanningThis = scanningFaceId == item.faceId
@@ -807,6 +935,8 @@ internal fun ViewerFaceHighlightOverlay(
                         )
                     }
                     val countLabel = when {
+                        isAddBoxMode && adjustingBox == null -> "Tap or draw a square"
+                        isAddBoxMode && adjustingBox != null -> "Adjust square · Tap Link"
                         adjustingBox != null -> "Drag box over face"
                         isRescanningPhoto -> "Rescanning photo…"
                         scanningTapNorm != null -> "Scanning face…"
@@ -824,7 +954,7 @@ internal fun ViewerFaceHighlightOverlay(
                 }
             }
 
-            if (adjustingBox == null) {
+            if (!isBoxEditorActive) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -961,92 +1091,128 @@ internal fun ViewerFaceHighlightOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (adjustingBox != null) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xD916181D),
-                        modifier = Modifier
-                            .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
-                            .clip(RoundedCornerShape(50))
-                            .clickable { onCancelAdjustBox() }
+            if (isBoxEditorActive) {
+                if (adjustingBox == null) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Cancel",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
-                        )
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xD916181D),
-                        modifier = Modifier
-                            .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
-                            .clip(RoundedCornerShape(50))
-                            .clickable {
-                                onAdjustingBoxChanged(FaceOverlayGeometry.scaleBoxCentered(adjustingBox, 0.82f))
-                            }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Remove,
-                            contentDescription = "Smaller box",
-                            tint = Color.White,
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xD916181D),
                             modifier = Modifier
-                                .padding(horizontal = 11.dp, vertical = 8.dp)
-                                .size(18.dp)
-                        )
+                                .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onCancelAdjustBox() }
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xBF121418),
+                            modifier = Modifier.border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+                        ) {
+                            Text(
+                                text = "Tap anywhere or drag to draw a square",
+                                color = Color.White.copy(alpha = 0.90f),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                            )
+                        }
                     }
-
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xD916181D),
-                        modifier = Modifier
-                            .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
-                            .clip(RoundedCornerShape(50))
-                            .clickable {
-                                onAdjustingBoxChanged(FaceOverlayGeometry.scaleBoxCentered(adjustingBox, 1.22f))
-                            }
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "Larger box",
-                            tint = Color.White,
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xD916181D),
                             modifier = Modifier
-                                .padding(horizontal = 11.dp, vertical = 8.dp)
-                                .size(18.dp)
-                        )
-                    }
+                                .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onCancelAdjustBox() }
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                            )
+                        }
 
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = cyanHighlight,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .clickable { onConfirmAdjustedBox(adjustingBox) }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xD916181D),
+                            modifier = Modifier
+                                .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    onAdjustingBoxChanged(FaceOverlayGeometry.scaleBoxCentered(adjustingBox, 0.82f))
+                                }
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = Color(0xFF0A141A),
-                                modifier = Modifier.size(16.dp)
+                                imageVector = Icons.Rounded.Remove,
+                                contentDescription = "Smaller box",
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .padding(horizontal = 11.dp, vertical = 8.dp)
+                                    .size(18.dp)
                             )
-                            Text(
-                                text = "Scan & Link",
-                                color = Color(0xFF0A141A),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xD916181D),
+                            modifier = Modifier
+                                .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    onAdjustingBoxChanged(FaceOverlayGeometry.scaleBoxCentered(adjustingBox, 1.22f))
+                                }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Larger box",
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .padding(horizontal = 11.dp, vertical = 8.dp)
+                                    .size(18.dp)
                             )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = cyanHighlight,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onConfirmAdjustedBox(adjustingBox) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = Color(0xFF0A141A),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (isAddBoxMode) "Link" else "Scan & Link",
+                                    color = Color(0xFF0A141A),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -1152,7 +1318,7 @@ internal fun FaceRescanLinkBottomSheet(
             )
     }
 
-    val canLink = scanResult.foundByDetector || scanResult.existingFaceId != null
+    val canLink = scanResult.canLink
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1264,6 +1430,8 @@ internal fun FaceRescanLinkBottomSheet(
                                     "Unnamed person"
                                 }
                             }
+                        } else if (scanResult.isManualBoxSelection && !scanResult.foundByDetector) {
+                            "Link selected square"
                         } else if (scanResult.isPet) {
                             "Link detected pet"
                         } else {

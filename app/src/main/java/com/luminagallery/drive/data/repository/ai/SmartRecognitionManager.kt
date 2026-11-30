@@ -174,10 +174,12 @@ data class TargetedFaceScanResult(
     val qualityScore: Float,
     val ageBand: FaceClusteringEngine.FaceAgeBand,
     val foundByDetector: Boolean,
+    val isManualBoxSelection: Boolean = false,
     val rankedMatches: List<InteractiveFaceCandidateMatch>,
     val statusLabel: String
 ) {
     val isPet: Boolean get() = entityKind != PersonClusterEntity.KIND_HUMAN
+    val canLink: Boolean get() = foundByDetector || existingFaceId != null || isManualBoxSelection
 }
 
 @Serializable
@@ -5591,13 +5593,22 @@ class SmartRecognitionManager(
         existingFaceId: String? = null,
         tapNormX: Float? = null,
         tapNormY: Float? = null,
-        explicitBox: PersonMemoryEngine.FaceBox? = null
+        explicitBox: PersonMemoryEngine.FaceBox? = null,
+        allowManualBoxLink: Boolean = false
     ): TargetedFaceScanResult? = withContext(Dispatchers.IO) {
         if (item.isRaw || item.isVideo) return@withContext null
         interactiveScanMutex.lock()
         try {
             val existingFace = existingFaceId?.let { smartDao.getFaceById(it) }
             val existingPerson = existingFace?.personId?.let { smartDao.getPersonById(it) }
+            val existingActivePhotoFaces = smartDao.getFacesForPhotos(listOf(item.id))
+                .filter { !it.isExcludedByUser && it.faceId != existingFaceId }
+            val existingActiveHumanBoxes = existingActivePhotoFaces
+                .filterNot { isPetFaceId(it.faceId) }
+                .map { PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom) }
+            val existingActivePetBoxes = existingActivePhotoFaces
+                .filter { isPetFaceId(it.faceId) }
+                .map { PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom) }
             val bitmap = decodeInteractiveHiResBitmap(item)
                 ?: decodeScanBitmap(item)
                 ?: return@withContext null
@@ -5788,11 +5799,12 @@ class SmartRecognitionManager(
                             )
                         }
                         // Also run MediaPipe BlazeFace Full-Range on the upscaled ROI so full-body,
-                        // cosplay, sunglasses, or shadowed faces lock immediately on the first tap!
+                        // cosplay, sunglasses, or shadowed faces lock immediately on the first tap
+                        // (minScore = 0.62f suppresses brick/wall/shadow false triggers!).
                         rawWorkCandidates.addAll(
                             blazeFaceDetector.detectCandidates(
                                 bitmap = work,
-                                minScore = 0.56f,
+                                minScore = 0.62f,
                                 sourceTileScale = scaleFactor
                             )
                         )
@@ -5872,29 +5884,65 @@ class SmartRecognitionManager(
                     }
                 }
 
+                fun isCandidateStructurallyHuman(cand: FaceEmbeddingEngine.DetectedFaceCandidate): Boolean {
+                    if (cand.width < 26f || cand.height < 26f) return false
+                    // Weak BlazeFace-only shadows on walls/bricks must clear >= 0.68 neural confidence
+                    val isBlazeOnly = !cand.hasClassification && cand.neuralConfidence != null
+                    if (isBlazeOnly && (cand.neuralConfidence ?: 0f) < 0.68f) return false
+                    val isLargeRoll = kotlin.math.abs(cand.eulerZ) > 42f
+                    val frontalOk = FaceClusteringEngine.isHumanFaceGeometryValid(
+                        bboxLeft = cand.left,
+                        bboxTop = cand.top,
+                        bboxRight = cand.right,
+                        bboxBottom = cand.bottom,
+                        imageWidthPx = imgWf,
+                        eulerY = cand.eulerY,
+                        eulerX = cand.eulerX,
+                        eyeA = cand.leftEye,
+                        eyeB = cand.rightEye,
+                        nose = cand.nose,
+                        mouth = cand.primaryMouthPoint,
+                        hasClassification = cand.hasClassification || (cand.neuralConfidence ?: 0f) >= 0.72f,
+                        minFacePx = 28f,
+                        isGroupPhoto = true,
+                        allowPartialForegroundLandmarks = true,
+                        allowLargeRoll = isLargeRoll
+                    )
+                    if (frontalOk) return true
+                    return FaceClusteringEngine.isSideProfileRecoveryValid(
+                        bboxLeft = cand.left,
+                        bboxTop = cand.top,
+                        bboxRight = cand.right,
+                        bboxBottom = cand.bottom,
+                        imageWidthPx = imgWf,
+                        eulerY = cand.eulerY,
+                        eulerX = cand.eulerX,
+                        eyeA = cand.leftEye,
+                        eyeB = cand.rightEye,
+                        nose = cand.nose,
+                        mouth = cand.primaryMouthPoint,
+                        minFacePx = 32f
+                    )
+                }
+
                 fun pickClosestToTarget(
                     list: List<FaceEmbeddingEngine.DetectedFaceCandidate>
                 ): FaceEmbeddingEngine.DetectedFaceCandidate? {
                     return list
-                        .filter { it.width >= 20f && it.height >= 20f }
+                        .filter { isCandidateStructurallyHuman(it) }
                         .filter { cand ->
                             val box = cand.toNormalizedBox(imgWf, imgHf)
-                            val expanded = PersonMemoryEngine.FaceBox(
-                                left = (box.left - box.width * 0.30f).coerceIn(0f, 1f),
-                                top = (box.top - box.height * 0.30f).coerceIn(0f, 1f),
-                                right = (box.right + box.width * 0.30f).coerceIn(0f, 1f),
-                                bottom = (box.bottom + box.height * 0.30f).coerceIn(0f, 1f)
-                            )
                             if (targetBox != null) {
-                                PersonMemoryEngine.computeIoU(box, targetBox) >= 0.12f ||
-                                    PersonMemoryEngine.containsPoint(expanded, centerNormX, centerNormY) ||
-                                    PersonMemoryEngine.containsPoint(targetBox, box.centerX, box.centerY)
+                                PersonMemoryEngine.computeIoU(box, targetBox) >= 0.14f ||
+                                    PersonMemoryEngine.containsPoint(targetBox, box.centerX, box.centerY) ||
+                                    PersonMemoryEngine.containsPoint(box, targetBox.centerX, targetBox.centerY)
                             } else {
-                                val dx = (cand.centerX - targetPxX) / imgWf
-                                val dy = (cand.centerY - targetPxY) / imgHf
-                                val maxDist = maxOf(0.16f, maxOf(box.width, box.height) * 1.15f).toDouble()
-                                PersonMemoryEngine.containsPoint(expanded, centerNormX, centerNormY) ||
-                                    kotlin.math.hypot(dx.toDouble(), dy.toDouble()) <= maxDist
+                                FaceClusteringEngine.doesDirectTapMatchUndetectedFace(
+                                    tapNormX = centerNormX,
+                                    tapNormY = centerNormY,
+                                    candidateBox = box,
+                                    existingPhotoFaceBoxes = existingActiveHumanBoxes
+                                )
                             }
                         }
                         .minByOrNull { cand ->
@@ -5970,14 +6018,85 @@ class SmartRecognitionManager(
                     }
                 }
 
-                if (bestHumanCand != null) {
-                    val detectedBox = bestHumanCand.toNormalizedBox(imgWf, imgHf)
+                // Gate 2 non-human crop verification on newly tapped regions so tapping a textured
+                // brick wall, poster, painting, lamp, or plush NEVER false-triggers "Link detected face"!
+                val verifiedHumanCand = bestHumanCand?.takeIf { cand ->
+                    if (existingFace != null) return@takeIf true
+                    val verifyBmp = faceEngine.extractUprightFaceCrop(
+                        source = bitmap,
+                        candidate = cand,
+                        paddingFactor = 1.14f
+                    ) ?: return@takeIf false
+                    try {
+                        val labelBmp = if (hasExtremeColorCast(verifyBmp)) {
+                            runCatching {
+                                verifyBmp.copy(Bitmap.Config.ARGB_8888, true)?.also {
+                                    applyChannelBalancedMonochromeInPlace(it)
+                                }
+                            }.getOrNull()
+                        } else null
+                        val cropMlLabels = try {
+                            runCatching {
+                                Tasks.await(
+                                    cropVerifierLabeler.process(InputImage.fromBitmap(labelBmp ?: verifyBmp, 0)),
+                                    ML_TIMEOUT_SEC,
+                                    TimeUnit.SECONDS
+                                ).map { it.text to it.confidence }
+                            }.getOrDefault(emptyList())
+                        } finally {
+                            labelBmp?.recycle()
+                        }
+                        val cropProbs = objectEngine.classifyProbabilities(verifyBmp)
+                        val cropImageNetLabels = cropProbs?.let {
+                            objectEngine.topLabels(it, topK = 5, minConfidence = 0.16f)
+                        }.orEmpty()
+                        val cropAnimal = cropProbs?.let { AnimalTaxonomy.analyze(it) }
+                        val mlKitHumanConf = cropMlLabels
+                            .asSequence()
+                            .filter { (label, _) -> label.trim().lowercase(Locale.US) in MLKIT_STRONG_HUMAN_PORTRAIT_LABELS }
+                            .maxOfOrNull { it.second } ?: 0f
+                        val neuralConf = cand.neuralConfidence ?: 0f
+                        if (cropAnimal != null && AnimalTaxonomy.isNonHumanFace(
+                                crop = cropAnimal,
+                                wholePhoto = null,
+                                mlKitHumanConfidence = mlKitHumanConf,
+                                hasMlKitCropLabels = cropMlLabels.isNotEmpty(),
+                                isConfirmedHumanGroupScene = false,
+                                neuralFaceConfidence = neuralConf
+                            )
+                        ) {
+                            return@takeIf false
+                        }
+                        if (SmartObjectVocabulary.isNonHumanFaceCrop(
+                                cropMlKitLabels = cropMlLabels,
+                                cropImageNetLabels = cropImageNetLabels,
+                                wholePhotoMlKitLabels = emptyList(),
+                                isConfirmedHumanGroupScene = false,
+                                neuralFaceConfidence = neuralConf
+                            )
+                        ) {
+                            return@takeIf false
+                        }
+                        // If neither ML Kit nor ImageNet saw any human/portrait cue on a BlazeFace-only
+                        // shadow (e.g., blank wall), require strong neural confidence >= 0.74f
+                        val isBlazeOnly = !cand.hasClassification && cand.neuralConfidence != null
+                        if (isBlazeOnly && mlKitHumanConf < 0.45f && neuralConf < 0.74f) {
+                            return@takeIf false
+                        }
+                        true
+                    } finally {
+                        verifyBmp.recycle()
+                    }
+                }
+
+                if (verifiedHumanCand != null) {
+                    val detectedBox = verifiedHumanCand.toNormalizedBox(imgWf, imgHf)
                     val embedding = faceEngine.computeEmbedding(
                         source = bitmap,
-                        candidate = bestHumanCand,
+                        candidate = verifiedHumanCand,
                         enhancedMultiScaleTta = true
                     )
-                    val avatarBmp = faceEngine.extractAvatarPortraitCrop(bitmap, bestHumanCand)
+                    val avatarBmp = faceEngine.extractAvatarPortraitCrop(bitmap, verifiedHumanCand)
                     val cropPath = if (avatarBmp != null) {
                         try {
                             faceEngine.saveAvatarBitmap(avatarBmp, "${item.id}_tap_${UUID.randomUUID().toString().take(8)}")
@@ -5985,16 +6104,16 @@ class SmartRecognitionManager(
                             avatarBmp.recycle()
                         }
                     } else null
-                    val tapVisualQuality = computeFaceNativeVisualQuality(bitmap, bestHumanCand)
+                    val tapVisualQuality = computeFaceNativeVisualQuality(bitmap, verifiedHumanCand)
                     val quality = FaceClusteringEngine.computeFaceQualityScore(
-                        faceWidthPx = bestHumanCand.width,
-                        faceHeightPx = bestHumanCand.height,
+                        faceWidthPx = verifiedHumanCand.width,
+                        faceHeightPx = verifiedHumanCand.height,
                         imageWidthPx = imgWf,
-                        eulerY = bestHumanCand.eulerY,
-                        eulerX = bestHumanCand.eulerX,
-                        leftEyeOpen = bestHumanCand.leftEyeOpenProb,
-                        rightEyeOpen = bestHumanCand.rightEyeOpenProb,
-                        smilingProb = bestHumanCand.smilingProb,
+                        eulerY = verifiedHumanCand.eulerY,
+                        eulerX = verifiedHumanCand.eulerX,
+                        leftEyeOpen = verifiedHumanCand.leftEyeOpenProb,
+                        rightEyeOpen = verifiedHumanCand.rightEyeOpenProb,
+                        smilingProb = verifiedHumanCand.smilingProb,
                         sharpnessScore = tapVisualQuality.sharpness
                     )
                     val ranked = buildRankedMatches(embedding, PersonClusterEntity.KIND_HUMAN)
@@ -6008,6 +6127,7 @@ class SmartRecognitionManager(
                         qualityScore = quality,
                         ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
                         foundByDetector = true,
+                        isManualBoxSelection = false,
                         rankedMatches = ranked,
                         statusLabel = if (existingFace != null) {
                             "Face rescanned in HD · Choose who this is"
@@ -6017,26 +6137,45 @@ class SmartRecognitionManager(
                     )
                 }
 
-                // 2. Targeted Pet Detection inside the medium ROI (dogs, cats, bunnies, hamsters, pet parrots)
-                val petHalfW = if (targetBox != null) (targetBox.width * 0.9f).coerceIn(0.12f, 0.45f) else 0.20f
-                val petHalfH = if (targetBox != null) (targetBox.height * 0.9f).coerceIn(0.12f, 0.45f) else 0.20f
+                // 2. Targeted Pet Detection tightly around the tap/box (dogs, cats, bunnies, hamsters, pet parrots)
+                val petHalfW = if (targetBox != null) (targetBox.width * 0.72f).coerceIn(0.10f, 0.45f) else 0.11f
+                val petHalfH = if (targetBox != null) (targetBox.height * 0.72f).coerceIn(0.10f, 0.45f) else 0.11f
                 val petL = ((centerNormX - petHalfW) * imgWf).toInt().coerceIn(0, (imgW - 48).coerceAtLeast(0))
                 val petT = ((centerNormY - petHalfH) * imgHf).toInt().coerceIn(0, (imgH - 48).coerceAtLeast(0))
                 val petR = ((centerNormX + petHalfW) * imgWf).toInt().coerceIn(petL + 48, imgW)
                 val petB = ((centerNormY + petHalfH) * imgHf).toInt().coerceIn(petT + 48, imgH)
-                val petRoiBitmap = runCatching {
-                    Bitmap.createBitmap(bitmap, petL, petT, (petR - petL).coerceAtLeast(48), (petB - petT).coerceAtLeast(48))
-                }.getOrNull()
+                val petCandidateBox = targetBox ?: PersonMemoryEngine.FaceBox(
+                    left = (petL.toFloat() / imgWf).coerceIn(0f, 1f),
+                    top = (petT.toFloat() / imgHf).coerceIn(0f, 1f),
+                    right = (petR.toFloat() / imgWf).coerceIn(0f, 1f),
+                    bottom = (petB.toFloat() / imgHf).coerceIn(0f, 1f)
+                )
+                val skipPetOverlappingExisting = targetBox == null && existingActivePetBoxes.any { existing ->
+                    PersonMemoryEngine.computeIoU(petCandidateBox, existing) >= 0.30f ||
+                        PersonMemoryEngine.containsPoint(existing, centerNormX, centerNormY)
+                }
+                val petRoiBitmap = if (!skipPetOverlappingExisting) {
+                    runCatching {
+                        Bitmap.createBitmap(bitmap, petL, petT, (petR - petL).coerceAtLeast(48), (petB - petT).coerceAtLeast(48))
+                    }.getOrNull()
+                } else null
 
                 if (petRoiBitmap != null) {
                     try {
                         val petProbs = objectEngine.classifyProbabilities(petRoiBitmap)
                         val petAnalysis = petProbs?.let { AnimalTaxonomy.analyze(it) }
+                        val petMlLabels = runCatching {
+                            Tasks.await(
+                                cropVerifierLabeler.process(InputImage.fromBitmap(petRoiBitmap, 0)),
+                                ML_TIMEOUT_SEC,
+                                TimeUnit.SECONDS
+                            ).map { it.text to it.confidence }
+                        }.getOrDefault(emptyList())
                         val detectedPet = if (petProbs != null && petAnalysis != null) {
                             PetRecognitionEngine.detectDomesticPet(
                                 probs = petProbs,
                                 analysis = petAnalysis,
-                                mlKitLabels = emptyList(),
+                                mlKitLabels = petMlLabels,
                                 isLocalizedCrop = true
                             )
                         } else null
@@ -6045,12 +6184,7 @@ class SmartRecognitionManager(
                             val resolvedSpecies = detectedPet?.species
                                 ?: PetRecognitionEngine.PetSpecies.entries.firstOrNull { it.entityKind == existingPerson?.entityKind }
                                 ?: PetRecognitionEngine.PetSpecies.DOG
-                            val petBox = targetBox ?: PersonMemoryEngine.FaceBox(
-                                left = (petL.toFloat() / imgWf).coerceIn(0f, 1f),
-                                top = (petT.toFloat() / imgHf).coerceIn(0f, 1f),
-                                right = (petR.toFloat() / imgWf).coerceIn(0f, 1f),
-                                bottom = (petB.toFloat() / imgHf).coerceIn(0f, 1f)
-                            )
+                            val petBox = petCandidateBox
                             val avatarSize = FaceEmbeddingEngine.AVATAR_SIZE_PX
                             val petAvatar = Bitmap.createScaledBitmap(petRoiBitmap, avatarSize, avatarSize, true)
                             val petCropPath: String?
@@ -6090,6 +6224,7 @@ class SmartRecognitionManager(
                                 qualityScore = (detectedPet?.confidence ?: existingFace?.qualityScore ?: 0.55f).coerceIn(0.35f, 1f),
                                 ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
                                 foundByDetector = detectedPet != null,
+                                isManualBoxSelection = false,
                                 rankedMatches = ranked,
                                 statusLabel = "${resolvedSpecies.displayLabel} scanned · Choose pet"
                             )
@@ -6099,8 +6234,44 @@ class SmartRecognitionManager(
                     }
                 }
 
-                // 3. No human face or domestic pet detected in this spot -> return a clean failure result
-                //    (never allow linking an empty undetected region to a person!).
+                // 3. Explicit "+ Add" manual square override: if the user explicitly clicked "+ Add"
+                //    and clicked/drew a square, allow linking it even when nothing was auto-detected!
+                if (allowManualBoxLink && explicitBox != null) {
+                    val manualAvatar = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
+                        source = bitmap,
+                        bboxLeft = explicitBox.left,
+                        bboxTop = explicitBox.top,
+                        bboxRight = explicitBox.right,
+                        bboxBottom = explicitBox.bottom
+                    )
+                    val manualCropPath = if (manualAvatar != null) {
+                        try {
+                            faceEngine.saveAvatarBitmap(
+                                manualAvatar,
+                                "${item.id}_manual_${UUID.randomUUID().toString().take(8)}"
+                            )
+                        } finally {
+                            manualAvatar.recycle()
+                        }
+                    } else null
+                    val fallbackKind = existingPerson?.entityKind ?: PersonClusterEntity.KIND_HUMAN
+                    return@withContext TargetedFaceScanResult(
+                        box = explicitBox,
+                        entityKind = fallbackKind,
+                        existingFaceId = existingFace?.faceId,
+                        currentPersonId = existingFace?.personId,
+                        embedding = null,
+                        cropPath = manualCropPath ?: existingFace?.cropPath,
+                        qualityScore = 0.20f,
+                        ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+                        foundByDetector = false,
+                        isManualBoxSelection = true,
+                        rankedMatches = buildRankedMatches(null, fallbackKind),
+                        statusLabel = "Manual square · Choose who to link"
+                    )
+                }
+
+                // 4. Direct tap with nothing detected -> clean failure result (never allow linking empty walls!)
                 val fallbackBox = targetBox ?: run {
                     val shortSide = minOf(imgWf, imgHf)
                     val boxW = ((shortSide * 0.105f) / imgWf).coerceIn(0.055f, 0.16f)
@@ -6128,11 +6299,12 @@ class SmartRecognitionManager(
                     qualityScore = existingFace?.qualityScore ?: 0f,
                     ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
                     foundByDetector = false,
+                    isManualBoxSelection = false,
                     rankedMatches = ranked,
                     statusLabel = if (existingFace != null) {
                         "Couldn't re-detect face in HD · Adjust box or remove"
                     } else {
-                        "No face or pet detected here"
+                        "Nothing detected here"
                     }
                 )
             } finally {
@@ -6154,8 +6326,9 @@ class SmartRecognitionManager(
         newName: String = "",
         newEntityKind: String = scanResult.entityKind
     ): String? = withContext(Dispatchers.IO) {
-        // Never allow linking an empty/undetected region to a person when auto-detect found nothing!
-        if (!scanResult.foundByDetector && scanResult.existingFaceId == null) {
+        // Never allow linking an empty/undetected direct tap; only explicit "+ Add" manual squares
+        // (isManualBoxSelection), AI detections (foundByDetector), or existing boxes may link!
+        if (!scanResult.canLink) {
             return@withContext null
         }
         val now = System.currentTimeMillis()
@@ -6216,7 +6389,8 @@ class SmartRecognitionManager(
             }
 
             val destId = destPerson.personId
-            val effectiveFaceId = existingFace?.faceId ?: "${item.id}_tap_${UUID.randomUUID().toString().take(8)}"
+            val idTag = if (scanResult.isManualBoxSelection && !scanResult.foundByDetector) "manual" else "tap"
+            val effectiveFaceId = existingFace?.faceId ?: "${item.id}_${idTag}_${UUID.randomUUID().toString().take(8)}"
             val savedFace = DetectedFaceEntity(
                 faceId = effectiveFaceId,
                 itemId = item.id,

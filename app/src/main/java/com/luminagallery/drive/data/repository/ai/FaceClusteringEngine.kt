@@ -1297,6 +1297,36 @@ object FaceClusteringEngine {
         }
     }
 
+    /**
+     * Strict hit check for direct tap-to-detect on an empty area of a photo (WITHOUT `+ Add`):
+     *  - The tap `(tapNormX, tapNormY)` MUST land directly inside [candidateBox] (plus a small
+     *    finger margin capped at 3.5% of photo dimensions) so tapping on a nearby wall never
+     *    grabs a face 15–40% away across the photo!
+     *  - Skips any candidate that already overlaps an existing detected face on that photo,
+     *    preventing an empty-space wall tap from hijacking a nearby already-highlighted person.
+     */
+    fun doesDirectTapMatchUndetectedFace(
+        tapNormX: Float,
+        tapNormY: Float,
+        candidateBox: PersonMemoryEngine.FaceBox,
+        existingPhotoFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+    ): Boolean {
+        if (!candidateBox.isValidBox) return false
+        val padX = (candidateBox.width * 0.22f).coerceIn(0.012f, 0.035f)
+        val padY = (candidateBox.height * 0.22f).coerceIn(0.012f, 0.035f)
+        val hitsTap = tapNormX >= (candidateBox.left - padX) &&
+            tapNormX <= (candidateBox.right + padX) &&
+            tapNormY >= (candidateBox.top - padY) &&
+            tapNormY <= (candidateBox.bottom + padY)
+        if (!hitsTap) return false
+
+        val overlapsAlreadyDetected = existingPhotoFaceBoxes.any { existing ->
+            PersonMemoryEngine.computeIoU(candidateBox, existing) >= 0.35f ||
+                PersonMemoryEngine.containsPoint(existing, candidateBox.centerX, candidateBox.centerY)
+        }
+        return !overlapsAlreadyDetected
+    }
+
     fun encodeEmbedding(vector: FloatArray): ByteArray {
         val buf = ByteBuffer.allocate(vector.size * 4).order(ByteOrder.LITTLE_ENDIAN)
         for (v in vector) buf.putFloat(v)
