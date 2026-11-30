@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,6 +69,7 @@ import com.luminagallery.drive.ui.components.AlbumSelectionActionBar
 import com.luminagallery.drive.ui.components.DraggableAlbumGrid
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
+import com.luminagallery.drive.ui.components.revealItemForReturnMorph
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,10 +79,23 @@ fun CollectionScreen(
     onNavigateHome: () -> Unit,
     onOpenAlbum: (folderId: String, folderName: String) -> Unit,
     onOpenSubCollection: (collectionId: String, collectionName: String) -> Unit,
-    onOpenBreadcrumbCollection: (collectionId: String, collectionName: String) -> Unit
+    onOpenBreadcrumbCollection: (collectionId: String, collectionName: String) -> Unit,
+    lastViewedAlbumId: String? = null,
+    onConsumedLastViewedAlbumId: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val gridState = rememberLazyGridState()
+    val returnMorphMarginPx = with(LocalDensity.current) { 12.dp.roundToPx() }
+
+    LaunchedEffect(lastViewedAlbumId, uiState.items) {
+        val targetAlbumId = lastViewedAlbumId ?: return@LaunchedEffect
+        val idx = uiState.items.indexOfFirst { it.itemId == targetAlbumId }
+        if (idx >= 0) {
+            gridState.revealItemForReturnMorph(idx, returnMorphMarginPx)
+            onConsumedLastViewedAlbumId()
+        }
+    }
 
     var showTopMenu by remember { mutableStateOf(false) }
     var showCreateSubColDialog by remember { mutableStateOf(false) }
@@ -308,6 +324,7 @@ fun CollectionScreen(
                         selectedIds = uiState.selectedIds,
                         columns = uiState.albumGridColumns,
                         showCloudBadges = uiState.showCloudBadges,
+                        gridState = gridState,
                         topDropZones = parentDropZones,
                         onDropOnTopZone = { dragged, zone ->
                             viewModel.moveItemIntoCollection(dragged, zone.targetParentId)

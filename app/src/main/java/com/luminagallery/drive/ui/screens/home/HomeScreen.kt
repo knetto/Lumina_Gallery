@@ -165,6 +165,8 @@ fun HomeScreen(
     viewModel: HomeViewModel,
     lastViewedItemId: String?,
     onConsumedLastViewedItemId: () -> Unit,
+    lastViewedAlbumId: String? = null,
+    onConsumedLastViewedAlbumId: () -> Unit = {},
     onOpenFolder: (folderId: String, folderName: String) -> Unit,
     onOpenCollection: (collectionId: String, collectionName: String) -> Unit,
     onOpenPictureViewer: (itemId: String) -> Unit,
@@ -275,16 +277,33 @@ fun HomeScreen(
     }
 
     val returnMorphMarginPx = with(LocalDensity.current) { 12.dp.roundToPx() }
-    LaunchedEffect(lastViewedItemId, uiState.timelineEntries) {
+    LaunchedEffect(lastViewedItemId, uiState.timelineEntries, uiState.hasPartialMediaPermission, uiState.selectedTab) {
         val targetId = lastViewedItemId ?: return@LaunchedEffect
+        if (uiState.selectedTab != MainTab.PICTURES) return@LaunchedEffect
         val idx = uiState.timelineEntries.indexOfFirst {
             it is PicturesTimelineEntry.PhotoTile && it.item.id == targetId
         }
         if (idx >= 0) {
+            val headerOffset = if (uiState.hasPartialMediaPermission) 1 else 0
             // Content-aware return: keep the grid exactly where it was unless the photo you ended
             // on is clipped / off-screen, then reveal it so the close morph lands on its tile.
-            picturesGridState.revealItemForReturnMorph(idx, returnMorphMarginPx)
+            picturesGridState.revealItemForReturnMorph(idx + headerOffset, returnMorphMarginPx)
             onConsumedLastViewedItemId()
+        }
+    }
+
+    LaunchedEffect(lastViewedAlbumId, uiState.unifiedAlbumGridItems, uiState.selectedTab) {
+        val targetAlbumId = lastViewedAlbumId ?: return@LaunchedEffect
+        if (uiState.selectedTab != MainTab.ALBUMS) return@LaunchedEffect
+        val idx = uiState.unifiedAlbumGridItems.indexOfFirst { it.itemId == targetAlbumId }
+        if (idx >= 0) {
+            val hasAlbumHeader = !uiState.hasLocalMediaPermission ||
+                uiState.hasPartialMediaPermission ||
+                uiState.albumsFilter != AlbumsTabFilter.ALL ||
+                uiState.albumSortMode != AlbumSortMode.CUSTOM
+            val headerOffset = if (hasAlbumHeader) 1 else 0
+            albumsGridState.revealItemForReturnMorph(idx + headerOffset, returnMorphMarginPx)
+            onConsumedLastViewedAlbumId()
         }
     }
 

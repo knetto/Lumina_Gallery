@@ -130,7 +130,8 @@ object SmartObjectVocabulary {
     fun isNonHumanFaceCrop(
         cropMlKitLabels: List<Pair<String, Float>>,
         cropImageNetLabels: List<Pair<String, Float>>,
-        wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList()
+        wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList(),
+        isConfirmedHumanGroupScene: Boolean = false
     ): Boolean {
         var maxAnimalOrObjectVeto = 0f
         var maxHumanConfirm = 0f
@@ -187,8 +188,10 @@ object SmartObjectVocabulary {
 
         // 2. ML Kit ran on the tight upright face crop and saw ZERO human cues while confidently seeing
         //    inanimate materials/objects (e.g. Plastic, Product, Metal, Wood, Art, Toy, Tableware) or ImageNet objects!
+        //    In confirmed multi-person group photos, smaller soft faces frequently pick up surrounding
+        //    walls/tables/clothing without a direct animal/toy hit, so avoid dropping real group members.
         val topImageNetConf = cropImageNetLabels.firstOrNull()?.second ?: 0f
-        if (cropMlKitLabels.isNotEmpty() && !mlKitHasAnyHuman && maxHumanConfirm < 0.25f) {
+        if (!isConfirmedHumanGroupScene && cropMlKitLabels.isNotEmpty() && !mlKitHasAnyHuman && maxHumanConfirm < 0.25f) {
             if (maxInanimateNoHumanConf >= 0.52f || inanimateNoHumanCount >= 2 || topImageNetConf >= 0.25f) {
                 return true
             }

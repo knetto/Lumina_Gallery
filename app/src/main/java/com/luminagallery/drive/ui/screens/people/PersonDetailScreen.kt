@@ -3,6 +3,8 @@ package com.luminagallery.drive.ui.screens.people
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items as lazyRowItems
 import androidx.compose.foundation.lazy.itemsIndexed as lazyRowItemsIndexed
@@ -41,6 +44,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChildCare
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Groups
@@ -48,6 +54,7 @@ import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
@@ -88,6 +95,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -108,6 +116,7 @@ import coil3.request.crossfade
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
+import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
 import com.luminagallery.drive.ui.components.FastScrollThumb
@@ -115,6 +124,7 @@ import com.luminagallery.drive.ui.components.FormatUtils
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.MediaGridItem
 import com.luminagallery.drive.ui.components.MultiSelectActionBar
+import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PersonAvatar
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
 import com.luminagallery.drive.ui.components.photoGridDragSelect
@@ -147,6 +157,8 @@ fun PersonDetailScreen(
 
     var showRenameDialog by remember { mutableStateOf(false) }
     var showCombineSheet by remember { mutableStateOf(false) }
+    var showLinkEarlierSheet by remember { mutableStateOf(false) }
+    var previewLinkPersonId by remember { mutableStateOf<String?>(null) }
     var showWrongPersonSheet by remember { mutableStateOf(false) }
     var showCoverPickerSheet by remember { mutableStateOf(false) }
     var showCollagePdfSheet by remember { mutableStateOf(false) }
@@ -363,16 +375,42 @@ fun PersonDetailScreen(
                                     }
                                     val localCount = uiState.photos.count { it.isLocal }
                                     val driveCount = uiState.photos.size - localCount
-                                    val originSummary = when {
+                                    val originBase = when {
                                         localCount > 0 && driveCount > 0 -> "${uiState.photos.size} photos ($localCount local · $driveCount Drive)"
                                         driveCount > 0 -> "${uiState.photos.size} photos on Google Drive"
                                         else -> if (uiState.photos.size == 1) "1 photo" else "${uiState.photos.size} photos"
                                     }
+                                    val originSummary = person.yearSpanLabel?.let { "$originBase · $it" } ?: originBase
                                     Text(
                                         text = originSummary,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (person.hasLinkedMultiAgePrototypes) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.AutoAwesome,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                Text(
+                                                    text = "Multi-age recognition active · baby & adult templates",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
 
                                 // Clean One UI quick-action chip bar
@@ -396,6 +434,23 @@ fun PersonDetailScreen(
                                             },
                                             label = { Text(if (person.isFavorite) "Pinned" else "Pin") }
                                         )
+                                    }
+                                    if (!person.isPet && uiState.linkableEarlierCandidates.isNotEmpty()) {
+                                        item(key = "act_link_earlier") {
+                                            AssistChip(
+                                                onClick = { showLinkEarlierSheet = true },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.ChildCare,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                },
+                                                label = {
+                                                    Text(if (person.isYouth) "Link to adult" else "Link baby / earlier")
+                                                }
+                                            )
+                                        }
                                     }
                                     if (sameKindOtherPersons.isNotEmpty()) {
                                         item(key = "act_combine") {
@@ -741,6 +796,307 @@ fun PersonDetailScreen(
                     }
                 }
                 Spacer(Modifier.height(6.dp))
+            }
+        }
+    }
+
+    // Link Baby / Childhood / Earlier-Age Photos Bottom Sheet
+    if (showLinkEarlierSheet && person != null) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var pickedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+        var searchQuery by remember { mutableStateOf("") }
+
+        val filteredLinkCandidates = remember(uiState.linkableEarlierCandidates, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isEmpty()) {
+                uiState.linkableEarlierCandidates
+            } else {
+                uiState.linkableEarlierCandidates.filter { cand ->
+                    cand.person.displayTitle.contains(q, ignoreCase = true) ||
+                        cand.subtitleHint.contains(q, ignoreCase = true) ||
+                        (cand.person.yearSpanLabel?.contains(q, ignoreCase = true) == true)
+                }
+            }
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = {
+                showLinkEarlierSheet = false
+                previewLinkPersonId = null
+            },
+            sheetState = sheetState,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = if (person.isYouth) {
+                                "Link ${person.displayTitle} to an adult"
+                            } else {
+                                "Link baby & earlier photos"
+                            },
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        Text(
+                            text = "Keeps separate templates for each age so future baby and adult photos both recognize automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Button(
+                        enabled = pickedIds.isNotEmpty(),
+                        onClick = {
+                            val selected = pickedIds.toList()
+                            showLinkEarlierSheet = false
+                            previewLinkPersonId = null
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.linkEarlierAgeClusters(selected)
+                        },
+                        shape = RoundedCornerShape(18.dp)
+                    ) {
+                        Text(
+                            text = if (pickedIds.isEmpty()) "Link" else "Link (${pickedIds.size})",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                if (uiState.linkableEarlierCandidates.size > 5) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search name or year (e.g. 2004)…") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Clear search",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        } else null,
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Text(
+                    text = "Tap a person to select · tap the zoom icon or portrait to inspect full photos first",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                if (filteredLinkCandidates.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 28.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No matching people found",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 400.dp)
+                    ) {
+                        lazyRowItems(
+                            items = filteredLinkCandidates,
+                            key = { it.person.personId }
+                        ) { cand ->
+                            val picked = cand.person.personId in pickedIds
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = if (picked) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerLowest
+                                },
+                                border = BorderStroke(
+                                    width = if (picked) 1.5.dp else 1.dp,
+                                    color = if (picked) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        pickedIds = if (picked) {
+                                            pickedIds - cand.person.personId
+                                        } else {
+                                            pickedIds + cand.person.personId
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                previewLinkPersonId = cand.person.personId
+                                            }
+                                    ) {
+                                        PersonAvatar(
+                                            cropPath = cand.person.coverCropPath,
+                                            contentDescription = "Preview ${cand.person.displayTitle}",
+                                            size = 54.dp,
+                                            isSelected = picked,
+                                            isPet = cand.person.isPet
+                                        )
+                                    }
+
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = cand.person.displayTitle,
+                                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (cand.isRecommended) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = MaterialTheme.colorScheme.primaryContainer
+                                                ) {
+                                                    Text(
+                                                        text = "Suggested",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            } else if (cand.person.isInfantOrToddler) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f)
+                                                ) {
+                                                    Text(
+                                                        text = "Baby",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            } else if (cand.person.isYoungChild) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+                                                ) {
+                                                    Text(
+                                                        text = "Child",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = cand.subtitleHint,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    IconButton(
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            previewLinkPersonId = cand.person.personId
+                                        },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ZoomIn,
+                                            contentDescription = "Inspect full photos",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+
+                                    Icon(
+                                        imageVector = if (picked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                        contentDescription = if (picked) "Selected" else "Not selected",
+                                        tint = if (picked) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                        },
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
+        }
+
+        previewLinkPersonId?.let { targetId ->
+            val previewPeople = remember(filteredLinkCandidates) {
+                filteredLinkCandidates.map { it.person }
+            }
+            val startIdx = previewPeople.indexOfFirst { it.personId == targetId }
+            if (startIdx >= 0) {
+                PersonFullPhotoPreviewDialog(
+                    people = previewPeople,
+                    initialPersonIndex = startIdx,
+                    getPhotosForPerson = viewModel::getPhotosForPerson,
+                    onDismiss = { previewLinkPersonId = null }
+                )
             }
         }
     }
@@ -1565,9 +1921,25 @@ private fun FaceBoxPhotoInspectorDialog(
         pageCount = { photos.size }
     )
     val activeInfo = photos.getOrNull(pagerState.currentPage) ?: photos.firstOrNull() ?: return
+    val scope = rememberCoroutineScope()
+    val dialogReveal = remember { Animatable(0f) }
+    var isDismissing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        dialogReveal.animateTo(1f, tween(220, easing = OneUiMotion.FluidEasing))
+    }
+
+    fun dismissSmooth() {
+        if (isDismissing) return
+        isDismissing = true
+        scope.launch {
+            dialogReveal.animateTo(0f, tween(170, easing = OneUiMotion.FluidEasing))
+            onDismiss()
+        }
+    }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::dismissSmooth,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false
@@ -1576,6 +1948,13 @@ private fun FaceBoxPhotoInspectorDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    val v = dialogReveal.value.coerceIn(0f, 1f)
+                    alpha = v
+                    val s = 0.94f + 0.06f * v
+                    scaleX = s
+                    scaleY = s
+                }
                 .background(Color.Black)
         ) {
             HorizontalPager(
@@ -1603,7 +1982,7 @@ private fun FaceBoxPhotoInspectorDialog(
                     .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = ::dismissSmooth) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back",

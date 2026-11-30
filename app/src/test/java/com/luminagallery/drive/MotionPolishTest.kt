@@ -1,9 +1,20 @@
 package com.luminagallery.drive
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
+import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
 import com.luminagallery.drive.ui.components.OneUiMotion
+import com.luminagallery.drive.ui.components.PopTransitionMode
 import com.luminagallery.drive.ui.components.PredictiveSeekHandoff
+import com.luminagallery.drive.ui.components.morphClipRect
+import com.luminagallery.drive.ui.components.morphScale
 import com.luminagallery.drive.ui.components.returnMorphScrollDelta
+import com.luminagallery.drive.ui.screens.viewer.ViewerDismissDrag
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -77,5 +88,118 @@ class MotionPolishTest {
             assertTrue(v >= previous)
             previous = v
         }
+    }
+
+    @Test
+    fun scopedBounds_isolateIdenticalPhotosAcrossScreensAndClearOffscreenSafely() {
+        val tracker = AlbumTransitionOriginTracker()
+        val homeRect = Rect(10f, 200f, 260f, 450f)
+        val folderRect = Rect(540f, 900f, 790f, 1150f)
+
+        val homeToken = tracker.allocateBoundsToken()
+        val folderToken = tracker.allocateBoundsToken()
+        tracker.recordBounds("media_42", homeRect, 1080f, 2400f, scopeId = "home_1", token = homeToken)
+        tracker.recordBounds("media_42", folderRect, 1080f, 2400f, scopeId = "folder_1", token = folderToken)
+
+        assertEquals(homeRect, tracker.boundsFor("media_42", scopeId = "home_1"))
+        assertEquals(folderRect, tracker.boundsFor("media_42", scopeId = "folder_1"))
+
+        // Recording another item in folder_1 then clearing media_42 must NOT fall back to home_1's rect.
+        val otherToken = tracker.allocateBoundsToken()
+        tracker.recordBounds("media_99", Rect(0f, 0f, 250f, 250f), 1080f, 2400f, scopeId = "folder_1", token = otherToken)
+        tracker.clearBounds("media_42", scopeId = "folder_1", token = folderToken)
+        assertNull(tracker.boundsFor("media_42", scopeId = "folder_1"))
+        assertEquals(homeRect, tracker.boundsFor("media_42", scopeId = "home_1"))
+
+        // Stale token cannot delete a newer recording for the same key.
+        val refreshedToken = tracker.allocateBoundsToken()
+        tracker.recordBounds("media_42", folderRect, 1080f, 2400f, scopeId = "folder_1", token = refreshedToken)
+        tracker.clearBounds("media_42", scopeId = "folder_1", token = folderToken)
+        assertEquals(folderRect, tracker.boundsFor("media_42", scopeId = "folder_1"))
+    }
+
+    @Test
+    fun boundsRevision_onlyBumpsForWatchedMorphTarget() {
+        val tracker = AlbumTransitionOriginTracker()
+        val initialRev = tracker.boundsRevision
+        tracker.recordBounds("media_unwatched", Rect(0f, 0f, 200f, 200f), 1080f, 2400f, scopeId = "s1", token = 1)
+        assertEquals(initialRev, tracker.boundsRevision)
+
+        tracker.watchTargetKey("viewer_entry_1", "media_target")
+        tracker.recordBounds("media_target", Rect(100f, 300f, 400f, 600f), 1080f, 2400f, scopeId = "s1", token = 2)
+        assertEquals(initialRev + 1, tracker.boundsRevision)
+
+        tracker.clearBounds("media_target", scopeId = "s1", token = 2)
+        assertEquals(initialRev + 2, tracker.boundsRevision)
+    }
+
+    @Test
+    fun activeMorphHiding_isStrictlyScopedToParentScreen() {
+        val tracker = AlbumTransitionOriginTracker()
+        tracker.setActiveMorph("viewer_1", "media_7", scopeId = "folder_entry")
+        assertTrue(tracker.isSourceHidden("folder_entry", "media_7"))
+        assertFalse(tracker.isSourceHidden("home_entry", "media_7"))
+        assertFalse(tracker.isSourceHidden("folder_entry", "media_8"))
+        tracker.clearActiveMorph("viewer_1")
+        assertFalse(tracker.isSourceHidden("folder_entry", "media_7"))
+    }
+
+    @Test
+    fun morphProjection_mapsContentExactlyOntoTargetRectWithoutStretch() {
+        // Landscape photo (1080x720 centered vertically) morphing into a 320x320 square tile
+        val source = Rect(0f, 640f, 1080f, 1360f)
+        val target = Rect(380f, 920f, 700f, 1240f)
+        val scale = morphScale(source, target)
+        val clip = morphClipRect(source, target, scale, cropBias = 0.5f)
+        assertEquals(target.width, clip.width * scale, 0.5f)
+        assertEquals(target.height, clip.height * scale, 0.5f)
+        assertEquals(source.center.x, clip.center.x, 0.5f)
+        assertEquals(source.center.y, clip.center.y, 0.5f)
+
+        // Full-screen PersonDetail (1080x2400) morphing into top-aligned circular avatar (270x270)
+        val screen = Rect(0f, 0f, 1080f, 2400f)
+        val avatar = Rect(60f, 420f, 330f, 690f)
+        val personScale = morphScale(screen, avatar)
+        val personClip = morphClipRect(screen, avatar, personScale, cropBias = 0f)
+        assertEquals(0f, personClip.top, 0.5f)
+        assertEquals(avatar.width, personClip.width * personScale, 0.5f)
+        assertEquals(avatar.height, personClip.height * personScale, 0.5f)
+    }
+
+    @Test
+    fun viewerDismissDrag_tracks2DTranslationScaleAndDynamicCornerRadius() {
+        val drag = ViewerDismissDrag()
+        val viewportH = 2000f
+        assertEquals(1f, drag.scale(viewportH), 0.0001f)
+        assertEquals(1f, drag.backdropAlpha(viewportH), 0.0001f)
+        assertEquals(0f, drag.cornerRadiusPx(viewportH, density = 3f), 0.0001f)
+
+        drag.dragBy(deltaX = 100f, deltaY = 360f)
+        assertTrue(drag.offsetX > 0f)
+        assertEquals(360f, drag.offsetPx, 0.001f)
+        assertTrue(drag.scale(viewportH) < 1f)
+        assertTrue(drag.backdropAlpha(viewportH) < 1f)
+        assertTrue(drag.cornerRadiusPx(viewportH, density = 3f) > 0f)
+
+        val rect = Rect(0f, 400f, 1000f, 1600f)
+        val transformed = drag.transform(rect, Offset(500f, 1000f))
+        assertEquals(rect.center.x + drag.offsetX, transformed.center.x, 0.5f)
+        assertEquals(rect.center.y + drag.offsetPx, transformed.center.y, 0.5f)
+    }
+
+    @Test
+    fun tracker_recordsPersonCoverAndDualEdgePopModes() {
+        val tracker = AlbumTransitionOriginTracker()
+        tracker.recordAlbumCover("person_p1", AlbumCoverMorphInfo.Person(cropPath = "/tmp/a.jpg", isPet = false))
+        assertNotNull(tracker.albumCoverFor("person_p1") as? AlbumCoverMorphInfo.Person)
+
+        tracker.notePop(dimBackground = true, mode = PopTransitionMode.PREDICTIVE_RIGHT_CARD, swipeEdge = 1)
+        assertEquals(PopTransitionMode.PREDICTIVE_RIGHT_CARD, tracker.activePopMode)
+        assertEquals(OneUiMotion.PREDICTIVE_PAGE_POP_MS, tracker.activePageSlideDurationMs)
+        assertEquals(1, tracker.backGestureEdge)
+
+        tracker.notePush(dimBackground = false)
+        assertEquals(PopTransitionMode.NONE, tracker.activePopMode)
+        assertFalse(tracker.lastNavWasPop)
     }
 }

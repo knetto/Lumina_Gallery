@@ -1,7 +1,10 @@
 package com.luminagallery.drive.ui.components
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -50,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -127,6 +132,17 @@ fun AppUpdateDialogHost(
     val surfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
     val cardBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
 
+    val enterAnim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        enterAnim.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        )
+    }
+
     Dialog(
         onDismissRequest = {
             if (!isDownloading) appUpdateManager.dismissPopup()
@@ -158,6 +174,14 @@ fun AppUpdateDialogHost(
                 shadowElevation = 16.dp,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .graphicsLayer {
+                        val p = enterAnim.value
+                        alpha = p.coerceIn(0f, 1f)
+                        translationY = (1f - p) * 140f
+                        val s = 0.96f + 0.04f * p
+                        scaleX = s
+                        scaleY = s
+                    }
                     .border(0.8.dp, cardBorder, RoundedCornerShape(32.dp))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },

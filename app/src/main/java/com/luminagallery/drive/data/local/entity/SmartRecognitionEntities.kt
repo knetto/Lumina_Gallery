@@ -28,9 +28,15 @@ data class PersonClusterEntity(
     val sampleCount: Int = 1,
     val updatedAtEpochMs: Long,
     val memoryId: String? = null,
-    val entityKind: String = KIND_HUMAN
+    val entityKind: String = KIND_HUMAN,
+    val ageBand: String = AGE_STANDARD,
+    val minPhotoEpochMs: Long = 0L,
+    val maxPhotoEpochMs: Long = 0L,
+    val prototypesBlob: ByteArray = ByteArray(0)
 ) {
     val isPet: Boolean get() = entityKind != KIND_HUMAN
+    val isInfantOrToddler: Boolean get() = ageBand == AGE_INFANT_OR_TODDLER
+    val isYoungChild: Boolean get() = ageBand == AGE_YOUNG_CHILD
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -46,7 +52,11 @@ data class PersonClusterEntity(
             sampleCount == other.sampleCount &&
             updatedAtEpochMs == other.updatedAtEpochMs &&
             memoryId == other.memoryId &&
-            entityKind == other.entityKind
+            entityKind == other.entityKind &&
+            ageBand == other.ageBand &&
+            minPhotoEpochMs == other.minPhotoEpochMs &&
+            maxPhotoEpochMs == other.maxPhotoEpochMs &&
+            prototypesBlob.contentEquals(other.prototypesBlob)
     }
 
     override fun hashCode(): Int {
@@ -62,6 +72,10 @@ data class PersonClusterEntity(
         result = 31 * result + updatedAtEpochMs.hashCode()
         result = 31 * result + (memoryId?.hashCode() ?: 0)
         result = 31 * result + entityKind.hashCode()
+        result = 31 * result + ageBand.hashCode()
+        result = 31 * result + minPhotoEpochMs.hashCode()
+        result = 31 * result + maxPhotoEpochMs.hashCode()
+        result = 31 * result + prototypesBlob.contentHashCode()
         return result
     }
 
@@ -69,6 +83,9 @@ data class PersonClusterEntity(
         const val KIND_HUMAN = "HUMAN"
         const val KIND_PET_DOG = "PET_DOG"
         const val KIND_PET_CAT = "PET_CAT"
+        const val AGE_STANDARD = "STANDARD"
+        const val AGE_YOUNG_CHILD = "YOUNG_CHILD"
+        const val AGE_INFANT_OR_TODDLER = "INFANT_OR_TODDLER"
     }
 }
 
@@ -96,7 +113,9 @@ data class DetectedFaceEntity(
     val qualityScore: Float,
     val cropPath: String?,
     val isExcludedByUser: Boolean = false,
-    val detectedAtEpochMs: Long
+    val detectedAtEpochMs: Long,
+    val ageBand: String = PersonClusterEntity.AGE_STANDARD,
+    val photoEpochMs: Long = 0L
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -112,7 +131,9 @@ data class DetectedFaceEntity(
             qualityScore == other.qualityScore &&
             cropPath == other.cropPath &&
             isExcludedByUser == other.isExcludedByUser &&
-            detectedAtEpochMs == other.detectedAtEpochMs
+            detectedAtEpochMs == other.detectedAtEpochMs &&
+            ageBand == other.ageBand &&
+            photoEpochMs == other.photoEpochMs
     }
 
     override fun hashCode(): Int {
@@ -128,6 +149,8 @@ data class DetectedFaceEntity(
         result = 31 * result + (cropPath?.hashCode() ?: 0)
         result = 31 * result + isExcludedByUser.hashCode()
         result = 31 * result + detectedAtEpochMs.hashCode()
+        result = 31 * result + ageBand.hashCode()
+        result = 31 * result + photoEpochMs.hashCode()
         return result
     }
 }

@@ -23,23 +23,31 @@ import kotlin.math.abs
 
 @Stable
 internal class ViewerDismissDrag {
+    var offsetX by mutableFloatStateOf(0f)
+        private set
+
     var offsetPx by mutableFloatStateOf(0f)
         private set
 
     private var returnAnimation: Job? = null
 
-    private fun progress(viewportHeightPx: Float): Float =
+    fun progress(viewportHeightPx: Float): Float =
         (offsetPx / (viewportHeightPx * 0.36f).coerceAtLeast(1f)).coerceIn(0f, 1f)
 
     fun scale(viewportHeightPx: Float): Float = 1f - 0.24f * progress(viewportHeightPx)
 
     fun backdropAlpha(viewportHeightPx: Float): Float = 1f - 0.8f * progress(viewportHeightPx)
 
+    /** Smooth Apple Photos / HyperOS rounded corner radius (in px) as the photo pulls off full screen. */
+    fun cornerRadiusPx(viewportHeightPx: Float, density: Float): Float =
+        20f * density * progress(viewportHeightPx)
+
     fun transform(rect: Rect, viewportCenter: Offset): Rect {
         val scale = scale(viewportCenter.y * 2f)
+        val shift = Offset(offsetX, offsetPx)
         return Rect(
-            topLeft = viewportCenter + (rect.topLeft - viewportCenter) * scale + Offset(0f, offsetPx),
-            bottomRight = viewportCenter + (rect.bottomRight - viewportCenter) * scale + Offset(0f, offsetPx)
+            topLeft = viewportCenter + (rect.topLeft - viewportCenter) * scale + shift,
+            bottomRight = viewportCenter + (rect.bottomRight - viewportCenter) * scale + shift
         )
     }
 
@@ -47,23 +55,39 @@ internal class ViewerDismissDrag {
         returnAnimation?.cancel()
     }
 
-    fun dragBy(deltaPx: Float) {
-        offsetPx = (offsetPx + deltaPx).coerceAtLeast(0f)
+    fun dragBy(deltaX: Float, deltaY: Float) {
+        val nextY = (offsetPx + deltaY).coerceAtLeast(0f)
+        offsetPx = nextY
+        offsetX = if (nextY > 0.5f) offsetX + deltaX * 0.86f else 0f
     }
 
-    fun settle(scope: CoroutineScope, velocity: Float = 0f) {
-        if (offsetPx == 0f) return
+    fun settle(scope: CoroutineScope, velocityX: Float = 0f, velocityY: Float = 0f) {
+        if (offsetPx == 0f && offsetX == 0f) return
+        returnAnimation?.cancel()
         returnAnimation = scope.launch {
-            animate(
-                initialValue = offsetPx,
-                targetValue = 0f,
-                initialVelocity = velocity.coerceIn(-2_000f, 0f),
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                )
-            ) { value, _ ->
-                offsetPx = value.coerceAtLeast(0f)
+            val springSpec = spring<Float>(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMediumLow
+            )
+            launch {
+                animate(
+                    initialValue = offsetPx,
+                    targetValue = 0f,
+                    initialVelocity = velocityY.coerceIn(-2_000f, 0f),
+                    animationSpec = springSpec
+                ) { value, _ ->
+                    offsetPx = value.coerceAtLeast(0f)
+                }
+            }
+            launch {
+                animate(
+                    initialValue = offsetX,
+                    targetValue = 0f,
+                    initialVelocity = velocityX.coerceIn(-2_000f, 2_000f),
+                    animationSpec = springSpec
+                ) { value, _ ->
+                    offsetX = value
+                }
             }
         }
     }
@@ -89,7 +113,8 @@ internal fun Modifier.viewerVerticalGestures(
         var direction = 0
         var detailsDistance = 0f
         var released = false
-        var releaseVelocity = 0f
+        var releaseVelocityX = 0f
+        var releaseVelocityY = 0f
         var lastMoveTime = down.uptimeMillis
 
         try {
@@ -100,7 +125,9 @@ internal fun Modifier.viewerVerticalGestures(
                 if (!change.pressed) {
                     released = !change.isConsumed
                     if (released && direction > 0 && change.uptimeMillis - lastMoveTime <= 64L) {
-                        releaseVelocity = velocity.calculateVelocity().y
+                        val v = velocity.calculateVelocity()
+                        releaseVelocityX = v.x
+                        releaseVelocityY = v.y
                     }
                     break
                 }
@@ -120,7 +147,7 @@ internal fun Modifier.viewerVerticalGestures(
 
                 change.consume()
                 if (direction > 0) {
-                    drag.dragBy(delta.y)
+                    drag.dragBy(delta.x, delta.y)
                 } else {
                     detailsDistance -= delta.y
                     if (detailsDistance >= 64.dp.toPx()) {
@@ -132,11 +159,11 @@ internal fun Modifier.viewerVerticalGestures(
         } finally {
             if (direction > 0) {
                 if (released && canDismiss() &&
-                    shouldDismissViewer(drag.offsetPx / density, releaseVelocity / density, size.height / density)
+                    shouldDismissViewer(drag.offsetPx / density, releaseVelocityY / density, size.height / density)
                 ) {
                     onDismiss()
                 } else {
-                    drag.settle(scope, releaseVelocity)
+                    drag.settle(scope, releaseVelocityX, releaseVelocityY)
                 }
             } else if (released && detailsDistance >= 36.dp.toPx()) {
                 onDetails()

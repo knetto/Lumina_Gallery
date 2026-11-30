@@ -7,6 +7,7 @@ import com.luminagallery.drive.data.repository.ai.AnimalTaxonomy
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
+import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
@@ -958,5 +959,706 @@ class SmartRecognitionTest {
         assertEquals(20f, portraitRect.top, 0.01f)
         assertEquals(60f, portraitRect.width, 0.01f)
         assertEquals(60f, portraitRect.height, 0.01f)
+    }
+
+    @Test
+    fun groupPhotoDetection_tileRegionsInteriorClipGuardAndNmsPreserveAllAdjacentFaces() {
+        // 1. Overlapping tile layout for crowded 4:3 group shot (2x2) and wide panorama (3x1)
+        val gridTiles = FaceClusteringEngine.computeGroupTileRegions(
+            imageWidth = 1280,
+            imageHeight = 960,
+            faceCountPass1 = 4,
+            hasSmallFaces = true
+        )
+        assertEquals(4, gridTiles.size)
+        // Tiles must overlap horizontally and vertically so no face falls in a crack
+        assertTrue(gridTiles[0].right > gridTiles[1].left + 100)
+        assertTrue(gridTiles[0].bottom > gridTiles[2].top + 100)
+
+        val wideTiles = FaceClusteringEngine.computeGroupTileRegions(
+            imageWidth = 1920,
+            imageHeight = 900,
+            faceCountPass1 = 3,
+            hasSmallFaces = true
+        )
+        assertEquals(3, wideTiles.size)
+
+        // 2. Interior tile border clip guard rejects half-cut faces on interior tile edges,
+        //    but NEVER rejects faces touching the actual outer photo border
+        val leftTile = gridTiles[0] // left = 0, right = ~768, top = 0, bottom = ~576
+        assertTrue(
+            FaceClusteringEngine.isClippedByInteriorTileBorder(
+                faceLeft = 720f, faceTop = 100f, faceRight = leftTile.right.toFloat(), faceBottom = 180f,
+                tile = leftTile, fullWidth = 1280, fullHeight = 960
+            )
+        )
+        assertFalse(
+            FaceClusteringEngine.isClippedByInteriorTileBorder(
+                faceLeft = 0f, faceTop = 100f, faceRight = 70f, faceBottom = 180f,
+                tile = leftTile, fullWidth = 1280, fullHeight = 960
+            )
+        )
+
+        // 3. NMS merges full+tile duplicate of Person A (keeping higher-score tile hit)
+        //    while keeping Person B standing immediately beside Person A!
+        data class Det(val id: String, val box: PersonMemoryEngine.FaceBox, val score: Float)
+        val detections = listOf(
+            Det("A_pass1", PersonMemoryEngine.FaceBox(0.10f, 0.20f, 0.18f, 0.30f), score = 16.0f),
+            Det("A_tile", PersonMemoryEngine.FaceBox(0.102f, 0.202f, 0.182f, 0.302f), score = 19.5f),
+            Det("B_tile", PersonMemoryEngine.FaceBox(0.19f, 0.20f, 0.27f, 0.30f), score = 18.0f)
+        )
+        val deduped = FaceClusteringEngine.deduplicateDetectedFaces(
+            items = detections,
+            boxOf = { it.box },
+            scoreOf = { it.score }
+        )
+        assertEquals(2, deduped.size)
+        assertEquals(setOf("A_tile", "B_tile"), deduped.map { it.id }.toSet())
+    }
+
+    @Test
+    fun groupPhotoGeometryAndCropVerification_acceptsSmallGroupFacesWhileStillBlockingAnimalsAndToys() {
+        // Small 38px face in a 1280px 10-person group photo where ML Kit omitted eye-open/smile classification
+        val smallGroupFaceValid = FaceClusteringEngine.isHumanFaceGeometryValid(
+            bboxLeft = 500f,
+            bboxTop = 300f,
+            bboxRight = 538f,
+            bboxBottom = 342f,
+            imageWidthPx = 1280f,
+            eulerY = 20f,
+            eulerX = 5f,
+            eyeA = FaceClusteringEngine.Point2D(526f, 316f),
+            eyeB = FaceClusteringEngine.Point2D(512f, 316f),
+            nose = FaceClusteringEngine.Point2D(519f, 325f),
+            mouth = FaceClusteringEngine.Point2D(519f, 333f),
+            hasClassification = false,
+            minFacePx = 34f,
+            isGroupPhoto = true
+        )
+        assertTrue("Valid small face inside a group photo must pass Gate 1", smallGroupFaceValid)
+
+        // Confirmed group scene softens generic wall/table background inanimate noise on a small crop,
+        // while STILL strictly blocking dogs, parrots, and toys in the same photo!
+        assertFalse(
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Wood" to 0.72f, "Wall" to 0.61f),
+                cropImageNetLabels = listOf("dining table" to 0.28f),
+                wholePhotoMlKitLabels = listOf("People" to 0.91f, "Family" to 0.80f),
+                isConfirmedHumanGroupScene = true
+            )
+        )
+        assertTrue(
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Dog" to 0.88f, "Pet" to 0.81f),
+                cropImageNetLabels = listOf("golden retriever" to 0.62f),
+                wholePhotoMlKitLabels = listOf("People" to 0.91f),
+                isConfirmedHumanGroupScene = true
+            )
+        )
+    }
+
+    @Test
+    fun optimalPerPhotoAssignment_preventsWeakFaceFromStealingSharpFaceClusterAndDisambiguatesTwins() {
+        val alice = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val bob = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 1f, 0f, 0f))
+        val candidates = listOf(
+            FaceClusteringEngine.ClusterCandidate("p_alice", alice, sampleCount = 5, isNamed = true),
+            FaceClusteringEngine.ClusterCandidate("p_bob", bob, sampleCount = 5, isNamed = true)
+        )
+
+        // Face 0 appears first in detector order and weakly resembles Alice (0.64) + Bob (0.76)
+        // Face 1 is the real sharp foreground Alice (0.96)
+        val weakBob = FaceClusteringEngine.l2Normalize(floatArrayOf(0.64f, 0.76f, 0.1f, 0f))
+        val sharpAlice = FaceClusteringEngine.l2Normalize(floatArrayOf(0.96f, 0.20f, 0.1f, 0f))
+
+        val assigned = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                FaceClusteringEngine.PhotoFaceForAssignment(0, weakBob, qualityScore = 0.45f),
+                FaceClusteringEngine.PhotoFaceForAssignment(1, sharpAlice, qualityScore = 0.90f)
+            ),
+            candidates = candidates
+        )
+        assertEquals("p_alice", assigned[1]?.personId)
+        assertEquals("p_bob", assigned[0]?.personId)
+
+        // Twins / look-alikes standing together in one photo:
+        // Twin A's sharp face matches twin1 strongly (0.92), removing twin1 from Twin B's pool so
+        // Twin B (which otherwise had close similarity to both twin1 & twin2) cleanly resolves to twin2!
+        val twin1Vec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.82f, 0.57f, 0f, 0f))
+        val twin2Vec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.57f, 0.82f, 0f, 0f))
+        val twinCandidates = listOf(
+            FaceClusteringEngine.ClusterCandidate("twin_1", twin1Vec, sampleCount = 4),
+            FaceClusteringEngine.ClusterCandidate("twin_2", twin2Vec, sampleCount = 4)
+        )
+        val faceA = FaceClusteringEngine.l2Normalize(floatArrayOf(0.86f, 0.51f, 0f, 0f)) // ~0.996 to twin1, ~0.908 to twin2
+        val faceB = FaceClusteringEngine.l2Normalize(floatArrayOf(0.67f, 0.74f, 0f, 0f)) // ~0.971 to twin1, ~0.988 to twin2 (gap only 0.017!)
+        val twinAssigned = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                FaceClusteringEngine.PhotoFaceForAssignment(0, faceB, qualityScore = 0.70f),
+                FaceClusteringEngine.PhotoFaceForAssignment(1, faceA, qualityScore = 0.85f)
+            ),
+            candidates = twinCandidates
+        )
+        assertEquals("twin_1", twinAssigned[1]?.personId)
+        assertEquals("twin_2", twinAssigned[0]?.personId)
+    }
+
+    @Test
+    fun faceAgeBandClassification_identifiesBabiesAndChildrenWithoutMisclassifyingParentsOrAdults() {
+        // 1. Parent holding a baby in a 2-face photo: whole photo says "Baby", but Mom's crop says "Woman"
+        val momBand = FaceClusteringEngine.classifyFaceAgeBand(
+            cropMlLabels = listOf("Woman" to 0.86f, "Person" to 0.93f, "Smile" to 0.80f),
+            wholePhotoMlLabels = listOf("Baby" to 0.88f, "Person" to 0.95f),
+            wholePhotoInfantCueMass = 0.45f,
+            detectedFacesInPhoto = 2
+        )
+        assertEquals(FaceClusteringEngine.FaceAgeBand.STANDARD, momBand)
+
+        val babyBand = FaceClusteringEngine.classifyFaceAgeBand(
+            cropMlLabels = listOf("Baby" to 0.82f, "Toddler" to 0.65f, "Cheek" to 0.74f),
+            wholePhotoMlLabels = listOf("Baby" to 0.88f, "Person" to 0.95f),
+            detectedFacesInPhoto = 2
+        )
+        assertEquals(FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER, babyBand)
+
+        // 2. Young child (~5yo)
+        val childBand = FaceClusteringEngine.classifyFaceAgeBand(
+            cropMlLabels = listOf("Child" to 0.74f, "Smile" to 0.81f, "Face" to 0.88f),
+            detectedFacesInPhoto = 1
+        )
+        assertEquals(FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, childBand)
+
+        // 3. Bearded adult never misclassified even if a stray weak label appears
+        val beardedAdult = FaceClusteringEngine.classifyFaceAgeBand(
+            cropMlLabels = listOf("Beard" to 0.72f, "Child" to 0.48f, "Person" to 0.91f),
+            detectedFacesInPhoto = 1
+        )
+        assertEquals(FaceClusteringEngine.FaceAgeBand.STANDARD, beardedAdult)
+    }
+
+    @Test
+    fun youthSafeClustering_blocksBabyHubPoisoningAdultCrossMixAndDifferentYearSiblings() {
+        val dayMs = 24L * 60L * 60L * 1000L
+        val jan2024 = 1_704_067_200_000L
+        val baseVec = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        // Cosine ~0.68 (would previously merge two unrelated babies under the 0.58 adult bar!)
+        val unrelatedBabyVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.68f, 0.733f, 0f, 0f))
+        // Cosine ~0.82 (very close match — same baby)
+        val sameBabyVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.82f, 0.572f, 0f, 0f))
+
+        val babyCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "baby_1",
+            centroid = baseVec,
+            sampleCount = 3,
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            minPhotoEpochMs = jan2024,
+            maxPhotoEpochMs = jan2024 + 10 * dayMs
+        )
+        val adultCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "mom_1",
+            centroid = baseVec,
+            sampleCount = 5,
+            isNamed = true,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            minPhotoEpochMs = jan2024,
+            maxPhotoEpochMs = jan2024 + 10 * dayMs
+        )
+
+        // 1. Unrelated baby at 0.68 MUST NOT attach to baby_1
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = unrelatedBabyVec,
+                candidates = listOf(babyCluster),
+                faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                photoEpochMs = jan2024 + 15 * dayMs
+            )
+        )
+
+        // 2. Same baby 20 days later at 0.82 DOES attach cleanly
+        val matchedSameBaby = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = sameBabyVec,
+            candidates = listOf(babyCluster),
+            faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            photoEpochMs = jan2024 + 20 * dayMs
+        )
+        assertEquals("baby_1", matchedSameBaby?.personId)
+
+        // 3. Different baby / younger sibling 2 years later at 0.82 MUST NOT attach to baby_1
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = sameBabyVec,
+                candidates = listOf(babyCluster),
+                faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                photoEpochMs = jan2024 + 730 * dayMs
+            )
+        )
+
+        // 4. Baby face MUST NEVER attach to an established adult cluster (even at high similarity!)
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = sameBabyVec,
+                candidates = listOf(adultCluster),
+                faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                photoEpochMs = jan2024 + 5 * dayMs
+            )
+        )
+
+        // 5. Ambiguity margin guard blocks borderline look-alike match when #1 and #2 are too close
+        val candA = FaceClusteringEngine.ClusterCandidate("cA", FaceClusteringEngine.l2Normalize(floatArrayOf(0.76f, 0.65f, 0f, 0f)), 3)
+        val candB = FaceClusteringEngine.ClusterCandidate("cB", FaceClusteringEngine.l2Normalize(floatArrayOf(0.73f, 0.68f, 0f, 0f)), 3)
+        val ambiguousQuery = FaceClusteringEngine.l2Normalize(floatArrayOf(0.86f, 0.0f, 0.51f, 0f)) // ~0.654 to cA, ~0.628 to cB (margin 0.026 < 0.045)
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = ambiguousQuery,
+                candidates = listOf(candA, candB)
+            )
+        )
+    }
+
+    @Test
+    fun autoConsolidation_neverAutoMergesInfantsAndVerifiesExemplarConsistency() {
+        val v1 = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0.05f, 0f, 0f))
+        val v2 = FaceClusteringEngine.l2Normalize(floatArrayOf(0.99f, 0.14f, 0f, 0f))
+
+        // 1. Infant clusters NEVER auto-consolidate automatically (user can always combine manually)
+        val infants = listOf(
+            FaceClusteringEngine.ClusterCandidate("b1", v1, sampleCount = 3, ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER, photoIds = setOf("p1")),
+            FaceClusteringEngine.ClusterCandidate("b2", v2, sampleCount = 3, ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER, photoIds = setOf("p2"))
+        )
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(infants).isEmpty())
+
+        // 2. Drifted centroid whose real per-face exemplars are actually dissimilar MUST NOT auto-merge
+        val driftedHubExemplars = listOf(
+            FaceClusteringEngine.l2Normalize(floatArrayOf(0.45f, 0.89f, 0f, 0f)),
+            FaceClusteringEngine.l2Normalize(floatArrayOf(0.45f, -0.89f, 0f, 0f))
+        )
+        val targetExemplars = listOf(FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f)))
+        val driftedPair = listOf(
+            FaceClusteringEngine.ClusterCandidate("hub", v1, sampleCount = 4, photoIds = setOf("p1"), exemplarEmbeddings = driftedHubExemplars),
+            FaceClusteringEngine.ClusterCandidate("other", v2, sampleCount = 3, photoIds = setOf("p2"), exemplarEmbeddings = targetExemplars)
+        )
+        assertTrue(
+            "Exemplar consistency check must block drifted hub centroids from auto-merging",
+            FaceClusteringEngine.findAutoConsolidationPairs(driftedPair).isEmpty()
+        )
+    }
+
+    @Test
+    fun qualityWeightedCentroidAndDriveScanUrl_protectCentroidsAndUpgradeDriveGroupResolution() {
+        // Tiny blurry group-photo face should NOT drift an established cluster's centroid
+        assertEquals(
+            0f,
+            FaceClusteringEngine.computeCentroidUpdateWeight(faceQuality = 0.25f, existingSampleCount = 10),
+            0.001f
+        )
+        assertEquals(
+            1.0f,
+            FaceClusteringEngine.computeCentroidUpdateWeight(faceQuality = 0.80f, existingSampleCount = 10),
+            0.001f
+        )
+
+        // Drive scan URL upgrades to =s1024 on Wi-Fi and =s768 on metered for crisp group detection
+        val baseLink = "https://lh3.googleusercontent.com/test-photo=s220"
+        val wifiScan = com.luminagallery.drive.data.remote.DriveConstants.buildScanThumbnailUrl(
+            thumbnailLink = baseLink, fileId = "f1", isUnmeteredWifi = true
+        )
+        val meteredScan = com.luminagallery.drive.data.remote.DriveConstants.buildScanThumbnailUrl(
+            thumbnailLink = baseLink, fileId = "f1", isUnmeteredWifi = false
+        )
+        assertTrue("Expected =s1024 on Wi-Fi, got $wifiScan", wifiScan?.endsWith("=s1024") == true)
+        assertTrue("Expected =s768 on metered, got $meteredScan", meteredScan?.endsWith("=s768") == true)
+    }
+
+    @Test
+    fun multiPrototypeBank_encodesDecodesAndPreservesLinkedBabyAndAdultTemplates() {
+        val dayMs = 24L * 60L * 60L * 1000L
+        val yr2004 = 1_088_640_000_000L // ~Jul 2004
+        val yr2025 = 1_751_328_000_000L // ~Jul 2025
+        val adultVec = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val babyVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 1f, 0f, 0f))
+
+        // 1. Building a bank from 18 adult photos + 2 user-linked baby photos MUST keep both bands!
+        val seeds = buildList {
+            repeat(18) { i ->
+                add(
+                    FaceClusteringEngine.FacePrototypeSeed(
+                        embedding = FaceClusteringEngine.l2Normalize(floatArrayOf(0.98f, 0.02f * (i % 3), 0.1f, 0f)),
+                        ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+                        photoEpochMs = yr2025 + i * 20 * dayMs,
+                        qualityScore = 0.85f
+                    )
+                )
+            }
+            add(
+                FaceClusteringEngine.FacePrototypeSeed(
+                    embedding = babyVec,
+                    ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                    photoEpochMs = yr2004,
+                    qualityScore = 0.72f
+                )
+            )
+            add(
+                FaceClusteringEngine.FacePrototypeSeed(
+                    embedding = FaceClusteringEngine.l2Normalize(floatArrayOf(0.05f, 0.99f, 0f, 0f)),
+                    ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                    photoEpochMs = yr2004 + 30 * dayMs,
+                    qualityScore = 0.78f
+                )
+            )
+        }
+        val built = FaceClusteringEngine.buildPrototypeBankFromFaces(seeds)
+        assertTrue(built.size in 2..FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
+        assertTrue("Adult prototype must be preserved", built.any { it.ageBand == FaceClusteringEngine.FaceAgeBand.STANDARD })
+        val babyProto = built.firstOrNull { it.ageBand == FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER }
+        assertNotNull("Linked baby prototype must survive alongside 18 adult photos", babyProto)
+        assertTrue(
+            "Baby prototype must stay crisp and un-smeared by adult vectors",
+            FaceClusteringEngine.cosineSimilarity(babyProto!!.embedding, babyVec) > 0.98f
+        )
+
+        // 2. Binary LPR1 encode -> decode round-trip fidelity
+        val encoded = FaceClusteringEngine.encodePrototypes(built)
+        val decoded = FaceClusteringEngine.decodePrototypes(encoded)
+        assertEquals(built.size, decoded.size)
+        for (i in built.indices) {
+            assertEquals(built[i].ageBand, decoded[i].ageBand)
+            assertEquals(built[i].minEpochMs, decoded[i].minEpochMs)
+            assertEquals(built[i].maxEpochMs, decoded[i].maxEpochMs)
+            assertEquals(built[i].sampleCount, decoded[i].sampleCount)
+            assertEquals(built[i].embedding.size, decoded[i].embedding.size)
+            for (k in built[i].embedding.indices) {
+                assertEquals(built[i].embedding[k], decoded[i].embedding[k], 1e-5f)
+            }
+        }
+
+        // 3. Incremental updatePrototypeBank when full (6 slots) compacts same-ageBand pairs
+        //    and NEVER collapses the lone adult prototype into a baby prototype!
+        var bank = listOf(
+            FaceClusteringEngine.FacePrototype(adultVec, FaceClusteringEngine.FaceAgeBand.STANDARD, yr2025, yr2025, 10)
+        )
+        repeat(6) { q ->
+            bank = FaceClusteringEngine.updatePrototypeBank(
+                existing = bank,
+                newEmbedding = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 0.9f, 0.1f * (q + 1), 0f)),
+                ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                photoEpochMs = yr2004 + q * 130 * dayMs, // distinct >90d quarters
+                maxPrototypes = FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON
+            )
+        }
+        assertEquals(FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON, bank.size)
+        val survivingAdult = bank.firstOrNull { it.ageBand == FaceClusteringEngine.FaceAgeBand.STANDARD }
+        assertNotNull("Adult prototype must survive baby quarterly compaction", survivingAdult)
+        assertTrue(FaceClusteringEngine.cosineSimilarity(survivingAdult!!.embedding, adultVec) > 0.999f)
+    }
+
+    @Test
+    fun linkedMultiAgePrototypes_matchFutureBabyAndAdultPhotosWhileStillBlockingUnrelatedInfants() {
+        val dayMs = 24L * 60L * 60L * 1000L
+        val yr2004 = 1_088_640_000_000L
+        val yr2025 = 1_751_328_000_000L
+
+        val adultAlexVec = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val babyAlexVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 1f, 0f, 0f))
+
+        // Adult Alex AFTER user linked his 2004 baby photos: holds both adult & baby prototypes!
+        val alexWithLinkedBaby = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_alex",
+            centroid = adultAlexVec,
+            sampleCount = 22,
+            isNamed = true,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            minPhotoEpochMs = yr2004,
+            maxPhotoEpochMs = yr2025,
+            prototypes = listOf(
+                FaceClusteringEngine.FacePrototype(
+                    embedding = adultAlexVec,
+                    ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+                    minEpochMs = yr2025 - 300 * dayMs,
+                    maxEpochMs = yr2025,
+                    sampleCount = 19
+                ),
+                FaceClusteringEngine.FacePrototype(
+                    embedding = babyAlexVec,
+                    ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                    minEpochMs = yr2004,
+                    maxEpochMs = yr2004 + 45 * dayMs,
+                    sampleCount = 3
+                )
+            )
+        )
+
+        // 1. Newly scanned 2004 baby photo of Alex -> matches Alex automatically via linked baby prototype!
+        val new2004BabyAlex = FaceClusteringEngine.l2Normalize(floatArrayOf(0.05f, 0.88f, 0.47f, 0f)) // ~0.88 to babyAlex
+        val babyMatch = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = new2004BabyAlex,
+            candidates = listOf(alexWithLinkedBaby),
+            faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            photoEpochMs = yr2004 + 60 * dayMs
+        )
+        assertEquals("p_alex", babyMatch?.personId)
+
+        // 2. Newly scanned 2025 adult photo of Alex -> matches Alex automatically via adult prototype!
+        val new2025AdultAlex = FaceClusteringEngine.l2Normalize(floatArrayOf(0.86f, 0.05f, 0.50f, 0f))
+        val adultMatch = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = new2025AdultAlex,
+            candidates = listOf(alexWithLinkedBaby),
+            faceAgeBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            photoEpochMs = yr2025 + 10 * dayMs
+        )
+        assertEquals("p_alex", adultMatch?.personId)
+
+        // 3. A 2025 photo of a DIFFERENT baby (even visually close to babyAlexVec!) MUST NOT attach to
+        //    Alex because the 2004 baby prototype's 120-day temporal guard blocks 2025 AND the adult
+        //    prototype's hard adult-vs-infant firewall blocks infants!
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = new2004BabyAlex,
+                candidates = listOf(alexWithLinkedBaby),
+                faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                photoEpochMs = yr2025 + 5 * dayMs
+            )
+        )
+    }
+
+    @Test
+    fun youthContextMatching_boostsSameBurstAndParentCoOccurrenceWhilePreservingVisualFloorAndSiblingSeparation() {
+        val minMs = 60L * 1000L
+        val t0 = 1_735_689_600_000L // Jan 1 2025
+        val miaVec = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        // Cosine 0.71: below raw 0.75 infant bar, above 0.62 visual floor -> needs genuine burst/parent context
+        val miaBurstAngleVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.71f, 0.704f, 0f, 0f))
+        // Cosine 0.50: below 0.62 visual floor -> NEVER eligible for context boost!
+        val unrelatedBabyVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.50f, 0.866f, 0f, 0f))
+
+        val miaCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "baby_mia",
+            centroid = miaVec,
+            sampleCount = 4,
+            isNamed = true,
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 10 * minMs,
+            companionAdultCounts = mapOf("p_mom" to 3, "p_dad" to 2),
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(
+                    epochMs = t0 + 2 * minMs,
+                    albumId = "album_camera",
+                    city = "Amsterdam"
+                )
+            )
+        )
+
+        val strongContext = FaceClusteringEngine.PhotoMatchContext(
+            photoEpochMs = t0 + 6 * minMs, // 4 min after previous Mia photo
+            albumId = "album_camera",
+            city = "Amsterdam",
+            coOccurringAdultIds = setOf("p_mom", "p_dad")
+        )
+
+        // 1. Direct bonus check: capped at MAX_CONTEXT_SIMILARITY_BONUS (0.070) for 0.71 face, 0.0 for 0.50 face
+        val validBonus = FaceClusteringEngine.computeContextSimilarityBonus(
+            faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            matchedPrototypeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            context = strongContext,
+            candidate = miaCluster,
+            rawVisualSimilarity = 0.71f
+        )
+        assertEquals(FaceClusteringEngine.MAX_CONTEXT_SIMILARITY_BONUS, validBonus, 1e-4f)
+
+        val blockedBonus = FaceClusteringEngine.computeContextSimilarityBonus(
+            faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            matchedPrototypeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            context = strongContext,
+            candidate = miaCluster,
+            rawVisualSimilarity = 0.50f
+        )
+        assertEquals(0f, blockedBonus, 1e-4f)
+
+        // 2. Outside the burst/outing window & without parent context, 0.71 infant face stays unmatched;
+        //    WITH same-burst + parent context it attaches cleanly!
+        val dayMs = 24L * 60L * 60L * 1000L
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = miaBurstAngleVec,
+                candidates = listOf(miaCluster),
+                faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                photoEpochMs = t0 + 5 * dayMs
+            )
+        )
+        val matchedWithContext = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = miaBurstAngleVec,
+            candidates = listOf(miaCluster),
+            faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            photoEpochMs = t0 + 6 * minMs,
+            context = strongContext
+        )
+        assertEquals("baby_mia", matchedWithContext?.personId)
+
+        // 3. Unrelated baby at 0.50 in the exact same burst with Mom & Dad STILL never attaches!
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = unrelatedBabyVec,
+                candidates = listOf(miaCluster),
+                faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                photoEpochMs = t0 + 6 * minMs,
+                context = strongContext
+            )
+        )
+
+        // 4. Two twin/sibling babies sharing Mom & Dad + same burst: even when rawSim (0.78 vs 0.76)
+        //    plus +0.07 shared context pushes effSim to 0.85 vs 0.83, the ambiguity guard checks raw
+        //    visual similarity (< 0.84) and gap (0.02 < 0.080) and BLOCKS mixing siblings!
+        val siblingNoel = miaCluster.copy(
+            personId = "baby_noel",
+            centroid = FaceClusteringEngine.l2Normalize(floatArrayOf(0.85f, 0.5268f, 0f, 0f))
+        )
+        // dot with mia(1,0,0,0) = 0.78; dot with noel(0.85,0.5268,0,0) = 0.78*0.85 + 0.20*0.5268 = 0.768
+        val ambiguousBetweenSiblings = FaceClusteringEngine.l2Normalize(floatArrayOf(0.78f, 0.20f, 0.593f, 0f))
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = ambiguousBetweenSiblings,
+                candidates = listOf(miaCluster, siblingNoel),
+                faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                photoEpochMs = t0 + 6 * minMs,
+                context = strongContext
+            )
+        )
+    }
+
+    @Test
+    fun ageProgressionMergeSuggestionsAndLinkCandidateRanking_surfaceFamilyBridgesAndEarlierEras() {
+        val yrMs = 365L * 24L * 60L * 60L * 1000L
+        val yr2004 = 1_088_640_000_000L
+        val yr2021 = 1_625_097_600_000L
+        val yr2023 = yr2021 + 2 * yrMs
+        val yr2025 = yr2021 + 4 * yrMs
+
+        val babyLeoVec = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        // Cosine 0.56: below solo infant 0.68 bar, but strong enough for a family-backed Age-Bridge prompt!
+        val childLeoVec = FaceClusteringEngine.l2Normalize(floatArrayOf(0.56f, 0.828f, 0f, 0f))
+
+        val babyLeo = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_baby_leo",
+            centroid = babyLeoVec,
+            sampleCount = 4,
+            isNamed = false,
+            photoIds = setOf("b1", "b2", "b3", "b4"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            minPhotoEpochMs = yr2021,
+            maxPhotoEpochMs = yr2021 + 90L * 24L * 60L * 60L * 1000L,
+            companionAdultCounts = mapOf("p_mom" to 3, "p_dad" to 2)
+        )
+        val childLeo = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_child_leo",
+            centroid = childLeoVec,
+            sampleCount = 6,
+            isNamed = true,
+            photoIds = setOf("c1", "c2", "c3", "c4", "c5", "c6"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            minPhotoEpochMs = yr2023,
+            maxPhotoEpochMs = yr2023 + 120L * 24L * 60L * 60L * 1000L,
+            companionAdultCounts = mapOf("p_mom" to 4, "p_dad" to 3)
+        )
+
+        val suggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(childLeo, babyLeo))
+        assertEquals(1, suggestions.size)
+        assertEquals(FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE, suggestions[0].reason)
+        assertEquals("p_child_leo", suggestions[0].targetPersonId)
+        assertEquals("p_baby_leo", suggestions[0].sourcePersonId)
+
+        // Ranking candidates for Adult Alex's "Link baby / earlier photos" picker:
+        val adultAlex = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_alex",
+            centroid = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 0f, 1f, 0f)),
+            sampleCount = 20,
+            isNamed = true,
+            photoIds = setOf("a1", "a2", "p_family_dinner"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            minPhotoEpochMs = yr2023,
+            maxPhotoEpochMs = yr2025,
+            companionAdultCounts = mapOf("p_mom" to 5, "p_dad" to 4)
+        )
+        val oldBabyAlex = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_old_baby_alex",
+            centroid = FaceClusteringEngine.l2Normalize(floatArrayOf(0.2f, 0.2f, 0.95f, 0f)),
+            sampleCount = 5,
+            isNamed = false,
+            photoIds = setOf("old1", "old2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            minPhotoEpochMs = yr2004,
+            maxPhotoEpochMs = yr2004 + yrMs,
+            companionAdultCounts = mapOf("p_mom" to 3, "p_dad" to 2)
+        )
+        val momSamePhoto = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_mom",
+            centroid = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 1f, 0f, 0f)),
+            sampleCount = 30,
+            isNamed = true,
+            photoIds = setOf("p_family_dinner", "m2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            minPhotoEpochMs = yr2004,
+            maxPhotoEpochMs = yr2025
+        )
+        val randomCoworker = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_coworker",
+            centroid = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 0f, 0f, 1f)),
+            sampleCount = 8,
+            isNamed = true,
+            photoIds = setOf("w1", "w2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            minPhotoEpochMs = yr2025,
+            maxPhotoEpochMs = yr2025
+        )
+        val familyDog = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_dog",
+            centroid = FaceClusteringEngine.l2Normalize(floatArrayOf(0f, 0f, 1f, 0f)),
+            sampleCount = 8,
+            entityKind = PersonClusterEntity.KIND_PET_DOG,
+            photoIds = setOf("d1")
+        )
+
+        val ranked = FaceClusteringEngine.rankLinkableEarlierCandidates(
+            target = adultAlex,
+            otherClusters = listOf(randomCoworker, momSamePhoto, familyDog, oldBabyAlex)
+        )
+        assertEquals(listOf("p_old_baby_alex", "p_coworker"), ranked.map { it.personId })
+        assertTrue(ranked[0].isEarlierEra)
+        assertTrue(ranked[0].isYouthCluster)
+        assertEquals(2, ranked[0].sharedFamilyCount)
+    }
+
+    @Test
+    fun faceCropLuminanceStabilizationAndYearSpanFormatting_normalizeDarkScansWithoutAlteringNormalLighting() {
+        fun packRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        // 1. Well-exposed portrait spanning 20..235 -> zero-allocation passthrough
+        val wellLit = IntArray(100) { i ->
+            val v = 20 + (i * 215) / 99
+            packRgb(v, v, v)
+        }
+        val unchanged = FaceEmbeddingEngine.stabilizeFaceCropPixelsIfNeeded(wellLit)
+        assertTrue("Well-exposed crop must pass through untouched", unchanged === wellLit)
+
+        // 2. Dim, low-contrast scanned baby photo spanning 20..85 -> brightened & contrast-expanded
+        val dimOldScan = IntArray(100) { i ->
+            val v = 20 + (i * 65) / 99
+            packRgb(v, v, v)
+        }
+        val stabilized = FaceEmbeddingEngine.stabilizeFaceCropPixelsIfNeeded(dimOldScan)
+        val oldBrightest = dimOldScan.maxOf { (it shr 16) and 0xFF }
+        val newBrightest = stabilized.maxOf { (it shr 16) and 0xFF }
+        assertTrue(
+            "Expected dim scan brightest channel to increase significantly (was $oldBrightest, now $newBrightest)",
+            newBrightest > oldBrightest + 40
+        )
+        assertEquals(0xFF, (stabilized[50] ushr 24) and 0xFF)
+
+        // 3. PersonSummary.formatYearSpan
+        val jul2004 = 1_088_640_000_000L
+        val jul2025 = 1_751_328_000_000L
+        assertNull(PersonSummary.formatYearSpan(0L, 0L))
+        assertEquals("2004", PersonSummary.formatYearSpan(jul2004, jul2004 + 86_400_000L))
+        assertEquals("2004–2025", PersonSummary.formatYearSpan(jul2004, jul2025))
     }
 }

@@ -61,7 +61,9 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,28 +72,39 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.domain.model.MediaType
+import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
 import com.luminagallery.drive.ui.components.FastScrollThumb
 import com.luminagallery.drive.ui.components.FormatUtils
+import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
+import com.luminagallery.drive.ui.components.LocalNavScopeId
+import com.luminagallery.drive.ui.components.LocalScreenRootCoords
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.MediaGridItem
 import com.luminagallery.drive.ui.components.MultiSelectActionBar
 import com.luminagallery.drive.ui.components.PersonAvatar
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
+import com.luminagallery.drive.ui.components.computeSettledScreenBounds
 import com.luminagallery.drive.ui.components.iconForObjectCategory
 import com.luminagallery.drive.ui.components.photoGridDragSelect
 
@@ -395,24 +408,77 @@ fun SearchScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(uiState.selectedPeople, key = { "active_person_${it.personId}" }) { activePerson ->
+                            val originTracker = LocalAlbumTransitionOrigin.current
+                            val navScopeId = LocalNavScopeId.current
+                            val screenCoordsHolder = LocalScreenRootCoords.current
+                            val lifecycleOwner = LocalLifecycleOwner.current
+                            val hostView = LocalView.current
+                            val personKey = "person_${activePerson.personId}"
+                            val boundsToken = remember(personKey, navScopeId) { originTracker.allocateBoundsToken() }
+                            val avatarCoordsRef = remember { arrayOf<LayoutCoordinates?>(null) }
+                            val coverInfo = remember(activePerson.coverCropPath, activePerson.isPet) {
+                                AlbumCoverMorphInfo.Person(activePerson.coverCropPath, activePerson.isPet)
+                            }
+                            SideEffect { originTracker.recordAlbumCover(personKey, coverInfo) }
+                            DisposableEffect(personKey, navScopeId, boundsToken) {
+                                onDispose {
+                                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                        originTracker.clearBounds(personKey, navScopeId, boundsToken)
+                                    }
+                                }
+                            }
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = MaterialTheme.colorScheme.primaryContainer,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
-                                    .clickable { onOpenPersonDetail(activePerson.personId) }
+                                    .clickable {
+                                        avatarCoordsRef[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }?.let { rect ->
+                                            originTracker.recordBounds(
+                                                key = personKey,
+                                                boundsInRoot = rect,
+                                                rootWidth = hostView.width.toFloat(),
+                                                rootHeight = hostView.height.toFloat(),
+                                                markAsLast = true,
+                                                scopeId = navScopeId,
+                                                token = boundsToken
+                                            )
+                                        }
+                                        originTracker.recordAlbumCover(personKey, coverInfo)
+                                        onOpenPersonDetail(activePerson.personId)
+                                    }
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier.padding(start = 4.dp, end = 10.dp, top = 4.dp, bottom = 4.dp)
                                 ) {
-                                    PersonAvatar(
-                                        cropPath = activePerson.coverCropPath,
-                                        contentDescription = activePerson.displayTitle,
-                                        size = 24.dp,
-                                        isPet = activePerson.isPet
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .onGloballyPositioned { coords ->
+                                                avatarCoordsRef[0] = coords
+                                                val rect = computeSettledScreenBounds(coords, screenCoordsHolder) ?: return@onGloballyPositioned
+                                                originTracker.recordBounds(
+                                                    key = personKey,
+                                                    boundsInRoot = rect,
+                                                    rootWidth = hostView.width.toFloat(),
+                                                    rootHeight = hostView.height.toFloat(),
+                                                    markAsLast = false,
+                                                    scopeId = navScopeId,
+                                                    token = boundsToken
+                                                )
+                                            }
+                                            .graphicsLayer {
+                                                alpha = if (originTracker.isSourceHidden(navScopeId, personKey)) 0f else 1f
+                                            }
+                                    ) {
+                                        PersonAvatar(
+                                            cropPath = activePerson.coverCropPath,
+                                            contentDescription = activePerson.displayTitle,
+                                            size = 24.dp,
+                                            isPet = activePerson.isPet
+                                        )
+                                    }
                                     Text(
                                         text = activePerson.displayTitle,
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -534,6 +600,25 @@ fun SearchScreen(
                                         contentPadding = PaddingValues(horizontal = 2.dp)
                                     ) {
                                         items(uiState.suggestedPeople, key = { "person_${it.personId}" }) { person ->
+                                            val originTracker = LocalAlbumTransitionOrigin.current
+                                            val navScopeId = LocalNavScopeId.current
+                                            val screenCoordsHolder = LocalScreenRootCoords.current
+                                            val lifecycleOwner = LocalLifecycleOwner.current
+                                            val hostView = LocalView.current
+                                            val personKey = "person_${person.personId}"
+                                            val boundsToken = remember(personKey, navScopeId) { originTracker.allocateBoundsToken() }
+                                            val avatarCoordsRef = remember { arrayOf<LayoutCoordinates?>(null) }
+                                            val coverInfo = remember(person.coverCropPath, person.isPet) {
+                                                AlbumCoverMorphInfo.Person(person.coverCropPath, person.isPet)
+                                            }
+                                            SideEffect { originTracker.recordAlbumCover(personKey, coverInfo) }
+                                            DisposableEffect(personKey, navScopeId, boundsToken) {
+                                                onDispose {
+                                                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                                        originTracker.clearBounds(personKey, navScopeId, boundsToken)
+                                                    }
+                                                }
+                                            }
                                             Column(
                                                 horizontalAlignment = Alignment.CenterHorizontally,
                                                 modifier = Modifier
@@ -546,18 +631,50 @@ fun SearchScreen(
                                                         },
                                                         onLongClick = {
                                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            avatarCoordsRef[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }?.let { rect ->
+                                                                originTracker.recordBounds(
+                                                                    key = personKey,
+                                                                    boundsInRoot = rect,
+                                                                    rootWidth = hostView.width.toFloat(),
+                                                                    rootHeight = hostView.height.toFloat(),
+                                                                    markAsLast = true,
+                                                                    scopeId = navScopeId,
+                                                                    token = boundsToken
+                                                                )
+                                                            }
+                                                            originTracker.recordAlbumCover(personKey, coverInfo)
                                                             onOpenPersonDetail(person.personId)
                                                         }
                                                     )
                                                     .padding(vertical = 4.dp)
                                             ) {
-                                                PersonAvatar(
-                                                    cropPath = person.coverCropPath,
-                                                    contentDescription = person.displayTitle,
-                                                    size = 60.dp,
-                                                    isFavorite = person.isFavorite,
-                                                    isPet = person.isPet
-                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .onGloballyPositioned { coords ->
+                                                            avatarCoordsRef[0] = coords
+                                                            val rect = computeSettledScreenBounds(coords, screenCoordsHolder) ?: return@onGloballyPositioned
+                                                            originTracker.recordBounds(
+                                                                key = personKey,
+                                                                boundsInRoot = rect,
+                                                                rootWidth = hostView.width.toFloat(),
+                                                                rootHeight = hostView.height.toFloat(),
+                                                                markAsLast = false,
+                                                                scopeId = navScopeId,
+                                                                token = boundsToken
+                                                            )
+                                                        }
+                                                        .graphicsLayer {
+                                                            alpha = if (originTracker.isSourceHidden(navScopeId, personKey)) 0f else 1f
+                                                        }
+                                                ) {
+                                                    PersonAvatar(
+                                                        cropPath = person.coverCropPath,
+                                                        contentDescription = person.displayTitle,
+                                                        size = 60.dp,
+                                                        isFavorite = person.isFavorite,
+                                                        isPet = person.isPet
+                                                    )
+                                                }
                                                 Spacer(Modifier.height(6.dp))
                                                 Text(
                                                     text = if (person.isNamed) person.name else person.displayTitle,

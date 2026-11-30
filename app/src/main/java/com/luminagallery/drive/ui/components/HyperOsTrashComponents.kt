@@ -3,6 +3,7 @@ package com.luminagallery.drive.ui.components
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -43,7 +44,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -180,11 +184,29 @@ fun HyperOsTrashConfirmSheet(
         else -> Icons.Rounded.RestoreFromTrash
     }
 
+    val scope = rememberCoroutineScope()
     var visible by remember { mutableStateOf(false) }
+    var isClosing by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { visible = true }
 
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (visible) 0.56f else 0f,
+        animationSpec = tween(durationMillis = if (visible) 200 else 150),
+        label = "trashSheetScrimAlpha"
+    )
+
+    fun dismissAnimated(then: () -> Unit) {
+        if (isClosing) return
+        isClosing = true
+        visible = false
+        scope.launch {
+            delay(150L)
+            then()
+        }
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { dismissAnimated(onDismiss) },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false
@@ -193,11 +215,11 @@ fun HyperOsTrashConfirmSheet(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.56f))
+                .background(Color.Black.copy(alpha = scrimAlpha))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = onDismiss
+                    onClick = { dismissAnimated(onDismiss) }
                 ),
             contentAlignment = Alignment.BottomCenter
         ) {
@@ -210,7 +232,10 @@ fun HyperOsTrashConfirmSheet(
                     ),
                     initialOffsetY = { it / 2 }
                 ) + fadeIn(tween(170)),
-                exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(130))
+                exit = slideOutVertically(
+                    animationSpec = tween(150, easing = OneUiMotion.FluidEasing),
+                    targetOffsetY = { it / 2 }
+                ) + fadeOut(tween(130))
             ) {
                 Surface(
                     shape = RoundedCornerShape(28.dp),
@@ -363,7 +388,7 @@ fun HyperOsTrashConfirmSheet(
                                     .background(cancelBg)
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onDismiss()
+                                        dismissAnimated(onDismiss)
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -383,7 +408,7 @@ fun HyperOsTrashConfirmSheet(
                                     .background(confirmBg)
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onConfirm()
+                                        dismissAnimated(onConfirm)
                                     },
                                 contentAlignment = Alignment.Center
                             ) {

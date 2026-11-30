@@ -30,6 +30,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -43,14 +44,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.allowRgb565
@@ -100,8 +104,21 @@ fun CollectionCard(
     )
 
     val originTracker = LocalAlbumTransitionOrigin.current
+    val navScopeId = LocalNavScopeId.current
+    val screenCoordsHolder = LocalScreenRootCoords.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val hostView = LocalView.current
+    val boundsToken = remember(collection.id, navScopeId) { originTracker.allocateBoundsToken() }
+    val coverCoordsRef = remember { arrayOf<LayoutCoordinates?>(null) }
     val coverBoundsRef = remember { arrayOf<androidx.compose.ui.geometry.Rect?>(null) }
+
+    DisposableEffect(collection.id, navScopeId, boundsToken) {
+        onDispose {
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                originTracker.clearBounds(collection.id, navScopeId, boundsToken)
+            }
+        }
+    }
 
     val coverMorphInfo = remember(collection.previewCovers, collection.hasDriveChild, isUnmeteredWifi) {
         when (collection.previewCovers.size) {
@@ -124,13 +141,17 @@ fun CollectionCard(
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = {
-                    coverBoundsRef[0]?.let { rect ->
+                    val liveRect = coverCoordsRef[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }
+                        ?: coverBoundsRef[0]
+                    liveRect?.let { rect ->
                         originTracker.recordBounds(
                             key = collection.id,
                             boundsInRoot = rect,
                             rootWidth = hostView.width.toFloat(),
                             rootHeight = hostView.height.toFloat(),
-                            markAsLast = true
+                            markAsLast = true,
+                            scopeId = navScopeId,
+                            token = boundsToken
                         )
                     }
                     onClick()
@@ -141,18 +162,21 @@ fun CollectionCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .onGloballyPositioned { coords ->
-                    val rect = coords.boundsInRoot()
+                    coverCoordsRef[0] = coords
+                    val rect = computeSettledScreenBounds(coords, screenCoordsHolder) ?: return@onGloballyPositioned
                     coverBoundsRef[0] = rect
                     originTracker.recordBounds(
                         key = collection.id,
                         boundsInRoot = rect,
                         rootWidth = hostView.width.toFloat(),
                         rootHeight = hostView.height.toFloat(),
-                        markAsLast = false
+                        markAsLast = false,
+                        scopeId = navScopeId,
+                        token = boundsToken
                     )
                 }
                 .graphicsLayer {
-                    alpha = if (originTracker.activeMorphKey == collection.id) 0f else 1f
+                    alpha = if (originTracker.isSourceHidden(navScopeId, collection.id)) 0f else 1f
                     scaleX = coverScale
                     scaleY = coverScale
                 }
@@ -212,9 +236,11 @@ fun CollectionCoverArtwork(
     isUnmeteredWifi: Boolean,
     modifier: Modifier = Modifier,
     isSelectionMode: Boolean = false,
-    isSelected: Boolean = false
+    isSelected: Boolean = false,
+    cornerRadius: Dp = 18.dp,
+    showBorder: Boolean = true
 ) {
-    val coverShape = CollectionCoverShape
+    val coverShape = if (cornerRadius == 18.dp) CollectionCoverShape else RoundedCornerShape(cornerRadius)
     val dividerColor = MaterialTheme.colorScheme.background
     val gap = 2.dp
 
@@ -222,16 +248,22 @@ fun CollectionCoverArtwork(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .clip(coverShape)
+            .then(if (cornerRadius > 0.dp) Modifier.clip(coverShape) else Modifier)
             .background(dividerColor)
-            .border(
-                width = if (isSelected) 2.dp else 0.5.dp,
-                color = if (isSelected) {
-                    MaterialTheme.colorScheme.primary
+            .then(
+                if (showBorder) {
+                    Modifier.border(
+                        width = if (isSelected) 2.dp else 0.5.dp,
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        },
+                        shape = coverShape
+                    )
                 } else {
-                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                },
-                shape = coverShape
+                    Modifier
+                }
             )
     ) {
         when (previewCovers.size) {

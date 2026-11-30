@@ -31,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -44,12 +45,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.allowRgb565
@@ -97,8 +100,22 @@ fun MediaGridItem(
     val context = LocalContext.current
     val imageLoader = LocalGalleryImageLoader.current
     val originTracker = LocalAlbumTransitionOrigin.current
+    val navScopeId = LocalNavScopeId.current
+    val screenCoordsHolder = LocalScreenRootCoords.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val hostView = LocalView.current
+    val boundsKey = "media_${item.id}"
+    val boundsToken = remember(boundsKey, navScopeId) { originTracker.allocateBoundsToken() }
+    val tileCoordsRef = remember { arrayOf<LayoutCoordinates?>(null) }
     val tileBoundsRef = remember { arrayOf<androidx.compose.ui.geometry.Rect?>(null) }
+
+    DisposableEffect(boundsKey, navScopeId, boundsToken) {
+        onDispose {
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                originTracker.clearBounds(boundsKey, navScopeId, boundsToken)
+            }
+        }
+    }
 
     // Unconditional animation state slots so toggling selection mode never causes positional-slot pops
     val insetPaddingRaw by animateDpAsState(
@@ -205,13 +222,17 @@ fun MediaGridItem(
 
     val handleClick: () -> Unit = {
         originTracker.recordTappedMediaItem(item)
-        tileBoundsRef[0]?.let { rect ->
+        val liveRect = tileCoordsRef[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }
+            ?: tileBoundsRef[0]
+        liveRect?.let { rect ->
             originTracker.recordBounds(
-                key = "media_${item.id}",
+                key = boundsKey,
                 boundsInRoot = rect,
                 rootWidth = hostView.width.toFloat(),
                 rootHeight = hostView.height.toFloat(),
-                markAsLast = true
+                markAsLast = true,
+                scopeId = navScopeId,
+                token = boundsToken
             )
         }
         onClick()
@@ -237,18 +258,21 @@ fun MediaGridItem(
             .fillMaxWidth()
             .aspectRatio(1f)
             .onGloballyPositioned { coords ->
-                val rect = coords.boundsInRoot()
+                tileCoordsRef[0] = coords
+                val rect = computeSettledScreenBounds(coords, screenCoordsHolder) ?: return@onGloballyPositioned
                 tileBoundsRef[0] = rect
                 originTracker.recordBounds(
-                    key = "media_${item.id}",
+                    key = boundsKey,
                     boundsInRoot = rect,
                     rootWidth = hostView.width.toFloat(),
                     rootHeight = hostView.height.toFloat(),
-                    markAsLast = false
+                    markAsLast = false,
+                    scopeId = navScopeId,
+                    token = boundsToken
                 )
             }
             .graphicsLayer {
-                alpha = if (originTracker.activeMorphKey == "media_${item.id}") 0f else 1f
+                alpha = if (originTracker.isSourceHidden(navScopeId, boundsKey)) 0f else 1f
                 if (pressScale != 1f) {
                     scaleX = pressScale
                     scaleY = pressScale

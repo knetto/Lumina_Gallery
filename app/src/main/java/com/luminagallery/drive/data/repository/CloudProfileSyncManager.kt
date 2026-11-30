@@ -167,7 +167,8 @@ data class CloudPreferencesPayload(
     val wifiOnlyHighRes: Boolean = true,
     val autoCheckUpdates: Boolean = true,
     val stripLocationOnShare: Boolean = true,
-    val lockHiddenAlbums: Boolean = false
+    val lockHiddenAlbums: Boolean = false,
+    val skipYoungChildrenInPeople: Boolean = false
 )
 
 @Serializable
@@ -2240,7 +2241,8 @@ private fun UserPreferences.toCloudPayload(): CloudPreferencesPayload =
         wifiOnlyHighRes = wifiOnlyHighRes,
         autoCheckUpdates = autoCheckUpdates,
         stripLocationOnShare = stripLocationOnShare,
-        lockHiddenAlbums = lockHiddenAlbums
+        lockHiddenAlbums = lockHiddenAlbums,
+        skipYoungChildrenInPeople = skipYoungChildrenInPeople
     )
 
 private fun CloudPreferencesPayload.toUserPreferences(current: UserPreferences): UserPreferences =
@@ -2273,5 +2275,6 @@ private fun CloudPreferencesPayload.toUserPreferences(current: UserPreferences):
         wifiOnlyHighRes = wifiOnlyHighRes,
         autoCheckUpdates = autoCheckUpdates,
         stripLocationOnShare = stripLocationOnShare,
-        lockHiddenAlbums = lockHiddenAlbums
+        lockHiddenAlbums = lockHiddenAlbums,
+        skipYoungChildrenInPeople = skipYoungChildrenInPeople
     )

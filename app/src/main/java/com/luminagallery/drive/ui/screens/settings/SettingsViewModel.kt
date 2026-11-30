@@ -136,11 +136,14 @@ class SettingsViewModel(
 
     private val smartStatusFlow = combine(
         smartRecognitionManager.progress,
-        smartRecognitionManager.allPersonsFlow,
+        combine(
+            smartRecognitionManager.allPersonsFlow,
+            preferencesManager.preferencesFlow
+        ) { persons, prefs -> persons to prefs.skipYoungChildrenInPeople },
         smartRecognitionManager.allActiveLightFacesFlow,
         ocrIndexerManager.progress,
         extrasRepository.ocrTextMapFlow
-    ) { smartProg, persons, faces, ocrProg, ocrMap ->
+    ) { smartProg, (persons, skipYoungChildren), faces, ocrProg, ocrMap ->
         val photoCountByPerson = HashMap<String, MutableSet<String>>(persons.size)
         for (f in faces) {
             val pid = f.personId ?: continue
@@ -150,6 +153,7 @@ class SettingsViewModel(
         var petsCount = 0
         for (p in persons) {
             if (p.isHidden) continue
+            if (skipYoungChildren && p.isInfantOrToddler && p.name.isBlank() && !p.isFavorite) continue
             val count = photoCountByPerson[p.personId]?.size ?: 0
             if (count <= 0) continue
             if (!PetRecognitionEngine.shouldDisplayCluster(p.entityKind, count, p.name.isNotBlank(), p.isFavorite)) {
@@ -552,6 +556,17 @@ class SettingsViewModel(
         }
     }
 
+    fun setSkipYoungChildrenInPeople(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesManager.setSkipYoungChildrenInPeople(enabled)
+            snackbarFlow.value = if (enabled) {
+                "Skipping unnamed babies & toddlers in People"
+            } else {
+                "Grouping babies & young children with strict anti-mix protection"
+            }
+        }
+    }
+
     fun checkForUpdatesManually() {
         viewModelScope.launch {
             when (val result = appUpdateManager.checkForUpdate(manual = true)) {
@@ -589,6 +604,7 @@ class SettingsViewModel(
             preferencesManager.setWifiOnlyHighRes(defaults.wifiOnlyHighRes)
             preferencesManager.setExternalGallery(defaults.externalGalleryPackage, defaults.externalGalleryLabel)
             preferencesManager.setAutoCheckUpdates(defaults.autoCheckUpdates)
+            preferencesManager.setSkipYoungChildrenInPeople(defaults.skipYoungChildrenInPeople)
             // Never reset `lockHiddenAlbums` here — turning off biometric lock must always require
             // explicit biometric authentication in Privacy & Security.
             preferencesManager.setBackgroundSyncEnabled(defaults.backgroundSyncEnabled)

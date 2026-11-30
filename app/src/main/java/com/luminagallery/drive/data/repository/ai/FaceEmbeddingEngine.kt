@@ -93,6 +93,117 @@ class FaceEmbeddingEngine(private val context: Context) {
     }
 
     /**
+     * Unified face detection representation in full scan-bitmap coordinates, shared cleanly
+     * between full-image ML Kit Pass 1 and zoomed overlapping tiled group-photo detections.
+     */
+    data class DetectedFaceCandidate(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float,
+        val eulerX: Float,
+        val eulerY: Float,
+        val eulerZ: Float,
+        val leftEye: FaceClusteringEngine.Point2D?,
+        val rightEye: FaceClusteringEngine.Point2D?,
+        val nose: FaceClusteringEngine.Point2D?,
+        val mouthLeft: FaceClusteringEngine.Point2D?,
+        val mouthRight: FaceClusteringEngine.Point2D?,
+        val mouthBottom: FaceClusteringEngine.Point2D?,
+        val leftEyeOpenProb: Float?,
+        val rightEyeOpenProb: Float?,
+        val smilingProb: Float?,
+        val sourceTileScale: Float = 1f
+    ) {
+        val width: Float get() = (right - left).coerceAtLeast(0f)
+        val height: Float get() = (bottom - top).coerceAtLeast(0f)
+        val centerX: Float get() = (left + right) * 0.5f
+        val centerY: Float get() = (top + bottom) * 0.5f
+        val hasClassification: Boolean
+            get() = leftEyeOpenProb != null || rightEyeOpenProb != null || smilingProb != null
+
+        val primaryMouthPoint: FaceClusteringEngine.Point2D?
+            get() = when {
+                mouthBottom != null -> mouthBottom
+                mouthLeft != null && mouthRight != null -> FaceClusteringEngine.Point2D(
+                    (mouthLeft.x + mouthRight.x) * 0.5f,
+                    (mouthLeft.y + mouthRight.y) * 0.5f
+                )
+                mouthLeft != null -> mouthLeft
+                mouthRight != null -> mouthRight
+                else -> null
+            }
+
+        val landmarkCompletenessCount: Int
+            get() = (if (leftEye != null) 1 else 0) +
+                (if (rightEye != null) 1 else 0) +
+                (if (nose != null) 1 else 0) +
+                (if (primaryMouthPoint != null) 1 else 0)
+
+        fun scaledTo(scaleX: Float, scaleY: Float): DetectedFaceCandidate {
+            fun FaceClusteringEngine.Point2D?.scale(): FaceClusteringEngine.Point2D? =
+                this?.let { FaceClusteringEngine.Point2D(it.x * scaleX, it.y * scaleY) }
+            return copy(
+                left = left * scaleX,
+                top = top * scaleY,
+                right = right * scaleX,
+                bottom = bottom * scaleY,
+                leftEye = leftEye.scale(),
+                rightEye = rightEye.scale(),
+                nose = nose.scale(),
+                mouthLeft = mouthLeft.scale(),
+                mouthRight = mouthRight.scale(),
+                mouthBottom = mouthBottom.scale()
+            )
+        }
+
+        fun toNormalizedBox(imageWidth: Float, imageHeight: Float): PersonMemoryEngine.FaceBox {
+            val w = imageWidth.coerceAtLeast(1f)
+            val h = imageHeight.coerceAtLeast(1f)
+            return PersonMemoryEngine.FaceBox(
+                left = (left / w).coerceIn(0f, 1f),
+                top = (top / h).coerceIn(0f, 1f),
+                right = (right / w).coerceIn(0f, 1f),
+                bottom = (bottom / h).coerceIn(0f, 1f)
+            )
+        }
+
+        companion object {
+            fun fromMlKitFace(
+                face: Face,
+                offsetX: Float = 0f,
+                offsetY: Float = 0f,
+                sourceTileScale: Float = 1f
+            ): DetectedFaceCandidate {
+                val box = face.boundingBox
+                fun lm(type: Int): FaceClusteringEngine.Point2D? =
+                    face.getLandmark(type)?.position?.let {
+                        FaceClusteringEngine.Point2D(it.x + offsetX, it.y + offsetY)
+                    }
+                return DetectedFaceCandidate(
+                    left = box.left.toFloat() + offsetX,
+                    top = box.top.toFloat() + offsetY,
+                    right = box.right.toFloat() + offsetX,
+                    bottom = box.bottom.toFloat() + offsetY,
+                    eulerX = face.headEulerAngleX,
+                    eulerY = face.headEulerAngleY,
+                    eulerZ = face.headEulerAngleZ,
+                    leftEye = lm(FaceLandmark.LEFT_EYE),
+                    rightEye = lm(FaceLandmark.RIGHT_EYE),
+                    nose = lm(FaceLandmark.NOSE_BASE),
+                    mouthLeft = lm(FaceLandmark.MOUTH_LEFT),
+                    mouthRight = lm(FaceLandmark.MOUTH_RIGHT),
+                    mouthBottom = lm(FaceLandmark.MOUTH_BOTTOM),
+                    leftEyeOpenProb = face.leftEyeOpenProbability,
+                    rightEyeOpenProb = face.rightEyeOpenProbability,
+                    smilingProb = face.smilingProbability,
+                    sourceTileScale = sourceTileScale
+                )
+            }
+        }
+    }
+
+    /**
      * Extracts a canonical 5-point InsightFace aligned `outputSize x outputSize` bitmap for
      * MobileFaceNet recognition, falling back cleanly to eye-straightened tight box crop if
      * landmarks cannot form a valid similarity transform.
@@ -101,40 +212,57 @@ class FaceEmbeddingEngine(private val context: Context) {
         source: Bitmap,
         face: Face,
         outputSize: Int = inputWidth
+    ): Bitmap? = extractCanonicalRecognitionCrop(
+        source = source,
+        candidate = DetectedFaceCandidate.fromMlKitFace(face),
+        outputSize = outputSize
+    )
+
+    fun extractCanonicalRecognitionCrop(
+        source: Bitmap,
+        candidate: DetectedFaceCandidate,
+        outputSize: Int = inputWidth,
+        templateScaleFactor: Float = 1.0f
     ): Bitmap? = runCatching {
-        val eye1 = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
-        val eye2 = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
-        val nose = face.getLandmark(FaceLandmark.NOSE_BASE)?.position
-        val mouthL = face.getLandmark(FaceLandmark.MOUTH_LEFT)?.position
-        val mouthR = face.getLandmark(FaceLandmark.MOUTH_RIGHT)?.position
-        val mouthB = face.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position
+        val eye1 = candidate.leftEye
+        val eye2 = candidate.rightEye
+        val nose = candidate.nose
+        val mouthL = candidate.mouthLeft
+        val mouthR = candidate.mouthRight
+        val mouthB = candidate.mouthBottom
+
+        fun scaleCanonical(p: FaceClusteringEngine.Point2D): FaceClusteringEngine.Point2D {
+            if (templateScaleFactor == 1.0f) return p
+            val cx = 56f
+            val cy = 56f
+            return FaceClusteringEngine.Point2D(
+                x = cx + (p.x - cx) * templateScaleFactor,
+                y = cy + (p.y - cy) * templateScaleFactor
+            )
+        }
 
         if (eye1 != null && eye2 != null) {
-            val p1 = FaceClusteringEngine.Point2D(eye1.x, eye1.y)
-            val p2 = FaceClusteringEngine.Point2D(eye2.x, eye2.y)
             // Always sort viewer-left (smaller x) -> viewer-right (larger x)
-            val (viewerLeftEye, viewerRightEye) = if (p1.x <= p2.x) p1 to p2 else p2 to p1
+            val (viewerLeftEye, viewerRightEye) = if (eye1.x <= eye2.x) eye1 to eye2 else eye2 to eye1
 
             val srcPts = mutableListOf(viewerLeftEye, viewerRightEye)
             val dstPts = mutableListOf(
-                FaceClusteringEngine.CANONICAL_112_LEFT_EYE,
-                FaceClusteringEngine.CANONICAL_112_RIGHT_EYE
+                scaleCanonical(FaceClusteringEngine.CANONICAL_112_LEFT_EYE),
+                scaleCanonical(FaceClusteringEngine.CANONICAL_112_RIGHT_EYE)
             )
             if (nose != null) {
-                srcPts.add(FaceClusteringEngine.Point2D(nose.x, nose.y))
-                dstPts.add(FaceClusteringEngine.CANONICAL_112_NOSE)
+                srcPts.add(nose)
+                dstPts.add(scaleCanonical(FaceClusteringEngine.CANONICAL_112_NOSE))
             }
             if (mouthL != null && mouthR != null) {
-                val m1 = FaceClusteringEngine.Point2D(mouthL.x, mouthL.y)
-                val m2 = FaceClusteringEngine.Point2D(mouthR.x, mouthR.y)
-                val (vMouthL, vMouthR) = if (m1.x <= m2.x) m1 to m2 else m2 to m1
+                val (vMouthL, vMouthR) = if (mouthL.x <= mouthR.x) mouthL to mouthR else mouthR to mouthL
                 srcPts.add(vMouthL)
                 srcPts.add(vMouthR)
-                dstPts.add(FaceClusteringEngine.CANONICAL_112_MOUTH_LEFT)
-                dstPts.add(FaceClusteringEngine.CANONICAL_112_MOUTH_RIGHT)
+                dstPts.add(scaleCanonical(FaceClusteringEngine.CANONICAL_112_MOUTH_LEFT))
+                dstPts.add(scaleCanonical(FaceClusteringEngine.CANONICAL_112_MOUTH_RIGHT))
             } else if (mouthB != null) {
-                srcPts.add(FaceClusteringEngine.Point2D(mouthB.x, mouthB.y))
-                dstPts.add(FaceClusteringEngine.CANONICAL_112_MOUTH_CENTER)
+                srcPts.add(mouthB)
+                dstPts.add(scaleCanonical(FaceClusteringEngine.CANONICAL_112_MOUTH_CENTER))
             }
 
             val transform = FaceClusteringEngine.solveSimilarityTransform(srcPts, dstPts, outputSize)
@@ -148,35 +276,44 @@ class FaceEmbeddingEngine(private val context: Context) {
             }
         }
 
-        extractUprightFaceCrop(source, face, paddingFactor = 1.08f, outputSize = outputSize)
+        val fallbackPadding = if (templateScaleFactor < 1.0f) 1.15f else 1.08f
+        extractUprightFaceCrop(source, candidate, paddingFactor = fallbackPadding, outputSize = outputSize)
     }.getOrNull()
 
     /**
      * Extracts a straight, upright square face crop around [face] using viewer-sorted eye roll
      * (never inverting 180 degrees!). Use [paddingFactor] ~1.62f for flattering circular avatars
-     * and AI non-human verification crops.
+     * and ~1.32f–1.55f for AI non-human verification crops.
      */
     fun extractUprightFaceCrop(
         source: Bitmap,
         face: Face,
         paddingFactor: Float = AVATAR_PADDING_FACTOR,
         outputSize: Int = AVATAR_SIZE_PX
+    ): Bitmap? = extractUprightFaceCrop(
+        source = source,
+        candidate = DetectedFaceCandidate.fromMlKitFace(face),
+        paddingFactor = paddingFactor,
+        outputSize = outputSize
+    )
+
+    fun extractUprightFaceCrop(
+        source: Bitmap,
+        candidate: DetectedFaceCandidate,
+        paddingFactor: Float = AVATAR_PADDING_FACTOR,
+        outputSize: Int = AVATAR_SIZE_PX
     ): Bitmap? = runCatching {
-        val box: Rect = face.boundingBox
-        val cx = box.exactCenterX()
-        val cy = box.exactCenterY()
-        val baseSize = max(box.width(), box.height()).toFloat().coerceAtLeast(16f)
+        val cx = candidate.centerX
+        val cy = candidate.centerY
+        val baseSize = max(candidate.width, candidate.height).coerceAtLeast(16f)
         val cropSpan = baseSize * paddingFactor
 
-        val eye1 = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
-        val eye2 = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
+        val eye1 = candidate.leftEye
+        val eye2 = candidate.rightEye
         val rollDegrees = if (eye1 != null && eye2 != null) {
-            FaceClusteringEngine.computeUprightEyeRollDegrees(
-                FaceClusteringEngine.Point2D(eye1.x, eye1.y),
-                FaceClusteringEngine.Point2D(eye2.x, eye2.y)
-            )
+            FaceClusteringEngine.computeUprightEyeRollDegrees(eye1, eye2)
         } else {
-            (-face.headEulerAngleZ).coerceIn(-45f, 45f)
+            (-candidate.eulerZ).coerceIn(-45f, 45f)
         }
 
         val verticalBiasPx = if (paddingFactor > 1.4f) -baseSize * 0.08f else 0f
@@ -215,6 +352,19 @@ class FaceEmbeddingEngine(private val context: Context) {
             outputSize = outputSize
         )
     }
+
+    fun extractAvatarPortraitCrop(
+        source: Bitmap,
+        candidate: DetectedFaceCandidate,
+        outputSize: Int = AVATAR_SIZE_PX
+    ): Bitmap? = extractAvatarPortraitCropFromBounds(
+        source = source,
+        faceLeft = candidate.left,
+        faceTop = candidate.top,
+        faceRight = candidate.right,
+        faceBottom = candidate.bottom,
+        outputSize = outputSize
+    )
 
     /**
      * Same unrotated, strictly in-bounds face-centered circular portrait crop computed from
@@ -274,24 +424,57 @@ class FaceEmbeddingEngine(private val context: Context) {
     /**
      * Computes an L2-normalized MobileFaceNet embedding for a canonical 5-point aligned [face],
      * averaging original and horizontally-flipped passes for pose invariance.
+     *
+     * When [enhancedMultiScaleTta] is enabled (used for babies, young children, and small group
+     * faces), averages 4 passes across two canonical alignment scales (`1.00×` and `0.94×` slightly
+     * wider framing) × horizontal flip, dramatically reducing landmark jitter and lighting drift.
      */
-    fun computeEmbedding(source: Bitmap, face: Face): FloatArray? {
+    fun computeEmbedding(source: Bitmap, face: Face): FloatArray? =
+        computeEmbedding(source, DetectedFaceCandidate.fromMlKitFace(face))
+
+    fun computeEmbedding(
+        source: Bitmap,
+        candidate: DetectedFaceCandidate,
+        enhancedMultiScaleTta: Boolean = false
+    ): FloatArray? {
         val interp = ensureInterpreter() ?: return null
-        val crop = extractCanonicalRecognitionCrop(
+        val embeddings = ArrayList<FloatArray>(if (enhancedMultiScaleTta) 4 else 2)
+
+        val primaryCrop = extractCanonicalRecognitionCrop(
             source = source,
-            face = face,
-            outputSize = inputWidth
+            candidate = candidate,
+            outputSize = inputWidth,
+            templateScaleFactor = 1.0f
         ) ?: return null
         try {
-            val embNormal = runInferenceSingle(interp, crop, flipHorizontal = false) ?: return null
-            val embFlipped = runInferenceSingle(interp, crop, flipHorizontal = true)
-            return if (embFlipped != null) {
-                FaceClusteringEngine.averageNormalizedEmbeddings(listOf(embNormal, embFlipped))
-            } else {
-                FaceClusteringEngine.l2Normalize(embNormal)
-            }
+            runInferenceSingle(interp, primaryCrop, flipHorizontal = false)?.let { embeddings.add(it) }
+            runInferenceSingle(interp, primaryCrop, flipHorizontal = true)?.let { embeddings.add(it) }
         } finally {
-            crop.recycle()
+            primaryCrop.recycle()
+        }
+
+        if (enhancedMultiScaleTta && embeddings.isNotEmpty()) {
+            val wideCrop = extractCanonicalRecognitionCrop(
+                source = source,
+                candidate = candidate,
+                outputSize = inputWidth,
+                templateScaleFactor = 0.94f
+            )
+            if (wideCrop != null) {
+                try {
+                    runInferenceSingle(interp, wideCrop, flipHorizontal = false)?.let { embeddings.add(it) }
+                    runInferenceSingle(interp, wideCrop, flipHorizontal = true)?.let { embeddings.add(it) }
+                } finally {
+                    wideCrop.recycle()
+                }
+            }
+        }
+
+        if (embeddings.isEmpty()) return null
+        return if (embeddings.size == 1) {
+            FaceClusteringEngine.l2Normalize(embeddings[0])
+        } else {
+            FaceClusteringEngine.averageNormalizedEmbeddings(embeddings)
         }
     }
 
@@ -309,8 +492,9 @@ class FaceEmbeddingEngine(private val context: Context) {
                 Bitmap.createScaledBitmap(bitmap, w, h, true)
             }
             try {
-                val pixels = IntArray(w * h)
-                resized.getPixels(pixels, 0, w, 0, 0, w, h)
+                val rawPixels = IntArray(w * h)
+                resized.getPixels(rawPixels, 0, w, 0, 0, w, h)
+                val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
 
                 val inputBuffer = if (inputDataType == DataType.UINT8) {
                     ByteBuffer.allocateDirect(w * h * 3).order(ByteOrder.nativeOrder()).apply {
@@ -400,6 +584,62 @@ class FaceEmbeddingEngine(private val context: Context) {
         const val AVATAR_PADDING_FACTOR = 1.62f
         const val MIN_CENTERED_AVATAR_FACTOR = 1.12f
         const val AVATAR_SIZE_PX = 192
+
+        /**
+         * Gentle luminance-percentile contrast stabilization for under-exposed indoor baby photos,
+         * harsh backlit shadows, or washed-out old scanned childhood photographs.
+         *
+         * Well-exposed photos (`p95 - p5 >= 115`, `p5 <= 55`, `p95 >= 185`) are returned untouched
+         * with zero allocation so modern sharp portraits stay 100% unaltered.
+         */
+        internal fun stabilizeFaceCropPixelsIfNeeded(pixels: IntArray): IntArray {
+            if (pixels.isEmpty()) return pixels
+            val hist = IntArray(256)
+            for (px in pixels) {
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                val lum = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
+                hist[lum]++
+            }
+            val lowTarget = (pixels.size * 0.05f).toInt()
+            val highTarget = (pixels.size * 0.95f).toInt()
+            var acc = 0
+            var p5 = 0
+            var p95 = 255
+            var foundLow = false
+            for (i in 0..255) {
+                acc += hist[i]
+                if (!foundLow && acc >= lowTarget) {
+                    p5 = i
+                    foundLow = true
+                }
+                if (acc >= highTarget) {
+                    p95 = i
+                    break
+                }
+            }
+            val span = (p95 - p5).coerceAtLeast(1)
+            val needsStabilization = span < 115 || p5 > 55 || p95 < 185
+            if (!needsStabilization || span < 10) return pixels
+
+            // Blend 55% toward a clean [18..238] luminance stretch to preserve natural skin tones
+            val blend = 0.55f
+            val invSpan = 220f / span.toFloat()
+            val out = IntArray(pixels.size)
+            for (i in pixels.indices) {
+                val px = pixels[i]
+                val a = px and 0xFF000000.toInt()
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                val nr = (r + (((r - p5) * invSpan + 18f) - r) * blend).roundToInt().coerceIn(0, 255)
+                val ng = (g + (((g - p5) * invSpan + 18f) - g) * blend).roundToInt().coerceIn(0, 255)
+                val nb = (b + (((b - p5) * invSpan + 18f) - b) * blend).roundToInt().coerceIn(0, 255)
+                out[i] = a or (nr shl 16) or (ng shl 8) or nb
+            }
+            return out
+        }
 
         /**
          * Computes an unrotated, strictly in-bounds square crop centered on the detected face.

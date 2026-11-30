@@ -564,6 +564,19 @@ fun SettingsScreen(
 
                     OneUiDivider()
 
+                    OneUiToggleRow(
+                        title = "Skip babies & toddlers in People",
+                        subtitle = if (prefs.skipYoungChildrenInPeople) {
+                            "Unnamed infant & toddler faces are excluded (named children stay visible)"
+                        } else {
+                            "Smart youth-safe protection active to prevent misgrouping young kids"
+                        },
+                        checked = prefs.skipYoungChildrenInPeople,
+                        onCheckedChange = viewModel::setSkipYoungChildrenInPeople
+                    )
+
+                    OneUiDivider()
+
                     OneUiActionRow(
                         title = "Rebuild People, Pets & Objects",
                         subtitle = "Re-scan from scratch while keeping saved names & combined groups",

@@ -40,6 +40,7 @@ data class PeopleUiState(
     val hiddenPersons: List<PersonSummary> = emptyList(),
     val mergeSuggestions: List<PersonMergeSuggestionUi> = emptyList(),
     val showHiddenSection: Boolean = false,
+    val skipYoungChildrenInPeople: Boolean = false,
     val selectedPersonIds: Set<String> = emptySet(),
     val isSelectionMode: Boolean = false,
     val progress: SmartIndexProgress = SmartIndexProgress(),
@@ -52,6 +53,7 @@ class PeopleViewModel(
     private val localMediaRepository: LocalMediaRepository,
     private val extrasRepository: GalleryExtrasRepository,
     private val smartRecognitionManager: SmartRecognitionManager,
+    private val preferencesManager: PreferencesManager,
     private val networkMonitor: NetworkMonitor
 ) : ViewModel() {
 
@@ -80,16 +82,26 @@ class PeopleViewModel(
     private val mergeSuggestionsFlow = combine(
         allPersonsWithHiddenFlow,
         smartRecognitionManager.allPersonsFlow,
+        smartRecognitionManager.allActiveLightFacesFlow,
         smartRecognitionManager.rejectedMergePairsFlow
-    ) { summaries, rawEntities, rejectedPairs ->
+    ) { summaries, rawEntities, allFaces, rejectedPairs ->
         val visible = summaries.filterNot { it.isHidden }
         if (visible.size < 2) return@combine emptyList()
         val summaryById = visible.associateBy { it.personId }
         val entityById = rawEntities.associateBy { it.personId }
+        val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
+            persons = rawEntities,
+            faces = allFaces
+        )
         val candidates = visible.mapNotNull { s ->
             val entity = entityById[s.personId] ?: return@mapNotNull null
             val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
             if (centroid.isEmpty()) return@mapNotNull null
+            val protos = if (!entity.isPet && entity.prototypesBlob.isNotEmpty()) {
+                FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
+            } else {
+                emptyList()
+            }
             FaceClusteringEngine.ClusterCandidate(
                 personId = s.personId,
                 centroid = centroid,
@@ -97,7 +109,12 @@ class PeopleViewModel(
                 isNamed = s.isNamed,
                 photoIds = s.photoIds,
                 memoryId = entity.memoryId,
-                entityKind = entity.entityKind
+                entityKind = entity.entityKind,
+                ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
+                minPhotoEpochMs = entity.minPhotoEpochMs,
+                maxPhotoEpochMs = entity.maxPhotoEpochMs,
+                prototypes = protos,
+                companionAdultCounts = companionsByPerson[s.personId].orEmpty()
             )
         }
         FaceClusteringEngine.findInteractiveMergeSuggestions(
@@ -107,17 +124,25 @@ class PeopleViewModel(
         ).mapNotNull { m ->
             val target = summaryById[m.targetPersonId] ?: return@mapNotNull null
             val source = summaryById[m.sourcePersonId] ?: return@mapNotNull null
-            PersonMergeSuggestionUi(target = target, source = source, similarity = m.similarity)
+            PersonMergeSuggestionUi(
+                target = target,
+                source = source,
+                similarity = m.similarity,
+                reason = m.reason
+            )
         }
     }.flowOn(Dispatchers.Default).onStart { emit(emptyList()) }
 
     val uiState: StateFlow<PeopleUiState> = combine(
         combine(allPersonsWithHiddenFlow, mergeSuggestionsFlow) { persons, suggs -> persons to suggs },
-        showHiddenFlow,
+        combine(
+            showHiddenFlow,
+            preferencesManager.preferencesFlow.map { it.skipYoungChildrenInPeople }
+        ) { hidden, skipKids -> hidden to skipKids },
         combine(selectedIdsFlow, selectionModeActiveFlow) { ids, active -> ids to active },
         smartRecognitionManager.progress,
         snackbarFlow
-    ) { (allPersons, suggestions), showHidden, (selectedIds, modeActive), progress, snackbar ->
+    ) { (allPersons, suggestions), (showHidden, skipKids), (selectedIds, modeActive), progress, snackbar ->
         val visible = allPersons.filterNot { it.isHidden }
         val hidden = allPersons.filter { it.isHidden }
         PeopleUiState(
@@ -125,6 +150,7 @@ class PeopleViewModel(
             hiddenPersons = hidden,
             mergeSuggestions = suggestions,
             showHiddenSection = showHidden,
+            skipYoungChildrenInPeople = skipKids,
             selectedPersonIds = selectedIds,
             isSelectionMode = modeActive || selectedIds.isNotEmpty(),
             progress = progress,
@@ -152,6 +178,7 @@ class PeopleViewModel(
         return PeopleUiState(
             visiblePersons = allPersons.filterNot { it.isHidden },
             hiddenPersons = allPersons.filter { it.isHidden },
+            skipYoungChildrenInPeople = preferencesManager.latestPreferences.skipYoungChildrenInPeople,
             progress = smartRecognitionManager.progress.value
         )
     }
@@ -225,6 +252,18 @@ class PeopleViewModel(
 
     fun toggleShowHidden() {
         showHiddenFlow.update { !it }
+    }
+
+    fun toggleSkipYoungChildren() {
+        val next = !preferencesManager.latestPreferences.skipYoungChildrenInPeople
+        viewModelScope.launch {
+            preferencesManager.setSkipYoungChildrenInPeople(next)
+            snackbarFlow.value = if (next) {
+                "Skipping unnamed babies & toddlers in People"
+            } else {
+                "Showing babies & young children (strict anti-mix protection active)"
+            }
+        }
     }
 
     fun enterSelectionMode(initialPersonId: String? = null) {
@@ -368,6 +407,7 @@ class PeopleViewModel(
             localMediaRepository = container.localMediaRepository,
             extrasRepository = container.galleryExtrasRepository,
             smartRecognitionManager = container.smartRecognitionManager,
+            preferencesManager = container.preferencesManager,
             networkMonitor = container.networkMonitor
         ) as T
     }
@@ -417,11 +457,22 @@ data class SelectedWrongPersonPhotoInfo(
 }
 
 @Immutable
+data class LinkableAgeCandidateUi(
+    val person: PersonSummary,
+    val sharedFamilyCount: Int,
+    val isEarlierEra: Boolean,
+    val isYouthCluster: Boolean,
+    val isRecommended: Boolean,
+    val subtitleHint: String
+)
+
+@Immutable
 data class PersonDetailUiState(
     val person: PersonSummary? = null,
     val photos: List<MediaItem> = emptyList(),
     val personFaces: List<LightFaceRow> = emptyList(),
     val otherPersons: List<PersonSummary> = emptyList(),
+    val linkableEarlierCandidates: List<LinkableAgeCandidateUi> = emptyList(),
     val frequentCompanions: List<PersonSummary> = emptyList(),
     val selectedCompanion: PersonSummary? = null,
     val gridColumns: Int = 4,
@@ -486,8 +537,13 @@ class PersonDetailViewModel(
         allVisiblePersonsFlow,
         visibleMediaIndexFlow,
         smartRecognitionManager.observeLightFacesForPerson(personId),
-        selectedCompanionIdFlow
-    ) { allPersons, mediaById, faces, companionId ->
+        selectedCompanionIdFlow,
+        combine(
+            smartRecognitionManager.allPersonsFlow,
+            smartRecognitionManager.allActiveLightFacesFlow,
+            smartRecognitionManager.rejectedMergePairsFlow
+        ) { rawPersons, allFaces, rejected -> Triple(rawPersons, allFaces, rejected) }
+    ) { allPersons, mediaById, faces, companionId, (rawPersons, allFaces, rejectedPairs) ->
         val current = allPersons.firstOrNull { it.personId == personId }
         val others = allPersons.filter { it.personId != personId && !it.isHidden }
         val safeFaces = faces.filter { it.itemId in mediaById && !it.cropPath.isNullOrBlank() }
@@ -502,6 +558,77 @@ class PersonDetailViewModel(
         }
         val activeCompanion = companionId?.let { cid -> companions.firstOrNull { it.personId == cid } }
 
+        // Rank linkable baby / childhood / earlier-self candidates for human profiles
+        val linkableEarlier = if (current != null && !current.isPet) {
+            val entityById = rawPersons.associateBy { it.personId }
+            val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
+                persons = rawPersons,
+                faces = allFaces
+            )
+            fun toClusterCandidate(summary: PersonSummary): FaceClusteringEngine.ClusterCandidate? {
+                val entity = entityById[summary.personId] ?: return null
+                val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
+                if (centroid.isEmpty()) return null
+                val protos = if (!entity.isPet && entity.prototypesBlob.isNotEmpty()) {
+                    FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
+                } else emptyList()
+                return FaceClusteringEngine.ClusterCandidate(
+                    personId = summary.personId,
+                    centroid = centroid,
+                    sampleCount = summary.photoCount,
+                    isNamed = summary.isNamed,
+                    photoIds = summary.photoIds,
+                    memoryId = entity.memoryId,
+                    entityKind = entity.entityKind,
+                    ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
+                    minPhotoEpochMs = entity.minPhotoEpochMs,
+                    maxPhotoEpochMs = entity.maxPhotoEpochMs,
+                    prototypes = protos,
+                    companionAdultCounts = companionsByPerson[summary.personId].orEmpty()
+                )
+            }
+
+            val currentCand = toClusterCandidate(current)
+            val otherHumanById = others.filter { !it.isPet }.associateBy { it.personId }
+            val otherCands = otherHumanById.values.mapNotNull(::toClusterCandidate)
+            if (currentCand != null && otherCands.isNotEmpty()) {
+                FaceClusteringEngine.rankLinkableEarlierCandidates(
+                    target = currentCand,
+                    otherClusters = otherCands,
+                    rejectedPairs = rejectedPairs
+                ).mapNotNull { rec ->
+                    val summary = otherHumanById[rec.personId] ?: return@mapNotNull null
+                    val ageTag = when {
+                        summary.isInfantOrToddler -> "Baby / Toddler"
+                        summary.isYoungChild -> "Child"
+                        else -> null
+                    }
+                    val parts = buildList {
+                        if (ageTag != null) add(ageTag)
+                        summary.yearSpanLabel?.let { add(it) }
+                        if (rec.sharedFamilyCount > 0) add("Same family")
+                        add(if (summary.photoCount == 1) "1 photo" else "${summary.photoCount} photos")
+                    }
+                    val recommended = rec.sharedFamilyCount > 0 ||
+                        rec.isEarlierEra ||
+                        (rec.isYouthCluster && !current.isYouth) ||
+                        rec.visualSimilarity >= 0.42f
+                    LinkableAgeCandidateUi(
+                        person = summary,
+                        sharedFamilyCount = rec.sharedFamilyCount,
+                        isEarlierEra = rec.isEarlierEra,
+                        isYouthCluster = rec.isYouthCluster,
+                        isRecommended = recommended,
+                        subtitleHint = parts.joinToString(" · ")
+                    )
+                }
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
         // O(K log K) on just this person's photos instead of sorting the entire 20k-item library!
         val personPhotos = if (current != null) {
             val targetIds = if (activeCompanion != null) activeCompanion.photoIds else current.photoIds
@@ -515,6 +642,7 @@ class PersonDetailViewModel(
             photos = personPhotos,
             faces = safeFaces,
             otherPersons = others,
+            linkableEarlier = linkableEarlier,
             frequentCompanions = companions,
             selectedCompanion = activeCompanion
         )
@@ -543,6 +671,7 @@ class PersonDetailViewModel(
             photos = content.photos,
             personFaces = content.faces,
             otherPersons = content.otherPersons,
+            linkableEarlierCandidates = content.linkableEarlier,
             frequentCompanions = content.frequentCompanions,
             selectedCompanion = content.selectedCompanion,
             gridColumns = prefs.gridColumns,
@@ -843,11 +972,72 @@ class PersonDetailViewModel(
         snackbarFlow.value = null
     }
 
+    /**
+     * Links one or more childhood / baby / earlier-age clusters with the current person while
+     * preserving distinct multi-age facial prototypes so BOTH old baby photos and modern adult
+     * photos continue to recognize automatically without smearing each other.
+     */
+    fun linkEarlierAgeClusters(selectedIds: List<String>) {
+        if (selectedIds.isEmpty()) return
+        val current = uiState.value.person ?: return
+        val selectedSummaries = uiState.value.otherPersons.filter { it.personId in selectedIds }
+        viewModelScope.launch {
+            // If we're currently viewing an unnamed baby/child and linking to a single named adult,
+            // merge this child cluster INTO the named adult so the adult keeps their cover & name!
+            val singleNamedAdultTarget = if (current.isYouth && !current.isNamed && selectedSummaries.size == 1) {
+                selectedSummaries.first().takeIf { !it.isYouth && it.isNamed }
+            } else null
+
+            if (singleNamedAdultTarget != null) {
+                smartRecognitionManager.mergePersons(
+                    targetPersonId = singleNamedAdultTarget.personId,
+                    sourcePersonIds = listOf(personId),
+                    isUserInitiated = true
+                )
+                snackbarFlow.value = "Linked to ${singleNamedAdultTarget.displayTitle} · multi-age templates saved"
+                mergedAwayFlow.value = true
+            } else {
+                smartRecognitionManager.mergePersons(
+                    targetPersonId = personId,
+                    sourcePersonIds = selectedIds,
+                    isUserInitiated = true
+                )
+                val targetName = current.displayTitle
+                snackbarFlow.value = if (selectedIds.size == 1) {
+                    "Linked earlier photos to $targetName · multi-age templates saved"
+                } else {
+                    "Linked ${selectedIds.size} earlier groups to $targetName · multi-age templates saved"
+                }
+            }
+        }
+    }
+
+    /** Synchronously resolves visible full photos for inspecting a candidate before linking. */
+    fun getPhotosForPerson(target: PersonSummary): List<MediaItem> {
+        val blocked = repository.expandBlockedFolderIds(
+            extrasRepository.latestLockedAlbumIds + extrasRepository.latestHiddenAlbumIds
+        )
+        val localById = localMediaRepository.getCachedMediaById()
+        val driveById = repository.getCachedMediaById()
+        val items = target.photoIds.mapNotNull { id ->
+            val item = localById[id] ?: driveById[id]
+            if (item != null && item.parentId !in blocked) item else null
+        }.sortedByDescending { it.createdTimeEpochMs }
+        val coverId = target.coverPhotoId ?: return items
+        val coverIdx = items.indexOfFirst { it.id == coverId }
+        if (coverIdx <= 0) return items
+        return buildList(items.size) {
+            add(items[coverIdx])
+            for (i in items.indices) if (i != coverIdx) add(items[i])
+        }
+    }
+
     private data class PersonDetailContent(
         val person: PersonSummary?,
         val photos: List<MediaItem>,
         val faces: List<LightFaceRow>,
         val otherPersons: List<PersonSummary>,
+        val linkableEarlier: List<LinkableAgeCandidateUi>,
         val frequentCompanions: List<PersonSummary>,
         val selectedCompanion: PersonSummary?
     )

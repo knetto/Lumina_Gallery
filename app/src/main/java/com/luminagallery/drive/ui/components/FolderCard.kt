@@ -33,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -47,7 +48,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -55,6 +56,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.allowRgb565
@@ -118,8 +121,21 @@ fun FolderCard(
     )
 
     val originTracker = LocalAlbumTransitionOrigin.current
+    val navScopeId = LocalNavScopeId.current
+    val screenCoordsHolder = LocalScreenRootCoords.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val hostView = LocalView.current
+    val boundsToken = remember(folder.id, navScopeId) { originTracker.allocateBoundsToken() }
+    val coverCoordsRef = remember { arrayOf<LayoutCoordinates?>(null) }
     val coverBoundsRef = remember { arrayOf<androidx.compose.ui.geometry.Rect?>(null) }
+
+    DisposableEffect(folder.id, navScopeId, boundsToken) {
+        onDispose {
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                originTracker.clearBounds(folder.id, navScopeId, boundsToken)
+            }
+        }
+    }
 
     val coverMorphInfo = remember(folder, showDriveBadge, isUnmeteredWifi) {
         val coverId = folder.coverItemId
@@ -139,7 +155,8 @@ fun FolderCard(
                     isVideo = folder.coverIsVideo,
                     sizeBytes = folder.coverSizeBytes
                 ),
-                isUnmeteredWifi = isUnmeteredWifi
+                isUnmeteredWifi = isUnmeteredWifi,
+                showDriveBadge = showDriveBadge && !folder.isLocal
             )
         }
     }
@@ -148,8 +165,18 @@ fun FolderCard(
     val wrappedOnClick = {
         val vw = hostView.width.toFloat()
         val vh = hostView.height.toFloat()
-        coverBoundsRef[0]?.let { rect ->
-            originTracker.recordBounds(folder.id, rect, vw, vh, markAsLast = true)
+        val liveRect = coverCoordsRef[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }
+            ?: coverBoundsRef[0]
+        liveRect?.let { rect ->
+            originTracker.recordBounds(
+                key = folder.id,
+                boundsInRoot = rect,
+                rootWidth = vw,
+                rootHeight = vh,
+                markAsLast = true,
+                scopeId = navScopeId,
+                token = boundsToken
+            )
         }
         onClick()
     }
@@ -179,18 +206,21 @@ fun FolderCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .onGloballyPositioned { coords ->
-                    val rect = coords.boundsInRoot()
+                    coverCoordsRef[0] = coords
+                    val rect = computeSettledScreenBounds(coords, screenCoordsHolder) ?: return@onGloballyPositioned
                     coverBoundsRef[0] = rect
                     originTracker.recordBounds(
                         key = folder.id,
                         boundsInRoot = rect,
                         rootWidth = hostView.width.toFloat(),
                         rootHeight = hostView.height.toFloat(),
-                        markAsLast = false
+                        markAsLast = false,
+                        scopeId = navScopeId,
+                        token = boundsToken
                     )
                 }
                 .graphicsLayer {
-                    alpha = if (originTracker.activeMorphKey == folder.id) 0f else 1f
+                    alpha = if (originTracker.isSourceHidden(navScopeId, folder.id)) 0f else 1f
                     scaleX = coverScale
                     scaleY = coverScale
                 }

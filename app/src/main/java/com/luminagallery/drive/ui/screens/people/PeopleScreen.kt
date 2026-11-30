@@ -9,8 +9,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -94,8 +96,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -117,10 +123,13 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChangedIgnoreConsumed
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -130,6 +139,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -138,12 +149,20 @@ import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.domain.model.MediaItem
+import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
+import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
+import com.luminagallery.drive.ui.components.LocalNavScopeId
+import com.luminagallery.drive.ui.components.LocalScreenRootCoords
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
+import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PersonAvatar
+import com.luminagallery.drive.ui.components.computeSettledScreenBounds
+import com.luminagallery.drive.ui.components.revealItemForReturnMorph
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -157,7 +176,9 @@ import kotlin.math.roundToInt
 fun PeopleScreen(
     viewModel: PeopleViewModel,
     onNavigateBack: () -> Unit,
-    onOpenPerson: (personId: String) -> Unit
+    onOpenPerson: (personId: String) -> Unit,
+    lastViewedPersonId: String? = null,
+    onConsumedLastViewedPersonId: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -212,6 +233,40 @@ fun PeopleScreen(
 
     val activeList = if (uiState.showHiddenSection) uiState.hiddenPersons else uiState.visiblePersons
     val activeById = remember(activeList) { activeList.associateBy { it.personId } }
+
+    val returnMorphMarginPx = remember(density) { with(density) { 12.dp.roundToPx() } }
+    LaunchedEffect(lastViewedPersonId, activeList, uiState.showHiddenSection, uiState.isSelectionMode, uiState.mergeSuggestions, uiState.progress) {
+        val targetId = lastViewedPersonId ?: return@LaunchedEffect
+        val visibleIdx = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == targetId }?.index
+        val targetIndex = visibleIdx ?: run {
+            val prog = uiState.progress
+            var offset = 0
+            if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0) offset += 1
+            if (!uiState.showHiddenSection && !uiState.isSelectionMode && uiState.mergeSuggestions.isNotEmpty()) offset += 1
+            val recurring = if (uiState.showHiddenSection) {
+                activeList
+            } else {
+                val primary = activeList.filter { it.isNamed || it.isFavorite || it.photoCount >= 2 }
+                if (primary.isNotEmpty()) primary else activeList
+            }
+            val rIdx = recurring.indexOfFirst { it.personId == targetId }
+            if (rIdx >= 0) {
+                offset + rIdx
+            } else {
+                val singles = if (uiState.showHiddenSection || recurring.size == activeList.size) {
+                    emptyList()
+                } else {
+                    activeList.filterNot { it.isNamed || it.isFavorite || it.photoCount >= 2 }
+                }
+                val sIdx = singles.indexOfFirst { it.personId == targetId }
+                if (sIdx >= 0) offset + recurring.size + 1 + sIdx else -1
+            }
+        }
+        if (targetIndex >= 0) {
+            gridState.revealItemForReturnMorph(targetIndex, returnMorphMarginPx)
+            onConsumedLastViewedPersonId()
+        }
+    }
 
     val latestActiveById by rememberUpdatedState(activeById)
     val latestIsSelectionMode by rememberUpdatedState(uiState.isSelectionMode)
@@ -343,6 +398,23 @@ fun PeopleScreen(
                                     onClick = {
                                         showOverflowMenu = false
                                         viewModel.toggleShowHidden()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Skip babies & toddlers") },
+                                    trailingIcon = if (uiState.skipYoungChildrenInPeople) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "Enabled",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        viewModel.toggleSkipYoungChildren()
                                     }
                                 )
                                 DropdownMenuItem(
@@ -1516,13 +1588,42 @@ private fun PersonGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val originTracker = LocalAlbumTransitionOrigin.current
+    val navScopeId = LocalNavScopeId.current
+    val screenCoordsHolder = LocalScreenRootCoords.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val hostView = LocalView.current
+    val boundsKey = "person_${person.personId}"
+    val boundsToken = remember(boundsKey, navScopeId) { originTracker.allocateBoundsToken() }
+    val avatarCoordsRef = remember { arrayOf<LayoutCoordinates?>(null) }
+    val avatarBoundsRef = remember { arrayOf<androidx.compose.ui.geometry.Rect?>(null) }
+
+    DisposableEffect(boundsKey, navScopeId, boundsToken) {
+        onDispose {
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                originTracker.clearBounds(boundsKey, navScopeId, boundsToken)
+            }
+        }
+    }
+
+    val coverMorphInfo = remember(person.coverCropPath, person.isPet) {
+        AlbumCoverMorphInfo.Person(
+            cropPath = person.coverCropPath,
+            isPet = person.isPet
+        )
+    }
+    SideEffect { originTracker.recordAlbumCover(boundsKey, coverMorphInfo) }
+
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
     val cardScale by animateFloatAsState(
         targetValue = when {
             isDropTarget -> 1.11f
             isBeingDragged -> 0.90f
+            isPressed -> 0.93f
             else -> 1f
         },
-        animationSpec = spring(dampingRatio = 0.66f, stiffness = 460f),
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = 500f),
         label = "personCardScale"
     )
     val cardAlpha by animateFloatAsState(
@@ -1545,18 +1646,59 @@ private fun PersonGridCard(
                 if (isDropTarget) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.34f)
                 else MaterialTheme.colorScheme.background.copy(alpha = 0f)
             )
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    val liveRect = avatarCoordsRef[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }
+                        ?: avatarBoundsRef[0]
+                    liveRect?.let { rect ->
+                        originTracker.recordBounds(
+                            key = boundsKey,
+                            boundsInRoot = rect,
+                            rootWidth = hostView.width.toFloat(),
+                            rootHeight = hostView.height.toFloat(),
+                            markAsLast = true,
+                            scopeId = navScopeId,
+                            token = boundsToken
+                        )
+                    }
+                    originTracker.recordAlbumCover(boundsKey, coverMorphInfo)
+                    onClick()
+                }
+            )
             .padding(vertical = 6.dp, horizontal = 4.dp)
     ) {
-        PersonAvatar(
-            cropPath = person.coverCropPath,
-            contentDescription = person.displayTitle,
-            size = 90.dp,
-            isSelected = isSelected,
-            isFavorite = person.isFavorite,
-            isPet = person.isPet,
-            borderColor = if (isDropTarget) MaterialTheme.colorScheme.primary else null
-        )
+        Box(
+            modifier = Modifier
+                .onGloballyPositioned { coords ->
+                    avatarCoordsRef[0] = coords
+                    val rect = computeSettledScreenBounds(coords, screenCoordsHolder) ?: return@onGloballyPositioned
+                    avatarBoundsRef[0] = rect
+                    originTracker.recordBounds(
+                        key = boundsKey,
+                        boundsInRoot = rect,
+                        rootWidth = hostView.width.toFloat(),
+                        rootHeight = hostView.height.toFloat(),
+                        markAsLast = false,
+                        scopeId = navScopeId,
+                        token = boundsToken
+                    )
+                }
+                .graphicsLayer {
+                    alpha = if (originTracker.isSourceHidden(navScopeId, boundsKey)) 0f else 1f
+                }
+        ) {
+            PersonAvatar(
+                cropPath = person.coverCropPath,
+                contentDescription = person.displayTitle,
+                size = 90.dp,
+                isSelected = isSelected,
+                isFavorite = person.isFavorite,
+                isPet = person.isPet,
+                borderColor = if (isDropTarget) MaterialTheme.colorScheme.primary else null
+            )
+        }
         Spacer(Modifier.height(8.dp))
         Text(
             text = when {
@@ -1609,19 +1751,35 @@ private fun MergeSuggestionCard(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val isAgeBridge = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
+            val isFamilyChild = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.FAMILY_CONTEXT_CHILD
+            val cardTitle = when {
+                suggestion.target.isPet -> "Same pet?"
+                isAgeBridge && suggestion.target.isNamed -> "Earlier photos of ${suggestion.target.name}?"
+                isAgeBridge -> "Same person growing up?"
+                isFamilyChild && suggestion.target.isNamed -> "More photos of ${suggestion.target.name}?"
+                isFamilyChild -> "Same child?"
+                else -> "Same person?"
+            }
+            val cardSubtitle = when {
+                isAgeBridge -> "Keeps separate face templates for each age · tap to inspect"
+                isFamilyChild -> "Photographed with the same family · tap to inspect"
+                else -> "Tap either photo to inspect full image"
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (suggestion.target.isPet) "Same pet?" else "Same person?",
+                        text = cardTitle,
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Tap either photo to inspect full image",
+                        text = cardSubtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1664,10 +1822,16 @@ private fun MergeSuggestionCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val targetMeta = buildString {
+                        append("${suggestion.target.photoCount} items")
+                        suggestion.target.yearSpanLabel?.let { append(" · $it") }
+                    }
                     Text(
-                        text = "${suggestion.target.photoCount} items",
+                        text = targetMeta,
                         fontSize = 10.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -1710,10 +1874,16 @@ private fun MergeSuggestionCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val sourceMeta = buildString {
+                        append("${suggestion.source.photoCount} items")
+                        suggestion.source.yearSpanLabel?.let { append(" · $it") }
+                    }
                     Text(
-                        text = "${suggestion.source.photoCount} items",
+                        text = sourceMeta,
                         fontSize = 10.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1736,7 +1906,11 @@ private fun MergeSuggestionCard(
                 ) {
                     Icon(Icons.Rounded.Merge, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text("Combine", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if (isAgeBridge) "Link ages" else "Combine",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }
@@ -1932,7 +2106,7 @@ private fun PeopleEmptyState(
  * tapping the back arrow returns straight back to the popup!
  */
 @Composable
-private fun PersonFullPhotoPreviewDialog(
+internal fun PersonFullPhotoPreviewDialog(
     people: List<PersonSummary>,
     initialPersonIndex: Int,
     getPhotosForPerson: (PersonSummary) -> List<MediaItem>,
@@ -1942,6 +2116,22 @@ private fun PersonFullPhotoPreviewDialog(
     val context = LocalContext.current
     val appContainer = LocalAppContainer.current
     val imageLoader = LocalGalleryImageLoader.current
+    val scope = rememberCoroutineScope()
+    val dialogReveal = remember { Animatable(0f) }
+    var isDismissing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        dialogReveal.animateTo(1f, tween(220, easing = OneUiMotion.FluidEasing))
+    }
+
+    fun dismissSmooth() {
+        if (isDismissing) return
+        isDismissing = true
+        scope.launch {
+            dialogReveal.animateTo(0f, tween(170, easing = OneUiMotion.FluidEasing))
+            onDismiss()
+        }
+    }
 
     var activePersonIndex by remember(people, initialPersonIndex) {
         mutableIntStateOf(initialPersonIndex.coerceIn(0, people.lastIndex))
@@ -1952,7 +2142,7 @@ private fun PersonFullPhotoPreviewDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::dismissSmooth,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -1963,6 +2153,13 @@ private fun PersonFullPhotoPreviewDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    val v = dialogReveal.value.coerceIn(0f, 1f)
+                    alpha = v
+                    val s = 0.94f + 0.06f * v
+                    scaleX = s
+                    scaleY = s
+                }
                 .background(Color.Black)
         ) {
             if (photos.isEmpty()) {
@@ -1989,7 +2186,7 @@ private fun PersonFullPhotoPreviewDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        IconButton(onClick = onDismiss) {
+                        IconButton(onClick = ::dismissSmooth) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                 contentDescription = "Back",
@@ -2018,8 +2215,10 @@ private fun PersonFullPhotoPreviewDialog(
                     modifier = Modifier.fillMaxSize()
                 ) { pageIdx ->
                     val item = photos[pageIdx]
-                    var scale by remember(item.id) { mutableFloatStateOf(1f) }
-                    var panOffset by remember(item.id) { mutableStateOf(Offset.Zero) }
+                    val pageScope = rememberCoroutineScope()
+                    val scaleAnim = remember(item.id) { Animatable(1f) }
+                    val panXAnim = remember(item.id) { Animatable(0f) }
+                    val panYAnim = remember(item.id) { Animatable(0f) }
                     var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
                     val request = remember(item.id, item.localContentUri, item.thumbnailLink, item.isVideo) {
@@ -2057,11 +2256,13 @@ private fun PersonFullPhotoPreviewDialog(
                             .pointerInput(item.id) {
                                 detectTapGestures(
                                     onDoubleTap = {
-                                        if (scale > 1.05f) {
-                                            scale = 1f
-                                            panOffset = Offset.Zero
+                                        val zoomSpring = spring<Float>(dampingRatio = 0.85f, stiffness = 460f)
+                                        if (scaleAnim.value > 1.05f) {
+                                            pageScope.launch { scaleAnim.animateTo(1f, zoomSpring) }
+                                            pageScope.launch { panXAnim.animateTo(0f, zoomSpring) }
+                                            pageScope.launch { panYAnim.animateTo(0f, zoomSpring) }
                                         } else {
-                                            scale = 2.4f
+                                            pageScope.launch { scaleAnim.animateTo(2.4f, zoomSpring) }
                                         }
                                     }
                                 )
@@ -2069,6 +2270,9 @@ private fun PersonFullPhotoPreviewDialog(
                             .pointerInput(item.id) {
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
+                                    var curScale = scaleAnim.value
+                                    var curPanX = panXAnim.value
+                                    var curPanY = panYAnim.value
                                     while (true) {
                                         val event = awaitPointerEvent()
                                         val pressedCount = event.changes.count { it.pressed }
@@ -2077,18 +2281,24 @@ private fun PersonFullPhotoPreviewDialog(
                                         val panChange = event.calculatePan()
                                         val centroidSize = event.calculateCentroidSize(useCurrent = false)
                                         val isPinching = pressedCount >= 2 && (zoomChange != 1f || centroidSize > 0f)
-                                        if (isPinching || scale > 1.02f) {
-                                            val nextScale = (scale * zoomChange).coerceIn(1f, 4.5f)
-                                            val maxX = (containerSize.width * (nextScale - 1f)) * 0.5f
-                                            val maxY = (containerSize.height * (nextScale - 1f)) * 0.5f
-                                            scale = nextScale
-                                            panOffset = if (nextScale <= 1.02f) {
-                                                Offset.Zero
+                                        if (isPinching || curScale > 1.02f) {
+                                            curScale = (curScale * zoomChange).coerceIn(1f, 4.5f)
+                                            val maxX = (containerSize.width * (curScale - 1f)) * 0.5f
+                                            val maxY = (containerSize.height * (curScale - 1f)) * 0.5f
+                                            if (curScale <= 1.02f) {
+                                                curPanX = 0f
+                                                curPanY = 0f
                                             } else {
-                                                Offset(
-                                                    x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                    y = (panOffset.y + panChange.y).coerceIn(-maxY, maxY)
-                                                )
+                                                curPanX = (curPanX + panChange.x).coerceIn(-maxX, maxX)
+                                                curPanY = (curPanY + panChange.y).coerceIn(-maxY, maxY)
+                                            }
+                                            val targetScale = curScale
+                                            val targetPanX = curPanX
+                                            val targetPanY = curPanY
+                                            pageScope.launch {
+                                                scaleAnim.snapTo(targetScale)
+                                                panXAnim.snapTo(targetPanX)
+                                                panYAnim.snapTo(targetPanY)
                                             }
                                             event.changes.forEach { it.consume() }
                                         }
@@ -2105,10 +2315,10 @@ private fun PersonFullPhotoPreviewDialog(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                    translationX = panOffset.x
-                                    translationY = panOffset.y
+                                    scaleX = scaleAnim.value
+                                    scaleY = scaleAnim.value
+                                    translationX = panXAnim.value
+                                    translationY = panYAnim.value
                                 }
                         )
                     }
@@ -2133,7 +2343,7 @@ private fun PersonFullPhotoPreviewDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        IconButton(onClick = onDismiss) {
+                        IconButton(onClick = ::dismissSmooth) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                 contentDescription = "Back",

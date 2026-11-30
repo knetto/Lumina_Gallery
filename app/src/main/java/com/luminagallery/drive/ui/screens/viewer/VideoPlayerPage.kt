@@ -17,6 +17,8 @@ import android.view.ViewGroup
 import com.luminagallery.drive.R
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -157,6 +159,8 @@ fun VideoPlayerPage(
     autoPlay: Boolean = true,
     startMuted: Boolean = false,
     loopVideo: Boolean = false,
+    isClosing: Boolean = false,
+    isRectMorphing: Boolean = false,
     onToggleChrome: () -> Unit,
     onFrameCapturedMessage: (String) -> Unit,
     onZoomStateChanged: (Boolean) -> Unit = {},
@@ -432,6 +436,29 @@ fun VideoPlayerPage(
         }
     }
 
+    LaunchedEffect(isClosing, item.id) {
+        if (!isClosing) return@LaunchedEffect
+        exoPlayer?.pause()
+        if (videoZoom > 1.01f || videoPan != Offset.Zero) {
+            val startZoom = videoZoom
+            val startPanX = videoPan.x
+            val startPanY = videoPan.y
+            val closeSpec = tween<Float>(
+                durationMillis = com.luminagallery.drive.ui.components.OneUiMotion.MORPH_CLOSE_MS,
+                easing = com.luminagallery.drive.ui.components.OneUiMotion.MorphCloseEasing
+            )
+            launch {
+                animate(startZoom, 1f, animationSpec = closeSpec) { value, _ -> videoZoom = value }
+            }
+            launch {
+                animate(0f, 1f, animationSpec = closeSpec) { t, _ ->
+                    videoPan = Offset(startPanX * (1f - t), startPanY * (1f - t))
+                }
+            }
+            onZoomStateChanged(false)
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -541,7 +568,7 @@ fun VideoPlayerPage(
             )
         }
 
-        if (isActivePage && isBuffering && playbackError == null) {
+        if (isActivePage && isBuffering && playbackError == null && !isRectMorphing) {
             CircularProgressIndicator(
                 color = Color.White,
                 strokeWidth = 2.5.dp,
@@ -551,7 +578,7 @@ fun VideoPlayerPage(
 
         // Pinch-to-zoom indicator + 1-tap reset pill
         AnimatedVisibility(
-            visible = isActivePage && videoZoom > 1.05f,
+            visible = isActivePage && videoZoom > 1.05f && !isRectMorphing && !isClosing,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier

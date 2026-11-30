@@ -4,12 +4,21 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,14 +43,16 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -49,6 +60,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,9 +79,11 @@ import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.MediaType
 import com.luminagallery.drive.ui.components.FormatUtils
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
+import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.findActivity
 import com.luminagallery.drive.ui.components.topViewerScrim
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * Full-screen viewer used when Lumina Gallery handles an Android `ACTION_VIEW` intent
@@ -89,8 +103,6 @@ fun ExternalMediaViewerOverlay(
     val imageLoader = LocalGalleryImageLoader.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-
-    BackHandler(onBack = onDismiss)
 
     DisposableEffect(view) {
         val window = context.findActivity()?.window
@@ -149,11 +161,34 @@ fun ExternalMediaViewerOverlay(
         )
     }
 
-    var scale by remember(uriString) { mutableFloatStateOf(1f) }
-    var offset by remember(uriString) { mutableStateOf(Offset.Zero) }
+    val scaleAnim = remember(uriString) { Animatable(1f) }
+    val offsetXAnim = remember(uriString) { Animatable(0f) }
+    val offsetYAnim = remember(uriString) { Animatable(0f) }
+    val enterAnim = remember(uriString) { Animatable(0f) }
+    val dismissDrag = remember(uriString) { ViewerDismissDrag() }
+    val isDragged by remember(dismissDrag) {
+        derivedStateOf { dismissDrag.offsetPx > 1f || abs(dismissDrag.offsetX) > 1f }
+    }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var chromeVisible by remember(uriString) { mutableStateOf(true) }
     var showWallpaperSheet by remember { mutableStateOf(false) }
+    var isDismissing by remember(uriString) { mutableStateOf(false) }
+    val density = LocalDensity.current
+
+    LaunchedEffect(uriString) {
+        enterAnim.animateTo(1f, tween(240, easing = OneUiMotion.FluidEasing))
+    }
+
+    fun dismissSmooth() {
+        if (isDismissing) return
+        isDismissing = true
+        scope.launch {
+            enterAnim.animateTo(0f, tween(180, easing = OneUiMotion.FluidEasing))
+            onDismiss()
+        }
+    }
+
+    BackHandler(onBack = ::dismissSmooth)
 
     fun clampOffset(raw: Offset, s: Float): Offset {
         val maxX = ((s - 1f) * containerSize.width / 2f).coerceAtLeast(0f)
@@ -161,28 +196,62 @@ fun ExternalMediaViewerOverlay(
         return Offset(raw.x.coerceIn(-maxX, maxX), raw.y.coerceIn(-maxY, maxY))
     }
 
+    val viewportH = containerSize.height.toFloat().coerceAtLeast(1f)
+    val showChromeNow = chromeVisible && !isDragged && !isDismissing
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
             .onSizeChanged { containerSize = it }
+            .drawBehind {
+                val a = (enterAnim.value * dismissDrag.backdropAlpha(size.height)).coerceIn(0f, 1f)
+                if (a > 0.003f) drawRect(Color.Black.copy(alpha = a))
+            }
+            .viewerVerticalGestures(
+                drag = dismissDrag,
+                scope = scope,
+                canStart = { !isDismissing && scaleAnim.value <= 1.03f },
+                canDismiss = { !isDismissing },
+                onDismiss = ::dismissSmooth,
+                onDetails = {}
+            )
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val enterP = enterAnim.value
+                    val dragScale = dismissDrag.scale(viewportH)
+                    val enterScale = 0.92f + 0.08f * enterP
+                    scaleX = dragScale * enterScale
+                    scaleY = dragScale * enterScale
+                    translationX = dismissDrag.offsetX
+                    translationY = dismissDrag.offsetPx + (1f - enterP) * 28.dp.toPx()
+                    alpha = enterP.coerceIn(0f, 1f)
+                    val corner = dismissDrag.cornerRadiusPx(viewportH, density.density)
+                    if (corner > 0.5f) {
+                        clip = true
+                        shape = RoundedCornerShape(corner)
+                    }
+                }
+        ) {
         if (isVideo) {
             val videoController = remember(uriString) { ActiveVideoController() }
             VideoPlayerPage(
                 item = externalItem,
                 isActivePage = true,
                 isUnmeteredWifi = false,
-                chromeVisible = chromeVisible,
+                chromeVisible = showChromeNow,
                 videoController = videoController,
                 loopVideo = false,
+                isClosing = isDismissing,
                 onToggleChrome = { chromeVisible = !chromeVisible },
                 onFrameCapturedMessage = { message -> scope.launch { snackbarHostState.showSnackbar(message) } },
                 onVideoAspectResolved = {},
                 modifier = Modifier.navigationBarsPadding()
             )
             AnimatedVisibility(
-                visible = chromeVisible,
+                visible = showChromeNow,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.BottomCenter)
@@ -212,56 +281,95 @@ fun ExternalMediaViewerOverlay(
                         detectTapGestures(
                             onTap = { chromeVisible = !chromeVisible },
                             onDoubleTap = { tapOffset ->
-                                if (scale > 1.2f) {
-                                    scale = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    val targetScale = 2.6f
-                                    val cx = containerSize.width / 2f
-                                    val cy = containerSize.height / 2f
-                                    scale = targetScale
-                                    offset = clampOffset(
-                                        Offset((cx - tapOffset.x) * (targetScale - 1f), (cy - tapOffset.y) * (targetScale - 1f)),
-                                        targetScale
-                                    )
+                                val springSpec = spring<Float>(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                                scope.launch {
+                                    if (scaleAnim.value > 1.2f) {
+                                        launch { scaleAnim.animateTo(1f, springSpec) }
+                                        launch { offsetXAnim.animateTo(0f, springSpec) }
+                                        launch { offsetYAnim.animateTo(0f, springSpec) }
+                                    } else {
+                                        val targetScale = 2.6f
+                                        val cx = containerSize.width / 2f
+                                        val cy = containerSize.height / 2f
+                                        val clamped = clampOffset(
+                                            Offset((cx - tapOffset.x) * (targetScale - 1f), (cy - tapOffset.y) * (targetScale - 1f)),
+                                            targetScale
+                                        )
+                                        launch { scaleAnim.animateTo(targetScale, springSpec) }
+                                        launch { offsetXAnim.animateTo(clamped.x, springSpec) }
+                                        launch { offsetYAnim.animateTo(clamped.y, springSpec) }
+                                    }
                                 }
                             }
                         )
                     }
                     .pointerInput(uriString) {
-                        detectTransformGestures { centroid, pan, zoom, _ ->
-                            val prev = scale
-                            val next = (prev * zoom).coerceIn(1f, 5f)
-                            val ratio = if (prev > 0f) next / prev else 1f
-                            val cx = containerSize.width / 2f
-                            val cy = containerSize.height / 2f
-                            val fx = (centroid.x - cx) * (1f - ratio)
-                            val fy = (centroid.y - cy) * (1f - ratio)
-                            scale = next
-                            offset = if (next <= 1.02f) {
-                                Offset.Zero
-                            } else {
-                                clampOffset(
-                                    Offset(offset.x * ratio + pan.x + fx, offset.y * ratio + pan.y + fy),
-                                    next
-                                )
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var curScale = scaleAnim.value
+                            var curX = offsetXAnim.value
+                            var curY = offsetYAnim.value
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount == 0) break
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                val isPinching = pressedCount >= 2 && (zoom != 1f || centroidSize > 0f)
+                                // Only consume when pinching or already zoomed so single-finger
+                                // vertical swipe-down bubbles up to viewerVerticalGestures cleanly!
+                                if (isPinching || curScale > 1.02f) {
+                                    val prev = curScale
+                                    val next = (prev * zoom).coerceIn(1f, 5f)
+                                    val ratio = if (prev > 0f) next / prev else 1f
+                                    val cx = containerSize.width / 2f
+                                    val cy = containerSize.height / 2f
+                                    val fx = (centroid.x - cx) * (1f - ratio)
+                                    val fy = (centroid.y - cy) * (1f - ratio)
+                                    val nextOffset = if (next <= 1.02f) {
+                                        Offset.Zero
+                                    } else {
+                                        clampOffset(
+                                            Offset(curX * ratio + pan.x + fx, curY * ratio + pan.y + fy),
+                                            next
+                                        )
+                                    }
+                                    curScale = next
+                                    curX = nextOffset.x
+                                    curY = nextOffset.y
+                                    val s = curScale
+                                    val tx = curX
+                                    val ty = curY
+                                    scope.launch {
+                                        scaleAnim.snapTo(s)
+                                        offsetXAnim.snapTo(tx)
+                                        offsetYAnim.snapTo(ty)
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                }
                             }
                         }
                     }
                     .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offset.x
-                        translationY = offset.y
+                        scaleX = scaleAnim.value
+                        scaleY = scaleAnim.value
+                        translationX = offsetXAnim.value
+                        translationY = offsetYAnim.value
                     }
             )
+        }
         }
 
         // Top Bar
         AnimatedVisibility(
-            visible = chromeVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            visible = showChromeNow,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             Row(
@@ -272,7 +380,7 @@ fun ExternalMediaViewerOverlay(
                     .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = ::dismissSmooth) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Close", tint = Color.White)
                 }
                 Text(
@@ -297,9 +405,9 @@ fun ExternalMediaViewerOverlay(
 
         // Bottom Actions Bar (for images)
         AnimatedVisibility(
-            visible = !isVideo && chromeVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            visible = !isVideo && showChromeNow,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Row(

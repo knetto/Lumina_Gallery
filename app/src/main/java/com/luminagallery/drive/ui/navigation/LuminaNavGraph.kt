@@ -40,6 +40,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import androidx.navigationevent.NavigationEvent
 import androidx.navigationevent.NavigationEventTransitionState
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import com.luminagallery.drive.LocalAppContainer
@@ -55,6 +56,7 @@ import com.luminagallery.drive.ui.components.HyperOsRectMorphFrame
 import com.luminagallery.drive.ui.components.HyperOsTransitionFrame
 import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
 import com.luminagallery.drive.ui.components.OneUiMotion
+import com.luminagallery.drive.ui.components.PopTransitionMode
 import com.luminagallery.drive.ui.components.findActivity
 import com.luminagallery.drive.ui.components.prefetchAlbumThumbnails
 import com.luminagallery.drive.ui.components.prefetchDriveAlbumCovers
@@ -161,10 +163,17 @@ data class CompareRoute(
 )
 
 private const val KEY_LAST_VIEWED_ITEM_ID = "last_viewed_item_id"
+private const val KEY_LAST_VIEWED_ALBUM_ID = "last_viewed_album_id"
+private const val KEY_LAST_VIEWED_PERSON_ID = "last_viewed_person_id"
 
 private fun pageSlideSpec() = tween<IntOffset>(
     durationMillis = OneUiMotion.PAGE_SLIDE_MS,
     easing = OneUiMotion.PageSlideEasing
+)
+
+private fun linearPageSlideSpec() = tween<IntOffset>(
+    durationMillis = OneUiMotion.PAGE_SLIDE_MS,
+    easing = LinearEasing
 )
 
 /**
@@ -173,8 +182,8 @@ private fun pageSlideSpec() = tween<IntOffset>(
  * trick this never pushes the whole page into an offscreen alpha layer (a sub-pixel RenderNode
  * scale is free), so grids stay at 120 Hz.
  */
-private fun holdStillExit(): ExitTransition =
-    scaleOut(tween(OneUiMotion.MORPH_CLOSE_MS, easing = LinearEasing), targetScale = 0.9999f)
+private fun holdStillExit(durationMs: Int = OneUiMotion.MORPH_CLOSE_MS): ExitTransition =
+    scaleOut(tween(durationMs, easing = LinearEasing), targetScale = 0.9999f)
 
 /** Incoming morph screen: HyperOsRectMorphFrame drives all visuals (and the transition duration). */
 private fun holdStillEnter(): EnterTransition = EnterTransition.None
@@ -186,8 +195,15 @@ private fun holdStillEnter(): EnterTransition = EnterTransition.None
  */
 private const val NAV_TRANSITION_STUCK_TIMEOUT_MS = 900L
 
-private fun NavDestination.isMorphRoute(): Boolean =
-    hasRoute<ViewerRoute>() || hasRoute<FolderRoute>() || hasRoute<CollectionRoute>()
+private fun NavDestination.isMorphRoute(parentDestination: NavDestination? = null): Boolean =
+    hasRoute<ViewerRoute>() ||
+        hasRoute<FolderRoute>() ||
+        hasRoute<CollectionRoute>() ||
+        (hasRoute<PersonDetailRoute>() && (
+            parentDestination == null ||
+                parentDestination.hasRoute<PeopleRoute>() ||
+                parentDestination.hasRoute<SearchRoute>()
+            ))
 
 
 @Composable
@@ -196,6 +212,22 @@ private fun NavBackStackEntry.lastViewedItemIdState(): State<String?> =
 
 private fun NavBackStackEntry.clearLastViewedItemId() {
     savedStateHandle[KEY_LAST_VIEWED_ITEM_ID] = null
+}
+
+@Composable
+private fun NavBackStackEntry.lastViewedAlbumIdState(): State<String?> =
+    savedStateHandle.getStateFlow<String?>(KEY_LAST_VIEWED_ALBUM_ID, null).collectAsStateWithLifecycle()
+
+private fun NavBackStackEntry.clearLastViewedAlbumId() {
+    savedStateHandle[KEY_LAST_VIEWED_ALBUM_ID] = null
+}
+
+@Composable
+private fun NavBackStackEntry.lastViewedPersonIdState(): State<String?> =
+    savedStateHandle.getStateFlow<String?>(KEY_LAST_VIEWED_PERSON_ID, null).collectAsStateWithLifecycle()
+
+private fun NavBackStackEntry.clearLastViewedPersonId() {
+    savedStateHandle[KEY_LAST_VIEWED_PERSON_ID] = null
 }
 
 private fun NavBackStackEntry.isLockedDestination(lockedIds: Set<String>): Boolean {
@@ -236,7 +268,21 @@ fun LuminaNavGraph(
     val lockedAlbumIds by container.galleryExtrasRepository.lockedAlbumIdsFlow
         .collectAsStateWithLifecycle(initialValue = container.galleryExtrasRepository.latestLockedAlbumIds)
     val originTracker = remember { AlbumTransitionOriginTracker() }
-    var activeViewerItemId by remember { mutableStateOf<String?>(null) }
+
+    fun findParentEntryId(entryId: String): String? {
+        val stack = navController.currentBackStack.value
+        val myIdx = stack.indexOfLast { it.id == entryId }
+        return if (myIdx > 0) stack[myIdx - 1].id else navController.previousBackStackEntry?.id
+    }
+
+    fun writeToParentSavedState(parentEntryId: String?, key: String, value: String) {
+        val targetEntry = if (parentEntryId != null) {
+            navController.currentBackStack.value.lastOrNull { it.id == parentEntryId }
+        } else {
+            navController.previousBackStackEntry
+        }
+        targetEntry?.savedStateHandle?.set(key, value)
+    }
 
     // Track active NavHost transitions so back-to-back closes (e.g. close photo then immediately
     // close album) play BOTH animations cleanly one after the other instead of NavHost cancelling
@@ -347,7 +393,6 @@ fun LuminaNavGraph(
     LaunchedEffect(widgetOpenItemId) {
         val itemId = widgetOpenItemId ?: return@LaunchedEffect
         pendingBackPops = 0
-        activeViewerItemId = itemId
         navController.navigate(
             ViewerRoute(
                 folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
@@ -425,12 +470,13 @@ fun LuminaNavGraph(
                 exitTransition = {
                     // Never run card-morph on a screen moving to background behind a newly pushed child route
                     originTracker.setMorphEnabled(initialState.id, false)
-                    val toMorphRoute = targetState.destination.isMorphRoute()
+                    originTracker.setPredictivePopEntry(initialState.id, false)
+                    val toMorphRoute = targetState.destination.isMorphRoute(parentDestination = initialState.destination)
                     originTracker.notePush(dimBackground = !toMorphRoute)
                     if (toMorphRoute) {
-                        // Grid / album list stays perfectly still while the tapped card blooms open
+                        // Grid / album / people list stays perfectly still while the tapped card blooms open
                         // (exact HyperOS behaviour, keeps the recorded tile rects valid for the return trip).
-                        holdStillExit()
+                        holdStillExit(OneUiMotion.MORPH_OPEN_MS)
                     } else {
                         // Underlying page drifts left a quarter width under a soft depth scrim
                         slideOutHorizontally(pageSlideSpec()) { -it / 4 }
@@ -439,34 +485,108 @@ fun LuminaNavGraph(
                 popEnterTransition = {
                     // Never run card-morph on a screen returning from background as a child route pops above it
                     originTracker.setMorphEnabled(targetState.id, false)
-                    val fromMorphRoute = initialState.destination.isMorphRoute()
-                    originTracker.notePop(dimBackground = !fromMorphRoute)
+                    originTracker.setPredictivePopEntry(targetState.id, false)
+                    val fromMorphRoute = initialState.destination.isMorphRoute(parentDestination = targetState.destination)
+                    originTracker.notePop(
+                        dimBackground = !fromMorphRoute,
+                        mode = if (fromMorphRoute) PopTransitionMode.MORPH else PopTransitionMode.SLIDE_BUTTON
+                    )
                     if (fromMorphRoute) {
-                        // Grid stays rock-solid so the photo / album lands exactly on its tile
+                        // Grid stays rock-solid so the photo / album / person lands pixel-for-pixel on its slot
                         EnterTransition.None
                     } else {
                         slideInHorizontally(pageSlideSpec()) { -it / 4 }
                     }
                 },
                 popExitTransition = {
+                    originTracker.setPredictivePopEntry(initialState.id, false)
                     slideOutHorizontally(pageSlideSpec()) { it }
+                },
+                predictivePopEnterTransition = { swipeEdge ->
+                    // Explicit predictive-back override so Navigation Compose 2.10+ NEVER substitutes
+                    // DefaultNavTransitions.fadeIn() over black on gesture back!
+                    originTracker.setMorphEnabled(targetState.id, false)
+                    originTracker.setPredictivePopEntry(targetState.id, false)
+                    val fromMorphRoute = initialState.destination.isMorphRoute(parentDestination = targetState.destination)
+                    when {
+                        fromMorphRoute -> {
+                            originTracker.notePop(
+                                dimBackground = false,
+                                mode = PopTransitionMode.MORPH,
+                                swipeEdge = swipeEdge
+                            )
+                            EnterTransition.None
+                        }
+                        swipeEdge == NavigationEvent.EDGE_RIGHT -> {
+                            originTracker.notePop(
+                                dimBackground = true,
+                                mode = PopTransitionMode.PREDICTIVE_RIGHT_CARD,
+                                swipeEdge = swipeEdge
+                            )
+                            EnterTransition.None
+                        }
+                        else -> {
+                            originTracker.notePop(
+                                dimBackground = true,
+                                mode = PopTransitionMode.PREDICTIVE_LEFT_SLIDE,
+                                swipeEdge = swipeEdge
+                            )
+                            slideInHorizontally(linearPageSlideSpec()) { -it / 4 }
+                        }
+                    }
+                },
+                predictivePopExitTransition = { swipeEdge ->
+                    // Explicit predictive-back override so Navigation Compose 2.10+ NEVER applies
+                    // DefaultNavTransitions.scaleOut(0.7f) on top of our morph frames or slides!
+                    val isMorphExit = initialState.destination.isMorphRoute(parentDestination = targetState.destination)
+                    when {
+                        isMorphExit -> {
+                            originTracker.setMorphEnabled(initialState.id, true)
+                            originTracker.setPredictivePopEntry(initialState.id, true)
+                            originTracker.notePop(
+                                dimBackground = false,
+                                mode = PopTransitionMode.MORPH,
+                                swipeEdge = swipeEdge
+                            )
+                            holdStillExit(OneUiMotion.PREDICTIVE_MORPH_CLOSE_MS)
+                        }
+                        swipeEdge == NavigationEvent.EDGE_RIGHT -> {
+                            originTracker.setMorphEnabled(initialState.id, false)
+                            originTracker.setPredictivePopEntry(initialState.id, true)
+                            originTracker.notePop(
+                                dimBackground = true,
+                                mode = PopTransitionMode.PREDICTIVE_RIGHT_CARD,
+                                swipeEdge = swipeEdge
+                            )
+                            holdStillExit(OneUiMotion.PREDICTIVE_PAGE_POP_MS)
+                        }
+                        else -> {
+                            originTracker.setMorphEnabled(initialState.id, false)
+                            originTracker.setPredictivePopEntry(initialState.id, true)
+                            originTracker.notePop(
+                                dimBackground = true,
+                                mode = PopTransitionMode.PREDICTIVE_LEFT_SLIDE,
+                                swipeEdge = swipeEdge
+                            )
+                            slideOutHorizontally(linearPageSlideSpec()) { it }
+                        }
+                    }
                 }
             ) {
                 composable<HomeRoute> { backStackEntry ->
                     val homeViewModel: HomeViewModel = viewModel(
                         factory = HomeViewModel.Factory(container)
                     )
-                    val lastViewedItemId by backStackEntry.savedStateHandle
-                        .getStateFlow<String?>(KEY_LAST_VIEWED_ITEM_ID, null)
-                        .collectAsStateWithLifecycle()
+                    val lastViewedItemId by backStackEntry.lastViewedItemIdState()
+                    val lastViewedAlbumId by backStackEntry.lastViewedAlbumIdState()
 
-                    HyperOsTransitionFrame {
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         HomeScreen(
                             viewModel = homeViewModel,
                             lastViewedItemId = lastViewedItemId,
-                            onConsumedLastViewedItemId = {
-                                backStackEntry.savedStateHandle[KEY_LAST_VIEWED_ITEM_ID] = null
-                            },
+                            onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
+                            lastViewedAlbumId = lastViewedAlbumId,
+                            onConsumedLastViewedAlbumId = { backStackEntry.clearLastViewedAlbumId() },
                             onOpenFolder = { folderId, folderName ->
                                 prewarmFolderAndNavigate(folderId, folderName)
                             },
@@ -474,7 +594,6 @@ fun LuminaNavGraph(
                                 navController.navigate(CollectionRoute(collectionId, collectionName))
                             },
                             onOpenPictureViewer = { itemId ->
-                                activeViewerItemId = itemId
                                 navController.navigate(
                                     ViewerRoute(
                                         folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
@@ -550,14 +669,13 @@ fun LuminaNavGraph(
                         .getOrDefault(SpecialGalleryFilter.VIDEOS)
 
                     val lastViewedItemId by backStackEntry.lastViewedItemIdState()
-                    HyperOsTransitionFrame {
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         SpecialCollectionScreen(
                             filter = filter,
                             lastViewedItemId = lastViewedItemId,
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
                             onNavigateBack = { safePopBackStack() },
                             onOpenViewer = { activeFilter, itemId ->
-                                activeViewerItemId = itemId
                                 navController.navigate(
                                     ViewerRoute(
                                         folderId = "",
@@ -570,12 +688,14 @@ fun LuminaNavGraph(
                     }
                 }
 
-                composable<LocationsRoute> {
-                    HyperOsTransitionFrame {
+                composable<LocationsRoute> { backStackEntry ->
+                    val lastViewedItemId by backStackEntry.lastViewedItemIdState()
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         LocationsScreen(
+                            lastViewedItemId = lastViewedItemId,
+                            onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
                             onNavigateBack = { safePopBackStack() },
                             onOpenPhoto = { item, locKey ->
-                                activeViewerItemId = item.id
                                 navController.navigate(
                                     ViewerRoute(
                                         folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
@@ -588,13 +708,16 @@ fun LuminaNavGraph(
                     }
                 }
 
-                composable<PeopleRoute> {
+                composable<PeopleRoute> { backStackEntry ->
                     val peopleViewModel: PeopleViewModel = viewModel(
                         factory = PeopleViewModel.Factory(container)
                     )
-                    HyperOsTransitionFrame {
+                    val lastViewedPersonId by backStackEntry.lastViewedPersonIdState()
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         PeopleScreen(
                             viewModel = peopleViewModel,
+                            lastViewedPersonId = lastViewedPersonId,
+                            onConsumedLastViewedPersonId = { backStackEntry.clearLastViewedPersonId() },
                             onNavigateBack = { safePopBackStack() },
                             onOpenPerson = { personId ->
                                 val prefs = container.preferencesManager.latestPreferences
@@ -621,14 +744,54 @@ fun LuminaNavGraph(
                     }
                 }
 
-                composable<PersonDetailRoute> { backStackEntry ->
+                // True Xiaomi HyperOS / Apple Photos Circle-to-FullScreen Morph for Person albums!
+                // Expands directly out of the tapped circular portrait avatar & shrinks back into a
+                // perfect circle right inside the avatar slot. Falls back to crisp slide when opened
+                // from Viewer's EXIF sheet (where no avatar sits on screen).
+                composable<PersonDetailRoute>(
+                    enterTransition = {
+                        val useMorph = initialState.destination.hasRoute<PeopleRoute>() ||
+                            initialState.destination.hasRoute<SearchRoute>()
+                        originTracker.setMorphEnabled(targetState.id, useMorph)
+                        originTracker.setPredictivePopEntry(targetState.id, false)
+                        if (useMorph) holdStillEnter() else slideInHorizontally(pageSlideSpec()) { it }
+                    },
+                    exitTransition = null,
+                    popEnterTransition = null,
+                    popExitTransition = {
+                        val useMorph = targetState.destination.hasRoute<PeopleRoute>() ||
+                            targetState.destination.hasRoute<SearchRoute>()
+                        originTracker.setMorphEnabled(initialState.id, useMorph)
+                        originTracker.setPredictivePopEntry(initialState.id, false)
+                        if (useMorph) holdStillExit(OneUiMotion.MORPH_CLOSE_MS) else slideOutHorizontally(pageSlideSpec()) { it }
+                    }
+                ) { backStackEntry ->
                     val route = backStackEntry.toRoute<PersonDetailRoute>()
+                    val parentScopeId = remember(backStackEntry.id) { findParentEntryId(backStackEntry.id) }
                     val detailViewModel: PersonDetailViewModel = viewModel(
                         key = "person_${route.personId}",
                         factory = PersonDetailViewModel.Factory(route.personId, container)
                     )
                     val lastViewedItemId by backStackEntry.lastViewedItemIdState()
-                    HyperOsTransitionFrame {
+
+                    LaunchedEffect(route.personId, parentScopeId) {
+                        writeToParentSavedState(parentScopeId, KEY_LAST_VIEWED_PERSON_ID, route.personId)
+                    }
+
+                    HyperOsRectMorphFrame(
+                        entryId = backStackEntry.id,
+                        targetKey = "person_${route.personId}",
+                        parentScopeId = parentScopeId,
+                        circularTarget = true,
+                        verticalCropBias = 0f,
+                        backdropMaxAlpha = 0.34f,
+                        fallbackToLastBounds = false,
+                        midFlightCornerBump = 0.dp,
+                        hideSourceWhileMorphing = true,
+                        useAlbumCoverCrossfade = true,
+                        previewMinScale = 0.84f,
+                        previewCornerRadius = 28.dp
+                    ) {
                         PersonDetailScreen(
                             personId = route.personId,
                             lastViewedItemId = lastViewedItemId,
@@ -636,7 +799,6 @@ fun LuminaNavGraph(
                             viewModel = detailViewModel,
                             onNavigateBack = { safePopBackStack() },
                             onOpenViewer = { pids, itemId ->
-                                activeViewerItemId = itemId
                                 navController.navigate(
                                     ViewerRoute(
                                         folderId = "",
@@ -655,16 +817,15 @@ fun LuminaNavGraph(
                     }
                 }
 
-                composable<CleanOutRoute> {
+                composable<CleanOutRoute> { backStackEntry ->
                     val cleanOutViewModel: CleanOutViewModel = viewModel(
                         factory = CleanOutViewModel.Factory(container)
                     )
-                    HyperOsTransitionFrame {
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         CleanOutScreen(
                             viewModel = cleanOutViewModel,
                             onNavigateBack = { safePopBackStack() },
                             onOpenPreview = { item ->
-                                activeViewerItemId = item.id
                                 navController.navigate(
                                     ViewerRoute(
                                         folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
@@ -683,16 +844,19 @@ fun LuminaNavGraph(
                 composable<CollectionRoute>(
                     enterTransition = {
                         originTracker.setMorphEnabled(targetState.id, true)
+                        originTracker.setPredictivePopEntry(targetState.id, false)
                         holdStillEnter()
                     },
                     exitTransition = null,
                     popEnterTransition = null,
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
-                        holdStillExit()
+                        originTracker.setPredictivePopEntry(initialState.id, false)
+                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<CollectionRoute>()
+                    val parentScopeId = remember(backStackEntry.id) { findParentEntryId(backStackEntry.id) }
                     val collectionViewModel: CollectionViewModel = viewModel(
                         key = "collection_${route.collectionId}",
                         factory = CollectionViewModel.Factory(
@@ -701,19 +865,24 @@ fun LuminaNavGraph(
                             container = container
                         )
                     )
+                    val lastViewedAlbumId by backStackEntry.lastViewedAlbumIdState()
                     HyperOsRectMorphFrame(
                         entryId = backStackEntry.id,
                         targetKey = route.collectionId,
+                        parentScopeId = parentScopeId,
                         targetCornerRadius = 18.dp,
                         verticalCropBias = 0f,
                         backdropMaxAlpha = 0.34f,
                         fallbackToLastBounds = false,
                         midFlightCornerBump = 8.dp,
                         hideSourceWhileMorphing = true,
-                        useAlbumCoverCrossfade = true
+                        useAlbumCoverCrossfade = true,
+                        previewMinScale = 0.84f
                     ) {
                         CollectionScreen(
                             viewModel = collectionViewModel,
+                            lastViewedAlbumId = lastViewedAlbumId,
+                            onConsumedLastViewedAlbumId = { backStackEntry.clearLastViewedAlbumId() },
                             onNavigateBack = { safePopBackStack() },
                             onNavigateHome = {
                                 navController.popBackStack(route = HomeRoute, inclusive = false)
@@ -741,16 +910,19 @@ fun LuminaNavGraph(
                 composable<FolderRoute>(
                     enterTransition = {
                         originTracker.setMorphEnabled(targetState.id, true)
+                        originTracker.setPredictivePopEntry(targetState.id, false)
                         holdStillEnter()
                     },
                     exitTransition = null,
                     popEnterTransition = null,
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
-                        holdStillExit()
+                        originTracker.setPredictivePopEntry(initialState.id, false)
+                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<FolderRoute>()
+                    val parentScopeId = remember(backStackEntry.id) { findParentEntryId(backStackEntry.id) }
                     val folderViewModel: FolderViewModel = viewModel(
                         key = "folder_${route.folderId}",
                         factory = FolderViewModel.Factory(
@@ -760,30 +932,33 @@ fun LuminaNavGraph(
                         )
                     )
 
-                    val activeFolderId by folderViewModel.uiState
+                    val activeFolderState by folderViewModel.uiState
                         .collectAsStateWithLifecycle()
+                    val resolvedFolderId = activeFolderState.folderId.ifBlank { route.folderId }
 
-                    val lastViewedItemId by backStackEntry.savedStateHandle
-                        .getStateFlow<String?>(KEY_LAST_VIEWED_ITEM_ID, null)
-                        .collectAsStateWithLifecycle()
+                    LaunchedEffect(resolvedFolderId, parentScopeId) {
+                        writeToParentSavedState(parentScopeId, KEY_LAST_VIEWED_ALBUM_ID, resolvedFolderId)
+                    }
+
+                    val lastViewedItemId by backStackEntry.lastViewedItemIdState()
 
                     HyperOsRectMorphFrame(
                         entryId = backStackEntry.id,
-                        targetKey = activeFolderId.folderId.ifBlank { route.folderId },
+                        targetKey = resolvedFolderId,
+                        parentScopeId = parentScopeId,
                         targetCornerRadius = 18.dp,
                         verticalCropBias = 0f,
                         backdropMaxAlpha = 0.34f,
                         fallbackToLastBounds = false,
                         midFlightCornerBump = 8.dp,
                         hideSourceWhileMorphing = true,
-                        useAlbumCoverCrossfade = true
+                        useAlbumCoverCrossfade = true,
+                        previewMinScale = 0.84f
                     ) {
                         FolderScreen(
                             viewModel = folderViewModel,
                             lastViewedItemId = lastViewedItemId,
-                            onConsumedLastViewedItemId = {
-                                backStackEntry.savedStateHandle[KEY_LAST_VIEWED_ITEM_ID] = null
-                            },
+                            onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
                             onNavigateBack = { safePopBackStack() },
                             onNavigateHome = {
                                 navController.popBackStack(route = HomeRoute, inclusive = false)
@@ -816,7 +991,6 @@ fun LuminaNavGraph(
                                 }
                             },
                             onOpenViewer = { folderId, itemId, isFlattened, filter, sort ->
-                                activeViewerItemId = itemId
                                 navController.navigate(
                                     ViewerRoute(
                                         folderId = folderId,
@@ -847,7 +1021,7 @@ fun LuminaNavGraph(
                         )
                     )
                     val lastViewedItemId by backStackEntry.lastViewedItemIdState()
-                    HyperOsTransitionFrame {
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         SearchScreen(
                             viewModel = searchViewModel,
                             lastViewedItemId = lastViewedItemId,
@@ -860,7 +1034,6 @@ fun LuminaNavGraph(
                                 navController.navigate(PersonDetailRoute(personId))
                             },
                             onOpenViewer = { itemId, query, mediaType, fromMs, toMs, onlyWithText, personIdsCsv ->
-                                activeViewerItemId = itemId
                                 navController.navigate(
                                     ViewerRoute(
                                         folderId = "",
@@ -887,25 +1060,30 @@ fun LuminaNavGraph(
                 composable<ViewerRoute>(
                     enterTransition = {
                         originTracker.setMorphEnabled(targetState.id, true)
+                        originTracker.setPredictivePopEntry(targetState.id, false)
                         holdStillEnter()
                     },
                     exitTransition = {
-                        // Viewer -> Editor: regular HyperOS page push
+                        // Viewer -> Editor / PersonDetail / Search: regular HyperOS page push
                         originTracker.setMorphEnabled(initialState.id, false)
+                        originTracker.setPredictivePopEntry(initialState.id, false)
                         originTracker.notePush(dimBackground = true)
                         slideOutHorizontally(pageSlideSpec()) { -it / 4 }
                     },
                     popEnterTransition = {
                         originTracker.setMorphEnabled(targetState.id, false)
-                        originTracker.notePop(dimBackground = true)
+                        originTracker.setPredictivePopEntry(targetState.id, false)
+                        originTracker.notePop(dimBackground = true, mode = PopTransitionMode.SLIDE_BUTTON)
                         slideInHorizontally(pageSlideSpec()) { -it / 4 }
                     },
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
-                        holdStillExit()
+                        originTracker.setPredictivePopEntry(initialState.id, false)
+                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<ViewerRoute>()
+                    val parentScopeId = remember(backStackEntry.id) { findParentEntryId(backStackEntry.id) }
                     val mediaType = route.mediaTypeName?.let {
                         runCatching { MediaType.valueOf(it) }.getOrNull()
                     }
@@ -947,10 +1125,17 @@ fun LuminaNavGraph(
                             initialTappedItem = initialTappedItem
                         )
                     )
-                    val targetPhotoKey = "media_${activeViewerItemId ?: route.initialItemId}"
+                    // Per-entry active item ID (persists across Viewer -> Editor -> Viewer and never
+                    // collides across nested Viewer instances in the back stack!)
+                    val entryActiveItemId by backStackEntry.savedStateHandle
+                        .getStateFlow(KEY_LAST_VIEWED_ITEM_ID, route.initialItemId)
+                        .collectAsStateWithLifecycle()
+                    val targetPhotoKey = "media_${entryActiveItemId.ifBlank { route.initialItemId }}"
+
                     HyperOsRectMorphFrame(
                         entryId = backStackEntry.id,
                         targetKey = targetPhotoKey,
+                        parentScopeId = parentScopeId,
                         targetCornerRadius = 0.dp,
                         verticalCropBias = 0.5f,
                         backdropMaxAlpha = 1f,
@@ -964,6 +1149,7 @@ fun LuminaNavGraph(
                         previewBackdropDrop = 0.85f,
                         previewFollowFinger = 0.55f,
                         sourceRectProvider = { originTracker.viewerContentRectProvider?.invoke() },
+                        sourceCornerPxProvider = { originTracker.viewerCornerRadiusPxProvider?.invoke() ?: 0f },
                         backdropAlphaProvider = { originTracker.viewerBackdropAlphaProvider?.invoke() ?: 1f }
                     ) { isRectMorphing ->
                         ViewerScreen(
@@ -972,10 +1158,8 @@ fun LuminaNavGraph(
                             initialItemId = route.initialItemId,
                             isRectMorphing = isRectMorphing,
                             onActiveItemChanged = { activeId ->
-                                activeViewerItemId = activeId
-                                navController.previousBackStackEntry
-                                    ?.savedStateHandle
-                                    ?.set(KEY_LAST_VIEWED_ITEM_ID, activeId)
+                                backStackEntry.savedStateHandle[KEY_LAST_VIEWED_ITEM_ID] = activeId
+                                writeToParentSavedState(parentScopeId, KEY_LAST_VIEWED_ITEM_ID, activeId)
                             },
                             onOpenEditor = { itemId, sourceUri, displayName, isLocal ->
                                 navController.navigate(
@@ -1001,7 +1185,7 @@ fun LuminaNavGraph(
 
                 composable<EditorRoute> { backStackEntry ->
                     val route = backStackEntry.toRoute<EditorRoute>()
-                    HyperOsTransitionFrame {
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         PhotoEditorScreen(
                             itemId = route.itemId,
                             sourceUri = route.sourceUri,
@@ -1022,7 +1206,7 @@ fun LuminaNavGraph(
                     val ids = remember(route.itemIdsCsv) {
                         route.itemIdsCsv.split(",").filter { it.isNotBlank() }
                     }
-                    HyperOsTransitionFrame {
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         CompareScreen(
                             itemIds = ids,
                             onNavigateBack = { safePopBackStack() }
@@ -1030,14 +1214,14 @@ fun LuminaNavGraph(
                     }
                 }
 
-                composable<SettingsRoute> {
+                composable<SettingsRoute> { backStackEntry ->
                     val settingsViewModel: SettingsViewModel = viewModel(
                         factory = SettingsViewModel.Factory(
                             appContext = appContext,
                             container = container
                         )
                     )
-                    HyperOsTransitionFrame {
+                    HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         SettingsScreen(
                             viewModel = settingsViewModel,
                             onNavigateBack = { safePopBackStack() }

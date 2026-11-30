@@ -141,6 +141,20 @@ object AnimalTaxonomy {
         921 /* book jacket */
     )
 
+    /**
+     * ImageNet classes specific to infants & toddlers (`bassinet`, `bib`, `cradle`, `crib`,
+     * `diaper`, `nipple`). Used purely as a corroborating age-band signal so babies get youth-safe
+     * grouping thresholds instead of collapsing into one generic baby hub.
+     */
+    private val INFANT_CUE_INDICES: IntArray = intArrayOf(
+        431 /* bassinet */,
+        443 /* bib */,
+        516 /* cradle */,
+        520 /* crib */,
+        529 /* diaper */,
+        680 /* nipple */
+    )
+
     private val HUMAN_CUE_SET: BooleanArray = BooleanArray(1000).also { arr ->
         for (idx in HUMAN_CUE_INDICES) {
             if (idx in arr.indices) arr[idx] = true
@@ -167,7 +181,9 @@ object AnimalTaxonomy {
         val runnerUpMass: Float,
         val parrotShareOfBirds: Float,
         /** Most likely specific class index inside the dominant group (for search, e.g. "macaque"). */
-        val dominantTopIndex: Int
+        val dominantTopIndex: Int,
+        /** Summed probability across ImageNet infant-gear classes (`bib`, `diaper`, `crib`, etc.). */
+        val infantCueMass: Float = 0f
     ) {
         fun massOf(group: Group): Float = masses[group] ?: 0f
         val primateMass: Float get() = massOf(Group.PRIMATE)
@@ -198,6 +214,8 @@ object AnimalTaxonomy {
         }
         var fake = 0f
         for (i in FAKE_FACE_INDICES) if (i < probs.size) fake += probs[i]
+        var infant = 0f
+        for (i in INFANT_CUE_INDICES) if (i < probs.size) infant += probs[i]
 
         val sorted = masses.entries.sortedByDescending { it.value }
         val top = sorted.getOrNull(0)
@@ -215,7 +233,8 @@ object AnimalTaxonomy {
             dominantMass = top?.value ?: 0f,
             runnerUpMass = second,
             parrotShareOfBirds = if (birdMass > 0f) parrot / birdMass else 0f,
-            dominantTopIndex = top?.key?.let { bestIndex[it] } ?: -1
+            dominantTopIndex = top?.key?.let { bestIndex[it] } ?: -1,
+            infantCueMass = infant
         )
     }
 
@@ -258,7 +277,8 @@ object AnimalTaxonomy {
         crop: Analysis,
         wholePhoto: Analysis?,
         mlKitHumanConfidence: Float = 0f,
-        hasMlKitCropLabels: Boolean = false
+        hasMlKitCropLabels: Boolean = false,
+        isConfirmedHumanGroupScene: Boolean = false
     ): Boolean {
         val mlKitBoost = if (mlKitHumanConfidence >= 0.65f) mlKitHumanConfidence * 0.40f else 0f
         val humanEvidence = maxOf(crop.humanCueMass, mlKitBoost)
@@ -268,8 +288,12 @@ object AnimalTaxonomy {
         if (crop.animalMass >= 0.30f && crop.animalMass > humanEvidence * 1.5f) return true
         // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles
         if (crop.fakeFaceMass >= 0.22f && crop.fakeFaceMass > humanEvidence) return true
-        // Purely inanimate object crop where ML Kit ran and saw zero strong human portrait cues
-        if (hasMlKitCropLabels && mlKitHumanConfidence < 0.48f && crop.humanCueMass < 0.12f && crop.inanimateObjectMass >= 0.62f) {
+        // Purely inanimate object crop where ML Kit ran and saw zero strong human portrait cues.
+        // In confirmed multi-person group photos, smaller upscaled crops often include background walls
+        // or tables so we skip this generic inanimate-mass check unless fakeFace/animal cues appear.
+        if (!isConfirmedHumanGroupScene && hasMlKitCropLabels &&
+            mlKitHumanConfidence < 0.48f && crop.humanCueMass < 0.12f && crop.inanimateObjectMass >= 0.62f
+        ) {
             return true
         }
         if (wholePhoto != null) {

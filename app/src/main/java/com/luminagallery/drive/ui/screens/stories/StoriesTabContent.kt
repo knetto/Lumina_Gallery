@@ -1,6 +1,7 @@
 package com.luminagallery.drive.ui.screens.stories
 
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -10,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,7 +57,9 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,6 +86,7 @@ import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.domain.model.GalleryStory
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.StoryCategory
+import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.oneUiClickable
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -612,83 +617,161 @@ fun StorySlideshowDialog(
 
     val safeIndex = currentIndex.coerceIn(0, slides.lastIndex)
     val activeItem = slides[safeIndex]
+    val scope = rememberCoroutineScope()
+    val enterAnim = remember(story.id) { Animatable(0f) }
+    val dismissDragY = remember(story.id) { Animatable(0f) }
+    var isDismissing by remember(story.id) { mutableStateOf(false) }
 
-    val kenBurnsScale by animateFloatAsState(
-        targetValue = 1.0f + slideProgress * 0.09f,
-        animationSpec = tween(durationMillis = 80, easing = LinearEasing),
-        label = "kenBurns"
-    )
+    LaunchedEffect(story.id) {
+        enterAnim.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(260, easing = OneUiMotion.FluidEasing)
+        )
+    }
+
+    fun dismissSmooth() {
+        if (isDismissing) return
+        isDismissing = true
+        scope.launch {
+            enterAnim.animateTo(0f, tween(200, easing = OneUiMotion.FluidEasing))
+            onDismiss()
+        }
+    }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::dismissSmooth,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false
         )
     ) {
+        val dragFraction = (dismissDragY.value / 420f).coerceIn(0f, 1f)
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black)
-                .pointerInput(slides.size) {
-                    detectTapGestures(
-                        onPress = {
-                            isHoldingPause = true
-                            tryAwaitRelease()
-                            isHoldingPause = false
-                        },
-                        onTap = { tapOffset ->
-                            if (tapOffset.x < size.width * 0.32f) {
-                                if (currentIndex > 0) {
-                                    currentIndex--
-                                    slideProgress = 0f
-                                }
-                            } else {
-                                if (currentIndex < slides.lastIndex) {
-                                    currentIndex++
-                                    slideProgress = 0f
-                                } else {
-                                    onDismiss()
-                                }
-                            }
+                .background(Color.Black.copy(alpha = (enterAnim.value * (1f - dragFraction * 0.85f)).coerceIn(0f, 1f)))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val enterScale = 0.94f + 0.06f * enterAnim.value
+                        val dragScale = 1f - 0.18f * dragFraction
+                        scaleX = enterScale * dragScale
+                        scaleY = enterScale * dragScale
+                        translationY = dismissDragY.value
+                        alpha = enterAnim.value.coerceIn(0f, 1f)
+                        val corner = 26.dp.toPx() * dragFraction
+                        if (corner > 0.5f) {
+                            clip = true
+                            shape = RoundedCornerShape(corner)
                         }
-                    )
-                }
-                .pointerInput(slides.size) {
-                    var dragAccum = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            dragAccum = 0f
-                            isHoldingPause = true
-                        },
-                        onHorizontalDrag = { _, dragAmount ->
-                            dragAccum += dragAmount
-                        },
-                        onDragCancel = { isHoldingPause = false },
-                        onDragEnd = {
-                            isHoldingPause = false
-                            if (abs(dragAccum) > 70f) {
-                                if (dragAccum < 0f) {
+                    }
+                    .background(Color.Black)
+                    .pointerInput(slides.size) {
+                        detectTapGestures(
+                            onPress = {
+                                isHoldingPause = true
+                                tryAwaitRelease()
+                                isHoldingPause = false
+                            },
+                            onTap = { tapOffset ->
+                                if (tapOffset.x < size.width * 0.32f) {
+                                    if (currentIndex > 0) {
+                                        currentIndex--
+                                        slideProgress = 0f
+                                    }
+                                } else {
                                     if (currentIndex < slides.lastIndex) {
                                         currentIndex++
                                         slideProgress = 0f
                                     } else {
-                                        onDismiss()
+                                        dismissSmooth()
                                     }
-                                } else if (currentIndex > 0) {
-                                    currentIndex--
-                                    slideProgress = 0f
                                 }
                             }
-                        }
-                    )
-                }
-        ) {
+                        )
+                    }
+                    .pointerInput(slides.size) {
+                        detectVerticalDragGestures(
+                            onDragStart = { isHoldingPause = true },
+                            onVerticalDrag = { _, dragAmount ->
+                                scope.launch {
+                                    dismissDragY.snapTo((dismissDragY.value + dragAmount).coerceAtLeast(0f))
+                                }
+                            },
+                            onDragCancel = {
+                                isHoldingPause = false
+                                scope.launch {
+                                    dismissDragY.animateTo(
+                                        0f,
+                                        spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                                    )
+                                }
+                            },
+                            onDragEnd = {
+                                isHoldingPause = false
+                                if (dismissDragY.value > 180f) {
+                                    dismissSmooth()
+                                } else {
+                                    scope.launch {
+                                        dismissDragY.animateTo(
+                                            0f,
+                                            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    .pointerInput(slides.size) {
+                        var dragAccum = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = {
+                                dragAccum = 0f
+                                isHoldingPause = true
+                            },
+                            onHorizontalDrag = { _, dragAmount ->
+                                dragAccum += dragAmount
+                            },
+                            onDragCancel = { isHoldingPause = false },
+                            onDragEnd = {
+                                isHoldingPause = false
+                                if (abs(dragAccum) > 70f) {
+                                    if (dragAccum < 0f) {
+                                        if (currentIndex < slides.lastIndex) {
+                                            currentIndex++
+                                            slideProgress = 0f
+                                        } else {
+                                            dismissSmooth()
+                                        }
+                                    } else if (currentIndex > 0) {
+                                        currentIndex--
+                                        slideProgress = 0f
+                                    }
+                                }
+                            }
+                        )
+                    }
+            ) {
             Crossfade(
                 targetState = activeItem,
                 animationSpec = tween(durationMillis = 550),
                 label = "storySlideCrossfade"
             ) { activeSlide ->
+                val slideScale = remember(activeSlide.id) { Animatable(1f) }
+                LaunchedEffect(activeSlide.id, isPaused, isHoldingPause) {
+                    if (!isPaused && !isHoldingPause) {
+                        val remaining = ((1.09f - slideScale.value) / 0.09f).coerceIn(0f, 1f)
+                        slideScale.animateTo(
+                            targetValue = 1.09f,
+                            animationSpec = tween(
+                                durationMillis = (remaining * 4200f).toInt().coerceAtLeast(100),
+                                easing = LinearEasing
+                            )
+                        )
+                    }
+                }
                 Box(modifier = Modifier.fillMaxSize()) {
                     StoryCoverImage(
                         item = activeSlide,
@@ -696,8 +779,8 @@ fun StorySlideshowDialog(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                scaleX = kenBurnsScale
-                                scaleY = kenBurnsScale
+                                scaleX = slideScale.value
+                                scaleY = slideScale.value
                             }
                     )
                     if (activeSlide.isVideo) {
@@ -820,7 +903,7 @@ fun StorySlideshowDialog(
                             )
                         }
                     }
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = ::dismissSmooth) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Close",
@@ -865,6 +948,7 @@ fun StorySlideshowDialog(
                             .padding(horizontal = 12.dp, vertical = 5.dp)
                     )
                 }
+            }
             }
         }
     }

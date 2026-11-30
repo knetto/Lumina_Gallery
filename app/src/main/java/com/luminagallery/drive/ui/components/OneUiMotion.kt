@@ -26,8 +26,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Pets
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,6 +45,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +70,9 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -83,8 +94,10 @@ import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.domain.model.AlbumCoverPreview
 import com.luminagallery.drive.domain.model.MediaItem
 import kotlinx.coroutines.delay
+import java.io.File
 import kotlin.math.PI
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 
@@ -123,24 +136,31 @@ object OneUiMotion {
      * Used for full-width horizontal page slides (Settings, Search, Editor...).
      */
     val PageSlideEasing = CubicBezierEasing(0.22f, 0.90f, 0.24f, 1f)
-    const val PAGE_SLIDE_MS = 340
+    const val PAGE_SLIDE_MS = 330
 
-    /** Photo / album card bloom-out (thumbnail -> full screen): instant tactile lift, silky settle. */
+    /** Predictive right-edge card pop duration so release commits smoothly regardless of drag depth. */
+    const val PREDICTIVE_PAGE_POP_MS = 420
+
+    /** Photo / album / person card bloom-out (thumbnail -> full screen): instant tactile lift, silky settle. */
     val MorphOpenEasing = CubicBezierEasing(0.18f, 0.90f, 0.22f, 1f)
-    const val MORPH_OPEN_MS = 330
+    const val MORPH_OPEN_MS = 320
 
     /**
-     * Photo / album card fly-home (full screen -> thumbnail). Starts immediately on release with
+     * Photo / album / person card fly-home (full screen -> thumbnail). Starts immediately on release with
      * spring-like velocity and lands cleanly right into the exact grid slot.
      */
-    val MorphCloseEasing = CubicBezierEasing(0.22f, 0.88f, 0.24f, 1f)
+    val MorphCloseEasing = CubicBezierEasing(0.20f, 0.88f, 0.22f, 1f)
 
     /**
-     * Total close budget. The close transition itself runs linearly so Android predictive-back
-     * seeking maps 1:1 onto the finger; [MorphCloseEasing] is applied in the draw phase. When a
-     * gesture is released at progress p the remaining flight takes (1 - p) * MORPH_CLOSE_MS.
+     * Button-back / swipe-down close budget. Linear in NavHost; [MorphCloseEasing] is applied in the draw phase.
      */
-    const val MORPH_CLOSE_MS = 360
+    const val MORPH_CLOSE_MS = 340
+
+    /**
+     * Predictive-back close budget. Slightly taller than [MORPH_CLOSE_MS] so releasing a back swipe
+     * at 40%–70% progress still leaves a full, silky HyperOS fly-home arc instead of a teleport snap.
+     */
+    const val PREDICTIVE_MORPH_CLOSE_MS = 500
 
     /** Rubber-band resistance applied to live predictive-back gesture progress (fast start, soft limit). */
     fun gestureResistance(progress: Float): Float {
@@ -296,7 +316,8 @@ private data class MorphRoundRectShape(
 sealed interface AlbumCoverMorphInfo {
     data class Single(
         val preview: AlbumCoverPreview,
-        val isUnmeteredWifi: Boolean
+        val isUnmeteredWifi: Boolean,
+        val showDriveBadge: Boolean = false
     ) : AlbumCoverMorphInfo
 
     data class Collage(
@@ -304,12 +325,75 @@ sealed interface AlbumCoverMorphInfo {
         val showDriveBadge: Boolean,
         val isUnmeteredWifi: Boolean
     ) : AlbumCoverMorphInfo
+
+    data class Person(
+        val cropPath: String?,
+        val isPet: Boolean = false
+    ) : AlbumCoverMorphInfo
 }
 
 /**
- * Tracks the exact normalized screen center (`TransformOrigin`), pixel bounding rects, and
- * cover/item handoff metadata for every album card and photo tile so open/close animations
- * expand directly OUT of the exact tapped card/tile and collapse seamlessly BACK into it.
+ * Classifies how the current non-morph / morph navigation pop is being driven so page frames
+ * know synchronously on Frame 0 whether NavHost is sliding linearly, holding for a right-edge
+ * HyperOS card lift, running a button-pop eased slide, or running a rect morph.
+ */
+enum class PopTransitionMode {
+    NONE,
+    SLIDE_BUTTON,
+    PREDICTIVE_LEFT_SLIDE,
+    PREDICTIVE_RIGHT_CARD,
+    MORPH
+}
+
+/**
+ * Holds a reference to the current screen's untransformed full-screen [LayoutCoordinates].
+ * Measuring item bounds via `screenCoords.localBoundingBoxOf(itemCoords, clipBounds = false)`
+ * returns exact `[0..screenW, 0..screenH]` coordinates even while the screen itself is mid-morph
+ * (e.g. scaled to 0.3x during album open) or mid-slide during a navigation transition!
+ */
+@Stable
+class ScreenCoordsHolder {
+    var coords: LayoutCoordinates? = null
+}
+
+val LocalScreenRootCoords = staticCompositionLocalOf<ScreenCoordsHolder?> { null }
+val LocalNavScopeId = staticCompositionLocalOf<String?> { null }
+
+/**
+ * Computes an item's exact pixel rectangle in its screen's settled `[0..screenW, 0..screenH]`
+ * coordinate space, completely immune to ancestor morph/slide `graphicsLayer` transforms.
+ */
+fun computeSettledScreenBounds(
+    itemCoords: LayoutCoordinates,
+    screenHolder: ScreenCoordsHolder?
+): Rect? {
+    if (!itemCoords.isAttached) return null
+    val screenCoords = screenHolder?.coords
+    if (screenCoords != null && screenCoords.isAttached) {
+        val localRect = runCatching {
+            screenCoords.localBoundingBoxOf(itemCoords, clipBounds = false)
+        }.getOrNull()
+        if (localRect != null &&
+            localRect.left.isFinite() && localRect.top.isFinite() &&
+            localRect.right.isFinite() && localRect.bottom.isFinite() &&
+            localRect.width >= 4f && localRect.height >= 4f
+        ) {
+            return localRect
+        }
+    }
+    val rootRect = runCatching { itemCoords.boundsInRoot() }.getOrNull() ?: return null
+    return rootRect.takeIf {
+        it.left.isFinite() && it.top.isFinite() &&
+            it.right.isFinite() && it.bottom.isFinite() &&
+            it.width >= 4f && it.height >= 4f
+    }
+}
+
+/**
+ * Tracks the exact normalized screen center (`TransformOrigin`), route-scoped pixel bounding rects,
+ * and cover/item/person handoff metadata for every album card, person avatar, and photo tile so
+ * open/close animations expand directly OUT of the exact tapped item and collapse seamlessly BACK
+ * into it without cross-screen collisions or stale off-screen coordinates.
  */
 @Stable
 class AlbumTransitionOriginTracker {
@@ -329,41 +413,82 @@ class AlbumTransitionOriginTracker {
                 size > maxEntries
         }
 
+    private data class TrackedBoundsEntry(
+        val rect: Rect,
+        val token: Int
+    )
+
     private val originByKey = lruMap<TransformOrigin>(MAX_TRACKED_ENTRIES)
     private val boundsByKey = lruMap<Rect>(MAX_TRACKED_ENTRIES)
+    private val scopedBoundsByKey = lruMap<TrackedBoundsEntry>(MAX_TRACKED_ENTRIES * 2)
     private val albumCoverByKey = lruMap<MutableState<AlbumCoverMorphInfo?>>(MAX_TRACKED_ENTRIES)
     private val morphEnabledByEntryId = mutableStateMapOf<String, Boolean>()
+    private val predictiveEntryIds = mutableSetOf<String>()
 
+    private var nextBoundsToken = 1
     private var activeMorphOwnerEntryId: String? = null
+    private var watchedTargetOwnerEntryId: String? = null
+    private var watchedTargetKey: String? = null
 
     /**
-     * Key of the grid tile or album cover currently in-flight (`"media_<id>"` or `<folderId>`).
-     * That single source tile vacates its slot (`alpha = 0f` in `graphicsLayer`) while the
-     * real flying photo/album lifts out of or lands back into it — eliminating double-image ghosting.
+     * Incremented ONLY when the actively watched morph target key's bounds are updated/cleared.
+     * Lets `HyperOsRectMorphFrame` wake up on the exact frame `ReturnMorphScrollEffect` scrolls an
+     * off-screen tile into view, with zero recomposition cost during normal scrolling!
+     */
+    var boundsRevision by mutableIntStateOf(0)
+        private set
+
+    /**
+     * Key of the grid tile, album cover, or person avatar currently in-flight (`"media_<id>"`,
+     * `<folderId>`, `"person_<id>"`). Paired with [activeMorphScopeId] so ONLY the source item
+     * on the exact parent screen vacates its slot (`alpha = 0f`), eliminating double-image ghosting.
      */
     var activeMorphKey by mutableStateOf<String?>(null)
         private set
 
-    fun setActiveMorph(entryId: String, key: String?) {
+    var activeMorphScopeId by mutableStateOf<String?>(null)
+        private set
+
+    fun isSourceHidden(scopeId: String?, key: String): Boolean {
+        if (activeMorphKey != key) return false
+        val targetScope = activeMorphScopeId
+        return targetScope == null || scopeId == null || targetScope == scopeId
+    }
+
+    fun setActiveMorph(entryId: String, key: String?, scopeId: String? = null) {
         if (key != null) {
             activeMorphOwnerEntryId = entryId
-            if (activeMorphKey != key) {
-                activeMorphKey = key
-            }
+            if (activeMorphKey != key) activeMorphKey = key
+            if (activeMorphScopeId != scopeId) activeMorphScopeId = scopeId
         } else if (activeMorphOwnerEntryId == entryId) {
             activeMorphOwnerEntryId = null
-            if (activeMorphKey != null) {
-                activeMorphKey = null
-            }
+            if (activeMorphKey != null) activeMorphKey = null
+            if (activeMorphScopeId != null) activeMorphScopeId = null
         }
     }
 
     fun clearActiveMorph(entryId: String) {
         if (activeMorphOwnerEntryId == entryId) {
             activeMorphOwnerEntryId = null
-            if (activeMorphKey != null) {
-                activeMorphKey = null
-            }
+            if (activeMorphKey != null) activeMorphKey = null
+            if (activeMorphScopeId != null) activeMorphScopeId = null
+        }
+    }
+
+    fun watchTargetKey(entryId: String, key: String?) {
+        if (key != null) {
+            watchedTargetOwnerEntryId = entryId
+            watchedTargetKey = key
+        } else if (watchedTargetOwnerEntryId == entryId) {
+            watchedTargetOwnerEntryId = null
+            watchedTargetKey = null
+        }
+    }
+
+    fun clearWatchedTargetKey(entryId: String) {
+        if (watchedTargetOwnerEntryId == entryId) {
+            watchedTargetOwnerEntryId = null
+            watchedTargetKey = null
         }
     }
 
@@ -387,8 +512,27 @@ class AlbumTransitionOriginTracker {
 
     fun isMorphEnabled(entryId: String): Boolean = morphEnabledByEntryId[entryId] ?: false
 
+    fun setPredictivePopEntry(entryId: String, predictive: Boolean) {
+        if (predictive) {
+            if (predictiveEntryIds.size > 32) predictiveEntryIds.clear()
+            predictiveEntryIds.add(entryId)
+        } else {
+            predictiveEntryIds.remove(entryId)
+        }
+    }
+
+    fun isPredictivePopEntry(entryId: String): Boolean = entryId in predictiveEntryIds
+
     /** Direction of the navigation transition currently running (true = back / pop). */
     var lastNavWasPop: Boolean = false
+        private set
+
+    /** Active pop mode set synchronously inside NavHost's transition lambdas. */
+    var activePopMode: PopTransitionMode = PopTransitionMode.NONE
+        private set
+
+    /** Duration matching the currently active non-morph page transition. */
+    var activePageSlideDurationMs: Int = OneUiMotion.PAGE_SLIDE_MS
         private set
 
     /**
@@ -440,14 +584,31 @@ class AlbumTransitionOriginTracker {
     /** Current Viewer background opacity (drops while dragging the photo down to dismiss). */
     var viewerBackdropAlphaProvider: (() -> Float)? = null
 
+    /** Current Viewer corner radius in px during swipe-down drag so close morph has zero corner snap. */
+    var viewerCornerRadiusPxProvider: (() -> Float)? = null
+
     fun notePush(dimBackground: Boolean) {
         lastNavWasPop = false
         dimBackgroundPage = dimBackground
+        activePopMode = PopTransitionMode.NONE
+        activePageSlideDurationMs = OneUiMotion.PAGE_SLIDE_MS
     }
 
-    fun notePop(dimBackground: Boolean) {
+    fun notePop(
+        dimBackground: Boolean,
+        mode: PopTransitionMode = if (dimBackground) PopTransitionMode.SLIDE_BUTTON else PopTransitionMode.MORPH,
+        swipeEdge: Int? = null
+    ) {
         lastNavWasPop = true
         dimBackgroundPage = dimBackground
+        activePopMode = mode
+        if (swipeEdge != null) {
+            backGestureEdge = swipeEdge
+        }
+        activePageSlideDurationMs = when (mode) {
+            PopTransitionMode.PREDICTIVE_RIGHT_CARD -> OneUiMotion.PREDICTIVE_PAGE_POP_MS
+            else -> OneUiMotion.PAGE_SLIDE_MS
+        }
     }
 
     fun record(key: String, normalizedX: Float, normalizedY: Float) {
@@ -459,9 +620,26 @@ class AlbumTransitionOriginTracker {
         originByKey[key] = origin
     }
 
-    fun recordBounds(key: String, boundsInRoot: Rect, rootWidth: Float, rootHeight: Float, markAsLast: Boolean = false) {
+    private fun scopedKey(scopeId: String, key: String): String = "$scopeId|$key"
+
+    fun allocateBoundsToken(): Int = nextBoundsToken++
+
+    fun recordBounds(
+        key: String,
+        boundsInRoot: Rect,
+        rootWidth: Float,
+        rootHeight: Float,
+        markAsLast: Boolean = false,
+        scopeId: String? = null,
+        token: Int = 0
+    ) {
         if (boundsInRoot.width < 4f || boundsInRoot.height < 4f) return
-        val existing = boundsByKey[key]
+        if (!boundsInRoot.left.isFinite() || !boundsInRoot.top.isFinite() ||
+            !boundsInRoot.right.isFinite() || !boundsInRoot.bottom.isFinite()
+        ) return
+
+        val sKey = if (scopeId != null) scopedKey(scopeId, key) else null
+        val existing = if (sKey != null) scopedBoundsByKey[sKey]?.rect else boundsByKey[key]
         val meaningfullyChanged = existing == null ||
             kotlin.math.abs(existing.left - boundsInRoot.left) >= 0.5f ||
             kotlin.math.abs(existing.top - boundsInRoot.top) >= 0.5f ||
@@ -470,6 +648,9 @@ class AlbumTransitionOriginTracker {
         if (!meaningfullyChanged && !markAsLast) return
 
         boundsByKey[key] = boundsInRoot
+        if (sKey != null) {
+            scopedBoundsByKey[sKey] = TrackedBoundsEntry(boundsInRoot, token)
+        }
         if (rootWidth > 0f && rootHeight > 0f) {
             val origin = TransformOrigin(
                 pivotFractionX = (boundsInRoot.center.x / rootWidth).coerceIn(0.08f, 0.92f),
@@ -482,6 +663,26 @@ class AlbumTransitionOriginTracker {
             }
         } else if (markAsLast) {
             lastBounds = boundsInRoot
+        }
+        if (key == watchedTargetKey || key == activeMorphKey) {
+            boundsRevision += 1
+        }
+    }
+
+    /**
+     * Clears bounds for an item that scrolled off-screen while its screen was active (`RESUMED`),
+     * preventing stale off-screen coordinates from ever hijacking a return morph.
+     */
+    fun clearBounds(key: String, scopeId: String?, token: Int) {
+        if (scopeId != null) {
+            val sKey = scopedKey(scopeId, key)
+            val existing = scopedBoundsByKey[sKey]
+            if (existing != null && existing.token == token) {
+                scopedBoundsByKey.remove(sKey)
+                if (key == watchedTargetKey || key == activeMorphKey) {
+                    boundsRevision += 1
+                }
+            }
         }
     }
 
@@ -497,12 +698,28 @@ class AlbumTransitionOriginTracker {
     fun originForOrCenter(key: String?): TransformOrigin =
         if (key != null) originByKey[key] ?: TransformOrigin.Center else TransformOrigin.Center
 
-    fun boundsFor(key: String?, fallbackToLast: Boolean = false): Rect? {
+    fun boundsFor(
+        key: String?,
+        fallbackToLast: Boolean = false,
+        scopeId: String? = null
+    ): Rect? {
         if (key != null) {
+            if (scopeId != null) {
+                scopedBoundsByKey[scopedKey(scopeId, key)]?.rect?.let { return it }
+                // If this screen has recorded scoped bounds for other items, do NOT fall back to
+                // another screen's stale bounds for the same key!
+                val hasAnyScopedEntryForScope = scopedBoundsByKey.keys.any { it.startsWith("$scopeId|") }
+                if (hasAnyScopedEntryForScope) {
+                    return if (fallbackToLast) lastBounds else null
+                }
+            }
             boundsByKey[key]?.let { return it }
         }
         return if (fallbackToLast) lastBounds else null
     }
+
+    fun hasBoundsFor(key: String?, scopeId: String? = null): Boolean =
+        boundsFor(key = key, fallbackToLast = false, scopeId = scopeId) != null
 }
 
 val LocalAlbumTransitionOrigin = staticCompositionLocalOf { AlbumTransitionOriginTracker() }
@@ -522,7 +739,7 @@ private fun AnimatedVisibilityScope.rememberLinearPageFraction(
     transition.animateFloat(
         transitionSpec = {
             if (tracker.dimBackgroundPage) {
-                tween(durationMillis = OneUiMotion.PAGE_SLIDE_MS, easing = LinearEasing)
+                tween(durationMillis = tracker.activePageSlideDurationMs, easing = LinearEasing)
             } else {
                 snap()
             }
@@ -564,12 +781,15 @@ internal class PredictiveSeekHandoff {
 }
 
 /**
- * Converts the linear page fraction into the visual progress of a page slide:
- *  - Regular navigation: [OneUiMotion.PageSlideEasing].
- *  - Predictive back (seeking): exactly the finger progress, so the page tracks the thumb 1:1
- *    like iOS / HyperOS instead of racing ahead on the fast-out curve.
- *  - Gesture released: the eased curve plus a decaying correction, so the page continues from
- *    the exact released position with zero jump.
+ * Draw-phase state for non-morph page transitions:
+ *  - Regular push / button pop: NavHost already applies [OneUiMotion.PageSlideEasing], so this
+ *    class supplies clean eased progress for the depth scrim & fading leading-edge shadow.
+ *  - Left-edge predictive back (`PREDICTIVE_LEFT_SLIDE`): NavHost runs linearly so the page tracks
+ *    the thumb 1:1 while held, and on release applies a smooth C0-continuous eased settle from the
+ *    exact released position.
+ *  - Right-edge predictive back (`PREDICTIVE_RIGHT_CARD`): NavHost holds both pages still while
+ *    this class renders a HyperOS rounded floating card that follows the right thumb organically
+ *    and dissolves/glides smoothly on commit (zero backwards-moving slide!).
  */
 private class PageSlideMotion(
     private val transition: Transition<EnterExitState>,
@@ -580,8 +800,7 @@ private class PageSlideMotion(
 
     val isEntering: Boolean get() = transition.targetState == EnterExitState.Visible
 
-    /** Visual progress (what we want to show) vs eased progress (what the NavHost slide draws). */
-    fun visualProgress(): Float? {
+    fun linearProgress(): Float? {
         val settled = transition.currentState == transition.targetState
         if (settled || !tracker.dimBackgroundPage) {
             handoff.update(0f, seeking = false, settled = true)
@@ -589,35 +808,41 @@ private class PageSlideMotion(
         }
         val q = fraction.value.coerceIn(0f, 1f)
         val p = if (isEntering) 1f - q else q
-        val eased = OneUiMotion.PageSlideEasing.transform(p)
         val seeking = tracker.lastNavWasPop && tracker.backGestureActive
         handoff.update(p, seeking, settled = false)
-        val release = handoff.releaseProgress
-        return when {
-            seeking -> p
-            // Gesture cancelled: the NavHost seeks back to the start, keep tracking linearly.
-            release >= 0f && p < release - 0.0005f -> p
-            release >= 0f -> {
-                val correction = release - OneUiMotion.PageSlideEasing.transform(release)
-                val remaining = 1f - ((p - release) / (1f - release)).coerceIn(0f, 1f)
-                eased + correction * remaining
-            }
-            else -> eased
-        }
+        return p
     }
 
-    fun easedProgress(): Float {
-        val q = fraction.value.coerceIn(0f, 1f)
-        return OneUiMotion.PageSlideEasing.transform(if (isEntering) 1f - q else q)
+    val releaseProgress: Float get() = handoff.releaseProgress
+
+    /** Visual progress for horizontal slide modes (0 = settled, 1 = off-stage). */
+    fun slideVisualProgress(): Float? {
+        val p = linearProgress() ?: return null
+        val mode = tracker.activePopMode
+        val seeking = tracker.lastNavWasPop && tracker.backGestureActive
+        val release = handoff.releaseProgress
+        if (mode == PopTransitionMode.PREDICTIVE_LEFT_SLIDE) {
+            return when {
+                seeking -> p
+                release >= 0f && p < release - 0.0005f -> p
+                release >= 0f -> {
+                    val local = ((p - release) / (1f - release).coerceAtLeast(0.02f)).coerceIn(0f, 1f)
+                    release + (1f - release) * OneUiMotion.PageSlideEasing.transform(local)
+                }
+                else -> OneUiMotion.PageSlideEasing.transform(p)
+            }
+        }
+        return OneUiMotion.PageSlideEasing.transform(p)
     }
 }
 
 /**
- * Xiaomi HyperOS depth scrim + predictive-back finger tracking for a sliding page:
- *  - Only the page sitting *underneath* a sliding page is dimmed (outgoing page on push,
- *    returning page on pop). The page on top always stays crisp.
- *  - While the back gesture is seeking, a translation correction is layered on top of the NavHost
- *    slide so the top page follows the thumb 1:1 and the page below parallaxes at 1/4 speed.
+ * Xiaomi HyperOS / Apple iOS depth scrim, leading-edge shadow, and dual-edge predictive back:
+ *  - Push & button pop: crisp horizontal slide with smooth depth scrim on the page underneath and
+ *    a soft leading-edge shadow that fades gracefully at both ends (zero pop-off on last frame).
+ *  - Left-edge predictive back: exact 1:1 finger-tracked slide with 1/4 parallax & smooth release.
+ *  - Right-edge predictive back: HyperOS rounded card lift following the right thumb smoothly
+ *    leftward + vertically, with soft emergence on the page underneath and silky commit dissolve.
  */
 private fun Modifier.hyperOsPageMotion(
     motion: PageSlideMotion,
@@ -626,44 +851,162 @@ private fun Modifier.hyperOsPageMotion(
 ): Modifier = this
     .graphicsLayer {
         translationX = 0f
-        if (!enabled()) return@graphicsLayer
-        val visual = motion.visualProgress() ?: return@graphicsLayer
-        val eased = motion.easedProgress()
-        if (visual == eased) return@graphicsLayer
-        // Exiting page slides a full width, the page underneath parallaxes a quarter width.
-        val span = if (motion.isEntering) size.width / 4f else size.width
-        translationX = span * (visual - eased)
+        translationY = 0f
+        scaleX = 1f
+        scaleY = 1f
+        alpha = 1f
+        shadowElevation = 0f
+        clip = false
+        if (!enabled() || !tracker.dimBackgroundPage) return@graphicsLayer
+
+        val p = motion.linearProgress() ?: return@graphicsLayer
+        val mode = tracker.activePopMode
+        val entering = motion.isEntering
+        val isUnderneath = if (tracker.lastNavWasPop) entering else !entering
+
+        when (mode) {
+            PopTransitionMode.PREDICTIVE_LEFT_SLIDE -> {
+                // NavHost drives a linear slide; apply smooth eased commit correction after release.
+                val visual = motion.slideVisualProgress() ?: return@graphicsLayer
+                if (visual != p) {
+                    val span = if (entering) size.width / 4f else size.width
+                    translationX = span * (visual - p)
+                }
+            }
+
+            PopTransitionMode.PREDICTIVE_RIGHT_CARD -> {
+                val seeking = tracker.backGestureActive
+                val release = motion.releaseProgress
+                val cancelling = release >= 0f && p < release - 0.0005f
+                val committing = !seeking && !cancelling
+                val effectiveRelease = release.coerceAtLeast(0f)
+
+                val previewAmt = if (committing) {
+                    OneUiMotion.gestureResistance(effectiveRelease)
+                } else {
+                    OneUiMotion.gestureResistance(p)
+                }
+                val commitEased = if (committing) {
+                    val local = ((p - effectiveRelease) / (1f - effectiveRelease).coerceAtLeast(0.02f)).coerceIn(0f, 1f)
+                    OneUiMotion.PageSlideEasing.transform(local)
+                } else {
+                    0f
+                }
+
+                if (isUnderneath) {
+                    val sAtRelease = 0.968f + 0.032f * previewAmt
+                    val s = if (committing) {
+                        sAtRelease + (1f - sAtRelease) * commitEased
+                    } else {
+                        sAtRelease
+                    }
+                    scaleX = s
+                    scaleY = s
+                } else {
+                    val followRamp = (previewAmt / 0.22f).coerceIn(0f, 1f)
+                    val follow = followRamp * followRamp * (3f - 2f * followRamp)
+                    val dy = (tracker.backGestureDeltaY() * 0.22f)
+                        .coerceIn(-size.height * 0.09f, size.height * 0.09f) * follow
+
+                    val scaleStart = 1f - 0.12f * previewAmt
+                    val txStart = -size.width * 0.055f * previewAmt
+                    val cornerStartPx = RIGHT_CARD_PREVIEW_CORNER.toPx() * previewAmt
+
+                    val s = if (committing) scaleStart * (1f - 0.10f * commitEased) else scaleStart
+                    val tx = if (committing) txStart - size.width * 0.06f * commitEased else txStart
+                    val cornerPx = if (committing) {
+                        cornerStartPx + (RIGHT_CARD_COMMIT_CORNER.toPx() - cornerStartPx) * commitEased
+                    } else {
+                        cornerStartPx
+                    }
+
+                    scaleX = s
+                    scaleY = s
+                    translationX = tx
+                    translationY = dy
+                    alpha = if (committing) (1f - commitEased).pow(1.15f).coerceIn(0f, 1f) else 1f
+                    shadowElevation = (RIGHT_CARD_SHADOW.toPx() * previewAmt * (1f - commitEased)).coerceAtLeast(0f)
+                    ambientShadowColor = Color.Black.copy(alpha = 0.34f)
+                    spotShadowColor = Color.Black.copy(alpha = 0.44f)
+                    if (cornerPx > 0.5f) {
+                        clip = true
+                        shape = RoundedCornerShape(cornerPx)
+                    }
+                }
+            }
+
+            else -> Unit
+        }
     }
     .drawWithContent {
         if (!enabled() || !tracker.dimBackgroundPage) {
             drawContent()
             return@drawWithContent
         }
-        val visual = motion.visualProgress()
+        val p = motion.linearProgress()
+        if (p == null) {
+            drawContent()
+            return@drawWithContent
+        }
+        val mode = tracker.activePopMode
+        val entering = motion.isEntering
+        val isUnderneath = if (tracker.lastNavWasPop) entering else !entering
+
+        if (mode == PopTransitionMode.PREDICTIVE_RIGHT_CARD) {
+            drawContent()
+            if (isUnderneath) {
+                val seeking = tracker.backGestureActive
+                val release = motion.releaseProgress
+                val cancelling = release >= 0f && p < release - 0.0005f
+                val committing = !seeking && !cancelling
+                val effectiveRelease = release.coerceAtLeast(0f)
+                val previewAmt = if (committing) {
+                    OneUiMotion.gestureResistance(effectiveRelease)
+                } else {
+                    OneUiMotion.gestureResistance(p)
+                }
+                val commitEased = if (committing) {
+                    val local = ((p - effectiveRelease) / (1f - effectiveRelease).coerceAtLeast(0.02f)).coerceIn(0f, 1f)
+                    OneUiMotion.PageSlideEasing.transform(local)
+                } else {
+                    0f
+                }
+                val scrimFactor = (1f - 0.65f * previewAmt) * (1f - commitEased)
+                val scrimAlpha = (OneUiMotion.PAGE_DIM_ALPHA * scrimFactor).coerceIn(0f, 1f)
+                if (scrimAlpha > 0.003f) {
+                    drawRect(Color.Black.copy(alpha = scrimAlpha))
+                }
+            }
+            return@drawWithContent
+        }
+
+        val visual = motion.slideVisualProgress()
         if (visual == null) {
             drawContent()
             return@drawWithContent
         }
-        val entering = motion.isEntering
-        val isUnderneath = if (tracker.lastNavWasPop) entering else !entering
         if (!isUnderneath) {
-            // iOS / HyperOS depth cue: the sliding top page casts a soft shadow onto the page
-            // below along its leading edge (drawn just outside its own bounds).
-            val shadowWidth = PAGE_EDGE_SHADOW_WIDTH.toPx()
-            drawRect(
-                brush = Brush.horizontalGradient(
-                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = PAGE_EDGE_SHADOW_ALPHA)),
-                    startX = -shadowWidth,
-                    endX = 0f
-                ),
-                topLeft = Offset(-shadowWidth, 0f),
-                size = Size(shadowWidth, size.height)
-            )
+            // iOS / HyperOS depth cue: soft leading-edge shadow that fades gracefully at both ends
+            // so it never pops off abruptly when the page finishes sliding.
+            val edgeBell = sin(visual.coerceIn(0f, 1f) * PI.toFloat()).coerceIn(0f, 1f)
+            val shadowAlpha = PAGE_EDGE_SHADOW_ALPHA * edgeBell
+            if (shadowAlpha > 0.004f) {
+                val shadowWidth = PAGE_EDGE_SHADOW_WIDTH.toPx()
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = shadowAlpha)),
+                        startX = -shadowWidth,
+                        endX = 0f
+                    ),
+                    topLeft = Offset(-shadowWidth, 0f),
+                    size = Size(shadowWidth, size.height)
+                )
+            }
             drawContent()
             return@drawWithContent
         }
         drawContent()
-        // Underneath page: fully dimmed while covered, clearing as it comes back into focus.
+        // Underneath page: smoothly dimmed while covered, clearing as it comes back into focus.
         val f = if (entering) 1f - visual else visual
         if (f > 0.003f) {
             drawRect(Color.Black.copy(alpha = (OneUiMotion.PAGE_DIM_ALPHA * f).coerceIn(0f, 1f)))
@@ -672,6 +1015,11 @@ private fun Modifier.hyperOsPageMotion(
 
 private val PAGE_EDGE_SHADOW_WIDTH = 18.dp
 private const val PAGE_EDGE_SHADOW_ALPHA = 0.16f
+private val RIGHT_CARD_PREVIEW_CORNER = 26.dp
+private val RIGHT_CARD_COMMIT_CORNER = 30.dp
+private val RIGHT_CARD_SHADOW = 16.dp
+private val FALLBACK_DISMISS_DRIFT = 28.dp
+private val FALLBACK_DISMISS_CORNER = 24.dp
 
 /** Extra time past the open duration before a morph that never settled is treated as finished. */
 private const val MORPH_STUCK_GRACE_MS = 650L
@@ -693,7 +1041,8 @@ internal class MorphGeometry(
     val contentFrame: Rect,
     val flight: Float,
     val hasTarget: Boolean,
-    val sourceProvided: Boolean
+    val sourceProvided: Boolean,
+    val dstRect: Rect
 )
 
 private fun scaleAboutCenter(rect: Rect, scale: Float): Rect {
@@ -704,15 +1053,15 @@ private fun scaleAboutCenter(rect: Rect, scale: Float): Rect {
 }
 
 /**
- * Xiaomi HyperOS / Apple Photos style Rect-to-Rect morph frame.
- *  - Open (`PreEnter -> Visible`): vacates the tapped grid tile / album cover and expands
- *    smoothly straight out of its exact pixel rectangle up to full screen.
+ * Xiaomi HyperOS / Apple Photos style Rect-to-Rect (and Circle-to-FullScreen) morph frame.
+ *  - Open (`PreEnter -> Visible`): vacates the tapped grid tile / album cover / person avatar
+ *    and expands smoothly straight out of its exact settled pixel rectangle up to full screen.
  *  - Predictive back (gesture in progress): the page / photo lifts into a rounded "card preview"
- *    that shrinks with the thumb while the real page underneath shows through the fading backdrop.
- *    Cancelling springs it back; releasing flies it from that exact pose into its tile.
- *  - Close (`Visible -> PostExit`): vacates the target tile / cover slot and flies the picture
- *    or album right back into that exact pixel rectangle at 100% solid opacity (with seamless
- *    album cover crossfade for albums!).
+ *    that tracks the thumb (horizontally + vertically) with a subtle magnetic lean toward its
+ *    destination slot while the real page underneath shows through the fading backdrop.
+ *    Cancelling springs it back; releasing flies it seamlessly from that exact pose into its tile.
+ *  - Close (`Visible -> PostExit`): vacates the target slot and flies the picture, album, or
+ *    person album right back into that exact pixel rectangle/circle at 100% solid opacity.
  *  - All geometry runs strictly in the GPU `graphicsLayer` draw phase at 120Hz with zero
  *    per-frame recomposition of the screen content.
  */
@@ -720,7 +1069,9 @@ private fun scaleAboutCenter(rect: Rect, scale: Float): Rect {
 fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     entryId: String,
     targetKey: String?,
+    parentScopeId: String? = null,
     targetCornerRadius: Dp = 18.dp,
+    circularTarget: Boolean = false,
     verticalCropBias: Float = 0f,
     backdropMaxAlpha: Float = 0.34f,
     fallbackToLastBounds: Boolean = false,
@@ -733,6 +1084,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     previewBackdropDrop: Float = 0.55f,
     previewFollowFinger: Float = 0.3f,
     sourceRectProvider: (() -> Rect?)? = null,
+    sourceCornerPxProvider: (() -> Float)? = null,
     backdropAlphaProvider: () -> Float = { 1f },
     content: @Composable (isMorphing: Boolean) -> Unit
 ) {
@@ -742,6 +1094,8 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     val bumpCornerPx = with(density) { midFlightCornerBump.toPx() }
     val maxShadowPx = with(density) { maxShadowElevation.toPx() }
     val previewCornerPx = with(density) { previewCornerRadius.toPx() }
+    val fallbackDriftPx = with(density) { FALLBACK_DISMISS_DRIFT.toPx() }
+    val fallbackCornerPx = with(density) { FALLBACK_DISMISS_CORNER.toPx() }
 
     // 0f = full screen (Visible), 1f = fully collapsed inside the target tile/card (PreEnter / PostExit).
     // The close runs LINEAR so predictive-back seeking equals the finger progress; the close easing
@@ -754,7 +1108,14 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
             } else if (targetState == EnterExitState.Visible) {
                 tween(durationMillis = OneUiMotion.MORPH_OPEN_MS, easing = OneUiMotion.MorphOpenEasing)
             } else {
-                tween(durationMillis = OneUiMotion.MORPH_CLOSE_MS, easing = LinearEasing)
+                val closeDuration = if (
+                    originTracker.isPredictivePopEntry(entryId) || originTracker.backGestureActive
+                ) {
+                    OneUiMotion.PREDICTIVE_MORPH_CLOSE_MS
+                } else {
+                    OneUiMotion.MORPH_CLOSE_MS
+                }
+                tween(durationMillis = closeDuration, easing = LinearEasing)
             }
         },
         label = "hyperOsRectMorphProgress"
@@ -767,6 +1128,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
 
     val animTransition = transition
     val seekHandoff = remember(entryId) { PredictiveSeekHandoff() }
+    val screenCoordsRef = remember(entryId) { ScreenCoordsHolder() }
 
     // Self-healing open: if the enter transition never reports completion (interrupted / stuck
     // NavHost seek), stop treating the screen as "morphing" so the photo renders full-screen and the
@@ -803,21 +1165,33 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     val albumCoverInfo = if (useAlbumCoverCrossfade) originTracker.albumCoverFor(targetKey) else null
     val canSolidlyHandOff = !useAlbumCoverCrossfade || albumCoverInfo != null
 
-    val shouldHideSource by remember(entryId, targetKey, hideSourceWhileMorphing, canSolidlyHandOff, animTransition) {
+    val shouldHideSource by remember(entryId, targetKey, parentScopeId, hideSourceWhileMorphing, canSolidlyHandOff, animTransition) {
         derivedStateOf {
             if (!hideSourceWhileMorphing || !canSolidlyHandOff || targetKey == null) return@derivedStateOf false
             if (!morphActiveFor()) return@derivedStateOf false
             if (!isTransitionActive) return@derivedStateOf false
+            // Subscribe to targeted bounds updates when ReturnMorphScrollEffect scrolls an item into view.
+            val rev = originTracker.boundsRevision
+            if (rev < 0) return@derivedStateOf false
             val t = morphProgressState.value.coerceIn(0f, 1f)
             val isClosingNow = animTransition.targetState == EnterExitState.PostExit
-            val inFlight = if (isClosingNow) t < 0.985f else t > 0.015f
-            inFlight && originTracker.boundsFor(targetKey, fallbackToLast = false) != null
+            val inFlight = if (isClosingNow) t < 0.990f else t > 0.015f
+            inFlight && originTracker.boundsFor(
+                key = targetKey,
+                fallbackToLast = false,
+                scopeId = parentScopeId
+            ) != null
         }
     }
 
     SideEffect {
+        if (isTransitionActive && targetKey != null) {
+            originTracker.watchTargetKey(entryId, targetKey)
+        } else {
+            originTracker.clearWatchedTargetKey(entryId)
+        }
         if (shouldHideSource && targetKey != null) {
-            originTracker.setActiveMorph(entryId, targetKey)
+            originTracker.setActiveMorph(entryId, targetKey, scopeId = parentScopeId)
         } else {
             originTracker.clearActiveMorph(entryId)
         }
@@ -826,6 +1200,8 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     DisposableEffect(entryId) {
         onDispose {
             originTracker.clearActiveMorph(entryId)
+            originTracker.clearWatchedTargetKey(entryId)
+            originTracker.setPredictivePopEntry(entryId, false)
         }
     }
 
@@ -840,9 +1216,13 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         val closing = animTransition.targetState == EnterExitState.PostExit
         if (!closing) {
             seekHandoff.update(raw, seeking = false, settled = true)
+            if (animTransition.currentState == EnterExitState.Visible) {
+                originTracker.setPredictivePopEntry(entryId, false)
+            }
             return MorphPose(previewStart = 0f, flight = raw, closing = false)
         }
-        val seeking = originTracker.backGestureActive
+        val seeking = originTracker.backGestureActive ||
+            (originTracker.isPredictivePopEntry(entryId) && raw <= 0.002f && seekHandoff.releaseProgress < 0f)
         seekHandoff.update(raw, seeking, settled = false)
         val release = seekHandoff.releaseProgress
         return when {
@@ -851,7 +1231,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
             release >= 0f && raw < release - 0.0005f ->
                 MorphPose(OneUiMotion.gestureResistance(raw), 0f, closing = true)
             release >= 0f -> {
-                val local = ((raw - release) / (1f - release)).coerceIn(0f, 1f)
+                val local = ((raw - release) / (1f - release).coerceAtLeast(0.02f)).coerceIn(0f, 1f)
                 MorphPose(
                     previewStart = OneUiMotion.gestureResistance(release),
                     flight = OneUiMotion.MorphCloseEasing.transform(local),
@@ -863,48 +1243,61 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     }
 
     fun computeGeometry(w: Float, h: Float, pose: MorphPose): MorphGeometry {
+        // Read boundsRevision so graphicsLayer invalidates the exact frame a scrolled tile lays out.
+        @Suppress("UNUSED_VARIABLE")
+        val rev = originTracker.boundsRevision
+
         val providedSource = sourceRectProvider?.invoke()?.takeIf {
             // A dragged viewer can extend beyond the viewport at the start of its close.
             it.width > 8f && it.height > 8f &&
                 it.left.isFinite() && it.top.isFinite() && it.right.isFinite() && it.bottom.isFinite()
         }
         val contentFrame = providedSource ?: Rect(0f, 0f, w, h)
+
+        // Live scoped lookup: even if the underlying grid just scrolled to a newly viewed photo,
+        // album, or person, we lock straight onto its exact on-screen settled pixel rectangle!
+        val target = originTracker.boundsFor(
+            key = targetKey,
+            fallbackToLast = fallbackToLastBounds,
+            scopeId = parentScopeId
+        )?.takeIf {
+            it.width >= 16f && it.height >= 16f &&
+                it.bottom > 0f && it.top < h && it.right > 0f && it.left < w
+        }
+
         val start = if (pose.previewStart > 0f) {
-            // HyperOS card preview: shrinks with the thumb and drifts slightly away from the edge
-            // the swipe started on, so it feels physically pushed by the finger.
+            // HyperOS card preview: shrinks with the thumb, drifts away from the swiped edge,
+            // follows finger Y smoothly, and softly leans toward the destination tile.
             val edgeDirection = when (originTracker.backGestureEdge) {
                 NavigationEvent.EDGE_LEFT -> 1f
                 NavigationEvent.EDGE_RIGHT -> -1f
                 else -> 0f
             }
             val scaled = scaleAboutCenter(contentFrame, 1f - (1f - previewMinScale) * pose.previewStart)
-            // Card follows the thumb vertically (damped), easing in/out with the preview amount so
-            // the release / cancel continue from the exact pose without any jump.
             val followRamp = (pose.previewStart / 0.22f).coerceIn(0f, 1f)
             val follow = followRamp * followRamp * (3f - 2f * followRamp)
             val dy = (originTracker.backGestureDeltaY() * previewFollowFinger)
                 .coerceIn(-h * 0.14f, h * 0.14f) * follow
-            scaled.translate(w * 0.045f * pose.previewStart * edgeDirection, dy)
+            val drifted = scaled.translate(w * 0.045f * pose.previewStart * edgeDirection, dy)
+            if (target != null) {
+                lerp(drifted, target, 0.12f * pose.previewStart)
+            } else {
+                drifted
+            }
         } else {
             contentFrame
         }
-        // Live lookup: even if the underlying grid just scrolled to a newly viewed photo,
-        // we lock straight onto its exact on-screen pixel rectangle!
-        val target = originTracker.boundsFor(
-            key = targetKey,
-            fallbackToLast = fallbackToLastBounds
-        )?.takeIf {
-            it.width >= 16f && it.height >= 16f &&
-                it.bottom > 0f && it.top < h && it.right > 0f && it.left < w
-        }
-        // Fallback if target tile/card is off-screen: gentle centered scale & fade
-        val dst = target ?: scaleAboutCenter(start, 0.72f)
+
+        // Graceful Apple Photos / HyperOS fallback when target is off-screen or deleted:
+        // gentle scale down to 84% with subtle downward drift & soft dissolve.
+        val dst = target ?: scaleAboutCenter(start, 0.84f).translate(0f, fallbackDriftPx)
         return MorphGeometry(
             current = lerp(start, dst, pose.flight),
             contentFrame = contentFrame,
             flight = pose.flight,
             hasTarget = target != null,
-            sourceProvided = providedSource != null
+            sourceProvided = providedSource != null,
+            dstRect = dst
         )
     }
 
@@ -922,7 +1315,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
             .fillMaxSize()
             .hyperOsPageMotion(pageMotion, originTracker, enabled = { !originTracker.isMorphEnabled(entryId) })
     ) {
-        // Full-screen depth / theater backdrop behind the flying photo or album card.
+        // Full-screen depth / theater backdrop behind the flying photo, album, or person card.
         if (backdropMaxAlpha > 0f) {
             Box(
                 modifier = Modifier
@@ -969,8 +1362,23 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
 
                     val e = g.flight
                     val bell = sin(e * PI.toFloat()).coerceIn(0f, 1f)
-                    val startCornerPx = previewCornerPx * pose.previewStart
-                    val visualCornerPx = startCornerPx + (targetCornerPx - startCornerPx) * e + bumpCornerPx * bell
+                    val draggedStartCornerPx = sourceCornerPxProvider?.invoke()?.coerceAtLeast(0f) ?: 0f
+                    val startCornerPx = max(draggedStartCornerPx, previewCornerPx * pose.previewStart)
+                    val endCornerPx = when {
+                        !g.hasTarget -> fallbackCornerPx
+                        circularTarget -> min(g.dstRect.width, g.dstRect.height) * 0.5f
+                        else -> targetCornerPx
+                    }
+                    val cornerProgress = if (circularTarget && g.hasTarget) {
+                        // Stay sleek rounded card through expansion, then round into exact circle on arrival
+                        e.pow(1.25f)
+                    } else {
+                        e
+                    }
+                    val effectiveBump = if (circularTarget && g.hasTarget) 0f else bumpCornerPx
+                    val maxVisualCorner = min(cur.width, cur.height) * 0.5f
+                    val visualCornerPx = (startCornerPx + (endCornerPx - startCornerPx) * cornerProgress + effectiveBump * bell)
+                        .coerceIn(0f, maxVisualCorner)
                     val localRadius = (visualCornerPx / uniformScale).coerceAtLeast(0f)
 
                     val previewShadowPx = maxShadowPx * 0.55f * pose.previewStart * (1f - e)
@@ -987,17 +1395,28 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                         radius = localRadius
                     )
 
-                    // Keep the morphing photo or album-with-cover 100% solid throughout the flight
+                    // Keep the morphing photo or album/person-with-cover 100% solid throughout the flight
                     // (since the source slot is vacated and the visuals match pixel-for-pixel!).
-                    // Fade when there is no cover to hand off to or the target is scrolled off-screen.
+                    // Fade gracefully when there is no cover (locked/empty) or target is off-screen.
                     alpha = when {
-                        !g.hasTarget -> (1f - e).coerceIn(0f, 1f)
+                        !g.hasTarget -> (1f - e).pow(1.15f).coerceIn(0f, 1f)
                         canSolidlyHandOff -> 1f
-                        else -> ((1f - e) / 0.14f).coerceIn(0f, 1f)
+                        else -> ((1f - e) / 0.35f).coerceIn(0f, 1f)
                     }
                 }
         ) {
-            content(isMorphing)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { screenCoordsRef.coords = it }
+            ) {
+                CompositionLocalProvider(
+                    LocalNavScopeId provides entryId,
+                    LocalScreenRootCoords provides screenCoordsRef
+                ) {
+                    content(isMorphing)
+                }
+            }
 
             if (isMorphing) {
                 when (albumCoverInfo) {
@@ -1006,13 +1425,20 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                         geometry = overlayGeometry,
                         modifier = Modifier.align(Alignment.TopCenter)
                     )
+                    is AlbumCoverMorphInfo.Person -> PersonAvatarMorphOverlay(
+                        coverInfo = albumCoverInfo,
+                        geometry = overlayGeometry,
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    )
                     is AlbumCoverMorphInfo.Collage -> {
-                        val target = originTracker.boundsFor(targetKey, fallbackToLastBounds)
+                        val target = originTracker.boundsFor(targetKey, fallbackToLastBounds, scopeId = parentScopeId)
                         if (target != null && target.width >= 16f && target.height >= 16f) {
                             CollectionCoverArtwork(
                                 previewCovers = albumCoverInfo.previews,
                                 hasDriveChild = albumCoverInfo.showDriveBadge,
                                 isUnmeteredWifi = albumCoverInfo.isUnmeteredWifi,
+                                cornerRadius = 0.dp,
+                                showBorder = false,
                                 modifier = Modifier
                                     .align(AbsoluteAlignment.TopLeft)
                                     .size(with(density) { target.width.toDp() })
@@ -1032,7 +1458,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                                             verticalCropBias.coerceIn(0f, 1f)
                                         )
                                         // Draw the square at tile size, then scale it into the clip.
-                                        // The gaps and badge land at their normal size as the morph ends.
+                                        // The outer MorphRoundRectShape handles exact corner rounding cleanly!
                                         val scale = max(clip.width / size.width, clip.height / size.height)
                                         transformOrigin = TransformOrigin(0f, 0f)
                                         scaleX = scale
@@ -1050,13 +1476,13 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     }
 }
 
-private fun morphScale(source: Rect, current: Rect): Float =
+internal fun morphScale(source: Rect, current: Rect): Float =
     max(
         current.width.coerceAtLeast(1f) / source.width,
         current.height.coerceAtLeast(1f) / source.height
     ).coerceIn(0.02f, 6f)
 
-private fun morphClipRect(source: Rect, current: Rect, scale: Float, cropBias: Float): Rect {
+internal fun morphClipRect(source: Rect, current: Rect, scale: Float, cropBias: Float): Rect {
     val width = (current.width.coerceAtLeast(1f) / scale).coerceIn(1f, source.width)
     val height = (current.height.coerceAtLeast(1f) / scale).coerceIn(1f, source.height)
     val left = source.left + (source.width - width) * 0.5f
@@ -1064,7 +1490,82 @@ private fun morphClipRect(source: Rect, current: Rect, scale: Float, cropBias: F
     return Rect(left, top, left + width, top + height)
 }
 
-private fun albumCoverAlpha(progress: Float): Float = ((progress - 0.28f) / 0.56f).coerceIn(0f, 1f)
+private fun albumCoverAlpha(progress: Float): Float = ((progress - 0.24f) / 0.56f).coerceIn(0f, 1f)
+
+/**
+ * Seamless circular person portrait crossfade drawn strictly inside [HyperOsRectMorphFrame]
+ * while a Person's album expands out of or collapses back into its circular avatar.
+ * Reuses the exact Coil memory-cache key as `PersonAvatar` so frame 0 is synchronous & crisp.
+ */
+@Composable
+private fun PersonAvatarMorphOverlay(
+    coverInfo: AlbumCoverMorphInfo.Person,
+    geometry: () -> MorphGeometry?,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val imageLoader = LocalGalleryImageLoader.current
+    val cropFile = remember(coverInfo.cropPath) {
+        coverInfo.cropPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
+    }
+    val fileStamp = remember(cropFile) { cropFile?.lastModified() ?: 0L }
+    val avatarRequest = remember(cropFile, fileStamp) {
+        cropFile?.let { file ->
+            ImageRequest.Builder(context)
+                .data(file)
+                .memoryCacheKey("person_avatar_${file.name}_$fileStamp")
+                .placeholderMemoryCacheKey("person_avatar_${file.name}_$fileStamp")
+                .size(256)
+                .crossfade(false)
+                .build()
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .graphicsLayer {
+                val g = geometry()
+                if (g == null) {
+                    alpha = 0f
+                    return@graphicsLayer
+                }
+                val coverAlpha = albumCoverAlpha(g.flight)
+                alpha = coverAlpha
+                if (coverAlpha <= 0.002f) return@graphicsLayer
+
+                val coverSide = size.width
+                if (g.hasTarget && coverSide > 1f) {
+                    val uScale = morphScale(g.contentFrame, g.current)
+                    val localH = (g.current.height.coerceAtLeast(1f) / uScale).coerceAtLeast(coverSide)
+                    val extra = (localH / coverSide).coerceIn(1f, 3f)
+                    transformOrigin = TransformOrigin(0.5f, 0f)
+                    scaleX = extra
+                    scaleY = extra
+                }
+            }
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        contentAlignment = Alignment.Center
+    ) {
+        if (avatarRequest != null) {
+            AsyncImage(
+                model = avatarRequest,
+                imageLoader = imageLoader,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = if (coverInfo.isPet) Icons.Rounded.Pets else Icons.Rounded.Person,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.size(96.dp)
+            )
+        }
+    }
+}
 
 /**
  * Seamless album cover crossfade drawn strictly inside [HyperOsRectMorphFrame] while an album is
@@ -1125,8 +1626,8 @@ private fun AlbumCoverMorphOverlay(
                     alpha = 0f
                     return@graphicsLayer
                 }
-                // 100% opaque right at the card (flight >= 0.84), dissolving cleanly into the album grid
-                // between 0.84 and 0.28 so the transition feels like a single living card.
+                // 100% opaque right at the card (flight >= 0.80), dissolving cleanly into the album grid
+                // between 0.80 and 0.24 so the transition feels like a single living card.
                 val coverAlpha = albumCoverAlpha(g.flight)
                 alpha = coverAlpha
                 if (coverAlpha <= 0.002f) return@graphicsLayer
@@ -1157,14 +1658,15 @@ private fun AlbumCoverMorphOverlay(
 /**
  * Xiaomi HyperOS page frame for regular (non-morph) screens, synchronised with the
  * Navigation Compose transition:
- *  - The page on top slides cleanly (no rounding, no rim, no ghosting).
- *  - The page underneath gets a soft depth scrim that clears as it comes back into focus.
- *  - During a predictive-back swipe the top page follows the thumb 1:1 (iOS / HyperOS feel)
- *    and the commit / cancel continues from the released position without any jump.
- *  - At rest it draws nothing extra (zero overhead).
+ *  - Push / back-button pop: crisp horizontal slide with smooth depth scrim & fading edge shadow.
+ *  - Left-edge predictive back: tracks the thumb 1:1 with parallax, continuing smoothly on release.
+ *  - Right-edge predictive back: HyperOS rounded floating card lift with zero backwards motion.
+ *  - Provides settled [LocalScreenRootCoords] + [LocalNavScopeId] so any child tile/card/avatar
+ *    records exact full-screen pixel coordinates even mid-transition.
  */
 @Composable
 fun AnimatedVisibilityScope.HyperOsTransitionFrame(
+    entryId: String? = null,
     content: @Composable () -> Unit
 ) {
     val tracker = LocalAlbumTransitionOrigin.current
@@ -1173,12 +1675,24 @@ fun AnimatedVisibilityScope.HyperOsTransitionFrame(
     val pageMotion = remember(animTransition, pageFraction) {
         PageSlideMotion(animTransition, tracker, pageFraction)
     }
+    val screenCoordsRef = remember(entryId) { ScreenCoordsHolder() }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .hyperOsPageMotion(pageMotion, tracker)
     ) {
-        content()
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { screenCoordsRef.coords = it }
+        ) {
+            CompositionLocalProvider(
+                LocalNavScopeId provides entryId,
+                LocalScreenRootCoords provides screenCoordsRef
+            ) {
+                content()
+            }
+        }
     }
 }
 

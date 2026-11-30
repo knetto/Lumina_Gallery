@@ -132,6 +132,7 @@ class UiSafetyAuditTest {
         ).readText()
         val folderBlock = navGraph.substringAfter("composable<FolderRoute>(").substringBefore(") { backStackEntry ->")
         val collectionBlock = navGraph.substringAfter("composable<CollectionRoute>(").substringBefore(") { backStackEntry ->")
+        val personDetailBlock = navGraph.substringAfter("composable<PersonDetailRoute>(").substringBefore(") { backStackEntry ->")
         assertTrue(
             "FolderRoute must explicitly set popEnterTransition = null so closing Viewer doesn't re-run album enter morph",
             folderBlock.contains("popEnterTransition = null")
@@ -140,6 +141,55 @@ class UiSafetyAuditTest {
             "CollectionRoute must explicitly set popEnterTransition = null so closing a child album doesn't re-run collection enter morph",
             collectionBlock.contains("popEnterTransition = null")
         )
+        assertTrue(
+            "PersonDetailRoute must explicitly set popEnterTransition = null so closing Viewer doesn't re-run person enter morph",
+            personDetailBlock.contains("popEnterTransition = null")
+        )
+    }
+
+    @Test
+    fun navGraph_overridesPredictivePopTransitionsAndUsesPerEntryViewerState() {
+        val navGraph = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/navigation/LuminaNavGraph.kt"
+        ).readText()
+        assertTrue(
+            "NavHost must explicitly define predictivePopEnterTransition so Navigation 2.10+ never injects DefaultNavTransitions.fadeIn()",
+            navGraph.contains("predictivePopEnterTransition =")
+        )
+        assertTrue(
+            "NavHost must explicitly define predictivePopExitTransition so Navigation 2.10+ never injects DefaultNavTransitions.scaleOut(0.7f)",
+            navGraph.contains("predictivePopExitTransition =")
+        )
+        assertTrue(
+            "PersonDetailRoute must use circular HyperOsRectMorphFrame so closing a person's album shrinks back into their circular avatar",
+            navGraph.contains("circularTarget = true")
+        )
+        assertFalse(
+            "ViewerRoute must store active item per backStackEntry instead of a single global activeViewerItemId",
+            navGraph.contains("var activeViewerItemId")
+        )
+    }
+
+    @Test
+    fun morphSourceCards_measureSettledScreenBoundsAndUseScopedHiding() {
+        val trackedFiles = listOf(
+            "java/com/luminagallery/drive/ui/components/MediaGridItem.kt",
+            "java/com/luminagallery/drive/ui/components/FolderCard.kt",
+            "java/com/luminagallery/drive/ui/components/CollectionCard.kt",
+            "java/com/luminagallery/drive/ui/screens/people/PeopleScreen.kt"
+        )
+        for (relPath in trackedFiles) {
+            val text = File(projectSrcRoot(), relPath).readText()
+            assertTrue(
+                "$relPath must use computeSettledScreenBounds so ancestor morph/slide transforms never corrupt tile rects",
+                text.contains("computeSettledScreenBounds(")
+            )
+            assertTrue(
+                "$relPath must use scoped originTracker.isSourceHidden(...) to avoid hiding items on other screens",
+                text.contains("isSourceHidden(")
+            )
+        }
     }
 
     @Test
@@ -159,6 +209,10 @@ class UiSafetyAuditTest {
         assertTrue(
             "GalleryDatabase must define explicit MIGRATION_13_14",
             dbText.contains("MIGRATION_13_14")
+        )
+        assertTrue(
+            "GalleryDatabase must define explicit MIGRATION_14_15",
+            dbText.contains("MIGRATION_14_15")
         )
         assertFalse(
             "GalleryDatabase must never use fallbackToDestructiveMigration",

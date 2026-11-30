@@ -77,7 +77,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -101,8 +104,12 @@ import com.luminagallery.drive.domain.model.DuplicateCluster
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.ui.components.FormatUtils
 import com.luminagallery.drive.ui.components.HyperOsTrashConfirmSheet
+import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
+import com.luminagallery.drive.ui.components.LocalNavScopeId
+import com.luminagallery.drive.ui.components.LocalScreenRootCoords
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.TrashConfirmMode
+import com.luminagallery.drive.ui.components.computeSettledScreenBounds
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -797,12 +804,31 @@ private fun CleanOutReviewSheet(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
+                                        val originTracker = LocalAlbumTransitionOrigin.current
+                                        val navScopeId = LocalNavScopeId.current
+                                        val screenCoordsHolder = LocalScreenRootCoords.current
+                                        val hostView = LocalView.current
+                                        val thumbCoords = remember(item.id) { arrayOf<LayoutCoordinates?>(null) }
                                         Box(
                                             modifier = Modifier
                                                 .size(56.dp)
+                                                .onGloballyPositioned { thumbCoords[0] = it }
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .background(MaterialTheme.colorScheme.surfaceContainer)
-                                                .clickable { onPreviewItem(item) }
+                                                .clickable {
+                                                    originTracker.recordTappedMediaItem(item)
+                                                    thumbCoords[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }?.let { rect ->
+                                                        originTracker.recordBounds(
+                                                            key = "media_${item.id}",
+                                                            boundsInRoot = rect,
+                                                            rootWidth = hostView.width.toFloat(),
+                                                            rootHeight = hostView.height.toFloat(),
+                                                            markAsLast = true,
+                                                            scopeId = navScopeId
+                                                        )
+                                                    }
+                                                    onPreviewItem(item)
+                                                }
                                         ) {
                                             AsyncImage(
                                                 model = ImageRequest.Builder(context)
@@ -947,9 +973,15 @@ private fun CleanOutReviewSheet(
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     items(burst, key = { it.id }) { item ->
                                         val checked = item.id in selectedIds
+                                        val originTracker = LocalAlbumTransitionOrigin.current
+                                        val navScopeId = LocalNavScopeId.current
+                                        val screenCoordsHolder = LocalScreenRootCoords.current
+                                        val hostView = LocalView.current
+                                        val thumbCoords = remember(item.id) { arrayOf<LayoutCoordinates?>(null) }
                                         Box(
                                             modifier = Modifier
                                                 .size(96.dp)
+                                                .onGloballyPositioned { thumbCoords[0] = it }
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .clickable {
                                                     selectedIds = if (checked) selectedIds - item.id else selectedIds + item.id
@@ -969,7 +1001,20 @@ private fun CleanOutReviewSheet(
                                                     .size(24.dp)
                                                     .clip(CircleShape)
                                                     .background(Color.Black.copy(alpha = 0.55f))
-                                                    .clickable { onPreviewItem(item) },
+                                                    .clickable {
+                                                        originTracker.recordTappedMediaItem(item)
+                                                        thumbCoords[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }?.let { rect ->
+                                                            originTracker.recordBounds(
+                                                                key = "media_${item.id}",
+                                                                boundsInRoot = rect,
+                                                                rootWidth = hostView.width.toFloat(),
+                                                                rootHeight = hostView.height.toFloat(),
+                                                                markAsLast = true,
+                                                                scopeId = navScopeId
+                                                            )
+                                                        }
+                                                        onPreviewItem(item)
+                                                    },
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Icon(
@@ -1017,9 +1062,15 @@ private fun CleanOutReviewSheet(
                 ) {
                     items(group.items, key = { it.id }) { item ->
                         val checked = item.id in selectedIds
+                        val originTracker = LocalAlbumTransitionOrigin.current
+                        val navScopeId = LocalNavScopeId.current
+                        val screenCoordsHolder = LocalScreenRootCoords.current
+                        val hostView = LocalView.current
+                        val thumbCoords = remember(item.id) { arrayOf<LayoutCoordinates?>(null) }
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
+                                .onGloballyPositioned { thumbCoords[0] = it }
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable {
                                     selectedIds = if (checked) selectedIds - item.id else selectedIds + item.id
@@ -1045,7 +1096,20 @@ private fun CleanOutReviewSheet(
                                     .size(24.dp)
                                     .clip(CircleShape)
                                     .background(Color.Black.copy(alpha = 0.55f))
-                                    .clickable { onPreviewItem(item) },
+                                    .clickable {
+                                        originTracker.recordTappedMediaItem(item)
+                                        thumbCoords[0]?.let { computeSettledScreenBounds(it, screenCoordsHolder) }?.let { rect ->
+                                            originTracker.recordBounds(
+                                                key = "media_${item.id}",
+                                                boundsInRoot = rect,
+                                                rootWidth = hostView.width.toFloat(),
+                                                rootHeight = hostView.height.toFloat(),
+                                                markAsLast = true,
+                                                scopeId = navScopeId
+                                            )
+                                        }
+                                        onPreviewItem(item)
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(

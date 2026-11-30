@@ -189,19 +189,25 @@ object PersonMemoryEngine {
         return excluded
     }
 
+    data class PositiveAnchorMatch(
+        val memoryId: String,
+        val isUserAssigned: Boolean
+    )
+
     /**
-     * Finds the strongest positive saved `memoryId` matching this face location inside a photo,
-     * ignoring any `memoryId` present in [excludedMemoryIds] or missing from [validMemoryIds].
+     * Finds the strongest positive saved anchor matching this face location inside a photo,
+     * preserving whether the anchor was explicitly user-assigned (`isUserAssigned == true`) vs
+     * auto-snapshotted prior to an AI rebuild.
      */
-    fun findBestPositiveMemoryId(
+    fun findBestPositiveMemoryMatch(
         detected: FaceBox,
         anchorsForItem: List<SavedPersonAnchorEntity>,
         validMemoryIds: Set<String>,
         excludedMemoryIds: Set<String> = emptySet(),
         singleFaceInPhoto: Boolean = false
-    ): String? {
+    ): PositiveAnchorMatch? {
         if (anchorsForItem.isEmpty() || !detected.isValidBox) return null
-        var bestMemoryId: String? = null
+        var bestMatch: PositiveAnchorMatch? = null
         var bestScore = -1f
         for (anchor in anchorsForItem) {
             if (anchor.isExcluded) continue
@@ -215,11 +221,32 @@ object PersonMemoryEngine {
             ) ?: continue
             if (score > bestScore) {
                 bestScore = score
-                bestMemoryId = anchor.memoryId
+                bestMatch = PositiveAnchorMatch(
+                    memoryId = anchor.memoryId,
+                    isUserAssigned = anchor.isUserAssigned
+                )
             }
         }
-        return bestMemoryId
+        return bestMatch
     }
+
+    /**
+     * Finds the strongest positive saved `memoryId` matching this face location inside a photo,
+     * ignoring any `memoryId` present in [excludedMemoryIds] or missing from [validMemoryIds].
+     */
+    fun findBestPositiveMemoryId(
+        detected: FaceBox,
+        anchorsForItem: List<SavedPersonAnchorEntity>,
+        validMemoryIds: Set<String>,
+        excludedMemoryIds: Set<String> = emptySet(),
+        singleFaceInPhoto: Boolean = false
+    ): String? = findBestPositiveMemoryMatch(
+        detected = detected,
+        anchorsForItem = anchorsForItem,
+        validMemoryIds = validMemoryIds,
+        excludedMemoryIds = excludedMemoryIds,
+        singleFaceInPhoto = singleFaceInPhoto
+    )?.memoryId
 
     /**
      * Checks whether a detected face matches the user's saved custom cover anchor for [memory].

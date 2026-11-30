@@ -538,7 +538,9 @@ private enum class LocationsOverviewSheetMode { PEEK, HALF, EXPANDED }
 @Composable
 fun LocationsScreen(
     onNavigateBack: () -> Unit,
-    onOpenPhoto: (MediaItem, String?) -> Unit
+    onOpenPhoto: (MediaItem, String?) -> Unit,
+    lastViewedItemId: String? = null,
+    onConsumedLastViewedItemId: () -> Unit = {}
 ) {
     val container = LocalAppContainer.current
     val context = LocalContext.current
@@ -742,11 +744,33 @@ fun LocationsScreen(
             AnimatedContent(
                 targetState = Pair(selectedLocation?.locationKey, mapSubViewGridOnly),
                 transitionSpec = {
-                    (scaleIn(tween(300, easing = OneUiMotion.DecelerateEasing), initialScale = 0.94f) +
-                        fadeIn(tween(220)))
-                        .togetherWith(
-                            scaleOut(tween(200), targetScale = 0.96f) + fadeOut(tween(150))
-                        )
+                    val enteringCity = initialState.first == null && targetState.first != null
+                    val exitingCity = initialState.first != null && targetState.first == null
+                    when {
+                        enteringCity -> {
+                            (scaleIn(tween(300, easing = OneUiMotion.FluidEasing), initialScale = 0.93f) +
+                                fadeIn(tween(220, easing = OneUiMotion.FluidEasing)))
+                                .togetherWith(
+                                    scaleOut(tween(220, easing = OneUiMotion.FluidEasing), targetScale = 1.04f) +
+                                        fadeOut(tween(170))
+                                )
+                        }
+                        exitingCity -> {
+                            (scaleIn(tween(300, easing = OneUiMotion.FluidEasing), initialScale = 1.04f) +
+                                fadeIn(tween(220, easing = OneUiMotion.FluidEasing)))
+                                .togetherWith(
+                                    scaleOut(tween(220, easing = OneUiMotion.FluidEasing), targetScale = 0.93f) +
+                                        fadeOut(tween(160))
+                                )
+                        }
+                        else -> {
+                            (scaleIn(tween(260, easing = OneUiMotion.FluidEasing), initialScale = 0.96f) +
+                                fadeIn(tween(200)))
+                                .togetherWith(
+                                    scaleOut(tween(180), targetScale = 0.96f) + fadeOut(tween(140))
+                                )
+                        }
+                    }
                 },
                 label = "locationsModeTransition",
                 modifier = Modifier
@@ -804,8 +828,17 @@ fun LocationsScreen(
                     }
 
                     activeCity != null && isGridOnly -> {
+                        val cityGridState = rememberLazyGridState()
+                        val cityItemIds = remember(activeCity.items) { activeCity.items.map { it.id } }
+                        com.luminagallery.drive.ui.components.ReturnMorphScrollEffect(
+                            gridState = cityGridState,
+                            lastViewedItemId = lastViewedItemId,
+                            itemIds = cityItemIds,
+                            onConsumed = onConsumedLastViewedItemId
+                        )
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(prefs.gridColumns),
+                            state = cityGridState,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             horizontalArrangement = Arrangement.spacedBy(1.5.dp),
                             verticalArrangement = Arrangement.spacedBy(1.5.dp),
@@ -832,6 +865,8 @@ fun LocationsScreen(
                             gridColumns = prefs.gridColumns,
                             isUnmeteredWifi = highResAllowed,
                             favoriteIds = favoriteIds,
+                            lastViewedItemId = lastViewedItemId,
+                            onConsumedLastViewedItemId = onConsumedLastViewedItemId,
                             onOpenPhoto = { item -> onOpenPhoto(item, activeCity.locationKey) }
                         )
                     }
@@ -1180,6 +1215,8 @@ private fun SamsungLocationMapDetailView(
     gridColumns: Int,
     isUnmeteredWifi: Boolean,
     favoriteIds: Set<String>,
+    lastViewedItemId: String? = null,
+    onConsumedLastViewedItemId: () -> Unit = {},
     onOpenPhoto: (MediaItem) -> Unit
 ) {
     var selectedCluster by remember(geoItems) { mutableStateOf<MapPhotoCluster?>(null) }
@@ -1297,8 +1334,17 @@ private fun SamsungLocationMapDetailView(
                 }
 
                 if (sheetExpanded) {
+                    val drawerGridState = rememberLazyGridState()
+                    val drawerItemIds = remember(displayedItems) { displayedItems.map { it.id } }
+                    com.luminagallery.drive.ui.components.ReturnMorphScrollEffect(
+                        gridState = drawerGridState,
+                        lastViewedItemId = lastViewedItemId,
+                        itemIds = drawerItemIds,
+                        onConsumed = onConsumedLastViewedItemId
+                    )
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(gridColumns),
+                        state = drawerGridState,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(1.5.dp),
                         verticalArrangement = Arrangement.spacedBy(1.5.dp),

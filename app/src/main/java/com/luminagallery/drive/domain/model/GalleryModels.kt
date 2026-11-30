@@ -384,5 +384,6 @@ data class UserPreferences(
     val externalGalleryLabel: String = "",
     val autoCheckUpdates: Boolean = true,
     val stripLocationOnShare: Boolean = true,
-    val lockHiddenAlbums: Boolean = false
+    val lockHiddenAlbums: Boolean = false,
+    val skipYoungChildrenInPeople: Boolean = false
 )

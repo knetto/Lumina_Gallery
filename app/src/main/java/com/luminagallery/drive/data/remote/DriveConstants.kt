@@ -67,6 +67,28 @@ object DriveConstants {
     }
 
     /**
+     * Higher-resolution thumbnail URL dedicated to on-device AI face/group scanning (`=s1024` on
+     * Wi-Fi, `=s768` on metered/videos) so smaller faces in multi-person group photos keep crisp
+     * landmarks and sharp embeddings without slowing down normal grid thumbnails.
+     */
+    fun buildScanThumbnailUrl(
+        thumbnailLink: String?,
+        fileId: String,
+        isUnmeteredWifi: Boolean,
+        isVideo: Boolean = false,
+        sizeBytes: Long = 0L
+    ): String? {
+        val targetPx = if (isUnmeteredWifi && !isVideo) 1024 else 768
+        if (!thumbnailLink.isNullOrBlank()) {
+            return resizeThumbnailLink(thumbnailLink, "=s$targetPx")
+        }
+        if (isVideo || sizeBytes > MAX_DIRECT_MEDIA_THUMB_BYTES) {
+            return null
+        }
+        return buildFullMediaUrl(fileId)
+    }
+
+    /**
      * For Google Drive RAW photos (.DNG, .CR2, .CR3, .NEF, .ARW, .RAF, etc.) in the
      * full-screen viewer: upgrades Google Drive's server-rendered high-res JPEG preview
      * to `=s2400` (fast & compatible with every camera RAW codec), falling back to

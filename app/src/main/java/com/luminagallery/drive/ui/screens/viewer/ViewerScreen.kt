@@ -115,9 +115,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -130,8 +135,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -152,6 +159,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
+import coil3.memory.MemoryCache
 import coil3.request.CachePolicy
 import coil3.request.Disposable
 import coil3.request.ImageRequest
@@ -446,7 +454,9 @@ fun ViewerScreen(
     }
 
     val dismissDrag = remember(currentItem.id) { ViewerDismissDrag() }
-    val isMediaDragged by remember(dismissDrag) { derivedStateOf { dismissDrag.offsetPx > 1f } }
+    val isMediaDragged by remember(dismissDrag) {
+        derivedStateOf { dismissDrag.offsetPx > 1f || abs(dismissDrag.offsetX) > 1f }
+    }
     val showChromeNow = chromeVisible && !isMediaDragged && !isRectMorphing
     val isViewerClosing = animatedVisibilityScope.transition.targetState == EnterExitState.PostExit
     val allowVerticalGestures by rememberUpdatedState(!isRectMorphing && !isViewerClosing)
@@ -455,13 +465,25 @@ fun ViewerScreen(
     val latestIsViewerClosing by rememberUpdatedState(isViewerClosing)
     val latestVisibleItem by rememberUpdatedState(currentItem)
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val originTracker = LocalAlbumTransitionOrigin.current
-    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // Keep track of our own registered provider lambdas so nested Viewers never wipe each other.
+    val ownRectProviderRef = remember { arrayOf<(() -> Rect?)?>(null) }
+    val ownBackdropProviderRef = remember { arrayOf<(() -> Float)?>(null) }
+    val ownCornerProviderRef = remember { arrayOf<(() -> Float)?>(null) }
 
     DisposableEffect(originTracker) {
         onDispose {
-            originTracker.viewerContentRectProvider = null
-            originTracker.viewerBackdropAlphaProvider = null
+            if (originTracker.viewerContentRectProvider === ownRectProviderRef[0]) {
+                originTracker.viewerContentRectProvider = null
+            }
+            if (originTracker.viewerBackdropAlphaProvider === ownBackdropProviderRef[0]) {
+                originTracker.viewerBackdropAlphaProvider = null
+            }
+            if (originTracker.viewerCornerRadiusPxProvider === ownCornerProviderRef[0]) {
+                originTracker.viewerCornerRadiusPxProvider = null
+            }
         }
     }
 
@@ -476,33 +498,35 @@ fun ViewerScreen(
         animationSpec = tween(durationMillis = 220, easing = OneUiMotion.PageSlideEasing),
         label = "mediaBottomClearance"
     )
-    val viewportWidth = viewportSize.width.toFloat()
-    val viewportHeight = viewportSize.height.toFloat()
     var decodedAspectForActive by remember(currentItem.id) { mutableStateOf<Float?>(null) }
-
-    SideEffect {
-        originTracker.viewerBackdropAlphaProvider = { dismissDrag.backdropAlpha(viewportHeight) }
-        val fittedRect = fittedViewerContentRect(currentItem, viewportWidth, viewportHeight, decodedAspectForActive)
-            ?: Rect(0f, 0f, viewportWidth, viewportHeight)
-        val viewportCenter = Offset(viewportWidth * 0.5f, viewportHeight * 0.5f)
-        originTracker.viewerContentRectProvider = { dismissDrag.transform(fittedRect, viewportCenter) }
+    val cachedThumbAspect = remember(currentItem.id, imageLoader) {
+        val entry = imageLoader.memoryCache?.get(
+            MemoryCache.Key(DriveConstants.stableThumbMemoryKey(currentItem.id))
+        )
+        val img = entry?.image
+        if (img != null && img.width > 0 && img.height > 0) {
+            img.width.toFloat() / img.height.toFloat()
+        } else {
+            null
+        }
     }
+    var latestViewportHeight by remember { mutableStateOf(0f) }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .drawBehind {
                 if (!isRectMorphing) {
-                    drawRect(Color.Black, alpha = dismissDrag.backdropAlpha(viewportHeight))
+                    val h = if (latestViewportHeight > 1f) latestViewportHeight else size.height
+                    drawRect(Color.Black, alpha = dismissDrag.backdropAlpha(h))
                 }
             }
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .navigationBarsPadding()
                 .padding(bottom = bottomDockClearance.coerceAtLeast(0.dp))
-                .onSizeChanged { viewportSize = it }
                 .viewerVerticalGestures(
                     drag = dismissDrag,
                     scope = coroutineScope,
@@ -523,6 +547,32 @@ fun ViewerScreen(
                     }
                 )
         ) {
+            // Exact synchronous Frame-0 pixel dimensions (zero onSizeChanged 1-frame snap!).
+            val viewportWidth = constraints.maxWidth.toFloat()
+            val viewportHeight = constraints.maxHeight.toFloat()
+            val fittedRect = fittedViewerContentRect(
+                item = currentItem,
+                areaWidth = viewportWidth,
+                areaHeight = viewportHeight,
+                fallbackAspectRatio = decodedAspectForActive,
+                cachedThumbAspect = cachedThumbAspect
+            ) ?: Rect(0f, 0f, viewportWidth, viewportHeight)
+            val viewportCenter = Offset(viewportWidth * 0.5f, viewportHeight * 0.5f)
+            val densityScale = density.density
+
+            SideEffect {
+                latestViewportHeight = viewportHeight
+                val backdropFn: () -> Float = { dismissDrag.backdropAlpha(viewportHeight) }
+                val rectFn: () -> Rect? = { dismissDrag.transform(fittedRect, viewportCenter) }
+                val cornerFn: () -> Float = { dismissDrag.cornerRadiusPx(viewportHeight, densityScale) }
+                ownBackdropProviderRef[0] = backdropFn
+                ownRectProviderRef[0] = rectFn
+                ownCornerProviderRef[0] = cornerFn
+                originTracker.viewerBackdropAlphaProvider = backdropFn
+                originTracker.viewerContentRectProvider = rectFn
+                originTracker.viewerCornerRadiusPxProvider = cornerFn
+            }
+
             HorizontalPager(
                 state = pagerState,
                 key = { index -> items.getOrNull(index)?.id ?: "page_$index" },
@@ -534,7 +584,22 @@ fun ViewerScreen(
                         val scale = dismissDrag.scale(size.height)
                         scaleX = scale
                         scaleY = scale
+                        translationX = dismissDrag.offsetX
                         translationY = dismissDrag.offsetPx
+                        val dragCorner = if (!isRectMorphing) {
+                            dismissDrag.cornerRadiusPx(size.height, densityScale)
+                        } else {
+                            0f
+                        }
+                        if (dragCorner > 0.5f) {
+                            clip = true
+                            shape = ViewerDraggedRectShape(
+                                rect = fittedRect,
+                                radius = (dragCorner / scale.coerceAtLeast(0.1f)).coerceAtLeast(0f)
+                            )
+                        } else {
+                            clip = false
+                        }
                     }
             ) { page ->
                 val pageItem = items.getOrNull(page) ?: return@HorizontalPager
@@ -550,6 +615,8 @@ fun ViewerScreen(
                         autoPlay = prefs.autoPlayVideos,
                         startMuted = prefs.startVideosMuted,
                         loopVideo = prefs.loopVideos,
+                        isClosing = isViewerClosing && isActivePage,
+                        isRectMorphing = isRectMorphing,
                         onToggleChrome = { chromeVisible = !chromeVisible },
                         onFrameCapturedMessage = viewModel::showMessage,
                         onZoomStateChanged = { zoomed ->
@@ -2099,6 +2166,25 @@ private fun ZoomablePhotoPage(
 
 private const val VIEWER_MAX_DECODE_PX = 3200
 
+private data class ViewerDraggedRectShape(
+    val rect: Rect,
+    val radius: Float
+) : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density
+    ): Outline = Outline.Rounded(
+        RoundRect(
+            left = rect.left,
+            top = rect.top,
+            right = rect.right,
+            bottom = rect.bottom,
+            cornerRadius = CornerRadius(radius, radius)
+        )
+    )
+}
+
 /**
  * On-screen rect (root coordinates) of a ContentScale.Fit photo / video inside the viewer's pager
  * area, computed purely from geometry so it stays valid while the morph frame is transformed.
@@ -2107,7 +2193,8 @@ private fun fittedViewerContentRect(
     item: MediaItem?,
     areaWidth: Float,
     areaHeight: Float,
-    fallbackAspectRatio: Float? = null
+    fallbackAspectRatio: Float? = null,
+    cachedThumbAspect: Float? = null
 ): Rect? {
     if (item == null || areaWidth <= 1f || areaHeight <= 1f) return null
     val iw = item.effectiveWidth
@@ -2115,6 +2202,7 @@ private fun fittedViewerContentRect(
     val imageAspect = when {
         fallbackAspectRatio != null && fallbackAspectRatio.isFinite() && fallbackAspectRatio > 0.05f -> fallbackAspectRatio
         iw != null && ih != null && iw > 0 && ih > 0 -> iw.toFloat() / ih.toFloat()
+        cachedThumbAspect != null && cachedThumbAspect.isFinite() && cachedThumbAspect > 0.05f -> cachedThumbAspect
         else -> return null
     }
     val areaAspect = areaWidth / areaHeight
