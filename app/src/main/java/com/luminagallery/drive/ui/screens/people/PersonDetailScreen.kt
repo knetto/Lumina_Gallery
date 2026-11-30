@@ -118,6 +118,8 @@ import com.luminagallery.drive.data.repository.DriveThumbnailRequest
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
+import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
+import com.luminagallery.drive.ui.screens.viewer.drawPlainFaceMask
 import com.luminagallery.drive.ui.components.FastScrollThumb
 import com.luminagallery.drive.ui.components.FormatUtils
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
@@ -1723,51 +1725,45 @@ private fun FaceHighlightedPhotoOverlay(
             }
 
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val otherStroke = 1.6.dp.toPx()
-                val primaryGlow = 6.dp.toPx()
-                val primaryStroke = 2.6.dp.toPx()
-                val cornerPx = 10.dp.toPx()
+                val otherRim = 1.5.dp.toPx()
+                val primaryHalo = 6.dp.toPx()
+                val primaryRim = 2.0.dp.toPx()
+                val activeRimBlue = Color(0xFF72AEFF)
+                val otherRimGray = Color(0xFFD5DCE6)
 
-                for ((_, rect) in otherRects) {
-                    val cr = CornerRadius(min(cornerPx, min(rect.width, rect.height) * 0.25f))
-                    drawRoundRect(
-                        color = otherFaceGray.copy(alpha = 0.06f),
-                        topLeft = Offset(rect.left, rect.top),
-                        size = Size(rect.width, rect.height),
-                        cornerRadius = cr
+                for ((face, rect) in otherRects) {
+                    val faceRect = androidx.compose.ui.geometry.Rect(rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
+                    val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                        faceRect = faceRect,
+                        isPet = face.faceId.contains("_pet")
                     )
-                    drawRoundRect(
-                        color = otherFaceGray.copy(alpha = 0.72f),
-                        topLeft = Offset(rect.left, rect.top),
-                        size = Size(rect.width, rect.height),
-                        cornerRadius = cr,
-                        style = Stroke(width = otherStroke)
+                    drawPlainFaceMask(
+                        maskPath = maskPath,
+                        fillColor = otherFaceGray,
+                        rimColor = otherRimGray,
+                        fillAlpha = 0.28f,
+                        rimAlpha = 0.72f,
+                        haloAlpha = 0.12f,
+                        rimWidthPx = otherRim,
+                        haloWidthPx = 3.5.dp.toPx()
                     )
                 }
 
-                for ((_, rect) in currentRects) {
-                    val cr = CornerRadius(min(cornerPx, min(rect.width, rect.height) * 0.25f))
-                    drawRoundRect(
-                        color = activePersonBlue.copy(alpha = 0.14f),
-                        topLeft = Offset(rect.left, rect.top),
-                        size = Size(rect.width, rect.height),
-                        cornerRadius = cr
+                for ((face, rect) in currentRects) {
+                    val faceRect = androidx.compose.ui.geometry.Rect(rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
+                    val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                        faceRect = faceRect,
+                        isPet = face.faceId.contains("_pet")
                     )
-                    // Soft outer blue highlight halo
-                    drawRoundRect(
-                        color = activePersonBlue.copy(alpha = 0.34f),
-                        topLeft = Offset(rect.left, rect.top),
-                        size = Size(rect.width, rect.height),
-                        cornerRadius = cr,
-                        style = Stroke(width = primaryGlow)
-                    )
-                    // Crisp inner blue frame
-                    drawRoundRect(
-                        color = activePersonBlue,
-                        topLeft = Offset(rect.left, rect.top),
-                        size = Size(rect.width, rect.height),
-                        cornerRadius = cr,
-                        style = Stroke(width = primaryStroke)
+                    drawPlainFaceMask(
+                        maskPath = maskPath,
+                        fillColor = activePersonBlue,
+                        rimColor = activeRimBlue,
+                        fillAlpha = 0.34f,
+                        rimAlpha = 0.92f,
+                        haloAlpha = 0.26f,
+                        rimWidthPx = primaryRim,
+                        haloWidthPx = primaryHalo
                     )
                 }
             }

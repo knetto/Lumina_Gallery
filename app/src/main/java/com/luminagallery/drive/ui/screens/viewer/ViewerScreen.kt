@@ -173,6 +173,7 @@ import com.luminagallery.drive.data.repository.LiveTextResult
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.MotionPhotoInfo
 import com.luminagallery.drive.data.repository.WallpaperTarget
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult
 import com.luminagallery.drive.domain.model.MediaItem
@@ -484,6 +485,30 @@ fun ViewerScreen(
     val overlayFaceItems = remember(overlayDetectedFaces, allPersonsForOverlay) {
         val byId = allPersonsForOverlay.associateBy { it.personId }
         buildOverlayFaceItems(overlayDetectedFaces, byId)
+    }
+    var overlayFaceContours by remember(currentItem.id) {
+        mutableStateOf<Map<String, List<FaceClusteringEngine.Point2D>>>(emptyMap())
+    }
+    val overlayContourKey = remember(overlayFaceItems) {
+        overlayFaceItems
+            .filter { !it.isPet && !it.isFullFrameManualTag }
+            .joinToString(";") { f ->
+                "${f.faceId}:${(f.normalizedBox.left * 100f).toInt()},${(f.normalizedBox.top * 100f).toInt()},${(f.normalizedBox.right * 100f).toInt()},${(f.normalizedBox.bottom * 100f).toInt()}"
+            }
+    }
+    LaunchedEffect(showFaceOverlay, currentItem.id, overlayContourKey) {
+        if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
+        val humanBoxes = overlayFaceItems
+            .filter { !it.isPet && !it.isFullFrameManualTag }
+            .associate { it.faceId to it.normalizedBox }
+        if (humanBoxes.isEmpty()) {
+            overlayFaceContours = emptyMap()
+            return@LaunchedEffect
+        }
+        overlayFaceContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
+            item = currentItem,
+            faceBoxesById = humanBoxes
+        )
     }
 
     LaunchedEffect(showFaceOverlay, currentItem.id) {
@@ -809,6 +834,7 @@ fun ViewerScreen(
                     previewLockedBox = activeTargetedFaceScan?.box,
                     activePersonIds = viewModel.activePersonIds,
                     activeFaceId = activeTargetedFaceScan?.existingFaceId,
+                    faceContoursByFaceId = overlayFaceContours,
                     isAddBoxMode = isManualAddBoxMode,
                     adjustingBox = adjustingFaceBox,
                     onAdjustingBoxChanged = { updated -> adjustingFaceBox = updated },

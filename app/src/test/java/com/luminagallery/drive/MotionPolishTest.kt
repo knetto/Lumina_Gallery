@@ -4,6 +4,7 @@ import androidx.activity.BackEventCompat
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import com.luminagallery.drive.data.repository.LiveTextWord
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
@@ -499,5 +500,49 @@ class MotionPolishTest {
         assertEquals("https://www.lumina.app", LiveTextGeometry.extractFirstUrl("Visit www.lumina.app."))
         assertEquals("https://example.org/docs", LiveTextGeometry.extractFirstUrl("See https://example.org/docs, thanks!"))
         assertNull(LiveTextGeometry.extractFirstUrl("Just plain photo text"))
+    }
+
+    @Test
+    fun faceMaskSilhouetteAndContourValidation_stayInBoundsTaperJawAndRejectNeighborContours() {
+        val imageRect = Rect(0f, 100f, 1000f, 1100f)
+        val faceRect = Rect(300f, 300f, 500f, 560f) // 200x260 face
+
+        // 1. Anatomical human silhouette stays strictly inside faceRect and tapers toward chin
+        val humanPts = FaceOverlayGeometry.generateAnatomicalFaceSilhouette(faceRect, isPet = false, sampleCount = 24)
+        assertEquals(24, humanPts.size)
+        for (p in humanPts) {
+            assertTrue("Point x=${p.x} out of bounds", p.x in faceRect.left..faceRect.right)
+            assertTrue("Point y=${p.y} out of bounds", p.y in faceRect.top..faceRect.bottom)
+        }
+        val midHalfSpan = kotlin.math.abs(humanPts[6].x - faceRect.center.x) // 90° cheek
+        val lowerJawHalfSpan = kotlin.math.abs(humanPts[9].x - faceRect.center.x) // 135° lower jaw
+        assertTrue(
+            "Anatomical face mask must taper smoothly from cheekbones ($midHalfSpan) toward jawline ($lowerJawHalfSpan)",
+            lowerJawHalfSpan < midHalfSpan
+        )
+
+        val petPts = FaceOverlayGeometry.generateAnatomicalFaceSilhouette(faceRect, isPet = true, sampleCount = 24)
+        assertEquals(24, petPts.size)
+
+        // 2. Normalized ML Kit contour mapping & neighbor-hijack guard
+        val targetBox = PersonMemoryEngine.FaceBox(0.30f, 0.20f, 0.50f, 0.46f)
+        val validContour = List(36) { i ->
+            val a = (2.0 * Math.PI * i) / 36.0
+            FaceClusteringEngine.Point2D(
+                x = targetBox.centerX + (kotlin.math.sin(a) * targetBox.width * 0.46).toFloat(),
+                y = targetBox.centerY - (kotlin.math.cos(a) * targetBox.height * 0.46).toFloat()
+            )
+        }
+        assertTrue(FaceClusteringEngine.isValidFaceContourForBox(validContour, targetBox))
+
+        val mapped = FaceOverlayGeometry.mapNormalizedContourToScreen(validContour, imageRect)
+        assertEquals(36, mapped.size)
+        assertEquals(400f, mapped.map { it.x }.average().toFloat(), 2f)
+        assertEquals(430f, mapped.map { it.y }.average().toFloat(), 2f)
+
+        // Neighbor's contour shifted to the right must be rejected so cheek-to-cheek photos never swap masks!
+        val neighborContour = validContour.map { it.copy(x = it.x + 0.24f) }
+        assertFalse(FaceClusteringEngine.isValidFaceContourForBox(neighborContour, targetBox))
+        assertFalse(FaceClusteringEngine.isValidFaceContourForBox(validContour.take(6), targetBox))
     }
 }

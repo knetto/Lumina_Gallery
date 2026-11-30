@@ -578,8 +578,8 @@ fun SettingsScreen(
                     OneUiDivider()
 
                     OneUiActionRow(
-                        title = "Clean up blurry background faces",
-                        subtitle = "Removes old unnamed 1-photo low-res background detections without touching named people",
+                        title = "Clean up blurry & drawn faces",
+                        subtitle = "Removes unnamed 1-photo blurry, tiny, or drawn face detections without touching named or manually added people",
                         enabled = !smartProg.isIndexing,
                         onClick = viewModel::pruneBlurryBackgroundFaces
                     )

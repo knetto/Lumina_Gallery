@@ -96,9 +96,12 @@ object FaceClusteringEngine {
         val overlapCount: Int
     )
 
-    /** Minimum normalized face bounding-box width relative to image width (solo vs group photo). */
-    const val MIN_RELATIVE_FACE_SIZE: Float = 0.030f
-    const val GROUP_MIN_RELATIVE_FACE_SIZE: Float = 0.020f
+    /** Minimum normalized face bounding-box sizes relative to image dimensions (solo vs multi-face group). */
+    const val MIN_RELATIVE_FACE_SIZE: Float = 0.045f
+    const val GROUP_MIN_RELATIVE_FACE_SIZE: Float = 0.036f
+    const val MIN_RELATIVE_MAX_DIM_SIZE: Float = 0.040f
+    const val GROUP_MIN_RELATIVE_MAX_DIM_SIZE: Float = 0.032f
+    const val INTERACTIVE_MANUAL_MIN_RELATIVE_FACE_SIZE: Float = 0.018f
     const val FOREGROUND_FACE_REL_WIDTH: Float = 0.085f
 
     /** Head pose limits (degrees): slightly wider in confirmed group photos & clear foreground subjects. */
@@ -601,17 +604,24 @@ object FaceClusteringEngine {
         minFacePx: Float = 52f,
         isGroupPhoto: Boolean = false,
         allowPartialForegroundLandmarks: Boolean = false,
-        allowLargeRoll: Boolean = false
+        allowLargeRoll: Boolean = false,
+        imageHeightPx: Float = 0f,
+        minRelSizeOverride: Float? = null
     ): Boolean {
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
         val relWidth = if (imageWidthPx > 0f) w / imageWidthPx else 0f
+        val maxImageDim = if (imageHeightPx > 0f) max(imageWidthPx, imageHeightPx) else imageWidthPx
+        val relMaxDim = if (maxImageDim > 0f) ((w + h) * 0.5f) / maxImageDim else relWidth
         val isLargeForeground = relWidth >= FOREGROUND_FACE_REL_WIDTH && w >= 64f
         val isGiantCloseup = relWidth >= 0.24f && w >= 120f
         val touchesHorizontalBorder = imageWidthPx > 0f &&
             (bboxLeft <= imageWidthPx * 0.035f || bboxRight >= imageWidthPx * 0.965f)
-        val effectiveMinPx = if (isGroupPhoto) minOf(minFacePx, 34f) else minFacePx
-        val effectiveMinRel = if (isGroupPhoto) GROUP_MIN_RELATIVE_FACE_SIZE else MIN_RELATIVE_FACE_SIZE
+        val effectiveMinPx = minFacePx
+        val effectiveMinRel = minRelSizeOverride
+            ?: if (isGroupPhoto) GROUP_MIN_RELATIVE_FACE_SIZE else MIN_RELATIVE_FACE_SIZE
+        val effectiveMinRelMaxDim = minRelSizeOverride
+            ?: if (isGroupPhoto) GROUP_MIN_RELATIVE_MAX_DIM_SIZE else MIN_RELATIVE_MAX_DIM_SIZE
         val maxYaw = when {
             isGiantCloseup -> 50f
             isGroupPhoto || isLargeForeground -> GROUP_MAX_ABS_EULER_Y
@@ -625,6 +635,7 @@ object FaceClusteringEngine {
 
         if (w < effectiveMinPx || h < effectiveMinPx) return false
         if (imageWidthPx > 0f && relWidth < effectiveMinRel) return false
+        if (imageHeightPx > 0f && relMaxDim < effectiveMinRelMaxDim) return false
         val aspect = w / h.coerceAtLeast(1f)
         val minAspect = if (isGiantCloseup && touchesHorizontalBorder) 0.40f else 0.56f
         val maxAspect = if (isGiantCloseup && touchesHorizontalBorder) 1.65f else 1.52f
@@ -738,18 +749,25 @@ object FaceClusteringEngine {
         eyeB: Point2D?,
         nose: Point2D?,
         mouth: Point2D?,
-        minFacePx: Float = 46f
+        minFacePx: Float = 46f,
+        imageHeightPx: Float = 0f,
+        minRelSizeOverride: Float? = null
     ): Boolean {
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
         val relWidth = if (imageWidthPx > 0f) w / imageWidthPx else 0f
+        val maxImageDim = if (imageHeightPx > 0f) max(imageWidthPx, imageHeightPx) else imageWidthPx
+        val relMaxDim = if (maxImageDim > 0f) ((w + h) * 0.5f) / maxImageDim else relWidth
         val isLargeForeground = relWidth >= FOREGROUND_FACE_REL_WIDTH && w >= 68f
         val maxYaw = if (isLargeForeground) SIDE_PROFILE_FOREGROUND_MAX_EULER_Y else SIDE_PROFILE_MAX_EULER_Y
         val absYaw = abs(eulerY)
         if (absYaw <= MAX_ABS_EULER_Y || absYaw > maxYaw) return false
         if (abs(eulerX) > GROUP_MAX_ABS_EULER_X) return false
         if (w < minFacePx || h < minFacePx) return false
-        if (imageWidthPx > 0f && relWidth < MIN_RELATIVE_FACE_SIZE) return false
+        val effectiveMinRel = minRelSizeOverride ?: MIN_RELATIVE_FACE_SIZE
+        val effectiveMinRelMaxDim = minRelSizeOverride ?: MIN_RELATIVE_MAX_DIM_SIZE
+        if (imageWidthPx > 0f && relWidth < effectiveMinRel) return false
+        if (imageHeightPx > 0f && relMaxDim < effectiveMinRelMaxDim) return false
         val aspect = w / h.coerceAtLeast(1f)
         if (aspect !in 0.54f..1.52f) return false
         if (eyeA == null || eyeB == null) return false
@@ -769,11 +787,219 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Pixel-level tonal & edge statistics for separating real photographed human faces (color OR
+     * genuine black-and-white photography) from drawings, stencils, line art, graffiti, and flat
+     * cel-shaded vector illustrations.
+     */
+    data class GraphicFaceCropMetrics(
+        val dynamicRange: Float,
+        val midToneFraction: Float,
+        val extremeToneFraction: Float,
+        val activeToneBins: Int,
+        val flatRegionFraction: Float,
+        val hardEdgeFraction: Float,
+        val meanChroma: Float,
+        val topQuantizedColorShare: Float
+    )
+
+    /**
+     * Computes photographic-vs-graphic statistics on an ARGB inner face oval (`width >= 16`,
+     * `height >= 16`). Pure Kotlin and allocation-light for instant per-face verification.
+     */
+    fun analyzeGraphicFaceCrop(
+        pixels: IntArray,
+        width: Int,
+        height: Int
+    ): GraphicFaceCropMetrics {
+        val n = width * height
+        if (width < 16 || height < 16 || pixels.size < n) {
+            return GraphicFaceCropMetrics(0f, 1f, 0f, 16, 0f, 0f, 0f, 0f)
+        }
+        val luma = FloatArray(n)
+        val lumaHist = IntArray(256)
+        val colorBuckets = IntArray(512) // 3-bit per RGB channel
+        var chromaSum = 0.0
+
+        for (i in 0 until n) {
+            val px = pixels[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val y = 0.299f * r + 0.587f * g + 0.114f * b
+            luma[i] = y
+            lumaHist[y.roundToInt().coerceIn(0, 255)]++
+            val maxC = max(r, max(g, b))
+            val minC = min(r, min(g, b))
+            chromaSum += (maxC - minC)
+            val cIdx = ((r ushr 5) shl 6) or ((g ushr 5) shl 3) or (b ushr 5)
+            colorBuckets[cIdx]++
+        }
+
+        val lowTarget = (n * 0.02f).toInt()
+        val highTarget = (n * 0.98f).toInt()
+        var acc = 0
+        var p2 = 0
+        var p98 = 255
+        var foundLow = false
+        for (v in 0..255) {
+            acc += lumaHist[v]
+            if (!foundLow && acc >= lowTarget) {
+                p2 = v
+                foundLow = true
+            }
+            if (acc >= highTarget) {
+                p98 = v
+                break
+            }
+        }
+        val dynamicRange = (p98 - p2).coerceAtLeast(0).toFloat()
+        val safeRange = dynamicRange.coerceAtLeast(1f)
+
+        val normBins = IntArray(16)
+        for (i in 0 until n) {
+            val bin = (((luma[i] - p2) / safeRange) * 16f).toInt().coerceIn(0, 15)
+            normBins[bin]++
+        }
+        var midCount = 0
+        for (k in 4..11) midCount += normBins[k]
+        val extremeCount = normBins[0] + normBins[1] + normBins[2] +
+            normBins[13] + normBins[14] + normBins[15]
+        val activeThreshold = n * 0.025f
+        var activeBins = 0
+        for (k in 0..15) {
+            if (normBins[k] >= activeThreshold) activeBins++
+        }
+
+        var flatCount = 0
+        var hardCount = 0
+        var gradTotal = 0
+        val invRange255 = 255f / safeRange
+        for (y in 0 until height - 1) {
+            val row = y * width
+            val nextRow = row + width
+            for (x in 0 until width - 1) {
+                val v0 = ((luma[row + x] - p2) * invRange255).coerceIn(0f, 255f)
+                val vx = ((luma[row + x + 1] - p2) * invRange255).coerceIn(0f, 255f)
+                val vy = ((luma[nextRow + x] - p2) * invRange255).coerceIn(0f, 255f)
+                val g = abs(vx - v0) + abs(vy - v0)
+                if (g <= 10f) flatCount++
+                if (g >= 45f) hardCount++
+                gradTotal++
+            }
+        }
+
+        // Sum top 4 largest 3-bit RGB buckets (fast O(512) selection without sorting the full array)
+        var t1 = 0; var t2 = 0; var t3 = 0; var t4 = 0
+        for (c in colorBuckets) {
+            if (c >= t1) { t4 = t3; t3 = t2; t2 = t1; t1 = c }
+            else if (c >= t2) { t4 = t3; t3 = t2; t2 = c }
+            else if (c >= t3) { t4 = t3; t3 = c }
+            else if (c > t4) { t4 = c }
+        }
+        val invN = 1f / n.toFloat()
+        val invGrad = 1f / gradTotal.coerceAtLeast(1).toFloat()
+        return GraphicFaceCropMetrics(
+            dynamicRange = dynamicRange,
+            midToneFraction = midCount * invN,
+            extremeToneFraction = extremeCount * invN,
+            activeToneBins = activeBins,
+            flatRegionFraction = flatCount * invGrad,
+            hardEdgeFraction = hardCount * invGrad,
+            meanChroma = (chromaSum * invN).toFloat(),
+            topQuantizedColorShare = (t1 + t2 + t3 + t4) * invN
+        )
+    }
+
+    /**
+     * Returns `true` when [metrics] shows clear non-photographic drawing, stencil, ink-on-paper,
+     * half-occluded flat-bar cutout, or flat cel-shaded vector cartoon structure.
+     *
+     * Genuine real human photographs — including real black-and-white portraits and neon/club shots —
+     * exhibit continuous 3D facial skin midtones (`midToneFraction ~ 0.35..0.75`, `activeToneBins >= 10`)
+     * and pass cleanly.
+     */
+    fun isLikelyDrawnOrGraphicFace(
+        metrics: GraphicFaceCropMetrics,
+        hasStrongLivingHumanLabel: Boolean = false,
+        hasArtOrMonochromeLabel: Boolean = false
+    ): Boolean {
+        if (metrics.dynamicRange < 60f) return false
+
+        // 1. Unmistakable bimodal ink stencil / B&W drawing / graphic cutout (huge dark+light extremes,
+        //    virtually no continuous facial skin midtones, sharp ink strokes or solid flat fill)
+        val extremeBimodalStencil = metrics.dynamicRange >= 85f &&
+            metrics.midToneFraction <= 0.16f &&
+            metrics.extremeToneFraction >= 0.76f &&
+            metrics.activeToneBins <= 8 &&
+            (metrics.hardEdgeFraction >= 0.12f || (metrics.flatRegionFraction >= 0.60f && metrics.activeToneBins <= 6))
+        if (extremeBimodalStencil) return true
+
+        // 2. Bimodal drawing / sketch / stencil without strong living-human ML confirmation
+        val bimodalDrawing = !hasStrongLivingHumanLabel &&
+            metrics.dynamicRange >= 80f &&
+            metrics.midToneFraction <= 0.22f &&
+            metrics.extremeToneFraction >= 0.70f &&
+            metrics.activeToneBins <= 8 &&
+            (metrics.hardEdgeFraction >= 0.08f || (metrics.flatRegionFraction >= 0.55f && metrics.activeToneBins <= 6))
+        if (bimodalDrawing) return true
+
+        // 3. Flat cel-shaded vector cartoon / anime / sticker illustration (uniform solid fills + crisp outlines)
+        val flatVectorCartoon = !hasStrongLivingHumanLabel &&
+            metrics.dynamicRange >= 75f &&
+            metrics.flatRegionFraction >= 0.72f &&
+            metrics.hardEdgeFraction >= 0.06f &&
+            metrics.topQuantizedColorShare >= 0.80f &&
+            (metrics.midToneFraction <= 0.28f || hasArtOrMonochromeLabel)
+        if (flatVectorCartoon) return true
+
+        // 4. Corroborated sketch / monochrome art when ML Kit already flagged Art/Monochrome/Paper/Wall
+        val corroboratedSketch = hasArtOrMonochromeLabel &&
+            !hasStrongLivingHumanLabel &&
+            metrics.dynamicRange >= 75f &&
+            metrics.midToneFraction <= 0.28f &&
+            metrics.extremeToneFraction >= 0.62f &&
+            (metrics.flatRegionFraction >= 0.48f || metrics.hardEdgeFraction >= 0.08f)
+        return corroboratedSketch
+    }
+
+    /**
+     * Evaluates a standardized `48×48` inner-face crop from a previously saved People avatar to
+     * prune blurry, low-resolution, or super-small unnamed 1-photo background faces during cleanup.
+     */
+    fun isSavedAvatarCropBlurryOrTiny(
+        sharpness48: Float,
+        contrast48: Float,
+        edgeAcuity48: Float,
+        bboxWidth: Float,
+        bboxHeight: Float,
+        qualityScore: Float
+    ): Boolean {
+        if (bboxWidth < 0.044f || bboxHeight < 0.040f) return true
+        if (sharpness48 > 0f && sharpness48 < 8.5f && (edgeAcuity48 <= 0f || edgeAcuity48 < 38f)) {
+            return true
+        }
+        if ((bboxWidth < 0.055f || bboxHeight < 0.050f) &&
+            sharpness48 > 0f && sharpness48 < 11.5f &&
+            (edgeAcuity48 <= 0f || edgeAcuity48 < 40f)
+        ) {
+            return true
+        }
+        if (contrast48 > 0f && contrast48 < 16f && sharpness48 > 0f && sharpness48 < 12f) {
+            return true
+        }
+        if (qualityScore < 0.34f && sharpness48 > 0f && sharpness48 < 11.0f) {
+            return true
+        }
+        return false
+    }
+
+    /**
      * Rejects very low-resolution, blurry, out-of-focus, or barely noticeable background smudges
      * before they can ever pollute People or tag random background ghosts.
      *
-     * Sharp, well-defined faces in genuine group photos pass cleanly; unreadable blurred or
-     * washed-out low-res background faces are dropped outright.
+     * Clear, well-defined faces in portraits and genuine group photos pass cleanly; unreadable
+     * blurred, tiny, or washed-out low-res background faces are dropped automatically (while still
+     * remaining addable manually via Viewer `+ Add` / tap-to-scan).
      */
     fun isFaceTooBlurryOrLowRes(
         faceWidthPx: Float,
@@ -781,36 +1007,55 @@ object FaceClusteringEngine {
         imageWidthPx: Float,
         sharpnessScore: Float,
         contrastScore: Float,
-        isGroupPhoto: Boolean
+        isGroupPhoto: Boolean,
+        imageHeightPx: Float = 0f,
+        edgeAcuityScore: Float = 0f
     ): Boolean {
         val minSidePx = min(faceWidthPx, faceHeightPx)
         val relWidth = if (imageWidthPx > 0f) faceWidthPx / imageWidthPx else 0f
+        val maxImageDim = if (imageHeightPx > 0f) max(imageWidthPx, imageHeightPx) else imageWidthPx
+        val relMaxDim = if (maxImageDim > 0f) ((faceWidthPx + faceHeightPx) * 0.5f) / maxImageDim else relWidth
 
-        // 1. Completely out-of-focus bokeh / unreadable blur smudge at any size
-        val minSharpFloor = if (relWidth >= 0.20f) 5.5f else 6.5f
+        // 1. Out-of-focus bokeh / blurred face at any size
+        val minSharpFloor = if (relWidth >= 0.20f) 7.5f else 9.5f
         if (sharpnessScore > 0f && sharpnessScore < minSharpFloor) return true
 
-        // 2. Washed-out, shadowed, or barely visible ghost face with minimal tonal contrast
+        // 2. Soft-focus eye/feature blur check via Sobel p90 edge acuity (exempt giant close-ups >= 20% width)
+        if (relWidth < 0.20f && edgeAcuityScore > 0f && edgeAcuityScore < 22f) {
+            return true
+        }
+
+        // 3. Washed-out, shadowed, or barely visible ghost face with minimal tonal contrast
         //    (exempt large foreground close-ups >= 20% width under dim/neon club lighting!)
-        if (relWidth < 0.20f && contrastScore > 0f && contrastScore < 13f &&
-            (relWidth < 0.085f || sharpnessScore < 12f)
+        if (relWidth < 0.20f && contrastScore > 0f && contrastScore < 16f &&
+            (relWidth < 0.10f || sharpnessScore < 14f)
         ) {
             return true
         }
 
-        // 3. Low-resolution + soft/blurry background head (calibrated so crisp 48–60px full-body
-        //    portraits with smooth skin are preserved while genuinely blurry background heads drop)
+        // 4. Small / background face MUST be genuinely clear & crisp (calibrated so crisp 50px+
+        //    full-body portraits on 768px thumbnails pass while soft background heads drop)
         val smallPixelFloor = 48f
-        val smallRelFloor = if (isGroupPhoto) 0.042f else 0.046f
-        if ((minSidePx < smallPixelFloor || relWidth < smallRelFloor) &&
-            sharpnessScore > 0f && sharpnessScore < 11.5f
-        ) {
-            return true
+        val smallRelFloor = if (isGroupPhoto) 0.054f else 0.058f
+        val smallMaxDimFloor = if (isGroupPhoto) 0.046f else 0.050f
+        val isSmallFace = minSidePx < smallPixelFloor ||
+            (relWidth > 0f && relWidth < smallRelFloor) ||
+            (imageHeightPx > 0f && relMaxDim < smallMaxDimFloor)
+        if (isSmallFace) {
+            if (sharpnessScore > 0f && sharpnessScore < 15.0f) return true
+            if (contrastScore > 0f && contrastScore < 20f) return true
+            if (edgeAcuityScore > 0f && edgeAcuityScore < 32f) return true
         }
 
-        // 4. Tiny distant face requires genuinely crisp focus & strong contrast to survive
-        if ((relWidth in 0.001f..0.032f || minSidePx < 40f) &&
-            ((sharpnessScore > 0f && sharpnessScore < 16.5f) || (contrastScore > 0f && contrastScore < 20f))
+        // 5. Very small distant face requires razor-sharp focus & strong contrast to survive
+        val isVerySmallFace = (relWidth in 0.001f..0.046f) ||
+            (imageHeightPx > 0f && relMaxDim < 0.040f) ||
+            minSidePx < 42f
+        if (isVerySmallFace && (
+                (sharpnessScore > 0f && sharpnessScore < 18.5f) ||
+                    (contrastScore > 0f && contrastScore < 24f) ||
+                    (edgeAcuityScore > 0f && edgeAcuityScore < 36f)
+                )
         ) {
             return true
         }
@@ -834,24 +1079,27 @@ object FaceClusteringEngine {
         val result = HashMap<Int, FaceSalienceTier>(faces.size * 2)
         for (f in faces) {
             val relW = f.box.width
+            val relH = f.box.height
             val dwarfedByForeground = maxRelWidth >= 0.085f &&
-                relW < maxRelWidth * 0.40f &&
-                relW < 0.068f
-            val bokehBlurredBackground = maxForegroundSharpness >= 18f &&
-                relW < maxRelWidth * 0.65f &&
-                relW < 0.085f &&
+                relW < maxRelWidth * 0.42f &&
+                relW < 0.074f
+            val bokehBlurredBackground = maxForegroundSharpness >= 16f &&
+                relW < maxRelWidth * 0.70f &&
+                relW < 0.092f &&
                 f.sharpnessScore > 0f &&
-                f.sharpnessScore < maxForegroundSharpness * 0.42f
+                f.sharpnessScore < maxForegroundSharpness * 0.48f
             val nearOuterBorder = f.box.centerX < 0.08f || f.box.centerX > 0.92f ||
                 f.box.centerY < 0.08f || f.box.centerY > 0.92f
-            // In a solo 1-face photo, there is NO larger foreground subject dwarfing the person:
-            // preserve full-body subjects (4%–8% width) and only treat extreme tiny edge specks as passersby.
+            // Super-small stray faces in non-group scenes never spawn brand-new unnamed clusters;
+            // preserve clear full-body solo subjects (>= 4.5% width & height).
+            val isSuperSmallStray = relW < 0.044f || relH < 0.044f
             val tinyStrayInNonGroup = if (faces.size == 1) {
-                relW < 0.036f && ((f.sharpnessScore > 0f && f.sharpnessScore < 14f) || nearOuterBorder)
+                isSuperSmallStray || (relW < 0.052f && ((f.sharpnessScore > 0f && f.sharpnessScore < 12.5f) || nearOuterBorder))
             } else {
-                faces.size <= 2 &&
-                    relW < 0.048f &&
-                    ((f.sharpnessScore > 0f && f.sharpnessScore < 18f) || nearOuterBorder)
+                faces.size <= 2 && (
+                    isSuperSmallStray ||
+                        (relW < 0.056f && ((f.sharpnessScore > 0f && f.sharpnessScore < 19f) || nearOuterBorder))
+                    )
             }
 
             // A baby in someone's arms is naturally much smaller than the adult. The crop has
@@ -1332,6 +1580,38 @@ object FaceClusteringEngine {
                 PersonMemoryEngine.containsPoint(existing, candidateBox.centerX, candidateBox.centerY)
         }
         return !overlapsAlreadyDetected
+    }
+
+    /**
+     * Validates that a normalized `[0..1]` ML Kit `FaceContour.FACE` silhouette polygon genuinely
+     * belongs to [targetBox] (preventing a padded ROI in a cheek-to-cheek couple photo from latching
+     * onto the neighboring person's face contour!).
+     */
+    fun isValidFaceContourForBox(
+        contourPoints: List<Point2D>,
+        targetBox: PersonMemoryEngine.FaceBox
+    ): Boolean {
+        if (contourPoints.size < 12 || !targetBox.isValidBox) return false
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (p in contourPoints) {
+            if (!p.x.isFinite() || !p.y.isFinite()) return false
+            if (p.x < minX) minX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.x > maxX) maxX = p.x
+            if (p.y > maxY) maxY = p.y
+        }
+        val contourBox = PersonMemoryEngine.FaceBox(minX, minY, maxX, maxY)
+        if (!contourBox.isValidBox) return false
+        val wRatio = contourBox.width / targetBox.width.coerceAtLeast(1e-4f)
+        val hRatio = contourBox.height / targetBox.height.coerceAtLeast(1e-4f)
+        if (wRatio !in 0.42f..1.85f || hRatio !in 0.42f..1.85f) return false
+        val iou = PersonMemoryEngine.computeIoU(contourBox, targetBox)
+        if (iou >= 0.24f) return true
+        return PersonMemoryEngine.containsPoint(targetBox, contourBox.centerX, contourBox.centerY) &&
+            PersonMemoryEngine.containsPoint(contourBox, targetBox.centerX, targetBox.centerY)
     }
 
     fun encodeEmbedding(vector: FloatArray): ByteArray {

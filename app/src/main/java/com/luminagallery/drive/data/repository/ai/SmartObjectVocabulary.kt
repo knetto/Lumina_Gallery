@@ -132,6 +132,49 @@ object SmartObjectVocabulary {
         "baby", "infant", "newborn", "toddler", "child", "boy", "girl"
     )
 
+    /** Living-person cues that exclude generic facial-part / "portrait" labels frequently fired on drawings. */
+    internal val LIVING_HUMAN_SUBJECT_LABELS: Set<String> = setOf(
+        "person", "people", "human", "selfie", "man", "woman", "adult",
+        "baby", "infant", "newborn", "toddler", "child", "boy", "girl",
+        "skin", "flesh", "beard", "mustache"
+    )
+
+    /** Explicit non-photographic art, drawing, illustration, stencil, graffiti, and cartoon labels. */
+    private val ARTWORK_OR_DRAWING_LABELS: List<String> = listOf(
+        "drawing", "illustration", "sketch", "line art", "cartoon", "anime", "manga",
+        "comic", "comics", "comic book", "animation", "animated cartoon", "fictional character",
+        "painting", "watercolor", "acrylic paint", "oil paint", "portrait painting",
+        "graffiti", "mural", "street art", "stencil", "clip art", "printmaking", "calligraphy",
+        "charcoal", "crayon", "coloring book", "doodle", "visual arts", "modern art", "artwork",
+        "graphic design", "vector graphics", "sticker", "decal", "tattoo", "tapestry",
+        "embroidery", "stained glass", "mosaic", "paper craft"
+    )
+
+    private val ART_SUPPORTING_SURFACE_LABELS: Set<String> = setOf(
+        "monochrome", "black and white", "paper", "paper product", "wall", "poster",
+        "font", "text", "symbol", "logo", "sign", "ink", "pencil", "frame", "picture frame"
+    )
+
+    private val ART_IMAGENET_LABELS: Set<String> = setOf(
+        "comic book", "book jacket", "jigsaw puzzle", "crossword puzzle", "menu",
+        "street sign", "envelope", "web site"
+    )
+
+    private fun isHumanClothingOrAccessoryImageNet(lower: String): Boolean =
+        lower in HUMAN_FACE_CONFIRM_KEYWORDS ||
+            lower.contains("sunglass") ||
+            lower.contains("lipstick") ||
+            lower.contains("wig") ||
+            lower.contains("kimono") ||
+            lower.contains("groom") ||
+            lower.contains("bride") ||
+            lower.contains("bow tie") ||
+            lower.contains("windsor tie") ||
+            lower.contains("neck brace") ||
+            lower.contains("jersey") ||
+            lower.contains("sweatshirt") ||
+            lower.contains("cardigan")
+
     internal fun isPrintedObjectOrConfectionCrop(
         cropMlKitLabels: List<Pair<String, Float>>,
         cropImageNetLabels: List<Pair<String, Float>>
@@ -146,6 +189,119 @@ object SmartObjectVocabulary {
             if (label.trim().lowercase(Locale.US) in PRINT_OR_CONFECTION_LABELS) score else 0f
         } ?: 0f
         return objectMl >= 0.72f || objectImageNet >= 0.65f || (objectMl >= 0.48f && objectImageNet >= 0.25f)
+    }
+
+    /**
+     * Strictly vetoes drawn, sketched, painted, stenciled, stenciled-graffiti, comic, cartoon,
+     * anime, or illustrated faces — EVEN WHEN BlazeFace scores high or ML Kit labels generic
+     * facial geometry (`Face`, `Eye`, `Mouth`, `Hair`, `Portrait`) on the drawing.
+     */
+    internal fun isArtworkOrDrawingCrop(
+        cropMlKitLabels: List<Pair<String, Float>>,
+        cropImageNetLabels: List<Pair<String, Float>>,
+        wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList()
+    ): Boolean {
+        var strongLivingHuman = 0f
+        var explicitArtMl = 0f
+        var explicitArtCount = 0
+        var genericArtMl = 0f
+        var surfaceMl = 0f
+
+        for ((raw, score) in cropMlKitLabels) {
+            val lower = raw.trim().lowercase(Locale.US)
+            if (lower in LIVING_HUMAN_SUBJECT_LABELS && score > strongLivingHuman) {
+                strongLivingHuman = score
+            }
+            if (lower == "art" && score > genericArtMl) {
+                genericArtMl = score
+            }
+            if (lower in ART_SUPPORTING_SURFACE_LABELS && score > surfaceMl) {
+                surfaceMl = score
+            }
+            if (matchesAnyKeyword(lower, ARTWORK_OR_DRAWING_LABELS)) {
+                if (score > explicitArtMl) explicitArtMl = score
+                if (score >= 0.45f) explicitArtCount++
+            }
+        }
+
+        var artImageNet = 0f
+        var hasHumanClothingImageNet = false
+        for ((raw, score) in cropImageNetLabels) {
+            val lower = raw.trim().lowercase(Locale.US)
+            if (lower in ART_IMAGENET_LABELS && score > artImageNet) {
+                artImageNet = score
+            }
+            if (score >= 0.18f && isHumanClothingOrAccessoryImageNet(lower)) {
+                hasHumanClothingImageNet = true
+            }
+        }
+
+        // 1. Direct strong drawing / illustration / sketch / graffiti / painting / cartoon label on crop
+        if (explicitArtMl >= 0.60f && !(strongLivingHuman >= 0.72f && strongLivingHuman > explicitArtMl + 0.10f)) {
+            return true
+        }
+        // 2. Moderate artwork label corroborated by a second art label, generic "Art", or absent living human
+        if (explicitArtMl >= 0.45f && (
+                explicitArtCount >= 2 ||
+                    (strongLivingHuman < 0.62f && !hasHumanClothingImageNet) ||
+                    (genericArtMl >= 0.55f && strongLivingHuman < 0.72f)
+                )
+        ) {
+            return true
+        }
+        // 3. Strong generic "Art" dominating crop without real living-human or clothing evidence
+        if (genericArtMl >= 0.62f && strongLivingHuman < 0.55f && !hasHumanClothingImageNet) {
+            return true
+        }
+        // 4. Generic "Art" paired with monochrome/paper/wall/poster/sign/ink without living human
+        if (genericArtMl >= 0.50f && surfaceMl >= 0.55f && strongLivingHuman < 0.50f && !hasHumanClothingImageNet) {
+            return true
+        }
+        // 5. High-confidence ImageNet comic/book-jacket/illustration crop without living human
+        if (artImageNet >= 0.45f && strongLivingHuman < 0.62f) {
+            return true
+        }
+        // 6. Whole-photo artwork/drawing scene where the crop itself lacks living-human evidence
+        if (wholePhotoMlKitLabels.isNotEmpty() && strongLivingHuman < 0.62f && !hasHumanClothingImageNet) {
+            var wholeExplicitArt = 0f
+            var wholeGenericArt = 0f
+            var wholeLivingHuman = 0f
+            for ((raw, score) in wholePhotoMlKitLabels) {
+                val lower = raw.trim().lowercase(Locale.US)
+                if (lower in LIVING_HUMAN_SUBJECT_LABELS && score > wholeLivingHuman) wholeLivingHuman = score
+                if (lower == "art" && score > wholeGenericArt) wholeGenericArt = score
+                if (matchesAnyKeyword(lower, ARTWORK_OR_DRAWING_LABELS) && score > wholeExplicitArt) {
+                    wholeExplicitArt = score
+                }
+            }
+            if (wholeExplicitArt >= 0.62f && wholeLivingHuman < 0.58f) return true
+            if (wholeGenericArt >= 0.72f && wholeLivingHuman < 0.52f) return true
+        }
+        return false
+    }
+
+    internal fun hasStrongLivingHumanCropCue(cropMlKitLabels: List<Pair<String, Float>>): Boolean =
+        cropMlKitLabels.any { (raw, score) ->
+            score >= 0.62f && raw.trim().lowercase(Locale.US) in LIVING_HUMAN_SUBJECT_LABELS
+        }
+
+    internal fun hasArtworkOrMonochromeCropCue(
+        cropMlKitLabels: List<Pair<String, Float>>,
+        wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList()
+    ): Boolean {
+        val cropHit = cropMlKitLabels.any { (raw, score) ->
+            val lower = raw.trim().lowercase(Locale.US)
+            score >= 0.45f && (
+                lower == "art" ||
+                    lower in ART_SUPPORTING_SURFACE_LABELS ||
+                    matchesAnyKeyword(lower, ARTWORK_OR_DRAWING_LABELS)
+                )
+        }
+        if (cropHit) return true
+        return wholePhotoMlKitLabels.any { (raw, score) ->
+            val lower = raw.trim().lowercase(Locale.US)
+            score >= 0.58f && (lower == "art" || matchesAnyKeyword(lower, ARTWORK_OR_DRAWING_LABELS))
+        }
     }
 
     /**
@@ -180,6 +336,7 @@ object SmartObjectVocabulary {
         var maxInanimateNoHumanConf = 0f
         var inanimateNoHumanCount = 0
         if (isPrintedObjectOrConfectionCrop(cropMlKitLabels, cropImageNetLabels)) return true
+        if (isArtworkOrDrawingCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels)) return true
 
         for ((raw, conf) in cropImageNetLabels) {
             val lower = raw.trim().lowercase(Locale.US)
@@ -190,20 +347,7 @@ object SmartObjectVocabulary {
                     if (conf > maxHardVeto) maxHardVeto = conf
                 }
             }
-            if (lower in HUMAN_FACE_CONFIRM_KEYWORDS ||
-                lower.contains("sunglass") ||
-                lower.contains("lipstick") ||
-                lower.contains("wig") ||
-                lower.contains("kimono") ||
-                lower.contains("groom") ||
-                lower.contains("bride") ||
-                lower.contains("bow tie") ||
-                lower.contains("windsor tie") ||
-                lower.contains("neck brace") ||
-                lower.contains("jersey") ||
-                lower.contains("sweatshirt") ||
-                lower.contains("cardigan")
-            ) {
+            if (isHumanClothingOrAccessoryImageNet(lower)) {
                 if (conf > maxHumanConfirm) maxHumanConfirm = conf
             }
         }
@@ -251,12 +395,17 @@ object SmartObjectVocabulary {
 
         // 2. ML Kit ran on the tight upright face crop and saw ZERO human cues while confidently seeing
         //    inanimate materials/objects (e.g. Plastic, Product, Metal, Wood, Art, Toy, Tableware) or ImageNet objects!
-        //    Skip when BlazeFace Full-Range strongly confirmed a real face (>= 0.76f) or in group photos.
+        //    Strong inanimate labels (>= 0.72f or 2+ >= 0.60f) with zero human evidence veto even high BlazeFace scores.
         val topImageNetConf = cropImageNetLabels.firstOrNull()?.second ?: 0f
-        if (!isConfirmedHumanGroupScene && neuralFaceConfidence < 0.76f &&
+        if (!isConfirmedHumanGroupScene &&
             cropMlKitLabels.isNotEmpty() && !mlKitHasAnyHuman && maxHumanConfirm < 0.25f
         ) {
-            if (maxInanimateNoHumanConf >= 0.52f || inanimateNoHumanCount >= 2 || topImageNetConf >= 0.25f) {
+            val strongInanimateDespiteNeural = maxInanimateNoHumanConf >= 0.72f ||
+                (inanimateNoHumanCount >= 2 && maxInanimateNoHumanConf >= 0.60f)
+            if (strongInanimateDespiteNeural ||
+                (neuralFaceConfidence < 0.76f &&
+                    (maxInanimateNoHumanConf >= 0.52f || inanimateNoHumanCount >= 2 || topImageNetConf >= 0.25f))
+            ) {
                 return true
             }
         }

@@ -159,6 +159,7 @@ import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
@@ -172,6 +173,8 @@ import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PersonAvatar
 import com.luminagallery.drive.ui.components.computeSettledScreenBounds
 import com.luminagallery.drive.ui.components.revealItemForReturnMorph
+import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
+import com.luminagallery.drive.ui.screens.viewer.drawPlainFaceMask
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -2463,92 +2466,59 @@ internal fun PersonFullPhotoPreviewDialog(
                                 }
 
                                 if (localizedFaces.isNotEmpty()) {
-                                    Canvas(modifier = Modifier.fillMaxSize()) {
-                                        val cornerRadPx = 11.dp.toPx()
-                                        val activeStrokePx = 2.8.dp.toPx()
-                                        val inactiveStrokePx = 1.9.dp.toPx()
-                                        val glowStrokePx = 6.dp.toPx()
-
-                                        for ((_, r, isActiveFace) in localizedFaces) {
-                                            val arm = (minOf(r.width, r.height) * 0.26f).coerceIn(9.dp.toPx(), 22.dp.toPx())
-                                            val cr = minOf(cornerRadPx, arm * 0.72f)
-                                            val baseColor = if (isActiveFace) activePersonBlue else otherFaceGray
-                                            val strokeWidth = if (isActiveFace) activeStrokePx else inactiveStrokePx
-
-                                            if (isActiveFace) {
-                                                // Soft blue wash + outer glow so active person stands out unmistakably
-                                                drawRoundRect(
-                                                    color = activePersonBlue.copy(alpha = 0.14f),
-                                                    topLeft = Offset(r.left, r.top),
-                                                    size = Size(r.width, r.height),
-                                                    cornerRadius = CornerRadius(cr, cr)
-                                                )
-                                                drawRoundRect(
-                                                    color = activePersonBlue.copy(alpha = 0.30f),
-                                                    topLeft = Offset(r.left, r.top),
-                                                    size = Size(r.width, r.height),
-                                                    cornerRadius = CornerRadius(cr, cr),
-                                                    style = Stroke(width = glowStrokePx)
-                                                )
-                                            } else {
-                                                drawRoundRect(
-                                                    color = otherFaceGray.copy(alpha = 0.06f),
-                                                    topLeft = Offset(r.left, r.top),
-                                                    size = Size(r.width, r.height),
-                                                    cornerRadius = CornerRadius(cr, cr)
-                                                )
+                                    var previewContours by remember(item.id) {
+                                        mutableStateOf<Map<String, List<FaceClusteringEngine.Point2D>>>(emptyMap())
+                                    }
+                                    LaunchedEffect(item.id, pageFaces) {
+                                        if (item.isVideo || item.isRaw) return@LaunchedEffect
+                                        val boxes = pageFaces
+                                            .filterNot { it.faceId.contains("_pet") }
+                                            .filterNot { it.bboxLeft <= 0.05f && it.bboxTop <= 0.05f && it.bboxRight >= 0.95f && it.bboxBottom >= 0.95f }
+                                            .associate {
+                                                it.faceId to PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
                                             }
-                                            drawRoundRect(
-                                                color = baseColor.copy(alpha = if (isActiveFace) 0.55f else 0.42f),
-                                                topLeft = Offset(r.left, r.top),
-                                                size = Size(r.width, r.height),
-                                                cornerRadius = CornerRadius(cr, cr),
-                                                style = Stroke(width = 1.dp.toPx())
-                                            )
+                                        if (boxes.isNotEmpty()) {
+                                            previewContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(item, boxes)
+                                        }
+                                    }
+                                    val fittedImageRect = remember(containerW, containerH, intrinsicSize) {
+                                        val scale = minOf(containerW / intrinsicSize.width, containerH / intrinsicSize.height)
+                                        val drawnW = intrinsicSize.width * scale
+                                        val drawnH = intrinsicSize.height * scale
+                                        val ox = (containerW - drawnW) * 0.5f
+                                        val oy = (containerH - drawnH) * 0.5f
+                                        androidx.compose.ui.geometry.Rect(ox, oy, ox + drawnW, oy + drawnH)
+                                    }
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        val activeRimPx = 2.0.dp.toPx()
+                                        val inactiveRimPx = 1.6.dp.toPx()
+                                        val activeHaloPx = 6.5.dp.toPx()
+                                        val inactiveHaloPx = 4.0.dp.toPx()
+                                        val activeRimBlue = Color(0xFF72AEFF)
+                                        val inactiveRimGray = Color(0xFFD5DCE6)
 
-                                            val bracketStroke = Stroke(width = strokeWidth, cap = StrokeCap.Round)
-                                            val bracketColor = baseColor.copy(alpha = if (isActiveFace) 0.98f else 0.78f)
-                                            val rightX = r.left + r.width
-                                            val bottomY = r.top + r.height
-                                            drawPath(
-                                                Path().apply {
-                                                    moveTo(r.left, r.top + arm)
-                                                    lineTo(r.left, r.top + cr)
-                                                    quadraticTo(r.left, r.top, r.left + cr, r.top)
-                                                    lineTo(r.left + arm, r.top)
-                                                },
-                                                color = bracketColor,
-                                                style = bracketStroke
+                                        for ((face, r, isActiveFace) in localizedFaces) {
+                                            val faceRect = androidx.compose.ui.geometry.Rect(r.left, r.top, r.left + r.width, r.top + r.height)
+                                            val isPet = face.faceId.contains("_pet")
+                                            val contourPts = if (!isPet) {
+                                                previewContours[face.faceId]?.let {
+                                                    FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                                                }
+                                            } else null
+                                            val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                                                faceRect = faceRect,
+                                                contourScreenPoints = contourPts,
+                                                isPet = isPet
                                             )
-                                            drawPath(
-                                                Path().apply {
-                                                    moveTo(rightX - arm, r.top)
-                                                    lineTo(rightX - cr, r.top)
-                                                    quadraticTo(rightX, r.top, rightX, r.top + cr)
-                                                    lineTo(rightX, r.top + arm)
-                                                },
-                                                color = bracketColor,
-                                                style = bracketStroke
-                                            )
-                                            drawPath(
-                                                Path().apply {
-                                                    moveTo(r.left, bottomY - arm)
-                                                    lineTo(r.left, bottomY - cr)
-                                                    quadraticTo(r.left, bottomY, r.left + cr, bottomY)
-                                                    lineTo(r.left + arm, bottomY)
-                                                },
-                                                color = bracketColor,
-                                                style = bracketStroke
-                                            )
-                                            drawPath(
-                                                Path().apply {
-                                                    moveTo(rightX - arm, bottomY)
-                                                    lineTo(rightX - cr, bottomY)
-                                                    quadraticTo(rightX, bottomY, rightX, bottomY - cr)
-                                                    lineTo(rightX, bottomY - arm)
-                                                },
-                                                color = bracketColor,
-                                                style = bracketStroke
+                                            drawPlainFaceMask(
+                                                maskPath = maskPath,
+                                                fillColor = if (isActiveFace) activePersonBlue else otherFaceGray,
+                                                rimColor = if (isActiveFace) activeRimBlue else inactiveRimGray,
+                                                fillAlpha = if (isActiveFace) 0.34f else 0.28f,
+                                                rimAlpha = if (isActiveFace) 0.92f else 0.72f,
+                                                haloAlpha = if (isActiveFace) 0.26f else 0.14f,
+                                                rimWidthPx = if (isActiveFace) activeRimPx else inactiveRimPx,
+                                                haloWidthPx = if (isActiveFace) activeHaloPx else inactiveHaloPx
                                             )
                                         }
                                     }

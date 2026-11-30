@@ -1317,24 +1317,56 @@ class SmartRecognitionTest {
 
     @Test
     fun groupPhotoGeometryAndCropVerification_acceptsSmallGroupFacesWhileStillBlockingAnimalsAndToys() {
-        // Small 38px face in a 1280px 10-person group photo where ML Kit omitted eye-open/smile classification
+        // Clear 48px face (3.75% width) in a 1280px 10-person group photo where ML Kit omitted eye-open/smile classification
         val smallGroupFaceValid = FaceClusteringEngine.isHumanFaceGeometryValid(
             bboxLeft = 500f,
             bboxTop = 300f,
-            bboxRight = 538f,
-            bboxBottom = 342f,
+            bboxRight = 548f,
+            bboxBottom = 352f,
             imageWidthPx = 1280f,
             eulerY = 20f,
             eulerX = 5f,
-            eyeA = FaceClusteringEngine.Point2D(526f, 316f),
-            eyeB = FaceClusteringEngine.Point2D(512f, 316f),
-            nose = FaceClusteringEngine.Point2D(519f, 325f),
-            mouth = FaceClusteringEngine.Point2D(519f, 333f),
+            eyeA = FaceClusteringEngine.Point2D(533f, 320f),
+            eyeB = FaceClusteringEngine.Point2D(515f, 320f),
+            nose = FaceClusteringEngine.Point2D(524f, 331f),
+            mouth = FaceClusteringEngine.Point2D(524f, 342f),
             hasClassification = false,
-            minFacePx = 34f,
+            minFacePx = 38f,
             isGroupPhoto = true
         )
-        assertTrue("Valid small face inside a group photo must pass Gate 1", smallGroupFaceValid)
+        assertTrue("Valid clear group face must pass Gate 1", smallGroupFaceValid)
+
+        // Meanwhile a super-small 36px (2.8% width) distant crowd speck MUST be rejected automatically,
+        // yet STILL pass when the user explicitly targets it interactively via manual tap/box override!
+        assertFalse(
+            "Super-small 2.8% crowd speck must be rejected automatically",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 500f, bboxTop = 300f, bboxRight = 536f, bboxBottom = 340f,
+                imageWidthPx = 1280f, eulerY = 8f, eulerX = 2f,
+                eyeA = FaceClusteringEngine.Point2D(524f, 315f),
+                eyeB = FaceClusteringEngine.Point2D(512f, 315f),
+                nose = FaceClusteringEngine.Point2D(518f, 323f),
+                mouth = FaceClusteringEngine.Point2D(518f, 332f),
+                hasClassification = true,
+                minFacePx = 34f,
+                isGroupPhoto = true
+            )
+        )
+        assertTrue(
+            "Manual interactive tap override must still allow targeting a small missed face",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 500f, bboxTop = 300f, bboxRight = 536f, bboxBottom = 340f,
+                imageWidthPx = 1280f, eulerY = 8f, eulerX = 2f,
+                eyeA = FaceClusteringEngine.Point2D(524f, 315f),
+                eyeB = FaceClusteringEngine.Point2D(512f, 315f),
+                nose = FaceClusteringEngine.Point2D(518f, 323f),
+                mouth = FaceClusteringEngine.Point2D(518f, 332f),
+                hasClassification = true,
+                minFacePx = 22f,
+                isGroupPhoto = true,
+                minRelSizeOverride = FaceClusteringEngine.INTERACTIVE_MANUAL_MIN_RELATIVE_FACE_SIZE
+            )
+        )
 
         // Confirmed group scene softens generic wall/table background inanimate noise on a small crop,
         // while STILL strictly blocking dogs, parrots, and toys in the same photo!
@@ -3257,5 +3289,196 @@ class SmartRecognitionTest {
             statusLabel = "Manual square · Choose who to link"
         )
         assertTrue("Explicit + Add drawn/clicked square MUST be linkable even if nothing detected", explicitAddManualSquare.canLink)
+    }
+
+    @Test
+    fun drawingsStencilsAndIllustrations_areRejectedByBothLabelsAndPixelAnalysisWhileRealPhotosPass() {
+        // 1. Drawing / stencil / sketch / graffiti / painting MUST be vetoed even with high BlazeFace
+        //    neural confidence and geometric "Face"/"Eye"/"Hair" ML Kit labels!
+        assertTrue(
+            "Drawing labeled with Drawing + Face + high BlazeFace must be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Drawing" to 0.78f, "Art" to 0.85f, "Face" to 0.76f, "Eye" to 0.68f),
+                cropImageNetLabels = emptyList(),
+                neuralFaceConfidence = 0.95f
+            )
+        )
+        assertTrue(
+            "Graffiti/illustration on a wall must be vetoed even in a street scene labeled People",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Illustration" to 0.68f, "Monochrome" to 0.82f, "Portrait" to 0.74f),
+                cropImageNetLabels = emptyList(),
+                wholePhotoMlKitLabels = listOf("People" to 0.85f),
+                isConfirmedHumanGroupScene = false,
+                neuralFaceConfidence = 0.92f
+            )
+        )
+        assertTrue(
+            "Black-and-white Art + Monochrome + Paper crop with no living human cues must be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Art" to 0.56f, "Monochrome" to 0.78f, "Paper" to 0.62f),
+                cropImageNetLabels = emptyList(),
+                neuralFaceConfidence = 0.91f
+            )
+        )
+        assertTrue(
+            "Sketch / line-art anime character must be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Sketch" to 0.66f, "Line art" to 0.72f, "Smile" to 0.75f),
+                cropImageNetLabels = listOf("comic book" to 0.52f),
+                neuralFaceConfidence = 0.94f
+            )
+        )
+
+        // 2. Real human portrait (even artistic/monochrome photo with living human cues) MUST PASS
+        assertFalse(
+            "Real B&W human portrait with living human cues must not be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Person" to 0.92f, "Face" to 0.88f, "Monochrome" to 0.84f, "Black and white" to 0.80f),
+                cropImageNetLabels = listOf("suit" to 0.34f),
+                neuralFaceConfidence = 0.91f
+            )
+        )
+
+        // 3. Pixel-level graphic analyzer catches high-contrast B&W/sepia ink stencil drawing (even with zero ML labels!)
+        fun pack(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+        val sz = 48
+        val stencilPixels = IntArray(sz * sz) { idx ->
+            val x = idx % sz
+            val y = idx / sz
+            // Cream/beige wall background (212, 200, 186) with crisp solid black ink facial shapes (20, 18, 16)
+            val isInk = (y in 8..13 && (x in 10..20 || x in 27..37)) || // dark eyebrows/eyes
+                (y in 20..26 && x in 22..25) ||                         // nose shadow
+                (y in 32..37 && x in 16..31) ||                         // dark lips
+                (x < 6 || x > 41 || y < 5)                              // stencil hair border
+            if (isInk) pack(20, 18, 16) else pack(212, 200, 186)
+        }
+        val stencilMetrics = FaceClusteringEngine.analyzeGraphicFaceCrop(stencilPixels, sz, sz)
+        assertTrue(
+            "Ink stencil drawing must be caught by pixel graphic detector: $stencilMetrics",
+            FaceClusteringEngine.isLikelyDrawnOrGraphicFace(stencilMetrics)
+        )
+
+        // 4. Pixel-level graphic analyzer preserves BOTH real smooth-shaded B&W portrait AND real color portrait!
+        val realBwPhotoPixels = IntArray(sz * sz) { idx ->
+            val x = idx % sz
+            val y = idx / sz
+            val dx = (x - 24f) / 24f
+            val dy = (y - 24f) / 24f
+            // Smooth 3D Lambertian shading across cheek/forehead/nose + subtle natural features
+            val dome = (1f - (dx * dx * 0.65f + dy * dy * 0.55f)).coerceIn(0f, 1f)
+            var v = (65f + dome * 145f + ((x * 7 + y * 11) % 9) - 4f)
+            if ((y in 16..18) && (x in 13..18 || x in 29..34)) v *= 0.45f // soft eyes
+            val g = v.toInt().coerceIn(20, 235)
+            pack(g, g, g)
+        }
+        val bwMetrics = FaceClusteringEngine.analyzeGraphicFaceCrop(realBwPhotoPixels, sz, sz)
+        assertFalse(
+            "Real smooth-shaded B&W human photograph must NEVER be flagged as a drawing: $bwMetrics",
+            FaceClusteringEngine.isLikelyDrawnOrGraphicFace(
+                metrics = bwMetrics,
+                hasStrongLivingHumanLabel = false,
+                hasArtOrMonochromeLabel = true
+            )
+        )
+    }
+
+    @Test
+    fun tinyDistantBackgroundAndBlurryFaces_areSkippedAutomaticallyWhileManualAddingAndCleanupWork() {
+        // 1. Screenshot 2 scenario: lone distant market face (3.82% width, 3.03% height) on 1440x1920 portrait photo
+        //    -> MUST be rejected automatically in Gate 1!
+        assertFalse(
+            "Tiny 3.8% x 3.0% solo distant background face must be rejected automatically",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 170f, bboxTop = 740f, bboxRight = 225f, bboxBottom = 798f, // 55x58 on 1440x1920
+                imageWidthPx = 1440f,
+                imageHeightPx = 1920f,
+                eulerY = 8f, eulerX = 2f,
+                eyeA = FaceClusteringEngine.Point2D(187f, 760f),
+                eyeB = FaceClusteringEngine.Point2D(208f, 760f),
+                nose = FaceClusteringEngine.Point2D(197f, 773f),
+                mouth = FaceClusteringEngine.Point2D(197f, 786f),
+                hasClassification = true,
+                minFacePx = 76.8f,
+                isGroupPhoto = false
+            )
+        )
+        // Same tiny distant face STILL succeeds when user explicitly targets it interactively!
+        assertTrue(
+            "User-targeted interactive scan must still allow manually selecting a small face",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 170f, bboxTop = 740f, bboxRight = 225f, bboxBottom = 798f,
+                imageWidthPx = 1440f,
+                imageHeightPx = 1920f,
+                eulerY = 8f, eulerX = 2f,
+                eyeA = FaceClusteringEngine.Point2D(187f, 760f),
+                eyeB = FaceClusteringEngine.Point2D(208f, 760f),
+                nose = FaceClusteringEngine.Point2D(197f, 773f),
+                mouth = FaceClusteringEngine.Point2D(197f, 786f),
+                hasClassification = true,
+                minFacePx = 22f,
+                isGroupPhoto = true,
+                minRelSizeOverride = FaceClusteringEngine.INTERACTIVE_MANUAL_MIN_RELATIVE_FACE_SIZE
+            )
+        )
+
+        // 2. Blurry background faces (matching Screenshot 1 sharp=6.5..7.9, edgeAcuity=26..31) -> DROPPED automatically
+        assertTrue(
+            "Out-of-focus medium background face (sharp=7.8, p90=28) must be dropped automatically",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 92f, faceHeightPx = 104f, imageWidthPx = 1280f,
+                sharpnessScore = 7.8f, contrastScore = 34f, isGroupPhoto = false,
+                imageHeightPx = 1600f, edgeAcuityScore = 28f
+            )
+        )
+        assertTrue(
+            "Small soft background head (5.0% width, sharp=12.5, p90=29) must be dropped automatically",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 64f, faceHeightPx = 70f, imageWidthPx = 1280f,
+                sharpnessScore = 12.5f, contrastScore = 28f, isGroupPhoto = false,
+                imageHeightPx = 960f, edgeAcuityScore = 29f
+            )
+        )
+        // Clear portrait (matching Screenshot 1 headphones face: sharp=17.0, p90=50) -> KEPT
+        assertFalse(
+            "Clear human portrait must pass blur & clarity gate cleanly",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 160f, faceHeightPx = 180f, imageWidthPx = 1280f,
+                sharpnessScore = 17.0f, contrastScore = 44f, isGroupPhoto = false,
+                imageHeightPx = 1600f, edgeAcuityScore = 50f
+            )
+        )
+
+        // 3. Lone tiny background stray (3.8% x 3.0%) classified as BACKGROUND_PASSERBY (never spawns new cluster!)
+        val tinyLoneSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0,
+                    box = PersonMemoryEngine.FaceBox(0.117f, 0.380f, 0.155f, 0.410f),
+                    sharpnessScore = 18f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, tinyLoneSalience[0])
+
+        // 4. Saved-avatar cleanup helper catches blurry/tiny unnamed singletons and spares crisp portraits
+        assertTrue(
+            FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
+                sharpness48 = 6.9f, contrast48 = 46f, edgeAcuity48 = 30f,
+                bboxWidth = 0.08f, bboxHeight = 0.09f, qualityScore = 0.45f
+            )
+        )
+        assertTrue(
+            FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
+                sharpness48 = 18f, contrast48 = 45f, edgeAcuity48 = 52f,
+                bboxWidth = 0.038f, bboxHeight = 0.030f, qualityScore = 0.45f
+            )
+        )
+        assertFalse(
+            FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
+                sharpness48 = 14.6f, contrast48 = 43f, edgeAcuity48 = 50.4f,
+                bboxWidth = 0.12f, bboxHeight = 0.14f, qualityScore = 0.62f
+            )
+        )
     }
 }

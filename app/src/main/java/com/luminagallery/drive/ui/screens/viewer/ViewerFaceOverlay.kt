@@ -86,6 +86,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -101,13 +103,17 @@ import coil3.compose.AsyncImage
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.InteractiveFaceCandidateMatch
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult
 import com.luminagallery.drive.ui.components.OneUiMotion
 import java.io.File
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @Immutable
 data class OverlayFaceItem(
@@ -353,7 +359,7 @@ internal object FaceOverlayGeometry {
         startScreen: Offset,
         endScreen: Offset,
         imageRect: Rect,
-        minSpan: Float = 0.045f,
+        minSpan: Float = 0.035f,
         maxSpan: Float = 0.88f
     ): PersonMemoryEngine.FaceBox? {
         if (imageRect.width <= 1f || imageRect.height <= 1f) return null
@@ -372,6 +378,127 @@ internal object FaceOverlayGeometry {
         val l = (cx - w * 0.5f).coerceIn(0f, (1f - w).coerceAtLeast(0f))
         val t = (cy - h * 0.5f).coerceIn(0f, (1f - h).coerceAtLeast(0f))
         return PersonMemoryEngine.FaceBox(l, t, (l + w).coerceAtMost(1f), (t + h).coerceAtMost(1f))
+    }
+
+    /** Maps normalized `[0..1]` ML Kit face contour vertices into screen coordinates inside [imageRect]. */
+    fun mapNormalizedContourToScreen(
+        points: List<FaceClusteringEngine.Point2D>,
+        imageRect: Rect
+    ): List<Offset> {
+        if (points.isEmpty() || imageRect.width <= 1f || imageRect.height <= 1f) return emptyList()
+        return points.map { pt ->
+            Offset(
+                x = imageRect.left + pt.x.coerceIn(0f, 1f) * imageRect.width,
+                y = imageRect.top + pt.y.coerceIn(0f, 1f) * imageRect.height
+            )
+        }
+    }
+
+    /**
+     * Generates a smooth organic silhouette polygon inscribed inside [rect] used as an instant
+     * frame-0 face mask (and fallback for pets, manual boxes, or extreme side angles):
+     *  - Humans: gently domed forehead, full temples/cheekbones, and smoothly tapered jawline/chin.
+     *  - Pets: clean organic rounded oval hugging the subject without harsh box corners.
+     */
+    fun generateAnatomicalFaceSilhouette(
+        rect: Rect,
+        isPet: Boolean = false,
+        sampleCount: Int = 24
+    ): List<Offset> {
+        val count = sampleCount.coerceAtLeast(12)
+        val cx = rect.center.x
+        val cy = rect.center.y
+        val halfW = rect.width * 0.5f
+        val halfH = rect.height * 0.5f
+        if (halfW <= 0.5f || halfH <= 0.5f) return emptyList()
+
+        return List(count) { i ->
+            val angle = (2.0 * PI * i) / count.toDouble()
+            val sinA = sin(angle).toFloat()
+            val v = (-cos(angle)).toFloat() // -1 at top forehead/crown -> +1 at bottom chin
+            val widthProfile = if (isPet) {
+                0.96f
+            } else if (v < 0f) {
+                0.95f - 0.08f * (v * v) // rounded forehead dome
+            } else {
+                0.95f - 0.24f * (v * v) // smooth jawline taper toward chin
+            }
+            val heightScale = if (isPet) 0.96f else 0.98f
+            Offset(
+                x = cx + sinA * halfW * widthProfile,
+                y = cy + v * halfH * heightScale
+            )
+        }
+    }
+
+    /**
+     * Builds a `C¹`-smooth closed Compose [Path] through [points] via midpoint quadratic splines,
+     * eliminating sharp polygonal corners and mesh dots for a sleek plain-color mask silhouette.
+     */
+    fun buildSmoothClosedMaskPath(points: List<Offset>): Path {
+        val path = Path()
+        val n = points.size
+        if (n < 3) return path
+        val last = points[n - 1]
+        val first = points[0]
+        path.moveTo((last.x + first.x) * 0.5f, (last.y + first.y) * 0.5f)
+        for (i in 0 until n) {
+            val cur = points[i]
+            val next = points[(i + 1) % n]
+            val midX = (cur.x + next.x) * 0.5f
+            val midY = (cur.y + next.y) * 0.5f
+            path.quadraticTo(cur.x, cur.y, midX, midY)
+        }
+        path.close()
+        return path
+    }
+
+    /** Builds the final screen-space mask [Path] using exact ML Kit contour points when available. */
+    fun buildFaceMaskPath(
+        faceRect: Rect,
+        contourScreenPoints: List<Offset>? = null,
+        isPet: Boolean = false
+    ): Path {
+        val pts = if (!contourScreenPoints.isNullOrEmpty() && contourScreenPoints.size >= 12) {
+            contourScreenPoints
+        } else {
+            generateAnatomicalFaceSilhouette(faceRect, isPet = isPet)
+        }
+        return buildSmoothClosedMaskPath(pts)
+    }
+}
+
+/**
+ * Draws a sleek, plain-color translucent face/subject mask (with soft luminous contour glow and
+ * clean edge rim — zero dots or boxy brackets) shared across Viewer, People, and Person Detail.
+ */
+internal fun DrawScope.drawPlainFaceMask(
+    maskPath: Path,
+    fillColor: Color,
+    rimColor: Color,
+    fillAlpha: Float,
+    rimAlpha: Float,
+    haloAlpha: Float,
+    rimWidthPx: Float,
+    haloWidthPx: Float
+) {
+    drawPath(
+        path = maskPath,
+        color = fillColor.copy(alpha = fillAlpha.coerceIn(0f, 1f))
+    )
+    if (haloAlpha > 0.005f && haloWidthPx > 0.5f) {
+        drawPath(
+            path = maskPath,
+            color = rimColor.copy(alpha = haloAlpha.coerceIn(0f, 1f)),
+            style = Stroke(width = haloWidthPx, join = StrokeJoin.Round, cap = StrokeCap.Round)
+        )
+    }
+    if (rimAlpha > 0.005f && rimWidthPx > 0.5f) {
+        drawPath(
+            path = maskPath,
+            color = rimColor.copy(alpha = rimAlpha.coerceIn(0f, 1f)),
+            style = Stroke(width = rimWidthPx, join = StrokeJoin.Round, cap = StrokeCap.Round)
+        )
     }
 }
 
@@ -417,6 +544,7 @@ internal fun ViewerFaceHighlightOverlay(
     previewLockedBox: PersonMemoryEngine.FaceBox? = null,
     activePersonIds: Set<String> = emptySet(),
     activeFaceId: String? = null,
+    faceContoursByFaceId: Map<String, List<FaceClusteringEngine.Point2D>> = emptyMap(),
     isAddBoxMode: Boolean = false,
     adjustingBox: PersonMemoryEngine.FaceBox? = null,
     onAdjustingBoxChanged: (PersonMemoryEngine.FaceBox) -> Unit = {},
@@ -600,7 +728,7 @@ internal fun ViewerFaceHighlightOverlay(
                 }
             )
     ) {
-        // 1. Crisp HyperOS Corner-Bracket Face & Pet Highlights + Scanning Reticle
+        // 1. Sleek Plain-Color Translucent Face & Subject Masks (Blue / Gray / Pet Amber — zero dots or boxy frames)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -610,10 +738,12 @@ internal fun ViewerFaceHighlightOverlay(
                     scaleY = s
                 }
         ) {
-            val activeStrokePx = 2.8.dp.toPx()
-            val inactiveStrokePx = 2.0.dp.toPx()
-            val activeGlowPx = 6.dp.toPx()
-            val cornerRadPx = 12.dp.toPx()
+            val activeRimPx = 2.0.dp.toPx()
+            val inactiveRimPx = 1.6.dp.toPx()
+            val activeHaloPx = 6.5.dp.toPx()
+            val inactiveHaloPx = 4.0.dp.toPx()
+            val activeRimBlue = Color(0xFF72AEFF)
+            val inactiveRimGray = Color(0xFFD5DCE6)
 
             for (item in orderedLocalizedFaces) {
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
@@ -622,103 +752,58 @@ internal fun ViewerFaceHighlightOverlay(
                 val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
                     item.faceId == activeFaceId ||
                     isScanningThis
-                val baseColor = when {
-                    isActivePerson -> activePersonBlue
-                    hasActiveFocus -> inactiveFaceGray
-                    item.isPet -> petAccent
-                    else -> Color.White
+                val useBlueMask = isActivePerson || (!hasActiveFocus && !item.isPet && item.isNamed)
+                val fillColor = when {
+                    useBlueMask -> activePersonBlue
+                    item.isPet && !hasActiveFocus -> petAccent
+                    else -> inactiveFaceGray
                 }
-                val activeAlpha = when {
-                    isScanningThis -> pulsePhase
-                    isActivePerson -> 0.98f
-                    hasActiveFocus -> 0.78f
-                    else -> 0.94f
+                val rimColor = when {
+                    useBlueMask -> activeRimBlue
+                    item.isPet && !hasActiveFocus -> petAccent
+                    else -> inactiveRimGray
+                }
+                val fillAlpha = when {
+                    isScanningThis -> 0.24f + 0.20f * pulsePhase
+                    isActivePerson -> 0.34f
+                    useBlueMask -> 0.30f
+                    hasActiveFocus -> 0.30f
+                    else -> 0.28f
+                }
+                val rimAlpha = when {
+                    isScanningThis -> 0.65f + 0.32f * pulsePhase
+                    isActivePerson -> 0.92f
+                    useBlueMask -> 0.86f
+                    hasActiveFocus -> 0.72f
+                    else -> 0.80f
+                }
+                val haloAlpha = when {
+                    isScanningThis -> 0.30f * pulsePhase
+                    isActivePerson -> 0.26f
+                    useBlueMask -> 0.20f
+                    hasActiveFocus -> 0.14f
+                    else -> 0.16f
                 }
 
-                // Soft highlight wash inside frame (vibrant blue glow for active person, muted gray for others)
-                drawRoundRect(
-                    color = baseColor.copy(
-                        alpha = when {
-                            isScanningThis -> 0.22f * pulsePhase
-                            isActivePerson -> 0.14f
-                            hasActiveFocus -> 0.05f
-                            else -> 0.08f
-                        }
-                    ),
-                    topLeft = Offset(r.left, r.top),
-                    size = Size(r.width, r.height),
-                    cornerRadius = CornerRadius(cornerRadPx, cornerRadPx)
+                val contourPts = if (!item.isPet) {
+                    faceContoursByFaceId[item.faceId]?.let { normPts ->
+                        FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
+                    }
+                } else null
+                val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                    faceRect = r,
+                    contourScreenPoints = contourPts,
+                    isPet = item.isPet
                 )
-                if (isActivePerson) {
-                    drawRoundRect(
-                        color = activePersonBlue.copy(alpha = 0.28f),
-                        topLeft = Offset(r.left, r.top),
-                        size = Size(r.width, r.height),
-                        cornerRadius = CornerRadius(cornerRadPx, cornerRadPx),
-                        style = Stroke(width = activeGlowPx)
-                    )
-                }
-                // Subtle full outline
-                drawRoundRect(
-                    color = baseColor.copy(alpha = activeAlpha * if (isActivePerson) 0.55f else 0.35f),
-                    topLeft = Offset(r.left, r.top),
-                    size = Size(r.width, r.height),
-                    cornerRadius = CornerRadius(cornerRadPx, cornerRadPx),
-                    style = Stroke(width = 1.dp.toPx())
-                )
-
-                // Prominent luminous rounded corner brackets (active person in blue, rest in gray)
-                val arm = (minOf(r.width, r.height) * 0.26f).coerceIn(10.dp.toPx(), 24.dp.toPx())
-                val cr = minOf(cornerRadPx, arm * 0.72f)
-                val bracketStroke = Stroke(
-                    width = if (isActivePerson || !hasActiveFocus) activeStrokePx else inactiveStrokePx,
-                    cap = StrokeCap.Round
-                )
-                val bracketColor = baseColor.copy(alpha = activeAlpha)
-
-                // Top-left
-                drawPath(
-                    Path().apply {
-                        moveTo(r.left, r.top + arm)
-                        lineTo(r.left, r.top + cr)
-                        quadraticTo(r.left, r.top, r.left + cr, r.top)
-                        lineTo(r.left + arm, r.top)
-                    },
-                    color = bracketColor,
-                    style = bracketStroke
-                )
-                // Top-right
-                drawPath(
-                    Path().apply {
-                        moveTo(r.right - arm, r.top)
-                        lineTo(r.right - cr, r.top)
-                        quadraticTo(r.right, r.top, r.right, r.top + cr)
-                        lineTo(r.right, r.top + arm)
-                    },
-                    color = bracketColor,
-                    style = bracketStroke
-                )
-                // Bottom-left
-                drawPath(
-                    Path().apply {
-                        moveTo(r.left, r.bottom - arm)
-                        lineTo(r.left, r.bottom - cr)
-                        quadraticTo(r.left, r.bottom, r.left + cr, r.bottom)
-                        lineTo(r.left + arm, r.bottom)
-                    },
-                    color = bracketColor,
-                    style = bracketStroke
-                )
-                // Bottom-right
-                drawPath(
-                    Path().apply {
-                        moveTo(r.right - arm, r.bottom)
-                        lineTo(r.right - cr, r.bottom)
-                        quadraticTo(r.right, r.bottom, r.right, r.bottom - cr)
-                        lineTo(r.right, r.bottom - arm)
-                    },
-                    color = bracketColor,
-                    style = bracketStroke
+                drawPlainFaceMask(
+                    maskPath = maskPath,
+                    fillColor = fillColor,
+                    rimColor = rimColor,
+                    fillAlpha = fillAlpha,
+                    rimAlpha = rimAlpha,
+                    haloAlpha = haloAlpha,
+                    rimWidthPx = if (isActivePerson || useBlueMask) activeRimPx else inactiveRimPx,
+                    haloWidthPx = if (isActivePerson || useBlueMask) activeHaloPx else inactiveHaloPx
                 )
             }
 
@@ -740,42 +825,52 @@ internal fun ViewerFaceHighlightOverlay(
                 )
             }
 
-            // Live glowing cyan preview box while Link Face sheet is open
+            // Live glowing cyan face mask preview while Link Face sheet is open
             if (previewLockedBox != null && adjustingBox == null) {
                 val pr = FaceOverlayGeometry.mapNormalizedBoxToScreen(previewLockedBox, imageRect)
                 if (pr.width >= 4f && pr.height >= 4f) {
-                    drawRoundRect(
-                        color = cyanHighlight.copy(alpha = 0.16f),
-                        topLeft = Offset(pr.left, pr.top),
-                        size = Size(pr.width, pr.height),
-                        cornerRadius = CornerRadius(cornerRadPx, cornerRadPx)
+                    val activeContourPts = activeFaceId?.let { fid ->
+                        faceContoursByFaceId[fid]?.let { FaceOverlayGeometry.mapNormalizedContourToScreen(it, imageRect) }
+                    }
+                    val previewMaskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                        faceRect = pr,
+                        contourScreenPoints = activeContourPts,
+                        isPet = false
                     )
-                    drawRoundRect(
-                        color = cyanHighlight,
-                        topLeft = Offset(pr.left, pr.top),
-                        size = Size(pr.width, pr.height),
-                        cornerRadius = CornerRadius(cornerRadPx, cornerRadPx),
-                        style = Stroke(width = 2.6.dp.toPx())
+                    drawPlainFaceMask(
+                        maskPath = previewMaskPath,
+                        fillColor = cyanHighlight,
+                        rimColor = cyanHighlight,
+                        fillAlpha = 0.30f,
+                        rimAlpha = 0.92f,
+                        haloAlpha = 0.24f,
+                        rimWidthPx = 2.2.dp.toPx(),
+                        haloWidthPx = 6.dp.toPx()
                     )
                 }
             }
 
-            // Interactive draggable & resizable face frame when in Adjust Box mode
+            // Interactive draggable & resizable face frame when in + Add / Adjust Box mode
             if (adjustingBox != null) {
                 val ar = FaceOverlayGeometry.mapNormalizedBoxToScreen(adjustingBox, imageRect)
                 if (ar.width >= 4f && ar.height >= 4f) {
-                    drawRoundRect(
-                        color = cyanHighlight.copy(alpha = 0.14f),
-                        topLeft = Offset(ar.left, ar.top),
-                        size = Size(ar.width, ar.height),
-                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
+                    val guideMask = FaceOverlayGeometry.buildFaceMaskPath(ar, contourScreenPoints = null, isPet = false)
+                    drawPlainFaceMask(
+                        maskPath = guideMask,
+                        fillColor = cyanHighlight,
+                        rimColor = cyanHighlight,
+                        fillAlpha = 0.22f,
+                        rimAlpha = 0.45f,
+                        haloAlpha = 0f,
+                        rimWidthPx = 1.2.dp.toPx(),
+                        haloWidthPx = 0f
                     )
                     drawRoundRect(
                         color = cyanHighlight,
                         topLeft = Offset(ar.left, ar.top),
                         size = Size(ar.width, ar.height),
                         cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
-                        style = Stroke(width = 2.5.dp.toPx())
+                        style = Stroke(width = 2.2.dp.toPx())
                     )
                     val dotOuter = 7.5.dp.toPx()
                     val dotInner = 4.2.dp.toPx()
@@ -797,6 +892,20 @@ internal fun ViewerFaceHighlightOverlay(
         if (!isBoxEditorActive) for (item in orderedLocalizedFaces) {
             val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
             if (r.width < 4f || r.height < 4f) continue
+            val contourBoundsRect = if (!item.isPet) {
+                faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
+                    val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
+                    if (screenPts.isNotEmpty()) {
+                        Rect(
+                            left = screenPts.minOf { it.x },
+                            top = screenPts.minOf { it.y },
+                            right = screenPts.maxOf { it.x },
+                            bottom = screenPts.maxOf { it.y }
+                        )
+                    } else null
+                }
+            } else null
+            val anchorRect = contourBoundsRect ?: r
             val isScanningThis = scanningFaceId == item.faceId
             val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
                 item.faceId == activeFaceId ||
@@ -805,7 +914,7 @@ internal fun ViewerFaceHighlightOverlay(
                 (item.displayName.length.coerceIn(5, 16) * 8.2f + 46f).dp.toPx()
             }
             val anchor = FaceOverlayGeometry.computeNamePillAnchor(
-                faceRect = r,
+                faceRect = anchorRect,
                 pillWidthPx = estPillWidthPx,
                 pillHeightPx = estPillHeightPx,
                 viewportWidth = viewportWidthPx,
