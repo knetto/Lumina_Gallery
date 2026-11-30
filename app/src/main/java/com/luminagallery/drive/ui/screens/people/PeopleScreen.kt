@@ -2448,8 +2448,10 @@ internal fun PersonFullPhotoPreviewDialog(
                             ) {
                                 val localizedFaces = remember(pageFaces, containerW, containerH, intrinsicSize, activePerson.personId) {
                                     pageFaces.mapNotNull { f ->
-                                        val isFullFrameManual = f.bboxLeft <= 0.05f && f.bboxTop <= 0.05f &&
-                                            f.bboxRight >= 0.95f && f.bboxBottom >= 0.95f
+                                        val box = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                                        val isFullFrameManual = box.isLegacyWholePhotoPlaceholder ||
+                                            (!f.faceId.contains("_pet") && box == PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)) ||
+                                            (f.faceId.contains("_manual") && box.width >= 0.85f && box.height >= 0.85f)
                                         if (isFullFrameManual) return@mapNotNull null
                                         val rect = computeFittedFaceRect(
                                             containerW = containerW,
@@ -2471,14 +2473,24 @@ internal fun PersonFullPhotoPreviewDialog(
                                     }
                                     LaunchedEffect(item.id, pageFaces) {
                                         if (item.isVideo || item.isRaw) return@LaunchedEffect
-                                        val boxes = pageFaces
-                                            .filterNot { it.faceId.contains("_pet") }
-                                            .filterNot { it.bboxLeft <= 0.05f && it.bboxTop <= 0.05f && it.bboxRight >= 0.95f && it.bboxBottom >= 0.95f }
-                                            .associate {
-                                                it.faceId to PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
-                                            }
+                                        val validFaces = pageFaces.filterNot { f ->
+                                            val box = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                                            box.isLegacyWholePhotoPlaceholder ||
+                                                (!f.faceId.contains("_pet") && box == PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)) ||
+                                                (f.faceId.contains("_manual") && box.width >= 0.85f && box.height >= 0.85f)
+                                        }
+                                        val boxes = validFaces.associate {
+                                            it.faceId to PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
+                                        }
+                                        val petIds = validFaces
+                                            .filter { it.faceId.contains("_pet") || (it.personId == activePerson.personId && activePerson.isPet) }
+                                            .mapTo(HashSet()) { it.faceId }
                                         if (boxes.isNotEmpty()) {
-                                            previewContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(item, boxes)
+                                            previewContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
+                                                item = item,
+                                                faceBoxesById = boxes,
+                                                petFaceIds = petIds
+                                            )
                                         }
                                     }
                                     val fittedImageRect = remember(containerW, containerH, intrinsicSize) {
@@ -2490,21 +2502,19 @@ internal fun PersonFullPhotoPreviewDialog(
                                         androidx.compose.ui.geometry.Rect(ox, oy, ox + drawnW, oy + drawnH)
                                     }
                                     Canvas(modifier = Modifier.fillMaxSize()) {
-                                        val activeRimPx = 2.0.dp.toPx()
-                                        val inactiveRimPx = 1.6.dp.toPx()
-                                        val activeHaloPx = 6.5.dp.toPx()
-                                        val inactiveHaloPx = 4.0.dp.toPx()
-                                        val activeRimBlue = Color(0xFF72AEFF)
-                                        val inactiveRimGray = Color(0xFFD5DCE6)
+                                        val activeRimPx = 2.2.dp.toPx()
+                                        val inactiveRimPx = 1.7.dp.toPx()
+                                        val activeHaloPx = 7.0.dp.toPx()
+                                        val inactiveHaloPx = 4.5.dp.toPx()
+                                        val activeRimBlue = Color(0xFF82BCFF)
+                                        val inactiveRimGray = Color(0xFFDCE3ED)
 
                                         for ((face, r, isActiveFace) in localizedFaces) {
                                             val faceRect = androidx.compose.ui.geometry.Rect(r.left, r.top, r.left + r.width, r.top + r.height)
-                                            val isPet = face.faceId.contains("_pet")
-                                            val contourPts = if (!isPet) {
-                                                previewContours[face.faceId]?.let {
-                                                    FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
-                                                }
-                                            } else null
+                                            val isPet = face.faceId.contains("_pet") || (isActiveFace && activePerson.isPet)
+                                            val contourPts = previewContours[face.faceId]?.let {
+                                                FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                                            }
                                             val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
                                                 faceRect = faceRect,
                                                 contourScreenPoints = contourPts,
@@ -2514,9 +2524,9 @@ internal fun PersonFullPhotoPreviewDialog(
                                                 maskPath = maskPath,
                                                 fillColor = if (isActiveFace) activePersonBlue else otherFaceGray,
                                                 rimColor = if (isActiveFace) activeRimBlue else inactiveRimGray,
-                                                fillAlpha = if (isActiveFace) 0.34f else 0.28f,
-                                                rimAlpha = if (isActiveFace) 0.92f else 0.72f,
-                                                haloAlpha = if (isActiveFace) 0.26f else 0.14f,
+                                                fillAlpha = if (isActiveFace) 0.38f else 0.30f,
+                                                rimAlpha = if (isActiveFace) 0.96f else 0.78f,
+                                                haloAlpha = if (isActiveFace) 0.28f else 0.14f,
                                                 rimWidthPx = if (isActiveFace) activeRimPx else inactiveRimPx,
                                                 haloWidthPx = if (isActiveFace) activeHaloPx else inactiveHaloPx
                                             )

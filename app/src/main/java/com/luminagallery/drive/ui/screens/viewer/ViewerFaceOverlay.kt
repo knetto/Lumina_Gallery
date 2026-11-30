@@ -126,9 +126,14 @@ data class OverlayFaceItem(
     val cropPath: String?,
     val normalizedBox: PersonMemoryEngine.FaceBox
 ) {
-    /** Full-frame manual tags (from EXIF sheet) render as bottom chips instead of giant boxes. */
+    /**
+     * Only legacy whole-photo manual tags (`[0,0,1,1]` or `_manual_` full-frame tags) render as
+     * bottom chips; real close-up pets & close-up portraits always keep their on-photo mask outline!
+     */
     val isFullFrameManualTag: Boolean
-        get() = normalizedBox.width >= 0.85f && normalizedBox.height >= 0.85f
+        get() = normalizedBox.isLegacyWholePhotoPlaceholder ||
+            (!isPet && normalizedBox == PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)) ||
+            (faceId.contains("_manual") && normalizedBox.width >= 0.85f && normalizedBox.height >= 0.85f)
 }
 
 /**
@@ -188,9 +193,10 @@ internal object FaceOverlayGeometry {
         for (item in items) {
             if (item.isFullFrameManualTag) continue
             val r = mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+            val foreheadPad = if (!item.isPet) r.height * 0.22f else 0f
             if (tap.x >= r.left - touchPaddingPx &&
                 tap.x <= r.right + touchPaddingPx &&
-                tap.y >= r.top - touchPaddingPx &&
+                tap.y >= r.top - touchPaddingPx - foreheadPad &&
                 tap.y <= r.bottom + touchPaddingPx
             ) {
                 val area = (r.width * r.height).coerceAtLeast(1f)
@@ -417,13 +423,18 @@ internal object FaceOverlayGeometry {
             val sinA = sin(angle).toFloat()
             val v = (-cos(angle)).toFloat() // -1 at top forehead/crown -> +1 at bottom chin
             val widthProfile = if (isPet) {
-                0.96f
+                0.94f
             } else if (v < 0f) {
-                0.95f - 0.08f * (v * v) // rounded forehead dome
+                0.97f - 0.10f * (v * v) // full rounded forehead dome
             } else {
-                0.95f - 0.24f * (v * v) // smooth jawline taper toward chin
+                0.97f - 0.24f * (v * v) // smooth jawline taper toward chin
             }
-            val heightScale = if (isPet) 0.96f else 0.98f
+            // ML Kit / BlazeFace boxes start near eyebrows — lift human crown smoothly over the full forehead!
+            val heightScale = when {
+                isPet -> 0.94f
+                v < 0f -> 1.18f
+                else -> 1.03f
+            }
             Offset(
                 x = cx + sinA * halfW * widthProfile,
                 y = cy + v * halfH * heightScale
@@ -542,6 +553,8 @@ internal fun ViewerFaceHighlightOverlay(
     scanningFaceId: String?,
     scanningTapNorm: Offset?,
     previewLockedBox: PersonMemoryEngine.FaceBox? = null,
+    previewLockedContour: List<FaceClusteringEngine.Point2D>? = null,
+    previewLockedIsPet: Boolean = false,
     activePersonIds: Set<String> = emptySet(),
     activeFaceId: String? = null,
     faceContoursByFaceId: Map<String, List<FaceClusteringEngine.Point2D>> = emptyMap(),
@@ -728,7 +741,7 @@ internal fun ViewerFaceHighlightOverlay(
                 }
             )
     ) {
-        // 1. Sleek Plain-Color Translucent Face & Subject Masks (Blue / Gray / Pet Amber — zero dots or boxy frames)
+        // 1. Sleek Plain-Color Translucent Face & Animal Masks (Blue / Gray — zero dots or boxy frames)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -738,12 +751,12 @@ internal fun ViewerFaceHighlightOverlay(
                     scaleY = s
                 }
         ) {
-            val activeRimPx = 2.0.dp.toPx()
-            val inactiveRimPx = 1.6.dp.toPx()
-            val activeHaloPx = 6.5.dp.toPx()
-            val inactiveHaloPx = 4.0.dp.toPx()
-            val activeRimBlue = Color(0xFF72AEFF)
-            val inactiveRimGray = Color(0xFFD5DCE6)
+            val activeRimPx = 2.2.dp.toPx()
+            val inactiveRimPx = 1.7.dp.toPx()
+            val activeHaloPx = 7.0.dp.toPx()
+            val inactiveHaloPx = 4.5.dp.toPx()
+            val activeRimBlue = Color(0xFF82BCFF)
+            val inactiveRimGray = Color(0xFFDCE3ED)
 
             for (item in orderedLocalizedFaces) {
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
@@ -752,44 +765,37 @@ internal fun ViewerFaceHighlightOverlay(
                 val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
                     item.faceId == activeFaceId ||
                     isScanningThis
-                val useBlueMask = isActivePerson || (!hasActiveFocus && !item.isPet && item.isNamed)
-                val fillColor = when {
-                    useBlueMask -> activePersonBlue
-                    item.isPet && !hasActiveFocus -> petAccent
-                    else -> inactiveFaceGray
-                }
-                val rimColor = when {
-                    useBlueMask -> activeRimBlue
-                    item.isPet && !hasActiveFocus -> petAccent
-                    else -> inactiveRimGray
-                }
+                // Both humans AND animals highlight in crisp Blue when active, named, or the sole subject;
+                // other unselected/unnamed faces & animals highlight in clean Gray.
+                val useBlueMask = isActivePerson ||
+                    (!hasActiveFocus && (item.isNamed || orderedLocalizedFaces.size == 1))
+                val fillColor = if (useBlueMask) activePersonBlue else inactiveFaceGray
+                val rimColor = if (useBlueMask) activeRimBlue else inactiveRimGray
                 val fillAlpha = when {
-                    isScanningThis -> 0.24f + 0.20f * pulsePhase
-                    isActivePerson -> 0.34f
-                    useBlueMask -> 0.30f
+                    isScanningThis -> 0.26f + 0.22f * pulsePhase
+                    isActivePerson -> 0.38f
+                    useBlueMask -> 0.34f
                     hasActiveFocus -> 0.30f
-                    else -> 0.28f
+                    else -> 0.30f
                 }
                 val rimAlpha = when {
-                    isScanningThis -> 0.65f + 0.32f * pulsePhase
-                    isActivePerson -> 0.92f
-                    useBlueMask -> 0.86f
-                    hasActiveFocus -> 0.72f
-                    else -> 0.80f
+                    isScanningThis -> 0.68f + 0.30f * pulsePhase
+                    isActivePerson -> 0.96f
+                    useBlueMask -> 0.90f
+                    hasActiveFocus -> 0.76f
+                    else -> 0.84f
                 }
                 val haloAlpha = when {
-                    isScanningThis -> 0.30f * pulsePhase
-                    isActivePerson -> 0.26f
-                    useBlueMask -> 0.20f
+                    isScanningThis -> 0.32f * pulsePhase
+                    isActivePerson -> 0.28f
+                    useBlueMask -> 0.22f
                     hasActiveFocus -> 0.14f
                     else -> 0.16f
                 }
 
-                val contourPts = if (!item.isPet) {
-                    faceContoursByFaceId[item.faceId]?.let { normPts ->
-                        FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
-                    }
-                } else null
+                val contourPts = faceContoursByFaceId[item.faceId]?.let { normPts ->
+                    FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
+                }
                 val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
                     faceRect = r,
                     contourScreenPoints = contourPts,
@@ -825,27 +831,26 @@ internal fun ViewerFaceHighlightOverlay(
                 )
             }
 
-            // Live glowing cyan face mask preview while Link Face sheet is open
+            // Live glowing blue face / animal mask preview while Link Face sheet is open
             if (previewLockedBox != null && adjustingBox == null) {
                 val pr = FaceOverlayGeometry.mapNormalizedBoxToScreen(previewLockedBox, imageRect)
                 if (pr.width >= 4f && pr.height >= 4f) {
-                    val activeContourPts = activeFaceId?.let { fid ->
-                        faceContoursByFaceId[fid]?.let { FaceOverlayGeometry.mapNormalizedContourToScreen(it, imageRect) }
-                    }
+                    val activeContourPts = (previewLockedContour ?: activeFaceId?.let { faceContoursByFaceId[it] })
+                        ?.let { FaceOverlayGeometry.mapNormalizedContourToScreen(it, imageRect) }
                     val previewMaskPath = FaceOverlayGeometry.buildFaceMaskPath(
                         faceRect = pr,
                         contourScreenPoints = activeContourPts,
-                        isPet = false
+                        isPet = previewLockedIsPet
                     )
                     drawPlainFaceMask(
                         maskPath = previewMaskPath,
-                        fillColor = cyanHighlight,
-                        rimColor = cyanHighlight,
-                        fillAlpha = 0.30f,
-                        rimAlpha = 0.92f,
-                        haloAlpha = 0.24f,
+                        fillColor = activePersonBlue,
+                        rimColor = activeRimBlue,
+                        fillAlpha = 0.36f,
+                        rimAlpha = 0.96f,
+                        haloAlpha = 0.28f,
                         rimWidthPx = 2.2.dp.toPx(),
-                        haloWidthPx = 6.dp.toPx()
+                        haloWidthPx = 7.dp.toPx()
                     )
                 }
             }
@@ -892,24 +897,24 @@ internal fun ViewerFaceHighlightOverlay(
         if (!isBoxEditorActive) for (item in orderedLocalizedFaces) {
             val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
             if (r.width < 4f || r.height < 4f) continue
-            val contourBoundsRect = if (!item.isPet) {
-                faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
-                    val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
-                    if (screenPts.isNotEmpty()) {
-                        Rect(
-                            left = screenPts.minOf { it.x },
-                            top = screenPts.minOf { it.y },
-                            right = screenPts.maxOf { it.x },
-                            bottom = screenPts.maxOf { it.y }
-                        )
-                    } else null
-                }
-            } else null
+            val contourBoundsRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
+                val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
+                if (screenPts.isNotEmpty()) {
+                    Rect(
+                        left = screenPts.minOf { it.x },
+                        top = screenPts.minOf { it.y },
+                        right = screenPts.maxOf { it.x },
+                        bottom = screenPts.maxOf { it.y }
+                    )
+                } else null
+            }
             val anchorRect = contourBoundsRect ?: r
             val isScanningThis = scanningFaceId == item.faceId
             val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
                 item.faceId == activeFaceId ||
                 isScanningThis
+            val useBluePill = isActivePerson ||
+                (!hasActiveFocus && (item.isNamed || orderedLocalizedFaces.size == 1))
             val estPillWidthPx = with(density) {
                 (item.displayName.length.coerceIn(5, 16) * 8.2f + 46f).dp.toPx()
             }
@@ -927,6 +932,7 @@ internal fun ViewerFaceHighlightOverlay(
                 shape = RoundedCornerShape(50),
                 color = when {
                     isActivePerson -> activePersonBlue.copy(alpha = 0.94f)
+                    useBluePill -> activePersonBlue.copy(alpha = 0.88f)
                     hasActiveFocus -> Color(0xCC242830)
                     else -> Color(0xD916181D)
                 },
@@ -934,11 +940,10 @@ internal fun ViewerFaceHighlightOverlay(
                     .offset { IntOffset(anchor.x.roundToInt(), anchor.y.roundToInt()) }
                     .widthIn(max = 168.dp)
                     .border(
-                        width = if (isActivePerson) 1.1.dp else 0.8.dp,
+                        width = if (useBluePill) 1.1.dp else 0.8.dp,
                         color = when {
-                            isActivePerson -> Color.White.copy(alpha = 0.62f)
+                            useBluePill -> Color.White.copy(alpha = 0.62f)
                             hasActiveFocus -> inactiveFaceGray.copy(alpha = 0.45f)
-                            item.isPet -> petAccent.copy(alpha = 0.72f)
                             else -> Color.White.copy(alpha = 0.34f)
                         },
                         shape = RoundedCornerShape(50)
@@ -964,9 +969,9 @@ internal fun ViewerFaceHighlightOverlay(
                             imageVector = Icons.Rounded.Pets,
                             contentDescription = null,
                             tint = when {
-                                isActivePerson -> Color.White
+                                useBluePill -> Color.White
                                 hasActiveFocus -> inactiveFaceGray
-                                else -> petAccent
+                                else -> Color.White.copy(alpha = 0.88f)
                             },
                             modifier = Modifier.size(14.dp)
                         )
@@ -1015,51 +1020,59 @@ internal fun ViewerFaceHighlightOverlay(
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = Color(0xCC14161B),
-                modifier = Modifier.border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0xCC14161B),
+                    modifier = Modifier.border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                 ) {
-                    if (isRescanningPhoto || scanningTapNorm != null || scanningFaceId != null) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Face,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isRescanningPhoto || scanningTapNorm != null || scanningFaceId != null) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Face,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        val countLabel = when {
+                            isAddBoxMode && adjustingBox == null -> "Tap or draw a square"
+                            isAddBoxMode && adjustingBox != null -> "Adjust square · Tap Link"
+                            adjustingBox != null -> "Drag box over face"
+                            isRescanningPhoto -> "Rescanning…"
+                            scanningTapNorm != null -> "Scanning…"
+                            scanningFaceId != null -> "Scanning…"
+                            faces.isEmpty() -> "No faces yet"
+                            faces.size == 1 -> "1 detected"
+                            else -> "${faces.size} detected"
+                        }
+                        Text(
+                            text = countLabel,
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    val countLabel = when {
-                        isAddBoxMode && adjustingBox == null -> "Tap or draw a square"
-                        isAddBoxMode && adjustingBox != null -> "Adjust square · Tap Link"
-                        adjustingBox != null -> "Drag box over face"
-                        isRescanningPhoto -> "Rescanning photo…"
-                        scanningTapNorm != null -> "Scanning face…"
-                        scanningFaceId != null -> "Rescanning face…"
-                        faces.isEmpty() -> "No faces yet"
-                        faces.size == 1 -> "1 detected"
-                        else -> "${faces.size} detected"
-                    }
-                    Text(
-                        text = countLabel,
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
                 }
             }
 
@@ -1142,7 +1155,14 @@ internal fun ViewerFaceHighlightOverlay(
                                 tint = Color.White,
                                 modifier = Modifier.size(15.dp)
                             )
-                            Text("Add", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "Add",
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
 
@@ -1167,7 +1187,14 @@ internal fun ViewerFaceHighlightOverlay(
                                 tint = Color.White,
                                 modifier = Modifier.size(15.dp)
                             )
-                            Text("Rescan", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "Rescan",
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
 
@@ -1183,6 +1210,8 @@ internal fun ViewerFaceHighlightOverlay(
                             color = Color(0xFF111317),
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
                     }

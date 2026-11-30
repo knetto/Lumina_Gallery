@@ -33,6 +33,7 @@ mlkitTextRecognition = "16.0.1"
 mlkitFaceDetection = "17.1.0"
 mlkitImageLabeling = "16.0.8"
 mlkitObjectDetection = "17.0.2"
+mlkitSubjectSegmentation = "16.0.0-beta1"
 litert = "1.4.1"
 
 [libraries]
@@ -99,6 +100,7 @@ androidx-biometric = { group = "androidx.biometric", name = "biometric", version
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 play-services-mlkit-face-detection = { group = "com.google.android.gms", name = "play-services-mlkit-face-detection", version.ref = "mlkitFaceDetection" }
 play-services-mlkit-image-labeling = { group = "com.google.android.gms", name = "play-services-mlkit-image-labeling", version.ref = "mlkitImageLabeling" }
+play-services-mlkit-subject-segmentation = { group = "com.google.android.gms", name = "play-services-mlkit-subject-segmentation", version.ref = "mlkitSubjectSegmentation" }
 mlkit-objectDetection = { group = "com.google.mlkit", name = "object-detection", version.ref = "mlkitObjectDetection" }
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 

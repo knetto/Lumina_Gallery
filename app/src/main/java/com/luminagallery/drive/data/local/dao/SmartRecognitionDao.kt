@@ -151,6 +151,9 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM detected_faces WHERE faceId = :faceId LIMIT 1")
     suspend fun getFaceById(faceId: String): DetectedFaceEntity?
 
+    @Query("SELECT * FROM detected_faces WHERE isExcludedByUser = 1 AND personId IS NULL")
+    suspend fun getExcludedOrphanFacesSync(): List<DetectedFaceEntity>
+
     @Upsert
     suspend fun upsertFaces(faces: List<DetectedFaceEntity>)
 

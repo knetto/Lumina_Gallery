@@ -115,6 +115,8 @@ import coil3.request.crossfade
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
@@ -1695,6 +1697,36 @@ private fun FaceHighlightedPhotoOverlay(
         )
 
         if (intrinsicSize != Size.Unspecified && intrinsicSize.width > 0f && intrinsicSize.height > 0f) {
+            var previewContours by remember(item.id) {
+                mutableStateOf<Map<String, List<FaceClusteringEngine.Point2D>>>(emptyMap())
+            }
+            LaunchedEffect(item.id, info.detectedFacesForCurrentPerson, info.otherFacesInPhoto) {
+                if (item.isVideo || item.isRaw) return@LaunchedEffect
+                val allPreviewFaces = info.detectedFacesForCurrentPerson + info.otherFacesInPhoto
+                val boxes = LinkedHashMap<String, PersonMemoryEngine.FaceBox>(allPreviewFaces.size)
+                val petIds = HashSet<String>()
+                for (f in allPreviewFaces) {
+                    val box = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                    if (!box.isValidBox || box.isLegacyWholePhotoPlaceholder) continue
+                    boxes[f.faceId] = box
+                    if (f.faceId.contains("_pet")) petIds.add(f.faceId)
+                }
+                if (boxes.isNotEmpty()) {
+                    previewContours = container.smartRecognitionManager.extractFaceContoursForOverlay(
+                        item = item,
+                        faceBoxesById = boxes,
+                        petFaceIds = petIds
+                    )
+                }
+            }
+            val fittedImageRect = remember(containerW, containerH, intrinsicSize) {
+                val scale = min(containerW / intrinsicSize.width, containerH / intrinsicSize.height)
+                val drawnW = intrinsicSize.width * scale
+                val drawnH = intrinsicSize.height * scale
+                val ox = (containerW - drawnW) * 0.5f
+                val oy = (containerH - drawnH) * 0.5f
+                androidx.compose.ui.geometry.Rect(ox, oy, ox + drawnW, oy + drawnH)
+            }
             val otherRects = remember(info.otherFacesInPhoto, containerW, containerH, intrinsicSize) {
                 info.otherFacesInPhoto.mapNotNull { f ->
                     computeFittedFaceRect(
@@ -1725,43 +1757,51 @@ private fun FaceHighlightedPhotoOverlay(
             }
 
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val otherRim = 1.5.dp.toPx()
-                val primaryHalo = 6.dp.toPx()
-                val primaryRim = 2.0.dp.toPx()
-                val activeRimBlue = Color(0xFF72AEFF)
-                val otherRimGray = Color(0xFFD5DCE6)
+                val otherRim = 1.7.dp.toPx()
+                val primaryHalo = 7.dp.toPx()
+                val primaryRim = 2.2.dp.toPx()
+                val activeRimBlue = Color(0xFF82BCFF)
+                val otherRimGray = Color(0xFFDCE3ED)
 
                 for ((face, rect) in otherRects) {
                     val faceRect = androidx.compose.ui.geometry.Rect(rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
+                    val contourPts = previewContours[face.faceId]?.let {
+                        FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                    }
                     val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
                         faceRect = faceRect,
+                        contourScreenPoints = contourPts,
                         isPet = face.faceId.contains("_pet")
                     )
                     drawPlainFaceMask(
                         maskPath = maskPath,
                         fillColor = otherFaceGray,
                         rimColor = otherRimGray,
-                        fillAlpha = 0.28f,
-                        rimAlpha = 0.72f,
-                        haloAlpha = 0.12f,
+                        fillAlpha = 0.30f,
+                        rimAlpha = 0.78f,
+                        haloAlpha = 0.14f,
                         rimWidthPx = otherRim,
-                        haloWidthPx = 3.5.dp.toPx()
+                        haloWidthPx = 4.dp.toPx()
                     )
                 }
 
                 for ((face, rect) in currentRects) {
                     val faceRect = androidx.compose.ui.geometry.Rect(rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
+                    val contourPts = previewContours[face.faceId]?.let {
+                        FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                    }
                     val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
                         faceRect = faceRect,
+                        contourScreenPoints = contourPts,
                         isPet = face.faceId.contains("_pet")
                     )
                     drawPlainFaceMask(
                         maskPath = maskPath,
                         fillColor = activePersonBlue,
                         rimColor = activeRimBlue,
-                        fillAlpha = 0.34f,
-                        rimAlpha = 0.92f,
-                        haloAlpha = 0.26f,
+                        fillAlpha = 0.38f,
+                        rimAlpha = 0.96f,
+                        haloAlpha = 0.28f,
                         rimWidthPx = primaryRim,
                         haloWidthPx = primaryHalo
                     )

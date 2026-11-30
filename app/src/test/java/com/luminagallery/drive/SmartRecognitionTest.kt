@@ -3422,21 +3422,21 @@ class SmartRecognitionTest {
             )
         )
 
-        // 2. Blurry background faces (matching Screenshot 1 sharp=6.5..7.9, edgeAcuity=26..31) -> DROPPED automatically
+        // 2. Blurry background faces (matching real 48x48 blurry crops: sharp=4.2..5.4, edge=22..31) -> DROPPED automatically
         assertTrue(
-            "Out-of-focus medium background face (sharp=7.8, p90=28) must be dropped automatically",
+            "Out-of-focus medium background face (sharp=5.2, p90=26) must be dropped automatically",
             FaceClusteringEngine.isFaceTooBlurryOrLowRes(
                 faceWidthPx = 92f, faceHeightPx = 104f, imageWidthPx = 1280f,
-                sharpnessScore = 7.8f, contrastScore = 34f, isGroupPhoto = false,
-                imageHeightPx = 1600f, edgeAcuityScore = 28f
+                sharpnessScore = 5.2f, contrastScore = 34f, isGroupPhoto = false,
+                imageHeightPx = 1600f, edgeAcuityScore = 26f
             )
         )
         assertTrue(
-            "Small soft background head (5.0% width, sharp=12.5, p90=29) must be dropped automatically",
+            "Small soft background head (4.8% width, sharp=9.5, p90=24) must be dropped automatically",
             FaceClusteringEngine.isFaceTooBlurryOrLowRes(
-                faceWidthPx = 64f, faceHeightPx = 70f, imageWidthPx = 1280f,
-                sharpnessScore = 12.5f, contrastScore = 28f, isGroupPhoto = false,
-                imageHeightPx = 960f, edgeAcuityScore = 29f
+                faceWidthPx = 61f, faceHeightPx = 66f, imageWidthPx = 1280f,
+                sharpnessScore = 9.5f, contrastScore = 28f, isGroupPhoto = false,
+                imageHeightPx = 960f, edgeAcuityScore = 24f
             )
         )
         // Clear portrait (matching Screenshot 1 headphones face: sharp=17.0, p90=50) -> KEPT
@@ -3446,6 +3446,23 @@ class SmartRecognitionTest {
                 faceWidthPx = 160f, faceHeightPx = 180f, imageWidthPx = 1280f,
                 sharpnessScore = 17.0f, contrastScore = 44f, isGroupPhoto = false,
                 imageHeightPx = 1600f, edgeAcuityScore = 50f
+            )
+        )
+        // Clear sunset / indoor group faces at 2560px Rescan (7-18.5% width, canonical 48x48 sharp=6.5..11.0) -> KEPT
+        assertFalse(
+            "Clear sunset couple portrait (7.0% width, sharp=6.8, c=21, edge=24) must NOT be dropped as blurry",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 134f, faceHeightPx = 158f, imageWidthPx = 1920f,
+                sharpnessScore = 6.8f, contrastScore = 21f, isGroupPhoto = true,
+                imageHeightPx = 2560f, edgeAcuityScore = 24f
+            )
+        )
+        assertFalse(
+            "Clear indoor dinner foreground man (18.5% width, sharp=7.2, c=27, edge=28) must NOT be dropped as blurry",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 474f, faceHeightPx = 490f, imageWidthPx = 2560f,
+                sharpnessScore = 7.2f, contrastScore = 27f, isGroupPhoto = true,
+                imageHeightPx = 1920f, edgeAcuityScore = 28f
             )
         )
 
@@ -3464,7 +3481,7 @@ class SmartRecognitionTest {
         // 4. Saved-avatar cleanup helper catches blurry/tiny unnamed singletons and spares crisp portraits
         assertTrue(
             FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
-                sharpness48 = 6.9f, contrast48 = 46f, edgeAcuity48 = 30f,
+                sharpness48 = 4.6f, contrast48 = 46f, edgeAcuity48 = 29f,
                 bboxWidth = 0.08f, bboxHeight = 0.09f, qualityScore = 0.45f
             )
         )
@@ -3476,9 +3493,100 @@ class SmartRecognitionTest {
         )
         assertFalse(
             FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
+                sharpness48 = 6.4f, contrast48 = 22f, edgeAcuity48 = 25f,
+                bboxWidth = 0.070f, bboxHeight = 0.065f, qualityScore = 0.48f
+            )
+        )
+        assertFalse(
+            FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
                 sharpness48 = 14.6f, contrast48 = 43f, edgeAcuity48 = 50.4f,
                 bboxWidth = 0.12f, bboxHeight = 0.14f, qualityScore = 0.62f
             )
         )
+    }
+
+    @Test
+    fun sunsetAndIndoorDinnerRealFaces_passDirectTapForeheadAndCropVerification() {
+        // 1. Direct tap on forehead / bald crown above ML Kit's eyebrow-level top edge MUST hit the face
+        val sunsetManEyebrowBox = PersonMemoryEngine.FaceBox(0.615f, 0.438f, 0.700f, 0.500f)
+        assertTrue(
+            "Tapping a person's forehead/hairline slightly above eyebrow box top must match",
+            FaceClusteringEngine.doesDirectTapMatchUndetectedFace(
+                tapNormX = 0.655f,
+                tapNormY = 0.413f,
+                candidateBox = sunsetManEyebrowBox,
+                existingPhotoFaceBoxes = emptyList()
+            )
+        )
+        val baldManEyebrowBox = PersonMemoryEngine.FaceBox(0.305f, 0.390f, 0.388f, 0.465f)
+        assertTrue(
+            "Tapping a bald person's crown/upper forehead above eyebrow box top must match",
+            FaceClusteringEngine.doesDirectTapMatchUndetectedFace(
+                tapNormX = 0.373f,
+                tapNormY = 0.350f,
+                candidateBox = baldManEyebrowBox,
+                existingPhotoFaceBoxes = emptyList()
+            )
+        )
+
+        // 2. Real indoor dinner / sunset faces MUST NOT be falsely vetoed by noisy ML Kit background labels
+        assertFalse(
+            "Indoor face near wooden table with Wood + Furniture labels and strong BlazeFace must NOT be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Wood" to 0.76f, "Furniture" to 0.65f, "Room" to 0.62f),
+                cropImageNetLabels = emptyList(),
+                isConfirmedHumanGroupScene = false,
+                neuralFaceConfidence = 0.90f
+            )
+        )
+        assertFalse(
+            "Backlit glasses face labeled Glasses + Art must NOT be vetoed as artwork",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Glasses" to 0.78f, "Art" to 0.68f),
+                cropImageNetLabels = emptyList(),
+                wholePhotoMlKitLabels = listOf("Sunset" to 0.90f, "Sky" to 0.88f, "Art" to 0.75f),
+                isConfirmedHumanGroupScene = false,
+                neuralFaceConfidence = 0.85f
+            )
+        )
+        assertFalse(
+            "Indoor portrait in front of a wall labeled Wall + Art + strong BlazeFace must NOT be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Wall" to 0.74f, "Art" to 0.66f),
+                cropImageNetLabels = emptyList(),
+                isConfirmedHumanGroupScene = false,
+                neuralFaceConfidence = 0.86f
+            )
+        )
+
+        // 3. Continuous-tone dim indoor boy (activeToneBins=11, mid=0.22, ext=0.67) must NOT trigger graphic veto
+        val indoorBoyMetrics = FaceClusteringEngine.GraphicFaceCropMetrics(
+            dynamicRange = 124f,
+            midToneFraction = 0.22f,
+            extremeToneFraction = 0.67f,
+            activeToneBins = 11,
+            flatRegionFraction = 0.48f,
+            hardEdgeFraction = 0.11f,
+            meanChroma = 24f,
+            topQuantizedColorShare = 0.63f
+        )
+        assertFalse(
+            "Continuous-tone indoor face (11 active bins) must never be flagged as a drawing",
+            FaceClusteringEngine.isLikelyDrawnOrGraphicFace(
+                metrics = indoorBoyMetrics,
+                hasStrongLivingHumanLabel = false,
+                hasArtOrMonochromeLabel = true
+            )
+        )
+
+        // 4. Dinner-table group salience keeps 6.5% boy sitting across the table as PRIMARY_SUBJECT
+        val dinnerSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(0, PersonMemoryEngine.FaceBox(0.305f, 0.365f, 0.388f, 0.465f), 11f),
+                FaceClusteringEngine.FaceSalienceInput(1, PersonMemoryEngine.FaceBox(0.585f, 0.375f, 0.650f, 0.470f), 9f),
+                FaceClusteringEngine.FaceSalienceInput(2, PersonMemoryEngine.FaceBox(0.720f, 0.425f, 0.905f, 0.680f), 11f)
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, dinnerSalience[1])
     }
 }

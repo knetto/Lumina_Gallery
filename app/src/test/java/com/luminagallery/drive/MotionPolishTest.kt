@@ -507,13 +507,20 @@ class MotionPolishTest {
         val imageRect = Rect(0f, 100f, 1000f, 1100f)
         val faceRect = Rect(300f, 300f, 500f, 560f) // 200x260 face
 
-        // 1. Anatomical human silhouette stays strictly inside faceRect and tapers toward chin
+        // 1. Anatomical human silhouette covers full forehead cleanly above eyebrow-level box top and tapers toward chin
         val humanPts = FaceOverlayGeometry.generateAnatomicalFaceSilhouette(faceRect, isPet = false, sampleCount = 24)
         assertEquals(24, humanPts.size)
         for (p in humanPts) {
-            assertTrue("Point x=${p.x} out of bounds", p.x in faceRect.left..faceRect.right)
-            assertTrue("Point y=${p.y} out of bounds", p.y in faceRect.top..faceRect.bottom)
+            assertTrue("Point x=${p.x} out of horizontal bounds", p.x in faceRect.left..faceRect.right)
+            assertTrue(
+                "Point y=${p.y} out of forehead-extended vertical bounds",
+                p.y in (faceRect.top - faceRect.height * 0.12f)..(faceRect.bottom + faceRect.height * 0.05f)
+            )
         }
+        assertTrue(
+            "Fallback human silhouette crown (${humanPts[0].y}) must rise above eyebrow-level box top (${faceRect.top})",
+            humanPts[0].y < faceRect.top
+        )
         val midHalfSpan = kotlin.math.abs(humanPts[6].x - faceRect.center.x) // 90° cheek
         val lowerJawHalfSpan = kotlin.math.abs(humanPts[9].x - faceRect.center.x) // 135° lower jaw
         assertTrue(
@@ -523,6 +530,10 @@ class MotionPolishTest {
 
         val petPts = FaceOverlayGeometry.generateAnatomicalFaceSilhouette(faceRect, isPet = true, sampleCount = 24)
         assertEquals(24, petPts.size)
+        for (p in petPts) {
+            assertTrue(p.x in faceRect.left..faceRect.right)
+            assertTrue(p.y in faceRect.top..faceRect.bottom)
+        }
 
         // 2. Normalized ML Kit contour mapping & neighbor-hijack guard
         val targetBox = PersonMemoryEngine.FaceBox(0.30f, 0.20f, 0.50f, 0.46f)
@@ -544,5 +555,94 @@ class MotionPolishTest {
         val neighborContour = validContour.map { it.copy(x = it.x + 0.24f) }
         assertFalse(FaceClusteringEngine.isValidFaceContourForBox(neighborContour, targetBox))
         assertFalse(FaceClusteringEngine.isValidFaceContourForBox(validContour.take(6), targetBox))
+
+        // 3. Full-forehead anatomical reconstruction lifts ML Kit's clipped brow-level top to hairline
+        //    both upright and on tilted heads while keeping chin locked
+        val rawPxFace = List(36) { i ->
+            val a = (2.0 * Math.PI * i) / 36.0
+            FaceClusteringEngine.Point2D(
+                x = 500f + (kotlin.math.sin(a) * 90.0).toFloat(),
+                y = 500f - (kotlin.math.cos(a) * 100.0).toFloat() // top = 400, chin = 600
+            )
+        }
+        val leftBrow = listOf(FaceClusteringEngine.Point2D(465f, 415f), FaceClusteringEngine.Point2D(485f, 412f))
+        val rightBrow = listOf(FaceClusteringEngine.Point2D(515f, 412f), FaceClusteringEngine.Point2D(535f, 415f))
+        val refinedUpright = FaceClusteringEngine.refineFaceContourWithFullForehead(rawPxFace, leftBrow, rightBrow)
+        assertEquals(36, refinedUpright.size)
+        assertTrue(
+            "Forehead crown (${refinedUpright[0].y}) must extend substantially higher than ML Kit brow-level top (${rawPxFace[0].y})",
+            refinedUpright[0].y < rawPxFace[0].y - 35f
+        )
+        assertEquals("Chin point must stay anchored", rawPxFace[18].y, refinedUpright[18].y, 6f)
+
+        // 4. Animal silhouette mask tracer follows non-convex cat/dog ears and fills interior holes!
+        val w = 80
+        val h = 80
+        val animalMask = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val dx = (x - 40f) / 22f
+                val dy = (y - 46f) / 20f
+                val inHead = dx * dx + dy * dy <= 1f
+                // Pointy left & right ears sticking above the head
+                val inLeftEar = y in 12..32 && x in (22 + (32 - y) / 4)..(32 - (32 - y) / 5)
+                val inRightEar = y in 12..32 && x in (48 + (32 - y) / 5)..(58 - (32 - y) / 4)
+                // Interior eye holes should be automatically sealed by hole filling
+                val isEyeHole = (y in 40..44 && x in 32..36) || (y in 40..44 && x in 44..48)
+                animalMask[y * w + x] = if ((inHead || inLeftEar || inRightEar) && !isEyeHole) 0.95f else 0.05f
+            }
+        }
+        val tracedAnimal = FaceClusteringEngine.traceMaskOuterContour(
+            mask = animalMask,
+            width = w,
+            height = h,
+            threshold = 0.48f,
+            seedX = 40,
+            seedY = 46,
+            targetVertexCount = 56
+        )
+        assertEquals(56, tracedAnimal.size)
+        val minY = tracedAnimal.minOf { it.y }
+        val maxY = tracedAnimal.maxOf { it.y }
+        assertTrue("Animal silhouette must trace up to ear tips (minY=$minY)", minY <= 18f)
+        assertTrue("Animal silhouette must trace down to bottom of chin/body (maxY=$maxY)", maxY >= 62f)
+        // Verify top-center dip between the two ears is preserved (non-convex animal outline!)
+        val topCenterY = tracedAnimal.filter { it.x in 37f..43f && it.y < 40f }.minOfOrNull { it.y } ?: 0f
+        assertTrue("Non-convex dip between ears ($topCenterY) must sit lower than ear tips ($minY)", topCenterY > minY + 5f)
+
+        // 5. Offline fallback subject contour extractor segments a distinct colored animal against background
+        fun pack(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+        val px = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val dx = (x - 40f) / 18f
+            val dy = (y - 42f) / 20f
+            if (dx * dx + dy * dy <= 1f) pack(195, 130, 72) else pack(42, 128, 60) // brown dog on green grass
+        }
+        val fallbackAnimal = FaceClusteringEngine.extractFallbackSubjectContour(
+            pixels = px, width = w, height = h,
+            innerLeft = 18, innerTop = 18, innerRight = 62, innerBottom = 64,
+            targetVertexCount = 48
+        )
+        assertEquals(48, fallbackAnimal.size)
+
+        // 6. Close-up pet filling 90% of photo MUST NOT be hidden as a full-frame manual tag!
+        val closeUpPet = com.luminagallery.drive.ui.screens.viewer.OverlayFaceItem(
+            faceId = "photo1_pet0",
+            personId = "pet_1",
+            displayName = "Luna",
+            isNamed = true,
+            isPet = true,
+            entityKind = "DOG",
+            cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.04f, 0.05f, 0.96f, 0.94f)
+        )
+        assertFalse("Close-up pet must NOT be hidden as a full-frame manual tag", closeUpPet.isFullFrameManualTag)
+        val legacyManualTag = closeUpPet.copy(
+            faceId = "photo1_manual_abc",
+            isPet = false,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)
+        )
+        assertTrue("Legacy manual whole-photo tag stays a bottom chip", legacyManualTag.isFullFrameManualTag)
     }
 }

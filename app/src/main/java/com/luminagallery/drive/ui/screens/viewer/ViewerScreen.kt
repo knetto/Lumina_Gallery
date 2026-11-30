@@ -489,26 +489,50 @@ fun ViewerScreen(
     var overlayFaceContours by remember(currentItem.id) {
         mutableStateOf<Map<String, List<FaceClusteringEngine.Point2D>>>(emptyMap())
     }
+    var previewLockedContour by remember(currentItem.id) {
+        mutableStateOf<List<FaceClusteringEngine.Point2D>?>(null)
+    }
     val overlayContourKey = remember(overlayFaceItems) {
         overlayFaceItems
-            .filter { !it.isPet && !it.isFullFrameManualTag }
+            .filterNot { it.isFullFrameManualTag }
             .joinToString(";") { f ->
-                "${f.faceId}:${(f.normalizedBox.left * 100f).toInt()},${(f.normalizedBox.top * 100f).toInt()},${(f.normalizedBox.right * 100f).toInt()},${(f.normalizedBox.bottom * 100f).toInt()}"
+                "${f.faceId}:${if (f.isPet) "P" else "H"}:${(f.normalizedBox.left * 100f).toInt()},${(f.normalizedBox.top * 100f).toInt()},${(f.normalizedBox.right * 100f).toInt()},${(f.normalizedBox.bottom * 100f).toInt()}"
             }
     }
     LaunchedEffect(showFaceOverlay, currentItem.id, overlayContourKey) {
         if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
-        val humanBoxes = overlayFaceItems
-            .filter { !it.isPet && !it.isFullFrameManualTag }
-            .associate { it.faceId to it.normalizedBox }
-        if (humanBoxes.isEmpty()) {
+        val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
+        if (localized.isEmpty()) {
             overlayFaceContours = emptyMap()
             return@LaunchedEffect
         }
+        val boxes = localized.associate { it.faceId to it.normalizedBox }
+        val petIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
         overlayFaceContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
             item = currentItem,
-            faceBoxesById = humanBoxes
+            faceBoxesById = boxes,
+            petFaceIds = petIds
         )
+    }
+    LaunchedEffect(showFaceOverlay, currentItem.id, activeTargetedFaceScan?.box, activeTargetedFaceScan?.existingFaceId, activeTargetedFaceScan?.entityKind) {
+        val scan = activeTargetedFaceScan
+        if (!showFaceOverlay || scan == null || currentItem.isVideo || currentItem.isRaw) {
+            previewLockedContour = null
+            return@LaunchedEffect
+        }
+        val existingContour = scan.existingFaceId?.let { overlayFaceContours[it] }
+        if (existingContour != null && existingContour.size >= 12) {
+            previewLockedContour = existingContour
+            return@LaunchedEffect
+        }
+        val previewKey = scan.existingFaceId ?: "__preview_target__"
+        val isPetPreview = scan.entityKind != com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_HUMAN
+        val extracted = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
+            item = currentItem,
+            faceBoxesById = mapOf(previewKey to scan.box),
+            petFaceIds = if (isPetPreview) setOf(previewKey) else emptySet()
+        )
+        previewLockedContour = extracted[previewKey]
     }
 
     LaunchedEffect(showFaceOverlay, currentItem.id) {
@@ -832,6 +856,10 @@ fun ViewerScreen(
                     scanningFaceId = scanningOverlayFaceId,
                     scanningTapNorm = scanningOverlayTapNorm,
                     previewLockedBox = activeTargetedFaceScan?.box,
+                    previewLockedContour = previewLockedContour,
+                    previewLockedIsPet = activeTargetedFaceScan?.let {
+                        it.entityKind != com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_HUMAN
+                    } == true,
                     activePersonIds = viewModel.activePersonIds,
                     activeFaceId = activeTargetedFaceScan?.existingFaceId,
                     faceContoursByFaceId = overlayFaceContours,

@@ -952,13 +952,15 @@ object FaceClusteringEngine {
             (metrics.midToneFraction <= 0.28f || hasArtOrMonochromeLabel)
         if (flatVectorCartoon) return true
 
-        // 4. Corroborated sketch / monochrome art when ML Kit already flagged Art/Monochrome/Paper/Wall
+        // 4. Corroborated sketch / monochrome art when ML Kit already flagged genuine art/paper/monochrome
+        //    (still requires genuinely quantized tonal bins <= 8 so continuous-tone indoor portraits pass!)
         val corroboratedSketch = hasArtOrMonochromeLabel &&
             !hasStrongLivingHumanLabel &&
-            metrics.dynamicRange >= 75f &&
-            metrics.midToneFraction <= 0.28f &&
-            metrics.extremeToneFraction >= 0.62f &&
-            (metrics.flatRegionFraction >= 0.48f || metrics.hardEdgeFraction >= 0.08f)
+            metrics.dynamicRange >= 80f &&
+            metrics.midToneFraction <= 0.22f &&
+            metrics.extremeToneFraction >= 0.68f &&
+            metrics.activeToneBins <= 8 &&
+            (metrics.flatRegionFraction >= 0.50f || metrics.hardEdgeFraction >= 0.09f)
         return corroboratedSketch
     }
 
@@ -975,19 +977,19 @@ object FaceClusteringEngine {
         qualityScore: Float
     ): Boolean {
         if (bboxWidth < 0.044f || bboxHeight < 0.040f) return true
-        if (sharpness48 > 0f && sharpness48 < 8.5f && (edgeAcuity48 <= 0f || edgeAcuity48 < 38f)) {
+        if (sharpness48 > 0f && sharpness48 < 5.8f && (edgeAcuity48 <= 0f || edgeAcuity48 < 34f)) {
             return true
         }
         if ((bboxWidth < 0.055f || bboxHeight < 0.050f) &&
-            sharpness48 > 0f && sharpness48 < 11.5f &&
-            (edgeAcuity48 <= 0f || edgeAcuity48 < 40f)
+            sharpness48 > 0f && sharpness48 < 9.0f &&
+            (edgeAcuity48 <= 0f || edgeAcuity48 < 34f)
         ) {
             return true
         }
-        if (contrast48 > 0f && contrast48 < 16f && sharpness48 > 0f && sharpness48 < 12f) {
+        if (contrast48 > 0f && contrast48 < 14f && sharpness48 > 0f && sharpness48 < 10f) {
             return true
         }
-        if (qualityScore < 0.34f && sharpness48 > 0f && sharpness48 < 11.0f) {
+        if (qualityScore < 0.30f && sharpness48 > 0f && sharpness48 < 8.5f) {
             return true
         }
         return false
@@ -997,9 +999,10 @@ object FaceClusteringEngine {
      * Rejects very low-resolution, blurry, out-of-focus, or barely noticeable background smudges
      * before they can ever pollute People or tag random background ghosts.
      *
-     * Clear, well-defined faces in portraits and genuine group photos pass cleanly; unreadable
-     * blurred, tiny, or washed-out low-res background faces are dropped automatically (while still
-     * remaining addable manually via Viewer `+ Add` / tap-to-scan).
+     * Calibrated for the scale-invariant `<= 48×48` inner-face quality grid so normal indoor,
+     * backlit, sunset, and group portraits pass identically at both `1280px` scan and `2560px`
+     * Rescan, while unreadable blurred or tiny background faces drop automatically (and remain
+     * manually addable via Viewer `+ Add` / tap-to-scan).
      */
     fun isFaceTooBlurryOrLowRes(
         faceWidthPx: Float,
@@ -1016,45 +1019,51 @@ object FaceClusteringEngine {
         val maxImageDim = if (imageHeightPx > 0f) max(imageWidthPx, imageHeightPx) else imageWidthPx
         val relMaxDim = if (maxImageDim > 0f) ((faceWidthPx + faceHeightPx) * 0.5f) / maxImageDim else relWidth
 
-        // 1. Out-of-focus bokeh / blurred face at any size
-        val minSharpFloor = if (relWidth >= 0.20f) 7.5f else 9.5f
+        // 1. Completely out-of-focus bokeh / unreadable blur smudge at any size
+        val minSharpFloor = if (relWidth >= 0.16f) 4.8f else 6.0f
         if (sharpnessScore > 0f && sharpnessScore < minSharpFloor) return true
 
-        // 2. Soft-focus eye/feature blur check via Sobel p90 edge acuity (exempt giant close-ups >= 20% width)
-        if (relWidth < 0.20f && edgeAcuityScore > 0f && edgeAcuityScore < 22f) {
-            return true
-        }
-
-        // 3. Washed-out, shadowed, or barely visible ghost face with minimal tonal contrast
-        //    (exempt large foreground close-ups >= 20% width under dim/neon club lighting!)
-        if (relWidth < 0.20f && contrastScore > 0f && contrastScore < 16f &&
-            (relWidth < 0.10f || sharpnessScore < 14f)
+        // 2. Soft-focus edge-free blur smudge (only when both edge acuity and Laplacian are very weak;
+        //    exempt large foreground close-ups >= 18% width)
+        if (relWidth < 0.18f &&
+            edgeAcuityScore > 0f && edgeAcuityScore < 16f &&
+            (sharpnessScore <= 0f || sharpnessScore < 8.5f)
         ) {
             return true
         }
 
-        // 4. Small / background face MUST be genuinely clear & crisp (calibrated so crisp 50px+
-        //    full-body portraits on 768px thumbnails pass while soft background heads drop)
-        val smallPixelFloor = 48f
-        val smallRelFloor = if (isGroupPhoto) 0.054f else 0.058f
-        val smallMaxDimFloor = if (isGroupPhoto) 0.046f else 0.050f
+        // 3. Washed-out, shadowed, or barely visible ghost face with minimal tonal contrast
+        //    (exempt large foreground close-ups >= 18% width under dim/neon club lighting!)
+        if (relWidth < 0.18f && contrastScore > 0f && contrastScore < 13.5f &&
+            (relWidth < 0.085f || sharpnessScore < 11f)
+        ) {
+            return true
+        }
+
+        // 4. Small / distant background face MUST be genuinely clear & crisp (clear foreground &
+        //    mid-ground group subjects >= 5.0–5.4% width pass without hitting this stricter tier)
+        val smallPixelFloor = 44f
+        val smallRelFloor = if (isGroupPhoto) 0.050f else 0.054f
+        val smallMaxDimFloor = if (isGroupPhoto) 0.042f else 0.046f
         val isSmallFace = minSidePx < smallPixelFloor ||
             (relWidth > 0f && relWidth < smallRelFloor) ||
             (imageHeightPx > 0f && relMaxDim < smallMaxDimFloor)
         if (isSmallFace) {
-            if (sharpnessScore > 0f && sharpnessScore < 15.0f) return true
-            if (contrastScore > 0f && contrastScore < 20f) return true
-            if (edgeAcuityScore > 0f && edgeAcuityScore < 32f) return true
+            if (sharpnessScore > 0f && sharpnessScore < 11.0f) return true
+            if (contrastScore > 0f && contrastScore < 18f) return true
+            if (edgeAcuityScore > 0f && edgeAcuityScore < 25f && (sharpnessScore <= 0f || sharpnessScore < 13.5f)) {
+                return true
+            }
         }
 
-        // 5. Very small distant face requires razor-sharp focus & strong contrast to survive
-        val isVerySmallFace = (relWidth in 0.001f..0.046f) ||
-            (imageHeightPx > 0f && relMaxDim < 0.040f) ||
-            minSidePx < 42f
+        // 5. Very small distant face requires genuinely crisp focus & strong contrast to survive
+        val isVerySmallFace = (relWidth in 0.001f..0.044f) ||
+            (imageHeightPx > 0f && relMaxDim < 0.038f) ||
+            minSidePx < 38f
         if (isVerySmallFace && (
-                (sharpnessScore > 0f && sharpnessScore < 18.5f) ||
-                    (contrastScore > 0f && contrastScore < 24f) ||
-                    (edgeAcuityScore > 0f && edgeAcuityScore < 36f)
+                (sharpnessScore > 0f && sharpnessScore < 14.5f) ||
+                    (contrastScore > 0f && contrastScore < 20f) ||
+                    (edgeAcuityScore > 0f && edgeAcuityScore < 28f)
                 )
         ) {
             return true
@@ -1081,24 +1090,24 @@ object FaceClusteringEngine {
             val relW = f.box.width
             val relH = f.box.height
             val dwarfedByForeground = maxRelWidth >= 0.085f &&
-                relW < maxRelWidth * 0.42f &&
-                relW < 0.074f
-            val bokehBlurredBackground = maxForegroundSharpness >= 16f &&
-                relW < maxRelWidth * 0.70f &&
-                relW < 0.092f &&
+                relW < maxRelWidth * 0.36f &&
+                relW < 0.062f
+            val bokehBlurredBackground = maxForegroundSharpness >= 18f &&
+                relW < maxRelWidth * 0.65f &&
+                relW < 0.085f &&
                 f.sharpnessScore > 0f &&
-                f.sharpnessScore < maxForegroundSharpness * 0.48f
+                f.sharpnessScore < maxForegroundSharpness * 0.42f
             val nearOuterBorder = f.box.centerX < 0.08f || f.box.centerX > 0.92f ||
                 f.box.centerY < 0.08f || f.box.centerY > 0.92f
             // Super-small stray faces in non-group scenes never spawn brand-new unnamed clusters;
             // preserve clear full-body solo subjects (>= 4.5% width & height).
             val isSuperSmallStray = relW < 0.044f || relH < 0.044f
             val tinyStrayInNonGroup = if (faces.size == 1) {
-                isSuperSmallStray || (relW < 0.052f && ((f.sharpnessScore > 0f && f.sharpnessScore < 12.5f) || nearOuterBorder))
+                isSuperSmallStray || (relW < 0.052f && ((f.sharpnessScore > 0f && f.sharpnessScore < 11.5f) || nearOuterBorder))
             } else {
                 faces.size <= 2 && (
                     isSuperSmallStray ||
-                        (relW < 0.056f && ((f.sharpnessScore > 0f && f.sharpnessScore < 19f) || nearOuterBorder))
+                        (relW < 0.054f && ((f.sharpnessScore > 0f && f.sharpnessScore < 16f) || nearOuterBorder))
                     )
             }
 
@@ -1567,12 +1576,15 @@ object FaceClusteringEngine {
         existingPhotoFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
     ): Boolean {
         if (!candidateBox.isValidBox) return false
-        val padX = (candidateBox.width * 0.22f).coerceIn(0.012f, 0.035f)
-        val padY = (candidateBox.height * 0.22f).coerceIn(0.012f, 0.035f)
+        val padX = (candidateBox.width * 0.30f).coerceIn(0.018f, 0.045f)
+        // ML Kit & BlazeFace boxes wrap eyebrows-to-chin, while users naturally tap anywhere on
+        // a person's head (forehead, hairline, or bald crown extending ~55% face height above top).
+        val padTop = (candidateBox.height * 0.58f).coerceIn(0.025f, 0.068f)
+        val padBottom = (candidateBox.height * 0.28f).coerceIn(0.016f, 0.040f)
         val hitsTap = tapNormX >= (candidateBox.left - padX) &&
             tapNormX <= (candidateBox.right + padX) &&
-            tapNormY >= (candidateBox.top - padY) &&
-            tapNormY <= (candidateBox.bottom + padY)
+            tapNormY >= (candidateBox.top - padTop) &&
+            tapNormY <= (candidateBox.bottom + padBottom)
         if (!hitsTap) return false
 
         val overlapsAlreadyDetected = existingPhotoFaceBoxes.any { existing ->
@@ -1607,11 +1619,521 @@ object FaceClusteringEngine {
         if (!contourBox.isValidBox) return false
         val wRatio = contourBox.width / targetBox.width.coerceAtLeast(1e-4f)
         val hRatio = contourBox.height / targetBox.height.coerceAtLeast(1e-4f)
-        if (wRatio !in 0.42f..1.85f || hRatio !in 0.42f..1.85f) return false
+        if (wRatio !in 0.34f..2.20f || hRatio !in 0.34f..2.20f) return false
         val iou = PersonMemoryEngine.computeIoU(contourBox, targetBox)
-        if (iou >= 0.24f) return true
+        if (iou >= 0.18f) return true
         return PersonMemoryEngine.containsPoint(targetBox, contourBox.centerX, contourBox.centerY) &&
             PersonMemoryEngine.containsPoint(contourBox, targetBox.centerX, targetBox.centerY)
+    }
+
+    /**
+     * Refines a raw ML Kit `FaceContour.FACE` oval (in isotropic pixel coordinates!) so the mask:
+     *  1. Anatomically extends the forehead up to the natural hairline along the face's exact
+     *     head-up vector (`chin -> eyebrowCenter`, working at ANY tilt/roll angle!), fixing ML Kit's
+     *     notorious eyebrow-level forehead clipping.
+     *  2. Gently expands the perimeter (~2.8%) to hug the true outer cheek & jawline contour instead
+     *     of pinching slightly inside the face.
+     *  3. Applies a light circular smoothing pass for a silky, corner-free silhouette.
+     */
+    fun refineFaceContourWithFullForehead(
+        faceContourPx: List<Point2D>,
+        leftBrowTopPx: List<Point2D> = emptyList(),
+        rightBrowTopPx: List<Point2D> = emptyList()
+    ): List<Point2D> {
+        val n = faceContourPx.size
+        if (n < 12) return faceContourPx
+
+        val rawTop = faceContourPx[0]
+        val chin = faceContourPx[n / 2]
+
+        var cx = 0f
+        var cy = 0f
+        for (p in faceContourPx) {
+            cx += p.x
+            cy += p.y
+        }
+        cx /= n.toFloat()
+        cy /= n.toFloat()
+
+        // Compute true eyebrow-line midpoint from ML Kit brow contours (or upper-temple chord fallback)
+        val browCenter = if (leftBrowTopPx.isNotEmpty() || rightBrowTopPx.isNotEmpty()) {
+            var bx = 0f
+            var by = 0f
+            val cnt = leftBrowTopPx.size + rightBrowTopPx.size
+            for (p in leftBrowTopPx) { bx += p.x; by += p.y }
+            for (p in rightBrowTopPx) { bx += p.x; by += p.y }
+            Point2D(bx / cnt.toFloat(), by / cnt.toFloat())
+        } else {
+            val idx = (n * 0.12f).roundToInt().coerceIn(1, n / 4)
+            val rightTemple = faceContourPx[idx]
+            val leftTemple = faceContourPx[n - idx]
+            val chordX = (rightTemple.x + leftTemple.x) * 0.5f
+            val chordY = (rightTemple.y + leftTemple.y) * 0.5f
+            Point2D(
+                x = chordX * 0.65f + rawTop.x * 0.35f,
+                y = chordY * 0.65f + rawTop.y * 0.35f
+            )
+        }
+
+        // Exact anatomical head-up axis (chin -> browCenter) so tilted / lying-down heads lift cleanly!
+        var ux = browCenter.x - chin.x
+        var uy = browCenter.y - chin.y
+        var axisLen = hypot(ux.toDouble(), uy.toDouble()).toFloat()
+        if (axisLen < 4f) {
+            ux = rawTop.x - chin.x
+            uy = rawTop.y - chin.y
+            axisLen = hypot(ux.toDouble(), uy.toDouble()).toFloat()
+        }
+        if (axisLen < 4f) return faceContourPx
+        ux /= axisLen
+        uy /= axisLen
+        val rx = -uy
+        val ry = ux
+
+        val browToChin = (browCenter.x - chin.x) * ux + (browCenter.y - chin.y) * uy
+        if (browToChin < 4f) return faceContourPx
+        val currentTopAboveBrow = (rawTop.x - browCenter.x) * ux + (rawTop.y - browCenter.y) * uy
+        // Rule-of-thirds facial proportions: natural hairline sits ~0.42× (chin-to-brow) above eyebrows
+        val targetForeheadAboveBrow = browToChin * 0.42f
+        val neededLift = (targetForeheadAboveBrow - currentTopAboveBrow).coerceIn(0f, browToChin * 0.38f)
+
+        val arcHalf = (n * 0.22f).roundToInt().coerceIn(4, n / 3)
+        val lifted = ArrayList<Point2D>(n)
+        for (i in 0 until n) {
+            val p = faceContourPx[i]
+            // Subtle 2.8% radial outward fit so the mask wraps the outer cheek & jaw edge cleanly
+            var px = cx + (p.x - cx) * 1.028f
+            var py = cy + (p.y - cy) * 1.028f
+
+            val distFromTop = min(i, n - i)
+            if (distFromTop < arcHalf && neededLift > 0.5f) {
+                val t = distFromTop.toFloat() / arcHalf.toFloat()
+                val raisedCos = 0.5f * (1f + kotlin.math.cos(Math.PI * t).toFloat())
+                val liftWeight = Math.pow(raisedCos.toDouble(), 1.15).toFloat()
+                px += ux * (neededLift * liftWeight)
+                py += uy * (neededLift * liftWeight)
+
+                // Gently fill out upper forehead temples so the lifted forehead forms a full natural dome
+                if (distFromTop > 0) {
+                    val sideProj = (p.x - browCenter.x) * rx + (p.y - browCenter.y) * ry
+                    val sideSign = if (sideProj >= 0f) 1f else -1f
+                    val templeSpread = kotlin.math.sin(Math.PI * t).toFloat() * neededLift * 0.16f
+                    px += rx * (sideSign * templeSpread)
+                    py += ry * (sideSign * templeSpread)
+                }
+            }
+            lifted.add(Point2D(px, py))
+        }
+
+        // Single gentle circular smoothing pass to eliminate vertex jitter while preserving jawline/chin
+        return List(n) { i ->
+            val prev = lifted[(i - 1 + n) % n]
+            val cur = lifted[i]
+            val next = lifted[(i + 1) % n]
+            Point2D(
+                x = prev.x * 0.14f + cur.x * 0.72f + next.x * 0.14f,
+                y = prev.y * 0.14f + cur.y * 0.72f + next.y * 0.14f
+            )
+        }
+    }
+
+    /**
+     * Traces a smooth closed outer silhouette polygon from a `[0..1]` foreground confidence mask
+     * (`width × height`) using morphological closing, nearest-seed connected-component selection,
+     * interior hole filling, Moore-Neighbor boundary tracing, arc-length resampling, and circular
+     * smoothing. Used for both ML Kit Subject Segmentation animal masks and offline fallback masks.
+     */
+    fun traceMaskOuterContour(
+        mask: FloatArray,
+        width: Int,
+        height: Int,
+        threshold: Float = 0.48f,
+        seedX: Int = width / 2,
+        seedY: Int = height / 2,
+        targetVertexCount: Int = 56
+    ): List<Point2D> {
+        val total = width * height
+        if (width < 12 || height < 12 || mask.size < total) return emptyList()
+
+        // 1. Binarize & apply 1-pixel morphological close (dilate -> erode) to seal fur/whisker pinholes
+        val rawBin = BooleanArray(total) { mask[it] >= threshold }
+        val dilated = BooleanArray(total)
+        for (y in 0 until height) {
+            val y0 = (y - 1).coerceAtLeast(0)
+            val y1 = (y + 1).coerceAtMost(height - 1)
+            for (x in 0 until width) {
+                val x0 = (x - 1).coerceAtLeast(0)
+                val x1 = (x + 1).coerceAtMost(width - 1)
+                var anyOn = false
+                outer@ for (ny in y0..y1) {
+                    val row = ny * width
+                    for (nx in x0..x1) {
+                        if (rawBin[row + nx]) {
+                            anyOn = true
+                            break@outer
+                        }
+                    }
+                }
+                dilated[y * width + x] = anyOn
+            }
+        }
+        val closed = BooleanArray(total)
+        for (y in 0 until height) {
+            val y0 = (y - 1).coerceAtLeast(0)
+            val y1 = (y + 1).coerceAtMost(height - 1)
+            for (x in 0 until width) {
+                val x0 = (x - 1).coerceAtLeast(0)
+                val x1 = (x + 1).coerceAtMost(width - 1)
+                var allOn = true
+                outer@ for (ny in y0..y1) {
+                    val row = ny * width
+                    for (nx in x0..x1) {
+                        if (!dilated[row + nx]) {
+                            allOn = false
+                            break@outer
+                        }
+                    }
+                }
+                closed[y * width + x] = allOn
+            }
+        }
+
+        // 2. Locate nearest foreground pixel to (seedX, seedY) so we lock onto THIS specific subject
+        val clampedSeedX = seedX.coerceIn(0, width - 1)
+        val clampedSeedY = seedY.coerceIn(0, height - 1)
+        var bestSeedIdx = -1
+        var bestSeedDistSq = Int.MAX_VALUE
+        val maxSeedDist = (max(width, height) * 0.40f).toInt().coerceAtLeast(6)
+        val maxSeedDistSq = maxSeedDist * maxSeedDist
+        if (closed[clampedSeedY * width + clampedSeedX]) {
+            bestSeedIdx = clampedSeedY * width + clampedSeedX
+        } else {
+            for (y in 0 until height) {
+                val dy = y - clampedSeedY
+                val dy2 = dy * dy
+                if (dy2 > maxSeedDistSq) continue
+                val row = y * width
+                for (x in 0 until width) {
+                    if (!closed[row + x]) continue
+                    val dx = x - clampedSeedX
+                    val d2 = dx * dx + dy2
+                    if (d2 < bestSeedDistSq && d2 <= maxSeedDistSq) {
+                        bestSeedDistSq = d2
+                        bestSeedIdx = row + x
+                    }
+                }
+            }
+        }
+        if (bestSeedIdx < 0) return emptyList()
+
+        // 3. Connected-component flood fill (4-connected) from bestSeedIdx
+        val comp = BooleanArray(total)
+        val queue = IntArray(total)
+        var qHead = 0
+        var qTail = 0
+        comp[bestSeedIdx] = true
+        queue[qTail++] = bestSeedIdx
+        var compCount = 0
+        while (qHead < qTail) {
+            val idx = queue[qHead++]
+            compCount++
+            val cx = idx % width
+            val cy = idx / width
+            if (cx > 0 && closed[idx - 1] && !comp[idx - 1]) { comp[idx - 1] = true; queue[qTail++] = idx - 1 }
+            if (cx + 1 < width && closed[idx + 1] && !comp[idx + 1]) { comp[idx + 1] = true; queue[qTail++] = idx + 1 }
+            if (cy > 0 && closed[idx - width] && !comp[idx - width]) { comp[idx - width] = true; queue[qTail++] = idx - width }
+            if (cy + 1 < height && closed[idx + width] && !comp[idx + width]) { comp[idx + width] = true; queue[qTail++] = idx + width }
+        }
+        if (compCount < 24 || compCount > (total * 0.96f).toInt()) return emptyList()
+
+        // 4. Fill interior holes via exterior BFS on a 1px padded grid so we trace one clean outer silhouette
+        val pw = width + 2
+        val ph = height + 2
+        val extBg = BooleanArray(pw * ph)
+        val extQ = IntArray(pw * ph)
+        var eHead = 0
+        var eTail = 0
+        extBg[0] = true
+        extQ[eTail++] = 0
+        while (eHead < eTail) {
+            val pIdx = extQ[eHead++]
+            val px = pIdx % pw
+            val py = pIdx / pw
+            fun tryPush(nx: Int, ny: Int) {
+                if (nx < 0 || ny < 0 || nx >= pw || ny >= ph) return
+                val nIdx = ny * pw + nx
+                if (extBg[nIdx]) return
+                val inInner = nx in 1..width && ny in 1..height
+                if (inInner && comp[(ny - 1) * width + (nx - 1)]) return
+                extBg[nIdx] = true
+                extQ[eTail++] = nIdx
+            }
+            tryPush(px - 1, py)
+            tryPush(px + 1, py)
+            tryPush(px, py - 1)
+            tryPush(px, py + 1)
+        }
+        val filled = BooleanArray(total)
+        var startX = -1
+        var startY = -1
+        for (y in 0 until height) {
+            val innerRow = y * width
+            val padRow = (y + 1) * pw + 1
+            for (x in 0 until width) {
+                val isFg = !extBg[padRow + x]
+                filled[innerRow + x] = isFg
+                if (isFg && startX < 0) {
+                    startX = x
+                    startY = y
+                }
+            }
+        }
+        if (startX < 0) return emptyList()
+
+        // 5. Clockwise Moore-Neighbor outer boundary tracing (W, NW, N, NE, E, SE, S, SW)
+        val dX = intArrayOf(-1, -1, 0, 1, 1, 1, 0, -1)
+        val dY = intArrayOf(0, -1, -1, -1, 0, 1, 1, 1)
+        val boundary = ArrayList<Point2D>(256)
+        var curX = startX
+        var curY = startY
+        var backDir = 0 // West of top-most left-most foreground pixel is guaranteed background
+        var firstNextX = -1
+        var firstNextY = -1
+        val maxSteps = (total * 2).coerceAtMost(12_000)
+
+        boundary.add(Point2D(curX + 0.5f, curY + 0.5f))
+        var step = 0
+        while (step++ < maxSteps) {
+            var foundDir = -1
+            for (k in 1..8) {
+                val dir = (backDir + k) and 7
+                val nx = curX + dX[dir]
+                val ny = curY + dY[dir]
+                if (nx in 0 until width && ny in 0 until height && filled[ny * width + nx]) {
+                    foundDir = dir
+                    break
+                }
+            }
+            if (foundDir < 0) break
+            val nx = curX + dX[foundDir]
+            val ny = curY + dY[foundDir]
+            if (firstNextX < 0) {
+                firstNextX = nx
+                firstNextY = ny
+            } else if (curX == startX && curY == startY && nx == firstNextX && ny == firstNextY) {
+                break
+            }
+            curX = nx
+            curY = ny
+            backDir = if ((foundDir and 1) == 0) (foundDir + 6) and 7 else (foundDir + 5) and 7
+            if (curX == startX && curY == startY) {
+                // Continue one check for Jacob's criterion unless we arrived back via starting direction
+                if (backDir == 0) break
+            } else {
+                boundary.add(Point2D(curX + 0.5f, curY + 0.5f))
+            }
+        }
+        if (boundary.size < 12) return emptyList()
+
+        // 6. Uniform arc-length resampling to targetVertexCount
+        val outCount = targetVertexCount.coerceIn(20, 96)
+        val bSize = boundary.size
+        val cumLen = FloatArray(bSize + 1)
+        for (i in 0 until bSize) {
+            val a = boundary[i]
+            val b = boundary[(i + 1) % bSize]
+            cumLen[i + 1] = cumLen[i] + hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+        }
+        val totalLen = cumLen[bSize]
+        if (totalLen < 8f) return emptyList()
+
+        val resampled = ArrayList<Point2D>(outCount)
+        var segIdx = 0
+        for (k in 0 until outCount) {
+            val targetDist = (totalLen * k) / outCount.toFloat()
+            while (segIdx < bSize - 1 && cumLen[segIdx + 1] < targetDist) {
+                segIdx++
+            }
+            val segStart = cumLen[segIdx]
+            val segLen = (cumLen[segIdx + 1] - segStart).coerceAtLeast(1e-5f)
+            val frac = ((targetDist - segStart) / segLen).coerceIn(0f, 1f)
+            val p0 = boundary[segIdx]
+            val p1 = boundary[(segIdx + 1) % bSize]
+            resampled.add(Point2D(p0.x + (p1.x - p0.x) * frac, p0.y + (p1.y - p0.y) * frac))
+        }
+
+        // 7. Two gentle circular smoothing passes to remove pixel stair-stepping while keeping ears/body crisp
+        var pts: List<Point2D> = resampled
+        repeat(2) {
+            val m = pts.size
+            pts = List(m) { i ->
+                val prev = pts[(i - 1 + m) % m]
+                val cur = pts[i]
+                val next = pts[(i + 1) % m]
+                Point2D(
+                    x = prev.x * 0.18f + cur.x * 0.64f + next.x * 0.18f,
+                    y = prev.y * 0.18f + cur.y * 0.64f + next.y * 0.18f
+                )
+            }
+        }
+        return pts
+    }
+
+    /**
+     * 100% offline pure-Kotlin fallback subject silhouette extractor for animals / subjects when
+     * ML Kit Subject Segmentation isn't provisioned yet: models the outer background ring around
+     * `[innerLeft..innerRight, innerTop..innerBottom]` and traces the subject's organic contour.
+     */
+    fun extractFallbackSubjectContour(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        innerLeft: Int,
+        innerTop: Int,
+        innerRight: Int,
+        innerBottom: Int,
+        targetVertexCount: Int = 48
+    ): List<Point2D> {
+        val total = width * height
+        if (width < 24 || height < 24 || pixels.size < total) return emptyList()
+        val il = innerLeft.coerceIn(2, width - 6)
+        val it = innerTop.coerceIn(2, height - 6)
+        val ir = innerRight.coerceIn(il + 4, width - 2)
+        val ib = innerBottom.coerceIn(it + 4, height - 2)
+
+        // Quantize outer border ring into 4-bit RGB buckets (4096 bins) to capture multi-color backgrounds
+        val binCount = IntArray(4096)
+        val binR = IntArray(4096)
+        val binG = IntArray(4096)
+        val binB = IntArray(4096)
+        var borderSamples = 0
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                val inside = x in il until ir && y in it until ib
+                if (inside) continue
+                val p = pixels[row + x]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                val idx = ((r ushr 4) shl 8) or ((g ushr 4) shl 4) or (b ushr 4)
+                binCount[idx]++
+                binR[idx] += r
+                binG[idx] += g
+                binB[idx] += b
+                borderSamples++
+            }
+        }
+        if (borderSamples < 16) return emptyList()
+
+        // Pick top 8 dominant background color prototypes
+        val topBins = IntArray(8) { -1 }
+        val topVals = IntArray(8)
+        for (bIdx in 0 until 4096) {
+            val c = binCount[bIdx]
+            if (c <= 0) continue
+            var pos = -1
+            for (k in 0 until 8) {
+                if (c > topVals[k]) {
+                    pos = k
+                    break
+                }
+            }
+            if (pos >= 0) {
+                for (k in 7 downTo pos + 1) {
+                    topVals[k] = topVals[k - 1]
+                    topBins[k] = topBins[k - 1]
+                }
+                topVals[pos] = c
+                topBins[pos] = bIdx
+            }
+        }
+        var protoCount = 0
+        val protoR = FloatArray(8)
+        val protoG = FloatArray(8)
+        val protoB = FloatArray(8)
+        for (k in 0 until 8) {
+            val bIdx = topBins[k]
+            if (bIdx < 0 || topVals[k] <= 0) break
+            val c = topVals[k].toFloat()
+            protoR[protoCount] = binR[bIdx] / c
+            protoG[protoCount] = binG[bIdx] / c
+            protoB[protoCount] = binB[bIdx] / c
+            protoCount++
+        }
+        if (protoCount == 0) return emptyList()
+
+        val boxCx = (il + ir) * 0.5f
+        val boxCy = (it + ib) * 0.5f
+        val halfW = ((ir - il) * 0.5f).coerceAtLeast(4f)
+        val halfH = ((ib - it) * 0.5f).coerceAtLeast(4f)
+
+        var prob = FloatArray(total)
+        for (y in 0 until height) {
+            val row = y * width
+            val ny = (y - boxCy) / halfH
+            for (x in 0 until width) {
+                val nx = (x - boxCx) / halfW
+                val r2 = nx * nx + ny * ny
+                if (r2 > 2.25f) {
+                    prob[row + x] = 0f
+                    continue
+                }
+                val p = pixels[row + x]
+                val r = ((p ushr 16) and 0xFF).toFloat()
+                val g = ((p ushr 8) and 0xFF).toFloat()
+                val b = (p and 0xFF).toFloat()
+                var minDistSq = Float.MAX_VALUE
+                for (k in 0 until protoCount) {
+                    val dr = r - protoR[k]
+                    val dg = g - protoG[k]
+                    val db = b - protoB[k]
+                    val d2 = dr * dr + dg * dg + db * db
+                    if (d2 < minDistSq) minDistSq = d2
+                }
+                val colorFg = (kotlin.math.sqrt(minDistSq.toDouble()).toFloat() / 62f).coerceIn(0f, 1f)
+                val spatialPrior = when {
+                    r2 <= 0.36f -> 0.55f
+                    r2 <= 1.00f -> 0.55f - 0.35f * ((r2 - 0.36f) / 0.64f)
+                    else -> (0.20f - 0.45f * ((r2 - 1.00f) / 1.25f)).coerceAtLeast(0f)
+                }
+                prob[row + x] = (colorFg * 0.72f + spatialPrior * 0.58f).coerceIn(0f, 1f)
+            }
+        }
+
+        // Two passes of 3x3 box smoothing to suppress fur/grass/fabric texture noise
+        repeat(2) {
+            val next = FloatArray(total)
+            for (y in 0 until height) {
+                val y0 = (y - 1).coerceAtLeast(0)
+                val y1 = (y + 1).coerceAtMost(height - 1)
+                for (x in 0 until width) {
+                    val x0 = (x - 1).coerceAtLeast(0)
+                    val x1 = (x + 1).coerceAtMost(width - 1)
+                    var sum = 0f
+                    var cnt = 0
+                    for (ny in y0..y1) {
+                        val rOff = ny * width
+                        for (nx in x0..x1) {
+                            sum += prob[rOff + nx]
+                            cnt++
+                        }
+                    }
+                    next[y * width + x] = sum / cnt.toFloat()
+                }
+            }
+            prob = next
+        }
+
+        return traceMaskOuterContour(
+            mask = prob,
+            width = width,
+            height = height,
+            threshold = 0.52f,
+            seedX = boxCx.roundToInt(),
+            seedY = boxCy.roundToInt(),
+            targetVertexCount = targetVertexCount
+        )
     }
 
     fun encodeEmbedding(vector: FloatArray): ByteArray {
