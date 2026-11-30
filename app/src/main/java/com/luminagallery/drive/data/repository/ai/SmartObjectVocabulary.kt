@@ -120,6 +120,34 @@ object SmartObjectVocabulary {
         "sombrero", "cowboy hat", "sunhat", "beanie", "bonnet", "groom", "bride"
     )
 
+    // These labels describe the contents of the candidate crop. A face-shaped drawing can
+    // score highly on a face detector and can even be labeled "Eye", "Mouth" or "Smile".
+    private val PRINT_OR_CONFECTION_LABELS = setOf(
+        "flag", "flagpole", "banner", "poster", "sign", "street sign", "text", "font", "logo",
+        "newspaper", "book jacket", "food", "cake", "icing", "cookie", "chocolate",
+        "chocolate sauce", "candy", "confectionery", "dessert", "toy", "stuffed toy", "cartoon"
+    )
+    private val PORTRAIT_SUBJECT_LABELS = setOf(
+        "person", "people", "human", "selfie", "portrait", "man", "woman", "adult",
+        "baby", "infant", "newborn", "toddler", "child", "boy", "girl"
+    )
+
+    internal fun isPrintedObjectOrConfectionCrop(
+        cropMlKitLabels: List<Pair<String, Float>>,
+        cropImageNetLabels: List<Pair<String, Float>>
+    ): Boolean {
+        var objectMl = 0f
+        for ((label, score) in cropMlKitLabels) {
+            val lower = label.trim().lowercase(Locale.US)
+            if (lower in PORTRAIT_SUBJECT_LABELS && score >= 0.55f) return false
+            if (lower in PRINT_OR_CONFECTION_LABELS) objectMl = maxOf(objectMl, score)
+        }
+        val objectImageNet = cropImageNetLabels.maxOfOrNull { (label, score) ->
+            if (label.trim().lowercase(Locale.US) in PRINT_OR_CONFECTION_LABELS) score else 0f
+        } ?: 0f
+        return objectMl >= 0.72f || objectImageNet >= 0.65f || (objectMl >= 0.48f && objectImageNet >= 0.25f)
+    }
+
     /**
      * Background / cosplay / stylistic keywords that frequently bleed into a real human's face crop
      * when posing in front of printed banners/posters or wearing anime cosplay. Still veto weak or
@@ -151,6 +179,7 @@ object SmartObjectVocabulary {
         var maxHumanConfirm = 0f
         var maxInanimateNoHumanConf = 0f
         var inanimateNoHumanCount = 0
+        if (isPrintedObjectOrConfectionCrop(cropMlKitLabels, cropImageNetLabels)) return true
 
         for ((raw, conf) in cropImageNetLabels) {
             val lower = raw.trim().lowercase(Locale.US)
@@ -183,7 +212,7 @@ object SmartObjectVocabulary {
         var maxMlKitHumanConf = 0f
         for ((raw, conf) in cropMlKitLabels) {
             val lower = raw.trim().lowercase(Locale.US)
-            if (matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS) && conf >= 0.45f) {
+            if (lower !in HUMAN_FACE_CONFIRM_KEYWORDS && conf >= 0.45f && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
                 if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
                 } else {

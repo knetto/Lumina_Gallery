@@ -13,8 +13,21 @@ import kotlinx.coroutines.flow.Flow
 
 data class IndexedItemStampRow(
     val itemId: String,
-    val dateModifiedMs: Long
+    val dateModifiedMs: Long,
+    val isDriveItem: Boolean
 )
+
+data class ClusterFaceRow(
+    val faceId: String,
+    val itemId: String,
+    val personId: String,
+    val qualityScore: Float,
+    val photoEpochMs: Long,
+    val ageBand: String,
+    val embeddingSize: Int
+)
+
+data class FaceEmbeddingRow(val faceId: String, val embeddingBlob: ByteArray)
 
 /**
  * Lightweight face projection omitting the 768-byte `embeddingBlob` so People, PersonDetail,
@@ -96,6 +109,21 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM detected_faces WHERE personId = :personId AND isExcludedByUser = 0")
     suspend fun getFacesForPerson(personId: String): List<DetectedFaceEntity>
 
+    @Query("""
+        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize
+        FROM detected_faces WHERE personId IN (:personIds) AND isExcludedByUser = 0
+    """)
+    suspend fun getClusterFaceRows(personIds: List<String>): List<ClusterFaceRow>
+
+    @Query("SELECT faceId, embeddingBlob FROM detected_faces WHERE faceId IN (:faceIds) AND isExcludedByUser = 0")
+    suspend fun getFaceEmbeddings(faceIds: List<String>): List<FaceEmbeddingRow>
+
+    @Query("""
+        SELECT cropPath FROM detected_faces WHERE cropPath IN (:paths)
+        UNION SELECT coverCropPath FROM person_clusters WHERE coverCropPath IN (:paths)
+    """)
+    suspend fun getReferencedCropPaths(paths: List<String>): List<String>
+
     @Query("SELECT * FROM detected_faces WHERE itemId = :itemId AND isExcludedByUser = 0")
     fun observeFacesForPhoto(itemId: String): Flow<List<DetectedFaceEntity>>
 
@@ -136,7 +164,7 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM photo_smart_index")
     suspend fun getAllSmartIndex(): List<PhotoSmartIndexEntity>
 
-    @Query("SELECT itemId, dateModifiedMs FROM photo_smart_index")
+    @Query("SELECT itemId, dateModifiedMs, isDriveItem FROM photo_smart_index")
     suspend fun getIndexedItemStamps(): List<IndexedItemStampRow>
 
     @Query("SELECT * FROM photo_smart_index WHERE itemId = :itemId LIMIT 1")
@@ -144,6 +172,12 @@ interface SmartRecognitionDao {
 
     @Query("SELECT * FROM photo_smart_index WHERE itemId = :itemId LIMIT 1")
     suspend fun getSmartIndexForPhoto(itemId: String): PhotoSmartIndexEntity?
+
+    @Query("""UPDATE photo_smart_index SET faceCount = (
+        SELECT COUNT(*) FROM detected_faces f JOIN person_clusters p ON p.personId = f.personId
+        WHERE f.itemId = photo_smart_index.itemId AND f.isExcludedByUser = 0 AND p.entityKind = 'HUMAN'
+    ) WHERE itemId IN (:itemIds)""")
+    suspend fun refreshHumanFaceCounts(itemIds: List<String>)
 
     @Upsert
     suspend fun upsertSmartIndex(entries: List<PhotoSmartIndexEntity>)

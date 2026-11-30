@@ -328,6 +328,34 @@ class LocalMediaRepository(
 
     fun observeAllLocalMedia(): Flow<List<MediaItem>> = sharedAllLocalMedia
 
+    /** A limited permission or an unavailable provider cannot confirm a photo was deleted. */
+    internal fun readLocalIdsForIndexCleanup(): Set<String>? {
+        fun hasFullAccess(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO).all {
+                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+            }
+        } else hasMediaPermission()
+
+        if (!hasFullAccess()) return null
+        val collection = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(MediaStore.Files.FileColumns._ID)
+        val filter = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)"
+        val types = arrayOf(MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(), MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString())
+        val args = Bundle().apply {
+            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, filter)
+            putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, types)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+            }
+        }
+        return runCatching {
+            context.contentResolver.query(collection, projection, args, null)?.use { cursor ->
+                buildSet { while (cursor.moveToNext()) add("$LOCAL_ITEM_PREFIX${cursor.getLong(0)}") }
+            }
+        }.getOrNull()?.takeIf { it.isNotEmpty() && hasFullAccess() }
+    }
+
     fun observeLocalMediaById(): Flow<Map<String, MediaItem>> = sharedIndexedLocalMedia.map { it.byId }
 
     fun observeTrashedLocalMedia(): Flow<List<MediaItem>> = sharedTrashedLocalMedia

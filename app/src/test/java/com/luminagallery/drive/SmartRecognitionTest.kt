@@ -1,6 +1,17 @@
 package com.luminagallery.drive
 
+import androidx.work.ListenableWorker
+import com.luminagallery.drive.data.local.dao.ClusterFaceRow
+import com.luminagallery.drive.data.local.dao.IndexedItemStampRow
+import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
+import com.luminagallery.drive.data.remote.DriveConstants
+import com.luminagallery.drive.data.repository.DriveThumbnailFetcher
+import com.luminagallery.drive.data.repository.sync.SmartLibraryScanWorker
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager.ScanRunOutcome
+import okio.Buffer
+
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonMemoryEntity
 import com.luminagallery.drive.data.repository.ai.AnimalTaxonomy
@@ -26,6 +37,205 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 class SmartRecognitionTest {
+
+    @Test
+    fun referencePhotosPreferSeveralMomentsAndSkipDuplicatePhotosAndInvalidEmbeddings() {
+        fun face(id: String, quality: Float, time: Long, photo: String = id, bytes: Int = 768) =
+            ClusterFaceRow(id, photo, "person", quality, time, "STANDARD", bytes)
+        val burst = (1..8).map { face("burst$it", 1f - it * 0.01f, 60_000L + it * 500L) }
+        val others = listOf(
+            face("otherDay", 0.8f, 86_400_000), face("anotherCrop", 0.7f, 86_400_000, "otherDay"),
+            face("later", 0.7f, 172_800_000), face("manual", 1f, 300_000_000, bytes = 0),
+            face("bad", 1f, 300_000_000, bytes = 4)
+        )
+        val selected = SmartRecognitionManager.selectReferenceFaces(burst + others, 768)
+        assertEquals(listOf("burst1", "otherDay", "later", "burst2", "burst3"), selected)
+        assertEquals(selected, SmartRecognitionManager.selectReferenceFaces((burst + others).reversed(), 768))
+        assertEquals(listOf("undated"), SmartRecognitionManager.selectReferenceFaces(listOf(face("undated", 0.8f, 0)), 768))
+    }
+
+    @Test
+    fun oneLookalikeReferenceCannotJoinTwoEstablishedGroups() {
+        val a = floatArrayOf(1f, 0f)
+        val b = floatArrayOf(0f, 1f)
+        fun group(id: String, refs: List<FloatArray>) = FaceClusteringEngine.ClusterCandidate(
+            id, a, sampleCount = 3, exemplarEmbeddings = refs
+        )
+        val mixed = group("A", listOf(a, b))
+        val other = group("B", listOf(a, a))
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(mixed, other)).isEmpty())
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(other, mixed)).isEmpty())
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(mixed, group("B", listOf(b, a)))).size)
+    }
+
+    @Test
+    fun babyMergePromptsRequireFacialEvidenceAndPlausibleDatesEvenWithSharedParents() {
+        val day = 86_400_000L
+        val first = FaceClusteringEngine.ClusterCandidate(
+            "babyA", floatArrayOf(1f, 0f), 3, ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            companionAdultCounts = mapOf("parent" to 3), minPhotoEpochMs = day, maxPhotoEpochMs = day * 3
+        )
+        val other = first.copy(personId = "babyB", centroid = floatArrayOf(0.55f, 0.835f))
+        assertTrue(FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(first, other)).isEmpty())
+        val similar = other.copy(centroid = floatArrayOf(0.8f, 0.6f))
+        assertEquals(1, FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(first, similar)).size)
+        val yearsLater = similar.copy(minPhotoEpochMs = day * 1300, maxPhotoEpochMs = day * 1302)
+        assertTrue(FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(first, yearsLater)).isEmpty())
+    }
+
+    @Test
+    fun deepRescanKeepsRejectedBoxesAndUserAssignmentsAndCanStillFindOtherFaces() {
+        val owner = PersonClusterEntity("child", centroidBlob = byteArrayOf(), updatedAtEpochMs = 1, memoryId = "mem")
+        val pet = owner.copy(personId = "cat", memoryId = null, entityKind = PersonClusterEntity.KIND_PET_CAT)
+        val confirmed = DetectedFaceEntity("p_f1", "p", "child", byteArrayOf(1), 0.1f, 0.1f, 0.24f, 0.27f,
+            0.8f, "child.jpg", detectedAtEpochMs = 1)
+        val anchor = SavedPersonAnchorEntity("a", "mem", "p", 0.10f, 0.1f, 0.24f, 0.27f, "reassigned",
+            isUserAssigned = true, updatedAtEpochMs = 1)
+        val rejected = confirmed.copy(faceId = "p_f0", personId = null, bboxLeft = 0.6f, bboxRight = 0.76f, isExcludedByUser = true)
+        val tap = confirmed.copy(faceId = "p_tap_cat", personId = "cat", bboxTop = 0.70f, bboxBottom = 0.95f)
+        val photoTag = confirmed.copy(faceId = "p_manual_old", embeddingBlob = byteArrayOf(), bboxLeft = 0.05f,
+            bboxTop = 0.05f, bboxRight = 0.95f, bboxBottom = 0.95f, personId = "other")
+        val auto = confirmed.copy(faceId = "p_f2", personId = "guest", bboxLeft = 0.4f, bboxRight = 0.53f)
+        val plan = SmartRecognitionManager.planDeepRescan(listOf(confirmed, rejected, tap, photoTag, auto), listOf(anchor), listOf(owner, pet))
+        assertEquals(listOf(auto), plan.replaceable)
+        assertEquals(setOf("child", "cat", "other"), plan.personIds)
+        assertEquals(3, plan.activeCount)
+        assertEquals(2, plan.activeHumanCount)
+        assertEquals(1, plan.activeHumanBoxes.size)
+        assertTrue(plan.humanBoxes.any { PersonMemoryEngine.isSameFaceLocation(PersonMemoryEngine.FaceBox(.61f, .10f, .77f, .28f), it) })
+        assertTrue(plan.humanBoxes.none { PersonMemoryEngine.isSameFaceLocation(PersonMemoryEngine.FaceBox(.40f, .10f, .53f, .27f), it) })
+        assertTrue(plan.petBoxes.any { PersonMemoryEngine.isSameFaceLocation(PersonMemoryEngine.FaceBox(.1f, .70f, .24f, .95f), it) })
+    }
+
+    @Test
+    fun stagedRescanPortraitsNeverOverwriteTheOriginalForLongDriveIds() {
+        val prefix = "A".repeat(90)
+        val original = FaceEmbeddingEngine.avatarFileName("${prefix}_f0_v2")
+        val staged = FaceEmbeddingEngine.avatarFileName("${prefix}_f0_r123_v2")
+        assertTrue(staged != original && staged.endsWith("_v2.jpg"))
+        assertEquals("local_42_f0_v2.jpg", FaceEmbeddingEngine.avatarFileName("local_42_f0_v2"))
+    }
+
+    @Test
+    fun fullScanRetriesIncompleteWorkAndKeepsUserPauseTerminal() {
+        assertEquals(ListenableWorker.Result.retry(), SmartLibraryScanWorker.resultForFullScan(ScanRunOutcome.PARTIAL_BATCH, 0))
+        assertEquals(ListenableWorker.Result.failure(), SmartLibraryScanWorker.resultForFullScan(ScanRunOutcome.PARTIAL_BATCH, 4))
+        for (outcome in listOf(ScanRunOutcome.WAITING_FOR_WIFI, ScanRunOutcome.MODEL_DOWNLOADING, ScanRunOutcome.ALREADY_BUSY)) {
+            assertEquals(ListenableWorker.Result.retry(), SmartLibraryScanWorker.resultForFullScan(outcome, 10))
+        }
+        for (outcome in listOf(ScanRunOutcome.PAUSED_BY_USER, ScanRunOutcome.COMPLETED_ALL)) {
+            assertEquals(ListenableWorker.Result.success(), SmartLibraryScanWorker.resultForFullScan(outcome, 0))
+        }
+    }
+
+    @Test
+    fun cappedScansKeepMovingPastUnreadableItemsAndCanRetryThem() {
+        val queue = listOf("bad1", "bad2", "photo", "video")
+        val deferred = setOf("bad1", "bad2")
+        assertEquals(listOf("photo", "video"), SmartRecognitionManager.nextScanBatch(queue, 2, deferred) { it })
+        assertEquals(listOf("photo", "video", "bad1"), SmartRecognitionManager.nextScanBatch(queue, 3, deferred) { it })
+        assertEquals(queue, SmartRecognitionManager.nextScanBatch(queue, Int.MAX_VALUE, deferred) { it })
+    }
+
+    @Test
+    fun cleanupRequiresAnAvailableInventoryForEachSource() {
+        val stamps = listOf(
+            IndexedItemStampRow("family", 1, false), IndexedItemStampRow("driveWithoutThumbnail", 1, true),
+            IndexedItemStampRow("deleted", 1, true)
+        )
+        val knownDrive = setOf("driveWithoutThumbnail")
+        assertEquals(listOf("deleted"), SmartRecognitionManager.missingIndexedItems(stamps, null, knownDrive))
+        assertEquals(emptyList<String>(), SmartRecognitionManager.missingIndexedItems(stamps, emptySet(), null))
+        assertEquals(listOf("family"), SmartRecognitionManager.missingIndexedItems(stamps, setOf("otherLocal"), emptySet()))
+    }
+
+    @Test
+    fun repeatedChildrenAndPetsInAVideoKeepOneEntryEach() {
+        fun face(id: String, person: String) = DetectedFaceEntity(
+            id, "video", person, byteArrayOf(), 0f, 0f, 0.4f, 0.4f, 0.8f, id, detectedAtEpochMs = 1
+        )
+        val seen = mutableSetOf("child A")
+        val discarded = mutableListOf<String?>()
+        val middle = listOf(face("a2", "child A"), face("b1", "child B"), face("cat1", "cat"))
+        val end = listOf(face("b2", "child B"), face("cat2", "cat"))
+        assertEquals(listOf("b1", "cat1"), SmartRecognitionManager.newVideoDetections(middle, seen, discarded::add).map { it.faceId })
+        assertTrue(SmartRecognitionManager.newVideoDetections(end, seen, discarded::add).isEmpty())
+        assertEquals(listOf("a2", "b2", "cat2"), discarded)
+    }
+
+    @Test
+    fun driveScansReadOnlyKnownSmallImageOriginalsAndBoundChunkedBodies() {
+        val photo = MediaItem("p", null, "p.jpg", "image/jpeg", MediaType.PHOTO, DriveConstants.MAX_DIRECT_MEDIA_THUMB_BYTES,
+            1, "", "", null, null, null, null, null, ExifMetadata(null, null, null, null, null, null, null, ""))
+        assertTrue(SmartRecognitionManager.canScanDriveOriginal(photo))
+        assertFalse(SmartRecognitionManager.canScanDriveOriginal(photo.copy(sizeBytes = 0)))
+        assertFalse(SmartRecognitionManager.canScanDriveOriginal(photo.copy(sizeBytes = photo.sizeBytes + 1)))
+        assertFalse(SmartRecognitionManager.canScanDriveOriginal(photo.copy(mediaType = MediaType.VIDEO)))
+        assertFalse(SmartRecognitionManager.canScanDriveOriginal(photo.copy(mimeType = "application/pdf")))
+        assertEquals(32, DriveThumbnailFetcher.readBoundedBytes(Buffer().write(ByteArray(32)), 32)?.size)
+        assertNull(DriveThumbnailFetcher.readBoundedBytes(Buffer().write(ByteArray(32769)), 32768))
+    }
+
+    @Test
+    fun graphicEyesAndStrongDetectorScoresCannotOutvoteObjectCrops() {
+        fun veto(ml: List<Pair<String, Float>>, imagenet: List<Pair<String, Float>> = emptyList()) =
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = ml, cropImageNetLabels = imagenet,
+                wholePhotoMlKitLabels = listOf("People" to 0.90f),
+                isConfirmedHumanGroupScene = true, neuralFaceConfidence = 0.96f
+            )
+        assertTrue(veto(listOf("Flag" to 0.89f, "Eye" to 0.75f)))
+        assertTrue(veto(listOf("Food" to 0.57f, "Smile" to 0.79f), listOf("chocolate sauce" to 0.38f)))
+        assertFalse(veto(listOf("Baby" to 0.85f, "Cake" to 0.78f)))
+        assertFalse(veto(listOf("Beard" to 0.88f, "Person" to 0.89f)))
+        assertFalse(veto(listOf("Skin" to 0.82f)))
+    }
+
+    @Test
+    fun closeInfantMatchesRequireVisualSeparationEvenAboveTheAdultBypass() {
+        val band = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER
+        fun baby(id: String, cosine: Float) = FaceClusteringEngine.ClusterCandidate(
+            personId = id,
+            centroid = floatArrayOf(cosine, kotlin.math.sqrt(1f - cosine * cosine)),
+            sampleCount = 3, ageBand = band
+        )
+        val probe = floatArrayOf(1f, 0f)
+        val first = baby("first", 0.94f)
+        val sibling = baby("sibling", 0.92f)
+        for (pair in listOf(listOf(first, sibling), listOf(sibling, first))) {
+            assertNull(FaceClusteringEngine.findBestMatchingCluster(probe, pair, faceAgeBand = band))
+        }
+        val clear = FaceClusteringEngine.findBestMatchingCluster(probe, listOf(first, baby("other", 0.60f)), faceAgeBand = band)
+        assertEquals("first", clear?.personId)
+    }
+
+    @Test
+    fun smallBabyBesideParentCanStartAPersonGroup() {
+        val adult = FaceClusteringEngine.FaceSalienceInput(0, PersonMemoryEngine.FaceBox(0.3f, 0.2f, 0.55f, 0.5f), 22f)
+        val small = FaceClusteringEngine.FaceSalienceInput(1, PersonMemoryEngine.FaceBox(0.54f, 0.45f, 0.60f, 0.53f), 21f)
+        val baby = small.copy(ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER)
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, FaceClusteringEngine.classifyFaceSalience(listOf(adult, baby))[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, FaceClusteringEngine.classifyFaceSalience(listOf(adult, small))[1])
+    }
+
+    @Test
+    fun weaklySimilarUnnamedSingletonsDoNotGenerateMergePrompts() {
+        val first = FaceClusteringEngine.ClusterCandidate("one", floatArrayOf(1f, 0f), sampleCount = 1)
+        val other = FaceClusteringEngine.ClusterCandidate("two", floatArrayOf(0.55f, 0.835f), sampleCount = 1)
+        assertTrue(FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(first, other)).isEmpty())
+        assertEquals(1, FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(first, other.copy(isNamed = true))).size)
+    }
+
+    @Test
+    fun consolidationCannotMergeTwoChildrenFromOnePhotoThroughAThirdGroup() {
+        val target = FaceClusteringEngine.ClusterCandidate(
+            "known", floatArrayOf(1f, 0f), sampleCount = 3, isNamed = true,
+            photoIds = setOf("portrait"), ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD
+        )
+        val child = target.copy(personId = "child1", isNamed = false, photoIds = setOf("together"))
+        val other = child.copy(personId = "child2")
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(target, child, other)).size)
+    }
 
     @Test
     fun eyeRollComputation_neverInvertsWhenMlKitLeftRightEyesArePassedInEitherOrder() {
@@ -384,6 +594,29 @@ class SmartRecognitionTest {
             isLocal = true,
             localContentUri = "content://media/$id"
         )
+
+        val old = PhotoSmartIndexEntity("family", 1L, 0, "Baby", "", false, 150L)
+        val entries = listOf(
+            old, old.copy(itemId = "upgraded", indexedAtEpochMs = 201L),
+            old.copy(itemId = "changed", dateModifiedMs = 0L),
+            old.copy(itemId = "landscape", labelsCsv = "Mountain"),
+            old.copy(itemId = "unfinished", labelsCsv = "Mountain", indexedAtEpochMs = 10L),
+            old.copy(itemId = "noLabels", labelsCsv = "")
+        )
+        val mixedLibrary = (entries.map { it.itemId } + "new").map { item(it, 1L) }
+        val upgrade = SmartRecognitionManager.planFaceDetectionUpgrade(mixedLibrary, entries, previousCutoff = 100L, cutoff = 200L)
+        assertEquals(listOf("family", "unfinished", "noLabels"), upgrade.photosToRecheck.map { it.first.id })
+        // "new" and "changed" still need their first/current scan, even during an upgrade.
+        assertEquals(2, upgrade.upToDateCount)
+        val repaired = SmartRecognitionManager.planFaceDetectionUpgrade(
+            mixedLibrary, entries + old.copy(itemId = "upgraded", indexedAtEpochMs = 210L, labelsCsv = ""),
+            previousCutoff = 0, cutoff = 200, familyCutoff = 0
+        )
+        assertEquals(listOf("noLabels"), repaired.photosToRecheck.map { it.first.id })
+        val resumed = SmartRecognitionManager.planFaceDetectionUpgrade(
+            mixedLibrary, entries, previousCutoff = 0, cutoff = 200, familyCutoff = 125
+        )
+        assertEquals(listOf("noLabels"), resumed.photosToRecheck.map { it.first.id })
 
         val totalExisting = 30_000
         val stamps = HashMap<String, Long>(totalExisting * 2)

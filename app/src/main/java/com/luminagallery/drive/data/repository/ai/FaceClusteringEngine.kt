@@ -125,7 +125,8 @@ object FaceClusteringEngine {
     data class FaceSalienceInput(
         val index: Int,
         val box: PersonMemoryEngine.FaceBox,
-        val sharpnessScore: Float = 0f
+        val sharpnessScore: Float = 0f,
+        val ageBand: FaceAgeBand = FaceAgeBand.STANDARD
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -853,7 +854,10 @@ object FaceClusteringEngine {
                     ((f.sharpnessScore > 0f && f.sharpnessScore < 18f) || nearOuterBorder)
             }
 
-            result[f.index] = if (dwarfedByForeground || bokehBlurredBackground || tinyStrayInNonGroup) {
+            // A baby in someone's arms is naturally much smaller than the adult. The crop has
+            // already passed the native resolution/blur gate before it reaches this stage.
+            val smallChildInGroup = faces.size > 1 && f.ageBand.isYouth
+            result[f.index] = if ((!smallChildInGroup && dwarfedByForeground) || bokehBlurredBackground || tinyStrayInNonGroup) {
                 FaceSalienceTier.BACKGROUND_PASSERBY
             } else {
                 FaceSalienceTier.PRIMARY_SUBJECT
@@ -952,6 +956,9 @@ object FaceClusteringEngine {
         if (generalAdultConf < 0.40f && cropInfantCueMass >= 0.28f) {
             return FaceAgeBand.INFANT_OR_TODDLER
         }
+        if (detectedFacesInPhoto > 1 && generalAdultConf < 0.40f && neotenyScore >= 0.65f &&
+            wholeInfantConf >= 0.65f && (cropChildConf >= 0.42f || cropInfantCueMass >= 0.14f)
+        ) return FaceAgeBand.INFANT_OR_TODDLER
         // Whole-photo infant context only classifies the face when it's a solo portrait (never misclassifying
         // a parent holding a baby in a 2-face photo!)
         if (detectedFacesInPhoto <= 1 && generalAdultConf < 0.45f &&
@@ -2197,7 +2204,8 @@ object FaceClusteringEngine {
         val eligible: Boolean,
         val effectiveSim: Float,
         val rawSim: Float,
-        val matchedBand: FaceAgeBand
+        val matchedBand: FaceAgeBand,
+        val strongestCompatibleRaw: Float
     )
 
     private fun evaluateFaceAgainstCandidate(
@@ -2229,10 +2237,16 @@ object FaceClusteringEngine {
         var highestOverallEff = -1f
         var highestOverallRaw = -1f
         var highestOverallBand = candidate.ageBand
+        var strongestCompatibleRaw = -1f
 
         for (proto in protos) {
             if (proto.embedding.size != embedding.size) continue
+            val required = requiredMatchThresholdForPrototypeOrNull(
+                faceAgeBand, faceQuality, context.photoEpochMs, proto.ageBand,
+                proto.sampleCount, proto.minEpochMs, proto.maxEpochMs
+            ) ?: continue
             val rawSim = cosineSimilarity(embedding, proto.embedding)
+            strongestCompatibleRaw = maxOf(strongestCompatibleRaw, rawSim)
             val contextBonus = computeContextSimilarityBonus(
                 faceAgeBand = faceAgeBand,
                 matchedPrototypeBand = proto.ageBand,
@@ -2246,16 +2260,7 @@ object FaceClusteringEngine {
                 highestOverallRaw = rawSim
                 highestOverallBand = proto.ageBand
             }
-            val required = requiredMatchThresholdForPrototypeOrNull(
-                faceAgeBand = faceAgeBand,
-                faceQuality = faceQuality,
-                photoEpochMs = context.photoEpochMs,
-                targetAgeBand = proto.ageBand,
-                targetSampleCount = proto.sampleCount,
-                targetMinEpochMs = proto.minEpochMs,
-                targetMaxEpochMs = proto.maxEpochMs
-            )
-            if (required != null && effSim >= required && effSim > bestEligibleEff) {
+            if (effSim >= required && effSim > bestEligibleEff) {
                 anyEligible = true
                 bestEligibleEff = effSim
                 bestEligibleRaw = rawSim
@@ -2264,9 +2269,9 @@ object FaceClusteringEngine {
         }
 
         return if (anyEligible) {
-            CandidateEval(true, bestEligibleEff, bestEligibleRaw, bestEligibleBand)
+            CandidateEval(true, bestEligibleEff, bestEligibleRaw, bestEligibleBand, strongestCompatibleRaw)
         } else {
-            CandidateEval(false, highestOverallEff, highestOverallRaw, highestOverallBand)
+            CandidateEval(false, highestOverallEff, highestOverallRaw, highestOverallBand, strongestCompatibleRaw)
         }
     }
 
@@ -2306,6 +2311,8 @@ object FaceClusteringEngine {
         var bestEffSim = -1f
         var bestRawSim = -1f
         var runnerUpEffSim = -1f
+        var bestCandidatePeakRaw = -1f
+        var runnerUpRawSim = -1f
 
         for (candidate in candidates) {
             if (candidate.personId in forbiddenPersonIds) continue
@@ -2325,21 +2332,27 @@ object FaceClusteringEngine {
             if (eval.eligible && passesSideProfile && passesBackgroundPasserby) {
                 if (eval.effectiveSim > bestEffSim) {
                     if (bestEffSim > runnerUpEffSim) runnerUpEffSim = bestEffSim
+                    runnerUpRawSim = maxOf(runnerUpRawSim, bestCandidatePeakRaw)
+                    bestCandidatePeakRaw = eval.strongestCompatibleRaw
                     bestEffSim = eval.effectiveSim
                     bestRawSim = eval.rawSim
                     bestCandidate = candidate
                     bestMatchedBand = eval.matchedBand
-                } else if (eval.effectiveSim > runnerUpEffSim) {
-                    runnerUpEffSim = eval.effectiveSim
+                } else {
+                    runnerUpEffSim = maxOf(runnerUpEffSim, eval.effectiveSim)
+                    runnerUpRawSim = maxOf(runnerUpRawSim, eval.strongestCompatibleRaw)
                 }
-            } else if (eval.effectiveSim > runnerUpEffSim) {
-                runnerUpEffSim = eval.effectiveSim
+            } else {
+                runnerUpEffSim = maxOf(runnerUpEffSim, eval.effectiveSim)
+                runnerUpRawSim = maxOf(runnerUpRawSim, eval.strongestCompatibleRaw)
             }
         }
 
         val winner = bestCandidate ?: return null
         if (requireAmbiguityMargin && runnerUpEffSim > 0f) {
             val (minMargin, bypassSim) = ambiguityRuleFor(faceAgeBand, bestMatchedBand)
+            val infantMatch = faceAgeBand == FaceAgeBand.INFANT_OR_TODDLER || bestMatchedBand == FaceAgeBand.INFANT_OR_TODDLER
+            if (infantMatch && bestRawSim - runnerUpRawSim < AMBIGUITY_MARGIN_INFANT) return null
             // Always compare raw visual similarity against bypassSim so shared parent/burst context
             // can never push an ambiguous sibling past the ambiguity guard!
             if (bestRawSim < bypassSim && (bestEffSim - runnerUpEffSim) < minMargin) {
@@ -2481,14 +2494,25 @@ object FaceClusteringEngine {
     ): Boolean {
         if (exemplarsA.isEmpty() || exemplarsB.isEmpty()) return true
         val sims = ArrayList<Float>(exemplarsA.size * exemplarsB.size)
-        for (a in exemplarsA) {
+        val supportedA = BooleanArray(exemplarsA.size)
+        val supportedB = BooleanArray(exemplarsB.size)
+        for ((i, a) in exemplarsA.withIndex()) {
             if (a.isEmpty()) continue
-            for (b in exemplarsB) {
+            for ((j, b) in exemplarsB.withIndex()) {
                 if (b.size != a.size) continue
-                sims.add(cosineSimilarity(a, b))
+                val sim = cosineSimilarity(a, b)
+                sims.add(sim)
+                if (sim >= minPairwiseMean) {
+                    supportedA[i] = true
+                    supportedB[j] = true
+                }
             }
         }
-        if (sims.isEmpty()) return true
+        if (sims.isEmpty()) return false
+        // One look-alike image cannot supply all the evidence for joining two multi-photo groups.
+        if (exemplarsA.size >= 2 && exemplarsB.size >= 2 &&
+            (supportedA.count { it } < 2 || supportedB.count { it } < 2)
+        ) return false
         sims.sortDescending()
         val takeCount = ((sims.size + 1) / 2).coerceAtLeast(1)
         var sum = 0f
@@ -2605,10 +2629,14 @@ object FaceClusteringEngine {
         for (i in sorted.indices) {
             val target = sorted[i]
             if (target.personId in absorbed) continue
+            val acceptedSources = mutableListOf<ClusterCandidate>()
             for (j in (i + 1) until sorted.size) {
                 val source = sorted[j]
                 if (source.personId in absorbed) continue
                 if (!isAutoConsolidationPairEligible(target, source, rejectedPairs)) continue
+                // Each proposed source must also be compatible with the others joining this
+                // group in the same batch, including their same-photo and user exclusions.
+                if (acceptedSources.any { !isAutoConsolidationPairEligible(it, source, rejectedPairs) }) continue
 
                 val isHuman = target.entityKind == PersonClusterEntity.KIND_HUMAN
                 val (centroidSim, sim) = pairSim(target, source)
@@ -2654,6 +2682,7 @@ object FaceClusteringEngine {
                     continue
                 }
                 absorbed.add(source.personId)
+                acceptedSources.add(source)
                 result.add(
                     MergeSuggestion(
                         targetPersonId = target.personId,
@@ -2776,6 +2805,9 @@ object FaceClusteringEngine {
                 val isHuman = a.entityKind == PersonClusterEntity.KIND_HUMAN
                 val sim = bestPrototypePairSimilarity(a, b)
                 if (sim < 0f) continue
+                if (isHuman && !a.isNamed && !b.isNamed && a.sampleCount == 1 && b.sampleCount == 1 &&
+                    sim < SINGLETON_MATCH_THRESHOLD
+                ) continue
 
                 if (!isHuman) {
                     if (sim >= PetRecognitionEngine.PET_SUGGEST_MERGE_MIN_THRESHOLD) {
@@ -2794,6 +2826,11 @@ object FaceClusteringEngine {
                     b.minPhotoEpochMs, b.maxPhotoEpochMs,
                     ageBridgeMaxGapMs
                 )
+                // Siblings often share caregivers. For two baby groups the faces themselves
+                // must support the suggestion, and the two periods of early childhood must fit.
+                if (a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER &&
+                    (sim < SUGGEST_MERGE_INFANT_THRESHOLD || !withinBridgeSpan)
+                ) continue
 
                 // Check if an adult cluster ALREADY contains a linked youth prototype matching this baby/child
                 val adultAlreadyHasYouthProto = (a.ageBand == FaceAgeBand.STANDARD && a.prototypes.any { it.ageBand.isYouth }) ||

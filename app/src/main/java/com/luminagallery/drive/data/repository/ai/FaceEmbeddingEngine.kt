@@ -114,7 +114,8 @@ class FaceEmbeddingEngine(private val context: Context) {
         val rightEyeOpenProb: Float?,
         val smilingProb: Float?,
         val sourceTileScale: Float = 1f,
-        val neuralConfidence: Float? = null
+        val neuralConfidence: Float? = null,
+        val detectedByMlKit: Boolean = false
     ) {
         val width: Float get() = (right - left).coerceAtLeast(0f)
         val height: Float get() = (bottom - top).coerceAtLeast(0f)
@@ -122,6 +123,9 @@ class FaceEmbeddingEngine(private val context: Context) {
         val centerY: Float get() = (top + bottom) * 0.5f
         val hasClassification: Boolean
             get() = leftEyeOpenProb != null || rightEyeOpenProb != null || smilingProb != null
+
+        fun isWeakUnconfirmedDetection(cropHumanConfidence: Float): Boolean =
+            !detectedByMlKit && neuralConfidence != null && neuralConfidence < 0.74f && cropHumanConfidence < 0.45f
 
         val primaryMouthPoint: FaceClusteringEngine.Point2D?
             get() = when {
@@ -198,7 +202,8 @@ class FaceEmbeddingEngine(private val context: Context) {
                     leftEyeOpenProb = face.leftEyeOpenProbability,
                     rightEyeOpenProb = face.rightEyeOpenProbability,
                     smilingProb = face.smilingProbability,
-                    sourceTileScale = sourceTileScale
+                    sourceTileScale = sourceTileScale,
+                    detectedByMlKit = true
                 )
             }
         }
@@ -523,8 +528,7 @@ class FaceEmbeddingEngine(private val context: Context) {
      * Persists a face-centered portrait bitmap to `noBackupFilesDir/face_crops/`.
      */
     fun saveAvatarBitmap(avatar: Bitmap, faceId: String): String? = try {
-        val safeName = faceId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80)
-        val file = File(faceCropsDir, "$safeName.jpg")
+        val file = File(faceCropsDir, avatarFileName(faceId))
         FileOutputStream(file).use { out ->
             avatar.compress(Bitmap.CompressFormat.JPEG, 90, out)
         }
@@ -565,6 +569,19 @@ class FaceEmbeddingEngine(private val context: Context) {
         const val AVATAR_PADDING_FACTOR = 1.62f
         const val MIN_CENTERED_AVATAR_FACTOR = 1.12f
         const val AVATAR_SIZE_PX = 192
+
+        internal fun avatarFileName(faceId: String): String {
+            if (faceId.length <= 80 && faceId.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-' }) {
+                return "$faceId.jpg"
+            }
+            val hash = java.util.UUID.nameUUIDFromBytes(faceId.toByteArray(Charsets.UTF_8))
+            val suffix = when {
+                faceId.endsWith("_v2") -> "_v2"
+                faceId.endsWith("_v3") -> "_v3"
+                else -> ""
+            }
+            return "$hash$suffix.jpg"
+        }
 
         /**
          * Gentle luminance-percentile contrast & extreme-color-cast stabilization for under-exposed

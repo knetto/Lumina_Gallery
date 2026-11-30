@@ -357,8 +357,9 @@ fun PeopleScreen(
                         val subtitle = when {
                             uiState.isSelectionMode -> "Tap people to combine or manage"
                             uiState.showHiddenSection -> "${uiState.hiddenPersons.size} hidden"
-                            uiState.visiblePersons.size >= 2 -> "${uiState.visiblePersons.size} detected · Drag onto another to combine"
-                            else -> "${uiState.visiblePersons.size} detected · Local & Drive"
+                            uiState.visiblePersons.size >= 2 -> "${uiState.visiblePersons.size} groups · Drag onto another to combine"
+                            uiState.visiblePersons.size == 1 -> "1 group · Local & Drive"
+                            else -> "Local & Drive"
                         }
                         Text(
                             text = subtitle,

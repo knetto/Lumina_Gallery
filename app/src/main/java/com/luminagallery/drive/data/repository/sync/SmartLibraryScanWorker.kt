@@ -106,22 +106,11 @@ class SmartLibraryScanWorker(
                 }
             )
 
-            when (outcome) {
-                SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL,
-                SmartRecognitionManager.ScanRunOutcome.PAUSED_BY_USER,
-                SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH -> Result.success()
-
-                SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI,
-                SmartRecognitionManager.ScanRunOutcome.MODEL_DOWNLOADING,
-                SmartRecognitionManager.ScanRunOutcome.ALREADY_BUSY -> {
-                    if (isStopped) Result.success() else Result.retry()
-                }
-            }
+            resultForFullScan(outcome, runAttemptCount)
         } catch (ce: CancellationException) {
-            smartRecognitionManager.pauseActiveScan()
             throw ce
-        } catch (_: Throwable) {
-            if (runAttemptCount >= 4) Result.failure() else Result.retry()
+        } catch (_: Exception) {
+            resultForFullScan(SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH, runAttemptCount)
         } finally {
             runCatching {
                 if (wakeLock?.isHeld == true) wakeLock.release()
@@ -236,6 +225,17 @@ class SmartLibraryScanWorker(
     }
 
     companion object {
+        internal fun resultForFullScan(outcome: SmartRecognitionManager.ScanRunOutcome, attempt: Int): Result =
+            when (outcome) {
+                SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL,
+                SmartRecognitionManager.ScanRunOutcome.PAUSED_BY_USER -> Result.success()
+                SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH ->
+                    if (attempt < 4) Result.retry() else Result.failure()
+                SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI,
+                SmartRecognitionManager.ScanRunOutcome.MODEL_DOWNLOADING,
+                SmartRecognitionManager.ScanRunOutcome.ALREADY_BUSY -> Result.retry()
+            }
+
         const val UNIQUE_WORK_NAME = "lumina_smart_ai_library_scan"
         const val KEY_REQUIRE_WIFI = "require_wifi"
         private const val CHANNEL_ID = "lumina_ai_library_scan"
