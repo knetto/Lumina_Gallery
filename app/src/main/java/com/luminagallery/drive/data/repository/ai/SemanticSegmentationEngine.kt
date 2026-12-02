@@ -13,10 +13,13 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * 100% offline, pure-CPU LiteRT/XNNPACK instance segmentation engine powered by YOLOv8n-seg
@@ -30,6 +33,28 @@ import kotlin.math.roundToInt
  *    on Android 16+.
  */
 class SemanticSegmentationEngine(private val context: Context) {
+
+    data class ScenePerson(
+        val box: PersonMemoryEngine.FaceBox,
+        val score: Float
+    )
+
+    data class SceneAnimal(
+        val box: PersonMemoryEngine.FaceBox,
+        val score: Float,
+        val cocoClassId: Int
+    )
+
+    /**
+     * Unified single-pass YOLOv8n-seg scene understanding returned by [analyzeScene]:
+     * powers missed-face head rescue, animal-face hard vetoes, figurine/plush vetoes,
+     * foreground body-height salience, and multi-pet localization without redundant inference!
+     */
+    data class SceneOverview(
+        val persons: List<ScenePerson>,
+        val animals: List<SceneAnimal>,
+        val teddyBears: List<ScenePerson> = emptyList()
+    )
 
     data class SemanticAnimalRegion(
         val box: PersonMemoryEngine.FaceBox,
@@ -76,7 +101,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val protosSpec: TensorSpec,
         val protosBuf: ByteBuffer,
         val animals: List<RawInstance>,
-        val persons: List<RawInstance>
+        val persons: List<RawInstance>,
+        val teddyBears: List<RawInstance> = emptyList()
     )
 
     private val inferenceLock = Any()
@@ -96,6 +122,16 @@ class SemanticSegmentationEngine(private val context: Context) {
 
     private var reusableInputBuffer: ByteBuffer? = null
     private var reusableOutputBuffers: HashMap<Int, ByteBuffer> = HashMap()
+
+    // Single-slot weak cache so analyzeScene(bitmap) -> detectAnimalRegions(bitmap) on the exact
+    // same live Bitmap reuses the freshly computed YOLOv8n-seg tensors with 0ms extra inference!
+    private var cachedBitmapRef: java.lang.ref.WeakReference<Bitmap>? = null
+    private var cachedBitmapGenId: Int = -1
+    private var cachedBitmapW: Int = -1
+    private var cachedBitmapH: Int = -1
+    private var cachedMinAnimalScore: Float = 1f
+    private var cachedMinPersonScore: Float = 1f
+    private var cachedSnapshot: InferenceSnapshot? = null
 
     private fun ensureInitialized(): Boolean {
         if (interpreter != null) return true
@@ -177,8 +213,21 @@ class SemanticSegmentationEngine(private val context: Context) {
     private fun runInferenceLocked(
         bitmap: Bitmap,
         minAnimalScore: Float,
-        minPersonScore: Float
+        minPersonScore: Float,
+        minTeddyScore: Float = 0.35f
     ): InferenceSnapshot? {
+        val prevSnap = cachedSnapshot
+        if (prevSnap != null &&
+            cachedBitmapRef?.get() === bitmap &&
+            cachedBitmapGenId == bitmap.generationId &&
+            cachedBitmapW == bitmap.width &&
+            cachedBitmapH == bitmap.height &&
+            cachedMinAnimalScore <= minAnimalScore + 1e-4f &&
+            cachedMinPersonScore <= minPersonScore + 1e-4f
+        ) {
+            return prevSnap
+        }
+
         val activeInterpreter = interpreter ?: return null
         val bSpec = boxesSpec ?: return null
         val sSpec = scoresSpec ?: return null
@@ -268,6 +317,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         val numAnchors = sSpec.shape[2]
         val rawAnimals = ArrayList<RawInstance>(16)
         val rawPersons = ArrayList<RawInstance>(16)
+        val rawTeddys = ArrayList<RawInstance>(4)
 
         val invDrawW = 1f / drawW.toFloat().coerceAtLeast(1f)
         val invDrawH = 1f / drawH.toFloat().coerceAtLeast(1f)
@@ -314,13 +364,16 @@ class SemanticSegmentationEngine(private val context: Context) {
             )
         }
 
-        // Fast quantized scan over animal classes + person class
+        // Fast quantized scan over person (0), animal classes (14..23), and teddy bear/plush (77)
         val isInt8Scores = sSpec.dataType == DataType.INT8
         val animalRawFloor = if (isInt8Scores) {
             kotlin.math.floor(minAnimalScore / sSpec.scale + sSpec.zeroPoint).toInt()
         } else Int.MIN_VALUE
         val personRawFloor = if (isInt8Scores) {
             kotlin.math.floor(minPersonScore / sSpec.scale + sSpec.zeroPoint).toInt()
+        } else Int.MIN_VALUE
+        val teddyRawFloor = if (isInt8Scores) {
+            kotlin.math.floor(minTeddyScore / sSpec.scale + sSpec.zeroPoint).toInt()
         } else Int.MIN_VALUE
 
         for (a in 0 until numAnchors) {
@@ -349,12 +402,24 @@ class SemanticSegmentationEngine(private val context: Context) {
             if (bestCls >= 0) {
                 decodeAnchor(a, bestCls, bestScore)?.let(rawAnimals::add)
             }
+            // Check teddy bear / plush class 77
+            val teddyOff = COCO_CLASS_TEDDY_BEAR * numAnchors + a
+            val tPass = if (isInt8Scores) {
+                scoresBuf.get(teddyOff).toInt() >= teddyRawFloor
+            } else true
+            if (tPass) {
+                val ts = readDequantized(scoresBuf, sSpec, teddyOff)
+                if (ts >= minTeddyScore) {
+                    decodeAnchor(a, COCO_CLASS_TEDDY_BEAR, ts)?.let(rawTeddys::add)
+                }
+            }
         }
 
-        val keptAnimals = nmsInstances(rawAnimals, iouThreshold = 0.50f, maxKeep = 8)
-        val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 12)
+        val keptAnimals = nmsInstances(rawAnimals, iouThreshold = 0.48f, maxKeep = 8)
+        val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 14)
+        val keptTeddys = nmsInstances(rawTeddys, iouThreshold = 0.48f, maxKeep = 4)
 
-        return InferenceSnapshot(
+        val snap = InferenceSnapshot(
             padX = padX,
             padY = padY,
             drawW = drawW,
@@ -366,8 +431,17 @@ class SemanticSegmentationEngine(private val context: Context) {
             protosSpec = pSpec,
             protosBuf = protosBuf,
             animals = keptAnimals,
-            persons = keptPersons
+            persons = keptPersons,
+            teddyBears = keptTeddys
         )
+        cachedBitmapRef = java.lang.ref.WeakReference(bitmap)
+        cachedBitmapGenId = bitmap.generationId
+        cachedBitmapW = bitmap.width
+        cachedBitmapH = bitmap.height
+        cachedMinAnimalScore = minAnimalScore
+        cachedMinPersonScore = minPersonScore
+        cachedSnapshot = snap
+        return snap
     }
 
     private fun nmsInstances(
@@ -388,12 +462,14 @@ class SemanticSegmentationEngine(private val context: Context) {
     }
 
     /**
-     * Decodes a single winning animal instance's `160×160` mask, optionally subtracting any
-     * overlapping `person` instance mask & `humanFaceBoxes`, un-letterboxes cleanly to original
-     * `[0..1]` photo coordinates, and traces a crisp 64-vertex outer contour!
+     * Decodes a single winning animal instance's `160×160` mask, strongly subtracts overlapping
+     * `person` hands/arms/faces & peer animal instances, applies **color-guided RGB edge-snapping**
+     * (trimming high-contrast bleed onto cyan cat-bed rims or human skin while preserving crisp
+     * fur/feathers!), and traces a razor-sharp 64-vertex outer contour in normalized `[0..1]` space!
      */
     private fun decodeAndTraceInstanceLocked(
         snap: InferenceSnapshot,
+        sourceBitmap: Bitmap,
         animal: RawInstance,
         humanFaceBoxes: List<PersonMemoryEngine.FaceBox>
     ): TracedAnimalResult? {
@@ -412,111 +488,225 @@ class SemanticSegmentationEngine(private val context: Context) {
         val gh = gy1 - gy0
         if (gw < 12 || gh < 12) return null
 
-        // Crop window strictly around this animal's letterbox box (+2 proto cells breathing room for fur/ears)
-        val bx0 = (animal.letterboxBox.left * pW).toInt().minus(2).coerceIn(gx0, gx1 - 1)
-        val by0 = (animal.letterboxBox.top * pH).toInt().minus(2).coerceIn(gy0, gy1 - 1)
-        val bx1 = kotlin.math.ceil((animal.letterboxBox.right * pW).toDouble()).toInt().plus(2).coerceIn(bx0 + 1, gx1)
-        val by1 = kotlin.math.ceil((animal.letterboxBox.bottom * pH).toDouble()).toInt().plus(2).coerceIn(by0 + 1, gy1)
+        // Local ROI around this animal in normalized [0..1] image coordinates (+14% context ring so
+        // color-guided refinement sees the true exterior background, bed rim, and nearby human skin!)
+        val boxW = animal.origBox.width.coerceAtLeast(0.04f)
+        val boxH = animal.origBox.height.coerceAtLeast(0.04f)
+        val ctxPadX = (boxW * 0.16f).coerceIn(0.025f, 0.10f)
+        val ctxPadY = (boxH * 0.16f).coerceIn(0.025f, 0.10f)
+        val roiL = (animal.origBox.left - ctxPadX).coerceIn(0f, 1f)
+        val roiT = (animal.origBox.top - ctxPadY).coerceIn(0f, 1f)
+        val roiR = (animal.origBox.right + ctxPadX).coerceIn(roiL + 0.04f, 1f).coerceAtMost(1f)
+        val roiB = (animal.origBox.bottom + ctxPadY).coerceIn(roiT + 0.04f, 1f).coerceAtMost(1f)
+        val roiNormW = (roiR - roiL).coerceAtLeast(0.02f)
+        val roiNormH = (roiB - roiT).coerceAtLeast(0.02f)
 
-        // Identify any person instances overlapping this animal so human hands/legs/faces are cleanly subtracted
-        val overlappingPersons = snap.persons.filter { p ->
-            PersonMemoryEngine.computeIoU(p.origBox, animal.origBox) >= 0.02f ||
-                (p.origBox.right > animal.origBox.left && p.origBox.left < animal.origBox.right &&
-                    p.origBox.bottom > animal.origBox.top && p.origBox.top < animal.origBox.bottom)
+        // Crisp working grid up to 112px along longest ROI side (with 2px empty border for Moore tracing)
+        val roiAspect = (roiNormW * sourceBitmap.width) / (roiNormH * sourceBitmap.height).coerceAtLeast(1f)
+        val innerW: Int
+        val innerH: Int
+        if (roiAspect >= 1f) {
+            innerW = 108
+            innerH = (108f / roiAspect).roundToInt().coerceIn(36, 108)
+        } else {
+            innerH = 108
+            innerW = (108f * roiAspect).roundToInt().coerceIn(36, 108)
         }
 
-        val pad = 2
-        val pw = gw + pad * 2
-        val ph = gh + pad * 2
-        val mask = FloatArray(pw * ph)
-        val coefs = animal.maskCoefs
+        // Pad human faces slightly (+10% X, +14% top forehead, +10% bottom chin) so perched birds /
+        // held pets never shoot spikes onto cheeks, noses, or foreheads!
+        val paddedHumanFaces = humanFaceBoxes.map { hf ->
+            val px = hf.width * 0.10f
+            val pt = hf.height * 0.14f
+            val pb = hf.height * 0.10f
+            PersonMemoryEngine.FaceBox(
+                left = (hf.left - px).coerceIn(0f, 1f),
+                top = (hf.top - pt).coerceIn(0f, 1f),
+                right = (hf.right + px).coerceIn(0f, 1f),
+                bottom = (hf.bottom + pb).coerceIn(0f, 1f)
+            )
+        }
+
+        // Identify overlapping person instances AND peer animal instances (e.g. two parrots sitting together!)
+        val overlappingPersons = snap.persons.filter { p ->
+            p.origBox.right > roiL && p.origBox.left < roiR &&
+                p.origBox.bottom > roiT && p.origBox.top < roiB
+        }
+        val overlappingOtherAnimals = snap.animals.filter { other ->
+            other !== animal &&
+                other.origBox.right > roiL && other.origBox.left < roiR &&
+                other.origBox.bottom > roiT && other.origBox.top < roiB
+        }
+
+        // Sample source RGB pixels cleanly onto the exact (innerW × innerH) ROI grid
+        val rgbPixels = IntArray(innerW * innerH)
+        val imgW = sourceBitmap.width
+        val imgH = sourceBitmap.height
+        val srcRect = android.graphics.Rect(
+            (roiL * imgW).toInt().coerceIn(0, (imgW - 1).coerceAtLeast(0)),
+            (roiT * imgH).toInt().coerceIn(0, (imgH - 1).coerceAtLeast(0)),
+            kotlin.math.ceil((roiR * imgW).toDouble()).toInt().coerceIn(1, imgW),
+            kotlin.math.ceil((roiB * imgH).toDouble()).toInt().coerceIn(1, imgH)
+        )
+        val roiBmp = runCatching { Bitmap.createBitmap(innerW, innerH, Bitmap.Config.ARGB_8888) }.getOrNull()
+            ?: return null
+        try {
+            Canvas(roiBmp).drawBitmap(
+                sourceBitmap,
+                srcRect,
+                RectF(0f, 0f, innerW.toFloat(), innerH.toFloat()),
+                Paint(Paint.FILTER_BITMAP_FLAG)
+            )
+            roiBmp.getPixels(rgbPixels, 0, innerW, 0, 0, innerW, innerH)
+        } finally {
+            roiBmp.recycle()
+        }
+
         val protoScale = pSpec.scale
         val protoZp = pSpec.zeroPoint
         val isInt8Proto = pSpec.dataType == DataType.INT8
+        val invInputSize = 1f / snap.inputSize.toFloat().coerceAtLeast(1f)
 
+        fun evalProtoDotAt(px: Int, py: Int, coefs: FloatArray): Float {
+            val baseOff = (py * pW + px) * pC
+            var dot = 0f
+            if (isInt8Proto) {
+                for (c in 0 until pC) {
+                    val pv = (pBuf.get(baseOff + c).toInt() - protoZp) * protoScale
+                    dot += pv * coefs[c]
+                }
+            } else {
+                for (c in 0 until pC) {
+                    dot += readDequantized(pBuf, pSpec, baseOff + c) * coefs[c]
+                }
+            }
+            return dot
+        }
+
+        fun bilinearProb(fx: Float, fy: Float, coefs: FloatArray): Float {
+            val x0 = fx.toInt().coerceIn(0, pW - 1)
+            val y0 = fy.toInt().coerceIn(0, pH - 1)
+            val x1 = (x0 + 1).coerceAtMost(pW - 1)
+            val y1 = (y0 + 1).coerceAtMost(pH - 1)
+            val wx = (fx - x0).coerceIn(0f, 1f)
+            val wy = (fy - y0).coerceIn(0f, 1f)
+            val d00 = evalProtoDotAt(x0, y0, coefs)
+            val d10 = if (x1 != x0) evalProtoDotAt(x1, y0, coefs) else d00
+            val d01 = if (y1 != y0) evalProtoDotAt(x0, y1, coefs) else d00
+            val d11 = if (x1 != x0 && y1 != y0) evalProtoDotAt(x1, y1, coefs) else if (x1 != x0) d10 else d01
+            val top = d00 + (d10 - d00) * wx
+            val bot = d01 + (d11 - d01) * wx
+            return sigmoid(top + (bot - top) * wy)
+        }
+
+        val animalProbs = FloatArray(innerW * innerH)
+        val personProbs = FloatArray(innerW * innerH)
+        val otherAnimalProbs = FloatArray(innerW * innerH)
+
+        // Tight box margin (+2.5% of animal box) prevents distant unrelated pixels from lighting up
+        val bMarginX = boxW * 0.04f
+        val bMarginY = boxH * 0.04f
+        val aL = (animal.origBox.left - bMarginX).coerceIn(0f, 1f)
+        val aT = (animal.origBox.top - bMarginY).coerceIn(0f, 1f)
+        val aR = (animal.origBox.right + bMarginX).coerceIn(0f, 1f)
+        val aB = (animal.origBox.bottom + bMarginY).coerceIn(0f, 1f)
+
+        val animalCoefs = animal.maskCoefs
+        for (ry in 0 until innerH) {
+            val normY = roiT + ((ry + 0.5f) / innerH.toFloat()) * roiNormH
+            val letterY = (snap.padY + normY * snap.drawH) * invInputSize
+            val protoFy = (letterY * pH - 0.5f).coerceIn(0f, (pH - 1).toFloat())
+            val inAnimalY = normY in aT..aB
+            val rowOff = ry * innerW
+            for (rx in 0 until innerW) {
+                val normX = roiL + ((rx + 0.5f) / innerW.toFloat()) * roiNormW
+                val letterX = (snap.padX + normX * snap.drawW) * invInputSize
+                val protoFx = (letterX * pW - 0.5f).coerceIn(0f, (pW - 1).toFloat())
+                val idx = rowOff + rx
+
+                if (paddedHumanFaces.any { PersonMemoryEngine.containsPoint(it, normX, normY) }) {
+                    personProbs[idx] = 1f
+                    continue
+                }
+
+                // Evaluate overlapping person probabilities across the full ROI (including exterior ring
+                // so the color refiner accurately learns human skin / sleeve colors as background!)
+                var maxP = 0f
+                for (person in overlappingPersons) {
+                    val plb = person.letterboxBox
+                    if (letterX < plb.left || letterX > plb.right || letterY < plb.top || letterY > plb.bottom) continue
+                    val pp = bilinearProb(protoFx, protoFy, person.maskCoefs)
+                    if (pp > maxP) maxP = pp
+                }
+                personProbs[idx] = maxP
+
+                if (!inAnimalY || normX !in aL..aR) continue
+
+                val ap = bilinearProb(protoFx, protoFy, animalCoefs)
+                animalProbs[idx] = ap
+
+                if (ap >= 0.22f && overlappingOtherAnimals.isNotEmpty()) {
+                    var maxOther = 0f
+                    for (other in overlappingOtherAnimals) {
+                        val olb = other.letterboxBox
+                        if (letterX < olb.left || letterX > olb.right || letterY < olb.top || letterY > olb.bottom) continue
+                        val op = bilinearProb(protoFx, protoFy, other.maskCoefs)
+                        if (op > maxOther) maxOther = op
+                    }
+                    otherAnimalProbs[idx] = maxOther
+                }
+            }
+        }
+
+        val refined = refineAnimalMaskWithRgbColors(
+            animalProbs = animalProbs,
+            personProbs = personProbs,
+            otherAnimalProbs = otherAnimalProbs,
+            rgbPixels = rgbPixels,
+            width = innerW,
+            height = innerH
+        )
+
+        val pad = 2
+        val pw = innerW + pad * 2
+        val ph = innerH + pad * 2
+        val paddedMask = FloatArray(pw * ph)
         var sumX = 0L
         var sumY = 0L
         var fgCount = 0
         var probSum = 0f
         var bestProb = -1f
-        var bestX = ((bx0 + bx1) / 2 - gx0) + pad
-        var bestY = ((by0 + by1) / 2 - gy0) + pad
+        var bestX = pw / 2
+        var bestY = ph / 2
 
-        for (py in by0 until by1) {
-            val localY = py - gy0
-            val dstRow = (localY + pad) * pw + pad
-            val normY = (localY + 0.5f) / gh.toFloat()
-            for (px in bx0 until bx1) {
-                val localX = px - gx0
-                val normX = (localX + 0.5f) / gw.toFloat()
-                // Hard exclude detected human faces
-                if (humanFaceBoxes.any { PersonMemoryEngine.containsPoint(it, normX, normY) }) continue
-
-                val baseOff = (py * pW + px) * pC
-                var dot = 0f
-                if (isInt8Proto) {
-                    for (c in 0 until pC) {
-                        val pv = (pBuf.get(baseOff + c).toInt() - protoZp) * protoScale
-                        dot += pv * coefs[c]
-                    }
-                } else {
-                    for (c in 0 until pC) {
-                        dot += readDequantized(pBuf, pSpec, baseOff + c) * coefs[c]
-                    }
-                }
-                val animalProb = sigmoid(dot)
-                if (animalProb < 0.25f) continue
-
-                // Subtract overlapping person instance pixels when person claims this pixel more strongly
-                var suppressedByPerson = false
-                for (person in overlappingPersons) {
-                    val plb = person.letterboxBox
-                    val lx = (px + 0.5f) / pW.toFloat()
-                    val ly = (py + 0.5f) / pH.toFloat()
-                    if (lx < plb.left || lx > plb.right || ly < plb.top || ly > plb.bottom) continue
-                    val pCoefs = person.maskCoefs
-                    var pDot = 0f
-                    if (isInt8Proto) {
-                        for (c in 0 until pC) {
-                            val pv = (pBuf.get(baseOff + c).toInt() - protoZp) * protoScale
-                            pDot += pv * pCoefs[c]
-                        }
-                    } else {
-                        for (c in 0 until pC) {
-                            pDot += readDequantized(pBuf, pSpec, baseOff + c) * pCoefs[c]
-                        }
-                    }
-                    val personProb = sigmoid(pDot)
-                    if (personProb >= 0.55f && personProb > animalProb * 1.05f) {
-                        suppressedByPerson = true
-                        break
-                    }
-                }
-                if (suppressedByPerson) continue
-
-                mask[dstRow + localX] = animalProb
-                if (animalProb >= 0.48f) {
-                    sumX += (localX + pad)
-                    sumY += (localY + pad)
+        for (ry in 0 until innerH) {
+            val srcRow = ry * innerW
+            val dstRow = (ry + pad) * pw + pad
+            for (rx in 0 until innerW) {
+                val v = refined[srcRow + rx]
+                paddedMask[dstRow + rx] = v
+                if (v >= 0.48f) {
+                    sumX += (rx + pad)
+                    sumY += (ry + pad)
                     fgCount++
-                    probSum += animalProb
-                    if (animalProb > bestProb) {
-                        bestProb = animalProb
-                        bestX = localX + pad
-                        bestY = localY + pad
+                    probSum += v
+                    if (v > bestProb) {
+                        bestProb = v
+                        bestX = rx + pad
+                        bestY = ry + pad
                     }
                 }
             }
         }
-        if (fgCount < 14) return null
+        if (fgCount < 24) return null
 
         val avgX = (sumX / fgCount).toInt().coerceIn(pad, pw - pad - 1)
         val avgY = (sumY / fgCount).toInt().coerceIn(pad, ph - pad - 1)
-        val seedX = if (mask[avgY * pw + avgX] >= 0.48f) avgX else bestX
-        val seedY = if (mask[avgY * pw + avgX] >= 0.48f) avgY else bestY
+        val seedX = if (paddedMask[avgY * pw + avgX] >= 0.48f) avgX else bestX
+        val seedY = if (paddedMask[avgY * pw + avgX] >= 0.48f) avgY else bestY
 
         val traced = FaceClusteringEngine.traceMaskOuterContour(
-            mask = mask,
+            mask = paddedMask,
             width = pw,
             height = ph,
             threshold = 0.48f,
@@ -528,8 +718,8 @@ class SemanticSegmentationEngine(private val context: Context) {
 
         val normPts = traced.map { pt ->
             FaceClusteringEngine.Point2D(
-                x = ((pt.x - pad) / gw.toFloat()).coerceIn(0f, 1f),
-                y = ((pt.y - pad) / gh.toFloat()).coerceIn(0f, 1f)
+                x = (roiL + ((pt.x - pad) / innerW.toFloat()) * roiNormW).coerceIn(0f, 1f),
+                y = (roiT + ((pt.y - pad) / innerH.toFloat()) * roiNormH).coerceIn(0f, 1f)
             )
         }
         val minX = normPts.minOf { it.x }
@@ -539,6 +729,11 @@ class SemanticSegmentationEngine(private val context: Context) {
         val tightBox = PersonMemoryEngine.FaceBox(minX, minY, maxX, maxY)
         if (!tightBox.isValidBox || tightBox.width < 0.04f || tightBox.height < 0.04f) return null
 
+        // Sanity guard: ensure the traced silhouette still substantially overlaps the original neural
+        // animal detection rather than collapsing into a hollowed background sliver!
+        val boxIou = PersonMemoryEngine.computeIoU(tightBox, animal.origBox)
+        if (boxIou < 0.16f && tightBox.area < animal.origBox.area * 0.15f) return null
+
         return TracedAnimalResult(
             contourNormalized = normPts,
             tightBox = tightBox,
@@ -547,8 +742,31 @@ class SemanticSegmentationEngine(private val context: Context) {
     }
 
     /**
+     * Runs a single fast YOLOv8n-seg scene pass returning all detected `person`, `animal`, and
+     * `teddy bear / plush` instances. Cached weakly on [bitmap] so an immediately following
+     * [detectAnimalRegions] call on the same photo reuses the exact tensors in 0ms!
+     */
+    fun analyzeScene(bitmap: Bitmap): SceneOverview? {
+        if (bitmap.width < 48 || bitmap.height < 48) return null
+        if (!ensureInitialized()) return null
+        synchronized(inferenceLock) {
+            val snap = runInferenceLocked(
+                bitmap = bitmap,
+                minAnimalScore = 0.22f,
+                minPersonScore = 0.30f,
+                minTeddyScore = 0.35f
+            ) ?: return null
+            return SceneOverview(
+                persons = snap.persons.map { ScenePerson(it.origBox, it.score) },
+                animals = snap.animals.map { SceneAnimal(it.origBox, it.score, it.classId) },
+                teddyBears = snap.teddyBears.map { ScenePerson(it.origBox, it.score) }
+            )
+        }
+    }
+
+    /**
      * Locates pixel-tight individual animal bounding boxes on [bitmap], cleanly separated from
-     * any human owners (`COCO person=0`) and background!
+     * any human owners (`COCO person=0`), peer pets, and high-contrast background rims!
      */
     fun detectAnimalRegions(
         bitmap: Bitmap,
@@ -560,16 +778,16 @@ class SemanticSegmentationEngine(private val context: Context) {
         synchronized(inferenceLock) {
             val snap = runInferenceLocked(
                 bitmap = bitmap,
-                minAnimalScore = 0.28f,
-                minPersonScore = 0.35f
+                minAnimalScore = 0.22f,
+                minPersonScore = 0.30f
             ) ?: return emptyList()
             if (snap.animals.isEmpty()) return emptyList()
 
             val out = ArrayList<SemanticAnimalRegion>(snap.animals.size)
             for (inst in snap.animals) {
-                val traced = decodeAndTraceInstanceLocked(snap, inst, humanFaceBoxes)
+                val traced = decodeAndTraceInstanceLocked(snap, bitmap, inst, humanFaceBoxes)
                 val box = traced?.tightBox ?: inst.origBox
-                if (!box.isValidBox || box.width < 0.05f || box.height < 0.05f) continue
+                if (!box.isValidBox || box.width < 0.045f || box.height < 0.045f) continue
                 out.add(
                     SemanticAnimalRegion(
                         box = box,
@@ -608,7 +826,7 @@ class SemanticSegmentationEngine(private val context: Context) {
             val snap = runInferenceLocked(
                 bitmap = bitmap,
                 minAnimalScore = 0.18f,
-                minPersonScore = 0.35f
+                minPersonScore = 0.30f
             ) ?: return null
             val chosen = selectBestAnimalInstance(
                 instances = snap.animals,
@@ -616,10 +834,10 @@ class SemanticSegmentationEngine(private val context: Context) {
                 scoreOf = { it.score },
                 targetBox = targetBox
             ) ?: return null
-            decodeAndTraceInstanceLocked(snap, chosen, humanFaceBoxes) ?: return null
+            decodeAndTraceInstanceLocked(snap, bitmap, chosen, humanFaceBoxes) ?: return null
         }
 
-        // Stage 2: Zoom straight into the animal when it occupies < 48% of the photo for razor-sharp ears & paws!
+        // Stage 2: Zoom straight into the animal when it occupies < 52% of the photo for razor-sharp ears & paws!
         val tight = stage1.tightBox
         if (max(tight.width, tight.height) >= 0.52f || tight.width < 0.06f || tight.height < 0.06f) {
             return stage1
@@ -640,7 +858,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val snap2 = runInferenceLocked(
                     bitmap = s2Bmp,
                     minAnimalScore = 0.20f,
-                    minPersonScore = 0.35f
+                    minPersonScore = 0.30f
                 ) ?: return@synchronized stage1
                 val targetInS2 = PersonMemoryEngine.FaceBox(
                     left = ((tight.left * imgW - s2L) / s2W.toFloat()).coerceIn(0f, 1f),
@@ -663,7 +881,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     scoreOf = { it.score },
                     targetBox = targetInS2
                 ) ?: return@synchronized stage1
-                val traced2 = decodeAndTraceInstanceLocked(snap2, chosen2, humansInS2) ?: return@synchronized stage1
+                val traced2 = decodeAndTraceInstanceLocked(snap2, s2Bmp, chosen2, humansInS2) ?: return@synchronized stage1
                 val invW = 1f / imgW.toFloat()
                 val invH = 1f / imgH.toFloat()
                 val fullPts = traced2.contourNormalized.map { pt ->
@@ -696,6 +914,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             interpreter = null
             reusableInputBuffer = null
             reusableOutputBuffers.clear()
+            cachedSnapshot = null
+            cachedBitmapRef = null
         }
     }
 
@@ -716,6 +936,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         const val COCO_CLASS_BEAR = 21
         const val COCO_CLASS_ZEBRA = 22
         const val COCO_CLASS_GIRAFFE = 23
+        const val COCO_CLASS_TEDDY_BEAR = 77
 
         internal val COCO_ANIMAL_CLASSES = intArrayOf(
             COCO_CLASS_BIRD,
@@ -731,6 +952,451 @@ class SemanticSegmentationEngine(private val context: Context) {
         )
 
         private fun sigmoid(x: Float): Float = (1.0 / (1.0 + exp((-x.coerceIn(-20f, 20f)).toDouble()))).toFloat()
+
+        private fun boxIntersectionArea(a: PersonMemoryEngine.FaceBox, b: PersonMemoryEngine.FaceBox): Float {
+            val l = max(a.left, b.left)
+            val t = max(a.top, b.top)
+            val r = min(a.right, b.right)
+            val bo = min(a.bottom, b.bottom)
+            return if (r > l && bo > t) (r - l) * (bo - t) else 0f
+        }
+
+        private fun faceMatchesPersonHeadZone(
+            faceBox: PersonMemoryEngine.FaceBox,
+            personBox: PersonMemoryEngine.FaceBox
+        ): Boolean {
+            if (!faceBox.isValidBox || !personBox.isValidBox) return false
+            val pw = personBox.width
+            val ph = personBox.height
+            val isCloseupPerson = faceBox.area >= personBox.area * 0.12f
+            val headL = (personBox.left - pw * 0.10f).coerceIn(0f, 1f)
+            val headR = (personBox.right + pw * 0.10f).coerceIn(0f, 1f)
+            val headT = (personBox.top - ph * 0.10f).coerceIn(0f, 1f)
+            val headB = if (isCloseupPerson) {
+                (personBox.bottom + ph * 0.06f).coerceIn(0f, 1f)
+            } else {
+                (personBox.top + ph * 0.56f).coerceIn(0f, 1f)
+            }
+            if (faceBox.centerX in headL..headR && faceBox.centerY in headT..headB) return true
+            val headZone = PersonMemoryEngine.FaceBox(headL, headT, headR, headB)
+            val inter = boxIntersectionArea(faceBox, headZone)
+            return inter / faceBox.area.coerceAtLeast(1e-6f) >= 0.55f
+        }
+
+        /**
+         * Returns the highest YOLOv8n-seg `person` confidence whose upper head zone wraps [faceBox],
+         * or `0f` if no detected person wraps this candidate face (e.g. a Funko Pop on a shelf, a
+         * cat's face, or a graphic printed on a shirt waist!).
+         */
+        internal fun bestPersonScoreForFace(
+            faceBox: PersonMemoryEngine.FaceBox,
+            persons: List<ScenePerson>
+        ): Float {
+            var best = 0f
+            for (p in persons) {
+                if (p.score > best && faceMatchesPersonHeadZone(faceBox, p.box)) {
+                    best = p.score
+                }
+            }
+            return best
+        }
+
+        /**
+         * Returns the normalized body height of the best YOLOv8n-seg `person` wrapping [faceBox],
+         * allowing foreground salience to separate full-height primary subjects from tiny distant
+         * crowd bystanders peeking behind shoulders!
+         */
+        internal fun matchedPersonHeightForFace(
+            faceBox: PersonMemoryEngine.FaceBox,
+            persons: List<ScenePerson>
+        ): Float {
+            var bestScore = 0f
+            var bestHeight = 0f
+            for (p in persons) {
+                if (faceMatchesPersonHeadZone(faceBox, p.box)) {
+                    val rank = p.score * (0.6f + p.box.height)
+                    if (rank > bestScore) {
+                        bestScore = rank
+                        bestHeight = p.box.height
+                    }
+                }
+            }
+            return bestHeight
+        }
+
+        /**
+         * Hard scene-level veto: returns `true` when [faceBox] sits squarely inside a YOLOv8n-seg
+         * `animal` (cat/dog/bird/etc.) or `teddy bear / plush` instance WITHOUT a real overlapping
+         * `person` head — permanently preventing dim cats, dogs, birds, or plushies from being
+         * detected as human faces (and preventing false human boxes from carving holes in pet masks!).
+         */
+        internal fun isCandidateInsideAnimalWithoutPerson(
+            faceBox: PersonMemoryEngine.FaceBox,
+            animals: List<SceneAnimal>,
+            persons: List<ScenePerson>,
+            teddyBears: List<ScenePerson> = emptyList()
+        ): Boolean {
+            if (!faceBox.isValidBox) return false
+            val personScore = bestPersonScoreForFace(faceBox, persons)
+            val faceArea = faceBox.area.coerceAtLeast(1e-6f)
+
+            for (animal in animals) {
+                if (animal.score < 0.30f || !animal.box.isValidBox) continue
+                val containment = boxIntersectionArea(faceBox, animal.box) / faceArea
+                val iou = PersonMemoryEngine.computeIoU(faceBox, animal.box)
+                if (containment >= 0.55f || iou >= 0.25f) {
+                    if (personScore < 0.45f) return true
+                    if (containment >= 0.72f && animal.score >= 0.52f && personScore < animal.score * 0.72f) {
+                        return true
+                    }
+                }
+            }
+            for (teddy in teddyBears) {
+                if (teddy.score < 0.35f || !teddy.box.isValidBox) continue
+                val containment = boxIntersectionArea(faceBox, teddy.box) / faceArea
+                if (containment >= 0.55f && personScore < 0.45f) return true
+            }
+            return false
+        }
+
+        /**
+         * Computes targeted high-resolution head-crop tiles for salient YOLOv8n-seg `person`
+         * detections that have NO detected face yet (plus the empty half of wide hugging-couple
+         * `person` boxes where only 1 of 2 side-by-side faces was found!).
+         */
+        internal fun computeUnmatchedPersonHeadTiles(
+            persons: List<ScenePerson>,
+            existingFaceBoxes: List<PersonMemoryEngine.FaceBox>,
+            imageWidth: Int,
+            imageHeight: Int,
+            maxTiles: Int = 4
+        ): List<FaceClusteringEngine.TileRegion> {
+            if (persons.isEmpty() || imageWidth < 160 || imageHeight < 160) return emptyList()
+            val maxPersonH = persons.maxOf { it.box.height }
+            val salientPersons = persons
+                .filter { p ->
+                    p.score >= 0.40f &&
+                        p.box.width >= 0.055f &&
+                        p.box.height >= 0.09f &&
+                        (p.box.height >= maxPersonH * 0.32f || p.box.width >= 0.09f)
+                }
+                .sortedByDescending { it.score * (0.35f + it.box.area) }
+
+            val tiles = ArrayList<FaceClusteringEngine.TileRegion>(maxTiles)
+            fun addTile(lNorm: Float, tNorm: Float, rNorm: Float, bNorm: Float) {
+                if (tiles.size >= maxTiles) return
+                val lPx = (lNorm.coerceIn(0f, 1f) * imageWidth).toInt().coerceIn(0, (imageWidth - 96).coerceAtLeast(0))
+                val tPx = (tNorm.coerceIn(0f, 1f) * imageHeight).toInt().coerceIn(0, (imageHeight - 96).coerceAtLeast(0))
+                val rPx = (rNorm.coerceIn(0f, 1f) * imageWidth).toInt().coerceIn(lPx + 96, imageWidth)
+                val bPx = (bNorm.coerceIn(0f, 1f) * imageHeight).toInt().coerceIn(tPx + 96, imageHeight)
+                val tw = rPx - lPx
+                val th = bPx - tPx
+                if (tw < 80 || th < 80) return
+                // Skip if tile already spans almost the entire image (no meaningful zoom gain)
+                if (tw >= imageWidth * 0.90f && th >= imageHeight * 0.88f) return
+                val candidate = FaceClusteringEngine.TileRegion(lPx, tPx, tw, th)
+                if (tiles.none { it == candidate }) {
+                    tiles.add(candidate)
+                }
+            }
+
+            for (p in salientPersons) {
+                if (tiles.size >= maxTiles) break
+                val pb = p.box
+                val pw = pb.width
+                val ph = pb.height
+                val headT = (pb.top - ph * 0.08f).coerceIn(0f, 1f)
+                val headB = min(
+                    (pb.bottom + ph * 0.06f).coerceAtMost(1f),
+                    (pb.top + max(ph * 0.46f, pw * 0.92f)).coerceAtMost(1f)
+                )
+                val matchingFaces = existingFaceBoxes.filter { fb ->
+                    fb.centerX in (pb.left - pw * 0.06f)..(pb.right + pw * 0.06f) &&
+                        fb.centerY in headT..(headB + ph * 0.06f)
+                }
+                if (matchingFaces.isEmpty()) {
+                    addTile(
+                        lNorm = pb.left - pw * 0.20f,
+                        tNorm = headT,
+                        rNorm = pb.right + pw * 0.20f,
+                        bNorm = headB
+                    )
+                } else if (matchingFaces.size == 1 && pw >= 0.14f && (pw * imageWidth) >= (ph * imageHeight) * 0.46f) {
+                    // Wide merged couple/hug box (e.g. two women hugging on beach!): if the only detected
+                    // face sits cleanly on one side, crop the opposite half so the partner isn't missed!
+                    val onlyFace = matchingFaces[0]
+                    val relFaceX = (onlyFace.centerX - pb.left) / pw.coerceAtLeast(1e-4f)
+                    if (relFaceX > 0.54f) {
+                        addTile(
+                            lNorm = pb.left - pw * 0.14f,
+                            tNorm = headT,
+                            rNorm = pb.left + pw * 0.62f,
+                            bNorm = headB
+                        )
+                    } else if (relFaceX < 0.46f) {
+                        addTile(
+                            lNorm = pb.left + pw * 0.38f,
+                            tNorm = headT,
+                            rNorm = pb.right + pw * 0.14f,
+                            bNorm = headB
+                        )
+                    }
+                }
+            }
+            return tiles
+        }
+
+        /**
+         * Pure-Kotlin (JVM-testable!) **Color-Guided RGB Edge-Snapping Mask Refiner** on top of
+         * YOLOv8n-seg neural probabilities:
+         *  1. Strongly carves away overlapping `person` hands/arms/faces and adjacent peer animals.
+         *  2. Learns dominant perceptual `(Y, Cb, Cr)` prototypes of sure-animal fur/feathers
+         *     (`animalProb >= 0.72`) vs sure-exterior background/person (`animalProb <= 0.16` or
+         *     `personProb >= 0.46`), dropping ambiguous background colors too close to animal colors
+         *     so dark pets on dark rugs stay 100% intact.
+         *  3. Trims coarse-prototype bleed onto color-mismatched adjacent objects (e.g. bright cyan
+         *     cat bed rim next to gray tabby fur; warm human hand skin next to green parrot feathers!)
+         *     and gently recovers crisp fur/feather tips.
+         *  4. Runs 2-pass edge-preserving 3×3 joint bilateral smoothing so the final `0.48` contour
+         *     snaps cleanly onto real RGB edges!
+         */
+        internal fun refineAnimalMaskWithRgbColors(
+            animalProbs: FloatArray,
+            personProbs: FloatArray,
+            otherAnimalProbs: FloatArray,
+            rgbPixels: IntArray,
+            width: Int,
+            height: Int
+        ): FloatArray {
+            val total = width * height
+            if (width < 8 || height < 8 || animalProbs.size < total || rgbPixels.size < total) {
+                return animalProbs.copyOf()
+            }
+
+            // 1. Pre-suppress touching person hands/arms/faces and competing peer animals
+            val base = FloatArray(total)
+            for (i in 0 until total) {
+                var a = animalProbs[i]
+                if (a <= 0f) continue
+                val p = if (i < personProbs.size) personProbs[i] else 0f
+                val oa = if (i < otherAnimalProbs.size) otherAnimalProbs[i] else 0f
+                if (p >= 0.98f || (p >= 0.42f && p >= a * 0.80f)) {
+                    a = 0f
+                } else if (p >= 0.30f && p >= a * 0.65f) {
+                    val suppress = ((p - 0.25f) / 0.30f).coerceIn(0f, 1f) * 0.85f
+                    a *= (1f - suppress)
+                }
+                if (a > 0f && oa >= 0.48f && oa > a * 1.05f) {
+                    a = 0f
+                }
+                base[i] = a
+            }
+
+            // 2. Build 4-bit quantized RGB histograms for sure-animal core vs sure-exterior/person
+            val fgCounts = IntArray(4096)
+            val fgR = IntArray(4096); val fgG = IntArray(4096); val fgB = IntArray(4096)
+            val bgCounts = IntArray(4096)
+            val bgR = IntArray(4096); val bgG = IntArray(4096); val bgB = IntArray(4096)
+            var fgTotal = 0
+            var bgTotal = 0
+
+            val pyArr = FloatArray(total)
+            val pcbArr = FloatArray(total)
+            val pcrArr = FloatArray(total)
+
+            for (i in 0 until total) {
+                val px = rgbPixels[i]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val y = 0.299f * r + 0.587f * g + 0.114f * b
+                val cb = (b - y) * 1.25f
+                val cr = (r - y) * 1.25f
+                pyArr[i] = y
+                pcbArr[i] = cb
+                pcrArr[i] = cr
+
+                val bin = ((r ushr 4) shl 8) or ((g ushr 4) shl 4) or (b ushr 4)
+                val p = if (i < personProbs.size) personProbs[i] else 0f
+                val oa = if (i < otherAnimalProbs.size) otherAnimalProbs[i] else 0f
+                val aRaw = animalProbs[i]
+                if (aRaw >= 0.72f && p < 0.28f && oa < 0.35f) {
+                    fgCounts[bin]++
+                    fgR[bin] += r; fgG[bin] += g; fgB[bin] += b
+                    fgTotal++
+                } else if (aRaw <= 0.16f || p >= 0.46f) {
+                    bgCounts[bin]++
+                    bgR[bin] += r; bgG[bin] += g; bgB[bin] += b
+                    bgTotal++
+                }
+            }
+
+            fun extractTopPrototypes(
+                counts: IntArray,
+                rSum: IntArray,
+                gSum: IntArray,
+                bSum: IntArray,
+                maxProtos: Int,
+                minCount: Int
+            ): Array<FloatArray> {
+                val topBins = IntArray(maxProtos) { -1 }
+                val topVals = IntArray(maxProtos)
+                for (bin in 0 until 4096) {
+                    val c = counts[bin]
+                    if (c < minCount) continue
+                    var pos = -1
+                    for (k in 0 until maxProtos) {
+                        if (c > topVals[k]) {
+                            pos = k
+                            break
+                        }
+                    }
+                    if (pos >= 0) {
+                        for (k in maxProtos - 1 downTo pos + 1) {
+                            topVals[k] = topVals[k - 1]
+                            topBins[k] = topBins[k - 1]
+                        }
+                        topVals[pos] = c
+                        topBins[pos] = bin
+                    }
+                }
+                val list = ArrayList<FloatArray>(maxProtos)
+                for (k in 0 until maxProtos) {
+                    val bIdx = topBins[k]
+                    if (bIdx < 0 || topVals[k] <= 0) break
+                    val inv = 1f / topVals[k].toFloat()
+                    val r = rSum[bIdx] * inv
+                    val g = gSum[bIdx] * inv
+                    val b = bSum[bIdx] * inv
+                    val y = 0.299f * r + 0.587f * g + 0.114f * b
+                    list.add(floatArrayOf(y, (b - y) * 1.25f, (r - y) * 1.25f))
+                }
+                return list.toTypedArray()
+            }
+
+            fun colorDist(y: Float, cb: Float, cr: Float, proto: FloatArray): Float {
+                val dy = y - proto[0]
+                val dcb = (cb - proto[1]) * 1.55f
+                val dcr = (cr - proto[2]) * 1.55f
+                return sqrt(dy * dy + dcb * dcb + dcr * dcr)
+            }
+
+            val refined = base.copyOf()
+            if (fgTotal >= 18 && bgTotal >= 24) {
+                // Bayes color-purity filter: if a color bucket is >= 3× more prevalent in the exterior
+                // background / human skin than in the core animal mask, it is neural bleed (e.g. a
+                // bright cyan cat bed rim or beige hand leaking into a coarse 160×160 proto) — remove it
+                // from FG counts BEFORE extracting animal prototypes so it NEVER pollutes fgProtos!
+                val pureFgCounts = IntArray(4096)
+                val invFgTot = 1f / fgTotal.toFloat()
+                val invBgTot = 1f / bgTotal.toFloat()
+                var pureFgTotal = 0
+                for (bin in 0 until 4096) {
+                    val fc = fgCounts[bin]
+                    if (fc <= 0) continue
+                    val pFg = fc * invFgTot
+                    val pBg = bgCounts[bin] * invBgTot
+                    if (pBg <= pFg * 3.0f) {
+                        pureFgCounts[bin] = fc
+                        pureFgTotal += fc
+                    }
+                }
+                val effFgCounts = if (pureFgTotal >= 16) pureFgCounts else fgCounts
+                val effFgTotal = if (pureFgTotal >= 16) pureFgTotal else fgTotal
+
+                val fgProtos = extractTopPrototypes(effFgCounts, fgR, fgG, fgB, maxProtos = 8, minCount = max(2, effFgTotal / 90))
+                val rawBgProtos = extractTopPrototypes(bgCounts, bgR, bgG, bgB, maxProtos = 10, minCount = max(2, bgTotal / 110))
+                // Filter out background colors that closely match pure animal fur/feathers so dark pets
+                // on dark backgrounds never get eroded!
+                val bgProtos = rawBgProtos.filter { bp ->
+                    fgProtos.all { fp -> colorDist(bp[0], bp[1], bp[2], fp) >= 26f }
+                }.toTypedArray()
+
+                if (fgProtos.isNotEmpty() && bgProtos.isNotEmpty()) {
+                    for (i in 0 until total) {
+                        val cur = refined[i]
+                        if (cur < 0.22f || cur > 0.96f) continue
+                        val y = pyArr[i]
+                        val cb = pcbArr[i]
+                        val cr = pcrArr[i]
+                        var minFg = Float.MAX_VALUE
+                        for (fp in fgProtos) {
+                            val d = colorDist(y, cb, cr, fp)
+                            if (d < minFg) minFg = d
+                        }
+                        var minBg = Float.MAX_VALUE
+                        for (bp in bgProtos) {
+                            val d = colorDist(y, cb, cr, bp)
+                            if (d < minBg) minBg = d
+                        }
+                        if (cur <= 0.84f) {
+                            // Strong bleed trim: pixel clearly belongs to background rim/hand and NOT animal!
+                            if (minBg < 38f && minFg > 36f && minFg > minBg * 1.35f) {
+                                val bleedRatio = ((minFg - minBg) / (minFg + 10f)).coerceIn(0f, 1f)
+                                refined[i] = (cur * (1f - bleedRatio * 0.84f)).coerceIn(0f, 1f)
+                            } else if (cur in 0.32f..0.52f &&
+                                (if (i < personProbs.size) personProbs[i] else 0f) < 0.25f &&
+                                minFg < 24f && minBg > 44f && minBg > minFg * 1.65f
+                            ) {
+                                // Crisp fur/feather edge tip recovery
+                                refined[i] = min(0.74f, cur + 0.14f)
+                            }
+                        } else if (minBg < 26f && minFg > 72f && minFg > minBg * 2.4f) {
+                            // Unmistakable high-contrast alien-color bleed even inside high neural prob
+                            // (e.g. bright cyan bed rim or beige skin sneaking into a gray cat / green bird!)
+                            refined[i] = (cur * 0.25f).coerceIn(0f, 1f)
+                        }
+                    }
+                }
+            }
+
+            // 3. Two-pass edge-preserving 3×3 joint bilateral smoothing snaps contours tightly to RGB edges
+            var srcBuf = refined
+            var dstBuf = FloatArray(total)
+            val invTwoSigmaSq = 1f / (2f * 26f * 26f)
+            repeat(2) {
+                for (y in 0 until height) {
+                    val y0 = (y - 1).coerceAtLeast(0)
+                    val y1 = (y + 1).coerceAtMost(height - 1)
+                    val row = y * width
+                    for (x in 0 until width) {
+                        val idx = row + x
+                        val centerProb = srcBuf[idx]
+                        if (centerProb <= 0.01f && (if (idx < personProbs.size) personProbs[idx] else 0f) >= 0.98f) {
+                            dstBuf[idx] = 0f
+                            continue
+                        }
+                        val cy = pyArr[idx]
+                        val ccb = pcbArr[idx]
+                        val ccr = pcrArr[idx]
+                        var wSum = 1.0f
+                        var vSum = centerProb
+                        val x0 = (x - 1).coerceAtLeast(0)
+                        val x1 = (x + 1).coerceAtMost(width - 1)
+                        for (ny in y0..y1) {
+                            val nRow = ny * width
+                            for (nx in x0..x1) {
+                                if (nx == x && ny == y) continue
+                                val nIdx = nRow + nx
+                                val dy = pyArr[nIdx] - cy
+                                val dcb = (pcbArr[nIdx] - ccb) * 1.35f
+                                val dcr = (pcrArr[nIdx] - ccr) * 1.35f
+                                val d2 = dy * dy + dcb * dcb + dcr * dcr
+                                if (d2 > 6400f) continue
+                                val w = exp((-d2 * invTwoSigmaSq).toDouble()).toFloat()
+                                wSum += w
+                                vSum += srcBuf[nIdx] * w
+                            }
+                        }
+                        dstBuf[idx] = vSum / wSum
+                    }
+                }
+                val tmp = srcBuf
+                srcBuf = dstBuf
+                dstBuf = tmp
+            }
+            return srcBuf
+        }
 
         /**
          * Pure-Kotlin instance selector (JVM-testable!) that matches the best detected animal

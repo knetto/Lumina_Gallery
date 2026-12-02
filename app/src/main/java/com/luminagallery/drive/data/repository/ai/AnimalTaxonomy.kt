@@ -279,36 +279,55 @@ object AnimalTaxonomy {
         mlKitHumanConfidence: Float = 0f,
         hasMlKitCropLabels: Boolean = false,
         isConfirmedHumanGroupScene: Boolean = false,
-        neuralFaceConfidence: Float = 0f
+        neuralFaceConfidence: Float = 0f,
+        yoloPersonScore: Float = -1f
     ): Boolean {
         val mlKitBoost = if (mlKitHumanConfidence >= 0.50f) mlKitHumanConfidence * 0.40f else 0f
         val neuralBoost = if (neuralFaceConfidence >= 0.68f) neuralFaceConfidence * 0.36f else 0f
-        val humanEvidence = maxOf(crop.humanCueMass, mlKitBoost, neuralBoost)
+        val semanticHumanEvidence = maxOf(crop.humanCueMass, mlKitBoost)
+        val humanEvidence = maxOf(semanticHumanEvidence, neuralBoost)
+        val yoloSawNoPerson = yoloPersonScore in 0f..0.44f
+        val yoloConfirmedPerson = yoloPersonScore >= 0.55f
+
         // Monkeys / apes are by far the most common false positive for a human face detector.
         if (crop.primateMass >= 0.10f && crop.primateMass > humanEvidence * 0.8f) return true
         // Any clearly animal crop (dogs, cats, birds ... summed over all breeds / species).
         if (crop.animalMass >= 0.30f && crop.animalMass > humanEvidence * 1.5f) return true
+        if (yoloSawNoPerson && crop.animalMass >= 0.22f && crop.animalMass > semanticHumanEvidence * 1.3f) return true
         // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles
         if (crop.fakeFaceMass >= 0.22f && crop.fakeFaceMass > humanEvidence) return true
+        if (yoloSawNoPerson && crop.fakeFaceMass >= 0.18f && crop.fakeFaceMass > semanticHumanEvidence) return true
         // Purely inanimate object crop where ML Kit ran and saw zero strong human portrait cues.
-        // Skip when neural BlazeFace Full-Range strongly confirmed a real face (>= 0.76f) or in group photos.
-        if (!isConfirmedHumanGroupScene && neuralFaceConfidence < 0.76f && hasMlKitCropLabels &&
-            mlKitHumanConfidence < 0.48f && crop.humanCueMass < 0.12f && crop.inanimateObjectMass >= 0.62f
+        // When YOLOv8n-seg ran and confirmed NO person wraps this face, do not let geometry-only
+        // BlazeFace/ML Kit confidence rescue shelf figurines or vinyl toys!
+        if (!isConfirmedHumanGroupScene && hasMlKitCropLabels &&
+            mlKitHumanConfidence < 0.48f && crop.humanCueMass < 0.12f
         ) {
-            return true
+            if (neuralFaceConfidence < 0.76f && crop.inanimateObjectMass >= 0.62f) return true
+            if (yoloSawNoPerson && crop.inanimateObjectMass >= 0.66f) return true
         }
         if (wholePhoto != null) {
             // A photo that is overwhelmingly a monkey: faces inside it are the monkey's.
-            if (wholePhoto.primateMass >= 0.45f && crop.animalMass >= 0.05f && humanEvidence < 0.15f) return true
-            // Pet close-up where the crop still leans animal.
-            if (wholePhoto.animalMass >= 0.75f && crop.animalMass >= 0.15f && humanEvidence < 0.10f) return true
+            if (wholePhoto.primateMass >= 0.45f && crop.animalMass >= 0.05f &&
+                semanticHumanEvidence < 0.18f && !yoloConfirmedPerson
+            ) return true
+            // Pet/animal close-up (e.g. dim cat/dog photo): evaluate against SEMANTIC human evidence
+            // rather than geometry-only neuralBoost so a cat's eyes/nose/mouth never bypass this veto!
+            if (wholePhoto.animalMass >= 0.65f && crop.animalMass >= 0.14f &&
+                semanticHumanEvidence < 0.22f && !yoloConfirmedPerson
+            ) return true
+            if (yoloSawNoPerson && wholePhoto.animalMass >= 0.58f && crop.animalMass >= 0.08f &&
+                semanticHumanEvidence < 0.20f
+            ) return true
             // Photo dominated by a statue, giant plush/balloon (e.g. Totoro), toy, or 3D print:
             // ONLY veto a face inside it when the face crop itself lacks human cues or leans fake/animal
             // so a real person posing beside a giant plush/statue is NEVER discarded!
             val cropLooksNonHuman = crop.fakeFaceMass >= 0.10f ||
                 crop.animalMass >= 0.10f ||
                 (hasMlKitCropLabels && mlKitHumanConfidence < 0.48f)
-            if (wholePhoto.fakeFaceMass >= 0.35f && humanEvidence < 0.20f && cropLooksNonHuman) return true
+            if (wholePhoto.fakeFaceMass >= 0.35f && semanticHumanEvidence < 0.22f && !yoloConfirmedPerson && cropLooksNonHuman) {
+                return true
+            }
         }
         return false
     }

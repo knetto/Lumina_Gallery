@@ -22,6 +22,7 @@ import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.domain.model.ExifMetadata
@@ -3896,5 +3897,375 @@ class SmartRecognitionTest {
         val avgY = pts.map { it.y }.average().toFloat()
         assertTrue("Pet contour centroid x=$avgX should stay in pet body (>= 33)", avgX >= 33f)
         assertTrue("Pet contour centroid y=$avgY should stay in pet body (>= 28)", avgY >= 28f)
+    }
+
+    @Test
+    fun yoloSceneAnimalVetoAndCatSpeciesDisambiguation_stopsCatDetectedAsHumanOrDog() {
+        val catBody = PersonMemoryEngine.FaceBox(0.16f, 0.36f, 0.80f, 0.72f)
+        val catFace = PersonMemoryEngine.FaceBox(0.28f, 0.43f, 0.56f, 0.60f)
+        val catScene = listOf(
+            SemanticSegmentationEngine.SceneAnimal(catBody, score = 0.76f, cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT)
+        )
+        // Dim cat's face inside YOLOv8n-seg cat instance with zero person instances -> HARD VETO as human!
+        assertTrue(
+            "Cat face inside YOLOv8n-seg cat box without any person must be hard-vetoed from People",
+            SemanticSegmentationEngine.isCandidateInsideAnimalWithoutPerson(
+                faceBox = catFace,
+                animals = catScene,
+                persons = emptyList()
+            )
+        )
+
+        // Real human face standing above a held parrot with confident YOLOv8n-seg person -> PROTECTED!
+        val personBox = PersonMemoryEngine.FaceBox(0.38f, 0.35f, 0.88f, 0.92f)
+        val humanFace = PersonMemoryEngine.FaceBox(0.45f, 0.40f, 0.74f, 0.59f)
+        val parrotBox = PersonMemoryEngine.FaceBox(0.16f, 0.52f, 0.52f, 0.74f)
+        assertFalse(
+            "Human face wrapped by confident YOLOv8n-seg person must never be vetoed by nearby bird",
+            SemanticSegmentationEngine.isCandidateInsideAnimalWithoutPerson(
+                faceBox = humanFace,
+                animals = listOf(SemanticSegmentationEngine.SceneAnimal(parrotBox, 0.82f, SemanticSegmentationEngine.COCO_CLASS_BIRD)),
+                persons = listOf(SemanticSegmentationEngine.ScenePerson(personBox, 0.88f))
+            )
+        )
+
+        // Dim indoor cat: ImageNet splits mass between dog breeds (0.36) and cat (0.28), while YOLOv8n-seg
+        // explicitly detected COCO_CLASS_CAT (0.68) -> MUST resolve cleanly as CAT (never DOG!).
+        val dimCatProbs = FloatArray(1000).apply {
+            this[281] = 0.18f // tabby
+            this[285] = 0.10f // Egyptian cat
+            this[151] = 0.20f // Chihuahua
+            this[258] = 0.16f // Samoyed
+        }
+        val dimCatDet = PetRecognitionEngine.detectDomesticPet(
+            probs = dimCatProbs,
+            analysis = AnimalTaxonomy.analyze(dimCatProbs),
+            mlKitLabels = listOf("Cat" to 0.62f, "Pet" to 0.70f),
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.68f
+        )
+        assertEquals(PetRecognitionEngine.PetSpecies.CAT, dimCatDet?.species)
+
+        // AnimalTaxonomy whole-photo animal close-up veto must NOT be defeated by geometry-only neuralBoost!
+        val wholeCatProbs = FloatArray(1000).apply { this[281] = 0.78f }
+        val cropMuzzleProbs = FloatArray(1000).apply { this[281] = 0.20f }
+        assertTrue(
+            "Cat muzzle crop inside overwhelmingly feline photo must be vetoed even with high BlazeFace geometry score",
+            AnimalTaxonomy.isNonHumanFace(
+                crop = AnimalTaxonomy.analyze(cropMuzzleProbs),
+                wholePhoto = AnimalTaxonomy.analyze(wholeCatProbs),
+                mlKitHumanConfidence = 0f,
+                hasMlKitCropLabels = true,
+                neuralFaceConfidence = 0.82f,
+                yoloPersonScore = 0f
+            )
+        )
+    }
+
+    @Test
+    fun figurineFunkoPopAndAnimeStatueVetoes_blockCollectiblesWhileKeepingRealCosplayers() {
+        // 1. Funko Pop on shelf with high ML Kit 4-landmark geometry score (0.78) and YOLOv8n person=0 -> VETOED!
+        assertTrue(
+            "Funko Pop vinyl figurine must be vetoed even when face detector sees 4 landmarks",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Toy" to 0.76f, "Plastic" to 0.68f, "Face" to 0.64f),
+                cropImageNetLabels = emptyList(),
+                wholePhotoMlKitLabels = listOf("Toy" to 0.84f, "Action figure" to 0.72f, "Plant" to 0.65f),
+                isConfirmedHumanGroupScene = false,
+                neuralFaceConfidence = 0.78f,
+                yoloPersonScore = 0f
+            )
+        )
+
+        // 2. Blue-haired anime figurine (Rimuru) on shelf with Hair/Anime/Doll cues and weak/absent YOLOv8n person -> VETOED!
+        assertTrue(
+            "Anime figurine on collectible shelf must be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Hair" to 0.72f, "Anime" to 0.66f, "Fictional character" to 0.58f),
+                cropImageNetLabels = emptyList(),
+                wholePhotoMlKitLabels = listOf("Action figure" to 0.80f, "Figurine" to 0.75f, "Toy" to 0.78f, "Robot" to 0.62f),
+                isConfirmedHumanGroupScene = false,
+                neuralFaceConfidence = 0.82f,
+                yoloPersonScore = 0.30f
+            )
+        )
+
+        // 3. Real pink-wig cosplayer standing beside Corné (confident YOLOv8n person=0.86 + living human skin) -> KEPT!
+        assertFalse(
+            "Real human cosplayer wearing a pink anime wig with confident YOLOv8n person must NEVER be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Skin" to 0.88f, "Person" to 0.82f, "Smile" to 0.74f, "Anime" to 0.54f),
+                cropImageNetLabels = listOf("wig" to 0.24f),
+                wholePhotoMlKitLabels = listOf("People" to 0.88f, "Person" to 0.85f, "Event" to 0.76f, "Cosplay" to 0.70f),
+                isConfirmedHumanGroupScene = true,
+                neuralFaceConfidence = 0.88f,
+                yoloPersonScore = 0.86f
+            )
+        )
+    }
+
+    @Test
+    fun colorGuidedAnimalMaskRefiner_snapsOffCyanCatBedRimAndHumanHandWhileKeepingDarkCatIntact() {
+        val w = 48
+        val h = 48
+        val total = w * h
+
+        // Scenario A: Gray tabby cat in center (x=10..30, y=10..32) + coarse YOLOv8n bleed onto bright cyan bed rim (x=31..40)!
+        val catAnimal = FloatArray(total)
+        val catPerson = FloatArray(total)
+        val catOther = FloatArray(total)
+        val catRgb = IntArray(total)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val isCat = x in 10..30 && y in 10..32
+                val isCyanRim = x in 31..44 && y in 8..38
+                catRgb[idx] = when {
+                    isCat -> (0xFF shl 24) or (122 shl 16) or (120 shl 8) or 118 // neutral gray fur
+                    isCyanRim -> (0xFF shl 24) or (92 shl 16) or (202 shl 8) or 232 // bright cyan bed rim
+                    else -> (0xFF shl 24) or (135 shl 16) or (115 shl 8) or 95 // warm tan inner cushion
+                }
+                catAnimal[idx] = when {
+                    isCat -> 0.88f
+                    x in 31..36 && y in 12..30 -> 0.58f // coarse YOLOv8n mask bleed onto cyan rim!
+                    else -> 0.05f
+                }
+            }
+        }
+        val refinedCat = SemanticSegmentationEngine.refineAnimalMaskWithRgbColors(
+            animalProbs = catAnimal,
+            personProbs = catPerson,
+            otherAnimalProbs = catOther,
+            rgbPixels = catRgb,
+            width = w,
+            height = h
+        )
+        assertTrue("Sure gray cat fur interior must stay strongly foreground", refinedCat[20 * w + 20] >= 0.80f)
+        assertTrue(
+            "Bright cyan bed rim bleed must be cleanly trimmed below contour threshold (< 0.45), was ${refinedCat[20 * w + 34]}",
+            refinedCat[20 * w + 34] < 0.45f
+        )
+
+        // Scenario B: Green parrot perched on warm beige human hand (personProb=0.56, animalProb=0.58)
+        val birdAnimal = FloatArray(total)
+        val birdPerson = FloatArray(total)
+        val birdRgb = IntArray(total)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val isParrot = x in 12..34 && y in 8..24
+                val isHand = x in 12..36 && y in 25..42
+                birdRgb[idx] = when {
+                    isParrot -> (0xFF shl 24) or (62 shl 16) or (168 shl 8) or 58 // emerald green feathers
+                    isHand -> (0xFF shl 24) or (204 shl 16) or (158 shl 8) or 134 // warm beige human skin
+                    else -> (0xFF shl 24) or (140 shl 16) or (146 shl 8) or 152 // neutral window background
+                }
+                birdAnimal[idx] = when {
+                    isParrot -> 0.90f
+                    isHand -> 0.58f // bleed onto hand
+                    else -> 0.04f
+                }
+                birdPerson[idx] = if (isHand) 0.56f else 0.05f
+            }
+        }
+        val refinedBird = SemanticSegmentationEngine.refineAnimalMaskWithRgbColors(
+            animalProbs = birdAnimal,
+            personProbs = birdPerson,
+            otherAnimalProbs = FloatArray(total),
+            rgbPixels = birdRgb,
+            width = w,
+            height = h
+        )
+        assertTrue("Green parrot body must stay strongly foreground", refinedBird[16 * w + 22] >= 0.82f)
+        assertTrue("Human hand under parrot must be cleanly carved out (< 0.20)", refinedBird[32 * w + 22] < 0.20f)
+
+        // Scenario C: Dark cat on dark floor (similar dark colors) must NEVER lose its body!
+        val darkAnimal = FloatArray(total)
+        val darkRgb = IntArray(total)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val isCat = x in 12..34 && y in 12..34
+                darkRgb[idx] = if (isCat) {
+                    (0xFF shl 24) or (38 shl 16) or (38 shl 8) or 42
+                } else {
+                    (0xFF shl 24) or (46 shl 16) or (44 shl 8) or 48
+                }
+                darkAnimal[idx] = if (isCat) 0.86f else 0.06f
+            }
+        }
+        val refinedDark = SemanticSegmentationEngine.refineAnimalMaskWithRgbColors(
+            animalProbs = darkAnimal,
+            personProbs = FloatArray(total),
+            otherAnimalProbs = FloatArray(total),
+            rgbPixels = darkRgb,
+            width = w,
+            height = h
+        )
+        assertTrue("Dark cat on dark rug must remain intact (>= 0.80)", refinedDark[22 * w + 22] >= 0.80f)
+
+        // Scenario D: Bayes color purity prevents high-prob cyan bleed (0.86) from polluting fgProtos!
+        catAnimal[20 * w + 32] = 0.86f
+        catAnimal[21 * w + 32] = 0.86f
+        catAnimal[22 * w + 32] = 0.86f
+        val refinedHighProbBleed = SemanticSegmentationEngine.refineAnimalMaskWithRgbColors(
+            animalProbs = catAnimal,
+            personProbs = FloatArray(total),
+            otherAnimalProbs = FloatArray(total),
+            rgbPixels = catRgb,
+            width = w,
+            height = h
+        )
+        assertTrue(
+            "High-prob alien cyan bleed must still be trimmed below contour threshold (< 0.45), was ${refinedHighProbBleed[21 * w + 32]}",
+            refinedHighProbBleed[21 * w + 32] < 0.45f
+        )
+    }
+
+    @Test
+    fun peerParrotRescue_detectsSecondPartiallyOccludedParrotWhileBlockingWildBirds() {
+        // Second green parrot partially tucked on Corné's shoulder: modest parrotMass=0.29, COCO_CLASS_BIRD=0.34
+        val partialParrotProbs = FloatArray(1000).apply {
+            this[90] = 0.29f // lorikeet
+            this[841] = 0.18f // sweatshirt behind bird
+        }
+        val rescued = PetRecognitionEngine.detectDomesticPet(
+            probs = partialParrotProbs,
+            analysis = AnimalTaxonomy.analyze(partialParrotProbs),
+            mlKitLabels = listOf("Bird" to 0.55f),
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_BIRD,
+            semanticScore = 0.34f,
+            hasConfirmedSameSpeciesPeer = true
+        )
+        assertEquals(PetRecognitionEngine.PetSpecies.BIRD, rescued?.species)
+
+        // Wild non-parrot bird (seagull/duck) MUST still be strictly rejected even with peer flag!
+        val wildBirdProbs = FloatArray(1000).apply {
+            this[97] = 0.55f // drake / wild duck
+            this[90] = 0.10f
+        }
+        assertNull(
+            PetRecognitionEngine.detectDomesticPet(
+                probs = wildBirdProbs,
+                analysis = AnimalTaxonomy.analyze(wildBirdProbs),
+                mlKitLabels = listOf("Bird" to 0.85f),
+                isLocalizedCrop = true,
+                semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_BIRD,
+                semanticScore = 0.72f,
+                hasConfirmedSameSpeciesPeer = true
+            )
+        )
+    }
+
+    @Test
+    fun personGuidedUnmatchedHeadTiles_recoversHuggingBeachPartnerAndStandingHarborMan() {
+        // 1. Two women hugging on beach merged into one wide YOLOv8n person box, only right woman detected
+        val mergedCouple = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.42f, 0.44f, 0.76f, 0.88f),
+            score = 0.88f
+        )
+        val rightWomanFace = PersonMemoryEngine.FaceBox(0.62f, 0.49f, 0.69f, 0.57f)
+        val coupleTiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTiles(
+            persons = listOf(mergedCouple),
+            existingFaceBoxes = listOf(rightWomanFace),
+            imageWidth = 1000,
+            imageHeight = 1000
+        )
+        assertEquals("Empty left half of hugging couple box must produce a targeted head rescue tile", 1, coupleTiles.size)
+        assertTrue("Rescue tile must cover left woman's head (x ~ 550)", coupleTiles[0].left <= 480 && coupleTiles[0].right >= 600)
+
+        // 2. Standing harbor man looking slightly down at vintage car (unmatched person box)
+        val harborMan = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.54f, 0.28f, 0.72f, 0.58f),
+            score = 0.82f
+        )
+        val harborTiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTiles(
+            persons = listOf(harborMan),
+            existingFaceBoxes = listOf(PersonMemoryEngine.FaceBox(0.24f, 0.30f, 0.31f, 0.37f)),
+            imageWidth = 1000,
+            imageHeight = 1200
+        )
+        assertEquals(1, harborTiles.size)
+        assertTrue("Rescue tile must frame harbor man's head", harborTiles[0].left <= 540 && harborTiles[0].right >= 720)
+
+        // 3. Downward-gazing face (-36° pitch looking at vintage car) passes group face geometry gate
+        assertTrue(
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 570f, bboxTop = 300f, bboxRight = 626f, bboxBottom = 364f,
+                imageWidthPx = 1000f, eulerY = -12f, eulerX = -36f,
+                eyeA = FaceClusteringEngine.Point2D(584f, 322f),
+                eyeB = FaceClusteringEngine.Point2D(612f, 322f),
+                nose = FaceClusteringEngine.Point2D(598f, 338f),
+                mouth = FaceClusteringEngine.Point2D(598f, 352f),
+                hasClassification = true,
+                minFacePx = 36f,
+                isGroupPhoto = true,
+                imageHeightPx = 1200f
+            )
+        )
+    }
+
+    @Test
+    fun motionBlurGateAndForegroundSalience_rejectConventionPassersbyWhileKeepingBacklitBeachWoman() {
+        // 1. Heavily motion-blurred woman walking across right edge (medium-large 10.5% width, low edge acuity & sharpness) -> DROPPED!
+        assertTrue(
+            "Heavily motion-blurred right-edge walker must be dropped by blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 105f, faceHeightPx = 122f, imageWidthPx = 1000f,
+                sharpnessScore = 7.4f, contrastScore = 34f, isGroupPhoto = true,
+                imageHeightPx = 1333f, edgeAcuityScore = 15.8f
+            )
+        )
+
+        // 2. Crisp backlit beach woman with glasses (small 5.2% width, modest shadow contrast 16.5, sharp edges 25.5) -> KEPT!
+        assertFalse(
+            "Crisp backlit beach woman with glasses must survive blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 52f, faceHeightPx = 60f, imageWidthPx = 1000f,
+                sharpnessScore = 11.4f, contrastScore = 16.5f, isGroupPhoto = true,
+                imageHeightPx = 750f, edgeAcuityScore = 25.5f
+            )
+        )
+
+        // 3. Convention hall salience: Corné + pink-wig cosplayer stay PRIMARY_SUBJECT while BOTH the small
+        //    background guy behind Corné's shoulder AND the motion-blurred right-edge walker become BACKGROUND_PASSERBY!
+        val conventionSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0,
+                    box = PersonMemoryEngine.FaceBox(0.52f, 0.42f, 0.62f, 0.50f), // Corné
+                    sharpnessScore = 22f,
+                    edgeAcuityScore = 44f,
+                    matchedPersonHeight = 0.42f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1,
+                    box = PersonMemoryEngine.FaceBox(0.41f, 0.46f, 0.51f, 0.54f), // Pink-wig cosplayer
+                    sharpnessScore = 20f,
+                    edgeAcuityScore = 40f,
+                    matchedPersonHeight = 0.36f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 2,
+                    box = PersonMemoryEngine.FaceBox(0.70f, 0.45f, 0.752f, 0.495f), // Small bg guy behind shoulder
+                    sharpnessScore = 14f,
+                    edgeAcuityScore = 28f,
+                    matchedPersonHeight = 0.14f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 3,
+                    box = PersonMemoryEngine.FaceBox(0.86f, 0.47f, 0.965f, 0.56f), // Motion-blurred right-edge walker
+                    sharpnessScore = 10.5f,
+                    edgeAcuityScore = 20f,
+                    matchedPersonHeight = 0.30f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, conventionSalience[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, conventionSalience[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, conventionSalience[2])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, conventionSalience[3])
     }
 }

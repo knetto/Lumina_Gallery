@@ -84,17 +84,28 @@ object SmartObjectVocabulary {
         "ant", "beetle", "ladybug", "dragonfly", "spider", "scorpion", "snail", "slug",
         // Toys, 3D Prints, Figurines, Statues, Cartoons, Masks & Inanimate Pareidolia Objects
         "teddy", "plush", "plushie", "stuffed", "toy", "action figure", "doll", "puppet", "marionette",
-        "figurine", "miniature", "statue", "sculpture", "bust", "monument", "totem", "mannequin",
-        "mask", "gasmask", "ski mask", "oxygen mask", "helmet", "armor", "breastplate", "cuirass",
-        "pickelhaube", "comic", "comics", "cartoon", "anime", "manga", "fictional character",
-        "animation", "illustration", "drawing", "painting", "sketch", "graffiti", "poster",
-        "jack-o'-lantern", "piggy bank", "3d", "3d modeling", "3d print", "printer", "plastic",
-        "resin", "ceramic", "porcelain", "pottery", "clay", "plaster", "bronze", "marble",
+        "figurine", "statuette", "bobblehead", "miniature", "statue", "sculpture", "bust", "monument",
+        "totem", "mannequin", "mask", "gasmask", "ski mask", "oxygen mask", "helmet", "armor",
+        "breastplate", "cuirass", "pickelhaube", "comic", "comics", "cartoon", "anime", "manga",
+        "fictional character", "animation", "illustration", "drawing", "painting", "sketch", "graffiti",
+        "poster", "jack-o'-lantern", "piggy bank", "3d", "3d modeling", "3d print", "printer", "plastic",
+        "vinyl", "resin", "ceramic", "porcelain", "pottery", "clay", "plaster", "bronze", "marble",
         "carving", "artifact", "ornament", "collectible", "souvenir", "robot", "lego",
         "visual arts", "craft", "origami", "vase", "teapot", "coffee mug", "pitcher", "goblet",
         "grille", "manhole cover", "pedestal", "stupa", "megalith", "obelisk", "lampshade",
         "table lamp", "book jacket", "jigsaw puzzle", "tableware", "kitchenware", "appliance",
         "computer graphics"
+    )
+
+    /**
+     * Unmistakable figurine / toy / doll / collectible / statue labels that identify shelf
+     * collectibles (e.g. Funko Pops, anime figures, statues, robots) rather than living people.
+     */
+    private val FIGURINE_OR_TOY_SCENE_KEYWORDS: List<String> = listOf(
+        "action figure", "figurine", "statuette", "statue", "sculpture", "bust", "monument",
+        "totem", "mannequin", "bobblehead", "collectible", "miniature", "doll", "puppet",
+        "marionette", "toy", "stuffed toy", "plush", "plushie", "teddy", "robot", "lego",
+        "3d print", "3d modeling", "anime", "fictional character", "cartoon", "vinyl", "resin"
     )
 
     /**
@@ -334,22 +345,47 @@ object SmartObjectVocabulary {
         }
     }
 
+    internal fun hasFigurineOrToyCue(
+        cropMlKitLabels: List<Pair<String, Float>>,
+        wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList()
+    ): Boolean {
+        val cropHit = cropMlKitLabels.any { (raw, score) ->
+            score >= 0.44f && matchesAnyKeyword(raw.trim().lowercase(Locale.US), FIGURINE_OR_TOY_SCENE_KEYWORDS)
+        }
+        if (cropHit) return true
+        val wholeHit = wholePhotoMlKitLabels.any { (raw, score) ->
+            score >= 0.55f && matchesAnyKeyword(raw.trim().lowercase(Locale.US), FIGURINE_OR_TOY_SCENE_KEYWORDS)
+        }
+        if (!wholeHit) return false
+        val wholeLivingHuman = wholePhotoMlKitLabels.any { (raw, score) ->
+            score >= 0.55f && raw.trim().lowercase(Locale.US) in LIVING_HUMAN_SUBJECT_LABELS
+        }
+        return !wholeLivingHuman
+    }
+
     /**
      * Background / cosplay / stylistic keywords that frequently bleed into a real human's face crop
      * when posing in front of printed banners/posters or wearing anime cosplay. Still veto weak or
      * zero-human-cue crops, but NEVER override a face strongly confirmed as human by ML Kit!
+     *
+     * Note: explicit figurine/toy/doll/plastic labels are intentionally NOT soft here so Funko Pops,
+     * anime statues, and shelf collectibles are strictly vetoed even when BlazeFace sees 4 landmarks!
      */
     private val SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS: Set<String> = setOf(
         "poster", "book jacket", "comic", "comics", "comic book", "cartoon", "anime", "manga",
         "fictional character", "animation", "illustration", "drawing", "painting", "sketch",
-        "graffiti", "visual arts", "craft", "doll", "toy", "balloon", "plastic", "tableware",
+        "graffiti", "visual arts", "craft", "balloon", "tableware",
         "kitchenware", "lampshade", "table lamp", "pot", "vase", "coffee mug"
     )
 
     /**
      * Checks ML Kit + EfficientNet-Lite2 classifications run directly on a `160x160` candidate
-     * face crop (plus optional whole-photo ML Kit context) and vetoes parrots, pets, animals,
-     * 3D prints, figurines, toys, statues, cartoons, and inanimate pareidolia noise.
+     * face crop (plus optional whole-photo ML Kit context and YOLOv8n-seg `person` confirmation)
+     * and vetoes parrots, pets, animals, 3D prints, Funko Pops, anime figurines, toys, statues,
+     * cartoons, and inanimate pareidolia noise.
+     *
+     * [yoloPersonScore]: `-1f` when segmentation was not run; `0f` when segmentation ran and saw no
+     * person wrapping this face; `(0..1]` for the best overlapping YOLOv8n-seg `person` confidence.
      *
      * Returns `true` if the crop is non-human and MUST be excluded from People.
      */
@@ -359,7 +395,8 @@ object SmartObjectVocabulary {
         wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList(),
         isConfirmedHumanGroupScene: Boolean = false,
         neuralFaceConfidence: Float = 0f,
-        cropAnimalMass: Float = 0f
+        cropAnimalMass: Float = 0f,
+        yoloPersonScore: Float = -1f
     ): Boolean {
         var maxHardVeto = 0f
         var maxSoftVeto = 0f
@@ -368,6 +405,9 @@ object SmartObjectVocabulary {
         var inanimateNoHumanCount = 0
         if (isPrintedObjectOrConfectionCrop(cropMlKitLabels, cropImageNetLabels)) return true
         if (isArtworkOrDrawingCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels, neuralFaceConfidence)) return true
+
+        val yoloSawNoPerson = yoloPersonScore in 0f..0.44f
+        val yoloConfirmedPerson = yoloPersonScore >= 0.58f
 
         for ((raw, conf) in cropImageNetLabels) {
             val lower = raw.trim().lowercase(Locale.US)
@@ -388,6 +428,7 @@ object SmartObjectVocabulary {
         var mlKitHasAnyHuman = false
         var maxMlKitHumanConf = 0f
         var maxStrongHumanOnlyConf = 0f
+        var maxLivingHumanConf = 0f
         for ((raw, conf) in cropMlKitLabels) {
             val lower = raw.trim().lowercase(Locale.US)
             if (lower in HUMAN_FACE_CONFIRM_KEYWORDS && conf >= 0.48f) {
@@ -398,9 +439,13 @@ object SmartObjectVocabulary {
             if (lower in STRONG_HUMAN_ANATOMY_OR_IDENTITY_LABELS && conf > maxStrongHumanOnlyConf) {
                 maxStrongHumanOnlyConf = conf
             }
+            if (lower in LIVING_HUMAN_SUBJECT_LABELS && conf > maxLivingHumanConf) {
+                maxLivingHumanConf = conf
+            }
         }
 
-        val hasStrongHumanFaceSignal = maxStrongHumanOnlyConf >= 0.52f || neuralFaceConfidence >= 0.72f
+        val hasStrongHumanFaceSignal = maxStrongHumanOnlyConf >= 0.52f ||
+            (neuralFaceConfidence >= 0.72f && !yoloSawNoPerson)
         for ((raw, conf) in cropMlKitLabels) {
             val lower = raw.trim().lowercase(Locale.US)
             if (lower !in HUMAN_FACE_CONFIRM_KEYWORDS && conf >= 0.45f && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
@@ -411,7 +456,7 @@ object SmartObjectVocabulary {
                     // on tight human face crops with curly hair, glasses, beards, or fur hoods.
                     // Only let these generic tags veto when human evidence is absent OR fine-grained
                     // EfficientNet-Lite2 corroborates real animal probability!
-                    val corroboratedByImageNet = cropAnimalMass >= 0.30f
+                    val corroboratedByImageNet = cropAnimalMass >= 0.30f || (yoloSawNoPerson && cropAnimalMass >= 0.16f)
                     val overwhelmingWithWeakHuman = conf >= 0.90f && maxStrongHumanOnlyConf < 0.65f && neuralFaceConfidence < 0.72f
                     if (!hasStrongHumanFaceSignal || corroboratedByImageNet || overwhelmingWithWeakHuman) {
                         if (conf > maxHardVeto) maxHardVeto = conf
@@ -426,16 +471,18 @@ object SmartObjectVocabulary {
             }
         }
 
-        // 1A. Hard non-human veto (animals, birds, pets, monkeys, statues, masks, plushies, 3D prints)
+        // 1A. Hard non-human veto (animals, birds, pets, monkeys, statues, masks, toys, dolls, figurines, plushies, 3D prints)
         if (maxHardVeto >= 0.20f) {
             if (maxHardVeto >= 0.35f || !mlKitHasAnyHuman || maxHardVeto >= maxHumanConfirm * 0.55f) {
                 return true
             }
         }
-        // 1B. Soft background/cosplay veto (posters, cartoons, comics, dolls, plastic):
-        //     vetoes non-human / weak crops, but NEVER kills a face strongly confirmed as human by ML Kit
-        //     or MediaPipe BlazeFace Full-Range!
-        val stronglyConfirmedHuman = maxMlKitHumanConf >= 0.65f || neuralFaceConfidence >= 0.76f
+        // 1B. Soft background/cosplay veto (posters, cartoons, comics, anime):
+        //     vetoes non-human / weak crops (and shelf anime figurines lacking a real YOLOv8n person!),
+        //     while NEVER killing a real human cosplayer confirmed by ML Kit living-human cues or YOLOv8n!
+        val stronglyConfirmedHuman = maxLivingHumanConf >= 0.62f ||
+            (maxMlKitHumanConf >= 0.65f && !yoloSawNoPerson) ||
+            (neuralFaceConfidence >= 0.76f && !yoloSawNoPerson)
         if (maxSoftVeto >= 0.22f) {
             if (!stronglyConfirmedHuman && (maxSoftVeto >= 0.35f || !mlKitHasAnyHuman || maxSoftVeto >= maxHumanConfirm * 0.60f)) {
                 return true
@@ -447,32 +494,58 @@ object SmartObjectVocabulary {
 
         // 2. ML Kit ran on the tight upright face crop and saw ZERO human cues while confidently seeing
         //    inanimate materials/objects (e.g. Plastic, Product, Metal, Wood, Art, Toy, Tableware) or ImageNet objects!
-        //    Skip when BlazeFace Full-Range strongly confirmed a real face (>= 0.76f) or in confirmed group photos,
-        //    since indoor/backlit crops near wooden tables or walls often emit "Wood"/"Furniture"/"Art" without "Person".
+        //    Skip when BlazeFace Full-Range strongly confirmed a real face (>= 0.76f) UNLESS YOLOv8n-seg
+        //    explicitly ran on the photo and saw ZERO person wrapping this face (e.g. Funko Pop on shelf!).
         val topImageNetConf = cropImageNetLabels.firstOrNull()?.second ?: 0f
-        if (!isConfirmedHumanGroupScene && neuralFaceConfidence < 0.76f &&
-            cropMlKitLabels.isNotEmpty() && !mlKitHasAnyHuman && maxHumanConfirm < 0.25f
-        ) {
+        val allowInanimateNoHumanCheck = !isConfirmedHumanGroupScene &&
+            cropMlKitLabels.isNotEmpty() &&
+            !mlKitHasAnyHuman &&
+            maxHumanConfirm < 0.25f &&
+            (neuralFaceConfidence < 0.76f || yoloSawNoPerson)
+        if (allowInanimateNoHumanCheck) {
             if (maxInanimateNoHumanConf >= 0.52f || inanimateNoHumanCount >= 2 || topImageNetConf >= 0.25f) {
                 return true
             }
         }
 
-        // 3. Whole-photo context veto: when the entire photo is clearly a 3D print, toy, figurine,
-        //    statue, sculpture, or plastic product with zero human labels in the scene AND weak human cues on the crop.
-        if (wholePhotoMlKitLabels.isNotEmpty() && !stronglyConfirmedHuman && maxMlKitHumanConf < 0.52f && maxHumanConfirm < 0.35f) {
+        // 3. Whole-photo context veto: when the entire photo is clearly a toy/figurine/collectible shelf,
+        //    3D print, statue, or anime figure scene with zero living humans in the scene!
+        if (wholePhotoMlKitLabels.isNotEmpty()) {
             var wholeHuman = 0f
+            var wholeLivingHuman = 0f
             var wholeStrongInanimate = 0f
+            var wholeFigurineOrToy = 0f
             for ((raw, conf) in wholePhotoMlKitLabels) {
                 val lower = raw.trim().lowercase(Locale.US)
                 if (lower in HUMAN_FACE_CONFIRM_KEYWORDS && conf > wholeHuman) {
                     wholeHuman = conf
                 }
+                if (lower in LIVING_HUMAN_SUBJECT_LABELS && conf > wholeLivingHuman) {
+                    wholeLivingHuman = conf
+                }
                 if (matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS) && conf > wholeStrongInanimate) {
                     wholeStrongInanimate = conf
                 }
+                if (matchesAnyKeyword(lower, FIGURINE_OR_TOY_SCENE_KEYWORDS) && conf > wholeFigurineOrToy) {
+                    wholeFigurineOrToy = conf
+                }
             }
-            if (wholeHuman < 0.48f && wholeStrongInanimate >= 0.58f) {
+            // 3A. Shelf figurine / collectible / anime-statue photo where YOLOv8n-seg saw NO real person
+            //     (or saw only weak ambiguous shape < 0.58 while crop itself lacks living-human skin/person):
+            //     catches Rimuru anime figurine & Funko Pops even when ML Kit puts "Hair"/"Face" on the doll!
+            if (wholeFigurineOrToy >= 0.52f && wholeLivingHuman < 0.52f &&
+                !yoloConfirmedPerson && maxLivingHumanConf < 0.58f
+            ) {
+                if (yoloSawNoPerson || (!stronglyConfirmedHuman && maxHumanConfirm < 0.35f) ||
+                    (yoloPersonScore >= 0f && maxLivingHumanConf < 0.45f && maxSoftVeto >= 0.42f)
+                ) {
+                    return true
+                }
+            }
+            // 3B. General whole-photo inanimate veto (preserves existing cosplayer-beside-giant-plush protection)
+            if (!stronglyConfirmedHuman && maxMlKitHumanConf < 0.52f && maxHumanConfirm < 0.35f &&
+                wholeHuman < 0.48f && wholeStrongInanimate >= 0.58f
+            ) {
                 return true
             }
         }
