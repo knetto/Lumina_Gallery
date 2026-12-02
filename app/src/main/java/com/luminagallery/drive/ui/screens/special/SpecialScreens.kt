@@ -239,6 +239,11 @@ fun SpecialCollectionScreen(
     }
 
     val mediaItems by itemsFlow.collectAsStateWithLifecycle(initialValue = initialItems)
+    LaunchedEffect(filter) {
+        if (filter == SpecialGalleryFilter.TRASH) {
+            container.localMediaRepository.refreshTrashAsync()
+        }
+    }
     val hasLoadedTrash by container.localMediaRepository.hasLoadedTrashedMediaFlow.collectAsStateWithLifecycle()
     val hasLoadedLocal by container.localMediaRepository.hasLoadedLocalMediaFlow.collectAsStateWithLifecycle()
     val isInitialLoading = mediaItems.isEmpty() && when (filter) {
@@ -409,7 +414,9 @@ fun SpecialCollectionScreen(
                         },
                         minColumns = 1,
                         maxColumns = 6,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
                     ) {
                         val returnMorphIds = remember(mediaItems) { mediaItems.map { it.id } }
                         com.luminagallery.drive.ui.components.ReturnMorphScrollEffect(

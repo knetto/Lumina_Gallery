@@ -643,7 +643,14 @@ fun LuminaNavGraph(
                                     SpecialGalleryFilter.TRASH ->
                                         container.localMediaRepository.getCachedTrashedMedia().take(24)
                                 }
-                                prefetchAlbumThumbnails(appContext, imageLoader, previewItems, highRes, maxItems = 24)
+                                prefetchAlbumThumbnails(
+                                    context = appContext,
+                                    imageLoader = imageLoader,
+                                    items = previewItems,
+                                    isUnmeteredWifi = highRes,
+                                    maxItems = 24,
+                                    isTrashed = filter == SpecialGalleryFilter.TRASH
+                                )
                                 navController.navigate(SpecialCollectionRoute(filter.name))
                             },
                             onOpenLocations = {

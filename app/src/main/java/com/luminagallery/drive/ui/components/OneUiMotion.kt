@@ -1705,7 +1705,8 @@ fun prefetchAlbumThumbnails(
     imageLoader: ImageLoader,
     items: List<MediaItem>,
     isUnmeteredWifi: Boolean,
-    maxItems: Int = 16
+    maxItems: Int = 16,
+    isTrashed: Boolean = false
 ) {
     if (items.isEmpty()) return
     val count = items.size.coerceAtMost(maxItems)
@@ -1713,7 +1714,7 @@ fun prefetchAlbumThumbnails(
         val item = items[i]
         val request = if (item.isLocal && !item.localContentUri.isNullOrBlank()) {
             ImageRequest.Builder(context)
-                .data(LocalThumbnailRequest(item.localContentUri, item.isVideo))
+                .data(LocalThumbnailRequest(item.localContentUri, item.isVideo, isTrashed = isTrashed))
                 .size(360)
                 .precision(Precision.INEXACT)
                 .allowRgb565(true)

@@ -264,4 +264,30 @@ class UiSafetyAuditTest {
             )
         }
     }
+
+    @Test
+    fun pinchZoomGridContainer_neverCollapsesToZeroWidthInsideWeightedColumn() {
+        val containerText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/components/PinchZoomGridContainer.kt"
+        ).readText()
+        assertFalse(
+            "PinchZoomGridContainer must use fillMaxSize() on its content Box instead of matchParentSize(), which collapses width to 0px inside Column.weight(1f)",
+            containerText.contains(".matchParentSize()")
+        )
+        assertTrue(
+            "PinchZoomGridContainer must size its content Box with fillMaxSize()",
+            containerText.contains(".fillMaxSize()")
+        )
+
+        val specialText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/screens/special/SpecialScreens.kt"
+        ).readText()
+        val pinchBlock = specialText.substringAfter("PinchZoomGridContainer(").substringBefore(") {")
+        assertTrue(
+            "SpecialCollectionScreen's PinchZoomGridContainer must explicitly fillMaxWidth() inside Column",
+            pinchBlock.contains(".fillMaxWidth()")
+        )
+    }
 }
