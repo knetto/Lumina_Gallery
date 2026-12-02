@@ -14,6 +14,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -62,6 +63,7 @@ import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesomeMosaic
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -109,6 +111,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -133,6 +136,7 @@ import com.luminagallery.drive.domain.model.AlbumSortMode
 import com.luminagallery.drive.domain.model.AlbumsTabFilter
 import com.luminagallery.drive.domain.model.DriveFolder
 import com.luminagallery.drive.domain.model.MainTab
+import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.ServiceAccountState
 import com.luminagallery.drive.domain.model.SpecialGalleryFilter
 import com.luminagallery.drive.ui.components.AlbumSelectionActionBar
@@ -176,7 +180,9 @@ fun HomeScreen(
     onOpenLocations: () -> Unit,
     onOpenPeople: () -> Unit = {},
     onOpenCleanOut: () -> Unit,
-    onOpenCompare: (List<String>) -> Unit = {}
+    onOpenCompare: (List<String>) -> Unit = {},
+    onOpenStoryMediaItem: (MediaItem) -> Unit = {},
+    onOpenPhotoEditor: (MediaItem) -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -222,6 +228,8 @@ fun HomeScreen(
     var showMoveSelectedSheet by remember { mutableStateOf(false) }
     var showMoveCopyPicturesSheet by remember { mutableStateOf(false) }
     var renameCollectionTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var activeStoryAccent by remember { mutableStateOf(Color(0xFF4E8BFF)) }
+    var openCollageStudioSignal by remember { mutableIntStateOf(0) }
 
     BackHandler(enabled = uiState.isPictureSelectionMode || uiState.isAlbumSelectionMode) {
         if (uiState.isPictureSelectionMode) viewModel.clearPictureSelection()
@@ -499,11 +507,16 @@ fun HomeScreen(
     val isDriveConnected = uiState.serviceAccountState is ServiceAccountState.Configured
     val isInAnySelectionMode = uiState.isPictureSelectionMode || uiState.isAlbumSelectionMode
 
-    // Subtle Samsung Gallery ambient teal-to-black top wash when on Stories tab
+    // Dynamic editorial aurora wash when on Stories tab (smoothly shifts to match the active Hero Story!)
     val storiesAmbientAlpha by animateFloatAsState(
         targetValue = if (uiState.selectedTab == MainTab.STORIES) 1f else 0f,
         animationSpec = tween(durationMillis = 360, easing = OneUiTabEasing),
         label = "storiesGlow"
+    )
+    val animatedStoryAccent by animateColorAsState(
+        targetValue = activeStoryAccent,
+        animationSpec = tween(durationMillis = 520, easing = OneUiTabEasing),
+        label = "storiesAccent"
     )
 
     Scaffold(
@@ -534,14 +547,14 @@ fun HomeScreen(
             if (storiesAmbientAlpha > 0.01f) {
                 val isDarkBg = MaterialTheme.colorScheme.background.luminance() < 0.5f
                 val washColor = if (isDarkBg) {
-                    Color(0xFF0E2B2A).copy(alpha = 0.72f * storiesAmbientAlpha)
+                    animatedStoryAccent.copy(alpha = 0.28f * storiesAmbientAlpha)
                 } else {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f * storiesAmbientAlpha)
+                    animatedStoryAccent.copy(alpha = 0.20f * storiesAmbientAlpha)
                 }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(280.dp)
+                        .height(310.dp)
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(washColor, Color.Transparent)
@@ -573,6 +586,9 @@ fun HomeScreen(
                     },
                     onFavoritesClick = {
                         onOpenSpecialFilter(SpecialGalleryFilter.FAVORITES)
+                    },
+                    onCreateStoryCollageClick = {
+                        openCollageStudioSignal++
                     },
                     onCameraClick = ::launchSystemCamera,
                     onSearchClick = onOpenSearch,
@@ -982,10 +998,17 @@ fun HomeScreen(
 
                             MainTab.STORIES -> {
                                 StoriesTabContent(
-                                    stories = uiState.stories,
-                                    isUnmeteredWifi = uiState.networkState.isUnmeteredWifi,
+                                    feed = uiState.storiesFeed,
+                                    allPhotos = uiState.storiesPhotoPool.ifEmpty { uiState.localPictures },
+                                    isStoriesLoaded = uiState.isStoriesLoaded,
+                                    isUnmeteredWifi = uiState.highResThumbnailsAllowed,
                                     onToggleFavoriteStory = viewModel::toggleFavoriteStory,
                                     onOpenLocations = onOpenLocations,
+                                    onOpenPhotoViewer = onOpenStoryMediaItem,
+                                    onOpenPhotoEditor = onOpenPhotoEditor,
+                                    onShowMessage = viewModel::showMessage,
+                                    onActiveHeroAccentChanged = { activeStoryAccent = it },
+                                    openCollageStudioSignal = openCollageStudioSignal,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -1531,6 +1554,7 @@ private fun SamsungTopHeaderBar(
     onCreateCollectionClick: () -> Unit,
     onAddDriveFolderClick: () -> Unit,
     onFavoritesClick: () -> Unit,
+    onCreateStoryCollageClick: () -> Unit = {},
     onCameraClick: () -> Unit,
     onSearchClick: () -> Unit,
     onOverflowClick: () -> Unit,
@@ -1602,6 +1626,13 @@ private fun SamsungTopHeaderBar(
             }
 
             if (selectedTab == MainTab.STORIES) {
+                IconButton(onClick = onCreateStoryCollageClick) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesomeMosaic,
+                        contentDescription = "Create collage",
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
+                }
                 IconButton(onClick = onFavoritesClick) {
                     Icon(
                         imageVector = Icons.Outlined.FavoriteBorder,

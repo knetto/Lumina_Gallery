@@ -96,6 +96,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -1614,27 +1615,73 @@ fun PeopleScreen(
     }
 
     if (showRebuildConfirmDialog) {
+        var alsoResetGoogleMemory by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showRebuildConfirmDialog = false },
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(26.dp),
-            title = { Text("Rebuild People & Objects?") },
+            title = {
+                Text(if (alsoResetGoogleMemory) "Reset People & Google Memory?" else "Rebuild People & Objects?")
+            },
             text = {
-                Text(
-                    text = "This re-analyzes your local & Google Drive photos and videos cleanly on-device while automatically keeping your saved names and pinned people (locked folders are always skipped).",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = if (alsoResetGoogleMemory) {
+                            "Starts 100% fresh: wipes all saved names, combined groups, anchors, and clears saved People & Pets memory from your Google account backup. Your photos, albums, favorites, and settings stay untouched."
+                        } else {
+                            "This re-analyzes your local & Google Drive photos and videos cleanly on-device while automatically keeping your saved names and pinned people (locked folders are always skipped)."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (alsoResetGoogleMemory) {
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { alsoResetGoogleMemory = !alsoResetGoogleMemory }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Also reset saved names & Google backup",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Clears old People memory so every person & pet starts fresh",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = alsoResetGoogleMemory,
+                                onCheckedChange = { alsoResetGoogleMemory = it }
+                            )
+                        }
+                    }
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         showRebuildConfirmDialog = false
-                        viewModel.rebuildAllSmartIndex()
+                        viewModel.rebuildAllSmartIndex(clearSavedPeopleMemory = alsoResetGoogleMemory)
                     },
                     shape = RoundedCornerShape(16.dp)
                 ) {
-                    Text("Rebuild", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (alsoResetGoogleMemory) "Reset & Rescan" else "Rebuild",
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             },
             dismissButton = {

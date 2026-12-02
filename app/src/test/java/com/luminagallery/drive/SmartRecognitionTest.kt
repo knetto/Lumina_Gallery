@@ -4763,4 +4763,393 @@ class SmartRecognitionTest {
             )
         )
     }
+
+    @Test
+    fun darkRedLegoTowerPareidolia_isRejectedWhileRealNeonClubPortraitsSurvive() {
+        // 1. Dark red-lit Lego Sauron tower spire: tiny 6% crop, extreme red color cast, YOLOv8n saw 0 persons,
+        //    no ML Kit human cues -> MUST be rejected as pareidolia!
+        assertTrue(
+            "Dark red-lit Lego tower spire with zero YOLOv8n person must be rejected as pareidolia",
+            FaceClusteringEngine.isUnconfirmedDarkOrColorCastPareidolia(
+                relWidth = 0.062f,
+                hasExtremeColorCast = true,
+                yoloPersonScore = 0f,
+                mlKitHumanConfidence = 0f,
+                cropHumanCueMass = 0f,
+                detectedByMlKit = false,
+                hasClassification = false,
+                landmarkCompletenessCount = 4,
+                neuralFaceConfidence = 0.78f,
+                isConfirmedHumanGroupScene = false,
+                cropMeanLuma = 22f
+            )
+        )
+        assertTrue(
+            "Even single-detector ML Kit hallucination without classification on red-lit inanimate spire must be rejected",
+            FaceClusteringEngine.isUnconfirmedDarkOrColorCastPareidolia(
+                relWidth = 0.065f,
+                hasExtremeColorCast = true,
+                yoloPersonScore = 0f,
+                mlKitHumanConfidence = 0f,
+                cropHumanCueMass = 0f,
+                detectedByMlKit = true,
+                hasClassification = false,
+                landmarkCompletenessCount = 4,
+                neuralFaceConfidence = 0f,
+                isConfirmedHumanGroupScene = false,
+                cropMeanLuma = 35f
+            )
+        )
+
+        // 2. Real neon/purple club portrait wrapped by YOLOv8n person (or confirmed by ML Kit human cues) -> KEPT!
+        assertFalse(
+            "Real purple club portrait with YOLOv8n person confirmation must survive cleanly",
+            FaceClusteringEngine.isUnconfirmedDarkOrColorCastPareidolia(
+                relWidth = 0.14f,
+                hasExtremeColorCast = true,
+                yoloPersonScore = 0.74f,
+                mlKitHumanConfidence = 0.30f,
+                cropHumanCueMass = 0f,
+                detectedByMlKit = true,
+                hasClassification = true,
+                landmarkCompletenessCount = 4,
+                neuralFaceConfidence = 0.82f,
+                cropMeanLuma = 58f
+            )
+        )
+        assertFalse(
+            "Real neon close-up portrait with ML Kit human labels must survive even if YOLO missed",
+            FaceClusteringEngine.isUnconfirmedDarkOrColorCastPareidolia(
+                relWidth = 0.24f,
+                hasExtremeColorCast = true,
+                yoloPersonScore = 0f,
+                mlKitHumanConfidence = 0.68f,
+                cropHumanCueMass = 0f,
+                detectedByMlKit = true,
+                hasClassification = true,
+                landmarkCompletenessCount = 4,
+                neuralFaceConfidence = 0.84f,
+                cropMeanLuma = 48f
+            )
+        )
+
+        // 3. Dark red inanimate ML Kit labels & empty-label high inanimate mass with zero YOLO person -> VETOED!
+        assertTrue(
+            "Dark red tower/lighting crop without human cues or YOLO person must be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Darkness" to 0.78f, "Red" to 0.72f, "Tower" to 0.56f),
+                cropImageNetLabels = listOf("beacon" to 0.28f),
+                neuralFaceConfidence = 0.78f,
+                yoloPersonScore = 0f
+            )
+        )
+        val towerProbs = FloatArray(1000).apply { this[437] = 0.68f } // beacon/lighthouse inanimate object
+        assertTrue(
+            "High inanimate ImageNet crop with empty ML Kit labels and zero YOLO person must be vetoed",
+            AnimalTaxonomy.isNonHumanFace(
+                crop = AnimalTaxonomy.analyze(towerProbs),
+                wholePhoto = null,
+                mlKitHumanConfidence = 0f,
+                hasMlKitCropLabels = false,
+                neuralFaceConfidence = 0.78f,
+                yoloPersonScore = 0f
+            )
+        )
+    }
+
+    @Test
+    fun contrastInvariantBokehBlurAndConventionBystanders_areDroppedWhileSharpPortraitsSurvive() {
+        // 1. Out-of-focus bokeh woman with black headband (high Sobel=34.9 & contrast=47.1 from headband,
+        //    yet collapsed 2nd-derivative Laplacian=6.1 -> sharp/edge=0.175, sharp/contrast=0.130) -> DROPPED!
+        assertTrue(
+            "High-contrast bokeh background woman must be dropped by contrast-invariant blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 110f, faceHeightPx = 126f, imageWidthPx = 1280f,
+                sharpnessScore = 6.1f, contrastScore = 47.1f, isGroupPhoto = true,
+                imageHeightPx = 1600f, edgeAcuityScore = 34.9f
+            )
+        )
+        assertTrue(
+            "Saved high-contrast bokeh background woman avatar must be pruned on cleanup",
+            FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
+                sharpness48 = 6.1f, contrast48 = 47.1f, edgeAcuity48 = 34.9f,
+                bboxWidth = 0.09f, bboxHeight = 0.10f, qualityScore = 0.52f
+            )
+        )
+        // 2. Out-of-focus blurry child face (sharp=7.1, contrast=39.7, edge=38.2 -> ratios 0.186 & 0.179) -> DROPPED!
+        assertTrue(
+            "Out-of-focus blurry child background face must be dropped",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 96f, faceHeightPx = 108f, imageWidthPx = 1280f,
+                sharpnessScore = 7.1f, contrastScore = 39.7f, isGroupPhoto = true,
+                imageHeightPx = 1600f, edgeAcuityScore = 38.2f
+            )
+        )
+        assertTrue(
+            "Saved out-of-focus blurry child avatar must be pruned on cleanup",
+            FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
+                sharpness48 = 7.1f, contrast48 = 39.7f, edgeAcuity48 = 38.2f,
+                bboxWidth = 0.08f, bboxHeight = 0.09f, qualityScore = 0.45f
+            )
+        )
+        // 3. Motion-blurred right-edge convention walker (sharp=6.8, edge=19.0, horizontal smear gx90=9.5 vs gy90=21.0) -> DROPPED!
+        assertTrue(
+            "Motion-blurred right-edge convention walker must be dropped at blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 128f, faceHeightPx = 148f, imageWidthPx = 1280f,
+                sharpnessScore = 6.8f, contrastScore = 16.1f, isGroupPhoto = true,
+                imageHeightPx = 1700f, edgeAcuityScore = 19.0f,
+                minAxisEdgeAcuity = 9.5f, maxAxisEdgeAcuity = 21.0f
+            )
+        )
+        // 4. Real sharp named portraits (Raymond, Corné) -> KEPT cleanly!
+        assertFalse(
+            "Sharp portrait Raymond (sharp=11.5, contrast=37.9, edge=33.5) must pass blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 140f, faceHeightPx = 160f, imageWidthPx = 1280f,
+                sharpnessScore = 11.5f, contrastScore = 37.9f, isGroupPhoto = false,
+                imageHeightPx = 1600f, edgeAcuityScore = 33.5f
+            )
+        )
+        assertFalse(
+            "Sharp portrait Corné (sharp=13.5, contrast=42.4, edge=48.7) must survive saved avatar check",
+            FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
+                sharpness48 = 13.5f, contrast48 = 42.4f, edgeAcuity48 = 48.7f,
+                bboxWidth = 0.14f, bboxHeight = 0.16f, qualityScore = 0.72f
+            )
+        )
+        // 5. Convention hall salience with realistic full-res measurements: Corné & Sara stay PRIMARY_SUBJECT,
+        //    while BOTH the small turned-away background guy behind Corné AND the right-edge walker become BACKGROUND_PASSERBY!
+        val salience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0, box = PersonMemoryEngine.FaceBox(0.52f, 0.43f, 0.618f, 0.495f),
+                    sharpnessScore = 14.5f, edgeAcuityScore = 31.9f, matchedPersonHeight = 0.39f, absEulerY = 4f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1, box = PersonMemoryEngine.FaceBox(0.415f, 0.465f, 0.512f, 0.525f),
+                    sharpnessScore = 12.8f, edgeAcuityScore = 26.3f, matchedPersonHeight = 0.35f, absEulerY = 7f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 2, box = PersonMemoryEngine.FaceBox(0.705f, 0.455f, 0.761f, 0.495f),
+                    sharpnessScore = 12.9f, edgeAcuityScore = 24.8f, matchedPersonHeight = 0.22f, absEulerY = 28f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 3, box = PersonMemoryEngine.FaceBox(0.86f, 0.475f, 0.96f, 0.535f),
+                    sharpnessScore = 9.0f, edgeAcuityScore = 19.0f, matchedPersonHeight = 0.28f, absEulerY = 20f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, salience[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, salience[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, salience[2])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, salience[3])
+    }
+
+    @Test
+    fun birdZoomLocalizationAndPersonMaskSubtraction_keepOutlinesTightOnBirdsNeverOnHairOrHands() {
+        // 1. Greenhouse portrait (Sara on right, green parrot on left shoulder): giant legacy top-half
+        //    tile (0.03, 0, 0.97, 0.58) must generate a focused left-shoulder zoomed search crop!
+        val giantTopHalf = PersonMemoryEngine.FaceBox(0.03f, 0.0f, 0.97f, 0.58f)
+        val saraFaceRight = PersonMemoryEngine.FaceBox(0.48f, 0.28f, 0.88f, 0.49f)
+        val zoomedCrops = SemanticSegmentationEngine.computeZoomedAnimalSearchCrops(
+            targetBox = giantTopHalf,
+            humanFaceBoxes = listOf(saraFaceRight)
+        )
+        assertTrue("Expected zoomed search crops for giant top-half bird tile", zoomedCrops.isNotEmpty())
+        assertTrue(
+            "First zoomed crop should tightly focus on the left shoulder beside Sara's face (right <= 0.62)",
+            zoomedCrops.first().right <= 0.62f && zoomedCrops.first().left <= 0.05f
+        )
+
+        // 2. Multi-pet zoom discovery bands cover BOTH arm/hand band (2 parrots selfie) AND shoulder band!
+        val selfieFaces = listOf(
+            PersonMemoryEngine.FaceBox(0.02f, 0.46f, 0.29f, 0.63f), // Sara left
+            PersonMemoryEngine.FaceBox(0.44f, 0.39f, 0.76f, 0.59f)  // Corné right
+        )
+        val selfieBands = SemanticSegmentationEngine.computeMultiPetZoomSearchBands(selfieFaces)
+        assertTrue(
+            "Selfie with 2 faces must include lower hand/arm band covering both perched parrots",
+            selfieBands.any { it.top >= 0.40f && it.bottom >= 0.90f && it.width >= 0.90f }
+        )
+        val greenhouseBands = SemanticSegmentationEngine.computeMultiPetZoomSearchBands(listOf(saraFaceRight))
+        assertTrue(
+            "Greenhouse portrait with Sara on right must include left-shoulder band covering the perched parrot",
+            greenhouseBands.any { it.left <= 0.05f && it.right <= 0.66f && it.top <= 0.25f }
+        )
+
+        // 3. Fallback refinement sub-windows split giant top-half box cleanly without swallowing Sara's face!
+        val subWindows = PetRecognitionEngine.computeRefinementSubWindows(giantTopHalf, listOf(saraFaceRight))
+        assertTrue("Must produce tight non-human refinement sub-windows", subWindows.isNotEmpty())
+        assertTrue(
+            "Every refinement sub-window must be strictly smaller than giant tile and avoid Sara's face center",
+            subWindows.all { w ->
+                w.area < giantTopHalf.area * 0.72f &&
+                    !PersonMemoryEngine.containsPoint(w, saraFaceRight.centerX, saraFaceRight.centerY)
+            }
+        )
+
+        // 4. Tier-2 fallback contour with YOLOv8n-seg `excludedPixelMask` (hair + hand) stays 100% on the
+        //    green parrot and NEVER wraps over the person's hair or bare hand!
+        val w = 64
+        val h = 64
+        val pixels = IntArray(w * h)
+        val personMask = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val isParrot = x in 14..32 && y in 16..38
+                val isHumanHairOrHand = (x in 34..58 && y in 8..46) || (x in 12..44 && y in 39..58)
+                if (isHumanHairOrHand) personMask[idx] = 0.92f
+                pixels[idx] = when {
+                    isParrot -> (0xFF shl 24) or (54 shl 16) or (178 shl 8) or 68 // emerald parrot feathers
+                    isHumanHairOrHand -> (0xFF shl 24) or (196 shl 16) or (150 shl 8) or 126 // warm skin / hair
+                    else -> (0xFF shl 24) or (46 shl 16) or (50 shl 8) or 56 // dark coat / glass bg
+                }
+            }
+        }
+        val pts = FaceClusteringEngine.extractFallbackSubjectContour(
+            pixels = pixels,
+            width = w,
+            height = h,
+            innerLeft = 10,
+            innerTop = 10,
+            innerRight = 56,
+            innerBottom = 56,
+            targetVertexCount = 48,
+            excludedPixelMask = personMask
+        )
+        assertTrue("Expected valid bird silhouette contour with person mask subtraction", pts.size >= 12)
+        val maxX = pts.maxOf { it.x }
+        val maxY = pts.maxOf { it.y }
+        assertTrue("Bird contour must NOT bleed right into person's hair (maxX=$maxX <= 36)", maxX <= 36f)
+        assertTrue("Bird contour must NOT bleed down onto person's hand/arm (maxY=$maxY <= 42)", maxY <= 42f)
+
+        // 5. RGB mask refiner aggressively carves out touching hand even at moderate person prob (0.38)
+        val aProbs = FloatArray(w * h)
+        val pProbs = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val isParrot = x in 14..32 && y in 16..38
+                val isHand = x in 12..40 && y in 39..56
+                aProbs[idx] = when {
+                    isParrot -> 0.88f
+                    isHand -> 0.50f
+                    else -> 0.04f
+                }
+                pProbs[idx] = if (isHand) 0.38f else 0.04f
+            }
+        }
+        val refined = SemanticSegmentationEngine.refineAnimalMaskWithRgbColors(
+            animalProbs = aProbs,
+            personProbs = pProbs,
+            otherAnimalProbs = FloatArray(w * h),
+            rgbPixels = pixels,
+            width = w,
+            height = h
+        )
+        assertTrue("Parrot interior must stay foreground (>= 0.80)", refined[26 * w + 22] >= 0.80f)
+        assertTrue("Touching human hand at p=0.38 must be carved out (< 0.20), was ${refined[46 * w + 24]}", refined[46 * w + 24] < 0.20f)
+    }
+
+    @Test
+    fun duplicateSameNameAndSameMemoryPeople_areAlwaysMergedAndBadHairOrSunglassesCoversDemoted() {
+        // 1. Two "Sara ❤️" groups (15 photos + 1 photo, BOTH favorited & linked to same memory, even colliding on 1 photo!)
+        val sara15 = PersonMemoryEngine.ActiveClusterSnapshot(
+            personId = "p_sara_main",
+            memoryId = "mem_sara",
+            name = "Sara ❤️",
+            isFavorite = true,
+            isHidden = false,
+            coverFaceId = "f1",
+            coverPhotoId = "img1",
+            sampleCount = 15,
+            photoIds = (1..15).map { "img$it" }.toSet(),
+            entityKind = PersonClusterEntity.KIND_HUMAN
+        )
+        val sara1SameMem = PersonMemoryEngine.ActiveClusterSnapshot(
+            personId = "p_sara_dup",
+            memoryId = "mem_sara",
+            name = "Sara ❤️",
+            isFavorite = true,
+            isHidden = false,
+            coverFaceId = "f_dup",
+            coverPhotoId = "img1", // overlaps img1!
+            sampleCount = 1,
+            photoIds = setOf("img1"),
+            entityKind = PersonClusterEntity.KIND_HUMAN
+        )
+        val sara1DiffMem = sara1SameMem.copy(personId = "p_sara_dup2", memoryId = "mem_sara_other", photoIds = setOf("img99"))
+        val petNamedSame = sara1SameMem.copy(personId = "p_pet_sara", memoryId = null, entityKind = PersonClusterEntity.KIND_PET_CAT)
+
+        val dupMerges = PersonMemoryEngine.planDuplicateIdentityMerges(
+            listOf(sara1SameMem, sara15, sara1DiffMem, petNamedSame)
+        )
+        assertEquals("Both duplicate human Sara ❤️ clusters must merge into p_sara_main", 2, dupMerges.size)
+        assertTrue(dupMerges.all { it.targetPersonId == "p_sara_main" })
+        assertEquals(setOf("p_sara_dup", "p_sara_dup2"), dupMerges.map { it.sourcePersonId }.toSet())
+        assertTrue("Different entityKind (pet) must NOT be merged into human cluster", dupMerges.none { it.sourcePersonId == "p_pet_sara" })
+
+        // 2. planReconciliation also merges two clusters explicitly sharing the SAME memoryId even on overlapping photo
+        val saraMemory = SavedPersonMemoryEntity(
+            memoryId = "mem_sara",
+            name = "Sara ❤️",
+            isFavorite = true,
+            updatedAtEpochMs = 1000L
+        )
+        val recPlan = PersonMemoryEngine.planReconciliation(
+            memories = listOf(saraMemory),
+            anchors = emptyList(),
+            clusters = listOf(sara15, sara1SameMem),
+            faces = emptyList()
+        )
+        assertTrue(
+            "Reconciliation must merge duplicate clusters sharing identical memoryId even with photo overlap",
+            recPlan.merges.any { it.targetPersonId == "p_sara_main" && it.sourcePersonId == "p_sara_dup" }
+        )
+
+        // 3. Pink wig / pure-hair crop without facial anatomy is flagged as hair-only (never accepted as BlazeFace/cover!)
+        assertTrue(
+            "Pure pink cosplay wig crop with Hair/Wig/Flower and zero facial anatomy must be flagged",
+            SmartObjectVocabulary.isHairOnlyWithoutFaceAnatomy(
+                listOf("Hair" to 0.92f, "Wig" to 0.84f, "Flower" to 0.71f, "Pink" to 0.65f)
+            )
+        )
+        assertFalse(
+            "Real cosplayer portrait showing skin & smile alongside pink wig must NOT be flagged as hair-only",
+            SmartObjectVocabulary.isHairOnlyWithoutFaceAnatomy(
+                listOf("Hair" to 0.88f, "Skin" to 0.86f, "Smile" to 0.74f, "Wig" to 0.60f)
+            )
+        )
+
+        // 4. Clean smiling frontal open-eye portrait decisively beats BOTH pink-wig BlazeFace-only crop
+        //    AND oversized sunglasses + phone-covering-mouth crop for cover selection!
+        val cleanSmilingSara = FaceClusteringEngine.computeFaceQualityScore(
+            faceWidthPx = 160f, faceHeightPx = 180f, imageWidthPx = 1000f,
+            eulerY = 6f, eulerX = 3f,
+            leftEyeOpen = 0.92f, rightEyeOpen = 0.90f, smilingProb = 0.85f,
+            sharpnessScore = 18f, eulerZ = 4f, detectedByMlKit = true, landmarkCompletenessCount = 4
+        )
+        val pinkWigOccluded = FaceClusteringEngine.computeFaceQualityScore(
+            faceWidthPx = 380f, faceHeightPx = 400f, imageWidthPx = 1000f,
+            eulerY = 0f, eulerX = 0f,
+            leftEyeOpen = null, rightEyeOpen = null, smilingProb = null,
+            sharpnessScore = 44f, eulerZ = 34f, detectedByMlKit = false, landmarkCompletenessCount = 4
+        )
+        val sunglassesPhoneMouth = FaceClusteringEngine.computeFaceQualityScore(
+            faceWidthPx = 320f, faceHeightPx = 340f, imageWidthPx = 1000f,
+            eulerY = 5f, eulerX = 2f,
+            leftEyeOpen = 0.08f, rightEyeOpen = 0.12f, smilingProb = null,
+            sharpnessScore = 30f, eulerZ = 2f, detectedByMlKit = true, landmarkCompletenessCount = 3
+        )
+        assertTrue(
+            "Clean smiling portrait ($cleanSmilingSara) must crush occluded pink-wig crop ($pinkWigOccluded)",
+            cleanSmilingSara > pinkWigOccluded + 0.35f
+        )
+        assertTrue(
+            "Clean smiling portrait ($cleanSmilingSara) must decisively beat sunglasses+phone crop ($sunglassesPhoneMouth)",
+            cleanSmilingSara > sunglassesPhoneMouth + 0.25f
+        )
+    }
 }

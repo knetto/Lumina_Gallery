@@ -88,7 +88,7 @@ object AnimalTaxonomy {
     private val HUMAN_CUE_INDICES: IntArray = intArrayOf(
         399, 400, 411, 419, 445, 452, 457, 459, 474, 501, 515, 518, 552, 560, 568, 570, 578,
         584, 585, 608, 610, 614, 617, 629, 638, 639, 643, 652, 655, 667, 678, 691, 697, 735,
-        796, 808, 824, 834, 836, 837, 841, 869, 887, 903, 906, 981, 982, 983,
+        796, 808, 824, 834, 836, 837, 841, 842 /* swimming trunks */, 869, 887, 903, 906, 981, 982, 983,
         433 /* bathing cap */, 443 /* bib */, 529 /* diaper */, 793 /* shower cap */
     )
 
@@ -297,14 +297,13 @@ object AnimalTaxonomy {
         // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles
         if (crop.fakeFaceMass >= 0.22f && crop.fakeFaceMass > humanEvidence) return true
         if (yoloSawNoPerson && crop.fakeFaceMass >= 0.18f && crop.fakeFaceMass > semanticHumanEvidence) return true
-        // Purely inanimate object crop where ML Kit ran and saw zero strong human portrait cues.
-        // When YOLOv8n-seg ran and confirmed NO person wraps this face, do not let geometry-only
-        // BlazeFace/ML Kit confidence rescue shelf figurines or vinyl toys!
-        if (!isConfirmedHumanGroupScene && hasMlKitCropLabels &&
+        // Purely inanimate object crop where ML Kit ran and saw zero strong human portrait cues
+        // (or saw zero labels at all on a dim/monochrome object while YOLOv8n-seg confirmed no person!).
+        if (!isConfirmedHumanGroupScene &&
             mlKitHumanConfidence < 0.48f && crop.humanCueMass < 0.12f
         ) {
-            if (neuralFaceConfidence < 0.76f && crop.inanimateObjectMass >= 0.62f) return true
-            if (yoloSawNoPerson && crop.inanimateObjectMass >= 0.66f) return true
+            if (hasMlKitCropLabels && neuralFaceConfidence < 0.76f && crop.inanimateObjectMass >= 0.62f) return true
+            if (yoloSawNoPerson && crop.inanimateObjectMass >= 0.62f) return true
         }
         if (wholePhoto != null) {
             // A photo that is overwhelmingly a monkey: faces inside it are the monkey's.

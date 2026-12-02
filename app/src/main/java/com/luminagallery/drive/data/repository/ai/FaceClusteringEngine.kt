@@ -168,7 +168,8 @@ object FaceClusteringEngine {
         val sharpnessScore: Float = 0f,
         val ageBand: FaceAgeBand = FaceAgeBand.STANDARD,
         val edgeAcuityScore: Float = 0f,
-        val matchedPersonHeight: Float = 0f
+        val matchedPersonHeight: Float = 0f,
+        val absEulerY: Float = 0f
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -756,9 +757,9 @@ object FaceClusteringEngine {
         // AND huddled group faces where a shoulder/hand/wide laugh obscures the mouth!
         val presentEyeCount = (if (eyeA != null) 1 else 0) + (if (eyeB != null) 1 else 0)
         val allowEdgeCroppedSingleEye = allowPartialForegroundLandmarks &&
-            isGiantCloseup &&
             touchesHorizontalBorder &&
-            (hasClassification || w >= 180f)
+            ((isGiantCloseup && (hasClassification || w >= 180f)) ||
+                (relWidth >= 0.15f && w >= 120f && hasClassification))
         if (presentEyeCount < 2 && !(allowEdgeCroppedSingleEye && presentEyeCount == 1 && nose != null && mouth != null)) {
             return false
         }
@@ -855,7 +856,8 @@ object FaceClusteringEngine {
         mouth: Point2D?,
         minFacePx: Float = 46f,
         imageHeightPx: Float = 0f,
-        minRelSizeOverride: Float? = null
+        minRelSizeOverride: Float? = null,
+        allowLargeRoll: Boolean = false
     ): Boolean {
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
@@ -878,16 +880,92 @@ object FaceClusteringEngine {
         if (!isLargeForeground && (nose == null || mouth == null)) return false
         if (nose == null && mouth == null) return false
 
-        val (leftEye, rightEye) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+        val (leftEye, rightEye) = if (allowLargeRoll) {
+            orderAnatomicalEyePair(eyeA, eyeB, nose, mouth)
+        } else {
+            if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+        }
         val ex = rightEye.x - leftEye.x
         val ey = rightEye.y - leftEye.y
         val eyeDist = hypot(ex.toDouble(), ey.toDouble()).toFloat()
+        if (eyeDist < 3f) return false
+        val ux = ex / eyeDist
+        val uy = ey / eyeDist
+        val vx = -uy
+        val vy = ux
+        val boxSpanAlongEyes = if (allowLargeRoll) {
+            (abs(ux) * w + abs(uy) * h).coerceAtLeast(min(w, h))
+        } else {
+            w
+        }
         // Foreshortened inter-ocular distance on 3/4 turn can be slightly narrower
-        if (eyeDist < w * 0.14f || eyeDist > w * 0.68f) return false
+        if (eyeDist < boxSpanAlongEyes * 0.14f || eyeDist > boxSpanAlongEyes * 0.68f) return false
+        val midEyeX = (leftEye.x + rightEye.x) * 0.5f
         val midEyeY = (leftEye.y + rightEye.y) * 0.5f
-        if (nose != null && nose.y <= midEyeY) return false
-        if (mouth != null && mouth.y <= (nose?.y ?: midEyeY)) return false
+        var noseRelY: Float? = null
+        if (nose != null) {
+            val ny = (nose.x - midEyeX) * vx + (nose.y - midEyeY) * vy
+            if (ny <= 0f) return false
+            noseRelY = ny
+        }
+        if (mouth != null) {
+            val my = (mouth.x - midEyeX) * vx + (mouth.y - midEyeY) * vy
+            if (my <= (noseRelY ?: 0f)) return false
+        }
         return true
+    }
+
+    /**
+     * Determines whether a photo should be trusted as a real multi-person group scene for relaxing
+     * single-face inanimate vetoes. Crucially returns `false` when YOLOv8n-seg ran on the photo
+     * and confirmed ZERO persons AND whole-photo ML Kit saw ZERO human/group cues — preventing 2+
+     * letter/pattern hallucinations on a billboard ("FAIR PLAY CASINO") from disabling inanimate vetoes!
+     */
+    fun isConfirmedHumanGroupScene(
+        gate1FaceCount: Int,
+        existingHumanCount: Int,
+        scenePersonCount: Int,
+        sceneRan: Boolean,
+        hasWholePhotoHumanOrGroupCue: Boolean
+    ): Boolean {
+        val total = gate1FaceCount + existingHumanCount
+        if (total < 2) return false
+        if (existingHumanCount >= 1) return true
+        if (sceneRan && scenePersonCount == 0 && !hasWholePhotoHumanOrGroupCue) return false
+        return true
+    }
+
+    /**
+     * Detects when a photo's subjects are predominantly oriented sideways (`±90°`) or upside down
+     * (`180°`) from pre-tile candidate roll angles (`eulerZ`) so tiled group detection can rotate
+     * the working image upright and catch every remaining friend (including sunglasses/small faces)!
+     * Returns the clockwise rotation angle (`-90f`, `+90f`, or `180f`) to make faces upright, or `null`.
+     */
+    fun detectDominantSidewaysRollAngle(eulerZValues: List<Float>): Float? {
+        if (eulerZValues.isEmpty()) return null
+        var upright = 0
+        var needNeg90 = 0
+        var needPos90 = 0
+        var need180 = 0
+        for (raw in eulerZValues) {
+            // Normalize into (-180..180]
+            var z = raw % 360f
+            if (z > 180f) z -= 360f
+            if (z <= -180f) z += 360f
+            when {
+                abs(z) <= 45f -> upright++
+                z in -135f..-55f -> needNeg90++
+                z in 55f..135f -> needPos90++
+                abs(z) >= 145f -> need180++
+            }
+        }
+        val bestRotated = max(needNeg90, max(needPos90, need180))
+        if (bestRotated == 0 || bestRotated < upright) return null
+        return when (bestRotated) {
+            needNeg90 -> -90f
+            needPos90 -> 90f
+            else -> 180f
+        }
     }
 
     /**
@@ -1054,7 +1132,7 @@ object FaceClusteringEngine {
             metrics.flatRegionFraction >= 0.72f &&
             metrics.hardEdgeFraction >= 0.06f &&
             metrics.topQuantizedColorShare >= 0.80f &&
-            (metrics.midToneFraction <= 0.28f || hasArtOrMonochromeLabel || hasFigurineOrToyCue)
+            ((metrics.midToneFraction <= 0.28f && metrics.activeToneBins <= 8) || hasArtOrMonochromeLabel || hasFigurineOrToyCue)
         if (flatVectorCartoon) return true
 
         // 3B. Matte vinyl Funko Pop / painted anime figurine corroborated by toy/figurine scene/crop cue:
@@ -1080,6 +1158,85 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Rejects false-positive pareidolia "faces" hallucinated on dark red/LED-lit inanimate objects
+     * (e.g., Lego towers, dark spires, lamps, shadows) when YOLOv8n-seg ran on the photo and saw
+     * NO person wrapping this location AND ML Kit/ImageNet found NO human portrait evidence on
+     * the candidate crop.
+     *
+     * Genuine neon/club portraits pass cleanly because they have either a YOLOv8n-seg `person`
+     * detection (`yoloPersonScore >= 0.45`), ML Kit human cues (`>= 0.50`), ImageNet human cues,
+     * large foreground close-up size with strong face confirmation, or dual ML Kit + BlazeFace lock.
+     */
+    fun isUnconfirmedDarkOrColorCastPareidolia(
+        relWidth: Float,
+        hasExtremeColorCast: Boolean,
+        yoloPersonScore: Float,
+        mlKitHumanConfidence: Float,
+        cropHumanCueMass: Float,
+        detectedByMlKit: Boolean,
+        hasClassification: Boolean,
+        landmarkCompletenessCount: Int,
+        neuralFaceConfidence: Float,
+        isConfirmedHumanGroupScene: Boolean = false,
+        cropMeanLuma: Float = 128f,
+        scenePersonCount: Int = -1,
+        hasWholePhotoHumanCue: Boolean = false
+    ): Boolean {
+        val yoloRanAndSawNoPerson = yoloPersonScore in 0f..0.44f
+        if (!yoloRanAndSawNoPerson) return false
+
+        val hasSemanticHumanCue = mlKitHumanConfidence >= 0.50f || cropHumanCueMass >= 0.16f
+        val isDualConfirmedFace = detectedByMlKit &&
+            hasClassification &&
+            landmarkCompletenessCount >= 4 &&
+            neuralFaceConfidence >= 0.80f
+
+        if (hasExtremeColorCast) {
+            // Extreme single-channel LED / red-room dark lighting amplifies shadow noise into
+            // pareidolia when monochrome + shadow-lift passes run without a detected person!
+            if (!hasSemanticHumanCue) {
+                if (relWidth < 0.15f) {
+                    return !isDualConfirmedFace
+                }
+                val strongSinglePortrait = (detectedByMlKit && hasClassification && landmarkCompletenessCount >= 4) ||
+                    neuralFaceConfidence >= 0.86f
+                if (!strongSinglePortrait) return true
+            }
+            if (cropMeanLuma in 0.01f..28f && mlKitHumanConfidence < 0.55f && !isDualConfirmedFace) {
+                return true
+            }
+        }
+
+        // Whole-photo zero-person inanimate pareidolia veto (e.g. "FAIR PLAY CASINO" billboard letters,
+        // street signs, steel towers, building facades, tree branches): when YOLOv8n-seg confirmed ZERO
+        // persons in the ENTIRE photo AND whole-photo ML Kit saw ZERO human/group cues AND this crop
+        // itself has ZERO human cues, reject even larger sign/letter hallucinations up to 24% width!
+        if (yoloPersonScore <= 0.01f &&
+            scenePersonCount == 0 &&
+            !hasWholePhotoHumanCue &&
+            relWidth < 0.24f &&
+            mlKitHumanConfidence < 0.50f &&
+            cropHumanCueMass < 0.14f
+        ) {
+            val strongDualFace = isDualConfirmedFace && neuralFaceConfidence >= 0.84f
+            if (!strongDualFace) return true
+        }
+
+        // General small inanimate pareidolia when YOLOv8n-seg saw ZERO person at this location and
+        // neither ML Kit nor ImageNet saw any human cue on the tight face crop.
+        if (yoloPersonScore <= 0.01f &&
+            !isConfirmedHumanGroupScene &&
+            relWidth < 0.105f &&
+            mlKitHumanConfidence < 0.45f &&
+            cropHumanCueMass < 0.12f &&
+            !isDualConfirmedFace
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
      * Evaluates a standardized `48×48` inner-face crop from a previously saved People avatar to
      * prune blurry, low-resolution, or super-small unnamed 1-photo background faces during cleanup.
      */
@@ -1089,14 +1246,38 @@ object FaceClusteringEngine {
         edgeAcuity48: Float,
         bboxWidth: Float,
         bboxHeight: Float,
-        qualityScore: Float
+        qualityScore: Float,
+        minAxisEdgeAcuity48: Float = 0f,
+        maxAxisEdgeAcuity48: Float = 0f
     ): Boolean {
         if (bboxWidth < 0.044f || bboxHeight < 0.040f) return true
         if (sharpness48 > 0f && sharpness48 < 5.8f && (edgeAcuity48 <= 0f || edgeAcuity48 < 34f)) {
             return true
         }
-        // Motion-blurred medium/large unnamed passerby smudge (very weak Sobel edges + weak Laplacian)
-        if (bboxWidth < 0.16f && edgeAcuity48 > 0f && edgeAcuity48 < 18.5f && sharpness48 > 0f && sharpness48 < 9.0f) {
+        // Contrast-invariant out-of-focus bokeh detector: dark hair/headband next to pale skin
+        // keeps 1st-derivative Sobel edgeAcuity & contrast high while 2nd-derivative Laplacian collapses!
+        if (sharpness48 > 0f && sharpness48 < 10.5f && edgeAcuity48 >= 18f && contrast48 >= 22f) {
+            val sharpToEdge = sharpness48 / edgeAcuity48
+            val sharpToContrast = sharpness48 / contrast48
+            if (sharpToEdge < 0.23f && sharpToContrast < 0.23f) {
+                return true
+            }
+        }
+        // Directional 1D motion-blur smear on saved unnamed edge-walkers (e.g. horizontal walking blur)
+        if (bboxWidth < 0.18f && minAxisEdgeAcuity48 > 0f && maxAxisEdgeAcuity48 >= 18f) {
+            val axisRatio = minAxisEdgeAcuity48 / maxAxisEdgeAcuity48
+            if ((minAxisEdgeAcuity48 < 12.5f && axisRatio < 0.56f && sharpness48 > 0f && sharpness48 < 11.0f) ||
+                (maxAxisEdgeAcuity48 >= 22f && minAxisEdgeAcuity48 < 22f && axisRatio < 0.55f)
+            ) {
+                return true
+            }
+        }
+        // Motion-blurred medium/large unnamed passerby smudge (weak Sobel edges + weak Laplacian)
+        if (bboxWidth < 0.16f && edgeAcuity48 > 0f && sharpness48 > 0f && (
+                (edgeAcuity48 < 18.5f && sharpness48 < 9.0f) ||
+                    (edgeAcuity48 < 20.5f && sharpness48 < 7.8f)
+                )
+        ) {
             return true
         }
         if ((bboxWidth < 0.055f || bboxHeight < 0.050f) &&
@@ -1131,7 +1312,9 @@ object FaceClusteringEngine {
         contrastScore: Float,
         isGroupPhoto: Boolean,
         imageHeightPx: Float = 0f,
-        edgeAcuityScore: Float = 0f
+        edgeAcuityScore: Float = 0f,
+        minAxisEdgeAcuity: Float = 0f,
+        maxAxisEdgeAcuity: Float = 0f
     ): Boolean {
         val minSidePx = min(faceWidthPx, faceHeightPx)
         val relWidth = if (imageWidthPx > 0f) faceWidthPx / imageWidthPx else 0f
@@ -1139,20 +1322,52 @@ object FaceClusteringEngine {
         val relMaxDim = if (maxImageDim > 0f) ((faceWidthPx + faceHeightPx) * 0.5f) / maxImageDim else relWidth
 
         // 1. Completely out-of-focus bokeh / unreadable blur smudge at any size
-        val minSharpFloor = if (relWidth >= 0.16f) 4.8f else 6.0f
+        val minSharpFloor = if (relWidth >= 0.16f) 4.8f else 6.2f
         if (sharpnessScore > 0f && sharpnessScore < minSharpFloor) return true
+
+        // 1B. Contrast-invariant out-of-focus bokeh check: high-contrast dark hair/headband/background
+        //     beside skin preserves large Sobel 1st-derivative & contrast even when the face is totally
+        //     soft bokeh, whereas the 2nd-derivative Laplacian / Sobel ratio (`sharp / edge`) collapses!
+        if (relWidth < 0.18f && sharpnessScore > 0f && sharpnessScore < 10.5f &&
+            edgeAcuityScore >= 18f && contrastScore >= 22f
+        ) {
+            val sharpToEdge = sharpnessScore / edgeAcuityScore
+            val sharpToContrast = sharpnessScore / contrastScore
+            if (sharpToEdge < 0.23f && sharpToContrast < 0.23f) {
+                return true
+            }
+        }
 
         // 2. Soft-focus or motion-blurred walker smudge (even at medium/large size up to 18% width!):
         //    Clear indoor/sunset portraits keep real eye/nose/lip Sobel gradients (edgeAcuity >= 22..28),
-        //    whereas motion-streaked passersby collapse BOTH edgeAcuity and sharpness relative to contrast!
+        //    whereas motion-streaked passersby collapse BOTH edgeAcuity and sharpness (or collapse one
+        //    gradient axis under directional horizontal walking blur!).
         if (relWidth < 0.18f && edgeAcuityScore > 0f) {
             if (edgeAcuityScore < 16f && (sharpnessScore <= 0f || sharpnessScore < 9.5f)) {
+                return true
+            }
+            if (edgeAcuityScore < 20.5f && sharpnessScore > 0f && sharpnessScore < 7.8f) {
                 return true
             }
             if (edgeAcuityScore < 19.5f && sharpnessScore > 0f && sharpnessScore < 9.2f &&
                 (contrastScore <= 0f || edgeAcuityScore / max(contrastScore, 18f) < 0.80f)
             ) {
                 return true
+            }
+            // Directional motion-blur smear (e.g. horizontal walking blur wiping out |gx| while keeping |gy|
+            // sharp — vertical brow/hairline edges can keep 2D Laplacian elevated even under severe 1D smear,
+            // and the min/max axis ratio stays contrast-invariant across both dim and bright skin tones!)
+            if (minAxisEdgeAcuity > 0f && maxAxisEdgeAcuity >= 18f) {
+                val axisRatio = minAxisEdgeAcuity / maxAxisEdgeAcuity
+                val moderateSmear = minAxisEdgeAcuity < 12.5f &&
+                    axisRatio < 0.56f &&
+                    sharpnessScore > 0f && sharpnessScore < 11.0f
+                val severeDirectionalSmear = maxAxisEdgeAcuity >= 22f &&
+                    minAxisEdgeAcuity < 22f &&
+                    axisRatio < 0.55f
+                if (moderateSmear || severeDirectionalSmear) {
+                    return true
+                }
             }
         }
 
@@ -1180,7 +1395,7 @@ object FaceClusteringEngine {
             if (contrastScore > 0f && (contrastScore < 14f || (contrastScore < 18f && !crispBacklitFocus && (sharpnessScore <= 0f || sharpnessScore < 15f)))) {
                 return true
             }
-            if (edgeAcuityScore > 0f && edgeAcuityScore < 25f && (sharpnessScore <= 0f || sharpnessScore < 13.5f)) {
+            if (edgeAcuityScore > 0f && edgeAcuityScore < 25f && !crispBacklitFocus && (sharpnessScore <= 0f || sharpnessScore < 13.5f)) {
                 return true
             }
         }
@@ -1225,40 +1440,45 @@ object FaceClusteringEngine {
             val relH = f.box.height
             val nearOuterBorder = f.box.centerX < 0.08f || f.box.centerX > 0.92f ||
                 f.box.centerY < 0.08f || f.box.centerY > 0.92f
-            val nearMotionEdge = f.box.centerX < 0.13f || f.box.centerX > 0.87f ||
-                f.box.left < 0.02f || f.box.right > 0.98f
+            val nearMotionEdge = f.box.centerX < 0.15f || f.box.centerX > 0.85f ||
+                f.box.left < 0.025f || f.box.right > 0.975f
 
-            // 1. Dwarfed background bystander behind foreground subjects (strictly `< 0.062f` so
+            // 1. Dwarfed background bystander behind foreground subjects (strictly `< 0.064f` so
             //    mid-ground group members like a 6.5% dinner-table guest stay PRIMARY_SUBJECT!)
             val severelyDwarfed = maxRelWidth >= 0.085f &&
                 relW < maxRelWidth * 0.44f &&
                 relW < 0.062f
             val corroboratedDwarfedBackground = maxRelWidth >= 0.085f &&
-                relW < maxRelWidth * 0.60f &&
-                relW < 0.062f && (
+                relW < maxRelWidth * 0.62f &&
+                relW < 0.064f && (
                     // Physically much further back according to YOLOv8n-seg person body height
-                    (maxForegroundPersonHeight >= 0.25f && f.matchedPersonHeight > 0f && f.matchedPersonHeight < maxForegroundPersonHeight * 0.58f) ||
+                    (maxForegroundPersonHeight >= 0.25f && f.matchedPersonHeight > 0f && f.matchedPersonHeight < maxForegroundPersonHeight * 0.66f) ||
                         // Peeking head behind foreground shoulders with no foreground person body at all
                         (maxForegroundPersonHeight >= 0.28f && f.matchedPersonHeight <= 0f) ||
                         // Noticeably softer focus than primary foreground subjects
-                        (maxForegroundSharpness >= 14f && f.sharpnessScore > 0f && f.sharpnessScore < maxForegroundSharpness * 0.72f) ||
+                        (maxForegroundSharpness >= 12f && f.sharpnessScore > 0f && f.sharpnessScore < maxForegroundSharpness * 0.72f) ||
+                        // Turned away / candidly looking sideways behind foreground posed subjects
+                        f.absEulerY >= 24f ||
                         nearOuterBorder
                     )
             val dwarfedByForeground = severelyDwarfed || corroboratedDwarfedBackground
 
             // 2. Out-of-focus bokeh OR motion-blurred passerby walking across the frame edge
-            val bokehBlurredBackground = maxForegroundSharpness >= 18f &&
+            val bokehBlurredBackground = maxForegroundSharpness >= 16f &&
                 relW < maxRelWidth * 0.65f &&
                 relW < 0.085f &&
                 f.sharpnessScore > 0f &&
-                f.sharpnessScore < maxForegroundSharpness * 0.42f
+                f.sharpnessScore < maxForegroundSharpness * 0.46f
             val largeMotionBlurredPasserby = relW < 0.16f && (
-                (maxForegroundSharpness >= 15f && f.sharpnessScore > 0f &&
-                    f.sharpnessScore < maxForegroundSharpness * 0.44f &&
-                    (f.edgeAcuityScore <= 0f || maxForegroundEdgeAcuity <= 0f || f.edgeAcuityScore < maxForegroundEdgeAcuity * 0.60f)) ||
-                    (nearMotionEdge && maxForegroundSharpness >= 13f &&
+                (maxForegroundSharpness >= 12f && f.sharpnessScore > 0f &&
+                    f.sharpnessScore < maxForegroundSharpness * 0.52f &&
+                    (f.edgeAcuityScore <= 0f || maxForegroundEdgeAcuity <= 0f || f.edgeAcuityScore < maxForegroundEdgeAcuity * 0.68f)) ||
+                    (nearMotionEdge && maxForegroundSharpness >= 12f &&
                         f.sharpnessScore > 0f && f.sharpnessScore < 13.5f &&
-                        f.sharpnessScore < maxForegroundSharpness * 0.64f)
+                        (f.sharpnessScore < maxForegroundSharpness * 0.68f ||
+                            (f.edgeAcuityScore > 0f && maxForegroundEdgeAcuity > 0f &&
+                                f.edgeAcuityScore < maxForegroundEdgeAcuity * 0.68f &&
+                                f.sharpnessScore < maxForegroundSharpness * 0.78f)))
                 )
 
             // 3. Super-small stray faces in non-group scenes never spawn brand-new unnamed clusters;
@@ -2159,7 +2379,9 @@ object FaceClusteringEngine {
         innerRight: Int,
         innerBottom: Int,
         targetVertexCount: Int = 48,
-        excludedRects: List<IntArray> = emptyList()
+        excludedRects: List<IntArray> = emptyList(),
+        excludedPixelMask: FloatArray? = null,
+        excludedMaskThreshold: Float = 0.36f
     ): List<Point2D> {
         val total = width * height
         if (width < 24 || height < 24 || pixels.size < total) return emptyList()
@@ -2167,8 +2389,12 @@ object FaceClusteringEngine {
         val it = innerTop.coerceIn(2, height - 6)
         val ir = innerRight.coerceIn(il + 4, width - 2)
         val ib = innerBottom.coerceIn(it + 4, height - 2)
+        val maskArr = excludedPixelMask?.takeIf { it.size >= total }
 
         fun isExcluded(x: Int, y: Int): Boolean {
+            if (maskArr != null && maskArr[y * width + x] >= excludedMaskThreshold) {
+                return true
+            }
             for (rect in excludedRects) {
                 if (rect.size >= 4 && x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]) {
                     return true
@@ -2177,7 +2403,8 @@ object FaceClusteringEngine {
             return false
         }
 
-        // Quantize outer border ring into 4-bit RGB buckets (4096 bins) to capture multi-color backgrounds
+        // Quantize outer border ring (plus any excluded human skin/hair/clothing pixels!) into 4-bit
+        // RGB buckets so nearby hands, forearms, and hair are actively modeled as background!
         val binCount = IntArray(4096)
         val binR = IntArray(4096)
         val binG = IntArray(4096)
@@ -2187,7 +2414,7 @@ object FaceClusteringEngine {
             val row = y * width
             for (x in 0 until width) {
                 val inside = x in il until ir && y in it until ib
-                if (inside) continue
+                if (inside && !isExcluded(x, y)) continue
                 val p = pixels[row + x]
                 val r = (p ushr 16) and 0xFF
                 val g = (p ushr 8) and 0xFF
@@ -4792,9 +5019,10 @@ object FaceClusteringEngine {
 
     /**
      * Studio-grade portrait quality scorer for picking a person's circular cover avatar:
-     * rewards crisp native focus sharpness, near-frontal straight-on pose (`|yaw| <= 12°`,
-     * `|pitch| <= 10°`), both eyes wide open (penalizing mid-blink shots!), clear framing size,
-     * and a gentle natural smile bonus.
+     * rewards crisp native focus sharpness, near-frontal upright straight-on pose (`|yaw| <= 12°`,
+     * `|pitch| <= 10°`, `|roll| <= 18°`), BOTH eyes wide open (heavily demoting mid-blink, hair-
+     * occluded, sunglasses, or non-MLKit BlazeFace-only crops!), visible unobscured mouth/smile,
+     * and clean portrait framing without letting oversized noisy hair/occluded crops dominate.
      */
     fun computeFaceQualityScore(
         faceWidthPx: Float,
@@ -4805,21 +5033,32 @@ object FaceClusteringEngine {
         leftEyeOpen: Float? = null,
         rightEyeOpen: Float? = null,
         smilingProb: Float? = null,
-        sharpnessScore: Float = 0f
+        sharpnessScore: Float = 0f,
+        eulerZ: Float = 0f,
+        detectedByMlKit: Boolean = true,
+        landmarkCompletenessCount: Int = 4
     ): Float {
         val sizeRatio = if (imageWidthPx > 0f) {
             ((faceWidthPx + faceHeightPx) * 0.5f / imageWidthPx).coerceIn(0f, 0.7f)
         } else {
             0.15f
         }
-        val sizeScore = (sizeRatio / 0.35f).coerceIn(0f, 1f) * 0.28f
+        // Saturate size reward cleanly around natural portrait framing (~24% width) so a crisp
+        // portrait is never beaten by an oversized hair-covered or phone-occluded close-up!
+        val sizeScore = (sizeRatio / 0.24f).coerceIn(0f, 1f) * 0.22f
 
         val absYaw = abs(eulerY).coerceIn(0f, 89f)
         val absPitch = abs(eulerX).coerceIn(0f, 89f)
+        val absRoll = abs(eulerZ).coerceIn(0f, 180f)
         val yawRad = Math.toRadians(absYaw.toDouble())
         val pitchRad = Math.toRadians(absPitch.toDouble())
-        val studioFrontalBonus = if (absYaw <= 12f && absPitch <= 10f) 0.04f else 0f
-        val frontalScore = (cos(yawRad) * cos(pitchRad)).toFloat().coerceIn(0f, 1f) * 0.24f + studioFrontalBonus
+        val rollFactor = when {
+            absRoll <= 18f -> 1.0f
+            absRoll <= 45f -> 1.0f - ((absRoll - 18f) / 27f) * 0.35f
+            else -> 0.45f
+        }
+        val studioFrontalBonus = if (absYaw <= 12f && absPitch <= 10f && absRoll <= 18f) 0.04f else 0f
+        val frontalScore = (cos(yawRad) * cos(pitchRad)).toFloat().coerceIn(0f, 1f) * rollFactor * 0.22f + studioFrontalBonus
 
         val eyeMean = when {
             leftEyeOpen != null && rightEyeOpen != null -> ((leftEyeOpen + rightEyeOpen) * 0.5f).coerceIn(0f, 1f)
@@ -4827,21 +5066,37 @@ object FaceClusteringEngine {
             rightEyeOpen != null -> rightEyeOpen.coerceIn(0f, 1f)
             else -> null
         }
+        val eyeMin = when {
+            leftEyeOpen != null && rightEyeOpen != null -> min(leftEyeOpen, rightEyeOpen).coerceIn(0f, 1f)
+            else -> eyeMean
+        }
         val eyeScore = when {
-            eyeMean == null -> 0.08f
-            eyeMean < 0.35f -> (eyeMean * 0.16f - 0.08f).coerceAtLeast(0f) // strongly demote blinking shots
-            eyeMean >= 0.75f -> eyeMean * 0.16f + 0.02f
-            else -> eyeMean * 0.16f
+            eyeMean == null -> 0.02f // unverified / occluded / sunglasses / BlazeFace-only
+            eyeMin != null && eyeMin < 0.25f -> (eyeMean * 0.08f).coerceAtLeast(0f) // blinking or one eye covered by hair/sunglasses
+            eyeMean < 0.35f -> (eyeMean * 0.14f - 0.05f).coerceAtLeast(0f)
+            eyeMean >= 0.75f && (eyeMin == null || eyeMin >= 0.60f) -> eyeMean * 0.24f + 0.02f
+            else -> eyeMean * 0.22f
         }
 
-        val smileBonus = (smilingProb?.coerceIn(0f, 1f) ?: 0.3f) * 0.06f
-
-        val sharpnessBonus = if (sharpnessScore > 0f) {
-            ((sharpnessScore - 6f) / 32f).coerceIn(0f, 1f) * 0.22f
+        val smileBonus = if (smilingProb != null) {
+            0.03f + smilingProb.coerceIn(0f, 1f) * 0.05f
         } else {
-            0.11f
+            0f
         }
 
-        return (sizeScore + frontalScore + eyeScore + smileBonus + sharpnessBonus).coerceIn(0f, 1f)
+        // Smooth sharpness bonus saturating at 28 so hyper-noisy hair strands don't beat smooth skin
+        val sharpnessBonus = if (sharpnessScore > 0f) {
+            ((sharpnessScore - 6f) / 22f).coerceIn(0f, 1f) * 0.18f
+        } else {
+            0.09f
+        }
+
+        val verificationPenalty = when {
+            !detectedByMlKit -> 0.16f
+            landmarkCompletenessCount < 4 -> 0.10f
+            else -> 0f
+        }
+
+        return (sizeScore + frontalScore + eyeScore + smileBonus + sharpnessBonus - verificationPenalty).coerceIn(0f, 1f)
     }
 }

@@ -209,7 +209,8 @@ internal object FaceOverlayGeometry {
                 } else null
             }
             val r = contourRect ?: mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
-            val foreheadPad = if (!item.isPet && contourRect == null) r.height * 0.22f else 0f
+            val isSidewaysHumanFallback = !item.isPet && contourRect == null && r.width > r.height * 1.10f
+            val foreheadPad = if (!item.isPet && contourRect == null && !isSidewaysHumanFallback) r.height * 0.22f else 0f
             val inExactInterior = tap.x >= r.left &&
                 tap.x <= r.right &&
                 tap.y >= (r.top - foreheadPad) &&
@@ -588,20 +589,22 @@ internal object FaceOverlayGeometry {
         val halfH = rect.height * 0.5f
         if (halfW <= 0.5f || halfH <= 0.5f) return emptyList()
 
+        val isSidewaysHuman = !isPet && rect.width > rect.height * 1.10f
         return List(count) { i ->
             val angle = (2.0 * PI * i) / count.toDouble()
             val sinA = sin(angle).toFloat()
             val v = (-cos(angle)).toFloat() // -1 at top forehead/crown -> +1 at bottom chin
-            val widthProfile = if (isPet) {
-                0.94f
-            } else if (v < 0f) {
-                0.97f - 0.10f * (v * v) // full rounded forehead dome
-            } else {
-                0.97f - 0.24f * (v * v) // smooth jawline taper toward chin
+            val widthProfile = when {
+                isPet -> 0.94f
+                isSidewaysHuman -> 1.04f // clean symmetric horizontal ellipse when face is lying sideways (±90°)
+                v < 0f -> 0.97f - 0.10f * (v * v) // full rounded forehead dome
+                else -> 0.97f - 0.24f * (v * v) // smooth jawline taper toward chin
             }
-            // ML Kit / BlazeFace boxes start near eyebrows — lift human crown smoothly over the full forehead!
+            // ML Kit / BlazeFace upright boxes start near eyebrows — lift upright human crown over full forehead,
+            // but NEVER stretch screen-UP onto a shoulder/ear when the face box is rotated sideways!
             val heightScale = when {
                 isPet -> 0.94f
+                isSidewaysHuman -> 0.96f
                 v < 0f -> 1.18f
                 else -> 1.03f
             }

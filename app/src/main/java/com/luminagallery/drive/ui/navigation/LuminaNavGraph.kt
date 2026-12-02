@@ -671,6 +671,30 @@ fun LuminaNavGraph(
                             },
                             onOpenCompare = { ids ->
                                 navController.navigate(CompareRoute(ids.joinToString(",")))
+                            },
+                            onOpenStoryMediaItem = { mediaItem ->
+                                originTracker.recordTappedMediaItem(mediaItem)
+                                val targetFolder = if (mediaItem.isLocal) {
+                                    LocalMediaRepository.LOCAL_BUCKET_ALL
+                                } else {
+                                    mediaItem.parentId.orEmpty()
+                                }
+                                navController.navigate(
+                                    ViewerRoute(
+                                        folderId = targetFolder,
+                                        initialItemId = mediaItem.id
+                                    )
+                                )
+                            },
+                            onOpenPhotoEditor = { mediaItem ->
+                                navController.navigate(
+                                    EditorRoute(
+                                        itemId = mediaItem.id,
+                                        sourceUri = mediaItem.localContentUri.orEmpty(),
+                                        displayName = mediaItem.name,
+                                        isLocal = mediaItem.isLocal
+                                    )
+                                )
                             }
                         )
                     }

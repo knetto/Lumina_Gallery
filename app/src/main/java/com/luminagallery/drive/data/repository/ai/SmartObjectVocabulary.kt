@@ -93,8 +93,10 @@ object SmartObjectVocabulary {
         "carving", "artifact", "ornament", "collectible", "souvenir", "robot", "lego",
         "visual arts", "craft", "origami", "vase", "teapot", "coffee mug", "pitcher", "goblet",
         "grille", "manhole cover", "pedestal", "stupa", "megalith", "obelisk", "lampshade",
-        "table lamp", "book jacket", "jigsaw puzzle", "tableware", "kitchenware", "appliance",
-        "computer graphics"
+        "table lamp", "book jacket", "book cover", "magazine", "newspaper", "brochure", "flyer",
+        "jigsaw puzzle", "tableware", "kitchenware", "appliance",
+        "computer graphics", "billboard", "signage", "street sign", "traffic sign", "neon sign",
+        "marquee", "advertising", "scoreboard"
     )
 
     /**
@@ -115,11 +117,43 @@ object SmartObjectVocabulary {
     private val INANIMATE_NO_HUMAN_MLKIT_LABELS: Set<String> = setOf(
         "product", "object", "material property", "metal", "wood", "stone", "rock", "paper",
         "paper product", "art", "gadget", "machine", "tool", "hardware", "furniture", "vehicle",
-        "car", "wheel", "tire", "building", "architecture", "plant", "flower", "food", "drinkware",
-        "mug", "cup", "bottle", "container", "display device", "television", "computer monitor",
-        "screenshot", "font", "text", "sign", "symbol", "logo", "electronic device", "electronics",
-        "clock", "candle", "balloon", "pot", "bowl", "plate", "shoe", "footwear", "bag", "luggage"
+        "car", "wheel", "tire", "building", "architecture", "tower", "spire", "castle", "plant",
+        "flower", "food", "drinkware", "mug", "cup", "bottle", "container", "display device",
+        "television", "computer monitor", "screenshot", "font", "text", "sign", "symbol", "logo",
+        "electronic device", "electronics", "clock", "candle", "balloon", "pot", "bowl", "plate",
+        "shoe", "footwear", "bag", "luggage", "darkness", "light", "lighting", "lamp", "lantern",
+        "flame", "fire", "neon", "laser", "brick", "building blocks", "black", "red", "shadow",
+        "night", "stage", "spotlight", "silhouette", "toy", "sculpture", "statue", "billboard",
+        "signage", "advertising", "street sign", "traffic sign", "neon sign", "marquee",
+        "utility pole", "pole", "tree", "branch", "sky", "cloud", "wire", "facade", "window",
+        "book cover", "magazine", "newspaper", "brochure", "flyer"
     )
+
+    private val NON_HAIR_FACIAL_ANATOMY_LABELS: Set<String> = setOf(
+        "person", "people", "human", "face", "selfie", "portrait",
+        "man", "woman", "boy", "girl", "dude", "adult", "youth", "child", "baby", "infant",
+        "newborn", "toddler", "skin", "flesh", "smile", "laugh", "mouth", "lip", "nose", "eye",
+        "eyebrow", "eyelash", "forehead", "cheek", "chin", "jaw", "beard", "mustache", "moustache",
+        "eyewear", "glasses", "sunglasses"
+    )
+
+    private val HAIR_ONLY_LABELS: Set<String> = setOf("hair", "hairstyle", "wig", "long hair", "bangs")
+
+    /**
+     * Returns `true` when ML Kit labeled a candidate crop with hair/wig cues (`>= 0.55`) but saw
+     * ZERO facial anatomy (no skin, face, eyes, mouth, smile, forehead, glasses, or person) —
+     * catching back-of-head cosplay wigs and hair-only cover crops.
+     */
+    internal fun isHairOnlyWithoutFaceAnatomy(cropMlKitLabels: List<Pair<String, Float>>): Boolean {
+        if (cropMlKitLabels.isEmpty()) return false
+        var hasHair = false
+        for ((raw, score) in cropMlKitLabels) {
+            val lower = raw.trim().lowercase(Locale.US)
+            if (lower in NON_HAIR_FACIAL_ANATOMY_LABELS && score >= 0.42f) return false
+            if (lower in HAIR_ONLY_LABELS && score >= 0.55f) hasHair = true
+        }
+        return hasHair
+    }
 
     /** Strong positive cues confirming a crop contains a real human face/portrait. */
     private val HUMAN_FACE_CONFIRM_KEYWORDS: Set<String> = setOf(
@@ -156,9 +190,14 @@ object SmartObjectVocabulary {
     // These labels describe the contents of the candidate crop. A face-shaped drawing can
     // score highly on a face detector and can even be labeled "Eye", "Mouth" or "Smile".
     private val PRINT_OR_CONFECTION_LABELS = setOf(
-        "flag", "flagpole", "banner", "poster", "sign", "street sign", "text", "font", "logo",
+        "flag", "flagpole", "banner", "poster", "sign", "street sign", "traffic sign", "neon sign",
+        "signage", "billboard", "advertising", "marquee", "scoreboard", "text", "font", "logo",
         "newspaper", "book jacket", "food", "cake", "icing", "cookie", "chocolate",
         "chocolate sauce", "candy", "confectionery", "dessert", "toy", "stuffed toy", "cartoon"
+    )
+    private val BILLBOARD_OR_SIGN_SCENE_LABELS = setOf(
+        "billboard", "signage", "sign", "street sign", "traffic sign", "neon sign",
+        "advertising", "marquee", "banner", "poster", "scoreboard", "font", "text", "logo"
     )
     private val PORTRAIT_SUBJECT_LABELS = setOf(
         "person", "people", "human", "selfie", "portrait", "man", "woman", "adult",
@@ -215,18 +254,36 @@ object SmartObjectVocabulary {
 
     internal fun isPrintedObjectOrConfectionCrop(
         cropMlKitLabels: List<Pair<String, Float>>,
-        cropImageNetLabels: List<Pair<String, Float>>
+        cropImageNetLabels: List<Pair<String, Float>>,
+        wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList()
     ): Boolean {
         var objectMl = 0f
+        var cropLivingHuman = 0f
         for ((label, score) in cropMlKitLabels) {
             val lower = label.trim().lowercase(Locale.US)
             if (lower in PORTRAIT_SUBJECT_LABELS && score >= 0.55f) return false
+            if (lower in LIVING_HUMAN_SUBJECT_LABELS && score > cropLivingHuman) cropLivingHuman = score
             if (lower in PRINT_OR_CONFECTION_LABELS) objectMl = maxOf(objectMl, score)
         }
         val objectImageNet = cropImageNetLabels.maxOfOrNull { (label, score) ->
             if (label.trim().lowercase(Locale.US) in PRINT_OR_CONFECTION_LABELS) score else 0f
         } ?: 0f
-        return objectMl >= 0.72f || objectImageNet >= 0.65f || (objectMl >= 0.48f && objectImageNet >= 0.25f)
+        if (objectMl >= 0.72f || objectImageNet >= 0.65f || (objectMl >= 0.48f && objectImageNet >= 0.25f)) {
+            return true
+        }
+        // Whole-photo billboard / street-sign / typography scene with zero humans in the scene
+        // and no living-human anatomy on the crop (stops letters like "FAIR PLAY" becoming faces!)
+        if (wholePhotoMlKitLabels.isNotEmpty() && cropLivingHuman < 0.52f) {
+            var wholeSign = 0f
+            var wholeHuman = 0f
+            for ((label, score) in wholePhotoMlKitLabels) {
+                val lower = label.trim().lowercase(Locale.US)
+                if (lower in BILLBOARD_OR_SIGN_SCENE_LABELS && score > wholeSign) wholeSign = score
+                if (lower in LIVING_HUMAN_SUBJECT_LABELS && score > wholeHuman) wholeHuman = score
+            }
+            if (wholeSign >= 0.62f && wholeHuman < 0.45f) return true
+        }
+        return false
     }
 
     /**
@@ -403,7 +460,7 @@ object SmartObjectVocabulary {
         var maxHumanConfirm = 0f
         var maxInanimateNoHumanConf = 0f
         var inanimateNoHumanCount = 0
-        if (isPrintedObjectOrConfectionCrop(cropMlKitLabels, cropImageNetLabels)) return true
+        if (isPrintedObjectOrConfectionCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels)) return true
         if (isArtworkOrDrawingCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels, neuralFaceConfidence)) return true
 
         val yoloSawNoPerson = yoloPersonScore in 0f..0.44f
@@ -497,13 +554,18 @@ object SmartObjectVocabulary {
         //    Skip when BlazeFace Full-Range strongly confirmed a real face (>= 0.76f) UNLESS YOLOv8n-seg
         //    explicitly ran on the photo and saw ZERO person wrapping this face (e.g. Funko Pop on shelf!).
         val topImageNetConf = cropImageNetLabels.firstOrNull()?.second ?: 0f
-        val allowInanimateNoHumanCheck = !isConfirmedHumanGroupScene &&
-            cropMlKitLabels.isNotEmpty() &&
+        val allowInanimateNoHumanCheck = (!isConfirmedHumanGroupScene || yoloSawNoPerson) &&
             !mlKitHasAnyHuman &&
             maxHumanConfirm < 0.25f &&
             (neuralFaceConfidence < 0.76f || yoloSawNoPerson)
         if (allowInanimateNoHumanCheck) {
-            if (maxInanimateNoHumanConf >= 0.52f || inanimateNoHumanCount >= 2 || topImageNetConf >= 0.25f) {
+            if (cropMlKitLabels.isNotEmpty()) {
+                val minInanimate = if (yoloSawNoPerson) 0.48f else 0.52f
+                val minImageNet = if (yoloSawNoPerson) 0.22f else 0.25f
+                if (maxInanimateNoHumanConf >= minInanimate || inanimateNoHumanCount >= 2 || topImageNetConf >= minImageNet) {
+                    return true
+                }
+            } else if (yoloSawNoPerson && topImageNetConf >= 0.26f) {
                 return true
             }
         }

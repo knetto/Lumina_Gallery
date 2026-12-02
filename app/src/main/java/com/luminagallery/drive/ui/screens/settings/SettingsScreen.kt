@@ -1259,25 +1259,75 @@ fun SettingsScreen(
     }
 
     if (showRebuildAiDialog) {
+        var alsoResetGoogleMemory by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showRebuildAiDialog = false },
             shape = OneUiGroupShape,
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("Rebuild People, Pets & Objects?", fontWeight = FontWeight.SemiBold) },
-            text = {
+            title = {
                 Text(
-                    "Re-analyzes your local & Google Drive photos and videos on-device while automatically keeping your saved names, combined groups, and pinned people/pets (locked folders are always skipped).",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (alsoResetGoogleMemory) "Reset People, Pets & Google Memory?" else "Rebuild People, Pets & Objects?",
+                    fontWeight = FontWeight.SemiBold
                 )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        if (alsoResetGoogleMemory) {
+                            "Wipes all saved names, combined groups, anchors, and clears saved People & Pets memory from your Google account backup so everything scans 100% fresh. Your photos, albums, favorites, and settings stay untouched."
+                        } else {
+                            "Re-analyzes your local & Google Drive photos and videos on-device while automatically keeping your saved names, combined groups, and pinned people/pets (locked folders are always skipped)."
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (alsoResetGoogleMemory) {
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { alsoResetGoogleMemory = !alsoResetGoogleMemory }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Also reset saved names & Google backup",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Clears old People memory so every person & pet starts fresh",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = alsoResetGoogleMemory,
+                                onCheckedChange = { alsoResetGoogleMemory = it }
+                            )
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showRebuildAiDialog = false
-                        viewModel.rebuildSmartRecognitionIndex()
+                        viewModel.rebuildSmartRecognitionIndex(clearSavedPeopleMemory = alsoResetGoogleMemory)
                     }
                 ) {
-                    Text("Rebuild", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (alsoResetGoogleMemory) "Reset & Rescan" else "Rebuild",
+                        color = if (alsoResetGoogleMemory) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             },
             dismissButton = {

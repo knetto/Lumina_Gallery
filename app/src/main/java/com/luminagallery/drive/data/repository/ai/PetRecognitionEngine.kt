@@ -284,6 +284,53 @@ object PetRecognitionEngine {
     }
 
     /**
+     * Generates tight human-avoiding sub-windows inside an oversized non-semantic fallback box
+     * (`area >= 0.28f`) so a camouflaged parrot or non-COCO pet never saves a giant half-photo
+     * bounding box spanning sky, palm trees, and a person's head!
+     */
+    fun computeRefinementSubWindows(
+        giantBox: PersonMemoryEngine.FaceBox,
+        humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+    ): List<PersonMemoryEngine.FaceBox> {
+        if (!giantBox.isValidBox || giantBox.area < 0.26f) return emptyList()
+        val w = giantBox.width
+        val h = giantBox.height
+        val windows = ArrayList<PersonMemoryEngine.FaceBox>(8)
+        fun addSub(l: Float, t: Float, r: Float, b: Float) {
+            val box = PersonMemoryEngine.FaceBox(
+                left = l.coerceIn(giantBox.left, giantBox.right),
+                top = t.coerceIn(giantBox.top, giantBox.bottom),
+                right = r.coerceIn(giantBox.left, giantBox.right),
+                bottom = b.coerceIn(giantBox.top, giantBox.bottom)
+            )
+            if (!box.isValidBox || box.width < 0.14f || box.height < 0.14f) return
+            if (box.area >= giantBox.area * 0.72f) return
+            val swallowsHuman = humanFaceBoxes.any { hf ->
+                hf.isValidBox &&
+                    (PersonMemoryEngine.containsPoint(box, hf.centerX, hf.centerY) ||
+                        computeIntersectionArea(box, hf) / hf.area.coerceAtLeast(1e-6f) >= 0.45f)
+            }
+            if (swallowsHuman) return
+            if (windows.any { PersonMemoryEngine.computeIoU(it, box) >= 0.72f }) return
+            windows.add(box)
+        }
+
+        // Overlapping 2×2 + vertical/horizontal strips inside giantBox
+        val halfW = w * 0.54f
+        val halfH = h * 0.56f
+        addSub(giantBox.left, giantBox.top, giantBox.left + halfW, giantBox.top + halfH)
+        addSub(giantBox.right - halfW, giantBox.top, giantBox.right, giantBox.top + halfH)
+        addSub(giantBox.left, giantBox.bottom - halfH, giantBox.left + halfW, giantBox.bottom)
+        addSub(giantBox.right - halfW, giantBox.bottom - halfH, giantBox.right, giantBox.bottom)
+        // Full-height left / right non-human strips (great for vertical shoulder parrots!)
+        addSub(giantBox.left, giantBox.top + h * 0.12f, giantBox.left + w * 0.48f, giantBox.bottom)
+        addSub(giantBox.right - w * 0.48f, giantBox.top + h * 0.12f, giantBox.right, giantBox.bottom)
+        // Center focus window
+        addSub(giantBox.left + w * 0.22f, giantBox.top + h * 0.22f, giantBox.right - w * 0.22f, giantBox.bottom - h * 0.22f)
+        return windows
+    }
+
+    /**
      * NMS deduplication for multi-pet detections in one photo:
      * collapses overlapping proposals of the SAME pet (preferring tighter, higher-confidence boxes)
      * while preserving multiple adjacent pets (e.g., two bunnies or dog + cat sitting side-by-side).

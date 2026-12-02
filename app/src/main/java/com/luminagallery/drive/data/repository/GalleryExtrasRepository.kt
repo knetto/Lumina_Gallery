@@ -22,6 +22,7 @@ import com.luminagallery.drive.domain.model.GalleryStory
 import com.luminagallery.drive.domain.model.GeoTaggedMediaItem
 import com.luminagallery.drive.domain.model.LocationPhotoGroup
 import com.luminagallery.drive.domain.model.MediaItem
+import com.luminagallery.drive.domain.model.StoriesFeedData
 import com.luminagallery.drive.domain.model.StoryCategory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -698,144 +699,34 @@ class GalleryExtrasRepository(
         }
 
     /**
-     * Generates curated Samsung Gallery-style Stories:
-     *  - Featured Photo Journals (multi-day or high-activity photo clusters)
-     *  - Trips (spatial Location groups with rich photo counts)
-     *  - Other Stories (monthly chapters, recent highlights, RAW & video reels)
+     * Generates the full Stories & Creative Studio feed:
+     *  - Living Hero Stories (On This Day, Trips, Weekend Escapes, Day Spotlights, Favorites)
+     *  - Visit-clustered Trip Recaps
+     *  - Ready-made Day & Trip Collages with diverse non-burst photo picks
+     *  - Auto-styled Magic Edits for recent days & trips
+     *  - Monthly, Seasonal, Video & RAW chapters
      */
+    fun generateStoriesFeed(
+        allMedia: List<MediaItem>,
+        locations: List<LocationPhotoGroup>,
+        favoriteStoryIds: Set<String>,
+        favoriteItemIds: Set<String> = latestFavoriteItemIds,
+        dayLocations: Map<String, String> = locationProgressFlow.value.dayLocations
+    ): StoriesFeedData = StoryCurator.curateFeed(
+        allMedia = allMedia,
+        locations = locations,
+        favoriteStoryIds = favoriteStoryIds,
+        favoriteItemIds = favoriteItemIds,
+        dayLocations = dayLocations
+    )
+
     fun generateStories(
         allMedia: List<MediaItem>,
         locations: List<LocationPhotoGroup>,
         favoriteStoryIds: Set<String>
-    ): List<GalleryStory> {
-        if (allMedia.isEmpty()) return emptyList()
-        val zone = ZoneId.systemDefault()
-        val stories = mutableListOf<GalleryStory>()
-        val photos = allMedia.filter { !it.isVideo && it.createdTimeEpochMs > 0L }
-
-        // 1. Featured Photo Journals (cluster consecutive active photo days into cute journals!)
-        val byDate = photos.groupBy { item ->
-            Instant.ofEpochMilli(item.createdTimeEpochMs).atZone(zone).toLocalDate()
-        }.toSortedMap(compareByDescending { it })
-
-        val activeDates = byDate.entries.filter { it.value.size >= 4 }
-            .ifEmpty { byDate.entries.filter { it.value.size >= 2 } }
-            .ifEmpty { byDate.entries.take(1) }
-        val journals = mutableListOf<List<Pair<java.time.LocalDate, List<MediaItem>>>>()
-        for ((date, dayItems) in activeDates) {
-            val current = journals.lastOrNull()
-            if (current != null && ChronoUnit.DAYS.between(date, current.last().first) <= 2L) {
-                journals[journals.lastIndex] = current + (date to dayItems)
-            } else {
-                journals.add(listOf(date to dayItems))
-            }
-        }
-
-        journals.take(4).forEachIndexed { idx, cluster ->
-            val clusterItems = cluster.flatMap { it.second }.take(40)
-            val newestDate = cluster.first().first
-            val oldestDate = cluster.last().first
-            val daySpan = (ChronoUnit.DAYS.between(oldestDate, newestDate) + 1).toInt().coerceAtLeast(1)
-            val storyId = "journal_${newestDate}"
-            stories.add(
-                GalleryStory(
-                    id = storyId,
-                    title = "Photo journal: ${MONTH_DAY_FMT.format(newestDate)}",
-                    subtitle = newestDate.year.toString(),
-                    dateRangeLabel = if (daySpan > 1) {
-                        "${SHORT_DATE_FMT.format(oldestDate)} – ${SHORT_DATE_FMT.format(newestDate)}, ${newestDate.year}"
-                    } else {
-                        "${MONTH_DAY_FMT.format(newestDate)}, ${newestDate.year}"
-                    },
-                    daySpanLabel = if (daySpan > 1) "$daySpan days" else "${clusterItems.size} photos",
-                    category = StoryCategory.FEATURED,
-                    coverItem = clusterItems.first(),
-                    items = clusterItems,
-                    isNew = idx == 0,
-                    isFavorited = storyId in favoriteStoryIds
-                )
-            )
-        }
-
-        // 2. Trips from Geotagged Locations
-        locations.filter { it.items.size >= 3 }.take(12).forEachIndexed { idx, loc ->
-            val dates = loc.items.mapNotNull { item ->
-                if (item.createdTimeEpochMs > 0L) {
-                    Instant.ofEpochMilli(item.createdTimeEpochMs).atZone(zone).toLocalDate()
-                } else null
-            }
-            val minDate = dates.minOrNull()
-            val maxDate = dates.maxOrNull()
-            val dateRange = when {
-                minDate != null && maxDate != null && minDate != maxDate ->
-                    "${SHORT_DATE_FMT.format(minDate)} – ${SHORT_DATE_FMT.format(maxDate)}, ${maxDate.year}"
-                maxDate != null -> "${SHORT_DATE_FMT.format(maxDate)}, ${maxDate.year}"
-                else -> loc.subtitle
-            }
-            val storyId = "trip_${loc.locationKey}"
-            stories.add(
-                GalleryStory(
-                    id = storyId,
-                    title = loc.displayName,
-                    subtitle = loc.subtitle,
-                    dateRangeLabel = dateRange,
-                    daySpanLabel = "${loc.items.size} items",
-                    category = StoryCategory.TRIP,
-                    coverItem = loc.coverItem,
-                    items = loc.items,
-                    isNew = idx < 2,
-                    isFavorited = storyId in favoriteStoryIds
-                )
-            )
-        }
-
-        // 3. Other Stories: Monthly Chapters + Highlights
-        val byMonth = photos.groupBy { it.monthYearLabel }
-        byMonth.entries.take(12).forEachIndexed { idx, (monthLabel, monthItems) ->
-            if (monthItems.size >= 3) {
-                val storyId = "month_$monthLabel"
-                stories.add(
-                    GalleryStory(
-                        id = storyId,
-                        title = monthLabel,
-                        subtitle = "${monthItems.size} moments",
-                        dateRangeLabel = monthLabel,
-                        daySpanLabel = "${monthItems.size} photos",
-                        category = StoryCategory.OTHER,
-                        coverItem = monthItems.first(),
-                        items = monthItems.take(50),
-                        isNew = idx == 0,
-                        isFavorited = storyId in favoriteStoryIds
-                    )
-                )
-            }
-        }
-
-        // Video Reel Story if user has videos
-        val videos = allMedia.filter { it.isVideo }
-        if (videos.size >= 2) {
-            val storyId = "story_video_highlights"
-            stories.add(
-                GalleryStory(
-                    id = storyId,
-                    title = "Video Memories",
-                    subtitle = "${videos.size} clips",
-                    dateRangeLabel = videos.first().monthYearLabel,
-                    daySpanLabel = "${videos.size} videos",
-                    category = StoryCategory.OTHER,
-                    coverItem = videos.first(),
-                    items = videos.take(30),
-                    isNew = false,
-                    isFavorited = storyId in favoriteStoryIds
-                )
-            )
-        }
-
-        return stories
-    }
-
-    private companion object {
-        val MONTH_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM d", Locale.getDefault())
-        val SHORT_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
-    }
+    ): List<GalleryStory> = generateStoriesFeed(
+        allMedia = allMedia,
+        locations = locations,
+        favoriteStoryIds = favoriteStoryIds
+    ).stories
 }

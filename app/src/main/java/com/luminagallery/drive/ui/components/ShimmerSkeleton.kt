@@ -82,3 +82,29 @@ fun MediaGridShimmer(
         }
     }
 }
+
+/**
+ * Draw-phase shimmer placeholder box (zero recompositions per frame).
+ */
+@Composable
+fun ShimmerBox(modifier: Modifier = Modifier) {
+    val baseColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val highlightColor = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f)
+    val shimmerColors = remember(baseColor, highlightColor) {
+        listOf(baseColor, highlightColor, baseColor)
+    }
+    val progressState = rememberShimmerProgressState()
+
+    Box(
+        modifier = modifier.drawBehind {
+            val offset = progressState.value
+            drawRect(
+                brush = Brush.linearGradient(
+                    colors = shimmerColors,
+                    start = Offset(offset, 0f),
+                    end = Offset(offset + 420f, 420f)
+                )
+            )
+        }
+    )
+}

@@ -554,9 +554,12 @@ object PersonMemoryEngine {
             val allPrimaryAndMergedFaces = ArrayList(facesByPerson[primary.personId].orEmpty())
             for (i in 1 until sorted.size) {
                 val secondary = sorted[i]
-                // Never merge different entity kinds (e.g. human vs pet) or clusters co-occurring in the same photo
+                // Never merge different entity kinds (e.g. human vs pet).
+                // Allow merging two clusters that ALREADY hold the exact same saved memoryId even if
+                // a duplicate detection collided on one photo (mergePersons deduplicates same-photo faces!).
                 if (secondary.entityKind != primary.entityKind) continue
-                if (secondary.photoIds.any { it in accumulatedPhotoIds }) continue
+                val bothExplicitlySameMemory = primary.memoryId == memId && secondary.memoryId == memId
+                if (!bothExplicitlySameMemory && secondary.photoIds.any { it in accumulatedPhotoIds }) continue
                 merges.add(
                     MemoryMergeAction(
                         targetPersonId = primary.personId,
@@ -595,6 +598,70 @@ object PersonMemoryEngine {
             merges = merges,
             coverRestores = coverRestores
         )
+    }
+
+    /**
+     * Plans mandatory deduplication merges whenever two or more active clusters of the same
+     * [ActiveClusterSnapshot.entityKind] share the EXACT same non-blank `memoryId` OR the EXACT
+     * same normalized display `name` (e.g., two `"Sara ❤️"` people!).
+     *
+     * Always preserves the richest cluster (highest `sampleCount`, then favorite, then linked memory)
+     * as target so duplicate same-name / same-memory groups can NEVER coexist in People & Pets.
+     */
+    fun planDuplicateIdentityMerges(
+        clusters: List<ActiveClusterSnapshot>
+    ): List<MemoryMergeAction> {
+        if (clusters.size < 2) return emptyList()
+        val absorbed = HashSet<String>()
+        val actions = ArrayList<MemoryMergeAction>()
+
+        fun emitGroupMerges(group: List<ActiveClusterSnapshot>) {
+            val active = group.filter { it.personId !in absorbed }
+            if (active.size < 2) return
+            val ordered = active.sortedWith(
+                compareByDescending<ActiveClusterSnapshot> { it.sampleCount }
+                    .thenByDescending { it.isFavorite }
+                    .thenByDescending { !it.memoryId.isNullOrBlank() }
+                    .thenByDescending { it.name.isNotBlank() }
+                    .thenBy { it.personId }
+            )
+            val primary = ordered.first()
+            for (i in 1 until ordered.size) {
+                val dup = ordered[i]
+                absorbed.add(dup.personId)
+                actions.add(
+                    MemoryMergeAction(
+                        targetPersonId = primary.personId,
+                        sourcePersonId = dup.personId,
+                        memoryId = primary.memoryId ?: dup.memoryId.orEmpty()
+                    )
+                )
+            }
+        }
+
+        // Pass 1: Same (entityKind, memoryId)
+        val byMemory = LinkedHashMap<Pair<String, String>, MutableList<ActiveClusterSnapshot>>()
+        for (c in clusters) {
+            val mem = c.memoryId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            byMemory.getOrPut(c.entityKind to mem) { mutableListOf() }.add(c)
+        }
+        for (group in byMemory.values) {
+            emitGroupMerges(group)
+        }
+
+        // Pass 2: Same (entityKind, normalized non-blank name)
+        val byName = LinkedHashMap<Pair<String, String>, MutableList<ActiveClusterSnapshot>>()
+        for (c in clusters) {
+            if (c.personId in absorbed) continue
+            val normName = c.name.trim().lowercase(java.util.Locale.US)
+            if (normName.isEmpty()) continue
+            byName.getOrPut(c.entityKind to normName) { mutableListOf() }.add(c)
+        }
+        for (group in byName.values) {
+            emitGroupMerges(group)
+        }
+
+        return actions
     }
 
     /**

@@ -27,6 +27,7 @@ import com.luminagallery.drive.domain.model.MainTab
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.NetworkState
 import com.luminagallery.drive.domain.model.ServiceAccountState
+import com.luminagallery.drive.domain.model.StoriesFeedData
 import com.luminagallery.drive.domain.model.SyncStatus
 import com.luminagallery.drive.domain.usecase.ExportMediaUseCase
 import com.luminagallery.drive.domain.usecase.ManageRootsUseCase
@@ -114,6 +115,9 @@ data class HomeUiState(
     val albumSortMode: AlbumSortMode = AlbumSortMode.CUSTOM,
     val albumsFilter: AlbumsTabFilter = AlbumsTabFilter.ALL,
     val stories: List<GalleryStory> = emptyList(),
+    val storiesFeed: StoriesFeedData = StoriesFeedData(),
+    val storiesPhotoPool: List<MediaItem> = emptyList(),
+    val isStoriesLoaded: Boolean = false,
     val gridColumns: Int = 4,
     val albumGridColumns: Int = 3,
     val showCloudBadges: Boolean = true,
@@ -217,15 +221,18 @@ class HomeViewModel(
 
     private val lazyStoriesFlow = storiesActivatedFlow.flatMapLatest { active ->
         if (!active) {
-            flowOf(emptyList())
+            flowOf(Triple(StoriesFeedData(), emptyList<MediaItem>(), false))
         } else {
             combine(
                 localMediaRepository.observeAllLocalMedia(),
                 repository.searchMedia("", null, null, null),
-                locationsFlow,
-                extrasRepository.favoriteStoryIdsFlow,
+                combine(locationsFlow, dayLocationsFlow) { locs, dayLocs -> locs to dayLocs },
+                combine(
+                    extrasRepository.favoriteStoryIdsFlow,
+                    extrasRepository.favoriteItemIdsFlow
+                ) { favStories, favItems -> favStories to favItems },
                 extrasRepository.excludedAlbumIdsFlow
-            ) { localPics, drivePics, locations, favStoryIds, excludedIds ->
+            ) { localPics, drivePics, (locations, dayLocs), (favStoryIds, favItemIds), excludedIds ->
                 val blockedIds = repository.expandBlockedFolderIds(excludedIds)
                 val allVisibleSorted = GalleryRepository.mergeSortedMediaDesc(localPics, drivePics, blockedIds)
                 val visibleLocationGroups = if (blockedIds.isEmpty()) {
@@ -236,11 +243,14 @@ class HomeViewModel(
                         if (items.isEmpty()) null else group.copy(items = items)
                     }
                 }
-                extrasRepository.generateStories(
+                val feed = extrasRepository.generateStoriesFeed(
                     allMedia = allVisibleSorted,
                     locations = visibleLocationGroups,
-                    favoriteStoryIds = favStoryIds
+                    favoriteStoryIds = favStoryIds,
+                    favoriteItemIds = favItemIds,
+                    dayLocations = dayLocs
                 )
+                Triple(feed, allVisibleSorted, true)
             }.flowOn(Dispatchers.Default)
         }
     }
@@ -250,9 +260,11 @@ class HomeViewModel(
         organizationRepository.observeAllAvailableAlbums(),
         extrasRepository.hiddenAlbumIdsFlow,
         extrasRepository.favoriteItemIdsFlow
-    ) { stories, allAlbums, hiddenIds, favIds ->
+    ) { (storiesFeed, photoPool, storiesLoaded), allAlbums, hiddenIds, favIds ->
         ExtrasBundle(
-            stories = stories,
+            storiesFeed = storiesFeed,
+            storiesPhotoPool = photoPool,
+            isStoriesLoaded = storiesLoaded,
             allAvailableAlbums = allAlbums,
             hiddenAlbumIds = hiddenIds,
             favoriteItemIds = favIds
@@ -371,7 +383,10 @@ class HomeViewModel(
             favoriteItemIds = extras.favoriteItemIds,
             albumSortMode = misc.albumSortMode,
             albumsFilter = misc.albumsFilter,
-            stories = extras.stories,
+            stories = extras.storiesFeed.stories,
+            storiesFeed = extras.storiesFeed,
+            storiesPhotoPool = extras.storiesPhotoPool,
+            isStoriesLoaded = extras.isStoriesLoaded,
             gridColumns = misc.gridColumns,
             albumGridColumns = misc.albumGridColumns,
             showCloudBadges = misc.showCloudBadges,
@@ -455,6 +470,11 @@ class HomeViewModel(
         viewModelScope.launch(Dispatchers.Default) {
             delay(350L)
             organizationRepository.observeSidebarTree().collect { /* keep warm */ }
+        }
+        // Pre-warm Stories & Collage curation after cold launch settles so tapping Stories is Frame-0 instant
+        viewModelScope.launch(Dispatchers.Default) {
+            delay(1_100L)
+            storiesActivatedFlow.value = true
         }
         if (credentialStore.state.value is ServiceAccountState.Configured) {
             viewModelScope.launch {
@@ -1077,7 +1097,9 @@ class HomeViewModel(
     )
 
     private data class ExtrasBundle(
-        val stories: List<GalleryStory>,
+        val storiesFeed: StoriesFeedData,
+        val storiesPhotoPool: List<MediaItem>,
+        val isStoriesLoaded: Boolean,
         val allAvailableAlbums: List<DriveFolder>,
         val hiddenAlbumIds: Set<String>,
         val favoriteItemIds: Set<String>

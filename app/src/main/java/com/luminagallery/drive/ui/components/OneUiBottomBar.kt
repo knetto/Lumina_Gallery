@@ -26,10 +26,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -128,11 +126,17 @@ fun OneUiBottomNavBar(
                 )
                 SamsungNavItem(
                     label = "Stories",
-                    selectedIcon = Icons.Rounded.AutoAwesome,
-                    unselectedIcon = Icons.Outlined.AutoAwesome,
                     selected = selectedIndex == 2,
                     onClick = { onSelectTab(MainTab.STORIES) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    customIcon = { tint ->
+                        AnimatedStoriesNavIcon(
+                            selected = selectedIndex == 2,
+                            tint = tint,
+                            size = 23.dp,
+                            contentDescription = "Stories"
+                        )
+                    }
                 )
                 SamsungNavItem(
                     label = "Menu",
@@ -150,11 +154,12 @@ fun OneUiBottomNavBar(
 @Composable
 private fun SamsungNavItem(
     label: String,
-    selectedIcon: ImageVector,
-    unselectedIcon: ImageVector,
+    selectedIcon: ImageVector? = null,
+    unselectedIcon: ImageVector? = null,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    customIcon: (@Composable (tint: androidx.compose.ui.graphics.Color) -> Unit)? = null
 ) {
     val activeColor = MaterialTheme.colorScheme.onBackground
     val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
@@ -211,25 +216,29 @@ private fun SamsungNavItem(
                 },
             contentAlignment = Alignment.Center
         ) {
-            if (filled < 0.999f) {
-                Icon(
-                    imageVector = unselectedIcon,
-                    contentDescription = if (selected) null else label,
-                    tint = tint,
-                    modifier = Modifier
-                        .size(23.dp)
-                        .graphicsLayer { alpha = 1f - filled }
-                )
-            }
-            if (filled > 0.001f) {
-                Icon(
-                    imageVector = selectedIcon,
-                    contentDescription = if (selected) label else null,
-                    tint = tint,
-                    modifier = Modifier
-                        .size(23.dp)
-                        .graphicsLayer { alpha = filled }
-                )
+            if (customIcon != null) {
+                customIcon(tint)
+            } else {
+                if (filled < 0.999f && unselectedIcon != null) {
+                    Icon(
+                        imageVector = unselectedIcon,
+                        contentDescription = if (selected) null else label,
+                        tint = tint,
+                        modifier = Modifier
+                            .size(23.dp)
+                            .graphicsLayer { alpha = 1f - filled }
+                    )
+                }
+                if (filled > 0.001f && selectedIcon != null) {
+                    Icon(
+                        imageVector = selectedIcon,
+                        contentDescription = if (selected) label else null,
+                        tint = tint,
+                        modifier = Modifier
+                            .size(23.dp)
+                            .graphicsLayer { alpha = filled }
+                    )
+                }
             }
         }
         Text(

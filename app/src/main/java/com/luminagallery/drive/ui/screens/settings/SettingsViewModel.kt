@@ -241,12 +241,23 @@ class SettingsViewModel(
         }
     }
 
-    fun rebuildSmartRecognitionIndex() {
+    fun rebuildSmartRecognitionIndex(clearSavedPeopleMemory: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             smartRecognitionManager.pauseActiveScan()
             SmartScanScheduler.cancelActiveScan(appContext)
-            snackbarFlow.value = "Rebuilding People, Pets & Objects (keeping saved names & combines)…"
-            smartRecognitionManager.resetAllIndexData(preserveNames = true)
+            if (clearSavedPeopleMemory) {
+                snackbarFlow.value = "Resetting People, Pets & Google backup memory…"
+                smartRecognitionManager.resetAllIndexData(preserveNames = false)
+                val syncedCloud = cloudProfileSyncManager.clearSavedPeopleBackupAndSync()
+                snackbarFlow.value = if (syncedCloud) {
+                    "Reset People & Google backup — scanning fresh from scratch…"
+                } else {
+                    "Reset People locally (Google backup will sync when online) — scanning fresh…"
+                }
+            } else {
+                snackbarFlow.value = "Rebuilding People, Pets & Objects (keeping saved names & combines)…"
+                smartRecognitionManager.resetAllIndexData(preserveNames = true)
+            }
             val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
             SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
         }

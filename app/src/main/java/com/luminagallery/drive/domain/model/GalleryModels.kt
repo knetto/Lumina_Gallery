@@ -105,6 +105,141 @@ enum class SpecialGalleryFilter(val title: String) {
     TRASH("Trash")
 }
 
+enum class StoryKind(val chipLabel: String) {
+    ON_THIS_DAY("On this day"),
+    TRIP_RECAP("Trip"),
+    WEEKEND_ESCAPE("Weekend"),
+    DAY_SPOTLIGHT("Day story"),
+    FAVORITES("Favorites"),
+    MONTHLY_CHAPTER("Month"),
+    SEASON_CHAPTER("Season"),
+    VIDEO_REEL("Videos"),
+    CAMERA_CRAFT("Camera"),
+    CUSTOM("Custom")
+}
+
+enum class StoryLook(
+    val label: String,
+    val tagline: String,
+    val exposure: Float = 0f,
+    val brightness: Float = 0f,
+    val contrast: Float = 0f,
+    val saturation: Float = 0f,
+    val warmth: Float = 0f,
+    val fade: Float = 0f,
+    val accentArgb: Long = 0xFF4E8BFFL
+) {
+    NATURAL("Original", "True colors", accentArgb = 0xFF7FA8FFL),
+    GOLDEN(
+        label = "Golden Hour",
+        tagline = "Warm sunlit glow",
+        exposure = 0.06f,
+        contrast = 0.12f,
+        saturation = 0.16f,
+        warmth = 0.56f,
+        accentArgb = 0xFFFFA94DL
+    ),
+    FILM_35MM(
+        label = "35mm Film",
+        tagline = "Analog nostalgic fade",
+        contrast = 0.14f,
+        saturation = -0.10f,
+        warmth = 0.24f,
+        fade = 0.26f,
+        accentArgb = 0xFFE8A87CL
+    ),
+    CINEMA(
+        label = "Cinema",
+        tagline = "Moody film grade",
+        contrast = 0.26f,
+        saturation = -0.16f,
+        warmth = -0.15f,
+        fade = 0.15f,
+        accentArgb = 0xFF38BDF8L
+    ),
+    VIVID(
+        label = "Vivid Pop",
+        tagline = "Crisp punchy color",
+        brightness = 0.04f,
+        contrast = 0.22f,
+        saturation = 0.34f,
+        accentArgb = 0xFFFF6B8BL
+    ),
+    DREAMY(
+        label = "Soft Matte",
+        tagline = "Airy pastel tone",
+        contrast = -0.08f,
+        saturation = -0.10f,
+        warmth = 0.16f,
+        fade = 0.34f,
+        accentArgb = 0xFFC084FCL
+    ),
+    MOODY_COOL(
+        label = "Nordic Cool",
+        tagline = "Crisp twilight tones",
+        contrast = 0.18f,
+        saturation = 0.04f,
+        warmth = -0.44f,
+        fade = 0.12f,
+        accentArgb = 0xFF5CE1E6L
+    ),
+    NOIR(
+        label = "Noir B&W",
+        tagline = "Gallery monochrome",
+        exposure = -0.05f,
+        contrast = 0.42f,
+        saturation = -1.0f,
+        fade = 0.08f,
+        accentArgb = 0xFFD4D4D8L
+    )
+}
+
+enum class MagicEditFrame(val label: String) {
+    NONE("Clean"),
+    POLAROID("Polaroid"),
+    FILM_35MM("35mm Film"),
+    GALLERY_MAT("Gallery Mat"),
+    CINEMA_WIDE("Cinema 21:9")
+}
+
+enum class CollageAspectRatio(val label: String, val ratio: Float) {
+    SQUARE("1:1", 1f),
+    PORTRAIT_4_5("4:5", 0.8f),
+    CLASSIC_3_4("3:4", 0.75f),
+    STORY_9_16("9:16", 9f / 16f),
+    WIDE_16_9("16:9", 16f / 9f)
+}
+
+enum class CollageBackdropPreset(
+    val label: String,
+    val startArgb: Long,
+    val endArgb: Long,
+    val isDark: Boolean
+) {
+    OBSIDIAN("Obsidian", 0xFF0A0A0EL, 0xFF14141CL, isDark = true),
+    CRISP_WHITE("Pure White", 0xFFFFFFFFL, 0xFFF7F7FAL, isDark = false),
+    WARM_PAPER("Warm Cream", 0xFFF5EFE6L, 0xFFEAE0D0L, isDark = false),
+    AURORA("Aurora", 0xFF0E1B36L, 0xFF24133BL, isDark = true),
+    SUNSET("Sunset", 0xFF3E192DL, 0xFF8C3F37L, isDark = true),
+    OCEAN("Ocean", 0xFF092434L, 0xFF15475EL, isDark = true),
+    SAGE("Sage", 0xFFDCE6DCL, 0xFFC8D7CAL, isDark = false),
+    BLUSH("Blush", 0xFFF4DFD8L, 0xFFE8C8BFL, isDark = false),
+    CHARCOAL("Charcoal", 0xFF1B1C22L, 0xFF292B36L, isDark = true)
+}
+
+enum class CollageCaptionFont(val label: String) {
+    EDITORIAL_SERIF("Editorial"),
+    MODERN_SANS("Clean"),
+    FILM_MONO("35mm Mono")
+}
+
+enum class PremadeCollageKind(val label: String) {
+    DAY_RECAP("Day Collage"),
+    TRIP_POSTCARD("Trip Postcard"),
+    FAVORITES_GRID("Top Shots"),
+    MONTH_MOSAIC("Month Mosaic")
+}
+
 @Immutable
 data class GalleryStory(
     val id: String,
@@ -116,7 +251,13 @@ data class GalleryStory(
     val coverItem: MediaItem,
     val items: List<MediaItem>,
     val isNew: Boolean = false,
-    val isFavorited: Boolean = false
+    val isFavorited: Boolean = false,
+    val kind: StoryKind = StoryKind.DAY_SPOTLIGHT,
+    val defaultLook: StoryLook = StoryLook.NATURAL,
+    val locationLabel: String? = null,
+    val badgeLabel: String? = null,
+    val accentColorArgb: Long = 0xFF4E8BFFL,
+    val previewItems: List<MediaItem> = emptyList()
 )
 
 enum class StoryCategory {
@@ -124,6 +265,55 @@ enum class StoryCategory {
     TRIP,
     OTHER
 }
+
+@Immutable
+data class PremadeCollage(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val stampLabel: String,
+    val kind: PremadeCollageKind,
+    val items: List<MediaItem>,
+    val layoutName: String,
+    val aspectRatio: CollageAspectRatio = CollageAspectRatio.PORTRAIT_4_5,
+    val backdrop: CollageBackdropPreset = CollageBackdropPreset.OBSIDIAN,
+    val look: StoryLook = StoryLook.NATURAL,
+    val showCaptionStamp: Boolean = true,
+    val captionFont: CollageCaptionFont = CollageCaptionFont.EDITORIAL_SERIF,
+    val accentColorArgb: Long = 0xFF4E8BFFL
+)
+
+@Immutable
+data class StoryMagicEdit(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val badge: String,
+    val item: MediaItem,
+    val look: StoryLook,
+    val frame: MagicEditFrame,
+    val intensity: Float = 0.88f,
+    val showDateStamp: Boolean = true,
+    val stampText: String = "",
+    val accentColorArgb: Long = 0xFFFFA94DL
+)
+
+@Immutable
+data class StoryDayBucket(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val locationLabel: String?,
+    val items: List<MediaItem>
+)
+
+@Immutable
+data class StoriesFeedData(
+    val stories: List<GalleryStory> = emptyList(),
+    val premadeCollages: List<PremadeCollage> = emptyList(),
+    val magicEdits: List<StoryMagicEdit> = emptyList(),
+    val dayBuckets: List<StoryDayBucket> = emptyList()
+)
 
 @Immutable
 data class GeoTaggedMediaItem(

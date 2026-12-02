@@ -547,6 +547,56 @@ class CloudProfileSyncManager(
         }
     }
 
+    /**
+     * Wipes saved People & Pets rules from pending local cloud rules and immediately pushes the
+     * cleared People/Pets section to Google Drive `appDataFolder` (leaving all Settings, Drive
+     * folder links, album layouts, favorites, notes, and hidden/locked albums 100% intact).
+     *
+     * Returns `true` if the cleared backup was uploaded to Google immediately, or `false` if queued
+     * offline / not signed in (marked dirty so the next sync pushes the cleared People state).
+     */
+    suspend fun clearSavedPeopleBackupAndSync(): Boolean = withContext(Dispatchers.IO) {
+        val gen = sessionGeneration.get()
+        syncMutex.withLock {
+            // 1. Strip any pending cross-device local People rules so they can never re-seed wiped memories
+            val rawPending = preferencesManager.getPendingLocalCloudRulesJson()
+            if (rawPending.isNotBlank()) {
+                val parsed = runCatching { json.decodeFromString<PendingLocalCloudRules>(rawPending) }.getOrNull()
+                if (parsed != null && parsed.savedPeople.isNotEmpty()) {
+                    val cleaned = parsed.copy(savedPeople = emptyList())
+                    preferencesManager.setPendingLocalCloudRulesJson(json.encodeToString(cleaned))
+                }
+            }
+            if (!credentialStore.isGoogleSignInActive()) {
+                return@withLock false
+            }
+            preferencesManager.setCloudProfileDirty(true)
+            if (!networkMonitor.networkState.value.isOnline) {
+                return@withLock false
+            }
+            if (sessionGeneration.get() != gen) return@withLock false
+            _status.value = _status.value.copy(isSyncing = true, lastError = null)
+            val uploaded = runCatching {
+                val uploadedAt = uploadSnapshotLocked()
+                if (sessionGeneration.get() == gen) {
+                    _status.value = CloudProfileSyncStatus(
+                        isSyncing = false,
+                        lastSyncedEpochMs = uploadedAt,
+                        needsScopeReconsent = false,
+                        lastMessage = "Reset People & Pets in Google backup"
+                    )
+                    ensureAutoBackupObserverRunning()
+                    ensureNetworkFlushObserverRunning()
+                }
+                true
+            }.getOrElse { err ->
+                if (sessionGeneration.get() == gen) handleSyncFailure(err)
+                false
+            }
+            uploaded
+        }
+    }
+
     /** Manually pushes current Settings, Drive links, and nested albums to Google `appDataFolder`. */
     suspend fun backupToCloudNow(): Result<Long> = withContext(Dispatchers.IO) {
         if (!credentialStore.isGoogleSignInActive()) {
@@ -1504,10 +1554,14 @@ class CloudProfileSyncManager(
                 )
             )
         }
-        val validMemIds = cloudSavedPeople.mapTo(HashSet()) { it.memoryId }
-        val cloudRejections = smartDao.getAllRejectedMerges()
-            .filter { it.memoryIdA in validMemIds && it.memoryIdB in validMemIds }
+        val rawValidMemIds = cloudSavedPeople.mapTo(HashSet()) { it.memoryId }
+        val rawCloudRejections = smartDao.getAllRejectedMerges()
+            .filter { it.memoryIdA in rawValidMemIds && it.memoryIdB in rawValidMemIds }
             .map { CloudRejectedPersonPair(it.memoryIdA, it.memoryIdB) }
+        val (sanitizedPeople, sanitizedRejections) = sanitizeSavedPeopleSnapshot(
+            people = cloudSavedPeople,
+            rejections = rawCloudRejections
+        )
 
         return CloudProfileSnapshot(
             schemaVersion = CloudProfileSnapshot.CURRENT_SCHEMA_VERSION,
@@ -1537,8 +1591,8 @@ class CloudProfileSyncManager(
             customAlbumCovers = cloudCovers,
             mediaAnnotations = cloudAnnotations,
             albumViewPrefs = cloudViewPrefs,
-            savedPeople = cloudSavedPeople,
-            savedPersonRejections = cloudRejections
+            savedPeople = sanitizedPeople,
+            savedPersonRejections = sanitizedRejections
         )
     }
 
@@ -1838,9 +1892,13 @@ class CloudProfileSyncManager(
                 smartDao.clearAllSavedPersonAnchors()
                 smartDao.clearAllRejectedMerges()
 
+                val (sanitizedPeople, sanitizedRejections) = sanitizeSavedPeopleSnapshot(
+                    people = snapshot.savedPeople,
+                    rejections = snapshot.savedPersonRejections
+                )
                 val memoriesToUpsert = mutableListOf<SavedPersonMemoryEntity>()
                 val anchorsToUpsert = mutableListOf<SavedPersonAnchorEntity>()
-                for (person in snapshot.savedPeople) {
+                for (person in sanitizedPeople) {
                     if (person.memoryId.isBlank()) continue
                     val localAnchorsForPending = person.anchors.filter {
                         it.isLocal || it.itemId.startsWith(LocalMediaRepository.LOCAL_ITEM_PREFIX)
@@ -1925,7 +1983,7 @@ class CloudProfileSyncManager(
                 if (anchorsToUpsert.isNotEmpty()) {
                     smartDao.upsertSavedPersonAnchors(anchorsToUpsert)
                 }
-                val rejectionsToUpsert = snapshot.savedPersonRejections
+                val rejectionsToUpsert = sanitizedRejections
                     .filter { it.memoryIdA.isNotBlank() && it.memoryIdB.isNotBlank() && it.memoryIdA != it.memoryIdB }
                     .map { pair ->
                         val a = minOf(pair.memoryIdA, pair.memoryIdB)
@@ -2160,7 +2218,7 @@ class CloudProfileSyncManager(
                 return map.values.toList()
             }
 
-            val mergedPeople = run {
+            val mergedPeopleRaw = run {
                 val byId = LinkedHashMap<String, CloudSavedPerson>(primary.savedPeople.size + secondary.savedPeople.size)
                 for (p in secondary.savedPeople) byId[p.memoryId] = p
                 for (p in primary.savedPeople) {
@@ -2182,9 +2240,10 @@ class CloudProfileSyncManager(
                 }
                 byId.values.toList()
             }
-            val mergedRejections = unionByKey(primary.savedPersonRejections, secondary.savedPersonRejections) { pair ->
+            val mergedRejectionsRaw = unionByKey(primary.savedPersonRejections, secondary.savedPersonRejections) { pair ->
                 FaceClusteringEngine.canonicalPairKey(pair.memoryIdA, pair.memoryIdB)
             }
+            val (mergedPeople, mergedRejections) = sanitizeSavedPeopleSnapshot(mergedPeopleRaw, mergedRejectionsRaw)
 
             return CloudProfileSnapshot(
                 schemaVersion = CloudProfileSnapshot.CURRENT_SCHEMA_VERSION,
@@ -2203,6 +2262,114 @@ class CloudProfileSyncManager(
                 savedPeople = mergedPeople,
                 savedPersonRejections = mergedRejections
             )
+        }
+
+        /**
+         * Pure-Kotlin cloud People-memory sanitizer run on push, restore, and cross-device merge:
+         *  1. Drops clearly corrupted stale **auto-generated** (`!isUserAssigned && !isExcluded`)
+         *     anchors (invalid boxes, tiny `< 3.5%` background specks, low-quality `< 0.28` crops,
+         *     or giant legacy half-frame fallback tiles `>= 72% × 55%`) while keeping 100% of
+         *     user-assigned tags, manual tags, and user exclusions untouched.
+         *  2. Deduplicates any legacy duplicate same-name memories sharing `(entityKind, normalizedName)`
+         *     (e.g. two `"Sara ❤️"` cloud entries) into one canonical surviving memory, merging their
+         *     anchors and remapping `savedPersonRejections` without self-rejections.
+         */
+        internal fun sanitizeSavedPeopleSnapshot(
+            people: List<CloudSavedPerson>,
+            rejections: List<CloudRejectedPersonPair>
+        ): Pair<List<CloudSavedPerson>, List<CloudRejectedPersonPair>> {
+            if (people.isEmpty()) return emptyList<CloudSavedPerson>() to emptyList()
+
+            fun isHealthyAnchor(anc: CloudPersonFaceAnchor): Boolean {
+                if (anc.itemId.isBlank()) return false
+                val box = PersonMemoryEngine.FaceBox(anc.bboxLeft, anc.bboxTop, anc.bboxRight, anc.bboxBottom)
+                if (!box.isValidBox) return false
+                if (anc.isUserAssigned || anc.isExcluded || box.isLegacyWholePhotoPlaceholder) return true
+                if (box.width < 0.035f || box.height < 0.035f) return false
+                if (anc.qualityScore > 0f && anc.qualityScore < 0.28f) return false
+                // Drop giant legacy auto-generated half-frame fallback pet/face boxes
+                if (box.width >= 0.72f && box.height >= 0.55f) return false
+                return true
+            }
+
+            fun mergeAnchors(a: List<CloudPersonFaceAnchor>, b: List<CloudPersonFaceAnchor>): List<CloudPersonFaceAnchor> {
+                val map = LinkedHashMap<String, CloudPersonFaceAnchor>(a.size + b.size)
+                for (anc in a + b) {
+                    if (!isHealthyAnchor(anc)) continue
+                    val key = "${anc.itemId}|${anc.isExcluded}|${(anc.bboxLeft * 20).toInt()}_${(anc.bboxTop * 20).toInt()}"
+                    val prev = map[key]
+                    if (prev == null ||
+                        (anc.isUserAssigned && !prev.isUserAssigned) ||
+                        (anc.isUserAssigned == prev.isUserAssigned && anc.qualityScore > prev.qualityScore)
+                    ) {
+                        map[key] = anc
+                    }
+                }
+                return map.values.toList()
+            }
+
+            val cleanedInput = people
+                .filter { it.memoryId.isNotBlank() }
+                .map { p -> p.copy(anchors = mergeAnchors(p.anchors, emptyList())) }
+
+            val redirectMap = HashMap<String, String>()
+            val surviving = ArrayList<CloudSavedPerson>(cleanedInput.size)
+            val namedGroups = LinkedHashMap<Pair<String, String>, MutableList<CloudSavedPerson>>()
+            val unnamed = ArrayList<CloudSavedPerson>()
+
+            for (p in cleanedInput) {
+                val normName = p.name.trim().lowercase(java.util.Locale.US)
+                if (normName.isNotEmpty()) {
+                    namedGroups.getOrPut(p.entityKind to normName) { mutableListOf() }.add(p)
+                } else {
+                    unnamed.add(p)
+                }
+            }
+
+            for ((_, group) in namedGroups) {
+                if (group.size == 1) {
+                    surviving.add(group[0])
+                    continue
+                }
+                val sorted = group.sortedWith(
+                    compareByDescending<CloudSavedPerson> { it.isFavorite }
+                        .thenByDescending { it.isUserMerged }
+                        .thenByDescending { it.anchors.size }
+                        .thenBy { it.memoryId }
+                )
+                val winner = sorted[0]
+                var combinedAnchors = winner.anchors
+                var fav = winner.isFavorite
+                var mergedFlag = winner.isUserMerged
+                var cover = winner.coverAnchor
+                for (i in 1 until sorted.size) {
+                    val dup = sorted[i]
+                    redirectMap[dup.memoryId] = winner.memoryId
+                    combinedAnchors = mergeAnchors(combinedAnchors, dup.anchors)
+                    fav = fav || dup.isFavorite
+                    mergedFlag = mergedFlag || dup.isUserMerged
+                    if (cover == null) cover = dup.coverAnchor
+                }
+                surviving.add(
+                    winner.copy(
+                        isFavorite = fav,
+                        isUserMerged = mergedFlag,
+                        coverAnchor = cover,
+                        anchors = combinedAnchors
+                    )
+                )
+            }
+            surviving.addAll(unnamed)
+
+            val dedupedRej = LinkedHashMap<String, CloudRejectedPersonPair>()
+            for (pair in rejections) {
+                val a = redirectMap[pair.memoryIdA] ?: pair.memoryIdA
+                val b = redirectMap[pair.memoryIdB] ?: pair.memoryIdB
+                if (a.isBlank() || b.isBlank() || a == b) continue
+                val key = FaceClusteringEngine.canonicalPairKey(a, b)
+                dedupedRej[key] = CloudRejectedPersonPair(minOf(a, b), maxOf(a, b))
+            }
+            return surviving to dedupedRej.values.toList()
         }
 
         internal fun isScopeDeniedErrorBody(errorBody: String): Boolean {

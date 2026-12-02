@@ -11,6 +11,7 @@ import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.data.local.PreferencesManager
 import com.luminagallery.drive.data.local.dao.LightFaceRow
 import com.luminagallery.drive.data.remote.NetworkMonitor
+import com.luminagallery.drive.data.repository.CloudProfileSyncManager
 import com.luminagallery.drive.data.repository.GalleryExtrasRepository
 import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
@@ -55,7 +56,8 @@ class PeopleViewModel(
     private val extrasRepository: GalleryExtrasRepository,
     private val smartRecognitionManager: SmartRecognitionManager,
     private val preferencesManager: PreferencesManager,
-    private val networkMonitor: NetworkMonitor
+    private val networkMonitor: NetworkMonitor,
+    private val cloudProfileSyncManager: CloudProfileSyncManager? = null
 ) : ViewModel() {
 
     private val showHiddenFlow = MutableStateFlow(false)
@@ -227,13 +229,24 @@ class PeopleViewModel(
         SmartScanScheduler.cancelActiveScan(appContext)
     }
 
-    fun rebuildAllSmartIndex() {
+    fun rebuildAllSmartIndex(clearSavedPeopleMemory: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             clearSelection()
             smartRecognitionManager.pauseActiveScan()
             SmartScanScheduler.cancelActiveScan(appContext)
-            snackbarFlow.value = "Rebuilding People & Objects in background (keeping saved names & combines)…"
-            smartRecognitionManager.resetAllIndexData(preserveNames = true)
+            if (clearSavedPeopleMemory) {
+                snackbarFlow.value = "Resetting People, Pets & Google backup memory…"
+                smartRecognitionManager.resetAllIndexData(preserveNames = false)
+                val syncedCloud = cloudProfileSyncManager?.clearSavedPeopleBackupAndSync() == true
+                snackbarFlow.value = if (syncedCloud) {
+                    "Reset People & Google backup — scanning fresh from scratch…"
+                } else {
+                    "Reset People locally (Google backup will sync when online) — scanning fresh…"
+                }
+            } else {
+                snackbarFlow.value = "Rebuilding People & Objects in background (keeping saved names & combines)…"
+                smartRecognitionManager.resetAllIndexData(preserveNames = true)
+            }
             val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
             SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
         }
@@ -415,7 +428,8 @@ class PeopleViewModel(
             extrasRepository = container.galleryExtrasRepository,
             smartRecognitionManager = container.smartRecognitionManager,
             preferencesManager = container.preferencesManager,
-            networkMonitor = container.networkMonitor
+            networkMonitor = container.networkMonitor,
+            cloudProfileSyncManager = container.cloudProfileSyncManager
         ) as T
     }
 
