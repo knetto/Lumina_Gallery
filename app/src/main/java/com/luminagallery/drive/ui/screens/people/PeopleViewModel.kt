@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -102,6 +103,11 @@ class PeopleViewModel(
             } else {
                 emptyList()
             }
+            val negatives = if (entity.negativePrototypesBlob.isNotEmpty()) {
+                FaceClusteringEngine.decodeNegativePrototypes(entity.negativePrototypesBlob)
+            } else {
+                emptyList()
+            }
             FaceClusteringEngine.ClusterCandidate(
                 personId = s.personId,
                 centroid = centroid,
@@ -114,6 +120,7 @@ class PeopleViewModel(
                 minPhotoEpochMs = entity.minPhotoEpochMs,
                 maxPhotoEpochMs = entity.maxPhotoEpochMs,
                 prototypes = protos,
+                negativePrototypes = negatives,
                 companionAdultCounts = companionsByPerson[s.personId].orEmpty()
             )
         }
@@ -469,12 +476,26 @@ data class LinkableAgeCandidateUi(
 )
 
 @Immutable
+data class PossibleFaceMatchUi(
+    val faceId: String,
+    val item: MediaItem,
+    val cropPath: String?,
+    val similarity: Float,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float
+)
+
+@Immutable
 data class PersonDetailUiState(
     val person: PersonSummary? = null,
     val photos: List<MediaItem> = emptyList(),
     val personFaces: List<LightFaceRow> = emptyList(),
     val otherPersons: List<PersonSummary> = emptyList(),
     val linkableEarlierCandidates: List<LinkableAgeCandidateUi> = emptyList(),
+    val possibleMatches: List<PossibleFaceMatchUi> = emptyList(),
+    val possibleMatchesDismissed: Boolean = false,
     val frequentCompanions: List<PersonSummary> = emptyList(),
     val selectedCompanion: PersonSummary? = null,
     val gridColumns: Int = 4,
@@ -510,6 +531,9 @@ class PersonDetailViewModel(
     private val pendingShareFlow = MutableStateFlow<List<Uri>?>(null)
     private val snackbarFlow = MutableStateFlow<String?>(null)
     private val mergedAwayFlow = MutableStateFlow(false)
+    private val possibleMatchesFlow = MutableStateFlow<List<PossibleFaceMatchUi>>(emptyList())
+    private val possibleMatchesDismissedFlow = MutableStateFlow(false)
+    private val possibleMatchesRefreshTick = MutableStateFlow(0)
 
     private val visibleMediaIndexFlow = combine(
         localMediaRepository.observeAllLocalMedia(),
@@ -574,6 +598,9 @@ class PersonDetailViewModel(
                 val protos = if (entity.prototypesBlob.isNotEmpty()) {
                     FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
                 } else emptyList()
+                val negatives = if (entity.negativePrototypesBlob.isNotEmpty()) {
+                    FaceClusteringEngine.decodeNegativePrototypes(entity.negativePrototypesBlob)
+                } else emptyList()
                 return FaceClusteringEngine.ClusterCandidate(
                     personId = summary.personId,
                     centroid = centroid,
@@ -586,6 +613,7 @@ class PersonDetailViewModel(
                     minPhotoEpochMs = entity.minPhotoEpochMs,
                     maxPhotoEpochMs = entity.maxPhotoEpochMs,
                     prototypes = protos,
+                    negativePrototypes = negatives,
                     companionAdultCounts = companionsByPerson[summary.personId].orEmpty()
                 )
             }
@@ -656,11 +684,68 @@ class PersonDetailViewModel(
         isExportingFlow,
         exportProgressFlow,
         infoSheetFlow,
-        combine(pendingShareFlow, snackbarFlow, mergedAwayFlow) { share, snack, merged ->
-            Triple(share, snack, merged)
+        combine(
+            pendingShareFlow,
+            snackbarFlow,
+            mergedAwayFlow,
+            possibleMatchesFlow,
+            possibleMatchesDismissedFlow
+        ) { share, snack, merged, possible, dismissed ->
+            PossibleInteractionExtras(share, snack, merged, possible, dismissed)
         }
-    ) { sel, exp, prog, info, (share, snack, merged) ->
-        PersonDetailInteraction(sel, exp, prog, info, share, snack, merged)
+    ) { sel, exp, prog, info, extras ->
+        PersonDetailInteraction(
+            selectedIds = sel,
+            isExporting = exp,
+            exportProgressText = prog,
+            info = info,
+            pendingShareUris = extras.pendingShareUris,
+            snackbarMessage = extras.snackbarMessage,
+            mergedAway = extras.mergedAway,
+            possibleMatches = extras.possibleMatches,
+            possibleMatchesDismissed = extras.possibleMatchesDismissed
+        )
+    }
+
+    init {
+        viewModelScope.launch(Dispatchers.Default) {
+            // Defer briefly so the circular morph entrance transition paints at full 120fps first
+            delay(320L)
+            combine(
+                personContentFlow
+                    .map { (it.person?.photoCount ?: 0) to (it.person?.isNamed ?: false) }
+                    .distinctUntilChanged(),
+                visibleMediaIndexFlow,
+                possibleMatchesRefreshTick
+            ) { (count, _), mediaById, _ ->
+                count to mediaById
+            }.collect { (photoCount, mediaById) ->
+                if (photoCount < 2 || mediaById.isEmpty()) {
+                    possibleMatchesFlow.value = emptyList()
+                } else {
+                    val raw = runCatching {
+                        smartRecognitionManager.getPossibleMatchesForPerson(
+                            personId = personId,
+                            visibleItemIds = mediaById.keys,
+                            maxResults = 16
+                        )
+                    }.getOrDefault(emptyList())
+                    possibleMatchesFlow.value = raw.mapNotNull { m ->
+                        val item = mediaById[m.itemId] ?: return@mapNotNull null
+                        PossibleFaceMatchUi(
+                            faceId = m.faceId,
+                            item = item,
+                            cropPath = m.cropPath,
+                            similarity = m.similarity,
+                            bboxLeft = m.bboxLeft,
+                            bboxTop = m.bboxTop,
+                            bboxRight = m.bboxRight,
+                            bboxBottom = m.bboxBottom
+                        )
+                    }
+                }
+            }
+        }
     }
 
     val uiState: StateFlow<PersonDetailUiState> = combine(
@@ -675,6 +760,8 @@ class PersonDetailViewModel(
             personFaces = content.faces,
             otherPersons = content.otherPersons,
             linkableEarlierCandidates = content.linkableEarlier,
+            possibleMatches = inter.possibleMatches,
+            possibleMatchesDismissed = inter.possibleMatchesDismissed,
             frequentCompanions = content.frequentCompanions,
             selectedCompanion = content.selectedCompanion,
             gridColumns = prefs.gridColumns,
@@ -785,6 +872,30 @@ class PersonDetailViewModel(
             smartRecognitionManager.setPersonCoverFace(personId, faceId)
             snackbarFlow.value = "Updated profile photo"
         }
+    }
+
+    fun confirmPossibleMatch(match: PossibleFaceMatchUi) {
+        val label = uiState.value.person?.displayTitle ?: "person"
+        possibleMatchesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
+        viewModelScope.launch {
+            smartRecognitionManager.confirmPossibleMatchForPerson(personId, match.faceId)
+            possibleMatchesRefreshTick.update { it + 1 }
+            snackbarFlow.value = "Added to $label · AI learning updated"
+        }
+    }
+
+    fun rejectPossibleMatch(match: PossibleFaceMatchUi) {
+        val label = uiState.value.person?.displayTitle ?: "this person"
+        possibleMatchesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
+        viewModelScope.launch {
+            smartRecognitionManager.rejectPossibleMatchForPerson(personId, match.faceId)
+            possibleMatchesRefreshTick.update { it + 1 }
+            snackbarFlow.value = "Marked not $label · look-alike repelled"
+        }
+    }
+
+    fun dismissPossibleMatchesBanner() {
+        possibleMatchesDismissedFlow.value = true
     }
 
     fun combineWithPersons(otherPersonIds: List<String>) {
@@ -1068,6 +1179,14 @@ class PersonDetailViewModel(
         val selectedCompanion: PersonSummary?
     )
 
+    private data class PossibleInteractionExtras(
+        val pendingShareUris: List<Uri>?,
+        val snackbarMessage: String?,
+        val mergedAway: Boolean,
+        val possibleMatches: List<PossibleFaceMatchUi>,
+        val possibleMatchesDismissed: Boolean
+    )
+
     private data class PersonDetailInteraction(
         val selectedIds: Set<String>,
         val isExporting: Boolean,
@@ -1075,7 +1194,9 @@ class PersonDetailViewModel(
         val info: Pair<MediaItem, String>?,
         val pendingShareUris: List<Uri>?,
         val snackbarMessage: String?,
-        val mergedAway: Boolean
+        val mergedAway: Boolean,
+        val possibleMatches: List<PossibleFaceMatchUi>,
+        val possibleMatchesDismissed: Boolean
     )
 
     class Factory(

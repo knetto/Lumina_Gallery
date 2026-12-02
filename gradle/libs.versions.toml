@@ -34,6 +34,7 @@ mlkitFaceDetection = "17.1.0"
 mlkitImageLabeling = "16.0.8"
 mlkitObjectDetection = "17.0.2"
 litert = "1.4.1"
+onnxruntime = "1.20.0"
 
 [libraries]
 # AndroidX Core & Lifecycle
@@ -101,6 +102,7 @@ play-services-mlkit-face-detection = { group = "com.google.android.gms", name = 
 play-services-mlkit-image-labeling = { group = "com.google.android.gms", name = "play-services-mlkit-image-labeling", version.ref = "mlkitImageLabeling" }
 mlkit-objectDetection = { group = "com.google.mlkit", name = "object-detection", version.ref = "mlkitObjectDetection" }
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
+onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

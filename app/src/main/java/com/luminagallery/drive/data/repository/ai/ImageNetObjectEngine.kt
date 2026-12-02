@@ -40,6 +40,7 @@ class ImageNetObjectEngine(private val context: Context) {
     private var outputScale: Float = 1f / 256f
     private var outputZeroPoint: Int = 0
     private var initAttempted: Boolean = false
+    private var reusableInputBuffer: ByteBuffer? = null
 
     private fun ensureInitialized(): Boolean {
         if (interpreter != null && labels.isNotEmpty()) return true
@@ -54,7 +55,10 @@ class ImageNetObjectEngine(private val context: Context) {
                 if (labels.isEmpty()) return@runCatching
 
                 val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
-                val opts = Interpreter.Options().apply { setNumThreads(2) }
+                val opts = Interpreter.Options().apply {
+                    setNumThreads(2)
+                    setUseXNNPACK(true)
+                }
                 val created = Interpreter(modelBuffer, opts)
 
                 val inTensor = created.getInputTensor(0)
@@ -108,9 +112,9 @@ class ImageNetObjectEngine(private val context: Context) {
      * model is unavailable. Feed it to [AnimalTaxonomy.analyze] for group-level reasoning.
      */
     fun classifyProbabilities(bitmap: Bitmap): FloatArray? {
-        if (!ensureInitialized()) return null
-        val interp = interpreter ?: return null
         return synchronized(inferenceLock) {
+            if (!ensureInitialized()) return@synchronized null
+            val interp = interpreter ?: return@synchronized null
             runCatching {
                 val w = inputWidth
                 val h = inputHeight
@@ -162,10 +166,9 @@ class ImageNetObjectEngine(private val context: Context) {
         topK: Int = 5,
         minConfidence: Float = 0.22f
     ): List<Pair<String, Float>> {
-        if (!ensureInitialized()) return emptyList()
-        val interp = interpreter ?: return emptyList()
-
         return synchronized(inferenceLock) {
+            if (!ensureInitialized()) return@synchronized emptyList()
+            val interp = interpreter ?: return@synchronized emptyList()
             runCatching {
                 val w = inputWidth
                 val h = inputHeight
@@ -209,41 +212,43 @@ class ImageNetObjectEngine(private val context: Context) {
         return out
     }
 
-    private fun buildInputBuffer(pixels: IntArray, w: Int, h: Int): ByteBuffer = when (inputDataType) {
-        DataType.UINT8 -> {
-            ByteBuffer.allocateDirect(w * h * 3).order(ByteOrder.nativeOrder()).apply {
-                for (px in pixels) {
-                    put(((px shr 16) and 0xFF).toByte())
-                    put(((px shr 8) and 0xFF).toByte())
-                    put((px and 0xFF).toByte())
-                }
-                rewind()
+    private fun buildInputBuffer(pixels: IntArray, w: Int, h: Int): ByteBuffer {
+        val elemBytes = if (inputDataType == DataType.FLOAT32) 4 else 1
+        val neededBytes = w * h * 3 * elemBytes
+        val buf = reusableInputBuffer?.takeIf { it.capacity() == neededBytes }
+            ?: ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.nativeOrder()).also {
+                reusableInputBuffer = it
             }
-        }
-        DataType.INT8 -> {
-            val invScale = if (inputScale > 0f) 1f / inputScale else 128f
-            ByteBuffer.allocateDirect(w * h * 3).order(ByteOrder.nativeOrder()).apply {
+        buf.rewind()
+        when (inputDataType) {
+            DataType.UINT8 -> {
+                for (px in pixels) {
+                    buf.put(((px shr 16) and 0xFF).toByte())
+                    buf.put(((px shr 8) and 0xFF).toByte())
+                    buf.put((px and 0xFF).toByte())
+                }
+            }
+            DataType.INT8 -> {
+                val invScale = if (inputScale > 0f) 1f / inputScale else 128f
                 for (px in pixels) {
                     val rNorm = (((px shr 16) and 0xFF) - 127.5f) / 128.0f
                     val gNorm = (((px shr 8) and 0xFF) - 127.5f) / 128.0f
                     val bNorm = ((px and 0xFF) - 127.5f) / 128.0f
-                    put((rNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
-                    put((gNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
-                    put((bNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                    buf.put((rNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                    buf.put((gNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                    buf.put((bNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
                 }
-                rewind()
             }
-        }
-        else -> {
-            ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder()).apply {
+            else -> {
                 for (px in pixels) {
-                    putFloat((((px shr 16) and 0xFF) - 127.5f) / 128.0f)
-                    putFloat((((px shr 8) and 0xFF) - 127.5f) / 128.0f)
-                    putFloat(((px and 0xFF) - 127.5f) / 128.0f)
+                    buf.putFloat((((px shr 16) and 0xFF) - 127.5f) / 128.0f)
+                    buf.putFloat((((px shr 8) and 0xFF) - 127.5f) / 128.0f)
+                    buf.putFloat(((px and 0xFF) - 127.5f) / 128.0f)
                 }
-                rewind()
             }
         }
+        buf.rewind()
+        return buf
     }
 
     private fun runAndDequantize(interp: Interpreter, inputBuffer: ByteBuffer): FloatArray {
@@ -274,6 +279,8 @@ class ImageNetObjectEngine(private val context: Context) {
         synchronized(inferenceLock) {
             runCatching { interpreter?.close() }
             interpreter = null
+            initAttempted = false
+            reusableInputBuffer = null
         }
     }
 

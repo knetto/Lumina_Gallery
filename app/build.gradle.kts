@@ -227,6 +227,7 @@ dependencies {
     implementation(libs.play.services.mlkit.image.labeling)
     implementation(libs.mlkit.objectDetection)
     implementation(libs.litert)
+    implementation(libs.onnxruntime.android)
 
     // JVM Unit Tests
     testImplementation("junit:junit:4.13.2")

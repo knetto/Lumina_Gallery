@@ -84,6 +84,9 @@ interface SmartRecognitionDao {
     @Query("UPDATE person_clusters SET memoryId = :memoryId, updatedAtEpochMs = :updatedAt WHERE personId = :personId")
     suspend fun updatePersonMemoryId(personId: String, memoryId: String?, updatedAt: Long)
 
+    @Query("UPDATE person_clusters SET negativePrototypesBlob = :blob, updatedAtEpochMs = :updatedAt WHERE personId = :personId")
+    suspend fun updatePersonNegativePrototypes(personId: String, blob: ByteArray, updatedAt: Long)
+
     @Query("DELETE FROM person_clusters WHERE personId IN (:personIds)")
     suspend fun deletePersons(personIds: List<String>)
 
@@ -126,6 +129,9 @@ interface SmartRecognitionDao {
 
     @Query("SELECT * FROM detected_faces WHERE personId = :personId AND isExcludedByUser = 0")
     suspend fun getFacesForPerson(personId: String): List<DetectedFaceEntity>
+
+    @Query("SELECT * FROM detected_faces WHERE personId IN (:personIds) AND isExcludedByUser = 0")
+    suspend fun getFacesForPersons(personIds: List<String>): List<DetectedFaceEntity>
 
     @Query("""
         SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize
@@ -233,6 +239,9 @@ interface SmartRecognitionDao {
 
     @Query("UPDATE saved_person_memory SET coverItemId = NULL, coverBboxLeft = NULL, coverBboxTop = NULL, coverBboxRight = NULL, coverBboxBottom = NULL, updatedAtEpochMs = :updatedAt WHERE coverItemId IN (:itemIds)")
     suspend fun clearSavedCoverForItems(itemIds: List<String>, updatedAt: Long)
+
+    @Query("UPDATE saved_person_memory SET negativePrototypesBlob = :blob, updatedAtEpochMs = :updatedAt WHERE memoryId = :memoryId")
+    suspend fun updateSavedMemoryNegativePrototypes(memoryId: String, blob: ByteArray, updatedAt: Long)
 
     // Durable face-location anchors
     @Query("SELECT * FROM saved_person_anchors")

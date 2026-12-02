@@ -62,13 +62,19 @@ class SemanticSegmentationEngine(private val context: Context) {
         val meanAnimalProb: Float,
         val seedNormX: Float,
         val seedNormY: Float,
-        val cocoClassId: Int = COCO_CLASS_DOG
+        val cocoClassId: Int = COCO_CLASS_DOG,
+        val foregroundMask: FloatArray? = null,
+        val maskWidth: Int = 0,
+        val maskHeight: Int = 0
     )
 
     data class TracedAnimalResult(
         val contourNormalized: List<FaceClusteringEngine.Point2D>,
         val tightBox: PersonMemoryEngine.FaceBox,
-        val meanAnimalProb: Float
+        val meanAnimalProb: Float,
+        val foregroundMask: FloatArray? = null,
+        val maskWidth: Int = 0,
+        val maskHeight: Int = 0
     )
 
     private data class TensorSpec(
@@ -141,7 +147,10 @@ class SemanticSegmentationEngine(private val context: Context) {
             initAttempted = true
             runCatching {
                 val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
-                val opts = Interpreter.Options().apply { setNumThreads(2) }
+                val opts = Interpreter.Options().apply {
+                    setNumThreads(2)
+                    setUseXNNPACK(true)
+                }
                 val created = Interpreter(modelBuffer, opts)
 
                 val inTensor = created.getInputTensor(0)
@@ -734,10 +743,30 @@ class SemanticSegmentationEngine(private val context: Context) {
         val boxIou = PersonMemoryEngine.computeIoU(tightBox, animal.origBox)
         if (boxIou < 0.16f && tightBox.area < animal.origBox.area * 0.15f) return null
 
+        // Extract tight pixel-aligned foreground probability mask matching `tightBox` 1:1 so
+        // downstream PetVisualEmbeddingEngine & masked LAB coat descriptors ignore background completely!
+        val mL = (((tightBox.left - roiL) / roiNormW) * innerW).toInt().coerceIn(0, innerW - 1)
+        val mT = (((tightBox.top - roiT) / roiNormH) * innerH).toInt().coerceIn(0, innerH - 1)
+        val mR = kotlin.math.ceil(((tightBox.right - roiL) / roiNormW) * innerW).toInt().coerceIn(mL + 1, innerW)
+        val mB = kotlin.math.ceil(((tightBox.bottom - roiT) / roiNormH) * innerH).toInt().coerceIn(mT + 1, innerH)
+        val mW = (mR - mL).coerceAtLeast(1)
+        val mH = (mB - mT).coerceAtLeast(1)
+        val tightMask = FloatArray(mW * mH)
+        for (my in 0 until mH) {
+            val srcRow = (mT + my) * innerW + mL
+            val dstRow = my * mW
+            for (mx in 0 until mW) {
+                tightMask[dstRow + mx] = refined[srcRow + mx]
+            }
+        }
+
         return TracedAnimalResult(
             contourNormalized = normPts,
             tightBox = tightBox,
-            meanAnimalProb = (probSum / fgCount).coerceIn(0f, 1f)
+            meanAnimalProb = (probSum / fgCount).coerceIn(0f, 1f),
+            foregroundMask = tightMask,
+            maskWidth = mW,
+            maskHeight = mH
         )
     }
 
@@ -795,7 +824,10 @@ class SemanticSegmentationEngine(private val context: Context) {
                         meanAnimalProb = inst.score,
                         seedNormX = box.centerX,
                         seedNormY = box.centerY,
-                        cocoClassId = inst.classId
+                        cocoClassId = inst.classId,
+                        foregroundMask = traced?.foregroundMask,
+                        maskWidth = traced?.maskWidth ?: 0,
+                        maskHeight = traced?.maskHeight ?: 0
                     )
                 )
             }
@@ -898,7 +930,14 @@ class SemanticSegmentationEngine(private val context: Context) {
                 )
                 val iou = PersonMemoryEngine.computeIoU(fullTight, tight)
                 if (iou >= 0.50f && fullPts.size >= 16) {
-                    TracedAnimalResult(fullPts, fullTight, traced2.meanAnimalProb)
+                    TracedAnimalResult(
+                        contourNormalized = fullPts,
+                        tightBox = fullTight,
+                        meanAnimalProb = traced2.meanAnimalProb,
+                        foregroundMask = traced2.foregroundMask,
+                        maskWidth = traced2.maskWidth,
+                        maskHeight = traced2.maskHeight
+                    )
                 } else {
                     stage1
                 }
@@ -912,6 +951,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         synchronized(inferenceLock) {
             runCatching { interpreter?.close() }
             interpreter = null
+            initAttempted = false
             reusableInputBuffer = null
             reusableOutputBuffers.clear()
             cachedSnapshot = null

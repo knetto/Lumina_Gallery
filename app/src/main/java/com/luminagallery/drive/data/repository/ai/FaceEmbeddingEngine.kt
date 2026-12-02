@@ -1,5 +1,9 @@
 package com.luminagallery.drive.data.repository.ai
 
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -8,89 +12,114 @@ import android.graphics.Paint
 import android.graphics.Rect
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceLandmark
-import org.tensorflow.lite.DataType
-import org.tensorflow.lite.Interpreter
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.MappedByteBuffer
-import java.nio.channels.FileChannel
+import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * 100% offline on-device face-embedding engine powered by MobileFaceNet (LiteRT / TFLite):
- *  - Memory-maps `assets/mobilefacenet.tflite` with zero heap duplication.
+ * 100% offline on-device face-embedding engine powered by InsightFace `w600k_mbf.onnx`
+ * (WebFace600K ArcFace 512-dim backbone on ONNX Runtime):
+ *  - Extracts the ONNX file once to `noBackupFilesDir/models/` so the runtime memory-maps weights
+ *    without holding duplicate heap copies.
  *  - Warps each face via exact 5-point InsightFace Procrustes similarity alignment onto
- *    MobileFaceNet's canonical `112x112` landmark positions (fixing eye-order roll inversion!).
- *  - Runs horizontal-flip Test-Time Augmentation (TTA) averaging + L2 normalization for
- *    dramatically higher grouping accuracy across left/right poses.
- *  - Extracts upright `160x160` portrait crops both for AI non-human verification and crisp
- *    offline circular People avatars.
+ *    canonical `112x112` landmark positions (fixing eye-order roll inversion!).
+ *  - Feeds NCHW `[1, 3, 112, 112]` float32 RGB normalized via `(px - 127.5f) / 127.5f`, matching
+ *    InsightFace / Immich `buffalo_s` bit-for-bit.
+ *  - Runs horizontal-flip & optional multi-scale Test-Time Augmentation (TTA) averaging + L2
+ *    normalization for dramatically higher recognition accuracy across poses, glasses, lighting,
+ *    and age gaps.
  */
 class FaceEmbeddingEngine(private val context: Context) {
 
     private val inferenceLock = Any()
-    private var interpreter: Interpreter? = null
+    private var ortEnv: OrtEnvironment? = null
+    private var ortSession: OrtSession? = null
+    private var inputName: String = "input.1"
     private var inputWidth: Int = DEFAULT_INPUT_SIZE
     private var inputHeight: Int = DEFAULT_INPUT_SIZE
-    private var inputDataType: DataType = DataType.FLOAT32
     private var outputDim: Int = DEFAULT_EMBEDDING_DIM
+    private var supportsDynamicBatch: Boolean = false
     private var initAttempted: Boolean = false
+    private var reusablePixels: IntArray? = null
+    private var reusableNchw1: FloatArray? = null
+    private var reusableNchw2: FloatArray? = null
 
     val faceCropsDir: File by lazy {
         File(context.noBackupFilesDir, "face_crops").apply { mkdirs() }
     }
 
-    private fun ensureInterpreter(): Interpreter? {
-        if (interpreter != null) return interpreter
+    private val modelsDir: File by lazy {
+        File(context.noBackupFilesDir, "models").apply { mkdirs() }
+    }
+
+    private fun ensureSession(): OrtSession? {
+        if (ortSession != null) return ortSession
         synchronized(inferenceLock) {
-            if (interpreter != null) return interpreter
+            if (ortSession != null) return ortSession
             if (initAttempted) return null
             initAttempted = true
             runCatching {
-                val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
-                val opts = Interpreter.Options().apply {
-                    setNumThreads(2)
+                val modelFile = materializeModelFile(MODEL_ASSET_NAME) ?: return@runCatching
+                val env = OrtEnvironment.getEnvironment()
+                val opts = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(2)
+                    setInterOpNumThreads(1)
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 }
-                val created = Interpreter(modelBuffer, opts)
-                val inTensor = created.getInputTensor(0)
-                val inShape = inTensor.shape() // [1, H, W, 3]
-                if (inShape.size >= 4) {
-                    inputHeight = inShape[1].coerceAtLeast(32)
-                    inputWidth = inShape[2].coerceAtLeast(32)
+                val session = env.createSession(modelFile.absolutePath, opts)
+                val firstIn = session.inputNames.firstOrNull()
+                if (!firstIn.isNullOrBlank()) {
+                    inputName = firstIn
+                    val info = session.inputInfo[firstIn]?.info as? TensorInfo
+                    val shape = info?.shape
+                    if (shape != null && shape.size >= 4) {
+                        supportsDynamicBatch = shape[0] <= 0L
+                        val h = shape[2].toInt()
+                        val w = shape[3].toInt()
+                        if (h >= 32) inputHeight = h
+                        if (w >= 32) inputWidth = w
+                    }
                 }
-                inputDataType = inTensor.dataType()
-
-                val outTensor = created.getOutputTensor(0)
-                val outShape = outTensor.shape() // [1, dim]
-                if (outShape.isNotEmpty()) {
-                    outputDim = outShape.last().coerceAtLeast(32)
+                val firstOut = session.outputNames.firstOrNull()
+                if (!firstOut.isNullOrBlank()) {
+                    val info = session.outputInfo[firstOut]?.info as? TensorInfo
+                    val shape = info?.shape
+                    if (shape != null && shape.isNotEmpty()) {
+                        val dim = shape.last().toInt()
+                        if (dim >= 32) outputDim = dim
+                    }
                 }
-                interpreter = created
+                ortEnv = env
+                ortSession = session
             }
-            return interpreter
+            return ortSession
         }
     }
 
-    private fun loadModelBuffer(assetName: String): ByteBuffer? = runCatching {
-        context.assets.openFd(assetName).use { afd ->
-            FileInputStream(afd.fileDescriptor).use { fis ->
-                fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.length) as MappedByteBuffer
+    private fun materializeModelFile(assetName: String): File? = runCatching {
+        val target = File(modelsDir, assetName)
+        val expectedSize = runCatching {
+            context.assets.openFd(assetName).use { it.length }
+        }.getOrDefault(-1L)
+        if (target.isFile && target.length() > 1_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
+            return@runCatching target
+        }
+        val tmp = File(modelsDir, "$assetName.tmp")
+        context.assets.open(assetName).use { input ->
+            FileOutputStream(tmp).use { output ->
+                input.copyTo(output, bufferSize = 64 * 1024)
             }
         }
-    }.getOrElse {
-        runCatching {
-            val bytes = context.assets.open(assetName).use { it.readBytes() }
-            ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).apply {
-                put(bytes)
-                rewind()
-            }
-        }.getOrNull()
-    }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        target.takeIf { it.isFile && it.length() > 1_000_000L }
+    }.getOrNull()
 
     /**
      * Unified face detection representation in full scan-bitmap coordinates, shared cleanly
@@ -423,7 +452,7 @@ class FaceEmbeddingEngine(private val context: Context) {
         candidate: DetectedFaceCandidate,
         enhancedMultiScaleTta: Boolean = false
     ): FloatArray? {
-        val interp = ensureInterpreter() ?: return null
+        if (ensureSession() == null) return null
         val useMultiScaleTta = enhancedMultiScaleTta ||
             kotlin.math.abs(candidate.eulerY) >= 20f ||
             kotlin.math.abs(candidate.eulerZ) >= 18f
@@ -436,8 +465,7 @@ class FaceEmbeddingEngine(private val context: Context) {
             templateScaleFactor = 1.0f
         ) ?: return null
         try {
-            runInferenceSingle(interp, primaryCrop, flipHorizontal = false)?.let { embeddings.add(it) }
-            runInferenceSingle(interp, primaryCrop, flipHorizontal = true)?.let { embeddings.add(it) }
+            runInferenceFlippedPair(primaryCrop, embeddings)
         } finally {
             primaryCrop.recycle()
         }
@@ -451,8 +479,7 @@ class FaceEmbeddingEngine(private val context: Context) {
             )
             if (wideCrop != null) {
                 try {
-                    runInferenceSingle(interp, wideCrop, flipHorizontal = false)?.let { embeddings.add(it) }
-                    runInferenceSingle(interp, wideCrop, flipHorizontal = true)?.let { embeddings.add(it) }
+                    runInferenceFlippedPair(wideCrop, embeddings)
                 } finally {
                     wideCrop.recycle()
                 }
@@ -467,11 +494,33 @@ class FaceEmbeddingEngine(private val context: Context) {
         }
     }
 
-    private fun runInferenceSingle(
-        interp: Interpreter,
+    /**
+     * Computes a 512-dim ArcFace embedding directly from a user-drawn or pre-cropped upright face
+     * bitmap (with horizontal-flip TTA) so manual face taps teach real facial prototypes!
+     */
+    fun computeEmbeddingFromCrop(faceCrop: Bitmap): FloatArray? {
+        if (ensureSession() == null) return null
+        val embeddings = ArrayList<FloatArray>(2)
+        runInferenceFlippedPair(faceCrop, embeddings)
+        if (embeddings.isEmpty()) return null
+        return if (embeddings.size == 1) {
+            FaceClusteringEngine.l2Normalize(embeddings[0])
+        } else {
+            FaceClusteringEngine.averageNormalizedEmbeddings(embeddings)
+        }
+    }
+
+    /**
+     * Runs horizontal-flip TTA (normal + mirrored) with ONCE-only pixel extraction & stabilization,
+     * zero per-face buffer churn, and true batched `[2, 3, 112, 112]` ONNX inference when the model
+     * supports dynamic batching (automatically falling back to 2× `[1, 3, 112, 112]` otherwise).
+     */
+    private fun runInferenceFlippedPair(
         bitmap: Bitmap,
-        flipHorizontal: Boolean
-    ): FloatArray? = synchronized(inferenceLock) {
+        outEmbeddings: MutableList<FloatArray>
+    ) = synchronized(inferenceLock) {
+        val session = ensureSession() ?: return@synchronized
+        val env = ortEnv ?: return@synchronized
         runCatching {
             val w = inputWidth
             val h = inputHeight
@@ -481,50 +530,78 @@ class FaceEmbeddingEngine(private val context: Context) {
                 Bitmap.createScaledBitmap(bitmap, w, h, true)
             }
             try {
-                val rawPixels = IntArray(w * h)
+                val planeSize = w * h
+                val rawPixels = reusablePixels?.takeIf { it.size == planeSize }
+                    ?: IntArray(planeSize).also { reusablePixels = it }
                 resized.getPixels(rawPixels, 0, w, 0, 0, w, h)
                 val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
+                val invStd = 1f / 127.5f
 
-                val inputBuffer = if (inputDataType == DataType.UINT8) {
-                    ByteBuffer.allocateDirect(w * h * 3).order(ByteOrder.nativeOrder()).apply {
-                        for (y in 0 until h) {
-                            val rowStart = y * w
-                            for (x in 0 until w) {
-                                val srcX = if (flipHorizontal) (w - 1 - x) else x
-                                val px = pixels[rowStart + srcX]
-                                put(((px shr 16) and 0xFF).toByte())
-                                put(((px shr 8) and 0xFF).toByte())
-                                put((px and 0xFF).toByte())
-                            }
+                fun fillNchw(dstBuf: FloatArray, batchOffset: Int, flipHorizontal: Boolean) {
+                    for (y in 0 until h) {
+                        val rowStart = y * w
+                        for (x in 0 until w) {
+                            val srcX = if (flipHorizontal) (w - 1 - x) else x
+                            val px = pixels[rowStart + srcX]
+                            val dst = rowStart + x
+                            dstBuf[batchOffset + dst] = (((px shr 16) and 0xFF) - 127.5f) * invStd
+                            dstBuf[batchOffset + planeSize + dst] = (((px shr 8) and 0xFF) - 127.5f) * invStd
+                            dstBuf[batchOffset + 2 * planeSize + dst] = ((px and 0xFF) - 127.5f) * invStd
                         }
-                        rewind()
-                    }
-                } else {
-                    ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder()).apply {
-                        for (y in 0 until h) {
-                            val rowStart = y * w
-                            for (x in 0 until w) {
-                                val srcX = if (flipHorizontal) (w - 1 - x) else x
-                                val px = pixels[rowStart + srcX]
-                                val r = ((px shr 16) and 0xFF)
-                                val g = ((px shr 8) and 0xFF)
-                                val b = (px and 0xFF)
-                                putFloat((r - 127.5f) / 128.0f)
-                                putFloat((g - 127.5f) / 128.0f)
-                                putFloat((b - 127.5f) / 128.0f)
-                            }
-                        }
-                        rewind()
                     }
                 }
 
-                val output = Array(1) { FloatArray(outputDim) }
-                interp.run(inputBuffer, output)
-                FaceClusteringEngine.l2Normalize(output[0])
+                val singleSize = 3 * planeSize
+                if (supportsDynamicBatch) {
+                    val batched = reusableNchw2?.takeIf { it.size == 2 * singleSize }
+                        ?: FloatArray(2 * singleSize).also { reusableNchw2 = it }
+                    fillNchw(batched, 0, flipHorizontal = false)
+                    fillNchw(batched, singleSize, flipHorizontal = true)
+                    val batchOk = runCatching {
+                        val shape = longArrayOf(2L, 3L, h.toLong(), w.toLong())
+                        OnnxTensor.createTensor(env, FloatBuffer.wrap(batched), shape).use { tensor ->
+                            session.run(mapOf(inputName to tensor)).use { result ->
+                                val rawVal = result[0].value
+                                val rows = rawVal as? Array<*>
+                                if (rows != null && rows.size >= 2) {
+                                    val v0 = rows[0] as? FloatArray
+                                    val v1 = rows[1] as? FloatArray
+                                    if (v0 != null && v0.size >= 32 && v1 != null && v1.size >= 32) {
+                                        outEmbeddings.add(FaceClusteringEngine.l2Normalize(v0))
+                                        outEmbeddings.add(FaceClusteringEngine.l2Normalize(v1))
+                                        true
+                                    } else false
+                                } else false
+                            }
+                        }
+                    }.getOrDefault(false)
+                    if (batchOk) return@runCatching
+                    supportsDynamicBatch = false
+                }
+
+                val nchw = reusableNchw1?.takeIf { it.size == singleSize }
+                    ?: FloatArray(singleSize).also { reusableNchw1 = it }
+                val shape = longArrayOf(1L, 3L, h.toLong(), w.toLong())
+                for (flip in booleanArrayOf(false, true)) {
+                    fillNchw(nchw, 0, flipHorizontal = flip)
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(nchw), shape).use { inputTensor ->
+                        session.run(mapOf(inputName to inputTensor)).use { result ->
+                            val rawVal = result[0].value
+                            val rawVec: FloatArray? = when (rawVal) {
+                                is Array<*> -> rawVal.firstOrNull() as? FloatArray
+                                is FloatArray -> rawVal
+                                else -> null
+                            }
+                            if (rawVec != null && rawVec.size >= 32) {
+                                outEmbeddings.add(FaceClusteringEngine.l2Normalize(rawVec))
+                            }
+                        }
+                    }
+                }
             } finally {
                 if (resized !== bitmap) resized.recycle()
             }
-        }.getOrNull()
+        }
     }
 
     /**
@@ -553,8 +630,12 @@ class FaceEmbeddingEngine(private val context: Context) {
 
     fun close() {
         synchronized(inferenceLock) {
-            runCatching { interpreter?.close() }
-            interpreter = null
+            runCatching { ortSession?.close() }
+            ortSession = null
+            initAttempted = false
+            reusablePixels = null
+            reusableNchw1 = null
+            reusableNchw2 = null
         }
     }
 
@@ -566,9 +647,9 @@ class FaceEmbeddingEngine(private val context: Context) {
     )
 
     companion object {
-        private const val MODEL_ASSET_NAME = "mobilefacenet.tflite"
+        private const val MODEL_ASSET_NAME = "w600k_mbf.onnx"
         private const val DEFAULT_INPUT_SIZE = 112
-        private const val DEFAULT_EMBEDDING_DIM = 192
+        const val DEFAULT_EMBEDDING_DIM = 512
         const val AVATAR_PADDING_FACTOR = 1.62f
         const val MIN_CENTERED_AVATAR_FACTOR = 1.12f
         const val AVATAR_SIZE_PX = 192

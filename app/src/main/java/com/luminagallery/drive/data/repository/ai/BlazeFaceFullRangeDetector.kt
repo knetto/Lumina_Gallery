@@ -339,7 +339,10 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
         initAttempted = true
         runCatching {
             val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
-            val opts = Interpreter.Options().apply { setNumThreads(2) }
+            val opts = Interpreter.Options().apply {
+                setNumThreads(2)
+                setUseXNNPACK(true)
+            }
             val created = Interpreter(modelBuffer, opts)
             for (i in 0 until created.outputTensorCount) {
                 val lastDim = created.getOutputTensor(i).shape().lastOrNull()
@@ -458,6 +461,7 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
     fun close() {
         runCatching { interpreter?.close() }
         interpreter = null
+        initAttempted = false
     }
 
     companion object {

@@ -32,7 +32,8 @@ data class PersonClusterEntity(
     val ageBand: String = AGE_STANDARD,
     val minPhotoEpochMs: Long = 0L,
     val maxPhotoEpochMs: Long = 0L,
-    val prototypesBlob: ByteArray = ByteArray(0)
+    val prototypesBlob: ByteArray = ByteArray(0),
+    val negativePrototypesBlob: ByteArray = ByteArray(0)
 ) {
     val isPet: Boolean get() = entityKind != KIND_HUMAN
     val isInfantOrToddler: Boolean get() = ageBand == AGE_INFANT_OR_TODDLER
@@ -56,7 +57,8 @@ data class PersonClusterEntity(
             ageBand == other.ageBand &&
             minPhotoEpochMs == other.minPhotoEpochMs &&
             maxPhotoEpochMs == other.maxPhotoEpochMs &&
-            prototypesBlob.contentEquals(other.prototypesBlob)
+            prototypesBlob.contentEquals(other.prototypesBlob) &&
+            negativePrototypesBlob.contentEquals(other.negativePrototypesBlob)
     }
 
     override fun hashCode(): Int {
@@ -76,6 +78,7 @@ data class PersonClusterEntity(
         result = 31 * result + minPhotoEpochMs.hashCode()
         result = 31 * result + maxPhotoEpochMs.hashCode()
         result = 31 * result + prototypesBlob.contentHashCode()
+        result = 31 * result + negativePrototypesBlob.contentHashCode()
         return result
     }
 
@@ -204,8 +207,44 @@ data class SavedPersonMemoryEntity(
     val coverBboxRight: Float? = null,
     val coverBboxBottom: Float? = null,
     val updatedAtEpochMs: Long,
-    val entityKind: String = PersonClusterEntity.KIND_HUMAN
-)
+    val entityKind: String = PersonClusterEntity.KIND_HUMAN,
+    val negativePrototypesBlob: ByteArray = ByteArray(0)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SavedPersonMemoryEntity) return false
+        return memoryId == other.memoryId &&
+            name == other.name &&
+            isFavorite == other.isFavorite &&
+            isHidden == other.isHidden &&
+            isUserMerged == other.isUserMerged &&
+            coverItemId == other.coverItemId &&
+            coverBboxLeft == other.coverBboxLeft &&
+            coverBboxTop == other.coverBboxTop &&
+            coverBboxRight == other.coverBboxRight &&
+            coverBboxBottom == other.coverBboxBottom &&
+            updatedAtEpochMs == other.updatedAtEpochMs &&
+            entityKind == other.entityKind &&
+            negativePrototypesBlob.contentEquals(other.negativePrototypesBlob)
+    }
+
+    override fun hashCode(): Int {
+        var result = memoryId.hashCode()
+        result = 31 * result + name.hashCode()
+        result = 31 * result + isFavorite.hashCode()
+        result = 31 * result + isHidden.hashCode()
+        result = 31 * result + isUserMerged.hashCode()
+        result = 31 * result + (coverItemId?.hashCode() ?: 0)
+        result = 31 * result + (coverBboxLeft?.hashCode() ?: 0)
+        result = 31 * result + (coverBboxTop?.hashCode() ?: 0)
+        result = 31 * result + (coverBboxRight?.hashCode() ?: 0)
+        result = 31 * result + (coverBboxBottom?.hashCode() ?: 0)
+        result = 31 * result + updatedAtEpochMs.hashCode()
+        result = 31 * result + entityKind.hashCode()
+        result = 31 * result + negativePrototypesBlob.contentHashCode()
+        return result
+    }
+}
 
 /**
  * Durable face-location anchor linking a specific face box inside a photo (`itemId` + normalized

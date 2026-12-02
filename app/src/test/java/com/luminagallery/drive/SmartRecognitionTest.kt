@@ -22,6 +22,7 @@ import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.PetVisualEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
@@ -715,10 +716,18 @@ class SmartRecognitionTest {
                 ?: error("Missing bundled asset: $name")
         }
 
-        val faceModel = findAsset("mobilefacenet.tflite")
-        val faceBytes = faceModel.readBytes()
-        assertTrue("mobilefacenet.tflite should be > 1 MB", faceBytes.size > 1_000_000)
-        assertEquals("TFL3", String(faceBytes, 4, 4, Charsets.US_ASCII))
+        val faceModel = findAsset("w600k_mbf.onnx")
+        assertTrue("w600k_mbf.onnx should be > 10 MB", faceModel.length() > 10_000_000L)
+
+        val petEmbedModel = findAsset("pet_embedder_mobilenet_v3_small.tflite")
+        val petEmbedBytes = petEmbedModel.readBytes()
+        assertTrue("pet_embedder_mobilenet_v3_small.tflite should be > 3 MB", petEmbedBytes.size > 3_000_000)
+        assertEquals("TFL3", String(petEmbedBytes, 4, 4, Charsets.US_ASCII))
+
+        val segModel = findAsset("yolov8n-seg-int8.tflite")
+        val segBytes = segModel.readBytes()
+        assertTrue("yolov8n-seg-int8.tflite should be > 3 MB", segBytes.size > 3_000_000)
+        assertEquals("TFL3", String(segBytes, 4, 4, Charsets.US_ASCII))
 
         val blazeModel = findAsset("face_detection_full_range.tflite")
         val blazeBytes = blazeModel.readBytes()
@@ -2619,7 +2628,7 @@ class SmartRecognitionTest {
         bank = FaceClusteringEngine.updatePrototypeBank(bank, cosplay, FaceClusteringEngine.FaceAgeBand.STANDARD, now + 3_600_000L)
         bank = FaceClusteringEngine.updatePrototypeBank(bank, sunglasses, FaceClusteringEngine.FaceAgeBand.STANDARD, now + 7_200_000L)
 
-        assertEquals(8, FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
+        assertEquals(18, FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
         assertEquals("Distinct everyday, cosplay, and sunglasses looks should stay crisp separate sub-prototypes", 3, bank.size)
         assertTrue(bank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, everyday) > 0.99f })
         assertTrue(bank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, cosplay) > 0.99f })
@@ -4267,5 +4276,491 @@ class SmartRecognitionTest {
         assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, conventionSalience[1])
         assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, conventionSalience[2])
         assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, conventionSalience[3])
+    }
+
+    @Test
+    fun recognitionLearningUpgrades_1_to_7_prototypeBankConsensusCalibrationRepulsionSocialGraphAndMaskedPets() {
+        fun basis512(vararg entries: Pair<Int, Float>): FloatArray {
+            val v = FloatArray(512)
+            for ((idx, w) in entries) v[idx] = w
+            return FaceClusteringEngine.l2Normalize(v)
+        }
+
+        // ── #1: 18-Prototype Bank + Top-K Consensus Bonus (512-dim ArcFace #7) ──
+        assertEquals(18, FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
+        assertEquals(16, FaceClusteringEngine.MAX_PROTOTYPES_PER_PET)
+        var bank = emptyList<FaceClusteringEngine.FacePrototype>()
+        for (k in 0 until 18) {
+            bank = FaceClusteringEngine.updatePrototypeBank(
+                existing = bank,
+                newEmbedding = basis512(k to 1f),
+                ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+                photoEpochMs = 1_700_000_000_000L + k * 86_400_000L
+            )
+        }
+        assertEquals("Human prototype bank must expand up to 18 distinct looks", 18, bank.size)
+        val roundTrippedProtos = FaceClusteringEngine.decodePrototypes(FaceClusteringEngine.encodePrototypes(bank))
+        assertEquals("All 18 prototypes must survive binary encode/decode", 18, roundTrippedProtos.size)
+
+        // Tough candid shot with rawSim ~ 0.445 against 4 prototypes (just below 0.46 ArcFace base):
+        // 1-prototype cluster rejects, while rich 4-prototype established cluster matches via Top-K consensus!
+        val p1 = basis512(0 to 0.72f, 1 to 0.69f)
+        val p2 = basis512(0 to 0.72f, 2 to 0.69f)
+        val p3 = basis512(0 to 0.72f, 3 to 0.69f)
+        val p4 = basis512(0 to 0.72f, 4 to 0.69f)
+        // Query shares dim 0 with all 4 prototypes -> dot ~ 0.445 with each prototype
+        val toughQuery = basis512(0 to 0.62f, 50 to 0.785f)
+        val singleProtoSim = FaceClusteringEngine.cosineSimilarity(toughQuery, p1)
+        assertTrue("Query raw sim should be right below 0.46 ArcFace base: $singleProtoSim", singleProtoSim in 0.43f..0.455f)
+
+        val sparseCandidate = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_sparse",
+            centroid = p1,
+            sampleCount = 3,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(p1, sampleCount = 3))
+        )
+        assertNull(
+            "Sparse 1-prototype cluster must NOT match tough 0.445 query without consensus",
+            FaceClusteringEngine.findBestMatchingCluster(toughQuery, listOf(sparseCandidate), requireAmbiguityMargin = false)
+        )
+        val richCandidate = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_rich",
+            centroid = p1,
+            sampleCount = 24,
+            prototypes = listOf(
+                FaceClusteringEngine.FacePrototype(p1, sampleCount = 6),
+                FaceClusteringEngine.FacePrototype(p2, sampleCount = 6),
+                FaceClusteringEngine.FacePrototype(p3, sampleCount = 6),
+                FaceClusteringEngine.FacePrototype(p4, sampleCount = 6)
+            )
+        )
+        val consensusHit = FaceClusteringEngine.findBestMatchingCluster(toughQuery, listOf(richCandidate), requireAmbiguityMargin = false)
+        assertNotNull("Rich 24-photo multi-prototype cluster must match via Top-K consensus + calibration", consensusHit)
+        assertEquals("p_rich", consensusHit!!.personId)
+
+        // ── #2: Per-Person Adaptive Threshold Self-Calibration (Unique vs Twin Rival) ──
+        val twinA = FaceClusteringEngine.ClusterCandidate(
+            personId = "twin_a",
+            centroid = basis512(10 to 0.90f, 11 to 0.436f),
+            sampleCount = 20,
+            isNamed = true,
+            prototypes = listOf(
+                FaceClusteringEngine.FacePrototype(basis512(10 to 0.90f, 11 to 0.436f), sampleCount = 10),
+                FaceClusteringEngine.FacePrototype(basis512(10 to 0.88f, 12 to 0.475f), sampleCount = 10)
+            )
+        )
+        val twinB = FaceClusteringEngine.ClusterCandidate(
+            personId = "twin_b",
+            centroid = basis512(10 to 0.50f, 13 to 0.866f), // ~0.45 sim to twinA (close sibling rival on 512d!)
+            sampleCount = 18,
+            isNamed = true,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(basis512(10 to 0.50f, 13 to 0.866f), sampleCount = 18))
+        )
+        val calibrations = FaceClusteringEngine.computeClusterCalibrations(listOf(richCandidate, twinA, twinB))
+        assertTrue(
+            "Unique diverse cluster with no close rival must relax threshold (delta < 0): ${calibrations["p_rich"]}",
+            (calibrations["p_rich"]?.thresholdDelta ?: 0f) < -0.01f
+        )
+        assertTrue(
+            "Cluster with close look-alike rival must tighten threshold (delta > 0): ${calibrations["twin_a"]}",
+            (calibrations["twin_a"]?.thresholdDelta ?: 0f) > 0.015f
+        )
+        assertTrue(
+            "Cluster with close look-alike rival must add extra ambiguity margin: ${calibrations["twin_a"]}",
+            (calibrations["twin_a"]?.extraAmbiguityMargin ?: 0f) > 0.01f
+        )
+
+        // ── #3: Hard-Negative Prototype Repulsion ──
+        val aliceVec = basis512(20 to 0.88f, 21 to 0.475f)
+        val lookAlikeBob1 = basis512(20 to 0.58f, 22 to 0.815f) // shares 0.51 with Alice!
+        val lookAlikeBob2 = basis512(20 to 0.55f, 22 to 0.835f) // another photo of Bob (~0.998 to Bob1, ~0.484 to Alice!)
+        val realAliceShot = basis512(20 to 0.86f, 21 to 0.51f)  // real Alice (~0.999 to Alice, ~0.50 to Bob1)
+
+        val negBank = FaceClusteringEngine.updateNegativePrototypeBank(emptyList(), lookAlikeBob1)
+        val decodedNegs = FaceClusteringEngine.decodeNegativePrototypes(FaceClusteringEngine.encodeNegativePrototypes(negBank))
+        assertEquals(1, decodedNegs.size)
+
+        val aliceWithRepulsion = FaceClusteringEngine.ClusterCandidate(
+            personId = "alice",
+            centroid = aliceVec,
+            sampleCount = 10,
+            isNamed = true,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(aliceVec, sampleCount = 10)),
+            negativePrototypes = decodedNegs
+        )
+        assertNull(
+            "Rejecting Bob1 must actively repel Bob2 from Alice's cluster",
+            FaceClusteringEngine.findBestMatchingCluster(lookAlikeBob2, listOf(aliceWithRepulsion), requireAmbiguityMargin = false)
+        )
+        val aliceRealMatch = FaceClusteringEngine.findBestMatchingCluster(realAliceShot, listOf(aliceWithRepulsion), requireAmbiguityMargin = false)
+        assertNotNull("Genuine Alice photo must still match cleanly despite Bob repulsion", aliceRealMatch)
+        assertEquals("alice", aliceRealMatch!!.personId)
+
+        // Hard-negative must also block auto-consolidation with Bob's cluster
+        val bobCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "bob",
+            centroid = lookAlikeBob2,
+            sampleCount = 2,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(lookAlikeBob2, sampleCount = 2))
+        )
+        assertTrue(
+            "Hard-negative repulsion must prevent auto-consolidation between Alice and rejected look-alike Bob",
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(aliceWithRepulsion, bobCluster)).isEmpty()
+        )
+
+        // ── #5: Adult Social-Graph Co-Occurrence Learning + 2-Pass Group Photo Propagation ──
+        val corneVec = basis512(30 to 1f)
+        val partnerVec = basis512(31 to 1f)
+        val corneCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "corne",
+            centroid = corneVec,
+            sampleCount = 30,
+            isNamed = true,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(corneVec, sampleCount = 30)),
+            companionAdultCounts = mapOf("partner" to 12)
+        )
+        val partnerCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "partner",
+            centroid = partnerVec,
+            sampleCount = 15,
+            isNamed = true,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(partnerVec, sampleCount = 15)),
+            companionAdultCounts = mapOf("corne" to 12)
+        )
+        // Borderline sunglasses shot of partner (~0.45 raw sim — just shy of 0.46 solo, passes with +0.016 social prior!)
+        val partnerSunglasses = basis512(31 to 0.45f, 32 to 0.893f)
+        assertNull(
+            "Borderline 0.45 partner shot alone without companion should stay unassigned",
+            FaceClusteringEngine.findBestMatchingCluster(partnerSunglasses, listOf(corneCluster, partnerCluster))
+        )
+        val groupAssigned = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                FaceClusteringEngine.PhotoFaceForAssignment(faceIndex = 0, embedding = corneVec, qualityScore = 0.9f),
+                FaceClusteringEngine.PhotoFaceForAssignment(faceIndex = 1, embedding = partnerSunglasses, qualityScore = 0.7f)
+            ),
+            candidates = listOf(corneCluster, partnerCluster)
+        )
+        assertEquals("Pass 1 must lock Corné cleanly", "corne", groupAssigned[0]?.personId)
+        assertEquals(
+            "Pass 2 must propagate Corné into coOccurringAdultIds and unlock frequent companion Partner!",
+            "partner",
+            groupAssigned[1]?.personId
+        )
+
+        // ── #4: Face-Level Retroactive Pulling & Borderline Possible Matches ──
+        val strandedStrongFace = FaceClusteringEngine.RetroactiveFaceCandidate(
+            faceId = "f_strong",
+            itemId = "photo_strong",
+            sourcePersonId = "unnamed_small",
+            embedding = basis512(30 to 0.65f, 40 to 0.76f), // strong 0.65 ArcFace match to Corné
+            qualityScore = 0.8f
+        )
+        val borderlineFace = FaceClusteringEngine.RetroactiveFaceCandidate(
+            faceId = "f_border",
+            itemId = "photo_border",
+            sourcePersonId = "unnamed_border",
+            embedding = basis512(30 to 0.41f, 41 to 0.912f), // gray-zone 0.41 match -> Review possible matches!
+            qualityScore = 0.75f
+        )
+        val unnamedSmallCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "unnamed_small",
+            centroid = strandedStrongFace.embedding,
+            sampleCount = 1,
+            photoIds = setOf("photo_strong")
+        )
+        val unnamedBorderCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "unnamed_border",
+            centroid = borderlineFace.embedding,
+            sampleCount = 1,
+            photoIds = setOf("photo_border")
+        )
+        val allGroup = listOf(corneCluster, partnerCluster, unnamedSmallCluster, unnamedBorderCluster)
+        val retroPulls = FaceClusteringEngine.findRetroactiveFacesForAnchor(
+            anchor = corneCluster,
+            allClusters = allGroup,
+            candidateFaces = listOf(strandedStrongFace, borderlineFace)
+        )
+        assertEquals("Retroactive sweep must pull unmistakable strong face only", listOf("f_strong"), retroPulls.map { it.faceId })
+
+        val possibleReviews = FaceClusteringEngine.findBorderlineMatchesForPerson(
+            target = corneCluster,
+            allClusters = allGroup,
+            candidateFaces = listOf(borderlineFace)
+        )
+        assertEquals("Borderline gray-zone match must surface in Review possible matches", listOf("f_border"), possibleReviews.map { it.faceId })
+
+        // ── #6: Background-Free Masked LAB Coat + Illumination Invariance + 480-dim Deep Pet Re-ID ──
+        fun packRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r.coerceIn(0, 255)) shl 16) or ((g.coerceIn(0, 255)) shl 8) or (b.coerceIn(0, 255))
+
+        val w = 48
+        val h = 48
+        val catMask = FloatArray(w * h)
+        val catOnCyanBed = IntArray(w * h)
+        val catOnGreenGrassWarmLamp = IntArray(w * h)
+        val gingerCatOnCyanBed = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val dx = (x - 24f) / 14f
+                val dy = (y - 24f) / 14f
+                val insideCat = (dx * dx + dy * dy) <= 1f
+                catMask[y * w + x] = if (insideCat) 0.95f else 0.02f
+                if (insideCat) {
+                    // Gray-and-white tuxedo tabby cat (dark gray head/top, crisp white chest/bottom)
+                    val isChest = y >= 26
+                    val baseR = if (isChest) 212 else 98
+                    val baseG = if (isChest) 212 else 98
+                    val baseB = if (isChest) 214 else 102
+                    catOnCyanBed[y * w + x] = packRgb(baseR, baseG, baseB)
+                    // Same cat under warm yellow indoor lamp (R*1.16, G*1.02, B*0.76)
+                    catOnGreenGrassWarmLamp[y * w + x] = packRgb((baseR * 1.16f).toInt(), (baseG * 1.02f).toInt(), (baseB * 0.76f).toInt())
+                    // Distinct vivid orange ginger cat
+                    gingerCatOnCyanBed[y * w + x] = packRgb(222, 122, 42)
+                } else {
+                    catOnCyanBed[y * w + x] = packRgb(40, 210, 235)             // bright cyan cat bed
+                    catOnGreenGrassWarmLamp[y * w + x] = packRgb(35, 195, 45)   // bright green grass
+                    gingerCatOnCyanBed[y * w + x] = packRgb(40, 210, 235)       // same cyan cat bed!
+                }
+            }
+        }
+        val coatCyan = PetRecognitionEngine.computeMaskedLabCoatDescriptor(catOnCyanBed, w, h, catMask, w, h)
+        val coatWarmGrass = PetRecognitionEngine.computeMaskedLabCoatDescriptor(catOnGreenGrassWarmLamp, w, h, catMask, w, h)
+        val coatGinger = PetRecognitionEngine.computeMaskedLabCoatDescriptor(gingerCatOnCyanBed, w, h, catMask, w, h)
+        val sameCatSim = FaceClusteringEngine.cosineSimilarity(coatCyan, coatWarmGrass)
+        val diffCatSim = FaceClusteringEngine.cosineSimilarity(coatCyan, coatGinger)
+        assertTrue("Masked LAB coat must keep same cat tightly aligned across cyan bed vs warm grass ($sameCatSim)", sameCatSim >= 0.88f)
+        assertTrue("Masked LAB coat must clearly separate gray/white tabby from ginger cat on identical cyan bed ($sameCatSim vs $diffCatSim)", sameCatSim > diffCatSim + 0.25f)
+
+        // Verify PetVisualEmbeddingEngine 1024 -> 256 Johnson-Lindenstrauss projection preserves cosine geometry
+        val rawA = FloatArray(1024) { if (it % 4 == 0) 1f else 0f }
+        val rawANoisy = FloatArray(1024) { if (it % 4 == 0) 0.95f else if (it % 17 == 0) 0.25f else 0f }
+        val rawB = FloatArray(1024) { if (it % 4 == 1) 1f else 0f }
+        val projA = PetVisualEmbeddingEngine.projectToCompactSubspace(rawA, PetRecognitionEngine.PET_VISUAL_SLOTS)
+        val projANoisy = PetVisualEmbeddingEngine.projectToCompactSubspace(rawANoisy, PetRecognitionEngine.PET_VISUAL_SLOTS)
+        val projB = PetVisualEmbeddingEngine.projectToCompactSubspace(rawB, PetRecognitionEngine.PET_VISUAL_SLOTS)
+        assertEquals(PetRecognitionEngine.PET_VISUAL_SLOTS, projA.size)
+        val projSame = FaceClusteringEngine.cosineSimilarity(projA, projANoisy)
+        val projOrtho = FaceClusteringEngine.cosineSimilarity(projA, projB)
+        assertTrue("JL projection must preserve same-vector similarity ($projSame)", projSame >= 0.88f)
+        assertTrue("JL projection must preserve orthogonality ($projOrtho)", projOrtho < 0.25f)
+
+        // Verify 480-dim deep pet embedding matches cleanly and respects hard-negative repulsion
+        val catProbs = FloatArray(1000).apply { this[281] = 0.85f }
+        val deepMuis1 = PetRecognitionEngine.buildDeepPetEmbedding(
+            PetRecognitionEngine.PetSpecies.CAT, catProbs, coatCyan,
+            PetRecognitionEngine.computeMaskedSpatialCoatDescriptor(catOnCyanBed, w, h, catMask, w, h),
+            projA
+        )
+        val deepMuis2 = PetRecognitionEngine.buildDeepPetEmbedding(
+            PetRecognitionEngine.PetSpecies.CAT, catProbs, coatWarmGrass,
+            PetRecognitionEngine.computeMaskedSpatialCoatDescriptor(catOnGreenGrassWarmLamp, w, h, catMask, w, h),
+            projANoisy
+        )
+        val deepOtherCat = PetRecognitionEngine.buildDeepPetEmbedding(
+            PetRecognitionEngine.PetSpecies.CAT, catProbs, coatGinger,
+            PetRecognitionEngine.computeMaskedSpatialCoatDescriptor(gingerCatOnCyanBed, w, h, catMask, w, h),
+            projB
+        )
+        assertEquals(PetRecognitionEngine.PET_DEEP_EMBEDDING_DIM, deepMuis1.size)
+        val muisCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "muis",
+            centroid = deepMuis1,
+            sampleCount = 4,
+            isNamed = true,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(deepMuis1, sampleCount = 4))
+        )
+        val muisMatch = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetRecognitionEngine.PetSpecies.CAT,
+            embedding = deepMuis2,
+            candidates = listOf(muisCluster)
+        )
+        assertNotNull("480-dim deep masked pet Re-ID must match Muis across cyan bed & warm grass", muisMatch)
+        assertEquals("muis", muisMatch!!.personId)
+        assertNull(
+            "480-dim deep masked pet Re-ID must reject distinct ginger cat even on the same cyan bed",
+            PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = deepOtherCat,
+                candidates = listOf(muisCluster)
+            )
+        )
+    }
+
+    @Test
+    fun speedAndBatteryOptimizations_skipPureNonSubjectSegmentationAndPaceThermalLoad() {
+        // 1. Pure non-subject scenes (food, receipts, landscapes, cars, plants) skip heavy 640x640 YOLOv8n-seg
+        val emptyProbs = FloatArray(1000)
+        val noAnimal = AnimalTaxonomy.analyze(emptyProbs)
+        assertFalse(
+            "Pure food plate with 0 faces & 0 animal mass should skip heavy YOLOv8n-seg",
+            SmartRecognitionManager.shouldRunSceneSegmentation(
+                detectedFaceCount = 0,
+                rawMlLabels = listOf("Food" to 0.92f, "Dish" to 0.85f, "Tableware" to 0.71f),
+                wholeAnimal = noAnimal
+            )
+        )
+        assertFalse(
+            "Pure mountain sunset landscape with 0 human/pet cues should skip heavy YOLOv8n-seg",
+            SmartRecognitionManager.shouldRunSceneSegmentation(
+                detectedFaceCount = 0,
+                rawMlLabels = listOf("Sky" to 0.90f, "Mountain" to 0.84f, "Sunset" to 0.78f),
+                wholeAnimal = noAnimal
+            )
+        )
+        assertFalse(
+            "Pure receipt/screenshot should skip heavy YOLOv8n-seg",
+            SmartRecognitionManager.shouldRunSceneSegmentation(
+                detectedFaceCount = 0,
+                rawMlLabels = listOf("Document" to 0.88f, "Text" to 0.82f),
+                wholeAnimal = noAnimal
+            )
+        )
+
+        // 2. ANY human, clothing, beach, pet, face, child burst, or animal mass MUST still run YOLOv8n-seg!
+        assertTrue(
+            "Detected face must ALWAYS run scene segmentation",
+            SmartRecognitionManager.shouldRunSceneSegmentation(
+                detectedFaceCount = 1,
+                rawMlLabels = listOf("Food" to 0.90f),
+                wholeAnimal = noAnimal
+            )
+        )
+        assertTrue(
+            "Scenic beach photo with clothing/beach cue must NEVER skip scene segmentation",
+            SmartRecognitionManager.shouldRunSceneSegmentation(
+                detectedFaceCount = 0,
+                rawMlLabels = listOf("Sky" to 0.90f, "Beach" to 0.76f, "Clothing" to 0.45f),
+                wholeAnimal = noAnimal
+            )
+        )
+        val slightCatProbs = FloatArray(1000).apply { this[281] = 0.08f }
+        assertTrue(
+            "Any ImageNet animal mass >= 0.05 must run scene segmentation even on a bed/room scene",
+            SmartRecognitionManager.shouldRunSceneSegmentation(
+                detectedFaceCount = 0,
+                rawMlLabels = listOf("Bed" to 0.88f, "Room" to 0.72f),
+                wholeAnimal = AnimalTaxonomy.analyze(slightCatProbs)
+            )
+        )
+        assertTrue(
+            "Empty/unknown ML labels must safely run scene segmentation",
+            SmartRecognitionManager.shouldRunSceneSegmentation(
+                detectedFaceCount = 0,
+                rawMlLabels = emptyList(),
+                wholeAnimal = noAnimal
+            )
+        )
+        assertTrue(
+            "Nearby child burst hint must run scene segmentation",
+            SmartRecognitionManager.shouldRunSceneSegmentation(
+                detectedFaceCount = 0,
+                rawMlLabels = listOf("Room" to 0.85f),
+                wholeAnimal = noAnimal,
+                hasNearbyChildHint = true
+            )
+        )
+
+        // 3. Thermal & battery-aware cooperative pacing
+        assertEquals(
+            "Cool device while charging runs at full speed (0ms delay)",
+            0L,
+            SmartRecognitionManager.computeThermalThrottleDelayMs(
+                thermalStatus = 0, isCharging = true, isPowerSaveMode = false, runningInBackground = true
+            )
+        )
+        assertEquals(
+            "Unplugged Battery Saver applies gentle 300ms throttle",
+            300L,
+            SmartRecognitionManager.computeThermalThrottleDelayMs(
+                thermalStatus = 0, isCharging = false, isPowerSaveMode = true, runningInBackground = true
+            )
+        )
+        assertEquals(
+            "Moderate thermal status unplugged applies 220ms cooldown",
+            220L,
+            SmartRecognitionManager.computeThermalThrottleDelayMs(
+                thermalStatus = 2, isCharging = false, isPowerSaveMode = false, runningInBackground = true
+            )
+        )
+        assertEquals(
+            "Severe thermal status in background returns pause sentinel (-1L)",
+            SmartRecognitionManager.THERMAL_PAUSE_SENTINEL_MS,
+            SmartRecognitionManager.computeThermalThrottleDelayMs(
+                thermalStatus = 3, isCharging = false, isPowerSaveMode = false, runningInBackground = true
+            )
+        )
+        assertTrue(
+            "Severe thermal status in foreground cools down without abruptly aborting",
+            SmartRecognitionManager.computeThermalThrottleDelayMs(
+                thermalStatus = 3, isCharging = false, isPowerSaveMode = false, runningInBackground = false
+            ) >= 1000L
+        )
+
+        // 4. Multi-pass rotated + 7-tile face rescue fast-exit when all detectors confirm zero humans
+        assertTrue(
+            "Pure mountain landscape with 0 faces & 0 human cues skips 10-pass rotated/tiled rescue",
+            SmartRecognitionManager.shouldSkipMultiPassFaceRescue(
+                pass1CandidateCount = 0,
+                forceDeepRescue = false,
+                hasBabyCue = false,
+                hasHumanOrGroupCue = false,
+                hasDistantHumanCue = false,
+                hasNearbyChildHint = false,
+                hasScenePersons = false,
+                sceneRanAndFoundZeroPersons = false,
+                hasNeonColorCast = false,
+                rawMlLabels = listOf("Sky" to 0.90f, "Mountain" to 0.85f),
+                wholeAnimal = noAnimal
+            )
+        )
+        assertTrue(
+            "Empty outdoor scene where YOLOv8n-seg ran and confirmed 0 persons skips 10-pass rescue",
+            SmartRecognitionManager.shouldSkipMultiPassFaceRescue(
+                pass1CandidateCount = 0,
+                forceDeepRescue = false,
+                hasBabyCue = false,
+                hasHumanOrGroupCue = false,
+                hasDistantHumanCue = false,
+                hasNearbyChildHint = false,
+                hasScenePersons = false,
+                sceneRanAndFoundZeroPersons = true,
+                hasNeonColorCast = false,
+                rawMlLabels = listOf("Beach" to 0.82f),
+                wholeAnimal = noAnimal
+            )
+        )
+        assertFalse(
+            "Scene where YOLOv8n-seg found a person (e.g., beach sunset couple or cosplay) MUST run full rescue",
+            SmartRecognitionManager.shouldSkipMultiPassFaceRescue(
+                pass1CandidateCount = 0,
+                forceDeepRescue = false,
+                hasBabyCue = false,
+                hasHumanOrGroupCue = false,
+                hasDistantHumanCue = false,
+                hasNearbyChildHint = false,
+                hasScenePersons = true,
+                sceneRanAndFoundZeroPersons = false,
+                hasNeonColorCast = false,
+                rawMlLabels = listOf("Sky" to 0.90f, "Beach" to 0.82f),
+                wholeAnimal = noAnimal
+            )
+        )
+        assertFalse(
+            "User-triggered deep Rescan or dark neon club lighting MUST NEVER skip multi-pass rescue",
+            SmartRecognitionManager.shouldSkipMultiPassFaceRescue(
+                pass1CandidateCount = 0,
+                forceDeepRescue = false,
+                hasBabyCue = false,
+                hasHumanOrGroupCue = false,
+                hasDistantHumanCue = false,
+                hasNearbyChildHint = false,
+                hasScenePersons = false,
+                sceneRanAndFoundZeroPersons = true,
+                hasNeonColorCast = true,
+                rawMlLabels = listOf("Room" to 0.80f),
+                wholeAnimal = noAnimal
+            )
+        )
     }
 }
