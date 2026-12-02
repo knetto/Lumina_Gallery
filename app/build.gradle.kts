@@ -225,7 +225,6 @@ dependencies {
     implementation(libs.mlkit.text.recognition)
     implementation(libs.play.services.mlkit.face.detection)
     implementation(libs.play.services.mlkit.image.labeling)
-    implementation(libs.play.services.mlkit.subject.segmentation)
     implementation(libs.mlkit.objectDetection)
     implementation(libs.litert)
 

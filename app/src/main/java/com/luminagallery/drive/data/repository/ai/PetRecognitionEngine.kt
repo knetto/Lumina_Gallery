@@ -110,7 +110,8 @@ object PetRecognitionEngine {
      */
     data class PetProposalRegion(
         val box: PersonMemoryEngine.FaceBox,
-        val fromObjectDetector: Boolean = false
+        val fromObjectDetector: Boolean = false,
+        val fromSemanticMask: Boolean = false
     )
 
     data class PhotoPetForAssignment(
@@ -159,7 +160,8 @@ object PetRecognitionEngine {
         mlKitObjectBoxes: List<PersonMemoryEngine.FaceBox>,
         humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
         wholeAnimal: AnimalTaxonomy.Analysis? = null,
-        maxProposals: Int = 9
+        maxProposals: Int = 9,
+        semanticAnimalBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
     ): List<PetProposalRegion> {
         if (imageWidth < 64 || imageHeight < 64) return emptyList()
         val proposals = ArrayList<PetProposalRegion>(maxProposals + 4)
@@ -171,6 +173,14 @@ object PetRecognitionEngine {
                 val iou = PersonMemoryEngine.computeIoU(box, face)
                 val inter = computeIntersectionArea(box, face)
                 iou >= 0.42f || (inter / boxArea >= 0.58f && boxArea <= face.area * 2.2f)
+            }
+        }
+
+        fun swallowsHumanFace(box: PersonMemoryEngine.FaceBox): Boolean {
+            if (humanFaceBoxes.isEmpty()) return false
+            return humanFaceBoxes.any { face ->
+                PersonMemoryEngine.containsPoint(box, face.centerX, face.centerY) ||
+                    (computeIntersectionArea(box, face) / face.area.coerceAtLeast(1e-6f)) >= 0.50f
             }
         }
 
@@ -191,25 +201,39 @@ object PetRecognitionEngine {
             val b = region.box
             val w = b.right - b.left
             val h = b.bottom - b.top
-            if (w < 0.09f || h < 0.09f) return
+            if (w < 0.06f || h < 0.06f) return
             if (isPureHumanFaceBox(b)) return
             if (proposals.any { PersonMemoryEngine.computeIoU(it.box, b) >= 0.78f }) return
             proposals.add(region)
         }
 
-        // 1. Tight ML Kit Object Detection boxes first (highest framing accuracy)
+        // 0. Pixel-tight DeepLab-v3 semantic animal masks FIRST (cleanly separated from owners & background!)
+        for (semBox in semanticAnimalBoxes) {
+            if (semBox.area > 0.92f) continue
+            addIfNovel(PetProposalRegion(semBox, fromObjectDetector = true, fromSemanticMask = true))
+        }
+
+        // 1. Tight ML Kit Object Detection boxes (skip loose owner+pet merged boxes when semantic masks exist!)
         for (rawBox in mlKitObjectBoxes) {
             val w = rawBox.right - rawBox.left
             val h = rawBox.bottom - rawBox.top
             // Skip whole-frame boxes (> 88% of entire photo) here — handled by split/fallback logic below
             if (w * h > 0.86f) continue
+            if (semanticAnimalBoxes.isNotEmpty() && swallowsHumanFace(rawBox)) {
+                val containsSemanticPet = semanticAnimalBoxes.any { sb ->
+                    computeIntersectionArea(rawBox, sb) / sb.area.coerceAtLeast(1e-6f) >= 0.55f
+                }
+                if (containsSemanticPet) continue
+            }
             addIfNovel(PetProposalRegion(expandAndClamp(rawBox, 0.08f), fromObjectDetector = true))
         }
 
         // 2. When <= 1 tight object box was found (e.g., two cuddling cats/bunnies merged into one box,
         //    or ML Kit missed a pet beside a person), add smart overlapping halves/quadrants!
         val hasMixedAnimalMass = wholeAnimal != null && wholeAnimal.runnerUpMass >= 0.07f
-        val needSplitRegions = proposals.size <= 1 || hasMixedAnimalMass || humanFaceBoxes.isNotEmpty()
+        val needSplitRegions = (proposals.size <= 1 && semanticAnimalBoxes.isEmpty()) ||
+            hasMixedAnimalMass ||
+            (humanFaceBoxes.isNotEmpty() && semanticAnimalBoxes.isEmpty())
         if (needSplitRegions) {
             val aspect = imageWidth.toFloat() / imageHeight.toFloat().coerceAtLeast(1f)
             if (aspect >= 1.15f) {

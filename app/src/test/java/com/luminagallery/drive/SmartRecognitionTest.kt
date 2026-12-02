@@ -3589,4 +3589,163 @@ class SmartRecognitionTest {
         )
         assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, dinnerSalience[1])
     }
+
+    @Test
+    fun noisyMlKitDogAndHelmetTagsNeverVetoConfirmedHumanFaces() {
+        // Real curly-haired boy in theater: ML Kit VisionIca emits noisy "Dog" (0.67) alongside
+        // strong human anatomy ("Skin" 0.93, "Smile" 0.69) while EfficientNet animalMass is 0.04!
+        assertFalse(
+            "Confirmed human face with noisy ML Kit Dog tag and low ImageNet animalMass must NOT be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf(
+                    "Skin" to 0.93f, "Mouth" to 0.80f, "Ear" to 0.79f,
+                    "Flesh" to 0.70f, "Smile" to 0.69f, "Dog" to 0.67f, "Eyelash" to 0.66f
+                ),
+                cropImageNetLabels = emptyList(),
+                isConfirmedHumanGroupScene = true,
+                neuralFaceConfidence = 0.78f,
+                cropAnimalMass = 0.04f
+            )
+        )
+        // Real bald man wearing glasses at dinner: ML Kit emits "Helmet" (0.62), "Dog" (0.56), "Goggles" (0.48)
+        assertFalse(
+            "Human face wearing glasses with noisy ML Kit Helmet/Goggles/Dog tags must NOT be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf(
+                    "Skin" to 0.93f, "Ear" to 0.78f, "Mouth" to 0.76f,
+                    "Helmet" to 0.62f, "Dog" to 0.56f, "Goggles" to 0.48f
+                ),
+                cropImageNetLabels = listOf("loupe" to 0.21f),
+                isConfirmedHumanGroupScene = true,
+                neuralFaceConfidence = 0.78f,
+                cropAnimalMass = 0.02f
+            )
+        )
+        // Woman in sunset with ImageNet "bearskin" (tall military fur hat, not a bear) + ML Kit noisy "Dog"
+        assertFalse(
+            "Human portrait with ImageNet bearskin hat and noisy ML Kit Dog must NOT be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Skin" to 0.93f, "Mouth" to 0.81f, "Smile" to 0.78f, "Dog" to 0.70f),
+                cropImageNetLabels = listOf("bearskin" to 0.18f),
+                isConfirmedHumanGroupScene = true,
+                neuralFaceConfidence = 0.94f,
+                cropAnimalMass = 0.06f
+            )
+        )
+        // Real dog crop (no human anatomy cues, low neural conf) MUST still be vetoed!
+        assertTrue(
+            "Real dog face crop without human anatomy cues must remain vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Dog" to 0.88f, "Fur" to 0.76f, "Ear" to 0.70f),
+                cropImageNetLabels = emptyList(),
+                neuralFaceConfidence = 0.52f,
+                cropAnimalMass = 0.10f
+            )
+        )
+        // ImageNet-corroborated animal crop MUST still be vetoed even if ML Kit also fired Skin/Smile!
+        assertTrue(
+            "Animal crop corroborated by high EfficientNet animalMass must remain vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Dog" to 0.84f, "Skin" to 0.60f),
+                cropImageNetLabels = emptyList(),
+                neuralFaceConfidence = 0.78f,
+                cropAnimalMass = 0.62f
+            )
+        )
+    }
+
+    @Test
+    fun semanticAnimalInstanceSelectionAndHumanExcludingPetProposals() {
+        // Stale legacy loose box spanning kneeling owner + dog + brick pavement
+        val staleLooseBox = PersonMemoryEngine.FaceBox(0.314f, 0.318f, 0.945f, 0.947f)
+        val ownerFaceBox = PersonMemoryEngine.FaceBox(0.510f, 0.388f, 0.616f, 0.449f)
+        val tightDogBox = PersonMemoryEngine.FaceBox(0.596f, 0.450f, 0.824f, 0.794f)
+        val distantBirdBox = PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.16f, 0.15f)
+
+        val picked = com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine.selectBestAnimalInstance(
+            instances = listOf(distantBirdBox to 0.80f, tightDogBox to 0.68f),
+            boxOf = { it.first },
+            scoreOf = { it.second },
+            targetBox = staleLooseBox
+        )
+        assertEquals(tightDogBox, picked?.first)
+
+        // Pet proposal builder must prioritize tight semantic dog box and drop loose owner-swallowing box
+        val regions = PetRecognitionEngine.computePetCandidateRegions(
+            imageWidth = 471,
+            imageHeight = 804,
+            mlKitObjectBoxes = listOf(staleLooseBox),
+            humanFaceBoxes = listOf(ownerFaceBox),
+            semanticAnimalBoxes = listOf(tightDogBox)
+        )
+        assertEquals(1, regions.size)
+        assertTrue(regions[0].fromSemanticMask)
+        assertEquals(tightDogBox, regions[0].box)
+    }
+
+    @Test
+    fun sharpOvercastSmallGroupFaceSurvivesBlurFilterWhileSmudgeIsRejected() {
+        // Middle boy under brick arch: 37×36px on 471×314 photo, sharp edges (s=18.1, e=27.3), overcast contrast 15.6
+        assertFalse(
+            "Sharp overcast small group face must not be falsely dropped as blurry",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 37f,
+                faceHeightPx = 36f,
+                imageWidthPx = 471f,
+                sharpnessScore = 18.1f,
+                contrastScore = 15.6f,
+                isGroupPhoto = true,
+                imageHeightPx = 314f,
+                edgeAcuityScore = 27.3f
+            )
+        )
+        // Blurry low-contrast background smudge must still be rejected
+        assertTrue(
+            "Blurry low-contrast small face smudge must still be rejected",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 37f,
+                faceHeightPx = 36f,
+                imageWidthPx = 471f,
+                sharpnessScore = 8.5f,
+                contrastScore = 15.2f,
+                isGroupPhoto = true,
+                imageHeightPx = 314f,
+                edgeAcuityScore = 17.0f
+            )
+        )
+    }
+
+    @Test
+    fun preservedPetBoxTightening_fixesStaleOwnerSwallowingBoxWithoutJumpingToOtherPets() {
+        val ownerFace = PersonMemoryEngine.FaceBox(0.510f, 0.388f, 0.616f, 0.449f)
+        val staleBabsBox = PersonMemoryEngine.FaceBox(0.314f, 0.318f, 0.945f, 0.947f)
+        val tightBabsBox = PersonMemoryEngine.FaceBox(0.596f, 0.450f, 0.824f, 0.794f)
+        val alreadyTightBox = PersonMemoryEngine.FaceBox(0.585f, 0.445f, 0.835f, 0.800f)
+        val otherPetBox = PersonMemoryEngine.FaceBox(0.05f, 0.45f, 0.25f, 0.78f)
+
+        assertTrue(
+            "Stale oversized pet box swallowing owner + pavement must tighten to YOLOv8n-seg dog box",
+            SmartRecognitionManager.shouldTightenPreservedPetBox(
+                oldBox = staleBabsBox,
+                tightBox = tightBabsBox,
+                humanFaceBoxes = listOf(ownerFace)
+            )
+        )
+        assertFalse(
+            "Already tight pet box must not churn needlessly",
+            SmartRecognitionManager.shouldTightenPreservedPetBox(
+                oldBox = alreadyTightBox,
+                tightBox = tightBabsBox,
+                humanFaceBoxes = listOf(ownerFace)
+            )
+        )
+        assertFalse(
+            "Disjoint animal elsewhere in the photo must never overwrite this pet's preserved box",
+            SmartRecognitionManager.shouldTightenPreservedPetBox(
+                oldBox = staleBabsBox,
+                tightBox = otherPetBox,
+                humanFaceBoxes = listOf(ownerFace)
+            )
+        )
+    }
 }

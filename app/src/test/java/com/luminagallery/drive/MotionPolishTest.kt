@@ -369,6 +369,60 @@ class MotionPolishTest {
             )
         )
 
+        // Contour-aware hit-testing: stale huge pet box (spanning owner + dog + pavement) shrinks
+        // its tap hitbox to the tight YOLOv8n-seg dog contour so tapping empty pavement misses
+        // while tapping inside the dog hits the dog and tapping the owner hits the owner!
+        val staleBabs = OverlayFaceItem(
+            faceId = "f_babs", personId = "p_babs", displayName = "Babs", isNamed = true,
+            isPet = true, entityKind = "PET_DOG", cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.314f, 0.318f, 0.945f, 0.947f)
+        )
+        val corne = OverlayFaceItem(
+            faceId = "f_corne", personId = "p_corne", displayName = "Corné", isNamed = true,
+            isPet = false, entityKind = "HUMAN", cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.510f, 0.388f, 0.616f, 0.449f)
+        )
+        val tightDogContour = List(16) { i ->
+            val a = (2.0 * Math.PI * i) / 16.0
+            FaceClusteringEngine.Point2D(
+                x = 0.71f + (0.11f * kotlin.math.cos(a)).toFloat(),
+                y = 0.62f + (0.17f * kotlin.math.sin(a)).toFloat()
+            )
+        }
+        val contourMap = mapOf("f_babs" to tightDogContour)
+        // Tapping empty brick pavement at (0.38, 0.85) inside stale Babs box -> must NOT hit Babs!
+        assertNull(
+            FaceOverlayGeometry.hitTestFaceBox(
+                tap = Offset(imageRect.left + 0.38f * imageRect.width, imageRect.top + 0.85f * imageRect.height),
+                items = listOf(staleBabs, corne),
+                imageRect = imageRect,
+                touchPaddingPx = 24f,
+                faceContoursByFaceId = contourMap
+            )
+        )
+        // Tapping right on the dog (0.71, 0.62) -> hits Babs!
+        assertEquals(
+            "f_babs",
+            FaceOverlayGeometry.hitTestFaceBox(
+                tap = Offset(imageRect.left + 0.71f * imageRect.width, imageRect.top + 0.62f * imageRect.height),
+                items = listOf(staleBabs, corne),
+                imageRect = imageRect,
+                touchPaddingPx = 24f,
+                faceContoursByFaceId = contourMap
+            )?.faceId
+        )
+        // Tapping right on Corné (0.56, 0.42) -> hits Corné!
+        assertEquals(
+            "f_corne",
+            FaceOverlayGeometry.hitTestFaceBox(
+                tap = Offset(imageRect.left + 0.56f * imageRect.width, imageRect.top + 0.42f * imageRect.height),
+                items = listOf(staleBabs, corne),
+                imageRect = imageRect,
+                touchPaddingPx = 24f,
+                faceContoursByFaceId = contourMap
+            )?.faceId
+        )
+
         // Edge pill clamping: face near right & bottom edges stays inside screen and flips above box
         val bottomRightFace = Rect(880f, 1420f, 990f, 1540f)
         val pillAnchor = FaceOverlayGeometry.computeNamePillAnchor(

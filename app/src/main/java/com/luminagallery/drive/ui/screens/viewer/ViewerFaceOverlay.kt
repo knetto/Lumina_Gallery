@@ -179,28 +179,57 @@ internal object FaceOverlayGeometry {
     }
 
     /**
-     * Hit-tests localized face/pet boxes with generous [touchPaddingPx], preferring the smallest
-     * matching box so tightly packed group-photo faces or a person inside a pet frame hit accurately.
+     * Hit-tests localized face/pet regions with generous [touchPaddingPx], using exact contour
+     * bounds when available (so stale oversized pet boxes never hijack taps on nearby people or
+     * empty background!) and preferring exact-interior hits over padded hits, breaking ties by
+     * smallest area.
      */
     fun hitTestFaceBox(
         tap: Offset,
         items: List<OverlayFaceItem>,
         imageRect: Rect,
-        touchPaddingPx: Float
+        touchPaddingPx: Float,
+        faceContoursByFaceId: Map<String, List<FaceClusteringEngine.Point2D>> = emptyMap()
     ): OverlayFaceItem? {
         var best: OverlayFaceItem? = null
+        var bestExactInterior = false
         var bestArea = Float.MAX_VALUE
         for (item in items) {
             if (item.isFullFrameManualTag) continue
-            val r = mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
-            val foreheadPad = if (!item.isPet) r.height * 0.22f else 0f
-            if (tap.x >= r.left - touchPaddingPx &&
-                tap.x <= r.right + touchPaddingPx &&
-                tap.y >= r.top - touchPaddingPx - foreheadPad &&
-                tap.y <= r.bottom + touchPaddingPx
-            ) {
+            val contourPts = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }
+            val contourRect = contourPts?.let { pts ->
+                val screenPts = mapNormalizedContourToScreen(pts, imageRect)
+                if (screenPts.isNotEmpty()) {
+                    Rect(
+                        left = screenPts.minOf { it.x },
+                        top = screenPts.minOf { it.y },
+                        right = screenPts.maxOf { it.x },
+                        bottom = screenPts.maxOf { it.y }
+                    )
+                } else null
+            }
+            val r = contourRect ?: mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+            val foreheadPad = if (!item.isPet && contourRect == null) r.height * 0.22f else 0f
+            val inExactInterior = tap.x >= r.left &&
+                tap.x <= r.right &&
+                tap.y >= (r.top - foreheadPad) &&
+                tap.y <= r.bottom
+            val inPadded = inExactInterior || (
+                tap.x >= r.left - touchPaddingPx &&
+                    tap.x <= r.right + touchPaddingPx &&
+                    tap.y >= r.top - touchPaddingPx - foreheadPad &&
+                    tap.y <= r.bottom + touchPaddingPx
+                )
+            if (inPadded) {
                 val area = (r.width * r.height).coerceAtLeast(1f)
-                if (area < bestArea) {
+                val isBetter = when {
+                    best == null -> true
+                    inExactInterior && !bestExactInterior -> true
+                    !inExactInterior && bestExactInterior -> false
+                    else -> area < bestArea
+                }
+                if (isBetter) {
+                    bestExactInterior = inExactInterior
                     bestArea = area
                     best = item
                 }
@@ -715,7 +744,7 @@ internal fun ViewerFaceHighlightOverlay(
                         }
                     }
                 } else {
-                    Modifier.pointerInput(localizedFaces, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm) {
+                    Modifier.pointerInput(localizedFaces, faceContoursByFaceId, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm) {
                         detectTapGestures { tapOffset ->
                             if (isRescanningPhoto || scanningFaceId != null || scanningTapNorm != null) {
                                 return@detectTapGestures
@@ -724,7 +753,8 @@ internal fun ViewerFaceHighlightOverlay(
                                 tap = tapOffset,
                                 items = localizedFaces,
                                 imageRect = imageRect,
-                                touchPaddingPx = touchPaddingPx
+                                touchPaddingPx = touchPaddingPx,
+                                faceContoursByFaceId = faceContoursByFaceId
                             )
                             if (hit != null) {
                                 onTapExistingFace(hit)

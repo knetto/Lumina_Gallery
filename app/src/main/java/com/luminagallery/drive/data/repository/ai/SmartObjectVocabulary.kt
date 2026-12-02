@@ -113,11 +113,33 @@ object SmartObjectVocabulary {
     /** Strong positive cues confirming a crop contains a real human face/portrait. */
     private val HUMAN_FACE_CONFIRM_KEYWORDS: Set<String> = setOf(
         "person", "human", "face", "smile", "hair", "forehead", "cheek", "chin", "eyebrow",
-        "eyelash", "jaw", "beard", "mustache", "lip", "mouth", "nose", "skin", "flesh",
-        "portrait", "selfie", "man", "woman", "boy", "girl", "child", "baby", "adult", "youth",
+        "eyelash", "jaw", "beard", "mustache", "moustache", "lip", "mouth", "nose", "skin", "flesh",
+        "portrait", "selfie", "man", "woman", "boy", "girl", "dude", "child", "baby", "adult", "youth",
         "people", "eyewear", "glasses", "sunglasses", "sunglass", "wig", "neck", "collar",
-        "hairstyle", "head", "ear", "eye", "lipstick", "suit", "bow tie", "windsor tie",
+        "hairstyle", "head", "ear", "eye", "laugh", "lipstick", "suit", "bow tie", "windsor tie",
         "sombrero", "cowboy hat", "sunhat", "beanie", "bonnet", "groom", "bride"
+    )
+
+    /**
+     * Human-specific anatomy & identity cues (excluding animal-shared parts like "ear", "eye",
+     * "nose", "mouth") used to prevent ML Kit's noisy generic "Dog"/"Cat"/"Helmet"/"Goggles" tags
+     * from falsely vetoing real human faces with hair, beards, glasses, or fur-lined hoods.
+     */
+    private val STRONG_HUMAN_ANATOMY_OR_IDENTITY_LABELS: Set<String> = setOf(
+        "person", "people", "human", "face", "selfie", "portrait",
+        "man", "woman", "boy", "girl", "dude", "adult", "youth", "child", "baby", "infant", "newborn", "toddler",
+        "skin", "flesh", "smile", "laugh", "hair", "hairstyle", "beard", "mustache", "moustache",
+        "forehead", "cheek", "chin", "jaw", "eyebrow", "eyelash", "eyewear", "glasses", "sunglasses"
+    )
+
+    /**
+     * Generic ML Kit ImageLabeler (`VisionIca`) tags that routinely misfire (45–87%) on tight
+     * human face crops (hair/curls/glasses/beards/bald heads). Still veto crops that lack strong
+     * human evidence, or when fine-grained EfficientNet-Lite2 corroborates animal probability.
+     */
+    private val MLKIT_NOISY_ON_HUMAN_FACE_LABELS: Set<String> = setOf(
+        "dog", "cat", "pet", "mammal", "animal", "horse", "bird",
+        "fur", "whiskers", "carnivore", "wildlife", "helmet", "goggles"
     )
 
     // These labels describe the contents of the candidate crop. A face-shaped drawing can
@@ -136,7 +158,7 @@ object SmartObjectVocabulary {
     internal val LIVING_HUMAN_SUBJECT_LABELS: Set<String> = setOf(
         "person", "people", "human", "selfie", "man", "woman", "adult", "dude",
         "baby", "infant", "newborn", "toddler", "child", "boy", "girl",
-        "skin", "flesh", "beard", "mustache"
+        "skin", "flesh", "beard", "mustache", "moustache"
     )
 
     /** Explicit non-photographic art, drawing, illustration, stencil, graffiti, and cartoon labels. */
@@ -336,7 +358,8 @@ object SmartObjectVocabulary {
         cropImageNetLabels: List<Pair<String, Float>>,
         wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList(),
         isConfirmedHumanGroupScene: Boolean = false,
-        neuralFaceConfidence: Float = 0f
+        neuralFaceConfidence: Float = 0f,
+        cropAnimalMass: Float = 0f
     ): Boolean {
         var maxHardVeto = 0f
         var maxSoftVeto = 0f
@@ -348,7 +371,8 @@ object SmartObjectVocabulary {
 
         for ((raw, conf) in cropImageNetLabels) {
             val lower = raw.trim().lowercase(Locale.US)
-            if (matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
+            // "bearskin" is a tall guardsman fur hat (ImageNet class 439), not an animal bear
+            if (lower != "bearskin" && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
                 if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
                 } else {
@@ -360,13 +384,38 @@ object SmartObjectVocabulary {
             }
         }
 
+        // First scan ML Kit human cues so label ordering never affects noisy-label gating
         var mlKitHasAnyHuman = false
         var maxMlKitHumanConf = 0f
+        var maxStrongHumanOnlyConf = 0f
+        for ((raw, conf) in cropMlKitLabels) {
+            val lower = raw.trim().lowercase(Locale.US)
+            if (lower in HUMAN_FACE_CONFIRM_KEYWORDS && conf >= 0.48f) {
+                mlKitHasAnyHuman = true
+                if (conf > maxMlKitHumanConf) maxMlKitHumanConf = conf
+                if (conf > maxHumanConfirm) maxHumanConfirm = conf
+            }
+            if (lower in STRONG_HUMAN_ANATOMY_OR_IDENTITY_LABELS && conf > maxStrongHumanOnlyConf) {
+                maxStrongHumanOnlyConf = conf
+            }
+        }
+
+        val hasStrongHumanFaceSignal = maxStrongHumanOnlyConf >= 0.52f || neuralFaceConfidence >= 0.72f
         for ((raw, conf) in cropMlKitLabels) {
             val lower = raw.trim().lowercase(Locale.US)
             if (lower !in HUMAN_FACE_CONFIRM_KEYWORDS && conf >= 0.45f && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
                 if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
+                } else if (lower in MLKIT_NOISY_ON_HUMAN_FACE_LABELS) {
+                    // ML Kit VisionIca routinely emits "Dog"/"Cat"/"Helmet"/"Goggles" (0.45..0.87)
+                    // on tight human face crops with curly hair, glasses, beards, or fur hoods.
+                    // Only let these generic tags veto when human evidence is absent OR fine-grained
+                    // EfficientNet-Lite2 corroborates real animal probability!
+                    val corroboratedByImageNet = cropAnimalMass >= 0.30f
+                    val overwhelmingWithWeakHuman = conf >= 0.90f && maxStrongHumanOnlyConf < 0.65f && neuralFaceConfidence < 0.72f
+                    if (!hasStrongHumanFaceSignal || corroboratedByImageNet || overwhelmingWithWeakHuman) {
+                        if (conf > maxHardVeto) maxHardVeto = conf
+                    }
                 } else {
                     if (conf > maxHardVeto) maxHardVeto = conf
                 }
@@ -374,11 +423,6 @@ object SmartObjectVocabulary {
             if (lower in INANIMATE_NO_HUMAN_MLKIT_LABELS && conf >= 0.45f) {
                 inanimateNoHumanCount++
                 if (conf > maxInanimateNoHumanConf) maxInanimateNoHumanConf = conf
-            }
-            if (lower in HUMAN_FACE_CONFIRM_KEYWORDS && conf >= 0.48f) {
-                mlKitHasAnyHuman = true
-                if (conf > maxMlKitHumanConf) maxMlKitHumanConf = conf
-                if (conf > maxHumanConfirm) maxHumanConfirm = conf
             }
         }
 

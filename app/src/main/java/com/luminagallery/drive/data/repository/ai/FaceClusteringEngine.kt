@@ -1050,7 +1050,9 @@ object FaceClusteringEngine {
             (imageHeightPx > 0f && relMaxDim < smallMaxDimFloor)
         if (isSmallFace) {
             if (sharpnessScore > 0f && sharpnessScore < 11.0f) return true
-            if (contrastScore > 0f && contrastScore < 18f) return true
+            if (contrastScore > 0f && (contrastScore < 14f || (contrastScore < 18f && (sharpnessScore <= 0f || sharpnessScore < 15f)))) {
+                return true
+            }
             if (edgeAcuityScore > 0f && edgeAcuityScore < 25f && (sharpnessScore <= 0f || sharpnessScore < 13.5f)) {
                 return true
             }
@@ -1059,7 +1061,7 @@ object FaceClusteringEngine {
         // 5. Very small distant face requires genuinely crisp focus & strong contrast to survive
         val isVerySmallFace = (relWidth in 0.001f..0.044f) ||
             (imageHeightPx > 0f && relMaxDim < 0.038f) ||
-            minSidePx < 38f
+            minSidePx < 28f
         if (isVerySmallFace && (
                 (sharpnessScore > 0f && sharpnessScore < 14.5f) ||
                     (contrastScore > 0f && contrastScore < 20f) ||
