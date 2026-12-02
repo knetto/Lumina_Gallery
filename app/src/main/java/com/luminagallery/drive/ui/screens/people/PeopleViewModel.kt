@@ -120,7 +120,7 @@ class PeopleViewModel(
         FaceClusteringEngine.findInteractiveMergeSuggestions(
             clusters = candidates,
             rejectedPairs = rejectedPairs,
-            maxSuggestions = 8
+            maxSuggestions = 12
         ).mapNotNull { m ->
             val target = summaryById[m.targetPersonId] ?: return@mapNotNull null
             val source = summaryById[m.sourcePersonId] ?: return@mapNotNull null

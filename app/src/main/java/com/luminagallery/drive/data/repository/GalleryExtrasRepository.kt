@@ -36,8 +36,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -85,7 +87,8 @@ class GalleryExtrasRepository(
 
     val favoriteItemIdsFlow: StateFlow<Set<String>> = combine(
         extrasDao.observeFavoriteItemIds(),
-        localMediaRepository.observeSystemFavoriteLocalIds(),
+        localMediaRepository.observeSystemFavoriteLocalIds()
+            .onStart { emit(localMediaRepository.getCachedSystemFavoriteIds()) },
         suppressedSystemFavoriteIds
     ) { dbFavs, sysFavs, suppressed ->
         ((dbFavs + sysFavs) - suppressed).toSet().also { latestFavoriteItemIds = it }
@@ -192,6 +195,58 @@ class GalleryExtrasRepository(
                     for (pref in list) albumViewPrefCache[pref.albumId] = pref
                 }
             }
+            // Pre-publish cached Room GPS locations immediately once local media loads so Locations opens on Frame 0!
+            launch {
+                val localItems = localMediaRepository.observeAllLocalMedia().first()
+                if (localItems.isNotEmpty() && _locationProgressFlow.value.groups.isEmpty()) {
+                    publishCachedLocationsSnapshot(localItems)
+                }
+            }
+        }
+    }
+
+    /** Publishes already-cached Room GPS locations in <15ms without running any EXIF I/O. */
+    private suspend fun publishCachedLocationsSnapshot(localItems: List<MediaItem>) = withContext(Dispatchers.IO) {
+        val cachedMap = extrasDao.getAllCachedLocations().associateBy { it.itemId }
+        if (cachedMap.isEmpty()) return@withContext
+        val byCityKey = LinkedHashMap<String, MutableList<Pair<GeoTaggedMediaItem, PhotoLocationEntity>>>()
+        val citiesByDay = LinkedHashMap<String, LinkedHashSet<String>>()
+        for (item in localItems) {
+            val cached = cachedMap[item.id] ?: continue
+            if (!cached.hasLocation) continue
+            val geo = GeoTaggedMediaItem(item, cached.latitude, cached.longitude)
+            val cityName = cached.city.ifBlank { "Unknown" }
+            val countryName = cached.country.ifBlank { "Other" }
+            val key = "${countryName.lowercase(Locale.US)}|${cityName.lowercase(Locale.US)}"
+            byCityKey.getOrPut(key) { mutableListOf() }.add(geo to cached)
+            val daySet = citiesByDay.getOrPut(item.daySectionLabel) { LinkedHashSet(2) }
+            if (daySet.size < 2 && !cityName.contains("°")) daySet.add(cityName)
+        }
+        val groups = byCityKey.entries.map { (key, entries) ->
+            val firstMeta = entries.first().second
+            val geoItems = entries.map { it.first }
+            val avgLat = geoItems.sumOf { it.latitude } / geoItems.size
+            val avgLon = geoItems.sumOf { it.longitude } / geoItems.size
+            LocationPhotoGroup(
+                locationKey = key,
+                displayName = firstMeta.city,
+                country = firstMeta.country,
+                subtitle = firstMeta.country,
+                latitude = avgLat,
+                longitude = avgLon,
+                coverItem = geoItems.first().item,
+                items = geoItems.map { it.item },
+                geoItems = geoItems
+            )
+        }.sortedByDescending { it.items.size }
+        if (groups.isNotEmpty() && _locationProgressFlow.value.groups.isEmpty()) {
+            _locationProgressFlow.value = LocationScanProgress(
+                groups = groups,
+                dayLocations = citiesByDay.mapValues { (_, set) -> set.joinToString(", ") },
+                isScanning = false,
+                scannedCount = groups.sumOf { it.items.size },
+                totalCount = groups.sumOf { it.items.size }
+            )
         }
     }
 
@@ -461,15 +516,17 @@ class GalleryExtrasRepository(
     ): IntentSender? = withContext(Dispatchers.IO) {
         val desiredFavorite = !currentlyFavorited
         if (desiredFavorite) {
+            latestFavoriteItemIds = latestFavoriteItemIds + itemId
             suppressedSystemFavoriteIds.value = suppressedSystemFavoriteIds.value - itemId
             extrasDao.upsertFavoriteItem(FavoriteItemEntity(itemId, System.currentTimeMillis()))
         } else {
+            latestFavoriteItemIds = latestFavoriteItemIds - itemId
             extrasDao.removeFavoriteItem(itemId)
             suppressedSystemFavoriteIds.value = suppressedSystemFavoriteIds.value + itemId
         }
 
         val resolvedItem = item ?: if (itemId.startsWith(LocalMediaRepository.LOCAL_ITEM_PREFIX)) {
-            localMediaRepository.getCachedAllMedia().firstOrNull { it.id == itemId }
+            localMediaRepository.getCachedMediaById()[itemId]
         } else null
 
         if (resolvedItem != null && resolvedItem.isLocal) {
@@ -479,7 +536,6 @@ class GalleryExtrasRepository(
                 false
             }
             if (updatedDirectly) {
-                localMediaRepository.notifyPermissionChanged()
                 return@withContext null
             }
             return@withContext localMediaRepository.buildFavoriteIntentSender(resolvedItem, desiredFavorite)

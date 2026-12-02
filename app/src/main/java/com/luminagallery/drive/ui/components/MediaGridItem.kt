@@ -95,6 +95,7 @@ fun MediaGridItem(
     isFavorite: Boolean = false,
     showCloudBadge: Boolean = false,
     isOfflinePinned: Boolean = false,
+    isTrashed: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -154,11 +155,19 @@ fun MediaGridItem(
         item.isVideo,
         item.sizeBytes,
         isUnmeteredWifi,
+        isTrashed,
         retryAttempt
     ) {
         if (item.isLocal && !item.localContentUri.isNullOrBlank()) {
             ImageRequest.Builder(context)
-                .data(LocalThumbnailRequest(item.localContentUri, item.isVideo, retryAttempt = retryAttempt))
+                .data(
+                    LocalThumbnailRequest(
+                        contentUri = item.localContentUri,
+                        isVideo = item.isVideo,
+                        retryAttempt = retryAttempt,
+                        isTrashed = isTrashed
+                    )
+                )
                 .size(360)
                 .precision(Precision.INEXACT)
                 .allowRgb565(true)

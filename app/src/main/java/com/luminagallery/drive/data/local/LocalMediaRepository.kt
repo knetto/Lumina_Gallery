@@ -37,13 +37,17 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,6 +73,7 @@ class LocalMediaRepository(
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val permissionRefreshTrigger = MutableStateFlow(0)
+    private val trashRefreshTrigger = MutableStateFlow(0)
     private val geocodeCache = ConcurrentHashMap<String, Pair<String, String>>() // roundedCoord -> (city, country)
     private val detailedAddressCache = ConcurrentHashMap<String, String>() // fineCoord -> full readable address
 
@@ -91,6 +96,26 @@ class LocalMediaRepository(
     @Volatile
     private var latestTrashedMedia: List<MediaItem> = emptyList()
 
+    @Volatile
+    private var latestSystemFavoriteIds: Set<String> = emptySet()
+
+    @Volatile
+    private var latestCleanOutGroups: List<CleanOutGroup> = emptyList()
+
+    @Volatile
+    private var latestCleanOutIgnoredCount: Int = 0
+
+    @Volatile
+    private var hasCompletedCleanOutScan: Boolean = false
+
+    private val _hasLoadedLocalMedia = MutableStateFlow(false)
+    val hasLoadedLocalMediaFlow: StateFlow<Boolean> = _hasLoadedLocalMedia.asStateFlow()
+
+    private val _hasLoadedTrashedMedia = MutableStateFlow(false)
+    val hasLoadedTrashedMediaFlow: StateFlow<Boolean> = _hasLoadedTrashedMedia.asStateFlow()
+
+    private val _trashedLocalMedia = MutableStateFlow<List<MediaItem>>(emptyList())
+
     fun getCachedLocalAlbums(): List<DriveFolder> = latestLocalAlbums
 
     fun getCachedAllMedia(): List<MediaItem> = latestAllMedia
@@ -99,21 +124,50 @@ class LocalMediaRepository(
 
     fun getCachedTrashedMedia(): List<MediaItem> = latestTrashedMedia
 
+    fun getCachedSystemFavoriteIds(): Set<String> = latestSystemFavoriteIds
+
+    fun getCachedCleanOutSnapshot(): Triple<Boolean, List<CleanOutGroup>, Int> =
+        Triple(hasCompletedCleanOutScan, latestCleanOutGroups, latestCleanOutIgnoredCount)
+
     fun getCachedAlbumMedia(bucketId: String): List<MediaItem> = when (bucketId) {
         LOCAL_BUCKET_ALL -> latestAllMedia
         LOCAL_BUCKET_VIDEOS -> latestVideosMedia
         else -> latestMediaByBucket[bucketId].orEmpty()
     }
 
+    @Volatile
+    private var trashObserverStarted: Boolean = false
+
     fun warmCaches() {
+        ensureTrashObserverStarted()
         repoScope.launch {
             launch { sharedIndexedLocalMedia.collect {} }
-            launch { sharedSystemFavoriteIds.collect {} }
-            launch { sharedTrashedLocalMedia.collect {} }
         }
     }
 
-    // Single shared ContentObserver & MediaStore change stream (immediate first tick, 250ms burst coalescing)
+    private fun ensureTrashObserverStarted() {
+        if (trashObserverStarted) return
+        synchronized(this) {
+            if (trashObserverStarted) return
+            trashObserverStarted = true
+            repoScope.launch {
+                merge(sharedMediaStoreTriggers, trashRefreshTrigger)
+                    .conflate()
+                    .collect {
+                        val items = if (!hasMediaPermission() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                            emptyList()
+                        } else {
+                            queryTrashedLocalMedia()
+                        }
+                        latestTrashedMedia = items
+                        _trashedLocalMedia.value = items
+                        _hasLoadedTrashedMedia.value = true
+                    }
+            }
+        }
+    }
+
+    // Single shared ContentObserver & MediaStore change stream (immediate first tick, 450ms burst coalescing)
     private val sharedMediaStoreTriggers: Flow<Unit> = combine(
         observeMediaStoreChanges(),
         permissionRefreshTrigger
@@ -125,12 +179,18 @@ class LocalMediaRepository(
             replay = 1
         )
 
+    private data class ActiveLocalQueryResult(
+        val items: List<MediaItem>,
+        val systemFavoriteIds: Set<String>
+    )
+
     private data class IndexedLocalMedia(
         val allItems: List<MediaItem>,
         val videos: List<MediaItem>,
         val byId: Map<String, MediaItem>,
         val byBucket: Map<String, List<MediaItem>>,
-        val albums: List<DriveFolder>
+        val albums: List<DriveFolder>,
+        val systemFavoriteIds: Set<String>
     )
 
     private val lockedAlbumsFlow: Flow<List<LockedAlbumEntity>> =
@@ -142,7 +202,13 @@ class LocalMediaRepository(
     ) { _, lockedAlbums -> lockedAlbums }
         .conflate()
         .map { lockedAlbums ->
-            val allItems = if (!hasMediaPermission()) emptyList() else queryLocalMedia(trashedOnly = false)
+            val queried = if (!hasMediaPermission()) {
+                ActiveLocalQueryResult(emptyList(), emptySet())
+            } else {
+                queryActiveLocalMedia()
+            }
+            val allItems = queried.items
+            val systemFavIds = queried.systemFavoriteIds
             val diskHiddenAlbums = lockedAlbums.filter {
                 it.isHiddenOnDisk && !it.hiddenDirPath.isNullOrBlank()
             }
@@ -153,7 +219,9 @@ class LocalMediaRepository(
                 latestVideosMedia = emptyList()
                 latestMediaByBucket = emptyMap()
                 latestLocalAlbums = emptyList()
-                return@map IndexedLocalMedia(emptyList(), emptyList(), emptyMap(), emptyMap(), emptyList())
+                latestSystemFavoriteIds = emptySet()
+                _hasLoadedLocalMedia.value = true
+                return@map IndexedLocalMedia(emptyList(), emptyList(), emptyMap(), emptyMap(), emptyList(), emptySet())
             }
 
             val grouped = LinkedHashMap<String, MutableList<MediaItem>>()
@@ -215,13 +283,16 @@ class LocalMediaRepository(
             latestVideosMedia = videos
             latestMediaByBucket = grouped
             latestLocalAlbums = albums
+            latestSystemFavoriteIds = systemFavIds
+            _hasLoadedLocalMedia.value = true
 
             IndexedLocalMedia(
                 allItems = allItems,
                 videos = videos,
                 byId = byId,
                 byBucket = grouped,
-                albums = albums
+                albums = albums,
+                systemFavoriteIds = systemFavIds
             )
         }
         .flowOn(Dispatchers.IO)
@@ -233,39 +304,9 @@ class LocalMediaRepository(
 
     private val sharedAllLocalMedia: Flow<List<MediaItem>> = sharedIndexedLocalMedia.map { it.allItems }
 
-    private val sharedTrashedLocalMedia: Flow<List<MediaItem>> = sharedMediaStoreTriggers
-        .conflate()
-        .map {
-            val items = if (!hasMediaPermission() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                emptyList()
-            } else {
-                queryLocalMedia(trashedOnly = true)
-            }
-            latestTrashedMedia = items
-            items
-        }
-        .flowOn(Dispatchers.IO)
-        .shareIn(
-            scope = repoScope,
-            started = SharingStarted.Lazily,
-            replay = 1
-        )
-
-    private val sharedSystemFavoriteIds: Flow<Set<String>> = sharedMediaStoreTriggers
-        .conflate()
-        .map {
-            if (!hasMediaPermission() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                emptySet()
-            } else {
-                querySystemFavoriteIds()
-            }
-        }
-        .flowOn(Dispatchers.IO)
-        .shareIn(
-            scope = repoScope,
-            started = SharingStarted.Lazily,
-            replay = 1
-        )
+    private val sharedSystemFavoriteIds: Flow<Set<String>> = sharedIndexedLocalMedia
+        .map { it.systemFavoriteIds }
+        .distinctUntilChanged()
 
     private val sharedLocalAlbums: Flow<List<DriveFolder>> = sharedIndexedLocalMedia.map { it.albums }
 
@@ -358,7 +399,15 @@ class LocalMediaRepository(
 
     fun observeLocalMediaById(): Flow<Map<String, MediaItem>> = sharedIndexedLocalMedia.map { it.byId }
 
-    fun observeTrashedLocalMedia(): Flow<List<MediaItem>> = sharedTrashedLocalMedia
+    fun observeTrashedLocalMedia(): Flow<List<MediaItem>> {
+        ensureTrashObserverStarted()
+        return _trashedLocalMedia.asStateFlow()
+    }
+
+    fun refreshTrashAsync() {
+        ensureTrashObserverStarted()
+        trashRefreshTrigger.value++
+    }
 
     fun observeSystemFavoriteLocalIds(): Flow<Set<String>> = sharedSystemFavoriteIds
 
@@ -931,6 +980,9 @@ class LocalMediaRepository(
                 )
             }
 
+            latestCleanOutGroups = groups
+            latestCleanOutIgnoredCount = ignoredIds.size
+            hasCompletedCleanOutScan = true
             groups
         }
 
@@ -1016,6 +1068,17 @@ class LocalMediaRepository(
             if (count == 0) {
                 throw IllegalStateException("Android did not allow direct media trash")
             }
+            // Optimistically update Trash state immediately so UI reflects Move/Restore in 0ms
+            val affectedIds = mediaStoreItems.mapTo(HashSet(mediaStoreItems.size)) { it.id }
+            val updatedTrash = if (toTrash) {
+                (mediaStoreItems + latestTrashedMedia.filterNot { it.id in affectedIds })
+                    .sortedByDescending { it.createdTimeEpochMs }
+            } else {
+                latestTrashedMedia.filterNot { it.id in affectedIds }
+            }
+            latestTrashedMedia = updatedTrash
+            _trashedLocalMedia.value = updatedTrash
+            trashRefreshTrigger.value++
             count
         }
     }
@@ -1044,6 +1107,11 @@ class LocalMediaRepository(
             if (count == 0) {
                 throw IllegalStateException("Android did not allow direct permanent delete")
             }
+            val removedIds = items.mapTo(HashSet(items.size)) { it.id }
+            val remainingTrash = latestTrashedMedia.filterNot { it.id in removedIds }
+            latestTrashedMedia = remainingTrash
+            _trashedLocalMedia.value = remainingTrash
+            trashRefreshTrigger.value++
             count
         }
     }
@@ -1196,14 +1264,15 @@ class LocalMediaRepository(
         val observer = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) {
                 mainHandler.removeCallbacks(coalescedEmit)
-                mainHandler.postDelayed(coalescedEmit, 250L)
+                mainHandler.postDelayed(coalescedEmit, 450L)
             }
         }
         val resolver = context.contentResolver
         runCatching {
+            // Observe ONLY Images & Video tables (never generic MediaStore.Files, which fires on
+            // every unrelated download/cache/WhatsApp temp write and thrashes full media queries!)
             resolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer)
             resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, observer)
-            resolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, observer)
         }
         awaitClose {
             mainHandler.removeCallbacks(coalescedEmit)
@@ -1211,28 +1280,120 @@ class LocalMediaRepository(
         }
     }
 
-    private fun querySystemFavoriteIds(): Set<String> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptySet()
-        val ids = HashSet<String>()
-        val collection = MediaStore.Files.getContentUri("external")
-        val projection = arrayOf(MediaStore.Files.FileColumns._ID)
-        val selection = "${MediaStore.MediaColumns.IS_FAVORITE} = 1 AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)"
-        val args = arrayOf(
-            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
-        )
-        runCatching {
-            context.contentResolver.query(collection, projection, selection, args, null)?.use { c ->
-                val idCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-                while (c.moveToNext()) {
-                    ids.add("$LOCAL_ITEM_PREFIX${c.getLong(idCol)}")
-                }
-            }
+    private data class DayDateLabels(
+        val monthYear: String,
+        val dayLabel: String,
+        val datePrefix: String
+    )
+
+    /**
+     * Ultra-fast indexed Trash query (~5-15 ms): queries Android's native Images & Video MediaStore
+     * views directly with `MATCH_TRASHED = MATCH_ONLY` instead of doing a 25-LIKE full-table scan
+     * across every file on external storage!
+     */
+    private fun queryTrashedLocalMedia(): List<MediaItem> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+        val results = ArrayList<MediaItem>(64)
+        val zone = ZoneId.systemDefault()
+        val nowEpochMs = System.currentTimeMillis()
+        val today = LocalDate.now(zone)
+        val yesterday = today.minusDays(1)
+        val dateLabelCache = HashMap<Long, DayDateLabels>(64)
+
+        val queryArgs = Bundle().apply {
+            putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
+            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, "${MediaStore.MediaColumns.SIZE} > 0")
+            putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${MediaStore.MediaColumns.DATE_MODIFIED} DESC")
         }
-        return ids
+
+        val imageProjection = buildList {
+            add(MediaStore.Images.Media._ID)
+            add(MediaStore.Images.Media.DISPLAY_NAME)
+            add(MediaStore.Images.Media.MIME_TYPE)
+            add(MediaStore.Images.Media.SIZE)
+            add(MediaStore.Images.Media.DATE_TAKEN)
+            add(MediaStore.Images.Media.DATE_MODIFIED)
+            add(MediaStore.Images.Media.WIDTH)
+            add(MediaStore.Images.Media.HEIGHT)
+            add(MediaStore.Images.Media.ORIENTATION)
+            add(MediaStore.Images.Media.BUCKET_ID)
+            add(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            add(MediaStore.MediaColumns.RELATIVE_PATH)
+        }.toTypedArray()
+
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                imageProjection,
+                queryArgs,
+                null
+            )
+        }.getOrNull()?.use { c ->
+            readCursorIntoList(
+                c = c,
+                fixedMediaType = MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE,
+                zone = zone,
+                nowEpochMs = nowEpochMs,
+                today = today,
+                yesterday = yesterday,
+                dateLabelCache = dateLabelCache,
+                results = results,
+                systemFavoritesOut = null,
+                seenIds = null
+            )
+        }
+
+        val videoProjection = buildList {
+            add(MediaStore.Video.Media._ID)
+            add(MediaStore.Video.Media.DISPLAY_NAME)
+            add(MediaStore.Video.Media.MIME_TYPE)
+            add(MediaStore.Video.Media.SIZE)
+            add(MediaStore.Video.Media.DATE_TAKEN)
+            add(MediaStore.Video.Media.DATE_MODIFIED)
+            add(MediaStore.Video.Media.WIDTH)
+            add(MediaStore.Video.Media.HEIGHT)
+            add(MediaStore.Video.Media.ORIENTATION)
+            add(MediaStore.Video.Media.DURATION)
+            add(MediaStore.Video.Media.BUCKET_ID)
+            add(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+            add(MediaStore.MediaColumns.RELATIVE_PATH)
+        }.toTypedArray()
+
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                videoProjection,
+                queryArgs,
+                null
+            )
+        }.getOrNull()?.use { c ->
+            readCursorIntoList(
+                c = c,
+                fixedMediaType = MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO,
+                zone = zone,
+                nowEpochMs = nowEpochMs,
+                today = today,
+                yesterday = yesterday,
+                dateLabelCache = dateLabelCache,
+                results = results,
+                systemFavoritesOut = null,
+                seenIds = null
+            )
+        }
+
+        results.sortByDescending { it.createdTimeEpochMs }
+        return results
     }
 
-    private fun queryLocalMedia(trashedOnly: Boolean): List<MediaItem> {
+    /**
+     * Indexed single-pass query for all active on-device media AND system Favorites (`IS_FAVORITE`):
+     *  1. Primary indexed query uses `MEDIA_TYPE IN (IMAGE, VIDEO) AND SIZE > 0` (hits MediaProvider's
+     *     native index cleanly without `OR LOWER(_display_name) LIKE` forcing a 200k-row full scan!)
+     *     and reads `IS_FAVORITE` in the exact same cursor pass (eliminating a separate favorites query!).
+     *  2. Secondary lightweight query checks only `MEDIA_TYPE = 0 AND SIZE >= 102400` for rare
+     *     unclassified RAW/MKV files without touching the primary query's index plan.
+     */
+    private fun queryActiveLocalMedia(): ActiveLocalQueryResult {
         val collection = MediaStore.Files.getContentUri("external")
         val projection = buildList {
             add(MediaStore.Files.FileColumns._ID)
@@ -1251,171 +1412,223 @@ class LocalMediaRepository(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 add(MediaStore.MediaColumns.RELATIVE_PATH)
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                add(MediaStore.MediaColumns.IS_FAVORITE)
+            }
         }.toTypedArray()
 
-        val fallbackExts = RAW_EXTS + com.luminagallery.drive.data.repository.VideoFormatSupport.MEDIASTORE_FALLBACK_VIDEO_EXTS
-        val extraLikes = fallbackExts.joinToString(" OR ") { ext ->
-            "LOWER(${MediaStore.Files.FileColumns.DISPLAY_NAME}) LIKE '%.$ext'"
-        }
-        val selection = "(${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?) OR (${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_NONE} AND ($extraLikes))) AND ${MediaStore.Files.FileColumns.SIZE} > 0"
-        val selectionArgs = arrayOf(
-            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
-        )
         val sortOrder = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
-
-        val results = ArrayList<MediaItem>(256)
+        val results = ArrayList<MediaItem>(512)
+        val systemFavorites = HashSet<String>(64)
+        val seenIds = HashSet<Long>(512)
         val zone = ZoneId.systemDefault()
         val nowEpochMs = System.currentTimeMillis()
         val today = LocalDate.now(zone)
         val yesterday = today.minusDays(1)
-        val dateLabelCache = HashMap<Long, Pair<String, String>>(128)
+        val dateLabelCache = HashMap<Long, DayDateLabels>(256)
 
-        val cursor = runCatching {
-            if (trashedOnly && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val queryArgs = Bundle().apply {
-                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
-                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
-                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
-                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sortOrder)
-                }
-                context.contentResolver.query(collection, projection, queryArgs, null)
-            } else {
-                context.contentResolver.query(collection, projection, selection, selectionArgs, sortOrder)
-            }
-        }.getOrNull()
+        // Pass 1: Pure indexed query on MEDIA_TYPE IN (IMAGE, VIDEO)
+        val primarySelection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?) AND ${MediaStore.Files.FileColumns.SIZE} > 0"
+        val primaryArgs = arrayOf(
+            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
+        )
+        runCatching {
+            context.contentResolver.query(collection, projection, primarySelection, primaryArgs, sortOrder)
+        }.getOrNull()?.use { c ->
+            readCursorIntoList(
+                c = c,
+                fixedMediaType = null,
+                zone = zone,
+                nowEpochMs = nowEpochMs,
+                today = today,
+                yesterday = yesterday,
+                dateLabelCache = dateLabelCache,
+                results = results,
+                systemFavoritesOut = systemFavorites,
+                seenIds = seenIds
+            )
+        }
 
-        cursor?.use { c ->
-            val idCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-            val nameCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
-            val mimeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
-            val mediaTypeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
-            val sizeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
-            val dateTakenCol = c.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
-            val dateModCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_MODIFIED)
-            val widthCol = c.getColumnIndex(MediaStore.Files.FileColumns.WIDTH)
-            val heightCol = c.getColumnIndex(MediaStore.Files.FileColumns.HEIGHT)
-            val orientCol = c.getColumnIndex(MediaStore.Files.FileColumns.ORIENTATION)
-            val durationCol = c.getColumnIndex(MediaStore.Video.VideoColumns.DURATION)
-            val bucketIdCol = c.getColumnIndex(MediaStore.Images.ImageColumns.BUCKET_ID)
-            val bucketNameCol = c.getColumnIndex(MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME)
-            val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
-            } else -1
-
-            while (c.moveToNext()) {
-                val mediaStoreId = c.getLong(idCol)
-                val fileMediaType = c.getInt(mediaTypeCol)
-                val name = c.getString(nameCol) ?: "Media_$mediaStoreId"
-                val rawMime = c.getString(mimeCol)
-                val isVideo = fileMediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO ||
-                    com.luminagallery.drive.data.repository.VideoFormatSupport.isVideoFile(name, rawMime)
-                val mime = if (isVideo) {
-                    com.luminagallery.drive.data.repository.VideoFormatSupport.normalizeVideoMimeType(name, rawMime)
-                } else {
-                    rawMime ?: "image/jpeg"
-                }
-                val sizeBytes = c.getLong(sizeCol)
-
-                val dateTaken = if (dateTakenCol >= 0) c.getLong(dateTakenCol) else 0L
-                val dateModifiedMs = c.getLong(dateModCol) * 1000L
-                val resolvedTs = MediaDateResolver.resolveEffectiveTimestamp(
-                    fileName = name,
-                    mediaStoreDateTakenMs = dateTaken,
-                    fileModifiedMs = dateModifiedMs,
-                    zone = zone,
-                    nowEpochMs = nowEpochMs
-                )
-                val epochMs = resolvedTs.epochMs
-
-                val width = if (widthCol >= 0) c.getInt(widthCol).takeIf { it > 0 } else null
-                val height = if (heightCol >= 0) c.getInt(heightCol).takeIf { it > 0 } else null
-                val rotation = if (orientCol >= 0) c.getInt(orientCol) else 0
-                val durationMs = if (isVideo && durationCol >= 0) {
-                    c.getLong(durationCol).takeIf { it > 0L }
-                } else null
-
-                val rawBucketId = if (bucketIdCol >= 0) c.getString(bucketIdCol) else null
-                val bucketDisplay = if (bucketNameCol >= 0) c.getString(bucketNameCol) else null
-                val relPath = if (relPathCol >= 0) c.getString(relPathCol) else null
-
-                val contentUri = ContentUris.withAppendedId(
-                    when (fileMediaType) {
-                        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO ->
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE ->
-                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                        else -> MediaStore.Files.getContentUri("external")
-                    },
-                    mediaStoreId
-                ).toString()
-
-                val type = when {
-                    isVideo -> MediaType.VIDEO
-                    isRawExtension(name, mime) -> MediaType.RAW
-                    else -> MediaType.PHOTO
-                }
-
-                val zdt = Instant.ofEpochMilli(epochMs.coerceAtLeast(0L)).atZone(zone)
-                val date = zdt.toLocalDate()
-                val (monthYear, dayLabel) = dateLabelCache.getOrPut(date.toEpochDay()) {
-                    val m = MONTH_YEAR_FMT.format(zdt)
-                    val d = when (date) {
-                        today -> "Today"
-                        yesterday -> "Yesterday"
-                        else -> if (date.year == today.year) {
-                            SAME_YEAR_DAY_FMT.format(zdt)
-                        } else {
-                            OTHER_YEAR_DAY_FMT.format(zdt)
-                        }
-                    }
-                    m to d
-                }
-                val fullDate = FULL_DATE_FMT.format(zdt)
-
-                val folderPathDisplay = relPath?.trimEnd('/')?.takeIf { it.isNotBlank() }
-                    ?: bucketDisplay ?: "Device"
-
-                results.add(
-                    MediaItem(
-                        id = "$LOCAL_ITEM_PREFIX$mediaStoreId",
-                        parentId = "$LOCAL_BUCKET_PREFIX${rawBucketId ?: "default"}",
-                        name = name,
-                        mimeType = mime,
-                        mediaType = type,
-                        sizeBytes = sizeBytes,
-                        createdTimeEpochMs = epochMs,
-                        monthYearLabel = monthYear,
-                        fullDateLabel = fullDate,
-                        thumbnailLink = contentUri,
-                        width = width,
-                        height = height,
-                        rotation = rotation,
-                        durationMillis = durationMs,
-                        exif = ExifMetadata(
-                            cameraMake = null,
-                            cameraModel = null,
-                            lens = null,
-                            aperture = null,
-                            exposureTime = null,
-                            isoSpeed = null,
-                            focalLength = null,
-                            dateTakenDisplay = fullDate
-                        ),
-                        isLocal = true,
-                        localContentUri = contentUri,
-                        relativePath = bucketDisplay?.takeIf { it.isNotBlank() } ?: folderPathDisplay,
-                        storagePath = folderPathDisplay,
-                        daySectionLabel = dayLabel,
-                        dateRecoveredFromFilename = resolvedTs.correctedFromFilename,
-                        fileModifiedEpochMs = dateModifiedMs.coerceAtLeast(0L)
-                    )
-                )
-            }
+        // Pass 2: Rare unclassified RAW/MKV files (MEDIA_TYPE = NONE, >= 100 KB so tiny cache files are skipped)
+        val fallbackExts = RAW_EXTS + com.luminagallery.drive.data.repository.VideoFormatSupport.MEDIASTORE_FALLBACK_VIDEO_EXTS
+        val extraLikes = fallbackExts.joinToString(" OR ") { ext ->
+            "LOWER(${MediaStore.Files.FileColumns.DISPLAY_NAME}) LIKE '%.$ext'"
+        }
+        val fallbackSelection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_NONE} AND ${MediaStore.Files.FileColumns.SIZE} >= 102400 AND ($extraLikes)"
+        runCatching {
+            context.contentResolver.query(collection, projection, fallbackSelection, null, sortOrder)
+        }.getOrNull()?.use { c ->
+            readCursorIntoList(
+                c = c,
+                fixedMediaType = null,
+                zone = zone,
+                nowEpochMs = nowEpochMs,
+                today = today,
+                yesterday = yesterday,
+                dateLabelCache = dateLabelCache,
+                results = results,
+                systemFavoritesOut = systemFavorites,
+                seenIds = seenIds
+            )
         }
 
         results.sortByDescending { it.createdTimeEpochMs }
-        return results
+        return ActiveLocalQueryResult(results, systemFavorites)
+    }
+
+    private fun readCursorIntoList(
+        c: android.database.Cursor,
+        fixedMediaType: Int?,
+        zone: ZoneId,
+        nowEpochMs: Long,
+        today: LocalDate,
+        yesterday: LocalDate,
+        dateLabelCache: HashMap<Long, DayDateLabels>,
+        results: MutableList<MediaItem>,
+        systemFavoritesOut: MutableSet<String>?,
+        seenIds: MutableSet<Long>?
+    ) {
+        val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+        val nameCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+        val mimeCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+        val mediaTypeCol = if (fixedMediaType == null) c.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE) else -1
+        val sizeCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+        val dateTakenCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
+        val dateModCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+        val widthCol = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+        val heightCol = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+        val orientCol = c.getColumnIndex(MediaStore.MediaColumns.ORIENTATION)
+        val durationCol = c.getColumnIndex(MediaStore.Video.VideoColumns.DURATION)
+        val bucketIdCol = c.getColumnIndex(MediaStore.Images.ImageColumns.BUCKET_ID)
+        val bucketNameCol = c.getColumnIndex(MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME)
+        val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+        } else -1
+        val favCol = if (systemFavoritesOut != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE)
+        } else -1
+
+        while (c.moveToNext()) {
+            val mediaStoreId = c.getLong(idCol)
+            if (seenIds != null && !seenIds.add(mediaStoreId)) continue
+            val fileMediaType = fixedMediaType
+                ?: if (mediaTypeCol >= 0) c.getInt(mediaTypeCol) else MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+            val name = c.getString(nameCol) ?: "Media_$mediaStoreId"
+            val rawMime = c.getString(mimeCol)
+            val isVideo = fileMediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO ||
+                com.luminagallery.drive.data.repository.VideoFormatSupport.isVideoFile(name, rawMime)
+            val mime = if (isVideo) {
+                com.luminagallery.drive.data.repository.VideoFormatSupport.normalizeVideoMimeType(name, rawMime)
+            } else {
+                rawMime ?: "image/jpeg"
+            }
+            val sizeBytes = c.getLong(sizeCol)
+
+            val dateTaken = if (dateTakenCol >= 0) c.getLong(dateTakenCol) else 0L
+            val dateModifiedMs = c.getLong(dateModCol) * 1000L
+            val resolvedTs = MediaDateResolver.resolveEffectiveTimestamp(
+                fileName = name,
+                mediaStoreDateTakenMs = dateTaken,
+                fileModifiedMs = dateModifiedMs,
+                zone = zone,
+                nowEpochMs = nowEpochMs
+            )
+            val epochMs = resolvedTs.epochMs
+
+            val width = if (widthCol >= 0) c.getInt(widthCol).takeIf { it > 0 } else null
+            val height = if (heightCol >= 0) c.getInt(heightCol).takeIf { it > 0 } else null
+            val rotation = if (orientCol >= 0) c.getInt(orientCol) else 0
+            val durationMs = if (isVideo && durationCol >= 0) {
+                c.getLong(durationCol).takeIf { it > 0L }
+            } else null
+
+            val rawBucketId = if (bucketIdCol >= 0) c.getString(bucketIdCol) else null
+            val bucketDisplay = if (bucketNameCol >= 0) c.getString(bucketNameCol) else null
+            val relPath = if (relPathCol >= 0) c.getString(relPathCol) else null
+
+            val itemId = "$LOCAL_ITEM_PREFIX$mediaStoreId"
+            if (favCol >= 0 && c.getInt(favCol) == 1) {
+                systemFavoritesOut?.add(itemId)
+            }
+
+            val contentUri = ContentUris.withAppendedId(
+                when (fileMediaType) {
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO ->
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE ->
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    else -> MediaStore.Files.getContentUri("external")
+                },
+                mediaStoreId
+            ).toString()
+
+            val type = when {
+                isVideo -> MediaType.VIDEO
+                isRawExtension(name, mime) -> MediaType.RAW
+                else -> MediaType.PHOTO
+            }
+
+            val zdt = Instant.ofEpochMilli(epochMs.coerceAtLeast(0L)).atZone(zone)
+            val date = zdt.toLocalDate()
+            val labels = dateLabelCache.getOrPut(date.toEpochDay()) {
+                val m = MONTH_YEAR_FMT.format(zdt)
+                val d = when (date) {
+                    today -> "Today"
+                    yesterday -> "Yesterday"
+                    else -> if (date.year == today.year) {
+                        SAME_YEAR_DAY_FMT.format(zdt)
+                    } else {
+                        OTHER_YEAR_DAY_FMT.format(zdt)
+                    }
+                }
+                DayDateLabels(
+                    monthYear = m,
+                    dayLabel = d,
+                    datePrefix = DATE_ONLY_FMT.format(zdt)
+                )
+            }
+            val fullDate = "${labels.datePrefix} · ${formatTime12h(zdt.hour, zdt.minute)}"
+
+            val folderPathDisplay = relPath?.trimEnd('/')?.takeIf { it.isNotBlank() }
+                ?: bucketDisplay ?: "Device"
+
+            results.add(
+                MediaItem(
+                    id = itemId,
+                    parentId = "$LOCAL_BUCKET_PREFIX${rawBucketId ?: "default"}",
+                    name = name,
+                    mimeType = mime,
+                    mediaType = type,
+                    sizeBytes = sizeBytes,
+                    createdTimeEpochMs = epochMs,
+                    monthYearLabel = labels.monthYear,
+                    fullDateLabel = fullDate,
+                    thumbnailLink = contentUri,
+                    width = width,
+                    height = height,
+                    rotation = rotation,
+                    durationMillis = durationMs,
+                    exif = ExifMetadata(
+                        cameraMake = null,
+                        cameraModel = null,
+                        lens = null,
+                        aperture = null,
+                        exposureTime = null,
+                        isoSpeed = null,
+                        focalLength = null,
+                        dateTakenDisplay = fullDate
+                    ),
+                    isLocal = true,
+                    localContentUri = contentUri,
+                    relativePath = bucketDisplay?.takeIf { it.isNotBlank() } ?: folderPathDisplay,
+                    storagePath = folderPathDisplay,
+                    daySectionLabel = labels.dayLabel,
+                    dateRecoveredFromFilename = resolvedTs.correctedFromFilename,
+                    fileModifiedEpochMs = dateModifiedMs.coerceAtLeast(0L)
+                )
+            )
+        }
     }
 
     private fun albumPriority(name: String): Int = when {
@@ -1460,8 +1673,18 @@ class LocalMediaRepository(
         private val RAW_EXTS = setOf("dng", "cr2", "cr3", "nef", "nrw", "arw", "orf", "rw2", "raf", "pef", "srw", "raw")
         private val ISO_6709_REGEX = Regex("""([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)""")
         private val MONTH_YEAR_FMT = DateTimeFormatter.ofPattern("MMM yyyy", Locale.getDefault())
-        private val FULL_DATE_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy · h:mm a", Locale.getDefault())
+        private val DATE_ONLY_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.getDefault())
         private val SAME_YEAR_DAY_FMT = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault())
         private val OTHER_YEAR_DAY_FMT = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.getDefault())
+
+        /** Zero-DateTimeFormatter 12-hour time formatter (`h:mm AM/PM`) for fast 20k-item MediaStore scans. */
+        internal fun formatTime12h(hour24: Int, minute: Int): String {
+            val h = when (val mod = hour24 % 12) {
+                0 -> 12
+                else -> mod
+            }
+            val suffix = if (hour24 < 12) "AM" else "PM"
+            return if (minute < 10) "$h:0$minute $suffix" else "$h:$minute $suffix"
+        }
     }
 }

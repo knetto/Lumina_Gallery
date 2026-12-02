@@ -239,7 +239,17 @@ fun SpecialCollectionScreen(
     }
 
     val mediaItems by itemsFlow.collectAsStateWithLifecycle(initialValue = initialItems)
-    val mediaBreakdownText = remember(mediaItems) { FormatUtils.formatMediaBreakdown(mediaItems) }
+    val hasLoadedTrash by container.localMediaRepository.hasLoadedTrashedMediaFlow.collectAsStateWithLifecycle()
+    val hasLoadedLocal by container.localMediaRepository.hasLoadedLocalMediaFlow.collectAsStateWithLifecycle()
+    val isInitialLoading = mediaItems.isEmpty() && when (filter) {
+        SpecialGalleryFilter.TRASH -> !hasLoadedTrash
+        SpecialGalleryFilter.FAVORITES,
+        SpecialGalleryFilter.VIDEOS,
+        SpecialGalleryFilter.RECENT -> !hasLoadedLocal
+    }
+    val mediaBreakdownText = remember(mediaItems, isInitialLoading) {
+        if (isInitialLoading) "Loading…" else FormatUtils.formatMediaBreakdown(mediaItems)
+    }
     var selectedTrashIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingSender by remember { mutableStateOf<IntentSender?>(null) }
     var pendingMessage by remember { mutableStateOf<String?>(null) }
@@ -255,6 +265,7 @@ fun SpecialCollectionScreen(
         pendingSender = null
         if (result.resultCode == Activity.RESULT_OK) {
             selectedTrashIds = emptySet()
+            container.localMediaRepository.refreshTrashAsync()
             container.localMediaRepository.notifyPermissionChanged()
         }
     }
@@ -332,7 +343,11 @@ fun SpecialCollectionScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            if (mediaItems.isEmpty()) {
+            if (isInitialLoading) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(strokeWidth = 2.6.dp)
+                }
+            } else if (mediaItems.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         text = when (filter) {
@@ -425,6 +440,7 @@ fun SpecialCollectionScreen(
                                     isSelected = isTrashSelected,
                                     isFavorite = item.id in favoriteIds,
                                     showCloudBadge = prefs.showCloudBadges,
+                                    isTrashed = filter == SpecialGalleryFilter.TRASH,
                                     onClick = {
                                         if (trashSelectionActive) {
                                             selectedTrashIds = if (isTrashSelected) {
@@ -505,7 +521,9 @@ fun SpecialCollectionScreen(
                         }
                         result.onSuccess { count ->
                             selectedTrashIds = emptySet()
-                            container.localMediaRepository.notifyPermissionChanged()
+                            if (mode != TrashConfirmMode.DELETE_PERMANENTLY) {
+                                container.localMediaRepository.notifyPermissionChanged()
+                            }
                             pendingMessage = when (mode) {
                                 TrashConfirmMode.RESTORE_FROM_TRASH ->
                                     if (count == 1) "Restored item" else "Restored $count items"
@@ -552,7 +570,7 @@ fun LocationsScreen(
         .collectAsStateWithLifecycle(initialValue = container.preferencesManager.latestPreferences)
     val highResAllowed = networkState.isUnmeteredWifi || !prefs.wifiOnlyHighRes
     val favoriteIds by container.galleryExtrasRepository.favoriteItemIdsFlow
-        .collectAsStateWithLifecycle(initialValue = emptySet())
+        .collectAsStateWithLifecycle(initialValue = container.galleryExtrasRepository.latestFavoriteItemIds)
 
     var permRetryTick by remember { mutableIntStateOf(0) }
     var hasLocPermission by remember {
@@ -596,7 +614,9 @@ fun LocationsScreen(
     }
 
     LaunchedEffect(permRetryTick) {
-        val local = container.localMediaRepository.observeAllLocalMedia().first()
+        val local = container.localMediaRepository.getCachedAllMedia().ifEmpty {
+            container.localMediaRepository.observeAllLocalMedia().first()
+        }
         container.galleryExtrasRepository.syncLocationsIndex(local)
     }
 

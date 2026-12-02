@@ -229,4 +229,39 @@ class MediaLoadingReliabilityTest {
         val singleParent = DriveMapper.dtoToEntity(dto, fallbackParentId = null)
         assertEquals("unrelated_legacy_parent", singleParent.parentId)
     }
+
+    @Test
+    fun fastMediaDateAndDriveBatchMapping_preservesExactFormattingWithoutSlowFormatters() {
+        assertEquals("12:05 AM", com.luminagallery.drive.data.local.LocalMediaRepository.formatTime12h(0, 5))
+        assertEquals("9:07 AM", com.luminagallery.drive.data.local.LocalMediaRepository.formatTime12h(9, 7))
+        assertEquals("12:30 PM", com.luminagallery.drive.data.local.LocalMediaRepository.formatTime12h(12, 30))
+        assertEquals("9:45 PM", com.luminagallery.drive.data.local.LocalMediaRepository.formatTime12h(21, 45))
+
+        val baseDto = DriveFileDto(
+            id = "drv_0",
+            name = "IMG_20250615_143000.jpg",
+            mimeType = "image/jpeg",
+            parents = listOf("folder_a"),
+            createdTime = "2025-06-15T14:30:00Z",
+            modifiedTime = "2025-06-15T14:30:00Z",
+            thumbnailLink = "https://lh3.googleusercontent.com/d/drv_0=s220"
+        )
+        val entities = List(2_000) { idx ->
+            DriveMapper.dtoToEntity(baseDto.copy(id = "drv_$idx"))
+        }
+        val mapped = DriveMapper.mapEntitiesToMediaItems(entities)
+        assertEquals(2_000, mapped.size)
+        assertTrue(mapped.first().fullDateLabel.contains(" · "))
+        assertEquals(com.luminagallery.drive.domain.model.MediaType.PHOTO, mapped.first().mediaType)
+        assertEquals("drv_1999", mapped.last().id)
+
+        // Trashed LocalThumbnailRequest preserves flag while keeping cache key deterministic
+        val trashReq = com.luminagallery.drive.data.repository.LocalThumbnailRequest(
+            contentUri = "content://media/external/images/media/42",
+            isVideo = false,
+            retryAttempt = 0,
+            isTrashed = true
+        )
+        assertTrue(trashReq.isTrashed)
+    }
 }

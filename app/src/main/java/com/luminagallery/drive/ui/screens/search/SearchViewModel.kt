@@ -184,18 +184,14 @@ class SearchViewModel(
     }
 
     // Combined offline index excluding locked & hidden albums (and Drive descendants)
+    // O(N) two-pointer merge of already-sorted local + Drive lists instead of O(N log N) full sort!
     private val allSearchableMediaFlow = combine(
         localMediaRepository.observeAllLocalMedia(),
         repository.searchMedia("", null, null, null),
         extrasRepository.excludedAlbumIdsFlow
     ) { local, drive, excludedIds ->
         val blockedIds = repository.expandBlockedFolderIds(excludedIds)
-        val visible = if (blockedIds.isEmpty()) {
-            local + drive
-        } else {
-            (local + drive).filterNot { it.parentId in blockedIds }
-        }
-        visible.sortedByDescending { it.createdTimeEpochMs }
+        GalleryRepository.mergeSortedMediaDesc(local, drive, blockedIds)
     }.flowOn(Dispatchers.Default)
 
     private val smartAiEnrichmentFlow = combine(
@@ -478,11 +474,7 @@ class SearchViewModel(
         )
         val local = localMediaRepository.getCachedAllMedia()
         val drive = repository.getCachedAllMedia()
-        val allVisible = if (blockedIds.isEmpty()) {
-            (local + drive)
-        } else {
-            (local + drive).filterNot { it.parentId in blockedIds }
-        }.sortedByDescending { it.createdTimeEpochMs }
+        val allVisible = GalleryRepository.mergeSortedMediaDesc(local, drive, blockedIds)
         val visibleIds = allVisible.mapTo(HashSet(allVisible.size)) { it.id }
 
         val visiblePeople = smartRecognitionManager.computeVisiblePersonsSync(visibleIds, includeHidden = false)

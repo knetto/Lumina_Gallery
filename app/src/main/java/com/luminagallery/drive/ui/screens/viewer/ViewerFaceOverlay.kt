@@ -238,6 +238,147 @@ internal object FaceOverlayGeometry {
         return best
     }
 
+    data class PillLayoutRequest(
+        val faceId: String,
+        val faceRect: Rect,
+        val pillWidthPx: Float,
+        val pillHeightPx: Float,
+        val priority: Int = 0
+    )
+
+    /**
+     * Computes collision-free screen anchors for all floating name pills on a photo (especially
+     * tightly packed group shots like 3-5 side-by-side friends):
+     *  - Higher-priority pills (active selection, then named subjects) keep the spot closest to
+     *    their own face/animal.
+     *  - Colliding pills cleanly flip above their face, nudge sideways, or stack with breathing
+     *    clearance while staying strictly inside viewport safe bounds.
+     */
+    fun layoutNamePillAnchors(
+        requests: List<PillLayoutRequest>,
+        viewportWidth: Float,
+        viewportHeight: Float,
+        gapPx: Float,
+        topSafePx: Float,
+        bottomSafePx: Float,
+        sideMarginPx: Float = 16f,
+        pillSpacingPx: Float = 8f
+    ): Map<String, Offset> {
+        if (requests.isEmpty()) return emptyMap()
+        if (requests.size == 1) {
+            val req = requests[0]
+            return mapOf(
+                req.faceId to computeNamePillAnchor(
+                    faceRect = req.faceRect,
+                    pillWidthPx = req.pillWidthPx,
+                    pillHeightPx = req.pillHeightPx,
+                    viewportWidth = viewportWidth,
+                    viewportHeight = viewportHeight,
+                    gapPx = gapPx,
+                    topSafePx = topSafePx,
+                    bottomSafePx = bottomSafePx,
+                    sideMarginPx = sideMarginPx
+                )
+            )
+        }
+
+        val ordered = requests.sortedWith(
+            compareByDescending<PillLayoutRequest> { it.priority }
+                .thenBy { it.faceRect.center.x }
+                .thenBy { it.faceRect.top }
+        )
+        val allFaceRects = requests.map { it.faceId to it.faceRect }
+        val placed = ArrayList<Rect>(requests.size)
+        val result = LinkedHashMap<String, Offset>(requests.size)
+
+        fun overlapArea(a: Rect, b: Rect, pad: Float = 0f): Float {
+            val l = maxOf(a.left - pad, b.left)
+            val t = maxOf(a.top - pad, b.top)
+            val r = minOf(a.right + pad, b.right)
+            val bt = minOf(a.bottom + pad, b.bottom)
+            return if (r > l && bt > t) (r - l) * (bt - t) else 0f
+        }
+
+        for (req in ordered) {
+            val maxX = (viewportWidth - req.pillWidthPx - sideMarginPx).coerceAtLeast(sideMarginPx)
+            val maxAllowedY = (viewportHeight - bottomSafePx - req.pillHeightPx).coerceAtLeast(topSafePx)
+            val centerX = (req.faceRect.center.x - req.pillWidthPx * 0.5f).coerceIn(sideMarginPx, maxX)
+            val belowY = (req.faceRect.bottom + gapPx).coerceIn(topSafePx, maxAllowedY)
+            val aboveY = (req.faceRect.top - gapPx - req.pillHeightPx).coerceIn(topSafePx, maxAllowedY)
+            val naturalAnchor = computeNamePillAnchor(
+                faceRect = req.faceRect,
+                pillWidthPx = req.pillWidthPx,
+                pillHeightPx = req.pillHeightPx,
+                viewportWidth = viewportWidth,
+                viewportHeight = viewportHeight,
+                gapPx = gapPx,
+                topSafePx = topSafePx,
+                bottomSafePx = bottomSafePx,
+                sideMarginPx = sideMarginPx
+            )
+
+            val candidates = ArrayList<Offset>(18)
+            fun addCand(x: Float, y: Float) {
+                val cx = x.coerceIn(sideMarginPx, maxX)
+                val cy = y.coerceIn(topSafePx, maxAllowedY)
+                if (candidates.none { kotlin.math.abs(it.x - cx) < 2f && kotlin.math.abs(it.y - cy) < 2f }) {
+                    candidates.add(Offset(cx, cy))
+                }
+            }
+
+            // 1. Primary spots: directly below, directly above
+            addCand(naturalAnchor.x, naturalAnchor.y)
+            addCand(centerX, belowY)
+            addCand(centerX, aboveY)
+
+            // 2. Staggered horizontal nudges below & above
+            val stepX = (req.pillWidthPx * 0.58f).coerceAtLeast(48f)
+            val stepY = req.pillHeightPx + pillSpacingPx
+            for (mult in floatArrayOf(1f, -1f, 1.85f, -1.85f)) {
+                addCand(centerX + stepX * mult, belowY)
+                addCand(centerX + stepX * mult, aboveY)
+            }
+
+            // 3. Vertical stacking slots below/above any already-placed colliding pill
+            addCand(centerX, belowY + stepY)
+            addCand(centerX, aboveY - stepY)
+            for (existing in placed) {
+                if (kotlin.math.abs(existing.center.x - (centerX + req.pillWidthPx * 0.5f)) < (existing.width + req.pillWidthPx) * 0.75f) {
+                    addCand(centerX, existing.bottom + pillSpacingPx)
+                    addCand(centerX, existing.top - pillSpacingPx - req.pillHeightPx)
+                }
+            }
+
+            var bestAnchor = naturalAnchor
+            var bestCost = Float.POSITIVE_INFINITY
+            for (cand in candidates) {
+                val candRect = Rect(cand.x, cand.y, cand.x + req.pillWidthPx, cand.y + req.pillHeightPx)
+                var pillOverlap = 0f
+                for (existing in placed) {
+                    pillOverlap += overlapArea(candRect, existing, pad = pillSpacingPx * 0.5f)
+                }
+                var faceCoverOverlap = 0f
+                for ((otherId, fRect) in allFaceRects) {
+                    val weight = if (otherId == req.faceId) 0.45f else 0.70f
+                    faceCoverOverlap += overlapArea(candRect, fRect) * weight
+                }
+                val dx = cand.x - naturalAnchor.x
+                val dy = cand.y - naturalAnchor.y
+                val distCost = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat() * 0.35f
+                // Heavily penalize pill-on-pill collisions so zero pills ever cover each other when room exists
+                val cost = pillOverlap * 40f + faceCoverOverlap * 1.6f + distCost
+                if (cost < bestCost) {
+                    bestCost = cost
+                    bestAnchor = cand
+                }
+            }
+
+            placed.add(Rect(bestAnchor.x, bestAnchor.y, bestAnchor.x + req.pillWidthPx, bestAnchor.y + req.pillHeightPx))
+            result[req.faceId] = bestAnchor
+        }
+        return result
+    }
+
     /**
      * Computes the top-left screen anchor for a floating frosted name pill directly beneath
      * [faceRect] (or flipped cleanly above if near the bottom safe zone), clamped within the viewport.
@@ -923,123 +1064,173 @@ internal fun ViewerFaceHighlightOverlay(
             }
         }
 
-        // 2. Floating Frosted Name Pills anchored cleanly to each detected face / pet (hidden while drawing/adjusting box)
-        if (!isBoxEditorActive) for (item in orderedLocalizedFaces) {
-            val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
-            if (r.width < 4f || r.height < 4f) continue
-            val contourBoundsRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
-                val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
-                if (screenPts.isNotEmpty()) {
-                    Rect(
-                        left = screenPts.minOf { it.x },
-                        top = screenPts.minOf { it.y },
-                        right = screenPts.maxOf { it.x },
-                        bottom = screenPts.maxOf { it.y }
+        // 2. Floating Frosted Name Pills with collision-free layout (hidden while drawing/adjusting box)
+        if (!isBoxEditorActive) {
+            val pillVisualSpecs = orderedLocalizedFaces.mapNotNull { item ->
+                val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+                if (r.width < 4f || r.height < 4f) return@mapNotNull null
+                val contourBoundsRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
+                    val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
+                    if (screenPts.isNotEmpty()) {
+                        Rect(
+                            left = screenPts.minOf { it.x },
+                            top = screenPts.minOf { it.y },
+                            right = screenPts.maxOf { it.x },
+                            bottom = screenPts.maxOf { it.y }
+                        )
+                    } else null
+                }
+                val anchorRect = contourBoundsRect ?: r
+                val isScanningThis = scanningFaceId == item.faceId
+                val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
+                    item.faceId == activeFaceId ||
+                    isScanningThis
+                val extraBadgePx = if (item.isPet && !item.cropPath.isNullOrBlank()) 14f else 0f
+                val estPillWidthPx = with(density) {
+                    ((item.displayName.length.coerceIn(5, 16) * 8.2f + 46f + extraBadgePx).coerceAtMost(168f)).dp.toPx()
+                }
+                val priority = when {
+                    isActivePerson -> 3
+                    item.isNamed -> 2
+                    item.isPet -> 1
+                    else -> 0
+                }
+                Triple(
+                    item,
+                    Pair(isScanningThis, isActivePerson),
+                    FaceOverlayGeometry.PillLayoutRequest(
+                        faceId = item.faceId,
+                        faceRect = anchorRect,
+                        pillWidthPx = estPillWidthPx,
+                        pillHeightPx = estPillHeightPx,
+                        priority = priority
                     )
-                } else null
+                )
             }
-            val anchorRect = contourBoundsRect ?: r
-            val isScanningThis = scanningFaceId == item.faceId
-            val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
-                item.faceId == activeFaceId ||
-                isScanningThis
-            val useBluePill = isActivePerson ||
-                (!hasActiveFocus && (item.isNamed || orderedLocalizedFaces.size == 1))
-            val estPillWidthPx = with(density) {
-                (item.displayName.length.coerceIn(5, 16) * 8.2f + 46f).dp.toPx()
-            }
-            val anchor = FaceOverlayGeometry.computeNamePillAnchor(
-                faceRect = anchorRect,
-                pillWidthPx = estPillWidthPx,
-                pillHeightPx = estPillHeightPx,
+            val pillAnchorsById = FaceOverlayGeometry.layoutNamePillAnchors(
+                requests = pillVisualSpecs.map { it.third },
                 viewportWidth = viewportWidthPx,
                 viewportHeight = viewportHeightPx,
                 gapPx = gapPx,
                 topSafePx = topSafePx,
-                bottomSafePx = bottomSafePx
+                bottomSafePx = bottomSafePx,
+                pillSpacingPx = with(density) { 6.dp.toPx() }
             )
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = when {
-                    isActivePerson -> activePersonBlue.copy(alpha = 0.94f)
-                    useBluePill -> activePersonBlue.copy(alpha = 0.88f)
-                    hasActiveFocus -> Color(0xCC242830)
-                    else -> Color(0xD916181D)
-                },
-                modifier = Modifier
-                    .offset { IntOffset(anchor.x.roundToInt(), anchor.y.roundToInt()) }
-                    .widthIn(max = 168.dp)
-                    .border(
-                        width = if (useBluePill) 1.1.dp else 0.8.dp,
-                        color = when {
-                            useBluePill -> Color.White.copy(alpha = 0.62f)
-                            hasActiveFocus -> inactiveFaceGray.copy(alpha = 0.45f)
-                            else -> Color.White.copy(alpha = 0.34f)
-                        },
-                        shape = RoundedCornerShape(50)
-                    )
-                    .clip(RoundedCornerShape(50))
-                    .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
-                        onTapExistingFace(item)
-                    }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    if (isScanningThis) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(13.dp),
-                            strokeWidth = 1.8.dp,
-                            color = Color.White
-                        )
-                    } else if (item.isPet) {
-                        Icon(
-                            imageVector = Icons.Rounded.Pets,
-                            contentDescription = null,
-                            tint = when {
-                                useBluePill -> Color.White
-                                hasActiveFocus -> inactiveFaceGray
-                                else -> Color.White.copy(alpha = 0.88f)
+            for ((item, flags, req) in pillVisualSpecs) {
+                val (isScanningThis, isActivePerson) = flags
+                val useBluePill = isActivePerson ||
+                    (!hasActiveFocus && (item.isNamed || orderedLocalizedFaces.size == 1))
+                val anchor = pillAnchorsById[item.faceId] ?: FaceOverlayGeometry.computeNamePillAnchor(
+                    faceRect = req.faceRect,
+                    pillWidthPx = req.pillWidthPx,
+                    pillHeightPx = estPillHeightPx,
+                    viewportWidth = viewportWidthPx,
+                    viewportHeight = viewportHeightPx,
+                    gapPx = gapPx,
+                    topSafePx = topSafePx,
+                    bottomSafePx = bottomSafePx
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = when {
+                        isActivePerson -> activePersonBlue.copy(alpha = 0.94f)
+                        useBluePill -> activePersonBlue.copy(alpha = 0.88f)
+                        hasActiveFocus -> Color(0xCC242830)
+                        else -> Color(0xD916181D)
+                    },
+                    modifier = Modifier
+                        .offset { IntOffset(anchor.x.roundToInt(), anchor.y.roundToInt()) }
+                        .widthIn(max = 168.dp)
+                        .border(
+                            width = if (useBluePill) 1.1.dp else 0.8.dp,
+                            color = when {
+                                useBluePill -> Color.White.copy(alpha = 0.62f)
+                                hasActiveFocus -> inactiveFaceGray.copy(alpha = 0.45f)
+                                else -> Color.White.copy(alpha = 0.34f)
                             },
-                            modifier = Modifier.size(14.dp)
+                            shape = RoundedCornerShape(50)
                         )
-                    } else if (!item.cropPath.isNullOrBlank()) {
-                        AsyncImage(
-                            model = File(item.cropPath),
-                            imageLoader = imageLoader,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clip(CircleShape)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Person,
-                            contentDescription = null,
-                            tint = if (isActivePerson) Color.White else inactiveFaceGray,
-                            modifier = Modifier.size(14.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                            onTapExistingFace(item)
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (isScanningThis) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                strokeWidth = 1.8.dp,
+                                color = Color.White
+                            )
+                        } else if (item.isPet && !item.cropPath.isNullOrBlank()) {
+                            AsyncImage(
+                                model = File(item.cropPath),
+                                imageLoader = imageLoader,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .border(0.9.dp, petAccent.copy(alpha = 0.85f), CircleShape)
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.Pets,
+                                contentDescription = null,
+                                tint = if (useBluePill) Color.White.copy(alpha = 0.92f) else petAccent,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        } else if (item.isPet) {
+                            Icon(
+                                imageVector = Icons.Rounded.Pets,
+                                contentDescription = null,
+                                tint = when {
+                                    useBluePill -> Color.White
+                                    hasActiveFocus -> inactiveFaceGray
+                                    else -> Color.White.copy(alpha = 0.88f)
+                                },
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else if (!item.cropPath.isNullOrBlank()) {
+                            AsyncImage(
+                                model = File(item.cropPath),
+                                imageLoader = imageLoader,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Person,
+                                contentDescription = null,
+                                tint = if (isActivePerson) Color.White else inactiveFaceGray,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Text(
+                            text = if (isScanningThis) "Scanning…" else item.displayName,
+                            color = when {
+                                isActivePerson -> Color.White
+                                hasActiveFocus -> Color(0xFFD5DAE2)
+                                item.isNamed -> Color.White
+                                else -> Color.White.copy(alpha = 0.86f)
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = when {
+                                isActivePerson -> FontWeight.Bold
+                                item.isNamed && !hasActiveFocus -> FontWeight.SemiBold
+                                else -> FontWeight.Medium
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Text(
-                        text = if (isScanningThis) "Scanning…" else item.displayName,
-                        color = when {
-                            isActivePerson -> Color.White
-                            hasActiveFocus -> Color(0xFFD5DAE2)
-                            item.isNamed -> Color.White
-                            else -> Color.White.copy(alpha = 0.86f)
-                        },
-                        fontSize = 12.sp,
-                        fontWeight = when {
-                            isActivePerson -> FontWeight.Bold
-                            item.isNamed && !hasActiveFocus -> FontWeight.SemiBold
-                            else -> FontWeight.Medium
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
             }
         }
@@ -1050,12 +1241,14 @@ internal fun ViewerFaceHighlightOverlay(
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 10.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .widthIn(min = 0.dp),
                 contentAlignment = Alignment.CenterStart
             ) {
                 Surface(
@@ -1064,9 +1257,9 @@ internal fun ViewerFaceHighlightOverlay(
                     modifier = Modifier.border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         if (isRescanningPhoto || scanningTapNorm != null || scanningFaceId != null) {
                             CircularProgressIndicator(
@@ -1108,7 +1301,7 @@ internal fun ViewerFaceHighlightOverlay(
 
             if (!isBoxEditorActive) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (hasMotionPhoto) {
@@ -1175,7 +1368,7 @@ internal fun ViewerFaceHighlightOverlay(
                             }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
@@ -1188,10 +1381,11 @@ internal fun ViewerFaceHighlightOverlay(
                             Text(
                                 text = "Add",
                                 color = Color.White,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Clip
                             )
                         }
                     }
@@ -1207,9 +1401,9 @@ internal fun ViewerFaceHighlightOverlay(
                             }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Refresh,
@@ -1220,10 +1414,11 @@ internal fun ViewerFaceHighlightOverlay(
                             Text(
                                 text = "Rescan",
                                 color = Color.White,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Clip
                             )
                         }
                     }
@@ -1238,11 +1433,12 @@ internal fun ViewerFaceHighlightOverlay(
                         Text(
                             text = "Done",
                             color = Color(0xFF111317),
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            overflow = TextOverflow.Clip,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
                         )
                     }
                 }

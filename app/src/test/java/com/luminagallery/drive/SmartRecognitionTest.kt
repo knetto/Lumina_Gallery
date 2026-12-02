@@ -3748,4 +3748,153 @@ class SmartRecognitionTest {
             )
         )
     }
+
+    @Test
+    fun v5FaceAndPetBackfillUpgrade_selectsOldGroupAndPetPhotosWhileSkippingDocumentsAndFreshItems() {
+        val now = 2_000L
+        val oldTime = 1_000L
+        val freshTime = 2_500L
+
+        val emptyExif = ExifMetadata(null, null, null, null, null, null, null, "")
+        fun photo(id: String) = MediaItem(
+            id = id,
+            parentId = "local_bucket_cam",
+            name = "$id.jpg",
+            mimeType = "image/jpeg",
+            mediaType = MediaType.PHOTO,
+            sizeBytes = 1024L,
+            createdTimeEpochMs = 500L,
+            monthYearLabel = "Dec 2026",
+            fullDateLabel = "Dec 2, 2026",
+            thumbnailLink = null,
+            width = 1000,
+            height = 1000,
+            rotation = 0,
+            durationMillis = null,
+            exif = emptyExif,
+            isLocal = true,
+            localContentUri = "content://media/$id"
+        )
+
+        val groupPhoto = photo("group_old")
+        val petPhoto = photo("pet_old")
+        val docPhoto = photo("receipt_old")
+        val freshPhoto = photo("fresh_pet")
+
+        val entries = listOf(
+            PhotoSmartIndexEntity("group_old", 500L, faceCount = 2, labelsCsv = "Person,Smile", labelSearchTokens = "person smile", isDriveItem = false, indexedAtEpochMs = oldTime),
+            PhotoSmartIndexEntity("pet_old", 500L, faceCount = 0, labelsCsv = "Dog,Animal", labelSearchTokens = "dog animal", isDriveItem = false, indexedAtEpochMs = oldTime),
+            PhotoSmartIndexEntity("receipt_old", 500L, faceCount = 0, labelsCsv = "Document,Receipt,Text", labelSearchTokens = "document receipt text", isDriveItem = false, indexedAtEpochMs = oldTime),
+            PhotoSmartIndexEntity("fresh_pet", 500L, faceCount = 1, labelsCsv = "Dog,Person", labelSearchTokens = "dog person", isDriveItem = false, indexedAtEpochMs = freshTime)
+        )
+
+        val plan = SmartRecognitionManager.planFaceDetectionUpgrade(
+            eligible = listOf(groupPhoto, petPhoto, docPhoto, freshPhoto),
+            entries = entries,
+            previousCutoff = 0L,
+            cutoff = 0L,
+            familyCutoff = 0L,
+            failedDecodeCutoff = 0L,
+            burst = null,
+            petAndVetoCutoff = now
+        )
+
+        val recheckIds = plan.photosToRecheck.map { it.first.id }.toSet()
+        assertTrue("Old group photo must re-check in v5 upgrade", "group_old" in recheckIds)
+        assertTrue("Old pet photo must re-check in v5 upgrade", "pet_old" in recheckIds)
+        assertFalse("Pure document/receipt must be skipped by v5 upgrade", "receipt_old" in recheckIds)
+        assertFalse("Freshly indexed photo must be up-to-date", "fresh_pet" in recheckIds)
+        assertEquals(2, plan.upToDateCount)
+    }
+
+    @Test
+    fun contourBinaryCodec_roundTripsPreciselyAndRejectsCorruptPayloads() {
+        val original = List(64) { i ->
+            val a = (2.0 * Math.PI * i) / 64.0
+            FaceClusteringEngine.Point2D(
+                x = (0.5f + 0.32f * kotlin.math.cos(a).toFloat()).coerceIn(0f, 1f),
+                y = (0.5f + 0.28f * kotlin.math.sin(a).toFloat()).coerceIn(0f, 1f)
+            )
+        }
+        val bytes = SmartRecognitionManager.encodeContourBinary(original)
+        assertNotNull(bytes)
+        assertEquals(6 + 64 * 4, bytes!!.size)
+        val decoded = SmartRecognitionManager.decodeContourBinary(bytes)
+        assertEquals(original.size, decoded.size)
+        for (i in original.indices) {
+            assertEquals(original[i].x, decoded[i].x, 0.0001f)
+            assertEquals(original[i].y, decoded[i].y, 0.0001f)
+        }
+        assertTrue(SmartRecognitionManager.decodeContourBinary(byteArrayOf(1, 2, 3, 4)).isEmpty())
+        assertNull(SmartRecognitionManager.encodeContourBinary(original.take(4)))
+    }
+
+    @Test
+    fun companionContextMergeSuggestion_catchesBorderlineSunglassesOrNeonDuplicatesSafely() {
+        // Two adult clusters of the same friend (normal lighting vs neon/sunglasses -> sim ~0.46)
+        // sharing 2 common companions across non-overlapping photos -> suggested with COMPANION_CONTEXT!
+        val vNormal = FaceClusteringEngine.l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))
+        val vNeon = FaceClusteringEngine.l2Normalize(floatArrayOf(0.46f, 0.888f, 0f, 0f))
+        val named = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_corne",
+            centroid = vNormal,
+            sampleCount = 8,
+            isNamed = true,
+            photoIds = setOf("ph1", "ph2"),
+            companionAdultCounts = mapOf("p_mom" to 3, "p_dad" to 2)
+        )
+        val neonDup = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_unnamed_neon",
+            centroid = vNeon,
+            sampleCount = 2,
+            isNamed = false,
+            photoIds = setOf("ph3"),
+            companionAdultCounts = mapOf("p_mom" to 1, "p_dad" to 1)
+        )
+        val suggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(named, neonDup))
+        assertEquals(1, suggestions.size)
+        assertEquals(FaceClusteringEngine.MergeSuggestionReason.COMPANION_CONTEXT, suggestions[0].reason)
+
+        // Two clusters appearing in the EXACT same photo must NEVER be suggested as the same person
+        val coOccurring = neonDup.copy(personId = "p_same_photo", photoIds = setOf("ph1"))
+        assertTrue(FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(named, coOccurring)).isEmpty())
+    }
+
+    @Test
+    fun fallbackSubjectContour_excludesHumanFaceRectanglesAndHugsNonCocoPetCleanly() {
+        // 64×64 synthetic image: dark gray background (40,40,40), bright brown rabbit in center-right
+        // (x=28..52, y=22..48), and an overlapping human face in top-left (x=10..34, y=10..30) that
+        // MUST be excluded from the non-COCO pet contour!
+        val w = 64
+        val h = 64
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val color = when {
+                    x in 10 until 34 && y in 10 until 30 -> (0xFF shl 24) or (225 shl 16) or (185 shl 8) or 160 // human skin
+                    x in 30 until 52 && y in 24 until 48 -> (0xFF shl 24) or (190 shl 16) or (145 shl 8) or 95 // pet fur
+                    else -> (0xFF shl 24) or (42 shl 16) or (46 shl 8) or 44 // dark background
+                }
+                pixels[y * w + x] = color
+            }
+        }
+        val humanFaceRect = intArrayOf(10, 10, 34, 30)
+        val pts = FaceClusteringEngine.extractFallbackSubjectContour(
+            pixels = pixels,
+            width = w,
+            height = h,
+            innerLeft = 18,
+            innerTop = 16,
+            innerRight = 54,
+            innerBottom = 50,
+            targetVertexCount = 48,
+            excludedRects = listOf(humanFaceRect)
+        )
+        assertTrue("Expected valid non-COCO pet contour, got ${pts.size} pts", pts.size >= 12)
+        // Verify contour centroid sits cleanly inside the pet region (x >= 30), NOT pulled into the excluded human face!
+        val avgX = pts.map { it.x }.average().toFloat()
+        val avgY = pts.map { it.y }.average().toFloat()
+        assertTrue("Pet contour centroid x=$avgX should stay in pet body (>= 33)", avgX >= 33f)
+        assertTrue("Pet contour centroid y=$avgY should stay in pet body (>= 28)", avgY >= 28f)
+    }
 }

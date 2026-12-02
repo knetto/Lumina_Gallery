@@ -227,11 +227,7 @@ class HomeViewModel(
                 extrasRepository.excludedAlbumIdsFlow
             ) { localPics, drivePics, locations, favStoryIds, excludedIds ->
                 val blockedIds = repository.expandBlockedFolderIds(excludedIds)
-                val allVisible = if (blockedIds.isEmpty()) {
-                    localPics + drivePics
-                } else {
-                    (localPics + drivePics).filterNot { it.parentId in blockedIds }
-                }
+                val allVisibleSorted = GalleryRepository.mergeSortedMediaDesc(localPics, drivePics, blockedIds)
                 val visibleLocationGroups = if (blockedIds.isEmpty()) {
                     locations
                 } else {
@@ -241,7 +237,7 @@ class HomeViewModel(
                     }
                 }
                 extrasRepository.generateStories(
-                    allMedia = allVisible.sortedByDescending { it.createdTimeEpochMs },
+                    allMedia = allVisibleSorted,
                     locations = visibleLocationGroups,
                     favoriteStoryIds = favStoryIds
                 )

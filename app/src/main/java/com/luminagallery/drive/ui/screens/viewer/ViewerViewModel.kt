@@ -96,11 +96,11 @@ class ViewerViewModel(
 
     private val mediaSourceFlow = when {
         launchContext.personIds.isNotEmpty() && !launchContext.isSearchMode -> combine(
-            localMediaRepository.observeAllLocalMedia(),
-            repository.searchMedia("", null, null, null),
+            localMediaRepository.observeLocalMediaById(),
+            repository.observeDriveMediaById(),
             smartRecognitionManager.allActiveLightFacesFlow,
             excludedAlbumIdsFlow
-        ) { local, drive, allFaces, excluded ->
+        ) { localById, driveById, allFaces, excluded ->
             val targetSet = launchContext.personIds.toSet()
             val photosByPerson = HashMap<String, MutableSet<String>>(targetSet.size)
             for (face in allFaces) {
@@ -118,9 +118,10 @@ class ViewerViewModel(
                 }
                 acc.orEmpty()
             }
-            (local + drive)
-                .filter { it.id in intersected && it.parentId !in excluded }
-                .sortedByDescending { it.createdTimeEpochMs }
+            intersected.mapNotNull { id ->
+                val item = localById[id] ?: driveById[id]
+                if (item != null && item.parentId !in excluded) item else null
+            }.sortedByDescending { it.createdTimeEpochMs }
         }.flowOn(Dispatchers.Default)
 
         !launchContext.locationKey.isNullOrBlank() -> combine(
@@ -221,8 +222,8 @@ class ViewerViewModel(
                 } else {
                     null
                 }
-                (localItems + driveItems).filter { item ->
-                    if (item.parentId in enrich.excludedIds) return@filter false
+                val mergedVisible = GalleryRepository.mergeSortedMediaDesc(localItems, driveItems, enrich.excludedIds)
+                mergedVisible.filter { item ->
                     if (selectedPersonPhotoIds != null && item.id !in selectedPersonPhotoIds) return@filter false
                     if (launchContext.mediaTypeFilter != null && item.mediaType != launchContext.mediaTypeFilter) {
                         return@filter false
@@ -264,7 +265,7 @@ class ViewerViewModel(
                             (token == "raw" && item.isRaw) ||
                             (token == "drive" && !item.isLocal)
                     }
-                }.sortedByDescending { it.createdTimeEpochMs }
+                }
             }.flowOn(Dispatchers.Default)
         }
 

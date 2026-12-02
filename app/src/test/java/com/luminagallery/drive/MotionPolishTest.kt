@@ -438,6 +438,39 @@ class MotionPolishTest {
         )
         assertTrue("Pill must not clip past right edge: x=${pillAnchor.x}", pillAnchor.x + 240f <= 1000f - 16f + 0.5f)
         assertTrue("Pill must flip above near-bottom face: y=${pillAnchor.y}", pillAnchor.y < bottomRightFace.top)
+
+        // Collision-free group-photo pill layout (3 side-by-side boys like brick arch photo):
+        // all 3 pills stay inside safe bounds and have ZERO pill-on-pill overlap!
+        val threeTightBoys = listOf(
+            FaceOverlayGeometry.PillLayoutRequest("b1", Rect(430f, 650f, 515f, 750f), 190f, 56f, priority = 2),
+            FaceOverlayGeometry.PillLayoutRequest("b2", Rect(545f, 675f, 625f, 770f), 190f, 56f, priority = 1),
+            FaceOverlayGeometry.PillLayoutRequest("b3", Rect(615f, 660f, 695f, 755f), 190f, 56f, priority = 0)
+        )
+        val anchors = FaceOverlayGeometry.layoutNamePillAnchors(
+            requests = threeTightBoys,
+            viewportWidth = 1000f,
+            viewportHeight = 1600f,
+            gapPx = 12f,
+            topSafePx = 120f,
+            bottomSafePx = 140f,
+            sideMarginPx = 16f,
+            pillSpacingPx = 8f
+        )
+        assertEquals(3, anchors.size)
+        val placedRects = threeTightBoys.map { req ->
+            val a = anchors[req.faceId]!!
+            assertTrue("Pill ${req.faceId} x within bounds", a.x >= 15.5f && a.x + req.pillWidthPx <= 1000f - 15.5f)
+            assertTrue("Pill ${req.faceId} y within safe bounds", a.y >= 119.5f && a.y + req.pillHeightPx <= 1600f - 139.5f)
+            Rect(a.x, a.y, a.x + req.pillWidthPx, a.y + req.pillHeightPx)
+        }
+        for (i in placedRects.indices) {
+            for (j in i + 1 until placedRects.size) {
+                val r1 = placedRects[i]
+                val r2 = placedRects[j]
+                val overlaps = r1.left < r2.right && r1.right > r2.left && r1.top < r2.bottom && r1.bottom > r2.top
+                assertFalse("Group pills $i ($r1) and $j ($r2) must not overlap", overlaps)
+            }
+        }
     }
 
     @Test

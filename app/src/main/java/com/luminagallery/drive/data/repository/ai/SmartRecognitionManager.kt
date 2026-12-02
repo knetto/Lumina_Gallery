@@ -280,11 +280,16 @@ class SmartRecognitionManager(
         FaceDetection.getClient(options)
     }
 
-    /** Bundled 100% offline CPU DeepLab-v3 semantic segmenter (separates animals from humans & background). */
+    /** Bundled 100% offline CPU YOLOv8n-seg instance segmenter (separates animals from humans & background). */
     private val semanticSegmentationEngine = SemanticSegmentationEngine(context)
 
-    /** In-memory cache of normalized `[0..1]` face & animal silhouette contours for instant re-opening. */
-    private val faceContourCache = LruCache<String, List<FaceClusteringEngine.Point2D>>(128)
+    /** Fast L1 in-memory cache of normalized `[0..1]` face & animal silhouette contours for instant re-opening. */
+    private val faceContourCache = LruCache<String, List<FaceClusteringEngine.Point2D>>(160)
+
+    /** Persistent L2 on-disk cache of quantized contours (`~260 B/face`, bounded to ~600 files). */
+    private val faceContourCacheDir: File by lazy {
+        File(context.noBackupFilesDir, "face_contours_v4").apply { mkdirs() }
+    }
 
     private val imageLabeler by lazy {
         val options = ImageLabelerOptions.Builder()
@@ -632,6 +637,7 @@ class SmartRecognitionManager(
                 smartDao.clearAllSmartIndex()
             }
             faceEngine.clearAllCropFiles()
+            clearAllContourCacheFiles()
             _rejectedMergePairs.value = emptySet()
             metaPrefs.edit()
                 .remove(KEY_REJECTED_MERGE_PAIRS)
@@ -4218,6 +4224,7 @@ class SmartRecognitionManager(
         val dirtyClusterIds = LinkedHashSet<String>()
         val pendingFacesBatch = ArrayList<DetectedFaceEntity>(BATCH_WRITE_SIZE * 2)
         val pendingIndexBatch = ArrayList<PhotoSmartIndexEntity>(BATCH_WRITE_SIZE)
+        val supersededBackfillCrops = ArrayList<String>(16)
         val skipYoungChildren = preferencesManager.latestPreferences.skipYoungChildrenInPeople
         val totalEligible = allEligible.size
         var processed = 0
@@ -4231,14 +4238,22 @@ class SmartRecognitionManager(
             val clustersToWrite = dirtyClusterIds.mapNotNull { inMemoryClusters[it]?.entity }
             val facesToWrite = pendingFacesBatch.toList()
             val indexToWrite = pendingIndexBatch.toList()
+            val cropsToPrune = supersededBackfillCrops.toList()
             database.withTransaction {
                 if (clustersToWrite.isNotEmpty()) smartDao.upsertPersons(clustersToWrite)
                 if (facesToWrite.isNotEmpty()) smartDao.upsertFaces(facesToWrite)
                 if (indexToWrite.isNotEmpty()) smartDao.upsertSmartIndex(indexToWrite)
             }
+            if (cropsToPrune.isNotEmpty()) {
+                for (chunk in cropsToPrune.chunked(400)) {
+                    val referenced = smartDao.getReferencedCropPaths(chunk).toHashSet()
+                    chunk.filterNot { it in referenced }.forEach(faceEngine::deleteCropFile)
+                }
+            }
             dirtyClusterIds.clear()
             pendingFacesBatch.clear()
             pendingIndexBatch.clear()
+            supersededBackfillCrops.clear()
         }
 
         val startProgress = SmartIndexProgress(
@@ -4380,10 +4395,80 @@ class SmartRecognitionManager(
                 val recoveredLabels = if (entry.labelsCsv.isBlank() && entry.labelSearchTokens.isBlank()) {
                     mergePhotoLabels(rawMlLabels, wholeProbs, wholeAnimal)
                 } else null
-                if (recoveredLabels != null && existingForPhoto.none { isPetFaceId(it.faceId) }) {
-                    val boxes = existingHumanBoxes + newlyAddedHumans.map {
-                        PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
+                val allHumanBoxes = existingHumanBoxes + newlyAddedHumans.map {
+                    PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
+                }
+                val existingPetFaces = existingForPhoto.filter { !it.isExcludedByUser && isPetFaceId(it.faceId) }
+                // v5 upgrade: tighten any legacy oversized pet boxes (e.g. spanning owner + dog + pavement)
+                // in place with YOLOv8n-seg while preserving faceId, names, and anchors!
+                for (petFace in existingPetFaces) {
+                    val tag = petFace.faceId.removePrefix("${petFace.itemId}_")
+                    if (tag.startsWith("manual_")) continue
+                    val oldBox = PersonMemoryEngine.FaceBox(
+                        petFace.bboxLeft,
+                        petFace.bboxTop,
+                        petFace.bboxRight,
+                        petFace.bboxBottom
+                    )
+                    if (!oldBox.isValidBox || oldBox.isLegacyWholePhotoPlaceholder) continue
+                    val tightBox = semanticSegmentationEngine
+                        .extractAnimalSilhouetteForPhoto(bitmap, oldBox, allHumanBoxes)
+                        ?.tightBox
+                        ?: continue
+                    if (!shouldTightenPreservedPetBox(oldBox, tightBox, allHumanBoxes)) continue
+
+                    val imgW = bitmap.width
+                    val imgH = bitmap.height
+                    val avatarSize = FaceEmbeddingEngine.AVATAR_SIZE_PX
+                    val bw = ((tightBox.right - tightBox.left) * imgW).coerceAtLeast(32f)
+                    val bh = ((tightBox.bottom - tightBox.top) * imgH).coerceAtLeast(32f)
+                    val cx = tightBox.centerX * imgW
+                    val cy = tightBox.centerY * imgH
+                    val cropSide = maxOf(bw, bh).coerceIn(48f, minOf(imgW, imgH).toFloat()).toInt().coerceIn(48, minOf(imgW, imgH))
+                    val cropLeft = (cx - cropSide * 0.5f).toInt().coerceIn(0, (imgW - cropSide).coerceAtLeast(0))
+                    val cropTop = (cy - cropSide * 0.5f).toInt().coerceIn(0, (imgH - cropSide).coerceAtLeast(0))
+                    val refreshedCropPath = runCatching {
+                        val sq = Bitmap.createBitmap(bitmap, cropLeft, cropTop, cropSide, cropSide)
+                        val scaled = try {
+                            if (sq.width == avatarSize && sq.height == avatarSize) sq
+                            else Bitmap.createScaledBitmap(sq, avatarSize, avatarSize, true).also {
+                                if (it !== sq) sq.recycle()
+                            }
+                        } catch (t: Throwable) {
+                            sq.recycle()
+                            throw t
+                        }
+                        try {
+                            faceEngine.saveAvatarBitmap(scaled, "${petFace.faceId}_v5tight")
+                        } finally {
+                            scaled.recycle()
+                        }
+                    }.getOrNull()
+                    if (refreshedCropPath != null) {
+                        petFace.cropPath?.takeIf { it != refreshedCropPath }?.let(supersededBackfillCrops::add)
                     }
+                    pendingFacesBatch.add(
+                        petFace.copy(
+                            bboxLeft = tightBox.left,
+                            bboxTop = tightBox.top,
+                            bboxRight = tightBox.right,
+                            bboxBottom = tightBox.bottom,
+                            cropPath = refreshedCropPath ?: petFace.cropPath
+                        )
+                    )
+                    val pid = petFace.personId
+                    if (pid != null && refreshedCropPath != null) {
+                        val clusterState = inMemoryClusters[pid]
+                        if (clusterState != null && clusterState.entity.coverCropPath == petFace.cropPath) {
+                            clusterState.entity = clusterState.entity.copy(coverCropPath = refreshedCropPath)
+                            dirtyClusterIds.add(pid)
+                        }
+                    }
+                }
+                val hasPetSignalForBackfill = recoveredLabels != null ||
+                    (wholeAnimal != null && wholeAnimal.animalMass >= 0.07f) ||
+                    rawMlLabels.any { (lbl, conf) -> conf >= 0.42f && lbl.trim().lowercase(Locale.US) in PET_UPGRADE_SCENE_LABELS }
+                if (hasPetSignalForBackfill && existingForPhoto.none { isPetFaceId(it.faceId) }) {
                     val owners = existingAssignedPersonIds.filterTo(HashSet()) { pid ->
                         val state = inMemoryClusters[pid]
                         state != null && !state.entity.isPet && !state.resolvedAgeBand().isYouth
@@ -4392,7 +4477,7 @@ class SmartRecognitionManager(
                         bitmap = bitmap, item = item, wholeProbs = wholeProbs, wholeAnimal = wholeAnimal,
                         rawMlLabels = rawMlLabels, now = now, clusters = inMemoryClusters,
                         dirtyClusterIds = dirtyClusterIds, savedMemoryLookup = savedMemoryLookup,
-                        humanFaceBoxes = boxes, coOccurringAdultIds = owners, photoCity = cityByItemId[item.id],
+                        humanFaceBoxes = allHumanBoxes, coOccurringAdultIds = owners, photoCity = cityByItemId[item.id],
                         frameSuffix = "_bf$CURRENT_FACE_DETECTION_BACKFILL_VERSION"
                     )
                     pendingFacesBatch.addAll(pets)
@@ -5969,13 +6054,98 @@ class SmartRecognitionManager(
     }
 
     /**
+     * Synchronous L1 memory lookup for instant frame-0 masks when opening the Viewer overlay.
+     */
+    fun getCachedFaceContoursSync(
+        itemId: String,
+        faceBoxesById: Map<String, PersonMemoryEngine.FaceBox>,
+        petFaceIds: Set<String> = emptySet()
+    ): Map<String, List<FaceClusteringEngine.Point2D>> {
+        if (faceBoxesById.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, List<FaceClusteringEngine.Point2D>>(faceBoxesById.size)
+        for ((faceId, box) in faceBoxesById) {
+            if (!box.isValidBox) continue
+            val isPet = faceId in petFaceIds || isPetFaceId(faceId)
+            val cached = faceContourCache.get(contourCacheKey(itemId, faceId, box, isPet))
+            if (cached != null && cached.size >= 12) {
+                out[faceId] = cached
+            }
+        }
+        return out
+    }
+
+    /**
+     * Silently pre-warms exact face & pet contours into L1 memory + L2 disk cache while the user
+     * views an already-indexed photo, so long-pressing renders pixel-tight masks on frame 0!
+     */
+    suspend fun prewarmFaceContoursForPhoto(item: MediaItem) = withContext(Dispatchers.IO) {
+        if (item.isRaw || item.isVideo) return@withContext
+        val faces = smartDao.getFacesForPhotos(listOf(item.id)).filterNot { it.isExcludedByUser }
+        if (faces.isEmpty()) return@withContext
+        val boxes = LinkedHashMap<String, PersonMemoryEngine.FaceBox>(faces.size)
+        val petIds = HashSet<String>()
+        for (f in faces) {
+            val b = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+            if (!b.isValidBox || b.isLegacyWholePhotoPlaceholder) continue
+            boxes[f.faceId] = b
+            if (isPetFaceId(f.faceId)) petIds.add(f.faceId)
+        }
+        if (boxes.isEmpty()) return@withContext
+        extractFaceContoursForOverlay(item = item, faceBoxesById = boxes, petFaceIds = petIds)
+    }
+
+    private fun readContourFromDisk(cacheKey: String): List<FaceClusteringEngine.Point2D>? = runCatching {
+        val file = File(faceContourCacheDir, contourDiskFileName(cacheKey))
+        if (!file.isFile) return@runCatching null
+        val decoded = decodeContourBinary(file.readBytes())
+        if (decoded.size >= 12) {
+            file.setLastModified(System.currentTimeMillis())
+            decoded
+        } else {
+            file.delete()
+            null
+        }
+    }.getOrNull()
+
+    private fun writeContourToDisk(cacheKey: String, points: List<FaceClusteringEngine.Point2D>) {
+        if (points.size < 12) return
+        runCatching {
+            val encoded = encodeContourBinary(points) ?: return@runCatching
+            val dir = faceContourCacheDir
+            val file = File(dir, contourDiskFileName(cacheKey))
+            val tmp = File(dir, "${file.name}.tmp")
+            tmp.writeBytes(encoded)
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(encoded)
+                tmp.delete()
+            }
+            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".fc") }
+            if (files != null && files.size > MAX_CONTOUR_DISK_FILES) {
+                files.sortBy { it.lastModified() }
+                val toRemove = files.size - CONTOUR_DISK_TRIM_TARGET
+                for (i in 0 until toRemove) {
+                    files[i].delete()
+                }
+            }
+        }
+    }
+
+    private fun clearAllContourCacheFiles() {
+        faceContourCache.evictAll()
+        runCatching {
+            faceContourCacheDir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    /**
      * High-accuracy on-demand silhouette extraction for Viewer, People, and Person Detail overlays:
      *  - **Humans:** multi-pass ML Kit `PERFORMANCE_MODE_ACCURATE` `FaceContour.FACE` + eyebrows
-     *    (padded ROI -> tight ROI -> shadow-lift -> ±24°/±42° tilt rescue) followed by isotropic
+     *    (padded ROI -> tight ROI -> shadow-lift -> ±24°/±52° tilt rescue) followed by isotropic
      *    full-forehead anatomical reconstruction so the mask wraps chin, cheeks, jaw, AND full forehead!
-     *  - **Animals / Pets:** ML Kit Subject Segmentation (individual subject mask -> foreground mask)
-     *    traced into a smooth animal-hugging outline (ears, head, snout, body, wings), with a 100%
-     *    offline pure-Kotlin background-ring silhouette fallback when the Play Services model isn't ready.
+     *  - **Animals / Pets:** bundled offline CPU `YOLOv8n-seg` two-stage instance segmentation
+     *    (subtracting touching people & human faces), with a human-excluding edge-aware fallback for
+     *    rarer non-COCO pets (rabbits, hamsters, guinea pigs, reptiles).
+     *  - Backed by both an L1 in-memory `LruCache` and a compact persistent L2 binary disk cache!
      */
     suspend fun extractFaceContoursForOverlay(
         item: MediaItem,
@@ -5984,17 +6154,21 @@ class SmartRecognitionManager(
     ): Map<String, List<FaceClusteringEngine.Point2D>> = withContext(Dispatchers.IO) {
         if (item.isRaw || item.isVideo || faceBoxesById.isEmpty()) return@withContext emptyMap()
 
-        fun cacheKey(faceId: String, box: PersonMemoryEngine.FaceBox, isPet: Boolean): String =
-            "v3|${if (isPet) "P" else "H"}|${item.id}|$faceId|${(box.left * 100f).toInt()}_${(box.top * 100f).toInt()}_${(box.right * 100f).toInt()}_${(box.bottom * 100f).toInt()}"
-
         val result = LinkedHashMap<String, List<FaceClusteringEngine.Point2D>>(faceBoxesById.size)
         val missing = ArrayList<Triple<String, PersonMemoryEngine.FaceBox, Boolean>>(faceBoxesById.size)
         for ((faceId, box) in faceBoxesById) {
             if (!box.isValidBox) continue
             val isPet = faceId in petFaceIds || isPetFaceId(faceId)
-            val cached = faceContourCache.get(cacheKey(faceId, box, isPet))
-            if (cached != null && cached.size >= 12) {
-                result[faceId] = cached
+            val key = contourCacheKey(item.id, faceId, box, isPet)
+            val memCached = faceContourCache.get(key)
+            if (memCached != null && memCached.size >= 12) {
+                result[faceId] = memCached
+                continue
+            }
+            val diskCached = readContourFromDisk(key)
+            if (diskCached != null && diskCached.size >= 12) {
+                faceContourCache.put(key, diskCached)
+                result[faceId] = diskCached
             } else {
                 missing.add(Triple(faceId, box, isPet))
             }
@@ -6236,6 +6410,13 @@ class SmartRecognitionManager(
                         val it = (((targetBox.top * imgHf - t) / rawH.toFloat()) * fbH).toInt().coerceIn(2, fbH - 6)
                         val ir = (((targetBox.right * imgWf - l) / rawW.toFloat()) * fbW).toInt().coerceIn(il + 4, fbW - 2)
                         val ib = (((targetBox.bottom * imgHf - t) / rawH.toFloat()) * fbH).toInt().coerceIn(it + 4, fbH - 2)
+                        val excludedHumanRects = humanFaceBoxesInPhoto.mapNotNull { hf ->
+                            val el = (((hf.left * imgWf - l) / rawW.toFloat()) * fbW).toInt().coerceIn(0, fbW)
+                            val et = (((hf.top * imgHf - t) / rawH.toFloat()) * fbH).toInt().coerceIn(0, fbH)
+                            val er = (((hf.right * imgWf - l) / rawW.toFloat()) * fbW).toInt().coerceIn(0, fbW)
+                            val eb = (((hf.bottom * imgHf - t) / rawH.toFloat()) * fbH).toInt().coerceIn(0, fbH)
+                            if (er > el + 1 && eb > et + 1) intArrayOf(el, et, er, eb) else null
+                        }
                         val fallbackPts = FaceClusteringEngine.extractFallbackSubjectContour(
                             pixels = px,
                             width = fbW,
@@ -6244,7 +6425,8 @@ class SmartRecognitionManager(
                             innerTop = it,
                             innerRight = ir,
                             innerBottom = ib,
-                            targetVertexCount = 48
+                            targetVertexCount = 48,
+                            excludedRects = excludedHumanRects
                         )
                         if (fallbackPts.size < 12) return null
                         val scaleX = rawW.toFloat() / fbW.toFloat()
@@ -6285,7 +6467,9 @@ class SmartRecognitionManager(
                         }
                 }
                 if (contour != null && contour.size >= 12) {
-                    faceContourCache.put(cacheKey(faceId, box, isPet), contour)
+                    val key = contourCacheKey(item.id, faceId, box, isPet)
+                    faceContourCache.put(key, contour)
+                    writeContourToDisk(key, contour)
                     result[faceId] = contour
                 }
             }
@@ -8396,7 +8580,18 @@ class SmartRecognitionManager(
         val previousCutoff = if (version >= 1) 0L else metaPrefs.getLong(KEY_V1_FACE_BACKFILL_CUTOFF_MS, Long.MAX_VALUE)
         val familyCutoff = if (version >= 2) 0L else metaPrefs.getLong(KEY_V2_FACE_BACKFILL_CUTOFF_MS, cutoff)
         val failedDecodeCutoff = if (version >= 3) 0L else metaPrefs.getLong(KEY_V3_FACE_BACKFILL_CUTOFF_MS, cutoff)
-        return planFaceDetectionUpgrade(eligible, entries, previousCutoff, cutoff, familyCutoff, failedDecodeCutoff, burst)
+        val childBurstCutoff = if (version >= 4) 0L else metaPrefs.getLong(KEY_V4_FACE_BACKFILL_CUTOFF_MS, cutoff)
+        val petAndVetoCutoff = if (version >= 5) 0L else cutoff
+        return planFaceDetectionUpgrade(
+            eligible = eligible,
+            entries = entries,
+            previousCutoff = previousCutoff,
+            cutoff = childBurstCutoff,
+            familyCutoff = familyCutoff,
+            failedDecodeCutoff = failedDecodeCutoff,
+            burst = burst,
+            petAndVetoCutoff = petAndVetoCutoff
+        )
     }
 
     private data class SavedMemoryLookup(
@@ -8596,7 +8791,8 @@ class SmartRecognitionManager(
         private const val KEY_V1_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_ms"
         private const val KEY_V2_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v2_ms"
         private const val KEY_V3_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v3_ms"
-        private const val KEY_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v4_ms"
+        private const val KEY_V4_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v4_ms"
+        private const val KEY_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v5_ms"
         private const val KEY_REJECTED_MERGE_PAIRS = "rejected_merge_pairs"
         private const val KEY_PRESERVED_PROFILES = "preserved_person_profiles_json"
         private const val CURRENT_AI_INDEX_VERSION = 5
@@ -8604,9 +8800,60 @@ class SmartRecognitionManager(
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 2
         private const val CURRENT_INANIMATE_PRUNE_VERSION = 4
-        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 4
+        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 5
+        private const val MAX_CONTOUR_DISK_FILES = 650
+        private const val CONTOUR_DISK_TRIM_TARGET = 520
 
         private fun isPetFaceId(faceId: String): Boolean = faceId.contains("_pet")
+
+        internal fun contourCacheKey(
+            itemId: String,
+            faceId: String,
+            box: PersonMemoryEngine.FaceBox,
+            isPet: Boolean
+        ): String =
+            "v4|${if (isPet) "P" else "H"}|$itemId|$faceId|${(box.left * 100f).toInt()}_${(box.top * 100f).toInt()}_${(box.right * 100f).toInt()}_${(box.bottom * 100f).toInt()}"
+
+        private fun contourDiskFileName(cacheKey: String): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(cacheKey.toByteArray(Charsets.UTF_8))
+            val hex = StringBuilder(24)
+            for (i in 0 until 12) {
+                hex.append(String.format(Locale.US, "%02x", digest[i].toInt() and 0xFF))
+            }
+            return "$hex.fc"
+        }
+
+        /** Compact binary codec (`FC01` + 16-bit normalized coords, ~260 B per 64-pt contour). */
+        internal fun encodeContourBinary(points: List<FaceClusteringEngine.Point2D>): ByteArray? {
+            if (points.size !in 12..512) return null
+            val buf = java.nio.ByteBuffer.allocate(6 + points.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buf.put('F'.code.toByte()).put('C'.code.toByte()).put('0'.code.toByte()).put('1'.code.toByte())
+            buf.putShort(points.size.toShort())
+            for (pt in points) {
+                val qx = (pt.x.coerceIn(0f, 1f) * 65535f).toInt().coerceIn(0, 65535)
+                val qy = (pt.y.coerceIn(0f, 1f) * 65535f).toInt().coerceIn(0, 65535)
+                buf.putShort(qx.toShort())
+                buf.putShort(qy.toShort())
+            }
+            return buf.array()
+        }
+
+        internal fun decodeContourBinary(bytes: ByteArray): List<FaceClusteringEngine.Point2D> {
+            if (bytes.size < 6 + 12 * 4) return emptyList()
+            if (bytes[0] != 'F'.code.toByte() || bytes[1] != 'C'.code.toByte() ||
+                bytes[2] != '0'.code.toByte() || bytes[3] != '1'.code.toByte()
+            ) return emptyList()
+            val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buf.position(4)
+            val count = buf.short.toInt() and 0xFFFF
+            if (count !in 12..512 || bytes.size < 6 + count * 4) return emptyList()
+            val inv = 1f / 65535f
+            return List(count) {
+                val qx = buf.short.toInt() and 0xFFFF
+                val qy = buf.short.toInt() and 0xFFFF
+                FaceClusteringEngine.Point2D(qx * inv, qy * inv)
+            }
+        }
 
         /** High-precision ML Kit portrait cues specific to humans (excludes eye/nose/mouth shared with animals). */
         private val MLKIT_STRONG_HUMAN_PORTRAIT_LABELS: Set<String> = setOf(
@@ -8628,6 +8875,12 @@ class SmartRecognitionManager(
             "person", "human", "smile", "selfie", "portrait", "child", "baby", "toddler", "man", "woman",
             "girl", "boy", "cosplay", "costume", "clothing", "dress", "fashion", "footwear", "standing",
             "event", "stage", "fun", "leisure"
+        )
+        private val PET_UPGRADE_SCENE_LABELS: Set<String> = setOf(
+            "dog", "puppy", "hound", "terrier", "retriever", "shepherd", "cat", "kitten", "pet", "pets",
+            "animal", "animals", "mammal", "carnivore", "canidae", "felidae", "bird", "parrot", "parakeet",
+            "rabbit", "bunny", "hamster", "guinea pig", "horse", "fur", "whiskers", "paw", "snout",
+            "collar", "leash", "companion dog", "working animal"
         )
         private val DOCUMENT_OR_SCREENSHOT_LABELS: Set<String> = setOf(
             "screenshot", "document", "text", "font", "receipt", "paper", "paper product",
@@ -8799,7 +9052,8 @@ class SmartRecognitionManager(
             cutoff: Long,
             familyCutoff: Long = cutoff,
             failedDecodeCutoff: Long = cutoff,
-            burst: ChildPhotoBurst? = null
+            burst: ChildPhotoBurst? = null,
+            petAndVetoCutoff: Long = 0L
         ): FaceUpgradePlan {
             val entriesById = entries.associateBy { it.itemId }
             val pending = ArrayList<Pair<MediaItem, PhotoSmartIndexEntity>>()
@@ -8826,6 +9080,21 @@ class SmartRecognitionManager(
                     if (entry.faceCount > 0 || familyScene || labels.isEmpty() ||
                         (!document && entry.indexedAtEpochMs < previousCutoff)
                     ) {
+                        pending.add(item to entry)
+                        continue
+                    }
+                }
+                // v5 upgrade: automatically recover previously vetoed faces in human/group scenes
+                // and tighten legacy oversized pet boxes across already-scanned photos!
+                if (entry.indexedAtEpochMs < petAndVetoCutoff) {
+                    val labels = entry.labelsCsv.lowercase(Locale.US).split(',').map(String::trim).filter(String::isNotEmpty)
+                    val document = !item.isVideo && labels.any { it in DOCUMENT_OR_SCREENSHOT_LABELS }
+                    val relevantScene = labels.any {
+                        it in WHOLE_PHOTO_HUMAN_OR_GROUP_LABELS ||
+                            it in BABY_SCENE_LABELS ||
+                            it in PET_UPGRADE_SCENE_LABELS
+                    }
+                    if (!document && (entry.faceCount > 0 || relevantScene)) {
                         pending.add(item to entry)
                         continue
                     }

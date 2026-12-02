@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flowOn
@@ -118,6 +119,7 @@ class GalleryRepository(
      */
     private val sharedDriveMediaSnapshot: StateFlow<DriveMediaSnapshot> =
         itemDao.observeAllNonTrashedMedia()
+            .conflate()
             .map { entities ->
                 val mapped = DriveMapper.mapEntitiesToMediaItems(entities)
                 val byParent = HashMap<String, MutableList<MediaItem>>(128)
@@ -186,9 +188,13 @@ class GalleryRepository(
 
     fun getCachedMediaById(): Map<String, MediaItem> = sharedDriveMediaSnapshot.value.byId
 
+    /**
+     * Never blocks local-first combine flows (Favorites, Videos, Recent, Search, People, Stories)
+     * while the initial Drive table snapshot is loading — emits empty immediately and seamlessly
+     * merges Drive items the instant Room finishes mapping!
+     */
     fun observeDriveMediaById(): Flow<Map<String, MediaItem>> =
         sharedDriveMediaSnapshot
-            .filter { it.isLoaded }
             .map { it.byId }
             .distinctUntilChanged()
 
@@ -538,7 +544,6 @@ class GalleryRepository(
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty() && fromEpochMs == null && toEpochMs == null) {
             return sharedDriveMediaSnapshot
-                .filter { it.isLoaded }
                 .map { snap ->
                     when (mediaType) {
                         null -> snap.allMedia

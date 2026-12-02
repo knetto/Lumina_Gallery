@@ -29,8 +29,8 @@ object DriveMapper {
     private val MONTH_YEAR_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("MMM yyyy", Locale.getDefault())
 
-    private val FULL_DATE_FORMATTER: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("MMM d, yyyy · h:mm a", Locale.getDefault())
+    private val DATE_ONLY_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.getDefault())
 
     private const val TYPE_FOLDER = "FOLDER"
 
@@ -117,10 +117,10 @@ object DriveMapper {
         if (entities.isEmpty()) return emptyList()
         val zone = ZoneId.systemDefault()
         val nowEpochMs = System.currentTimeMillis()
-        val monthCache = HashMap<Long, String>(128)
+        val dayLabelCache = HashMap<Long, Pair<String, String>>(128)
         val result = ArrayList<MediaItem>(entities.size)
         for (entity in entities) {
-            result.add(entityToMediaItemFast(entity, zone, nowEpochMs, monthCache))
+            result.add(entityToMediaItemFast(entity, zone, nowEpochMs, dayLabelCache))
         }
         return result
     }
@@ -130,20 +130,25 @@ object DriveMapper {
             entity = entity,
             zone = ZoneId.systemDefault(),
             nowEpochMs = System.currentTimeMillis(),
-            monthCache = null
+            dayLabelCache = null
         )
 
     private fun entityToMediaItemFast(
         entity: DriveItemEntity,
         zone: ZoneId,
         nowEpochMs: Long,
-        monthCache: HashMap<Long, String>?
+        dayLabelCache: HashMap<Long, Pair<String, String>>?
     ): MediaItem {
         val hasRealExifDate = !entity.dateTakenIso.isNullOrBlank() &&
             entity.dateTakenIso != entity.createdTimeIso
-        val rawUploadMs = parseIsoTimestamp(entity.createdTimeIso)
-            ?: entity.modifiedTimeEpochMs.takeIf { it > 0L }
-            ?: entity.createdTimeEpochMs
+        val rawUploadMs = when {
+            hasRealExifDate && entity.createdTimeEpochMs > 0L -> entity.modifiedTimeEpochMs.takeIf { it > 0L }
+                ?: entity.createdTimeEpochMs
+            entity.createdTimeIso == entity.modifiedTimeIso && entity.modifiedTimeEpochMs > 0L -> entity.modifiedTimeEpochMs
+            else -> parseIsoTimestamp(entity.createdTimeIso)
+                ?: entity.modifiedTimeEpochMs.takeIf { it > 0L }
+                ?: entity.createdTimeEpochMs
+        }
         val resolved = MediaDateResolver.resolveEffectiveTimestamp(
             fileName = entity.name,
             mediaStoreDateTakenMs = if (hasRealExifDate) entity.createdTimeEpochMs else 0L,
@@ -155,18 +160,25 @@ object DriveMapper {
         val (monthYear, fullDate) = if (epoch > 0L) {
             val zdt = Instant.ofEpochMilli(epoch).atZone(zone)
             val epochDay = zdt.toLocalDate().toEpochDay()
-            val m = if (monthCache != null) {
-                monthCache.getOrPut(epochDay) { MONTH_YEAR_FORMATTER.format(zdt) }
+            val (m, datePrefix) = if (dayLabelCache != null) {
+                dayLabelCache.getOrPut(epochDay) {
+                    MONTH_YEAR_FORMATTER.format(zdt) to DATE_ONLY_FORMATTER.format(zdt)
+                }
             } else {
-                MONTH_YEAR_FORMATTER.format(zdt)
+                MONTH_YEAR_FORMATTER.format(zdt) to DATE_ONLY_FORMATTER.format(zdt)
             }
-            m to FULL_DATE_FORMATTER.format(zdt)
+            val timeStr = com.luminagallery.drive.data.local.LocalMediaRepository.formatTime12h(zdt.hour, zdt.minute)
+            m to "$datePrefix · $timeStr"
         } else {
             "Unknown Date" to "Unknown Date"
         }
 
-        val resolvedType = runCatching { MediaType.valueOf(entity.mediaType) }
-            .getOrDefault(MediaType.PHOTO)
+        val resolvedType = when (entity.mediaType) {
+            "PHOTO" -> MediaType.PHOTO
+            "VIDEO" -> MediaType.VIDEO
+            "RAW" -> MediaType.RAW
+            else -> MediaType.PHOTO
+        }
 
         return MediaItem(
             id = entity.id,

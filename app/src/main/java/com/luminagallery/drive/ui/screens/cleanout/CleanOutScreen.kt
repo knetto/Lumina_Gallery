@@ -153,22 +153,36 @@ class CleanOutViewModel(
     private val coilCacheManager: CoilCacheManager
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(CleanOutUiState())
+    private val _uiState = MutableStateFlow(buildInstantInitialState())
     val uiState: StateFlow<CleanOutUiState> = _uiState.asStateFlow()
 
     init {
         runSmartScan()
     }
 
+    private fun buildInstantInitialState(): CleanOutUiState {
+        val (hasCached, cachedGroups, cachedIgnored) = localMediaRepository.getCachedCleanOutSnapshot()
+        return if (hasCached) {
+            CleanOutUiState(
+                isScanning = false,
+                groups = cachedGroups,
+                driveCacheBytes = coilCacheManager.diskUsageBytesFlow.value,
+                ignoredCount = cachedIgnored
+            )
+        } else {
+            CleanOutUiState(isScanning = true)
+        }
+    }
+
     fun runSmartScan() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isScanning = true) }
-            val excludedAlbumIds = extrasRepository.excludedAlbumIdsFlow.first()
-            val allLocal = localMediaRepository.observeAllLocalMedia().first()
-                .let { list ->
-                    if (excludedAlbumIds.isEmpty()) list
-                    else list.filterNot { it.parentId in excludedAlbumIds }
-                }
+            if (_uiState.value.groups.isEmpty()) {
+                _uiState.update { it.copy(isScanning = true) }
+            }
+            val excludedAlbumIds = extrasRepository.latestLockedAlbumIds + extrasRepository.latestHiddenAlbumIds
+            val cachedAll = localMediaRepository.getCachedAllMedia()
+            val rawLocal = if (cachedAll.isNotEmpty()) cachedAll else localMediaRepository.observeAllLocalMedia().first()
+            val allLocal = if (excludedAlbumIds.isEmpty()) rawLocal else rawLocal.filterNot { it.parentId in excludedAlbumIds }
             val ignoredIds = extrasRepository.ignoredCleanOutIdsFlow.first()
             val groups = localMediaRepository.scanCleanOutSuggestions(allLocal, ignoredIds)
             val cacheBytes = coilCacheManager.refreshDiskUsage()

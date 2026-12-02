@@ -424,7 +424,10 @@ class FaceEmbeddingEngine(private val context: Context) {
         enhancedMultiScaleTta: Boolean = false
     ): FloatArray? {
         val interp = ensureInterpreter() ?: return null
-        val embeddings = ArrayList<FloatArray>(if (enhancedMultiScaleTta) 4 else 2)
+        val useMultiScaleTta = enhancedMultiScaleTta ||
+            kotlin.math.abs(candidate.eulerY) >= 20f ||
+            kotlin.math.abs(candidate.eulerZ) >= 18f
+        val embeddings = ArrayList<FloatArray>(if (useMultiScaleTta) 4 else 2)
 
         val primaryCrop = extractCanonicalRecognitionCrop(
             source = source,
@@ -439,7 +442,7 @@ class FaceEmbeddingEngine(private val context: Context) {
             primaryCrop.recycle()
         }
 
-        if (enhancedMultiScaleTta && embeddings.isNotEmpty()) {
+        if (useMultiScaleTta && embeddings.isNotEmpty()) {
             val wideCrop = extractCanonicalRecognitionCrop(
                 source = source,
                 candidate = candidate,
@@ -618,6 +621,9 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val severity = ((0.45f - ratio) / 0.27f).coerceIn(0.35f, 1.0f)
                 val monoBlend = (0.55f + 0.35f * severity).coerceIn(0.55f, 0.90f)
                 val mono = FaceClusteringEngine.convertToChannelBalancedMonochrome(pixels)
+                var monoSum = 0L
+                for (mPx in mono) monoSum += ((mPx shr 16) and 0xFF)
+                val liftDarkNeon = (monoSum * invN) < 95f
                 val out = IntArray(pixels.size)
                 for (i in pixels.indices) {
                     val px = pixels[i]
@@ -625,7 +631,12 @@ class FaceEmbeddingEngine(private val context: Context) {
                     val r = (px shr 16) and 0xFF
                     val g = (px shr 8) and 0xFF
                     val b = px and 0xFF
-                    val m = (mono[i] shr 16) and 0xFF
+                    val rawM = (mono[i] shr 16) and 0xFF
+                    val m = if (liftDarkNeon) {
+                        (Math.pow(rawM / 255.0, 0.72) * 255.0).roundToInt().coerceIn(0, 255)
+                    } else {
+                        rawM
+                    }
                     val nr = (r + (m - r) * monoBlend).roundToInt().coerceIn(0, 255)
                     val ng = (g + (m - g) * monoBlend).roundToInt().coerceIn(0, 255)
                     val nb = (b + (m - b) * monoBlend).roundToInt().coerceIn(0, 255)

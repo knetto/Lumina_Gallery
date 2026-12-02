@@ -499,6 +499,34 @@ fun ViewerScreen(
                 "${f.faceId}:${if (f.isPet) "P" else "H"}:${(f.normalizedBox.left * 100f).toInt()},${(f.normalizedBox.top * 100f).toInt()},${(f.normalizedBox.right * 100f).toInt()},${(f.normalizedBox.bottom * 100f).toInt()}"
             }
     }
+    val syncOverlayContours = remember(currentItem.id, overlayContourKey) {
+        val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
+        if (localized.isEmpty()) {
+            emptyMap()
+        } else {
+            appContainer.smartRecognitionManager.getCachedFaceContoursSync(
+                itemId = currentItem.id,
+                faceBoxesById = localized.associate { it.faceId to it.normalizedBox },
+                petFaceIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
+            )
+        }
+    }
+    val effectiveOverlayContours = remember(syncOverlayContours, overlayFaceContours) {
+        when {
+            overlayFaceContours.isEmpty() -> syncOverlayContours
+            syncOverlayContours.isEmpty() -> overlayFaceContours
+            else -> syncOverlayContours + overlayFaceContours
+        }
+    }
+    // Silently pre-warm exact face & animal contours into L1+L2 cache after settling on a photo
+    // so long-pressing reveals pixel-tight masks instantly on frame 0 with zero oval pop-in!
+    LaunchedEffect(currentItem.id) {
+        if (currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
+        delay(380L)
+        if (appContainer.smartRecognitionManager.getCachedSmartIndexMap()[currentItem.id] != null) {
+            appContainer.smartRecognitionManager.prewarmFaceContoursForPhoto(currentItem)
+        }
+    }
     LaunchedEffect(showFaceOverlay, currentItem.id, overlayContourKey) {
         if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
         val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
@@ -508,6 +536,15 @@ fun ViewerScreen(
         }
         val boxes = localized.associate { it.faceId to it.normalizedBox }
         val petIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
+        val instantCached = appContainer.smartRecognitionManager.getCachedFaceContoursSync(
+            itemId = currentItem.id,
+            faceBoxesById = boxes,
+            petFaceIds = petIds
+        )
+        if (instantCached.isNotEmpty()) {
+            overlayFaceContours = instantCached
+            if (instantCached.size >= boxes.size) return@LaunchedEffect
+        }
         overlayFaceContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
             item = currentItem,
             faceBoxesById = boxes,
@@ -862,7 +899,7 @@ fun ViewerScreen(
                     } == true,
                     activePersonIds = viewModel.activePersonIds,
                     activeFaceId = activeTargetedFaceScan?.existingFaceId,
-                    faceContoursByFaceId = overlayFaceContours,
+                    faceContoursByFaceId = effectiveOverlayContours,
                     isAddBoxMode = isManualAddBoxMode,
                     adjustingBox = adjustingFaceBox,
                     onAdjustingBoxChanged = { updated -> adjustingFaceBox = updated },

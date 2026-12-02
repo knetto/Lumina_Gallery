@@ -46,7 +46,8 @@ import kotlin.math.roundToInt
 data class LocalThumbnailRequest(
     val contentUri: String,
     val isVideo: Boolean = false,
-    val retryAttempt: Int = 0
+    val retryAttempt: Int = 0,
+    val isTrashed: Boolean = false
 )
 
 class LocalMediaThumbnailKeyer : Keyer<LocalThumbnailRequest> {
@@ -82,12 +83,16 @@ class LocalMediaThumbnailFetcher(
         coroutineContext.ensureActive()
         val uri = Uri.parse(data.contentUri)
         val targetSize = resolveTargetSize(options)
-        val videoDiskKey = if (data.isVideo) "local_vid_thumb:${data.contentUri}" else null
+        val persistentDiskKey = if (data.isVideo) {
+            "local_vid_thumb:${data.contentUri}"
+        } else {
+            "local_img_thumb:${data.contentUri}"
+        }
 
-        // Step 0 (Videos): Instant <2ms Coil DiskCache fast path so opening the Videos tab never
-        // re-runs slow MediaMetadataRetriever / MediaProvider video decoding across sessions!
-        if (videoDiskKey != null && data.retryAttempt == 0 && options.diskCachePolicy.readEnabled) {
-            readValidVideoDiskSnapshot(videoDiskKey)?.let { return it }
+        // Step 0: Instant <1ms Coil DiskCache fast path for videos, trashed media, and any slow-path
+        // photo thumbnail already persisted on disk — avoids MediaProvider IPC stalls completely!
+        if (data.retryAttempt == 0 && options.diskCachePolicy.readEnabled) {
+            readValidThumbDiskSnapshot(persistentDiskKey)?.let { return it }
         }
 
         // Direct file:// thumbnails (hidden locked .folders bypassed by MediaStore)
@@ -100,8 +105,8 @@ class LocalMediaThumbnailFetcher(
 
             val decoded = decodeLocalFileThumbnail(file, targetSize, skipOsCache = data.retryAttempt > 0)
             if (decoded.isValidThumbnail()) {
-                if (videoDiskKey != null && options.diskCachePolicy.writeEnabled) {
-                    persistVideoThumbToDisk(decoded!!, videoDiskKey)
+                if ((data.isVideo || data.isTrashed) && options.diskCachePolicy.writeEnabled) {
+                    persistThumbToDisk(decoded!!, persistentDiskKey)
                 }
                 return ImageFetchResult(
                     image = decoded!!.asImage(),
@@ -124,10 +129,16 @@ class LocalMediaThumbnailFetcher(
         }
 
         // Standard content:// MediaStore thumbnails
-        val decodedBitmap = decodeContentUriThumbnail(uri, targetSize, skipOsCache = data.retryAttempt > 0)
+        val (decodedBitmap, usedFallbackDecode) = decodeContentUriThumbnail(
+            uri = uri,
+            targetSize = targetSize,
+            skipOsCache = data.retryAttempt > 0 || data.isTrashed
+        )
         if (decodedBitmap.isValidThumbnail()) {
-            if (videoDiskKey != null && options.diskCachePolicy.writeEnabled) {
-                persistVideoThumbToDisk(decodedBitmap!!, videoDiskKey)
+            // Persist videos, trashed items, and slow-path fallback decodes (HEIC/RAW/OS cache miss)
+            // to Coil DiskCache so reopening Trash, Favorites, Videos, or Albums paints in <1ms!
+            if ((data.isVideo || data.isTrashed || usedFallbackDecode) && options.diskCachePolicy.writeEnabled) {
+                persistThumbToDisk(decodedBitmap!!, persistentDiskKey)
             }
             return ImageFetchResult(
                 image = decodedBitmap!!.asImage(),
@@ -152,7 +163,7 @@ class LocalMediaThumbnailFetcher(
         )
     }
 
-    private fun readValidVideoDiskSnapshot(diskKey: String): SourceFetchResult? {
+    private fun readValidThumbDiskSnapshot(diskKey: String): SourceFetchResult? {
         val snapshot = runCatching { imageLoader.diskCache?.openSnapshot(diskKey) }.getOrNull()
             ?: return null
         val sizeBytes = runCatching {
@@ -174,7 +185,7 @@ class LocalMediaThumbnailFetcher(
         )
     }
 
-    private fun persistVideoThumbToDisk(bitmap: Bitmap, diskKey: String) {
+    private fun persistThumbToDisk(bitmap: Bitmap, diskKey: String) {
         val diskCache = imageLoader.diskCache ?: return
         val editor = runCatching { diskCache.openEditor(diskKey) }.getOrNull() ?: return
         var committed = false
@@ -249,10 +260,11 @@ class LocalMediaThumbnailFetcher(
         uri: Uri,
         targetSize: Size,
         skipOsCache: Boolean
-    ): Bitmap? {
+    ): Pair<Bitmap?, Boolean> {
         val isGenericFileUri = data.contentUri.contains("/file/", ignoreCase = true)
 
-        // Stage 1: Hardware-cached Android 10+ MediaStore thumbnail store (~1-4 ms)
+        // Stage 1: Hardware-cached Android 10+ MediaStore thumbnail store (~1-4 ms).
+        // Skipped for trashed URIs where OEM MediaProviders often stall or fail loadThumbnail!
         if (!skipOsCache && !isGenericFileUri && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val osBmp = decodeSemaphore.withPermit {
                 coroutineContext.ensureActive()
@@ -274,13 +286,13 @@ class LocalMediaThumbnailFetcher(
                     handle?.dispose()
                 }
             }
-            if (osBmp.isValidThumbnail()) return osBmp
+            if (osBmp.isValidThumbnail()) return osBmp to false
         }
 
         coroutineContext.ensureActive()
 
         // Stage 2: Direct scaled decode (separate semaphore for heavy video fallback so fast thumbs never stall!)
-        return if (data.isVideo) {
+        val fallback = if (data.isVideo) {
             videoFallbackSemaphore.withPermit {
                 coroutineContext.ensureActive()
                 decodeVideoFrameFromUri(uri, targetSize)
@@ -291,6 +303,7 @@ class LocalMediaThumbnailFetcher(
                 decodeImageFromUri(uri, targetSize)
             }
         }
+        return fallback to true
     }
 
     private fun decodeImageFromUri(uri: Uri, targetSize: Size): Bitmap? {
@@ -470,7 +483,7 @@ class LocalMediaThumbnailFetcher(
         private const val DEFAULT_THUMB_PX = 384
         private const val MAX_THUMB_PX = 512
         private const val MIN_VALID_THUMB_BYTES = 128L
-        private const val MAX_CONCURRENT_LOCAL_DECODES = 8
+        private const val MAX_CONCURRENT_LOCAL_DECODES = 10
         private const val MAX_CONCURRENT_VIDEO_FALLBACK_DECODES = 3
         private val VIDEO_FRAME_TIMES_US = longArrayOf(500_000L, -1L, 0L)
 

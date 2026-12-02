@@ -151,7 +151,7 @@ fun PersonDetailScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val container = LocalAppContainer.current
     val favoriteIds by container.galleryExtrasRepository.favoriteItemIdsFlow
-        .collectAsStateWithLifecycle(initialValue = emptySet())
+        .collectAsStateWithLifecycle(initialValue = container.galleryExtrasRepository.latestFavoriteItemIds)
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()

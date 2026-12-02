@@ -1842,18 +1842,22 @@ private fun MergeSuggestionCard(
         ) {
             val isAgeBridge = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
             val isFamilyChild = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.FAMILY_CONTEXT_CHILD
+            val isCompanionContext = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.COMPANION_CONTEXT
+            val matchPercent = (suggestion.similarity.coerceIn(0f, 1f) * 100f).toInt()
             val cardTitle = when {
                 suggestion.target.isPet -> "Same pet?"
                 isAgeBridge && suggestion.target.isNamed -> "Earlier photos of ${suggestion.target.name}?"
                 isAgeBridge -> "Same person growing up?"
                 isFamilyChild && suggestion.target.isNamed -> "More photos of ${suggestion.target.name}?"
                 isFamilyChild -> "Same child?"
+                isCompanionContext && suggestion.target.isNamed -> "More photos of ${suggestion.target.name}?"
                 else -> "Same person?"
             }
             val cardSubtitle = when {
                 isAgeBridge -> "Keeps separate face templates for each age · tap to inspect"
                 isFamilyChild -> "Photographed with the same family · tap to inspect"
-                else -> "Tap either photo to inspect full image"
+                isCompanionContext -> "Often photographed with the same friends · $matchPercent% match"
+                else -> "$matchPercent% match · tap either photo to inspect"
             }
 
             Row(

@@ -300,7 +300,8 @@ object FaceClusteringEngine {
     enum class MergeSuggestionReason {
         SIMILAR_FACE,
         AGE_PROGRESSION_BRIDGE,
-        FAMILY_CONTEXT_CHILD
+        FAMILY_CONTEXT_CHILD,
+        COMPANION_CONTEXT
     }
 
     data class LinkCandidateRecommendation(
@@ -1994,7 +1995,8 @@ object FaceClusteringEngine {
         innerTop: Int,
         innerRight: Int,
         innerBottom: Int,
-        targetVertexCount: Int = 48
+        targetVertexCount: Int = 48,
+        excludedRects: List<IntArray> = emptyList()
     ): List<Point2D> {
         val total = width * height
         if (width < 24 || height < 24 || pixels.size < total) return emptyList()
@@ -2002,6 +2004,15 @@ object FaceClusteringEngine {
         val it = innerTop.coerceIn(2, height - 6)
         val ir = innerRight.coerceIn(il + 4, width - 2)
         val ib = innerBottom.coerceIn(it + 4, height - 2)
+
+        fun isExcluded(x: Int, y: Int): Boolean {
+            for (rect in excludedRects) {
+                if (rect.size >= 4 && x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]) {
+                    return true
+                }
+            }
+            return false
+        }
 
         // Quantize outer border ring into 4-bit RGB buckets (4096 bins) to capture multi-color backgrounds
         val binCount = IntArray(4096)
@@ -2065,16 +2076,89 @@ object FaceClusteringEngine {
         }
         if (protoCount == 0) return emptyList()
 
+        // Also learn up to 4 dominant interior foreground color prototypes (central 50% of inner box,
+        // skipping any excluded human-face rectangles) so dark pets on dark backgrounds separate cleanly!
+        val fgBinCount = IntArray(4096)
+        val fgBinR = IntArray(4096)
+        val fgBinG = IntArray(4096)
+        val fgBinB = IntArray(4096)
+        val corePadX = ((ir - il) * 0.22f).toInt().coerceAtLeast(1)
+        val corePadY = ((ib - it) * 0.22f).toInt().coerceAtLeast(1)
+        val cL = (il + corePadX).coerceAtMost(ir - 1)
+        val cR = (ir - corePadX).coerceAtLeast(cL + 1)
+        val cT = (it + corePadY).coerceAtMost(ib - 1)
+        val cB = (ib - corePadY).coerceAtLeast(cT + 1)
+        var fgSamples = 0
+        for (y in cT until cB) {
+            val row = y * width
+            for (x in cL until cR) {
+                if (isExcluded(x, y)) continue
+                val p = pixels[row + x]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                val idx = ((r ushr 4) shl 8) or ((g ushr 4) shl 4) or (b ushr 4)
+                fgBinCount[idx]++
+                fgBinR[idx] += r
+                fgBinG[idx] += g
+                fgBinB[idx] += b
+                fgSamples++
+            }
+        }
+        val fgTopBins = IntArray(4) { -1 }
+        val fgTopVals = IntArray(4)
+        if (fgSamples >= 12) {
+            for (bIdx in 0 until 4096) {
+                val c = fgBinCount[bIdx]
+                if (c <= 0) continue
+                var pos = -1
+                for (k in 0 until 4) {
+                    if (c > fgTopVals[k]) {
+                        pos = k
+                        break
+                    }
+                }
+                if (pos >= 0) {
+                    for (k in 3 downTo pos + 1) {
+                        fgTopVals[k] = fgTopVals[k - 1]
+                        fgTopBins[k] = fgTopBins[k - 1]
+                    }
+                    fgTopVals[pos] = c
+                    fgTopBins[pos] = bIdx
+                }
+            }
+        }
+        var fgProtoCount = 0
+        val fgProtoR = FloatArray(4)
+        val fgProtoG = FloatArray(4)
+        val fgProtoB = FloatArray(4)
+        for (k in 0 until 4) {
+            val bIdx = fgTopBins[k]
+            if (bIdx < 0 || fgTopVals[k] <= 0) break
+            val c = fgTopVals[k].toFloat()
+            fgProtoR[fgProtoCount] = fgBinR[bIdx] / c
+            fgProtoG[fgProtoCount] = fgBinG[bIdx] / c
+            fgProtoB[fgProtoCount] = fgBinB[bIdx] / c
+            fgProtoCount++
+        }
+
         val boxCx = (il + ir) * 0.5f
         val boxCy = (it + ib) * 0.5f
         val halfW = ((ir - il) * 0.5f).coerceAtLeast(4f)
         val halfH = ((ib - it) * 0.5f).coerceAtLeast(4f)
 
         var prob = FloatArray(total)
+        var bestSeedX = boxCx.roundToInt().coerceIn(il, ir - 1)
+        var bestSeedY = boxCy.roundToInt().coerceIn(it, ib - 1)
+        var bestSeedProb = -1f
         for (y in 0 until height) {
             val row = y * width
             val ny = (y - boxCy) / halfH
             for (x in 0 until width) {
+                if (isExcluded(x, y)) {
+                    prob[row + x] = 0f
+                    continue
+                }
                 val nx = (x - boxCx) / halfW
                 val r2 = nx * nx + ny * ny
                 if (r2 > 2.25f) {
@@ -2085,55 +2169,99 @@ object FaceClusteringEngine {
                 val r = ((p ushr 16) and 0xFF).toFloat()
                 val g = ((p ushr 8) and 0xFF).toFloat()
                 val b = (p and 0xFF).toFloat()
-                var minDistSq = Float.MAX_VALUE
+                var minBgDistSq = Float.MAX_VALUE
                 for (k in 0 until protoCount) {
                     val dr = r - protoR[k]
                     val dg = g - protoG[k]
                     val db = b - protoB[k]
                     val d2 = dr * dr + dg * dg + db * db
-                    if (d2 < minDistSq) minDistSq = d2
+                    if (d2 < minBgDistSq) minBgDistSq = d2
                 }
-                val colorFg = (kotlin.math.sqrt(minDistSq.toDouble()).toFloat() / 62f).coerceIn(0f, 1f)
+                val bgDist = kotlin.math.sqrt(minBgDistSq.toDouble()).toFloat()
+                val rawBgFg = (bgDist / 62f).coerceIn(0f, 1f)
+                val colorFg = if (fgProtoCount > 0) {
+                    var minFgDistSq = Float.MAX_VALUE
+                    for (k in 0 until fgProtoCount) {
+                        val dr = r - fgProtoR[k]
+                        val dg = g - fgProtoG[k]
+                        val db = b - fgProtoB[k]
+                        val d2 = dr * dr + dg * dg + db * db
+                        if (d2 < minFgDistSq) minFgDistSq = d2
+                    }
+                    val fgDist = kotlin.math.sqrt(minFgDistSq.toDouble()).toFloat()
+                    val ratioFg = bgDist / (bgDist + fgDist + 6f)
+                    (rawBgFg * 0.55f + ratioFg * 0.45f).coerceIn(0f, 1f)
+                } else {
+                    rawBgFg
+                }
                 val spatialPrior = when {
                     r2 <= 0.36f -> 0.55f
                     r2 <= 1.00f -> 0.55f - 0.35f * ((r2 - 0.36f) / 0.64f)
                     else -> (0.20f - 0.45f * ((r2 - 1.00f) / 1.25f)).coerceAtLeast(0f)
                 }
-                prob[row + x] = (colorFg * 0.72f + spatialPrior * 0.58f).coerceIn(0f, 1f)
+                val score = (colorFg * 0.72f + spatialPrior * 0.58f).coerceIn(0f, 1f)
+                prob[row + x] = score
+                if (x in il until ir && y in it until ib && score > bestSeedProb) {
+                    bestSeedProb = score
+                    bestSeedX = x
+                    bestSeedY = y
+                }
             }
         }
 
-        // Two passes of 3x3 box smoothing to suppress fur/grass/fabric texture noise
+        // Two passes of color-guided edge-preserving bilateral smoothing: suppresses interior fur/grass
+        // noise while snapping crisply to true subject-vs-background color boundaries!
+        val invTwoSigmaColorSq = 1f / (2f * 26f * 26f)
         repeat(2) {
             val next = FloatArray(total)
             for (y in 0 until height) {
                 val y0 = (y - 1).coerceAtLeast(0)
                 val y1 = (y + 1).coerceAtMost(height - 1)
+                val row = y * width
                 for (x in 0 until width) {
+                    if (isExcluded(x, y)) {
+                        next[row + x] = 0f
+                        continue
+                    }
+                    val cp = pixels[row + x]
+                    val cr = (cp ushr 16) and 0xFF
+                    val cg = (cp ushr 8) and 0xFF
+                    val cb = cp and 0xFF
                     val x0 = (x - 1).coerceAtLeast(0)
                     val x1 = (x + 1).coerceAtMost(width - 1)
                     var sum = 0f
-                    var cnt = 0
+                    var wSum = 0f
                     for (ny in y0..y1) {
                         val rOff = ny * width
                         for (nx in x0..x1) {
-                            sum += prob[rOff + nx]
-                            cnt++
+                            val np = pixels[rOff + nx]
+                            val dr = ((np ushr 16) and 0xFF) - cr
+                            val dg = ((np ushr 8) and 0xFF) - cg
+                            val db = (np and 0xFF) - cb
+                            val distSq = (dr * dr + dg * dg + db * db).toFloat()
+                            val w = kotlin.math.exp((-distSq * invTwoSigmaColorSq).toDouble()).toFloat().coerceAtLeast(0.05f)
+                            sum += prob[rOff + nx] * w
+                            wSum += w
                         }
                     }
-                    next[y * width + x] = sum / cnt.toFloat()
+                    next[row + x] = if (wSum > 1e-5f) sum / wSum else prob[row + x]
                 }
             }
             prob = next
         }
+
+        val centerX = boxCx.roundToInt().coerceIn(0, width - 1)
+        val centerY = boxCy.roundToInt().coerceIn(0, height - 1)
+        val seedX = if (!isExcluded(centerX, centerY) && prob[centerY * width + centerX] >= 0.52f) centerX else bestSeedX
+        val seedY = if (!isExcluded(centerX, centerY) && prob[centerY * width + centerX] >= 0.52f) centerY else bestSeedY
 
         return traceMaskOuterContour(
             mask = prob,
             width = width,
             height = height,
             threshold = 0.52f,
-            seedX = boxCx.roundToInt(),
-            seedY = boxCy.roundToInt(),
+            seedX = seedX,
+            seedY = seedY,
             targetVertexCount = targetVertexCount
         )
     }
@@ -3609,9 +3737,11 @@ object FaceClusteringEngine {
                 val isHuman = a.entityKind == PersonClusterEntity.KIND_HUMAN
                 val sim = bestPrototypePairSimilarity(a, b)
                 if (sim < 0f) continue
-                if (isHuman && !a.isNamed && !b.isNamed && a.sampleCount == 1 && b.sampleCount == 1 &&
-                    sim < SINGLETON_MATCH_THRESHOLD
-                ) continue
+                val sharedFamily = countSharedCompanions(a, b)
+                if (isHuman && !a.isNamed && !b.isNamed && a.sampleCount == 1 && b.sampleCount == 1) {
+                    val singletonFloor = if (sharedFamily >= 1) 0.55f else SINGLETON_MATCH_THRESHOLD
+                    if (sim < singletonFloor) continue
+                }
 
                 if (!isHuman) {
                     if (sim >= PetRecognitionEngine.PET_SUGGEST_MERGE_MIN_THRESHOLD) {
@@ -3624,7 +3754,6 @@ object FaceClusteringEngine {
                 val oneChild = a.ageBand == FaceAgeBand.YOUNG_CHILD || b.ageBand == FaceAgeBand.YOUNG_CHILD
                 val oneAdult = (a.ageBand == FaceAgeBand.STANDARD && a.sampleCount >= 2) ||
                     (b.ageBand == FaceAgeBand.STANDARD && b.sampleCount >= 2)
-                val sharedFamily = countSharedCompanions(a, b)
                 val withinBridgeSpan = areClusterTimeSpansCompatible(
                     a.minPhotoEpochMs, a.maxPhotoEpochMs,
                     b.minPhotoEpochMs, b.maxPhotoEpochMs,
@@ -3663,12 +3792,17 @@ object FaceClusteringEngine {
 
                 when {
                     sim >= minStandardSuggest -> {
-                        val reason = if (a.ageBand != b.ageBand && (oneInfant || oneChild)) {
-                            MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
-                        } else {
-                            MergeSuggestionReason.SIMILAR_FACE
+                        val reason = when {
+                            a.ageBand != b.ageBand && (oneInfant || oneChild) -> MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
+                            !oneInfant && !oneChild && sharedFamily >= 1 && sim < 0.62f -> MergeSuggestionReason.COMPANION_CONTEXT
+                            else -> MergeSuggestionReason.SIMILAR_FACE
                         }
                         rawPairs.add(MergeSuggestion(a.personId, b.personId, sim, reason))
+                    }
+                    // Borderline adult friend/family duplicate under sunglasses, neon, or side profile
+                    // backed by shared companions across the library (strictly non-co-occurring!)
+                    !oneInfant && !oneChild && sharedFamily >= 2 && sim >= 0.43f -> {
+                        rawPairs.add(MergeSuggestion(a.personId, b.personId, sim, MergeSuggestionReason.COMPANION_CONTEXT))
                     }
                     // Age-progression bridge (e.g. Baby Leo 2021 -> Toddler/Child Leo 2023) backed by shared parents
                     (oneInfant || oneChild) && sharedFamily >= 1 && withinBridgeSpan && sim >= 0.48f -> {
