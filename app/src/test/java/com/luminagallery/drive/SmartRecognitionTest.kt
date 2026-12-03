@@ -19,10 +19,12 @@ import com.luminagallery.drive.data.repository.ai.BlazeFaceFullRangeDecoder
 import com.luminagallery.drive.data.repository.ai.ChildPhotoBurst
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
+import com.luminagallery.drive.data.repository.ai.ImageNetObjectEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.PetVisualEmbeddingEngine
+import com.luminagallery.drive.data.repository.ai.ScrfdFaceDecoder
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
@@ -40,6 +42,116 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 class SmartRecognitionTest {
+
+    @Test
+    fun scrfdFaceDecoder_decodesAnchorsKeypointsAndAppliesNmsCleanly() {
+        val stride = 32
+        val cols = ScrfdFaceDecoder.INPUT_SIZE / stride // 20
+        val anchors = cols * cols * 2
+        val scores = FloatArray(anchors)
+        val bboxes = FloatArray(anchors * 4)
+        val kps = FloatArray(anchors * 10)
+        // Put a strong face centered near cell (10, 10) -> (320, 320)
+        val idx = (10 * cols + 10) * 2
+        scores[idx] = 0.88f
+        bboxes[idx * 4 + 0] = 2.0f // l = 64px
+        bboxes[idx * 4 + 1] = 2.5f // t = 80px
+        bboxes[idx * 4 + 2] = 2.0f // r = 64px
+        bboxes[idx * 4 + 3] = 2.5f // b = 80px
+        // 5 upright landmarks relative to (320, 320)
+        val kpOffsets = floatArrayOf(-0.8f, -0.7f, 0.8f, -0.7f, 0.0f, 0.0f, -0.6f, 0.9f, 0.6f, 0.9f)
+        for (i in kpOffsets.indices) kps[idx * 10 + i] = kpOffsets[i]
+        // Duplicate overlapping weaker anchor on same cell should be suppressed by NMS
+        val dup = idx + 1
+        scores[dup] = 0.72f
+        for (i in 0 until 4) bboxes[dup * 4 + i] = bboxes[idx * 4 + i]
+        for (i in kpOffsets.indices) kps[dup * 10 + i] = kpOffsets[i]
+
+        val out = ScrfdFaceDecoder.decode(
+            strideOutputs = listOf(ScrfdFaceDecoder.StrideOutputs(stride, scores, bboxes, kps)),
+            dstLeft = 0, dstTop = 0, dstWidth = 640, dstHeight = 640,
+            sourceWidth = 1280, sourceHeight = 1280, minScore = 0.62f
+        )
+        assertEquals("NMS should collapse duplicate anchor to 1 face", 1, out.size)
+        val face = out.single()
+        assertEquals(0.88f, face.scrfdConfidence ?: 0f, 1e-4f)
+        assertTrue("Face box should scale cleanly into 1280x1280", face.left in 500f..520f && face.right in 760f..780f)
+        assertTrue("Upright landmarks should yield small roll", kotlin.math.abs(face.eulerZ) < 5f)
+    }
+
+    @Test
+    fun imageNetPenultimateNormalization_removesPositiveBiasAndPreservesUnitNorm() {
+        val rawA = FloatArray(1280) { i -> 1.0f + (if (i % 4 == 0) 2.5f else 0.1f) }
+        val rawB = FloatArray(1280) { i -> 1.0f + (if (i % 4 == 2) 2.5f else 0.1f) }
+        val normA = ImageNetObjectEngine.normalizePenultimateEmbedding(rawA)
+        val normB = ImageNetObjectEngine.normalizePenultimateEmbedding(rawB)
+        var dotAA = 0f
+        var dotAB = 0f
+        for (i in normA.indices) {
+            dotAA += normA[i] * normA[i]
+            dotAB += normA[i] * normB[i]
+        }
+        assertEquals("Normalized vector must be unit length", 1.0f, dotAA, 1e-4f)
+        assertTrue("Disjoint positive-cone activations should become orthogonal/negative after centering ($dotAB)", dotAB < 0.05f)
+    }
+
+    @Test
+    fun printedVehicleRowRequiresSeveralFacesBelowTheWindows() {
+        val body = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f)
+        val row = listOf(0.1f, 0.25f, 0.4f).map { x -> PersonMemoryEngine.FaceBox(x, 0.53f, x + 0.1f, 0.65f) }
+        assertTrue(SemanticSegmentationEngine.isFaceInVehicleAdRow(row.first(), row, body))
+        assertFalse(SemanticSegmentationEngine.isFaceInVehicleAdRow(row.first(), row.take(2), body))
+        val windows = row.map { it.copy(top = 0.15f, bottom = 0.27f) }
+        assertFalse(SemanticSegmentationEngine.isFaceInVehicleAdRow(windows.first(), windows, body))
+        val secondRowFace = PersonMemoryEngine.FaceBox(0.22f, 0.72f, 0.31f, 0.82f)
+        assertTrue(SemanticSegmentationEngine.isFaceInVehicleAdRow(secondRowFace, row + secondRowFace, body))
+        assertFalse(SmartObjectVocabulary.hasLocalizedToyEvidence(listOf("Toy" to .70f, "Selfie" to .92f)))
+        assertTrue(SmartObjectVocabulary.hasLocalizedToyEvidence(listOf("Toy" to .92f, "Hat" to .70f)))
+        assertTrue(SmartObjectVocabulary.hasLocalizedToyEvidence(listOf("Toy" to .55f, "Desk" to .75f)))
+
+        val mascotFace = PersonMemoryEngine.FaceBox(0.45f, 0.22f, 0.53f, 0.34f)
+        val teddy = listOf(SemanticSegmentationEngine.ScenePerson(PersonMemoryEngine.FaceBox(0.35f, 0.08f, 0.65f, 0.85f), 0.71f))
+        val twoPeople = listOf(
+            SemanticSegmentationEngine.ScenePerson(PersonMemoryEngine.FaceBox(0.05f, 0.15f, 0.30f, 0.90f), 0.78f),
+            SemanticSegmentationEngine.ScenePerson(PersonMemoryEngine.FaceBox(0.70f, 0.15f, 0.95f, 0.90f), 0.72f)
+        )
+        assertTrue(
+            "Single plush teddy face without person must still be vetoed",
+            SemanticSegmentationEngine.isCandidateInsideAnimalWithoutPerson(
+                faceBox = mascotFace, animals = emptyList(), persons = emptyList(), teddyBears = teddy, meshConfirmed = true, faceCount = 1
+            )
+        )
+        assertFalse(
+            "Mesh-confirmed costumed human in a multi-person group must not be vetoed as a teddy bear",
+            SemanticSegmentationEngine.isCandidateInsideAnimalWithoutPerson(
+                faceBox = mascotFace, animals = emptyList(), persons = twoPeople, teddyBears = teddy, meshConfirmed = true, faceCount = 5
+            )
+        )
+
+        // Side-profile neural geometry rescue (e.g. 90-degree profile driver detected by SCRFD with ±65° estimated yaw)
+        assertTrue(
+            "SCRFD side-profile face with ±65° estimated yaw and valid vertical eye->nose->mouth order must pass Gate 1",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 100f, bboxTop = 100f, bboxRight = 250f, bboxBottom = 380f,
+                imageWidthPx = 1024f, eulerY = 65f, eulerX = 0f,
+                eyeA = FaceClusteringEngine.Point2D(195f, 190f),
+                eyeB = FaceClusteringEngine.Point2D(205f, 192f),
+                nose = FaceClusteringEngine.Point2D(235f, 245f),
+                mouth = FaceClusteringEngine.Point2D(215f, 305f),
+                hasClassification = true,
+                imageHeightPx = 683f,
+                allowNeuralProfileGeometry = true
+            )
+        )
+        assertTrue(
+            "Wrist/bracelet crop without facial features must be vetoed as body-part only",
+            SmartObjectVocabulary.isBodyPartOnlyWithoutFaceAnatomy(listOf("Wrist" to 0.82f, "Bracelet" to 0.75f, "Skin" to 0.90f))
+        )
+        assertFalse(
+            "Real face with hand near chin still has facial features and must not be vetoed",
+            SmartObjectVocabulary.isBodyPartOnlyWithoutFaceAnatomy(listOf("Hand" to 0.70f, "Face" to 0.85f, "Smile" to 0.78f))
+        )
+    }
 
     private fun burstPhoto(id: String, time: Long) = MediaItem(
         id = id, parentId = "camera", name = "$id.jpg", mimeType = "image/jpeg",
@@ -724,10 +836,21 @@ class SmartRecognitionTest {
         assertTrue("pet_embedder_mobilenet_v3_small.tflite should be > 3 MB", petEmbedBytes.size > 3_000_000)
         assertEquals("TFL3", String(petEmbedBytes, 4, 4, Charsets.US_ASCII))
 
-        val segModel = findAsset("yolov8n-seg-int8.tflite")
+        val segModel = findAsset("yolo11s-seg-int8.tflite")
         val segBytes = segModel.readBytes()
-        assertTrue("yolov8n-seg-int8.tflite should be > 3 MB", segBytes.size > 3_000_000)
+        assertTrue("yolo11s-seg-int8.tflite should be > 9 MB", segBytes.size > 9_000_000)
         assertEquals("TFL3", String(segBytes, 4, 4, Charsets.US_ASCII))
+
+        val scrfdModel = findAsset("face_detection_scrfd_2.5g.onnx")
+        assertTrue("face_detection_scrfd_2.5g.onnx should be > 3 MB", scrfdModel.length() > 3_000_000L)
+
+        val yuNetModel = findAsset("face_detection_yunet_2023mar.onnx")
+        assertTrue("face_detection_yunet_2023mar.onnx should be > 200 KB", yuNetModel.length() > 200_000L)
+
+        val meshModel = findAsset("face_landmark.tflite")
+        val meshBytes = meshModel.readBytes()
+        assertTrue("face_landmark.tflite should be > 1 MB", meshBytes.size > 1_000_000)
+        assertEquals("TFL3", String(meshBytes, 4, 4, Charsets.US_ASCII))
 
         val blazeModel = findAsset("face_detection_full_range.tflite")
         val blazeBytes = blazeModel.readBytes()
@@ -3955,6 +4078,15 @@ class SmartRecognitionTest {
             semanticScore = 0.68f
         )
         assertEquals(PetRecognitionEngine.PetSpecies.CAT, dimCatDet?.species)
+        val lowLight = FloatArray(1000).apply { this[281] = 0.03f }
+        val repeatedCat = PetRecognitionEngine.detectDomesticPet(lowLight, AnimalTaxonomy.analyze(lowLight),
+            emptyList(), isLocalizedCrop = true, semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.78f, repeatedInstance = true)
+        assertEquals(PetRecognitionEngine.PetSpecies.CAT, repeatedCat?.species)
+        val wildlife = PetRecognitionEngine.detectDomesticPet(lowLight, AnimalTaxonomy.analyze(lowLight),
+            listOf("tiger" to 0.9f), isLocalizedCrop = true, semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.78f, repeatedInstance = true)
+        assertNull(wildlife)
 
         // AnimalTaxonomy whole-photo animal close-up veto must NOT be defeated by geometry-only neuralBoost!
         val wholeCatProbs = FloatArray(1000).apply { this[281] = 0.78f }

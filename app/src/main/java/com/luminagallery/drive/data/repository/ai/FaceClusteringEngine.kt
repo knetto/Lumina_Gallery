@@ -88,7 +88,7 @@ object FaceClusteringEngine {
      */
     const val ARCFACE_EMBEDDING_DIM: Int = 512
     const val ARCFACE_CLUSTER_MATCH_THRESHOLD: Float = 0.46f
-    const val ARCFACE_SINGLETON_MATCH_THRESHOLD: Float = 0.52f
+    const val ARCFACE_SINGLETON_MATCH_THRESHOLD: Float = 0.48f
     const val ARCFACE_CHILD_CLUSTER_MATCH_THRESHOLD: Float = 0.54f
     const val ARCFACE_CHILD_SINGLETON_MATCH_THRESHOLD: Float = 0.60f
     const val ARCFACE_INFANT_CLUSTER_MATCH_THRESHOLD: Float = 0.62f
@@ -711,7 +711,8 @@ object FaceClusteringEngine {
         allowPartialForegroundLandmarks: Boolean = false,
         allowLargeRoll: Boolean = false,
         imageHeightPx: Float = 0f,
-        minRelSizeOverride: Float? = null
+        minRelSizeOverride: Float? = null,
+        allowNeuralProfileGeometry: Boolean = false
     ): Boolean {
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
@@ -728,6 +729,7 @@ object FaceClusteringEngine {
         val effectiveMinRelMaxDim = minRelSizeOverride
             ?: if (isGroupPhoto) GROUP_MIN_RELATIVE_MAX_DIM_SIZE else MIN_RELATIVE_MAX_DIM_SIZE
         val maxYaw = when {
+            allowNeuralProfileGeometry -> 68f
             isGiantCloseup -> 50f
             isGroupPhoto || isLargeForeground -> GROUP_MAX_ABS_EULER_Y
             else -> MAX_ABS_EULER_Y
@@ -742,7 +744,11 @@ object FaceClusteringEngine {
         if (imageWidthPx > 0f && relWidth < effectiveMinRel) return false
         if (imageHeightPx > 0f && relMaxDim < effectiveMinRelMaxDim) return false
         val aspect = w / h.coerceAtLeast(1f)
-        val minAspect = if (isGiantCloseup && touchesHorizontalBorder) 0.40f else 0.56f
+        val minAspect = when {
+            isGiantCloseup && touchesHorizontalBorder -> 0.40f
+            allowNeuralProfileGeometry -> 0.44f
+            else -> 0.56f
+        }
         val maxAspect = if (isGiantCloseup && touchesHorizontalBorder) 1.65f else 1.52f
         if (aspect !in minAspect..maxAspect) return false
         if (abs(eulerY) > maxYaw || abs(eulerX) > maxPitch) return false
@@ -796,14 +802,31 @@ object FaceClusteringEngine {
         val ex = rightEye.x - leftEye.x
         val ey = rightEye.y - leftEye.y
         val eyeDist = hypot(ex.toDouble(), ey.toDouble()).toFloat()
-        if (eyeDist < 4f) return false
-        val ux = ex / eyeDist
-        val uy = ey / eyeDist
-        val boxSpanAlongEyes = if (allowLargeRoll) {
-            (abs(ux) * w + abs(uy) * h).coerceAtLeast(min(w, h))
+        val boxSpanAlongEyes = if (allowLargeRoll && eyeDist >= 1f) {
+            val uxTmp = ex / eyeDist
+            val uyTmp = ey / eyeDist
+            (abs(uxTmp) * w + abs(uyTmp) * h).coerceAtLeast(min(w, h))
         } else {
             w
         }
+        if (allowNeuralProfileGeometry && eyeDist < boxSpanAlongEyes * 0.19f) {
+            // High-confidence neural side profile (e.g. 60-90 deg yaw from SCRFD-2.5G):
+            // inter-ocular distance foreshortens horizontally, so verify vertical eye -> nose -> mouth order.
+            val midEyeX = (leftEye.x + rightEye.x) * 0.5f
+            val midEyeY = (leftEye.y + rightEye.y) * 0.5f
+            val n = nose ?: return false
+            val m = mouth ?: return false
+            if (allowLargeRoll) {
+                val downSpan = max(w, h)
+                val nDist = hypot((n.x - midEyeX).toDouble(), (n.y - midEyeY).toDouble()).toFloat()
+                val mDist = hypot((m.x - midEyeX).toDouble(), (m.y - midEyeY).toDouble()).toFloat()
+                return nDist >= downSpan * 0.06f && mDist > nDist + downSpan * 0.05f
+            }
+            return n.y > midEyeY + h * 0.06f && m.y > n.y + h * 0.05f && m.y < bboxBottom + h * 0.10f
+        }
+        if (eyeDist < 4f) return false
+        val ux = ex / eyeDist
+        val uy = ey / eyeDist
         val maxEyeDistRatio = if (isGiantCloseup && touchesHorizontalBorder) 0.80f else 0.68f
         if (eyeDist < boxSpanAlongEyes * 0.19f || eyeDist > boxSpanAlongEyes * maxEyeDistRatio) return false
 
@@ -812,15 +835,25 @@ object FaceClusteringEngine {
         val vy = ux
         val midEyeX = (leftEye.x + rightEye.x) * 0.5f
         val midEyeY = (leftEye.y + rightEye.y) * 0.5f
-        val maxNoseXRatio = if (isGiantCloseup) 0.90f else 0.70f
-        val maxMouthXRatio = if (isGiantCloseup) 0.95f else 0.74f
+        val maxNoseXRatio = when {
+            allowNeuralProfileGeometry -> 1.35f
+            isGiantCloseup -> 0.90f
+            else -> 0.70f
+        }
+        val maxMouthXRatio = when {
+            allowNeuralProfileGeometry -> 1.35f
+            isGiantCloseup -> 0.95f
+            else -> 0.74f
+        }
+        val maxNoseYRatio = if (allowNeuralProfileGeometry) 2.25f else 1.48f
+        val maxMouthYRatio = if (allowNeuralProfileGeometry) 3.40f else 2.55f
 
         var noseRelY: Float? = null
         if (nose != null) {
             val nx = (nose.x - midEyeX) * ux + (nose.y - midEyeY) * uy
             val ny = (nose.x - midEyeX) * vx + (nose.y - midEyeY) * vy
             // Nose must lie below eye line & reasonably centered horizontally
-            if (ny < eyeDist * 0.10f || ny > eyeDist * 1.48f) return false
+            if (ny < eyeDist * 0.10f || ny > eyeDist * maxNoseYRatio) return false
             if (abs(nx) > eyeDist * maxNoseXRatio) return false
             noseRelY = ny
         }
@@ -830,7 +863,7 @@ object FaceClusteringEngine {
             val my = (mouth.x - midEyeX) * vx + (mouth.y - midEyeY) * vy
             // Mouth must lie strictly below the nose (or clearly below the eyes when nose is occluded)
             val minMouthY = if (noseRelY != null) noseRelY + eyeDist * 0.08f else eyeDist * 0.55f
-            if (my <= minMouthY || my > eyeDist * 2.55f) return false
+            if (my <= minMouthY || my > eyeDist * maxMouthYRatio) return false
             if (abs(mx) > eyeDist * maxMouthXRatio) return false
         }
 
@@ -2005,11 +2038,12 @@ object FaceClusteringEngine {
         if (!contourBox.isValidBox) return false
         val wRatio = contourBox.width / targetBox.width.coerceAtLeast(1e-4f)
         val hRatio = contourBox.height / targetBox.height.coerceAtLeast(1e-4f)
-        if (wRatio !in 0.34f..2.20f || hRatio !in 0.34f..2.20f) return false
-        val iou = PersonMemoryEngine.computeIoU(contourBox, targetBox)
-        if (iou >= 0.18f) return true
-        return PersonMemoryEngine.containsPoint(targetBox, contourBox.centerX, contourBox.centerY) &&
-            PersonMemoryEngine.containsPoint(contourBox, targetBox.centerX, targetBox.centerY)
+        if (wRatio !in 0.42f..1.75f || hRatio !in 0.42f..1.75f) return false
+        // A cheek-to-cheek neighbor can overlap a third of the target. Require its
+        // center to agree in units of face size, including on portrait photos.
+        return abs(contourBox.centerX - targetBox.centerX) <= targetBox.width * 0.32f &&
+            abs(contourBox.centerY - targetBox.centerY) <= targetBox.height * 0.32f &&
+            PersonMemoryEngine.computeIoU(contourBox, targetBox) >= 0.25f
     }
 
     /**

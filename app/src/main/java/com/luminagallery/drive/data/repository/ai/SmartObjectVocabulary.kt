@@ -155,6 +155,34 @@ object SmartObjectVocabulary {
         return hasHair
     }
 
+    private val NON_FACE_BODY_PART_LABELS: Set<String> = setOf(
+        "hand", "finger", "thumb", "wrist", "nail", "fingernail", "arm", "elbow", "shoulder",
+        "foot", "toe", "ankle", "leg", "knee", "thigh", "shoe", "footwear",
+        "bracelet", "bangle", "wristwatch", "watch", "ring", "jewelry", "jewellery", "glove"
+    )
+
+    private val STRICT_FACIAL_FEATURE_LABELS: Set<String> = setOf(
+        "face", "selfie", "portrait", "smile", "laugh", "mouth", "lip", "nose", "eye",
+        "eyebrow", "eyelash", "forehead", "cheek", "chin", "jaw", "beard", "mustache", "moustache",
+        "eyewear", "glasses", "sunglasses"
+    )
+
+    /**
+     * Returns `true` when ML Kit labeled a candidate crop as a non-face body part (hand, wrist,
+     * fingers, bracelets, arm, knee, foot) with ZERO facial-feature labels — preventing hands and
+     * limbs inside a YOLO person box from being misclassified as faces!
+     */
+    internal fun isBodyPartOnlyWithoutFaceAnatomy(cropMlKitLabels: List<Pair<String, Float>>): Boolean {
+        if (cropMlKitLabels.isEmpty()) return false
+        var hasBodyPart = false
+        for ((raw, score) in cropMlKitLabels) {
+            val lower = raw.trim().lowercase(Locale.US)
+            if (lower in STRICT_FACIAL_FEATURE_LABELS && score >= 0.40f) return false
+            if (lower in NON_FACE_BODY_PART_LABELS && score >= 0.52f) hasBodyPart = true
+        }
+        return hasBodyPart
+    }
+
     /** Strong positive cues confirming a crop contains a real human face/portrait. */
     private val HUMAN_FACE_CONFIRM_KEYWORDS: Set<String> = setOf(
         "person", "human", "face", "smile", "hair", "forehead", "cheek", "chin", "eyebrow",
@@ -210,6 +238,24 @@ object SmartObjectVocabulary {
         "baby", "infant", "newborn", "toddler", "child", "boy", "girl",
         "skin", "flesh", "beard", "mustache", "moustache"
     )
+
+    internal fun mayContainPrintedFaces(labels: List<Pair<String, Float>>) = labels.any { (label, score) ->
+        score >= 0.48f && label.lowercase(Locale.US) in PRINT_SURFACE_SCENE_LABELS
+    }
+
+    private val PRINT_SURFACE_SCENE_LABELS = setOf(
+        "bus", "truck", "vehicle", "television", "screen", "computer", "laptop", "book", "magazine", "advertising",
+        "bottle", "wine bottle", "beer", "liquor", "drink", "drinkware", "beverage", "alcohol", "bar", "cup", "mug",
+        "phone", "smartphone", "mobile phone"
+    )
+
+    internal fun hasLocalizedToyEvidence(labels: List<Pair<String, Float>>): Boolean {
+        val toy = labels.filter { matchesAnyKeyword(it.first.lowercase(Locale.US), FIGURINE_OR_TOY_SCENE_KEYWORDS) }
+            .maxOfOrNull { it.second } ?: return false
+        val living = labels.filter { it.first.lowercase(Locale.US) in LIVING_HUMAN_SUBJECT_LABELS }
+            .maxOfOrNull { it.second } ?: 0f
+        return (toy >= 0.60f && toy > living) || (toy >= 0.52f && living < 0.45f)
+    }
 
     /** Explicit non-photographic art, drawing, illustration, stencil, graffiti, and cartoon labels. */
     private val ARTWORK_OR_DRAWING_LABELS: List<String> = listOf(

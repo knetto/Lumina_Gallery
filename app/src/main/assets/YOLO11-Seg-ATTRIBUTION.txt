@@ -1,0 +1,5 @@
+YOLO11s-seg INT8 (yolo11s-seg-int8.tflite)
+Pre-quantized TFLite instance segmentation model exported from Ultralytics YOLO11s-seg
+(COCO 80 classes, 640x640, INT8).
+Source: https://huggingface.co/EdgeFirst/yolo11-seg-tflite / https://github.com/ultralytics/ultralytics
+License: AGPL-3.0 (Ultralytics YOLO11).

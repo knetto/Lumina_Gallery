@@ -1,0 +1,6 @@
+InsightFace SCRFD-2.5G (face_detection_scrfd_2.5g.onnx) & MobileFaceNet (w600k_mbf.onnx)
+Source: https://github.com/deepinsight/insightface (buffalo_sc / buffalo_s packs)
+
+Code license: MIT License (Copyright (c) InsightFace Contributors).
+Pretrained model weights are distributed by InsightFace for non-commercial / personal use
+under the InsightFace model license: https://github.com/deepinsight/insightface#license

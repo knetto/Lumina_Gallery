@@ -74,7 +74,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val meanAnimalProb: Float,
         val foregroundMask: FloatArray? = null,
         val maskWidth: Int = 0,
-        val maskHeight: Int = 0
+        val maskHeight: Int = 0,
+        val cocoClassId: Int? = null
     )
 
     private data class TensorSpec(
@@ -108,7 +109,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val protosBuf: ByteBuffer,
         val animals: List<RawInstance>,
         val persons: List<RawInstance>,
-        val teddyBears: List<RawInstance> = emptyList()
+        val teddyBears: List<RawInstance> = emptyList(),
+        val printSurfaces: List<RawInstance> = emptyList()
     )
 
     private val inferenceLock = Any()
@@ -137,6 +139,7 @@ class SemanticSegmentationEngine(private val context: Context) {
     private var cachedBitmapH: Int = -1
     private var cachedMinAnimalScore: Float = 1f
     private var cachedMinPersonScore: Float = 1f
+    private var cachedMinTeddyScore: Float = 1f
     private var cachedSnapshot: InferenceSnapshot? = null
 
     private fun ensureInitialized(): Boolean {
@@ -231,10 +234,15 @@ class SemanticSegmentationEngine(private val context: Context) {
             cachedBitmapGenId == bitmap.generationId &&
             cachedBitmapW == bitmap.width &&
             cachedBitmapH == bitmap.height &&
-            cachedMinAnimalScore <= minAnimalScore + 1e-4f &&
-            cachedMinPersonScore <= minPersonScore + 1e-4f
+            cachedMinAnimalScore <= minAnimalScore &&
+            cachedMinPersonScore <= minPersonScore &&
+            cachedMinTeddyScore <= minTeddyScore
         ) {
-            return prevSnap
+            return prevSnap.copy(
+                animals = prevSnap.animals.filter { it.score >= minAnimalScore },
+                persons = prevSnap.persons.filter { it.score >= minPersonScore },
+                teddyBears = prevSnap.teddyBears.filter { it.score >= minTeddyScore }
+            )
         }
 
         val activeInterpreter = interpreter ?: return null
@@ -313,6 +321,9 @@ class SemanticSegmentationEngine(private val context: Context) {
             outMap[spec.index] = buf
         }
 
+        // The snapshot references the reusable prototype buffer. Invalidate it before
+        // inference can overwrite that buffer, including on an unsuccessful run.
+        cachedSnapshot = null
         val ok = runCatching {
             activeInterpreter.runForMultipleInputsOutputs(arrayOf<Any>(inBuf), outMap)
         }.isSuccess
@@ -327,6 +338,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         val rawAnimals = ArrayList<RawInstance>(16)
         val rawPersons = ArrayList<RawInstance>(16)
         val rawTeddys = ArrayList<RawInstance>(4)
+        val rawSurfaces = ArrayList<RawInstance>(8)
 
         val invDrawW = 1f / drawW.toFloat().coerceAtLeast(1f)
         val invDrawH = 1f / drawH.toFloat().coerceAtLeast(1f)
@@ -423,6 +435,14 @@ class SemanticSegmentationEngine(private val context: Context) {
                 }
             }
         }
+        for (cls in PRINT_SURFACE_CLASSES) {
+            val base = cls * numAnchors
+            val minSurfaceScore = if (cls == COCO_CLASS_BUS) 0.55f else 0.45f
+            for (a in 0 until numAnchors) {
+                val score = readDequantized(scoresBuf, sSpec, base + a)
+                if (score >= minSurfaceScore) decodeAnchor(a, cls, score)?.let(rawSurfaces::add)
+            }
+        }
 
         val keptAnimals = nmsInstances(rawAnimals, iouThreshold = 0.48f, maxKeep = 8)
         val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 14)
@@ -441,7 +461,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             protosBuf = protosBuf,
             animals = keptAnimals,
             persons = keptPersons,
-            teddyBears = keptTeddys
+            teddyBears = keptTeddys,
+            printSurfaces = nmsInstances(rawSurfaces, iouThreshold = 0.50f, maxKeep = 8)
         )
         cachedBitmapRef = java.lang.ref.WeakReference(bitmap)
         cachedBitmapGenId = bitmap.generationId
@@ -449,6 +470,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         cachedBitmapH = bitmap.height
         cachedMinAnimalScore = minAnimalScore
         cachedMinPersonScore = minPersonScore
+        cachedMinTeddyScore = minTeddyScore
         cachedSnapshot = snap
         return snap
     }
@@ -667,7 +689,14 @@ class SemanticSegmentationEngine(private val context: Context) {
             }
         }
 
-        val refined = refineAnimalMaskWithRgbColors(
+        // A two-tone coat can share a color with bedding. Keep the instance mask
+        // for cats and dogs, excluding pixels another instance owns more strongly.
+        val refined = if (animal.classId == COCO_CLASS_CAT || animal.classId == COCO_CLASS_DOG) {
+            FloatArray(animalProbs.size) { i ->
+                val a = animalProbs[i]
+                if (personProbs[i] > a || otherAnimalProbs[i] > a) 0f else a
+            }
+        } else refineAnimalMaskWithRgbColors(
             animalProbs = animalProbs,
             personProbs = personProbs,
             otherAnimalProbs = otherAnimalProbs,
@@ -766,7 +795,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             meanAnimalProb = (probSum / fgCount).coerceIn(0f, 1f),
             foregroundMask = tightMask,
             maskWidth = mW,
-            maskHeight = mH
+            maskHeight = mH,
+            cocoClassId = animal.classId
         )
     }
 
@@ -791,6 +821,58 @@ class SemanticSegmentationEngine(private val context: Context) {
                 teddyBears = snap.teddyBears.map { ScenePerson(it.origBox, it.score) }
             )
         }
+    }
+
+    /** A face printed on an object can satisfy both face detectors and the landmark model. */
+    internal fun findFacesOnObjects(
+        bitmap: Bitmap,
+        faces: List<PersonMemoryEngine.FaceBox>,
+        hasToyCue: Boolean
+    ): Set<PersonMemoryEngine.FaceBox> = synchronized(inferenceLock) {
+        if (faces.isEmpty() || !ensureInitialized()) return@synchronized emptySet()
+        val snap = runInferenceLocked(bitmap, 0.22f, 0.30f, if (hasToyCue) 0.24f else 0.35f)
+            ?: return@synchronized emptySet()
+        val persons = snap.persons.map { ScenePerson(it.origBox, it.score) }
+        val found = mutableSetOf<PersonMemoryEngine.FaceBox>()
+        val allowTeddySurfaceVeto = hasToyCue && !(persons.size >= 2 && faces.size >= 3)
+        val objects = if (allowTeddySurfaceVeto) snap.printSurfaces + snap.teddyBears else snap.printSurfaces
+        for (surface in objects) {
+            val box = surface.origBox
+            val covered = faces.filter { face ->
+                if (bestPersonScoreForFace(face, persons) >= 0.45f || !face.isValidBox ||
+                    boxIntersectionArea(face, box) < face.area * 0.95f) return@filter false
+                // Sample foreground pixels across the face. The enclosing rectangle can
+                // also contain people standing beside the object or crossing in front of it.
+                var logitSum = 0f
+                var centerLogit = 0f
+                var positiveSamples = 0
+                var sampleCount = 0
+                for (u in SURFACE_SAMPLES) for (v in SURFACE_SAMPLES) {
+                    val x = face.left + u * face.width
+                    val y = face.top + v * face.height
+                    val px = ((snap.padX + x * snap.drawW) * snap.protoW / snap.inputSize).toInt().coerceIn(0, snap.protoW - 1)
+                    val py = ((snap.padY + y * snap.drawH) * snap.protoH / snap.inputSize).toInt().coerceIn(0, snap.protoH - 1)
+                    val base = (py * snap.protoW + px) * snap.protoChannels
+                    var logit = 0f
+                    for (c in surface.maskCoefs.indices) {
+                        logit += surface.maskCoefs[c] * readDequantized(snap.protosBuf, snap.protosSpec, base + c)
+                    }
+                    if (logit >= 0.0f) positiveSamples++
+                    if (u == 0.50f && v == 0.50f) centerLogit = logit
+                    logitSum += logit
+                    sampleCount++
+                }
+                positiveSamples >= sampleCount - 1 &&
+                    centerLogit >= 0.85f &&
+                    (logitSum / sampleCount.coerceAtLeast(1)) >= 0.85f
+            }
+            if (surface.classId == COCO_CLASS_BUS) {
+                found += covered.filter { isFaceInVehicleAdRow(it, covered, box) }
+            } else {
+                found += covered
+            }
+        }
+        found
     }
 
     /**
@@ -876,6 +958,12 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val invH = 1f / imgH.toFloat()
                 val out = ArrayList<SemanticAnimalRegion>(snap.animals.size)
                 for (inst in snap.animals) {
+                    // A zoom window can cut through a sleeping animal. Its head alone
+                    // must not replace the complete instance already found in the photo.
+                    val b = inst.origBox
+                    if ((cL > 0 && b.left * cW < 4f) || (cT > 0 && b.top * cH < 4f) ||
+                        (cR < imgW && (1f - b.right) * cW < 4f) ||
+                        (cB < imgH && (1f - b.bottom) * cH < 4f)) continue
                     val traced = decodeAndTraceInstanceLocked(snap, cropBmp, inst, humansInCrop)
                     val localBox = traced?.tightBox ?: inst.origBox
                     val fullBox = PersonMemoryEngine.FaceBox(
@@ -902,7 +990,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 out.sortedByDescending { it.meanAnimalProb * (0.4f + it.areaFraction) }
             }
         } finally {
-            cropBmp.recycle()
+            if (cropBmp !== bitmap) cropBmp.recycle()
         }
     }
 
@@ -1038,7 +1126,8 @@ class SemanticSegmentationEngine(private val context: Context) {
     fun extractAnimalSilhouetteForPhoto(
         bitmap: Bitmap,
         targetBox: PersonMemoryEngine.FaceBox,
-        humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+        humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        expectedClass: Int? = null
     ): TracedAnimalResult? {
         val imgW = bitmap.width
         val imgH = bitmap.height
@@ -1052,7 +1141,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 minPersonScore = 0.26f
             ) ?: return@synchronized null
             val chosen = selectBestAnimalInstance(
-                instances = snap.animals,
+                instances = snap.animals.filter { expectedClass == null || it.classId == expectedClass },
                 boxOf = { it.origBox },
                 scoreOf = { it.score },
                 targetBox = targetBox
@@ -1094,7 +1183,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                             minPersonScore = 0.24f
                         ) ?: return@synchronized
                         val chosenZ = selectBestAnimalInstance(
-                            instances = snapZ.animals,
+                            instances = snapZ.animals.filter { expectedClass == null || it.classId == expectedClass },
                             boxOf = { it.origBox },
                             scoreOf = { it.score },
                             targetBox = targetInCrop
@@ -1122,18 +1211,14 @@ class SemanticSegmentationEngine(private val context: Context) {
                         val rank = chosenZ.score * 0.60f + containment * 0.25f + iou * 0.25f
                         if (rank > bestZoomedRank) {
                             bestZoomedRank = rank
-                            bestZoomed = TracedAnimalResult(
+                            bestZoomed = tracedZ.copy(
                                 contourNormalized = fullPts,
-                                tightBox = fullTight,
-                                meanAnimalProb = tracedZ.meanAnimalProb,
-                                foregroundMask = tracedZ.foregroundMask,
-                                maskWidth = tracedZ.maskWidth,
-                                maskHeight = tracedZ.maskHeight
+                                tightBox = fullTight
                             )
                         }
                     }
                 } finally {
-                    cropBmp.recycle()
+                    if (cropBmp !== bitmap) cropBmp.recycle()
                 }
             }
             bestZoomed ?: return null
@@ -1178,7 +1263,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     b.takeIf { it.width >= 0.02f && it.height >= 0.02f }
                 }
                 val chosen2 = selectBestAnimalInstance(
-                    instances = snap2.animals,
+                    instances = snap2.animals.filter { it.classId == stage1.cocoClassId },
                     boxOf = { it.origBox },
                     scoreOf = { it.score },
                     targetBox = targetInS2
@@ -1200,20 +1285,16 @@ class SemanticSegmentationEngine(private val context: Context) {
                 )
                 val iou = PersonMemoryEngine.computeIoU(fullTight, tight)
                 if (iou >= 0.50f && fullPts.size >= 16) {
-                    TracedAnimalResult(
+                    traced2.copy(
                         contourNormalized = fullPts,
-                        tightBox = fullTight,
-                        meanAnimalProb = traced2.meanAnimalProb,
-                        foregroundMask = traced2.foregroundMask,
-                        maskWidth = traced2.maskWidth,
-                        maskHeight = traced2.maskHeight
+                        tightBox = fullTight
                     )
                 } else {
                     stage1
                 }
             }
         } finally {
-            s2Bmp.recycle()
+            if (s2Bmp !== bitmap) s2Bmp.recycle()
         }
     }
 
@@ -1230,7 +1311,34 @@ class SemanticSegmentationEngine(private val context: Context) {
     }
 
     companion object {
-        private const val MODEL_ASSET_NAME = "yolov8n-seg-int8.tflite"
+        private const val COCO_CLASS_BUS = 5
+        private const val COCO_CLASS_BOTTLE = 39
+        private const val COCO_CLASS_CUP = 41
+        private const val COCO_CLASS_CELL_PHONE = 67
+        private val PRINT_SURFACE_CLASSES = intArrayOf(
+            COCO_CLASS_BUS, COCO_CLASS_BOTTLE, COCO_CLASS_CUP, 62, 63, COCO_CLASS_CELL_PHONE, 73
+        ) // bus, bottle, cup, TV, laptop, cell phone, book
+        private val SURFACE_SAMPLES = floatArrayOf(0.20f, 0.50f, 0.80f)
+
+        internal fun isFaceInVehicleAdRow(
+            target: PersonMemoryEngine.FaceBox,
+            covered: List<PersonMemoryEngine.FaceBox>,
+            vehicle: PersonMemoryEngine.FaceBox
+        ): Boolean {
+            val lowerY = vehicle.top + 0.48f * vehicle.height
+            if (target.centerY < lowerY) return false
+            // Ad portraits are often printed in a row or multi-row collage on the bodywork below the windows.
+            // Preserve a passenger at a window, or 1-2 people standing beside a vehicle.
+            val lowerBodyFaces = covered.filter { it.centerY >= lowerY }
+            if (lowerBodyFaces.size < 3) return false
+            return lowerBodyFaces.count { other ->
+                abs(target.centerY - other.centerY) <= target.height * 0.50f &&
+                    other.height in (target.height * 0.62f)..(target.height * 1.6f)
+            } >= 3 || lowerBodyFaces.count { other ->
+                other.height in (target.height * 0.50f)..(target.height * 2.0f)
+            } >= 4
+        }
+        private const val MODEL_ASSET_NAME = "yolo11s-seg-int8.tflite"
         private const val DEFAULT_INPUT_SIZE = 640
         private const val COCO_CLASS_COUNT = 80
         private const val MASK_PROTO_CHANNELS = 32
@@ -1347,14 +1455,17 @@ class SemanticSegmentationEngine(private val context: Context) {
             faceBox: PersonMemoryEngine.FaceBox,
             animals: List<SceneAnimal>,
             persons: List<ScenePerson>,
-            teddyBears: List<ScenePerson> = emptyList()
+            teddyBears: List<ScenePerson> = emptyList(),
+            meshConfirmed: Boolean = false,
+            faceCount: Int = 1
         ): Boolean {
             if (!faceBox.isValidBox) return false
             val personScore = bestPersonScoreForFace(faceBox, persons)
             val faceArea = faceBox.area.coerceAtLeast(1e-6f)
 
             for (animal in animals) {
-                if (animal.score < 0.30f || !animal.box.isValidBox) continue
+                val minimumScore = if (meshConfirmed) 0.65f else 0.30f
+                if (animal.score < minimumScore || !animal.box.isValidBox) continue
                 val containment = boxIntersectionArea(faceBox, animal.box) / faceArea
                 val iou = PersonMemoryEngine.computeIoU(faceBox, animal.box)
                 if (containment >= 0.55f || iou >= 0.25f) {
@@ -1364,8 +1475,11 @@ class SemanticSegmentationEngine(private val context: Context) {
                     }
                 }
             }
+            val inMultiPersonGroup = persons.size >= 2 && faceCount >= 3
             for (teddy in teddyBears) {
-                if (teddy.score < 0.35f || !teddy.box.isValidBox) continue
+                if (inMultiPersonGroup && (meshConfirmed || personScore >= 0.30f)) continue
+                val minimumScore = if (meshConfirmed) 0.65f else 0.35f
+                if (teddy.score < minimumScore || !teddy.box.isValidBox) continue
                 val containment = boxIntersectionArea(faceBox, teddy.box) / faceArea
                 if (containment >= 0.55f && personScore < 0.45f) return true
             }

@@ -144,7 +144,10 @@ class FaceEmbeddingEngine(private val context: Context) {
         val smilingProb: Float?,
         val sourceTileScale: Float = 1f,
         val neuralConfidence: Float? = null,
-        val detectedByMlKit: Boolean = false
+        val detectedByMlKit: Boolean = false,
+        val yuNetConfidence: Float? = null,
+        val scrfdConfidence: Float? = null,
+        val meshConfirmed: Boolean = false
     ) {
         val width: Float get() = (right - left).coerceAtLeast(0f)
         val height: Float get() = (bottom - top).coerceAtLeast(0f)
@@ -152,9 +155,23 @@ class FaceEmbeddingEngine(private val context: Context) {
         val centerY: Float get() = (top + bottom) * 0.5f
         val hasClassification: Boolean
             get() = leftEyeOpenProb != null || rightEyeOpenProb != null || smilingProb != null
+        val faceConfidence: Float
+            get() = maxOf(neuralConfidence ?: 0f, yuNetConfidence ?: 0f, scrfdConfidence ?: 0f)
+        val hasStrongNeuralDetector: Boolean
+            get() = scrfdConfidence != null || yuNetConfidence != null
+        val corroborated: Boolean
+            get() {
+                var count = 0
+                if (detectedByMlKit) count++
+                if (neuralConfidence != null) count++
+                if (yuNetConfidence != null) count++
+                if (scrfdConfidence != null) count++
+                return count >= 2
+            }
 
         fun isWeakUnconfirmedDetection(cropHumanConfidence: Float): Boolean =
-            !detectedByMlKit && neuralConfidence != null && neuralConfidence < 0.74f && cropHumanConfidence < 0.45f
+            !detectedByMlKit && yuNetConfidence == null && scrfdConfidence == null && neuralConfidence != null &&
+                neuralConfidence < 0.74f && cropHumanConfidence < 0.45f
 
         val primaryMouthPoint: FaceClusteringEngine.Point2D?
             get() = when {

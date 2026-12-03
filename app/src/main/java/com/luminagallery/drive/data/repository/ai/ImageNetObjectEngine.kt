@@ -39,8 +39,17 @@ class ImageNetObjectEngine(private val context: Context) {
     private var outputCount: Int = 1000
     private var outputScale: Float = 1f / 256f
     private var outputZeroPoint: Int = 0
+    private var featureOutputIndex: Int = -1
+    private var featureOutputDataType: DataType = DataType.INT8
+    private var featureOutputCount: Int = 0
+    private var featureOutputScale: Float = 1f
+    private var featureOutputZeroPoint: Int = 0
     private var initAttempted: Boolean = false
     private var reusableInputBuffer: ByteBuffer? = null
+    private var reusableProbU8: Array<ByteArray>? = null
+    private var reusableProbF32: Array<FloatArray>? = null
+    private var reusableFeatI8: Array<ByteArray>? = null
+    private var reusableFeatF32: Array<FloatArray>? = null
 
     private fun ensureInitialized(): Boolean {
         if (interpreter != null && labels.isNotEmpty()) return true
@@ -84,6 +93,21 @@ class ImageNetObjectEngine(private val context: Context) {
                 if (outQ.scale > 0f) {
                     outputScale = outQ.scale
                     outputZeroPoint = outQ.zeroPoint
+                }
+                featureOutputIndex = -1
+                featureOutputCount = 0
+                if (created.outputTensorCount >= 2) {
+                    val featTensor = created.getOutputTensor(1)
+                    val fShape = featTensor.shape()
+                    val fDim = fShape.lastOrNull() ?: 0
+                    if (fDim >= 256) {
+                        featureOutputIndex = 1
+                        featureOutputCount = fDim
+                        featureOutputDataType = featTensor.dataType()
+                        val fQ = featTensor.quantizationParams()
+                        featureOutputScale = if (fQ.scale > 0f) fQ.scale else 1f
+                        featureOutputZeroPoint = fQ.zeroPoint
+                    }
                 }
                 interpreter = created
             }
@@ -212,7 +236,66 @@ class ImageNetObjectEngine(private val context: Context) {
         return out
     }
 
-    private fun buildInputBuffer(pixels: IntArray, w: Int, h: Int): ByteBuffer {
+    /**
+     * Extracts a background-free, horizontal-flip TTA normalized 1,280-dim visual embedding from
+     * EfficientNet-Lite2's penultimate pooled representation (`Squeeze1`), using signed square-root
+     * power normalization + zero-centering to eliminate ReLU6 positive bias for fine-grained Pet Re-ID.
+     */
+    fun computeMaskedVisualEmbedding(
+        petCrop: Bitmap,
+        foregroundMask: FloatArray? = null,
+        maskWidth: Int = 0,
+        maskHeight: Int = 0
+    ): FloatArray? = synchronized(inferenceLock) {
+        if (!ensureInitialized() || featureOutputIndex < 0 || featureOutputCount < 256) return@synchronized null
+        val interp = interpreter ?: return@synchronized null
+        val w = inputWidth
+        val h = inputHeight
+        val resized = if (petCrop.width == w && petCrop.height == h) {
+            petCrop
+        } else {
+            runCatching { Bitmap.createScaledBitmap(petCrop, w, h, true) }.getOrNull() ?: return@synchronized null
+        }
+        try {
+            val pixels = IntArray(w * h)
+            resized.getPixels(pixels, 0, w, 0, 0, w, h)
+            if (foregroundMask != null && maskWidth >= 8 && maskHeight >= 8 &&
+                foregroundMask.size >= maskWidth * maskHeight
+            ) {
+                PetVisualEmbeddingEngine.applySoftForegroundMaskInPlace(
+                    pixels, w, h, foregroundMask, maskWidth, maskHeight
+                )
+            }
+            val v1 = runFeaturePass(interp, pixels, w, h, flipHorizontal = false) ?: return@synchronized null
+            val v2 = runFeaturePass(interp, pixels, w, h, flipHorizontal = true)
+            val avg = if (v2 != null && v2.size == v1.size) {
+                FloatArray(v1.size) { i -> 0.5f * (v1[i] + v2[i]) }
+            } else {
+                v1
+            }
+            normalizePenultimateEmbedding(avg)
+        } finally {
+            if (resized !== petCrop) resized.recycle()
+        }
+    }
+
+    private fun runFeaturePass(
+        interp: Interpreter,
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        flipHorizontal: Boolean
+    ): FloatArray? = runCatching {
+        val inputBuf = buildInputBuffer(pixels, w, h, flipHorizontal)
+        runRawOutputs(interp, inputBuf).second
+    }.getOrNull()
+
+    private fun buildInputBuffer(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        flipHorizontal: Boolean = false
+    ): ByteBuffer {
         val elemBytes = if (inputDataType == DataType.FLOAT32) 4 else 1
         val neededBytes = w * h * 3 * elemBytes
         val buf = reusableInputBuffer?.takeIf { it.capacity() == neededBytes }
@@ -222,28 +305,40 @@ class ImageNetObjectEngine(private val context: Context) {
         buf.rewind()
         when (inputDataType) {
             DataType.UINT8 -> {
-                for (px in pixels) {
-                    buf.put(((px shr 16) and 0xFF).toByte())
-                    buf.put(((px shr 8) and 0xFF).toByte())
-                    buf.put((px and 0xFF).toByte())
+                for (y in 0 until h) {
+                    val row = y * w
+                    for (x in 0 until w) {
+                        val px = pixels[row + if (flipHorizontal) (w - 1 - x) else x]
+                        buf.put(((px shr 16) and 0xFF).toByte())
+                        buf.put(((px shr 8) and 0xFF).toByte())
+                        buf.put((px and 0xFF).toByte())
+                    }
                 }
             }
             DataType.INT8 -> {
                 val invScale = if (inputScale > 0f) 1f / inputScale else 128f
-                for (px in pixels) {
-                    val rNorm = (((px shr 16) and 0xFF) - 127.5f) / 128.0f
-                    val gNorm = (((px shr 8) and 0xFF) - 127.5f) / 128.0f
-                    val bNorm = ((px and 0xFF) - 127.5f) / 128.0f
-                    buf.put((rNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
-                    buf.put((gNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
-                    buf.put((bNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                for (y in 0 until h) {
+                    val row = y * w
+                    for (x in 0 until w) {
+                        val px = pixels[row + if (flipHorizontal) (w - 1 - x) else x]
+                        val rNorm = (((px shr 16) and 0xFF) - 127.5f) / 128.0f
+                        val gNorm = (((px shr 8) and 0xFF) - 127.5f) / 128.0f
+                        val bNorm = ((px and 0xFF) - 127.5f) / 128.0f
+                        buf.put((rNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                        buf.put((gNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                        buf.put((bNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                    }
                 }
             }
             else -> {
-                for (px in pixels) {
-                    buf.putFloat((((px shr 16) and 0xFF) - 127.5f) / 128.0f)
-                    buf.putFloat((((px shr 8) and 0xFF) - 127.5f) / 128.0f)
-                    buf.putFloat(((px and 0xFF) - 127.5f) / 128.0f)
+                for (y in 0 until h) {
+                    val row = y * w
+                    for (x in 0 until w) {
+                        val px = pixels[row + if (flipHorizontal) (w - 1 - x) else x]
+                        buf.putFloat((((px shr 16) and 0xFF) - 127.5f) / 128.0f)
+                        buf.putFloat((((px shr 8) and 0xFF) - 127.5f) / 128.0f)
+                        buf.putFloat(((px and 0xFF) - 127.5f) / 128.0f)
+                    }
                 }
             }
         }
@@ -251,27 +346,61 @@ class ImageNetObjectEngine(private val context: Context) {
         return buf
     }
 
-    private fun runAndDequantize(interp: Interpreter, inputBuffer: ByteBuffer): FloatArray {
-        val rawFloat = when (outputDataType) {
+    private fun runRawOutputs(interp: Interpreter, inputBuffer: ByteBuffer): Pair<FloatArray, FloatArray?> {
+        val probObj: Any = when (outputDataType) {
+            DataType.UINT8, DataType.INT8 -> reusableProbU8?.takeIf { it[0].size == outputCount }
+                ?: Array(1) { ByteArray(outputCount) }.also { reusableProbU8 = it }
+            else -> reusableProbF32?.takeIf { it[0].size == outputCount }
+                ?: Array(1) { FloatArray(outputCount) }.also { reusableProbF32 = it }
+        }
+        val featObj: Any? = if (featureOutputIndex >= 0 && featureOutputCount > 0) {
+            when (featureOutputDataType) {
+                DataType.UINT8, DataType.INT8 -> reusableFeatI8?.takeIf { it[0].size == featureOutputCount }
+                    ?: Array(1) { ByteArray(featureOutputCount) }.also { reusableFeatI8 = it }
+                else -> reusableFeatF32?.takeIf { it[0].size == featureOutputCount }
+                    ?: Array(1) { FloatArray(featureOutputCount) }.also { reusableFeatF32 = it }
+            }
+        } else null
+
+        if (featObj != null) {
+            interp.runForMultipleInputsOutputs(
+                arrayOf<Any>(inputBuffer),
+                mapOf(0 to probObj, featureOutputIndex to featObj)
+            )
+        } else {
+            interp.run(inputBuffer, probObj)
+        }
+
+        val rawProbs = when (outputDataType) {
             DataType.UINT8 -> {
-                val outBytes = Array(1) { ByteArray(outputCount) }
-                interp.run(inputBuffer, outBytes)
-                val row = outBytes[0]
+                val row = (probObj as Array<ByteArray>)[0]
                 FloatArray(outputCount) { i -> ((row[i].toInt() and 0xFF) - outputZeroPoint) * outputScale }
             }
             DataType.INT8 -> {
-                val outBytes = Array(1) { ByteArray(outputCount) }
-                interp.run(inputBuffer, outBytes)
-                val row = outBytes[0]
+                val row = (probObj as Array<ByteArray>)[0]
                 FloatArray(outputCount) { i -> (row[i].toInt() - outputZeroPoint) * outputScale }
             }
-            else -> {
-                val outFloats = Array(1) { FloatArray(outputCount) }
-                interp.run(inputBuffer, outFloats)
-                outFloats[0]
-            }
+            else -> (probObj as Array<FloatArray>)[0].copyOf()
         }
 
+        val rawFeat = featObj?.let { obj ->
+            when (featureOutputDataType) {
+                DataType.UINT8 -> {
+                    val row = (obj as Array<ByteArray>)[0]
+                    FloatArray(featureOutputCount) { i -> ((row[i].toInt() and 0xFF) - featureOutputZeroPoint) * featureOutputScale }
+                }
+                DataType.INT8 -> {
+                    val row = (obj as Array<ByteArray>)[0]
+                    FloatArray(featureOutputCount) { i -> (row[i].toInt() - featureOutputZeroPoint) * featureOutputScale }
+                }
+                else -> (obj as Array<FloatArray>)[0].copyOf()
+            }
+        }
+        return rawProbs to rawFeat
+    }
+
+    private fun runAndDequantize(interp: Interpreter, inputBuffer: ByteBuffer): FloatArray {
+        val rawFloat = runRawOutputs(interp, inputBuffer).first
         return normalizeOutputToProbabilities(rawFloat)
     }
 
@@ -280,7 +409,13 @@ class ImageNetObjectEngine(private val context: Context) {
             runCatching { interpreter?.close() }
             interpreter = null
             initAttempted = false
+            featureOutputIndex = -1
+            featureOutputCount = 0
             reusableInputBuffer = null
+            reusableProbU8 = null
+            reusableProbF32 = null
+            reusableFeatI8 = null
+            reusableFeatF32 = null
         }
     }
 
@@ -288,6 +423,27 @@ class ImageNetObjectEngine(private val context: Context) {
         private const val MODEL_ASSET_NAME = "efficientnet_lite2.tflite"
         private const val LABELS_ASSET_NAME = "imagenet_1000_labels.txt"
         private const val DEFAULT_INPUT_SIZE = 260
+
+        /**
+         * Signed square-root power normalization + zero-centering + L2 normalization for ReLU6
+         * penultimate features, removing positive-cone bias so different pets center cleanly near 0.2.
+         */
+        internal fun normalizePenultimateEmbedding(raw: FloatArray): FloatArray {
+            if (raw.isEmpty()) return raw
+            val transformed = FloatArray(raw.size)
+            var sum = 0.0
+            for (i in raw.indices) {
+                val v = raw[i]
+                val s = if (!v.isFinite()) 0f else if (v >= 0f) kotlin.math.sqrt(v) else -kotlin.math.sqrt(-v)
+                transformed[i] = s
+                sum += s.toDouble()
+            }
+            val mean = (sum / raw.size.toDouble()).toFloat()
+            for (i in transformed.indices) {
+                transformed[i] -= mean
+            }
+            return FaceClusteringEngine.l2Normalize(transformed)
+        }
 
         /**
          * Converts raw dequantized model outputs into a probability vector.

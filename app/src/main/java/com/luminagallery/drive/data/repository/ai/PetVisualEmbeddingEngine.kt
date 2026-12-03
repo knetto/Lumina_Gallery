@@ -97,9 +97,12 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         petCrop: Bitmap,
         foregroundMask: FloatArray? = null,
         maskWidth: Int = 0,
-        maskHeight: Int = 0
+        maskHeight: Int = 0,
+        auxiliaryEmbedding: FloatArray? = null
     ): FloatArray? = synchronized(inferenceLock) {
-        val interp = ensureInterpreter() ?: return@synchronized null
+        val interp = ensureInterpreter() ?: return@synchronized auxiliaryEmbedding?.let {
+            projectToCompactSubspace(it, PetRecognitionEngine.PET_VISUAL_SLOTS)
+        }
         val w = inputWidth
         val h = inputHeight
         val resized = if (petCrop.width == w && petCrop.height == h) {
@@ -122,12 +125,35 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 v1 != null && v2 != null -> FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
                 v1 != null -> v1
                 v2 != null -> v2
-                else -> return@synchronized null
+                else -> return@synchronized auxiliaryEmbedding?.let {
+                    projectToCompactSubspace(it, PetRecognitionEngine.PET_VISUAL_SLOTS)
+                }
             }
-            projectToCompactSubspace(combined, PetRecognitionEngine.PET_VISUAL_SLOTS)
+            val fused = if (auxiliaryEmbedding != null && auxiliaryEmbedding.size >= 256) {
+                val mv3Centered = zeroCenterAndNormalize(combined)
+                val out = FloatArray(mv3Centered.size + auxiliaryEmbedding.size)
+                for (i in mv3Centered.indices) out[i] = mv3Centered[i] * 0.55f
+                val off = mv3Centered.size
+                for (i in auxiliaryEmbedding.indices) out[off + i] = auxiliaryEmbedding[i] * 0.835f
+                FaceClusteringEngine.l2Normalize(out)
+            } else {
+                combined
+            }
+            projectToCompactSubspace(fused, PetRecognitionEngine.PET_VISUAL_SLOTS)
         } finally {
             if (resized !== petCrop) resized.recycle()
         }
+    }
+
+    private fun zeroCenterAndNormalize(vec: FloatArray): FloatArray {
+        if (vec.isEmpty()) return vec
+        var sum = 0.0
+        for (v in vec) if (v.isFinite()) sum += v.toDouble()
+        val mean = (sum / vec.size.toDouble()).toFloat()
+        return FaceClusteringEngine.l2Normalize(FloatArray(vec.size) { i ->
+            val v = vec[i]
+            if (v.isFinite()) v - mean else 0f
+        })
     }
 
     private fun runSinglePass(

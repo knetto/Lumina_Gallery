@@ -643,6 +643,21 @@ internal object FaceOverlayGeometry {
         contourScreenPoints: List<Offset>? = null,
         isPet: Boolean = false
     ): Path {
+        // A pet box without a segmentation mask only establishes location. Mark
+        // the corners without filling the owner's hands or the surrounding scene.
+        if (isPet && (contourScreenPoints?.size ?: 0) < 12) {
+            val length = minOf(faceRect.width, faceRect.height) * 0.18f
+            return Path().apply {
+                for (x in listOf(faceRect.left, faceRect.right)) {
+                    for (y in listOf(faceRect.top, faceRect.bottom)) {
+                        moveTo(x, y)
+                        lineTo(if (x == faceRect.left) x + length else x - length, y)
+                        moveTo(x, y)
+                        lineTo(x, if (y == faceRect.top) y + length else y - length)
+                    }
+                }
+            }
+        }
         val pts = if (!contourScreenPoints.isNullOrEmpty() && contourScreenPoints.size >= 12) {
             contourScreenPoints
         } else {

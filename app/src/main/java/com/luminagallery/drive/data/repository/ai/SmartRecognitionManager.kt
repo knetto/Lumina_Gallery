@@ -234,6 +234,9 @@ class SmartRecognitionManager(
     private val faceEngine = FaceEmbeddingEngine(context)
     private val petVisualEngine = PetVisualEmbeddingEngine(context)
     private val blazeFaceDetector = BlazeFaceFullRangeDetector(context)
+    private val scrfdDetector = ScrfdFaceDetector(context)
+    private val yuNetDetector = YuNetFaceDetector(context)
+    private val faceOutlineDetector = FaceOutlineDetector(context)
     private val objectEngine = ImageNetObjectEngine(context)
     private val metaPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val profileJson = Json { ignoreUnknownKeys = true }
@@ -385,6 +388,9 @@ class SmartRecognitionManager(
         semanticSegmentationEngine.close()
         objectEngine.close()
         blazeFaceDetector.close()
+        scrfdDetector.close()
+        yuNetDetector.close()
+        faceOutlineDetector.close()
     }
 
     private fun currentThermalThrottleDelayMs(runningInBackground: Boolean): Long {
@@ -2149,6 +2155,7 @@ class SmartRecognitionManager(
         val matchedPersonHeight: Float = 0f,
         val absEulerY: Float = 0f,
         val isBackgroundPasserby: Boolean = false,
+        val confirmedFace: Boolean = false,
         val torsoDescriptor: FloatArray? = null,
         val isDegradedNoDrift: Boolean = false
     )
@@ -2169,7 +2176,7 @@ class SmartRecognitionManager(
     ): Float {
         val sizeBonus = if (imageWidth > 0f) (cand.width / imageWidth).coerceIn(0f, 0.5f) else 0f
         val mlKitClassificationBonus = if (cand.hasClassification) 3.0f else 0f
-        val neuralBonus = (cand.neuralConfidence ?: 0f) * 2.2f
+        val neuralBonus = cand.faceConfidence * 2.2f
         return cand.landmarkCompletenessCount * 4f +
             mlKitClassificationBonus +
             neuralBonus +
@@ -2501,7 +2508,7 @@ class SmartRecognitionManager(
             runCatching {
                 val b = Bitmap.createScaledBitmap(source, tw, th, true)
                 if (neutralizeColorCast) {
-                    val mutable = if (b.isMutable && b.config == Bitmap.Config.ARGB_8888) b
+                    val mutable = if (b !== source && b.isMutable && b.config == Bitmap.Config.ARGB_8888) b
                     else b.copy(Bitmap.Config.ARGB_8888, true).also { if (b !== source) b.recycle() }
                     if (mutable != null) {
                         applyChannelBalancedMonochromeInPlace(mutable)
@@ -2569,6 +2576,17 @@ class SmartRecognitionManager(
                             sourceTileScale = 0.9f
                         )
                     )
+                    if (kotlin.math.abs(angleDeg) == 90f) {
+                        val rotScrfd = scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE)
+                        if (rotScrfd != null) {
+                            rawFound.addAll(rotScrfd)
+                        } else {
+                            yuNetDetector.detectPhoto(rotated)?.let(rawFound::addAll)
+                        }
+                    } else if (kotlin.math.abs(angleDeg) in 20f..45f || kotlin.math.abs(angleDeg) == 180f) {
+                        scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE)
+                            ?.let(rawFound::addAll)
+                    }
                     if (rawFound.isEmpty()) continue
 
                     val rad = Math.toRadians(-angleDeg.toDouble())
@@ -2936,6 +2954,9 @@ class SmartRecognitionManager(
             rightEyeOpenProb = kept.rightEyeOpenProb ?: dup.rightEyeOpenProb,
             smilingProb = kept.smilingProb ?: dup.smilingProb,
             neuralConfidence = mergedNeural,
+            yuNetConfidence = listOfNotNull(kept.yuNetConfidence, dup.yuNetConfidence).maxOrNull(),
+            scrfdConfidence = listOfNotNull(kept.scrfdConfidence, dup.scrfdConfidence).maxOrNull(),
+            meshConfirmed = kept.meshConfirmed || dup.meshConfirmed,
             detectedByMlKit = kept.detectedByMlKit || dup.detectedByMlKit
         )
     }
@@ -2973,17 +2994,53 @@ class SmartRecognitionManager(
         val rescueCandidates = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(pass1Candidates.size + 10)
         rescueCandidates.addAll(pass1Candidates)
 
-        // Neural Full-Range Face Detector (Google MediaPipe BlazeFace Full-Range, ~10ms on CPU):
-        // Excels at 2-5 m full-body portraits (cosplay/travel/conventions), sunglasses, bangs, and
-        // tilted faces that ML Kit's short-range detector can miss; NMS fuses neuralConfidence!
-        val blazePass1 = blazeFaceDetector.detectCandidates(
-            bitmap = baseBitmap,
-            minScore = 0.60f
-        )
-        if (blazePass1.isNotEmpty()) {
-            rescueCandidates.addAll(blazePass1)
+        val scrfdRaw = scrfdDetector.detectPhoto(baseBitmap, minScore = ScrfdFaceDecoder.RESCUE_MIN_SCORE)
+        val primaryNeural: List<FaceEmbeddingEngine.DetectedFaceCandidate>? = if (scrfdRaw != null) {
+            val accepted = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(scrfdRaw.size)
+            for (face in scrfdRaw) {
+                val score = face.scrfdConfidence ?: 0f
+                val box = face.toNormalizedBox(baseW, baseH)
+                if (score >= ScrfdFaceDecoder.DEFAULT_MIN_SCORE) {
+                    accepted.add(face)
+                } else {
+                    val mlOverlap = pass1Candidates.any {
+                        PersonMemoryEngine.computeIoU(it.toNormalizedBox(baseW, baseH), box) >= 0.42f
+                    }
+                    if (mlOverlap) {
+                        accepted.add(face)
+                    } else if (faceOutlineDetector.contour(baseBitmap, box, face.eulerZ) != null) {
+                        accepted.add(face.copy(meshConfirmed = true))
+                    }
+                }
+            }
+            accepted
+        } else {
+            yuNetDetector.detectPhoto(baseBitmap)
         }
-        if (rescueCandidates.isEmpty() && !forceDeepRescue && !hasBabyCue && !hasHumanOrGroupCue && !hasDistantHumanCue &&
+        rescueCandidates.addAll(primaryNeural.orEmpty())
+        // BlazeFace still picks up some faces in deep shadow. Keep an additional
+        // location only if the independent face mesh can trace that same face.
+        for (face in blazeFaceDetector.detectCandidates(baseBitmap, minScore = 0.60f)) {
+            if (primaryNeural == null) {
+                rescueCandidates.add(face)
+                continue
+            }
+            val box = face.toNormalizedBox(baseW, baseH)
+            if (primaryNeural.none {
+                    PersonMemoryEngine.computeIoU(it.toNormalizedBox(baseW, baseH), box) >= 0.42f
+                } && faceOutlineDetector.contour(baseBitmap, box, face.eulerZ) != null) {
+                rescueCandidates.add(face.copy(meshConfirmed = true))
+            }
+        }
+        // Sideways groups can look like background to the upright scene classifier.
+        // Test the two orientations before using that classifier to skip the image.
+        val checkedQuarterTurns = !item.isVideo && (rescueCandidates.isEmpty() ||
+            rescueCandidates.any { kotlin.math.abs(it.eulerZ) >= 55f })
+        if (checkedQuarterTurns) {
+            rescueCandidates.addAll(runRotatedRescueFacePass(baseBitmap, floatArrayOf(-90f, 90f), stopOnFirstHit = false))
+        }
+        val hasNeonColorCast = hasExtremeColorCast(baseBitmap)
+        if (rescueCandidates.isEmpty() && !forceDeepRescue && !hasNeonColorCast && !hasBabyCue && !hasHumanOrGroupCue && !hasDistantHumanCue &&
             SmartObjectVocabulary.isPrintedObjectOrConfectionCrop(wholePhotoMlLabels, emptyList())
         ) {
             return GroupDetectionResult(baseBitmap, ownsWorkingBitmap = false, candidates = emptyList(), isGroupScene = false)
@@ -3000,7 +3057,7 @@ class SmartRecognitionManager(
                 hasNearbyChildHint = nearbyChildBox != null,
                 hasScenePersons = hasScenePersons,
                 sceneRanAndFoundZeroPersons = false,
-                hasNeonColorCast = false,
+                hasNeonColorCast = hasNeonColorCast,
                 rawMlLabels = wholePhotoMlLabels,
                 wholeAnimal = wholePhotoAnimal
             )
@@ -3011,7 +3068,6 @@ class SmartRecognitionManager(
         // Foreground Main-Subject Rescue Pass 1: Padded downscale catches giant close-ups, 2-person
         // edge-cropped selfies (even when the OTHER person already passed Pass 1!), and neon/purple
         // club lighting (via energy-weighted monochrome auto-leveling + dual ML Kit & BlazeFace!).
-        val hasNeonColorCast = hasExtremeColorCast(baseBitmap)
         val hasClearForegroundPass1 = rescueCandidates.any { it.width >= baseW * 0.11f }
         val hasLargeCloseupPass1 = rescueCandidates.any { it.width >= baseW * 0.22f }
         if (forceDeepRescue ||
@@ -3051,7 +3107,7 @@ class SmartRecognitionManager(
         if (!item.isVideo && (forceDeepRescue || hasBabyCue || !isPureAnimalOrDocScene)) {
             // The upright detection may be the parent holding a sideways baby. Try both
             // orientations even when the first angle redetects the parent.
-            if (hasBabyCue || forceDeepRescue) {
+            if (!checkedQuarterTurns && (hasBabyCue || forceDeepRescue)) {
                 rescueCandidates.addAll(runRotatedRescueFacePass(baseBitmap, floatArrayOf(-90f, 90f), stopOnFirstHit = false))
             }
             val shouldRunTiltRescue = forceDeepRescue ||
@@ -3077,11 +3133,13 @@ class SmartRecognitionManager(
                     )
                 )
             }
-            val hasUnmatchedMultiPerson = sceneOverview != null &&
-                sceneOverview.persons.size >= 2 &&
-                rescueCandidates.size < sceneOverview.persons.size
+            val hasUnmatchedMultiPerson = hasMultipleScenePersons && sceneOverview != null &&
+                SemanticSegmentationEngine.computeUnmatchedPersonHeadTiles(
+                    sceneOverview.persons, rescueCandidates.map { it.toNormalizedBox(baseW, baseH) },
+                    baseBitmap.width, baseBitmap.height, maxTiles = 1
+                ).isNotEmpty()
             val alreadySawSideways = rescueCandidates.any { kotlin.math.abs(it.eulerZ) >= 55f }
-            val shouldRunSidewaysRescue = !hasBabyCue && !forceDeepRescue && (
+            val shouldRunSidewaysRescue = !checkedQuarterTurns && !hasBabyCue && !forceDeepRescue && (
                 (rescueCandidates.isEmpty() && (hasHumanOrGroupCue || hasDistantHumanCue || hasScenePersons)) ||
                     hasUnmatchedMultiPerson ||
                     alreadySawSideways
@@ -3106,7 +3164,7 @@ class SmartRecognitionManager(
 
         val hasSmallSingleFace = preTileMerged.size == 1 && preTileMerged[0].width < baseW * 0.14f
         val confirmedPortrait = preTileMerged.singleOrNull()?.let {
-            (it.width >= baseW * 0.22f && it.detectedByMlKit && (it.neuralConfidence ?: 0f) >= 0.76f) ||
+            (it.width >= baseW * 0.22f && it.detectedByMlKit && it.faceConfidence >= 0.76f) ||
                 (it.width >= baseW * 0.14f && sceneOverview != null && sceneOverview.persons.size <= 1 && !hasGroupLabel && !hasBabyCue)
         } == true
         // If Pass 1 + BlazeFace found 0 faces on a real photo (not a pure close-up animal or text
@@ -3192,7 +3250,7 @@ class SmartRecognitionManager(
         ) else null
         val childTile = missingChildBox?.let { ChildPhotoBurst.searchTile(it, workBitmap.width, workBitmap.height) }
         val tiles = (baseTiles + listOfNotNull(neighborBandTile, childTile)).distinct()
-        if (tiles.isEmpty()) {
+        if (tiles.isEmpty() && !hasUnmatchedScenePersons) {
             return GroupDetectionResult(
                 workingBitmap = workBitmap,
                 ownsWorkingBitmap = ownsWorkBitmap,
@@ -3251,14 +3309,11 @@ class SmartRecognitionManager(
                         )
                     )
                 }
-                // Neural BlazeFace Full-Range backup on tiles catches full-body/cosplay/sunglasses faces
-                rawTileCandidates.addAll(
-                    blazeFaceDetector.detectCandidates(
-                        bitmap = tileBmp,
-                        minScore = 0.62f,
-                        sourceTileScale = tileScale
-                    )
-                )
+                // Give distant group members a higher effective resolution on the existing tiles.
+                val tileHits = scrfdDetector.detect(tileBmp, minScore = 0.64f, sourceTileScale = tileScale)
+                    ?: yuNetDetector.detect(tileBmp)?.map { it.copy(sourceTileScale = tileScale) }
+                    ?: blazeFaceDetector.detectCandidates(tileBmp, minScore = 0.62f, sourceTileScale = tileScale)
+                rawTileCandidates.addAll(tileHits)
                 // Under extreme neon/club lighting, also run channel-balanced monochrome on the tile if RGB missed
                 if (hasNeonColorCast && rawTileCandidates.isEmpty()) {
                     val monoTile = runCatching { tileBmp.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull()
@@ -3353,7 +3408,7 @@ class SmartRecognitionManager(
                 }
             } finally {
                 if (tileBmp !== rawTileBmp) tileBmp.recycle()
-                rawTileBmp.recycle()
+                if (rawTileBmp !== workBitmap) rawTileBmp.recycle()
             }
         }
 
@@ -3494,7 +3549,7 @@ class SmartRecognitionManager(
                                 }
                             } finally {
                                 if (upRt !== rawRt) upRt.recycle()
-                                rawRt.recycle()
+                                if (rawRt !== rotBmp) rawRt.recycle()
                             }
                         }
                     }
@@ -3553,6 +3608,8 @@ class SmartRecognitionManager(
                             localHits.add(FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(mlFace, sourceTileScale = hScale))
                         }
                         localHits.addAll(blazeFaceDetector.detectCandidates(headBmp, minScore = 0.56f, sourceTileScale = hScale))
+                        scrfdDetector.detect(headBmp, minScore = 0.58f, sourceTileScale = hScale)?.let(localHits::addAll)
+                            ?: yuNetDetector.detect(headBmp)?.let(localHits::addAll)
 
                         if (localHits.isEmpty()) {
                             val liftedHead = runCatching { headBmp.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull()
@@ -3602,7 +3659,7 @@ class SmartRecognitionManager(
                         }
                     } finally {
                         if (headBmp !== rawHead) headBmp.recycle()
-                        rawHead.recycle()
+                        if (rawHead !== workBitmap) rawHead.recycle()
                     }
                 }
                 if (headRescued.isNotEmpty()) {
@@ -3622,6 +3679,59 @@ class SmartRecognitionManager(
             candidates = merged,
             isGroupScene = merged.size >= 2 || hasGroupLabel
         )
+    }
+
+    /** Verify the same location with a different face model when there is no supporting person box. */
+    private fun verifyIsolatedFace(
+        bitmap: Bitmap,
+        candidate: FaceEmbeddingEngine.DetectedFaceCandidate,
+        personScore: Float
+    ): Boolean? {
+        if (candidate.meshConfirmed && candidate.hasStrongNeuralDetector) return true
+        if (candidate.hasStrongNeuralDetector && candidate.corroborated) return true
+        // Hands, wrists, elbows, and clothing also sit inside a YOLO person box (personScore >= 0.45f).
+        // Only skip cross-detector verification when a strong neural face detector (SCRFD/YuNet) already fired!
+        if (personScore >= 0.45f && candidate.hasStrongNeuralDetector) return null
+        val crop = faceEngine.extractUprightFaceCrop(bitmap, candidate, paddingFactor = 2.4f, outputSize = 256)
+            ?: return null
+        return try {
+            fun matchesCenter(hits: List<FaceEmbeddingEngine.DetectedFaceCandidate>?): Boolean? =
+                hits?.any {
+                    val box = it.toNormalizedBox(crop.width.toFloat(), crop.height.toFloat())
+                    // The input face spans about 1/2.4 of this upright crop. A smaller neighbor
+                    // can also be visible in a group portrait, but cannot confirm the target.
+                    box.centerX in 0.34f..0.66f && box.centerY in 0.34f..0.66f &&
+                        maxOf(box.width, box.height) in 0.22f..0.68f
+                }
+
+            if (candidate.scrfdConfidence == null) {
+                // ML Kit / BlazeFace-only candidate (including potential wrist/hand/clothing hallucinations
+                // inside a YOLO person box): require an independent strong face detector (SCRFD or YuNet)
+                // on the zoomed upright crop — do NOT let MediaPipe FaceMesh alone override both, as
+                // FaceMesh is a landmark regressor that can output high logits on tilted skin/wrists!
+                val scrfdConfirmed = matchesCenter(scrfdDetector.detect(crop, minScore = 0.48f))
+                if (scrfdConfirmed == true) return true
+                val yunetConfirmed = matchesCenter(yuNetDetector.detect(crop))
+                if (yunetConfirmed == true) return true
+                return if (scrfdConfirmed == false || yunetConfirmed == false) false else null
+            }
+
+            val hits = when {
+                candidate.yuNetConfidence == null -> yuNetDetector.detect(crop)
+                else -> runCatching {
+                    Tasks.await(faceDetector.process(InputImage.fromBitmap(crop, 0)), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                        .map { FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(it) }
+                }.getOrNull()
+            }
+            val confirmed = matchesCenter(hits)
+            confirmed?.let {
+                it || faceOutlineDetector.contour(bitmap, candidate.toNormalizedBox(
+                    bitmap.width.toFloat(), bitmap.height.toFloat()
+                ), candidate.eulerZ) != null
+            }
+        } finally {
+            crop.recycle()
+        }
     }
 
     /**
@@ -3673,6 +3783,11 @@ class SmartRecognitionManager(
         val gate1Passed = ArrayList<Triple<Int, FaceEmbeddingEngine.DetectedFaceCandidate, Boolean>>(candidates.size)
         for ((idx, cand) in candidates.withIndex()) {
             val isLargeRoll = kotlin.math.abs(cand.eulerZ) > 42f
+            // In a group, two independent detectors can resolve a small face even
+            // when it occupies less than the usual fraction of a panoramic image.
+            val confirmedGroupCandidate = isGroupPhoto && cand.hasStrongNeuralDetector && cand.corroborated
+            val allowNeuralProfileGeometry = (cand.scrfdConfidence ?: 0f) >= 0.60f &&
+                cand.width >= 52f && cand.height >= 52f
             val frontalValid = FaceClusteringEngine.isHumanFaceGeometryValid(
                 bboxLeft = cand.left,
                 bboxTop = cand.top,
@@ -3685,12 +3800,14 @@ class SmartRecognitionManager(
                 eyeB = cand.rightEye,
                 nose = cand.nose,
                 mouth = cand.primaryMouthPoint,
-                hasClassification = cand.hasClassification || (cand.neuralConfidence ?: 0f) >= 0.72f,
-                minFacePx = minFacePx,
+                hasClassification = cand.hasClassification || cand.faceConfidence >= 0.72f,
+                minFacePx = if (confirmedGroupCandidate) 20f else minFacePx,
+                minRelSizeOverride = if (confirmedGroupCandidate) 0.01f else null,
                 isGroupPhoto = isGroupPhoto,
                 allowPartialForegroundLandmarks = allowPartialForeground,
                 allowLargeRoll = isLargeRoll,
-                imageHeightPx = imgH
+                imageHeightPx = imgH,
+                allowNeuralProfileGeometry = allowNeuralProfileGeometry
             )
             if (frontalValid) {
                 gate1Passed.add(Triple(idx, cand, false))
@@ -3716,13 +3833,22 @@ class SmartRecognitionManager(
         }
         if (gate1Passed.isEmpty()) return emptyList()
 
+        // Ensure YOLO11s-seg scene analysis is available whenever any candidate survived Gate 1
+        // (even if ML Kit Pass 1 missed the photo and skipped the pre-pass), caching tensors for
+        // zero-cost reuse by findFacesOnObjects and processDomesticPets!
+        val activeScene = sceneOverview ?: semanticSegmentationEngine.analyzeScene(bitmap)
+        val toyScene = SmartObjectVocabulary.hasLocalizedToyEvidence(wholePhotoMlLabels)
+        val hasToyCue = toyScene || wholePhotoMlLabels.any { (label, score) -> label.equals("toy", true) && score >= 0.55f }
+        val depictedFaces = if (activeScene != null || hasToyCue || SmartObjectVocabulary.mayContainPrintedFaces(wholePhotoMlLabels)) {
+            semanticSegmentationEngine.findFacesOnObjects(bitmap, gate1Passed.map { it.second.toNormalizedBox(imgW, imgH) }, hasToyCue)
+        } else emptySet()
         val humanFaceCount = gate1Passed.size + existingHumanCount
         val wholePhotoHasHumanOrGroupCue = hasWholePhotoHumanOrGroupCue(wholePhotoMlLabels)
         val confirmedHumanGroupScene = FaceClusteringEngine.isConfirmedHumanGroupScene(
             gate1FaceCount = gate1Passed.size,
             existingHumanCount = existingHumanCount,
-            scenePersonCount = sceneOverview?.persons?.size ?: 0,
-            sceneRan = sceneOverview != null,
+            scenePersonCount = activeScene?.persons?.size ?: 0,
+            sceneRan = activeScene != null,
             hasWholePhotoHumanOrGroupCue = wholePhotoHasHumanOrGroupCue
         )
         val singleFaceInPhoto = humanFaceCount == 1
@@ -3747,6 +3873,7 @@ class SmartRecognitionManager(
             val cropPath: String?
             val embedding: FloatArray?
             val ageBand: FaceClusteringEngine.FaceAgeBand
+            val confirmedFace: Boolean
             val sharpnessScore: Float
             val edgeAcuityScore: Float
             val hasNeonFaceCast: Boolean
@@ -3764,23 +3891,26 @@ class SmartRecognitionManager(
                 excludedMemoryIds = excludedMemoryIds,
                 singleFaceInPhoto = singleFaceInPhoto
             )
-            val yoloPersonScore = if (sceneOverview != null) {
-                SemanticSegmentationEngine.bestPersonScoreForFace(detectedBox, sceneOverview.persons)
+            val yoloPersonScore = if (activeScene != null) {
+                SemanticSegmentationEngine.bestPersonScoreForFace(detectedBox, activeScene.persons)
             } else -1f
-            val matchedPersonHeight = if (sceneOverview != null) {
-                SemanticSegmentationEngine.matchedPersonHeightForFace(detectedBox, sceneOverview.persons)
+            val matchedPersonHeight = if (activeScene != null) {
+                SemanticSegmentationEngine.matchedPersonHeightForFace(detectedBox, activeScene.persons)
             } else 0f
 
             try {
                 val isUserExplicitAnchor = positiveAnchor?.isUserAssigned == true
-                // Scene-level YOLOv8n-seg hard veto: a face sitting squarely inside a cat/dog/bird/
-                // teddy-bear without a real overlapping person head is NEVER a human face!
-                if (!isUserExplicitAnchor && sceneOverview != null &&
+                if (!isUserExplicitAnchor && detectedBox in depictedFaces) continue
+                // A weak animal box can overlap a real face in the foreground. Require
+                // stronger animal evidence if the landmark model has fitted that face.
+                if (!isUserExplicitAnchor && activeScene != null &&
                     SemanticSegmentationEngine.isCandidateInsideAnimalWithoutPerson(
                         faceBox = detectedBox,
-                        animals = sceneOverview.animals,
-                        persons = sceneOverview.persons,
-                        teddyBears = sceneOverview.teddyBears
+                        animals = activeScene.animals,
+                        persons = activeScene.persons,
+                        teddyBears = activeScene.teddyBears,
+                        meshConfirmed = cand.meshConfirmed,
+                        faceCount = gate1Passed.size
                     )
                 ) {
                     continue
@@ -3817,13 +3947,12 @@ class SmartRecognitionManager(
                     .filter { (label, _) -> label.trim().lowercase(Locale.US) in MLKIT_STRONG_HUMAN_PORTRAIT_LABELS }
                     .maxOfOrNull { it.second } ?: 0f
 
-                val neuralConf = cand.neuralConfidence ?: 0f
-                val effectiveNeuralConf = maxOf(
-                    neuralConf,
-                    if (cand.detectedByMlKit && cand.landmarkCompletenessCount >= 4 && cand.hasClassification) 0.78f else 0f
-                )
-                val yoloBackedBlazeFace = yoloPersonScore >= 0.58f && neuralConf >= 0.60f
-                if (!isUserExplicitAnchor && !yoloBackedBlazeFace && cand.isWeakUnconfirmedDetection(mlKitHumanConf)) continue
+                val verified = if (isUserExplicitAnchor) null else verifyIsolatedFace(bitmap, cand, yoloPersonScore)
+                if (verified == false) continue
+                confirmedFace = cand.meshConfirmed || (cand.hasStrongNeuralDetector && (cand.corroborated || verified == true))
+                val effectiveNeuralConf = cand.faceConfidence
+                val yoloBackedBlazeFace = yoloPersonScore >= 0.58f && effectiveNeuralConf >= 0.60f
+                if (!isUserExplicitAnchor && verified != true && !yoloBackedBlazeFace && cand.isWeakUnconfirmedDetection(mlKitHumanConf)) continue
                 if (!isUserExplicitAnchor && cropAnimal != null && AnimalTaxonomy.isNonHumanFace(
                         crop = cropAnimal,
                         wholePhoto = wholePhotoAnimal,
@@ -3836,10 +3965,39 @@ class SmartRecognitionManager(
                 ) {
                     continue
                 }
+                // Generic toy labels can describe an accessory in a selfie. Require a fitted
+                // face mesh before discounting that label; keep specific doll and artwork cues.
+                val toyLabelInSelfie = confirmedFace && detectedBox.width >= 0.12f &&
+                    wholePhotoMlLabels.any { (label, score) -> label.equals("Selfie", true) && score >= 0.6f } &&
+                    (wholePhotoMlLabels.any { it.first.equals("Toy", true) } || cropMlLabels.any { it.first.equals("Toy", true) }) &&
+                    (cand.meshConfirmed || faceOutlineDetector.contour(bitmap, detectedBox, cand.eulerZ) != null)
+                val subjectCropLabels = if (toyLabelInSelfie) cropMlLabels.filterNot { it.first.equals("Toy", true) } else cropMlLabels
+                val subjectSceneLabels = if (toyLabelInSelfie) wholePhotoMlLabels.filterNot { it.first.equals("Toy", true) } else wholePhotoMlLabels
+                val inCostumedHumanGroup = confirmedHumanGroupScene &&
+                    (activeScene?.persons?.size ?: 0) >= 2 &&
+                    gate1Passed.size >= 3 &&
+                    (cand.corroborated || cand.meshConfirmed || yoloPersonScore >= 0.35f)
+                if (!isUserExplicitAnchor && (toyScene || (hasToyCue && yoloPersonScore < 0.60f)) && !toyLabelInSelfie && !inCostumedHumanGroup) {
+                    // A tight crop on a figurine can look like a portrait. Ask about
+                    // the object around this particular face before using a scene-wide toy label.
+                    val contextCrop = faceEngine.extractUprightFaceCrop(bitmap, cand, paddingFactor = 3.2f, outputSize = 224)
+                    if (contextCrop != null) {
+                        val localToy = try {
+                            runCatching {
+                                val labels = Tasks.await(cropVerifierLabeler.process(InputImage.fromBitmap(contextCrop, 0)),
+                                    ML_TIMEOUT_SEC, TimeUnit.SECONDS).map { it.text to it.confidence }
+                                SmartObjectVocabulary.hasLocalizedToyEvidence(labels)
+                            }.getOrDefault(false)
+                        } finally {
+                            if (contextCrop !== bitmap) contextCrop.recycle()
+                        }
+                        if (localToy) continue
+                    }
+                }
                 if (!isUserExplicitAnchor && SmartObjectVocabulary.isNonHumanFaceCrop(
-                        cropMlKitLabels = cropMlLabels,
+                        cropMlKitLabels = subjectCropLabels,
                         cropImageNetLabels = cropImageNetLabels,
-                        wholePhotoMlKitLabels = wholePhotoMlLabels,
+                        wholePhotoMlKitLabels = subjectSceneLabels,
                         isConfirmedHumanGroupScene = confirmedHumanGroupScene,
                         neuralFaceConfidence = effectiveNeuralConf,
                         cropAnimalMass = cropAnimal?.animalMass ?: 0f,
@@ -3855,7 +4013,7 @@ class SmartRecognitionManager(
 
                 // Reject dark/red-LED inanimate pareidolia (e.g. Lego towers, dark spires, lamps) AND
                 // zero-person outdoor billboard/sign/building hallucinations ("FAIR PLAY CASINO")!
-                if (!isUserExplicitAnchor && FaceClusteringEngine.isUnconfirmedDarkOrColorCastPareidolia(
+                if (!isUserExplicitAnchor && verified != true && FaceClusteringEngine.isUnconfirmedDarkOrColorCastPareidolia(
                         relWidth = cand.width / imgW,
                         hasExtremeColorCast = hasNeonFaceCast || wholePhotoHasExtremeColorCast,
                         yoloPersonScore = yoloPersonScore,
@@ -3867,14 +4025,47 @@ class SmartRecognitionManager(
                         neuralFaceConfidence = effectiveNeuralConf,
                         isConfirmedHumanGroupScene = confirmedHumanGroupScene,
                         cropMeanLuma = visualQuality.meanLuma,
-                        scenePersonCount = sceneOverview?.persons?.size ?: -1,
+                        scenePersonCount = activeScene?.persons?.size ?: -1,
                         hasWholePhotoHumanCue = wholePhotoHasHumanOrGroupCue
                     )
                 ) {
                     continue
                 }
-                // Reject BlazeFace-only hallucinations on back-of-head cosplay wigs / pure hair with zero face anatomy
-                if (!isUserExplicitAnchor && !cand.detectedByMlKit && isHairOnlyCrop) {
+                // Reject tiny printed faces on bottles/labels/signs when YOLO11s-seg sees ZERO persons
+                // in the entire photo, whole-photo ML Kit sees no human/group/vehicle/crowd cues, and
+                // either the face crop has zero human evidence or the scene is a shelf/bar/bottle surface.
+                val isZeroPersonTinyLabel = activeScene != null &&
+                    activeScene.persons.isEmpty() &&
+                    !wholePhotoHasHumanOrGroupCue &&
+                    !confirmedHumanGroupScene &&
+                    detectedBox.width < 0.085f &&
+                    wholePhotoMlLabels.none { (label, score) ->
+                        score >= 0.45f && label.lowercase(Locale.US) in setOf(
+                            "car", "vehicle", "driving", "steering wheel", "windshield", "driver",
+                            "crowd", "audience", "stadium", "concert", "sport", "sports", "beach", "mountain"
+                        )
+                    } &&
+                    (
+                        (mlKitHumanConf < 0.45f && (cropAnimal?.humanCueMass ?: 0f) < 0.14f) ||
+                            (detectedBox.width < 0.075f && wholePhotoMlLabels.any { (label, score) ->
+                                score >= 0.48f && label.lowercase(Locale.US) in setOf(
+                                    "tableware", "shelf", "shelving", "bottle", "bar", "drink", "drinkware",
+                                    "beverage", "liquor", "beer", "wine", "kitchen", "countertop", "product"
+                                )
+                            })
+                    )
+                if (!isUserExplicitAnchor && isZeroPersonTinyLabel) {
+                    continue
+                }
+                // Reject BlazeFace-only hallucinations on back-of-head cosplay wigs / pure hair with zero face anatomy,
+                // and reject non-face body parts (wrists, hands, bracelets, knees) lacking facial features!
+                if (!isUserExplicitAnchor && !cand.detectedByMlKit && !cand.hasStrongNeuralDetector && isHairOnlyCrop) {
+                    continue
+                }
+                if (!isUserExplicitAnchor && !cand.corroborated &&
+                    (cand.scrfdConfidence ?: 0f) < 0.72f &&
+                    SmartObjectVocabulary.isBodyPartOnlyWithoutFaceAnatomy(cropMlLabels)
+                ) {
                     continue
                 }
 
@@ -3889,8 +4080,8 @@ class SmartRecognitionManager(
                                 wholePhotoMlKitLabels = wholePhotoMlLabels
                             ),
                             hasFigurineOrToyCue = SmartObjectVocabulary.hasFigurineOrToyCue(
-                                cropMlKitLabels = cropMlLabels,
-                                wholePhotoMlKitLabels = wholePhotoMlLabels
+                                cropMlKitLabels = subjectCropLabels,
+                                wholePhotoMlKitLabels = subjectSceneLabels
                             )
                         )
                     ) {
@@ -4000,6 +4191,7 @@ class SmartRecognitionManager(
                     ageBand = ageBand,
                     excludedMemoryIds = excludedMemoryIds,
                     positiveAnchor = positiveAnchor,
+                    confirmedFace = confirmedFace,
                     isSideProfileOnly = isSideProfileOnly,
                     sharpnessScore = sharpnessScore,
                     edgeAcuityScore = edgeAcuityScore,
@@ -4061,7 +4253,7 @@ class SmartRecognitionManager(
         ): String {
             if (state.entity.personId in previousFramePersonIds) return state.entity.personId
             val activeMem = claimMemory ?: state.entity.memoryId?.let { savedMemoryLookup.memoriesById[it] }
-            val attachOnlyNoDrift = forceNoDrift || pf.isSideProfileOnly || pf.isBackgroundPasserby || pf.isDegradedNoDrift
+            val attachOnlyNoDrift = forceNoDrift || pf.isSideProfileOnly || pf.absEulerY >= 52f || pf.isBackgroundPasserby || pf.isDegradedNoDrift
             val updateWeight = if (attachOnlyNoDrift) {
                 0f
             } else {
@@ -4368,7 +4560,9 @@ class SmartRecognitionManager(
         }
 
         return prepared.mapNotNull { pf ->
-            val pid = assignedPersonByFaceIdx[pf.faceIndex] ?: return@mapNotNull null
+            val pid = assignedPersonByFaceIdx[pf.faceIndex]
+            // A confirmed profile or passerby can be outlined before it has an identity.
+            if (pid == null && !pf.confirmedFace) return@mapNotNull null
             DetectedFaceEntity(
                 faceId = pf.faceId,
                 itemId = item.id,
@@ -4445,11 +4639,12 @@ class SmartRecognitionManager(
         val imgH = bitmap.height
         if (imgW < 64 || imgH < 64) return emptyList()
 
+        val animalScene = sceneOverview ?: semanticSegmentationEngine.analyzeScene(bitmap)
         if (!PetRecognitionEngine.shouldRunMultiPetLocalization(
                 wholeAnimal = wholeAnimal,
                 rawMlLabels = rawMlLabels,
                 humanFaceCount = humanFaceBoxes.size,
-                hasSemanticAnimals = sceneOverview?.animals?.isNotEmpty() == true
+                hasSemanticAnimals = animalScene?.animals?.isNotEmpty() == true
             )
         ) {
             return emptyList()
@@ -4543,7 +4738,7 @@ class SmartRecognitionManager(
                 } else {
                     rawMlLabels
                 }
-                val det = PetRecognitionEngine.detectDomesticPet(
+                val cropDetection = PetRecognitionEngine.detectDomesticPet(
                     probs = subProbs,
                     analysis = subAnalysis,
                     mlKitLabels = semConfirmLabels,
@@ -4551,6 +4746,20 @@ class SmartRecognitionManager(
                     semanticCocoClassId = semReg?.cocoClassId,
                     semanticScore = semReg?.meanAnimalProb ?: 0f
                 )
+                // In a dark or edge-cropped pet photo the image classifier can label
+                // the bed or furniture. Check the same animal again in its own crop.
+                val det = cropDetection ?: if (semReg != null && semReg.meanAnimalProb >= 0.22f &&
+                    (semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
+                        semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG)) {
+                    val repeatedScore = semanticSegmentationEngine.analyzeScene(subBmp)?.animals.orEmpty().filter {
+                        it.cocoClassId == semReg.cocoClassId && it.score >= 0.25f &&
+                            it.box.area >= 0.30f && PersonMemoryEngine.containsPoint(it.box, 0.5f, 0.5f)
+                    }.maxOfOrNull { it.score }
+                    PetRecognitionEngine.detectDomesticPet(subProbs, subAnalysis, rawMlLabels,
+                        isLocalizedCrop = true, semanticCocoClassId = semReg.cocoClassId,
+                        semanticScore = maxOf(semReg.meanAnimalProb, repeatedScore ?: 0f),
+                        repeatedInstance = repeatedScore != null)
+                } else null
                 if (det != null) {
                     rawDetections.add(
                         LocalizedPetCandidate(
@@ -4571,7 +4780,7 @@ class SmartRecognitionManager(
                     deferredParrotCandidates.add(Triple(region, semReg, subProbs))
                 }
             } finally {
-                subBmp.recycle()
+                if (subBmp !== bitmap) subBmp.recycle()
             }
         }
 
@@ -4657,27 +4866,28 @@ class SmartRecognitionManager(
                     (cand.box.area * 0.06f)
             }
         )
-        // If a non-semantic fallback box won (e.g., whole-photo close-up or loose split/object box),
-        // refine its bounds + foreground mask with zoomed YOLOv8n-seg — and if it's still an oversized
-        // split tile (>= 28% area), localize tightly via human-avoiding EfficientNet sub-windows so we
-        // NEVER save a giant half-frame tile spanning palm trees, roof, and a person's head!
-        val deduped = dedupedRaw.map { cand ->
+        // A classifier can suggest a species anywhere within a tile. Use the traced instance
+        // to locate it, including a second zoom for large regions.
+        val deduped = dedupedRaw.mapNotNull { cand ->
+            val expectedClass = when (cand.species) {
+                PetRecognitionEngine.PetSpecies.CAT -> SemanticSegmentationEngine.COCO_CLASS_CAT
+                PetRecognitionEngine.PetSpecies.DOG -> SemanticSegmentationEngine.COCO_CLASS_DOG
+                PetRecognitionEngine.PetSpecies.BIRD -> SemanticSegmentationEngine.COCO_CLASS_BIRD
+                else -> null
+            }
+            // A whole-image or tile classifier reports presence, but can't locate an
+            // animal within that tile. Require a localized instance for these species.
+            val hasLocation = expectedClass == null || cand.fromObjectDetector || cand.fromSemanticMask
             if (cand.fromSemanticMask && cand.foregroundMask != null) {
                 cand
             } else {
                 val traced = semanticSegmentationEngine
-                    .extractAnimalSilhouetteForPhoto(bitmap, cand.box, humanFaceBoxes)
+                    .extractAnimalSilhouetteForPhoto(bitmap, cand.box, humanFaceBoxes, expectedClass)
                 val refined = traced?.tightBox
-                if (refined != null && refined.isValidBox && (cand.fromSemanticMask || refined.area < cand.box.area * 0.92f)) {
+                if (refined != null && refined.isValidBox) {
                     cand.copy(
                         box = refined,
                         fromSemanticMask = true,
-                        foregroundMask = traced.foregroundMask,
-                        maskWidth = traced.maskWidth,
-                        maskHeight = traced.maskHeight
-                    )
-                } else if (traced?.foregroundMask != null) {
-                    cand.copy(
                         foregroundMask = traced.foregroundMask,
                         maskWidth = traced.maskWidth,
                         maskHeight = traced.maskHeight
@@ -4712,12 +4922,12 @@ class SmartRecognitionManager(
                                 }
                             }
                         } finally {
-                            subBmp.recycle()
+                            if (subBmp !== bitmap) subBmp.recycle()
                         }
                     }
                     if (bestSubBox != null) {
                         val subTraced = semanticSegmentationEngine
-                            .extractAnimalSilhouetteForPhoto(bitmap, bestSubBox, humanFaceBoxes)
+                            .extractAnimalSilhouetteForPhoto(bitmap, bestSubBox, humanFaceBoxes, expectedClass)
                         val subTight = subTraced?.tightBox
                         if (subTight != null && subTight.isValidBox) {
                             cand.copy(
@@ -4729,13 +4939,13 @@ class SmartRecognitionManager(
                                 maskHeight = subTraced.maskHeight
                             )
                         } else {
-                            cand.copy(box = bestSubBox, probs = bestSubProbs ?: cand.probs)
+                            cand.takeIf { hasLocation }
                         }
                     } else {
-                        cand
+                        cand.takeIf { hasLocation }
                     }
                 } else {
-                    cand
+                    cand.takeIf { hasLocation }
                 }
             }
         }
@@ -4763,10 +4973,10 @@ class SmartRecognitionManager(
                 try {
                     if (crop.width == avatarSize && crop.height == avatarSize) crop
                     else Bitmap.createScaledBitmap(crop, avatarSize, avatarSize, true).also {
-                        if (it !== crop) crop.recycle()
+                        if (it !== crop && crop !== bitmap) crop.recycle()
                     }
                 } catch (t: Throwable) {
-                    crop.recycle()
+                    if (crop !== bitmap) crop.recycle()
                     throw t
                 }
             }.getOrNull() ?: continue
@@ -4777,7 +4987,7 @@ class SmartRecognitionManager(
                 cropPath = faceEngine.saveAvatarBitmap(petAvatar, "${faceId}_v3")
                 if (cropPath != null) stagedCrops?.add(cropPath)
             } finally {
-                petAvatar.recycle()
+                if (petAvatar !== bitmap) petAvatar.recycle()
             }
 
             // Tight crop aligned 1:1 with `det.box` & `det.foregroundMask` for single-resize 480-dim pet Re-ID
@@ -4797,7 +5007,7 @@ class SmartRecognitionManager(
                     maskHeight = det.maskHeight
                 )
             } finally {
-                tightCrop.recycle()
+                if (tightCrop !== bitmap) tightCrop.recycle()
             }
             if (embedding.isEmpty()) continue
 
@@ -6183,11 +6393,18 @@ class SmartRecognitionManager(
             Bitmap.createScaledBitmap(tightCrop, targetSize, targetSize, true)
         }
         return try {
+            val effNetEmb = objectEngine.computeMaskedVisualEmbedding(
+                petCrop = tightCrop,
+                foregroundMask = foregroundMask,
+                maskWidth = maskWidth,
+                maskHeight = maskHeight
+            )
             val visualEmb = petVisualEngine.computeMaskedVisualEmbedding(
                 petCrop = scaled224,
                 foregroundMask = foregroundMask,
                 maskWidth = maskWidth,
-                maskHeight = maskHeight
+                maskHeight = maskHeight,
+                auxiliaryEmbedding = effNetEmb
             )
             val fullPixels = IntArray(targetSize * targetSize)
             scaled224.getPixels(fullPixels, 0, targetSize, 0, 0, targetSize, targetSize)
@@ -7870,12 +8087,9 @@ class SmartRecognitionManager(
 
     /**
      * High-accuracy on-demand silhouette extraction for Viewer, People, and Person Detail overlays:
-     *  - **Humans:** multi-pass ML Kit `PERFORMANCE_MODE_ACCURATE` `FaceContour.FACE` + eyebrows
-     *    (padded ROI -> tight ROI -> shadow-lift -> ±24°/±52° tilt rescue) followed by isotropic
-     *    full-forehead anatomical reconstruction so the mask wraps chin, cheeks, jaw, AND full forehead!
+     *  - **Humans:** MediaPipe face oval, with ML Kit contour and eyebrow recovery for difficult poses.
      *  - **Animals / Pets:** bundled offline CPU `YOLOv8n-seg` two-stage instance segmentation
-     *    (subtracting touching people & human faces), with a human-excluding edge-aware fallback for
-     *    rarer non-COCO pets (rabbits, hamsters, guinea pigs, reptiles).
+     *    with touching people and human faces excluded from the animal mask.
      *  - Backed by both an L1 in-memory `LruCache` and a compact persistent L2 binary disk cache!
      */
     suspend fun extractFaceContoursForOverlay(
@@ -8093,7 +8307,7 @@ class SmartRecognitionManager(
                 } finally {
                     rotatedCrop?.recycle()
                     if (scaledCrop !== rawCrop) scaledCrop.recycle()
-                    rawCrop.recycle()
+                    if (rawCrop !== bitmap) rawCrop.recycle()
                 }
             }
 
@@ -8102,100 +8316,12 @@ class SmartRecognitionManager(
                 .map { it.value }
 
             fun extractAnimalSilhouetteForBox(targetBox: PersonMemoryEngine.FaceBox): List<FaceClusteringEngine.Point2D>? {
-                // Tier 1 (Primary): Bundled 100% offline CPU YOLOv8n-seg two-stage instance segmentation!
-                // Separates COCO animals (dog/cat/bird/horse/cow/sheep/etc.) from humans (person=0) and
-                // background pixel-by-pixel, then zooms straight onto ONLY the pet at 640×640 -> 160×160!
-                val semanticTraced = semanticSegmentationEngine.extractAnimalSilhouetteForPhoto(
-                    bitmap = bitmap,
-                    targetBox = targetBox,
-                    humanFaceBoxes = humanFaceBoxesInPhoto
-                )
-                if (semanticTraced != null && semanticTraced.contourNormalized.size >= 12) {
-                    return semanticTraced.contourNormalized
-                }
-
-                // Tier 2 (Offline fallback for unusual non-COCO pets if semantic mask returned empty):
-                // Tightly constrained to targetBox so fallback outlines can NEVER balloon over owners/sidewalks!
-                val boxW = (targetBox.width * imgWf).coerceAtLeast(24f)
-                val boxH = (targetBox.height * imgHf).coerceAtLeast(24f)
-                val cx = targetBox.centerX * imgWf
-                val cy = targetBox.centerY * imgHf
-                val halfW = (boxW * 0.65f).coerceAtLeast(32f)
-                val halfH = (boxH * 0.65f).coerceAtLeast(32f)
-                val l = (cx - halfW).toInt().coerceIn(0, (imgW - 40).coerceAtLeast(0))
-                val t = (cy - halfH).toInt().coerceIn(0, (imgH - 40).coerceAtLeast(0))
-                val r = (cx + halfW).toInt().coerceIn(l + 40, imgW)
-                val b = (cy + halfH).toInt().coerceIn(t + 40, imgH)
-                val rawW = (r - l).coerceAtLeast(40)
-                val rawH = (b - t).coerceAtLeast(40)
-                val roiCrop = runCatching { Bitmap.createBitmap(bitmap, l, t, rawW, rawH) }.getOrNull() ?: return null
-                return try {
-                    val fbSize = 96
-                    val fbScale = fbSize.toFloat() / maxOf(rawW, rawH).toFloat().coerceAtLeast(1f)
-                    val fbW = (rawW * fbScale).toInt().coerceIn(28, fbSize)
-                    val fbH = (rawH * fbScale).toInt().coerceIn(28, fbSize)
-                    val fbBmp = runCatching { Bitmap.createScaledBitmap(roiCrop, fbW, fbH, true) }.getOrNull()
-                        ?: return null
-                    try {
-                        val px = IntArray(fbW * fbH)
-                        fbBmp.getPixels(px, 0, fbW, 0, 0, fbW, fbH)
-                        val il = (((targetBox.left * imgWf - l) / rawW.toFloat()) * fbW).toInt().coerceIn(2, fbW - 6)
-                        val it = (((targetBox.top * imgHf - t) / rawH.toFloat()) * fbH).toInt().coerceIn(2, fbH - 6)
-                        val ir = (((targetBox.right * imgWf - l) / rawW.toFloat()) * fbW).toInt().coerceIn(il + 4, fbW - 2)
-                        val ib = (((targetBox.bottom * imgHf - t) / rawH.toFloat()) * fbH).toInt().coerceIn(it + 4, fbH - 2)
-                        val excludedHumanRects = humanFaceBoxesInPhoto.mapNotNull { hf ->
-                            val el = (((hf.left * imgWf - l) / rawW.toFloat()) * fbW).toInt().coerceIn(0, fbW)
-                            val et = (((hf.top * imgHf - t) / rawH.toFloat()) * fbH).toInt().coerceIn(0, fbH)
-                            val er = (((hf.right * imgWf - l) / rawW.toFloat()) * fbW).toInt().coerceIn(0, fbW)
-                            val eb = (((hf.bottom * imgHf - t) / rawH.toFloat()) * fbH).toInt().coerceIn(0, fbH)
-                            if (er > el + 1 && eb > et + 1) intArrayOf(el, et, er, eb) else null
-                        }
-                        // Subtract full YOLOv8n-seg `person=0` foreground pixel mask (hair, head, shoulders,
-                        // coat, hands, wrists, forearms) so Tier 2 fallback NEVER wraps over a person!
-                        val personPixelMask = semanticSegmentationEngine.extractPersonForegroundMask(
-                            bitmap = bitmap,
-                            roiL = (l / imgWf).coerceIn(0f, 1f),
-                            roiT = (t / imgHf).coerceIn(0f, 1f),
-                            roiR = (r / imgWf).coerceIn(0f, 1f),
-                            roiB = (b / imgHf).coerceIn(0f, 1f),
-                            outW = fbW,
-                            outH = fbH
-                        )
-                        val fallbackPts = FaceClusteringEngine.extractFallbackSubjectContour(
-                            pixels = px,
-                            width = fbW,
-                            height = fbH,
-                            innerLeft = il,
-                            innerTop = it,
-                            innerRight = ir,
-                            innerBottom = ib,
-                            targetVertexCount = 48,
-                            excludedRects = excludedHumanRects,
-                            excludedPixelMask = personPixelMask
-                        )
-                        if (fallbackPts.size < 12) return null
-                        val scaleX = rawW.toFloat() / fbW.toFloat()
-                        val scaleY = rawH.toFloat() / fbH.toFloat()
-                        val normPts = fallbackPts.map { pt ->
-                            FaceClusteringEngine.Point2D(
-                                x = ((l + pt.x * scaleX) / imgWf).coerceIn(targetBox.left, targetBox.right),
-                                y = ((t + pt.y * scaleY) / imgHf).coerceIn(targetBox.top, targetBox.bottom)
-                            )
-                        }
-                        val minX = normPts.minOf { it.x }
-                        val minY = normPts.minOf { it.y }
-                        val maxX = normPts.maxOf { it.x }
-                        val maxY = normPts.maxOf { it.y }
-                        val cBox = PersonMemoryEngine.FaceBox(minX, minY, maxX, maxY)
-                        // Reject degenerate giant fallback blobs that blindly flood an oversized legacy
-                        // half-frame tile (e.g. entire sky/palm-tree canopy!) instead of hugging the pet.
-                        if (targetBox.area >= 0.36f && cBox.area >= targetBox.area * 0.72f) return null
-                        if (cBox.isValidBox && cBox.width >= 0.04f && cBox.height >= 0.04f) normPts else null
-                    } finally {
-                        if (fbBmp !== roiCrop) fbBmp.recycle()
-                    }
-                } finally {
-                    roiCrop.recycle()
+                val traced = semanticSegmentationEngine.extractAnimalSilhouetteForPhoto(bitmap, targetBox, humanFaceBoxesInPhoto)
+                    ?: return null
+                // A neighboring bird can be visible in the search window. Draw its outline
+                // only when the instance agrees with the saved animal's location.
+                return traced.contourNormalized.takeIf {
+                    PersonMemoryEngine.computeIoU(traced.tightBox, targetBox) >= 0.35f
                 }
             }
 
@@ -8205,6 +8331,18 @@ class SmartRecognitionManager(
                 val contour: List<FaceClusteringEngine.Point2D>? = if (isPet) {
                     extractAnimalSilhouetteForBox(box)
                 } else {
+                    val boxPixelW = box.width * imgWf
+                    val boxPixelH = box.height * imgHf
+                    val likelySideways = boxPixelW > boxPixelH * 1.04f
+                    val meshAngles = if (likelySideways) {
+                        listOf(0f, -90f, 90f, -30f, 30f, 180f)
+                    } else {
+                        listOf(0f, -30f, 30f, -90f, 90f, 180f)
+                    }
+                    meshAngles.firstNotNullOfOrNull { ang ->
+                        faceOutlineDetector.contour(bitmap, box, ang)
+                    }
+                } ?: run {
                     val boxPixelW = box.width * imgWf
                     val boxPixelH = box.height * imgHf
                     val likelySideways = boxPixelW > boxPixelH * 1.04f
@@ -8763,6 +8901,10 @@ class SmartRecognitionManager(
                                 sourceTileScale = scaleFactor
                             )
                         )
+                        if (angleDeg == 0f) {
+                            scrfdDetector.detect(work, minScore = 0.56f, sourceTileScale = scaleFactor)?.let(rawWorkCandidates::addAll)
+                                ?: yuNetDetector.detect(work)?.let(rawWorkCandidates::addAll)
+                        }
 
                         val invScale = 1f / scaleFactor.coerceAtLeast(0.05f)
                         if (angleDeg == 0f) {
@@ -8835,7 +8977,7 @@ class SmartRecognitionManager(
                     } finally {
                         rotatedBmp?.recycle()
                         if (scaledCrop !== rawCrop) scaledCrop.recycle()
-                        rawCrop.recycle()
+                        if (rawCrop !== bitmap) rawCrop.recycle()
                     }
                 }
 
@@ -8859,7 +9001,7 @@ class SmartRecognitionManager(
                         eyeB = cand.rightEye,
                         nose = cand.nose,
                         mouth = cand.primaryMouthPoint,
-                        hasClassification = cand.hasClassification || (cand.neuralConfidence ?: 0f) >= 0.72f,
+                        hasClassification = cand.hasClassification || cand.faceConfidence >= 0.72f,
                         minFacePx = 22f,
                         isGroupPhoto = true,
                         allowPartialForegroundLandmarks = true,
@@ -8928,8 +9070,7 @@ class SmartRecognitionManager(
                     // Fuse BlazeFace neuralConfidence from any overlapping detection in the same ROI
                     // so ML Kit winners retain neural confirmation in Gate 2 crop verification!
                     val bestBox = best.toNormalizedBox(imgWf, imgHf)
-                    var mergedNeural = best.neuralConfidence
-                    var mergedMlKit = best.detectedByMlKit
+                    var merged = best
                     for (other in list) {
                         if (other === best) continue
                         val ob = other.toNormalizedBox(imgWf, imgHf)
@@ -8937,17 +9078,9 @@ class SmartRecognitionManager(
                             (PersonMemoryEngine.containsPoint(bestBox, ob.centerX, ob.centerY) &&
                                 PersonMemoryEngine.containsPoint(ob, bestBox.centerX, bestBox.centerY))
                         if (!overlaps) continue
-                        val otherConf = other.neuralConfidence
-                        if (otherConf != null && (mergedNeural == null || otherConf > mergedNeural)) {
-                            mergedNeural = otherConf
-                        }
-                        if (other.detectedByMlKit) mergedMlKit = true
+                        merged = mergeDetectedFaceCandidates(merged, other)
                     }
-                    return if (mergedNeural != best.neuralConfidence || mergedMlKit != best.detectedByMlKit) {
-                        best.copy(neuralConfidence = mergedNeural, detectedByMlKit = mergedMlKit)
-                    } else {
-                        best
-                    }
+                    return merged
                 }
 
                 // 1. 5-Stage Multi-Scale Upscaled Human Face Rescue Cascade around the user's tap/box
@@ -9082,11 +9215,9 @@ class SmartRecognitionManager(
                             .asSequence()
                             .filter { (label, _) -> label.trim().lowercase(Locale.US) in MLKIT_STRONG_HUMAN_PORTRAIT_LABELS }
                             .maxOfOrNull { it.second } ?: 0f
-                        val neuralConf = cand.neuralConfidence ?: 0f
-                        val effectiveNeuralConf = maxOf(
-                            neuralConf,
-                            if (cand.detectedByMlKit && cand.landmarkCompletenessCount >= 3) 0.78f else 0f
-                        )
+                        val verified = verifyIsolatedFace(bitmap, cand, tapYoloPersonScore)
+                        if (verified == false) return@takeIf false
+                        val effectiveNeuralConf = cand.faceConfidence
                         if (cropAnimal != null && AnimalTaxonomy.isNonHumanFace(
                                 crop = cropAnimal,
                                 wholePhoto = null,
@@ -9112,7 +9243,7 @@ class SmartRecognitionManager(
                             return@takeIf false
                         }
                         val tapVisual = computeFaceNativeVisualQuality(bitmap, cand)
-                        if (FaceClusteringEngine.isUnconfirmedDarkOrColorCastPareidolia(
+                        if (verified != true && FaceClusteringEngine.isUnconfirmedDarkOrColorCastPareidolia(
                                 relWidth = cand.width / imgWf,
                                 hasExtremeColorCast = hasTapColorCast || hasExtremeColorCast(bitmap),
                                 yoloPersonScore = tapYoloPersonScore,
@@ -9132,7 +9263,7 @@ class SmartRecognitionManager(
                         }
                         // If neither ML Kit nor ImageNet saw any human/portrait cue on a BlazeFace-only
                         // shadow (e.g., blank wall), require strong neural confidence >= 0.74f
-                        if (cand.isWeakUnconfirmedDetection(mlKitHumanConf)) return@takeIf false
+                        if (verified != true && cand.isWeakUnconfirmedDetection(mlKitHumanConf)) return@takeIf false
                         verifiedAgeBand = FaceClusteringEngine.classifyFaceAgeBand(
                             cropMlLabels = cropMlLabels,
                             cropInfantCueMass = cropAnimal?.infantCueMass ?: 0f,
@@ -10700,7 +10831,7 @@ class SmartRecognitionManager(
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 2
         private const val CURRENT_INANIMATE_PRUNE_VERSION = 7
-        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 6
+        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 7
         private const val MAX_CONTOUR_DISK_FILES = 650
         private const val CONTOUR_DISK_TRIM_TARGET = 520
 
@@ -10712,7 +10843,7 @@ class SmartRecognitionManager(
             box: PersonMemoryEngine.FaceBox,
             isPet: Boolean
         ): String =
-            "v7|${if (isPet) "P" else "H"}|$itemId|$faceId|${(box.left * 100f).toInt()}_${(box.top * 100f).toInt()}_${(box.right * 100f).toInt()}_${(box.bottom * 100f).toInt()}"
+            "v8|${if (isPet) "P" else "H"}|$itemId|$faceId|${box.left}_${box.top}_${box.right}_${box.bottom}"
 
         private fun contourDiskFileName(cacheKey: String): String {
             val digest = java.security.MessageDigest.getInstance("SHA-256").digest(cacheKey.toByteArray(Charsets.UTF_8))

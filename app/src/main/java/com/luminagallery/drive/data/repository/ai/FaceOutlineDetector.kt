@@ -1,0 +1,96 @@
+package com.luminagallery.drive.data.repository.ai
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.util.Log
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+
+/** MediaPipe's face oval in mesh order, projected from the selected face back to the original photo. */
+internal class FaceOutlineDetector(private val context: Context) {
+    private var interpreter: Interpreter? = null
+    private var unavailable = false
+    private val pixels = IntArray(SIZE * SIZE)
+    private val input by lazy { ByteBuffer.allocateDirect(pixels.size * 12).order(ByteOrder.nativeOrder()) }
+    private val landmarks = ByteBuffer.allocateDirect(468 * 3 * 4).order(ByteOrder.nativeOrder())
+    private val presence = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    @Synchronized
+    fun contour(source: Bitmap, box: PersonMemoryEngine.FaceBox, rotation: Float = 0f): List<FaceClusteringEngine.Point2D>? {
+        if (unavailable || !box.isValidBox) return null
+        val span = maxOf(box.width * source.width, box.height * source.height) * 1.5f
+        if (span < 12f) return null
+        val matrix = Matrix().apply {
+            postTranslate(-box.centerX * source.width, -box.centerY * source.height)
+            postRotate(rotation)
+            postScale(SIZE / span, SIZE / span)
+            postTranslate(SIZE / 2f, SIZE / 2f)
+        }
+        val inverse = Matrix()
+        if (!matrix.invert(inverse)) return null
+        val crop = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        try {
+            val detector = interpreter ?: context.assets.openFd("face_landmark.tflite").use { fd ->
+                FileInputStream(fd.fileDescriptor).use { stream ->
+                    val model = stream.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.length)
+                    Interpreter(model, Interpreter.Options().setNumThreads(2)).also { interpreter = it }
+                }
+            }
+            crop.eraseColor(Color.BLACK)
+            Canvas(crop).drawBitmap(source, matrix, paint)
+            crop.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+            input.clear()
+            for (rgb in pixels) {
+                input.putFloat(((rgb ushr 16) and 255) / 255f)
+                input.putFloat(((rgb ushr 8) and 255) / 255f)
+                input.putFloat((rgb and 255) / 255f)
+            }
+            input.rewind()
+            landmarks.clear()
+            presence.clear()
+            detector.runForMultipleInputsOutputs(arrayOf(input), mapOf(0 to landmarks, 1 to presence))
+            if (!(presence.getFloat(0) >= 2.197225f)) return null // sigmoid(logit) >= 0.90
+            val xy = FloatArray(OVAL.size * 2)
+            for ((i, vertex) in OVAL.withIndex()) {
+                xy[2 * i] = landmarks.getFloat(vertex * 12)
+                xy[2 * i + 1] = landmarks.getFloat(vertex * 12 + 4)
+            }
+            inverse.mapPoints(xy)
+            val points = OVAL.indices.map { i ->
+                FaceClusteringEngine.Point2D(
+                    (xy[2 * i] / source.width).coerceIn(0f, 1f),
+                    (xy[2 * i + 1] / source.height).coerceIn(0f, 1f)
+                )
+            }
+            return points.takeIf { FaceClusteringEngine.isValidFaceContourForBox(it, box) }
+        } catch (e: Exception) {
+            Log.w("FaceOutline", "Mesh unavailable, using ML Kit contours", e)
+            unavailable = true
+            return null
+        } finally {
+            crop.recycle()
+        }
+    }
+
+    @Synchronized
+    fun close() {
+        interpreter?.close()
+        interpreter = null
+        unavailable = false
+    }
+
+    private companion object {
+        const val SIZE = 192
+        // FACEMESH_FACE_OVAL from MediaPipe face_mesh_connections.py (Apache 2.0).
+        val OVAL = intArrayOf(10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,
+            400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109)
+    }
+}

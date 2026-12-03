@@ -641,6 +641,8 @@ class MotionPolishTest {
         // Neighbor's contour shifted to the right must be rejected so cheek-to-cheek photos never swap masks!
         val neighborContour = validContour.map { it.copy(x = it.x + 0.24f) }
         assertFalse(FaceClusteringEngine.isValidFaceContourForBox(neighborContour, targetBox))
+        val overlappingNeighbor = validContour.map { it.copy(x = it.x + targetBox.width * 0.4f) }
+        assertFalse(FaceClusteringEngine.isValidFaceContourForBox(overlappingNeighbor, targetBox))
         assertFalse(FaceClusteringEngine.isValidFaceContourForBox(validContour.take(6), targetBox))
 
         // 3. Full-forehead anatomical reconstruction lifts ML Kit's clipped brow-level top to hairline
