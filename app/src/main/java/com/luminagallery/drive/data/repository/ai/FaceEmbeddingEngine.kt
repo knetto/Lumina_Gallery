@@ -73,12 +73,10 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val modelFile = CANDIDATE_MODEL_ASSETS.firstNotNullOfOrNull { materializeModelFile(it) }
                     ?: return@runCatching
                 val env = OrtEnvironment.getEnvironment()
-                val opts = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(2)
-                    setInterOpNumThreads(1)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                val session = OrtSession.SessionOptions().use { opts ->
+                    OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                    env.createSession(modelFile.absolutePath, opts)
                 }
-                val session = env.createSession(modelFile.absolutePath, opts)
                 val firstIn = session.inputNames.firstOrNull()
                 if (!firstIn.isNullOrBlank()) {
                     inputName = firstIn

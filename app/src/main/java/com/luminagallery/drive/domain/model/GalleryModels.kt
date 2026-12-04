@@ -348,7 +348,9 @@ data class CleanOutGroup(
     val items: List<MediaItem>,
     val reclaimableBytes: Long,
     val preselectedIds: Set<String>,
-    val duplicateClusters: List<DuplicateCluster> = emptyList()
+    val duplicateClusters: List<DuplicateCluster> = emptyList(),
+    val bestShotIds: Set<String> = emptySet(),
+    val bestShotReasonById: Map<String, String> = emptyMap()
 )
 
 @Immutable

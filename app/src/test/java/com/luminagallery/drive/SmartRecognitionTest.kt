@@ -29,6 +29,9 @@ import com.luminagallery.drive.data.repository.ai.ScrfdFaceDecoder
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.local.LocalMediaRepository
+import com.luminagallery.drive.data.repository.ai.ClipBpeTokenizer
+import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SubjectSaliencyScorer
 import com.luminagallery.drive.domain.model.ExifMetadata
 import com.luminagallery.drive.domain.model.MediaItem
@@ -5819,5 +5822,108 @@ class SmartRecognitionTest {
         assertFalse(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_manual_1", tinySpeck, 1, true, false))
         assertFalse(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_pet0", tinySpeck, 1, true, false))
         assertFalse(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_f0", normalPortrait, 1, true, false))
+    }
+
+    @Test
+    fun semanticSearch_tokenizerMatchesMobileClipReferenceAndInt8CodecPreservesFidelity() {
+        // 1. Load real gzipped CLIP BPE tokenizer asset and verify bit-exact OpenAI/MobileCLIP IDs!
+        val assetCandidates = listOf(
+            java.io.File("src/main/assets/mobileclip_bpe.txt.gz"),
+            java.io.File("app/src/main/assets/mobileclip_bpe.txt.gz")
+        )
+        val bpeFile = assetCandidates.firstOrNull { it.isFile }
+        assertNotNull("mobileclip_bpe.txt.gz asset must exist", bpeFile)
+        val tokenizer = bpeFile!!.inputStream().use { ClipBpeTokenizer.loadFromGzipStream(it) }
+
+        val sunsetIds = tokenizer.tokenize("red jacket on beach at sunset")
+        assertEquals(77, sunsetIds.size)
+        assertEquals(
+            listOf(49406L, 736L, 6164L, 525L, 2117L, 536L, 3424L, 49407L, 0L, 0L),
+            sunsetIds.take(10)
+        )
+        val catIds = tokenizer.tokenize("a cute cat")
+        assertEquals(
+            listOf(49406L, 320L, 2242L, 2368L, 49407L, 0L, 0L, 0L),
+            catIds.take(8)
+        )
+
+        // 2. Bilingual Dutch -> English semantic query preparation
+        assertEquals(
+            "red jacket beach sunset",
+            SemanticEmbeddingCodec.prepareSemanticQueryText("rode jas strand zonsondergang")
+        )
+
+        // 3. 512-byte int8 quantization fidelity (>= 0.998 cosine) & semantic match ranking
+        val rng = java.util.Random(150L)
+        val rawVec = FloatArray(512) { (rng.nextGaussian()).toFloat() }
+        val normVec = FaceClusteringEngine.l2Normalize(rawVec)
+        val blob = SemanticEmbeddingCodec.encodeInt8(normVec)
+        assertEquals(512, blob.size)
+        val selfCos = SemanticEmbeddingCodec.scoreQueryAgainstInt8(normVec, blob)
+        assertTrue("Int8 quantization must preserve >= 0.998 cosine fidelity, was $selfCos", selfCos >= 0.998f)
+
+        val ortho = FaceClusteringEngine.l2Normalize(FloatArray(512) { i -> if (i % 2 == 0) -normVec[i] else normVec[i] })
+        val weakBlob = SemanticEmbeddingCodec.encodeInt8(ortho)
+        val ranked = SemanticEmbeddingCodec.rankMatches(
+            queryNorm = normVec,
+            photoBlobs = mapOf("p_match" to blob, "p_unrelated" to weakBlob),
+            rawQuery = "red jacket on beach at sunset"
+        )
+        assertEquals(listOf("p_match"), ranked.keys.toList())
+    }
+
+    @Test
+    fun earlyCrowdTileSkipAndBurstBestShot_pickOptimalShotsAndSkipPureCrowdTiles() {
+        // 1. Early zero-subject crowd skip triggers ONLY on dense small-person crowds without Rescan
+        assertTrue(
+            SmartRecognitionManager.shouldRunEarlyZeroSubjectCrowdCheck(
+                forceDeepRescue = false,
+                isVideo = false,
+                scenePersonCount = 14,
+                maxScenePersonHeight = 0.36f,
+                maxPass1FaceRelWidth = 0.021f
+            )
+        )
+        // Must NEVER skip when a foreground person is tall (convention couple) or user tapped Rescan!
+        assertFalse(
+            SmartRecognitionManager.shouldRunEarlyZeroSubjectCrowdCheck(
+                forceDeepRescue = false,
+                isVideo = false,
+                scenePersonCount = 10,
+                maxScenePersonHeight = 0.58f,
+                maxPass1FaceRelWidth = 0.081f
+            )
+        )
+        assertFalse(
+            SmartRecognitionManager.shouldRunEarlyZeroSubjectCrowdCheck(
+                forceDeepRescue = true,
+                isVideo = false,
+                scenePersonCount = 14,
+                maxScenePersonHeight = 0.36f,
+                maxPass1FaceRelWidth = 0.021f
+            )
+        )
+
+        // 2. Clean-Out Best Shot Picker: picks shot #2 with open eyes/best faces over shot #0
+        val (bestFaceShot, faceReason) = LocalMediaRepository.pickBestBurstShot(
+            listOf(
+                LocalMediaRepository.Companion.BurstShotQualityInput("shot_0", faceQualities = listOf(0.42f, 0.38f), thumbnailSharpness = 14f, sizeBytes = 4_000_000L),
+                LocalMediaRepository.Companion.BurstShotQualityInput("shot_1", faceQualities = listOf(0.55f), thumbnailSharpness = 18f, sizeBytes = 4_100_000L),
+                LocalMediaRepository.Companion.BurstShotQualityInput("shot_2", faceQualities = listOf(0.84f, 0.81f), thumbnailSharpness = 22f, sizeBytes = 4_200_000L)
+            )
+        )
+        assertEquals("shot_2", bestFaceShot)
+        assertEquals("Best faces", faceReason)
+
+        // 3. Landscape burst (no faces): picks sharpest shot #3 over softer earlier shots
+        val (bestSharpShot, sharpReason) = LocalMediaRepository.pickBestBurstShot(
+            listOf(
+                LocalMediaRepository.Companion.BurstShotQualityInput("land_0", thumbnailSharpness = 9.5f, sizeBytes = 5_000_000L),
+                LocalMediaRepository.Companion.BurstShotQualityInput("land_1", thumbnailSharpness = 12.0f, sizeBytes = 4_800_000L),
+                LocalMediaRepository.Companion.BurstShotQualityInput("land_2", thumbnailSharpness = 26.4f, sizeBytes = 4_900_000L)
+            )
+        )
+        assertEquals("land_2", bestSharpShot)
+        assertEquals("Sharpest", sharpReason)
     }
 }

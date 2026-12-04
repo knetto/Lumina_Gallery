@@ -389,6 +389,20 @@ class PeopleViewModel(
         }
     }
 
+    /** Non-destructively hides a batch of 1-photo unnamed faces so People stays clean (reversible under Hidden). */
+    fun hideSinglePhotoUnnamedFaces(personIds: Collection<String>) {
+        val ids = personIds.distinct()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            ids.forEach { smartRecognitionManager.setPersonHidden(it, true) }
+            snackbarFlow.value = if (ids.size == 1) {
+                "Hidden 1 face · restore anytime under Hidden"
+            } else {
+                "Hidden ${ids.size} unnamed faces · restore anytime under Hidden"
+            }
+        }
+    }
+
     /**
      * Synchronously resolves visible (unlocked) full [MediaItem]s for [person] with the person's
      * cover photo placed first so tapping an avatar inside "Same person?" / Combine popups opens

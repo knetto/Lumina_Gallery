@@ -98,6 +98,7 @@ import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.data.repository.CoilCacheManager
 import com.luminagallery.drive.data.repository.GalleryExtrasRepository
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.domain.model.CleanOutCategory
 import com.luminagallery.drive.domain.model.CleanOutGroup
 import com.luminagallery.drive.domain.model.DuplicateCluster
@@ -150,7 +151,8 @@ data class CleanOutUiState(
 class CleanOutViewModel(
     private val localMediaRepository: LocalMediaRepository,
     private val extrasRepository: GalleryExtrasRepository,
-    private val coilCacheManager: CoilCacheManager
+    private val coilCacheManager: CoilCacheManager,
+    private val smartRecognitionManager: SmartRecognitionManager? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(buildInstantInitialState())
@@ -184,7 +186,17 @@ class CleanOutViewModel(
             val rawLocal = if (cachedAll.isNotEmpty()) cachedAll else localMediaRepository.observeAllLocalMedia().first()
             val allLocal = if (excludedAlbumIds.isEmpty()) rawLocal else rawLocal.filterNot { it.parentId in excludedAlbumIds }
             val ignoredIds = extrasRepository.ignoredCleanOutIdsFlow.first()
-            val groups = localMediaRepository.scanCleanOutSuggestions(allLocal, ignoredIds)
+            val faceQualitiesByItemId = HashMap<String, MutableList<Float>>()
+            smartRecognitionManager?.getCachedActiveLightFaces()?.forEach { row ->
+                if (!row.faceId.contains("_pet") && row.personId != null && row.qualityScore > 0f) {
+                    faceQualitiesByItemId.getOrPut(row.itemId) { ArrayList(2) }.add(row.qualityScore)
+                }
+            }
+            val groups = localMediaRepository.scanCleanOutSuggestions(
+                items = allLocal,
+                ignoredIds = ignoredIds,
+                faceQualitiesByItemId = faceQualitiesByItemId
+            )
             val cacheBytes = coilCacheManager.refreshDiskUsage()
             _uiState.update {
                 it.copy(
@@ -285,7 +297,8 @@ class CleanOutViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T = CleanOutViewModel(
             localMediaRepository = container.localMediaRepository,
             extrasRepository = container.galleryExtrasRepository,
-            coilCacheManager = container.coilCacheManager
+            coilCacheManager = container.coilCacheManager,
+            smartRecognitionManager = container.smartRecognitionManager
         ) as T
     }
 }
@@ -965,8 +978,13 @@ private fun CleanOutReviewSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
+                                    val bestInBurst = burst.firstOrNull { it.id in group.bestShotIds } ?: burst.first()
+                                    val bestReason = group.bestShotReasonById[bestInBurst.id]
                                     Text(
-                                        text = "${burst.size} burst shots · ${burst.first().fullDateLabel}",
+                                        text = buildString {
+                                            append("${burst.size} burst shots · ${burst.first().fullDateLabel}")
+                                            if (!bestReason.isNullOrBlank()) append(" · $bestReason")
+                                        },
                                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
@@ -1038,19 +1056,35 @@ private fun CleanOutReviewSheet(
                                                     modifier = Modifier.size(14.dp)
                                                 )
                                             }
-                                            if (item.id == burst.first().id) {
-                                                Text(
-                                                    text = "Keep",
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = Color.White,
+                                            val isBestShot = if (group.bestShotIds.isNotEmpty()) {
+                                                item.id in group.bestShotIds
+                                            } else {
+                                                item.id == burst.first().id
+                                            }
+                                            if (isBestShot) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                                                     modifier = Modifier
                                                         .align(Alignment.BottomStart)
                                                         .padding(5.dp)
                                                         .clip(RoundedCornerShape(6.dp))
-                                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.9f))
-                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                                )
+                                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.92f))
+                                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.AutoAwesome,
+                                                        contentDescription = null,
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(10.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Best Shot",
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color.White
+                                                    )
+                                                }
                                             }
                                             CleanOutCheckCircle(
                                                 checked = checked,

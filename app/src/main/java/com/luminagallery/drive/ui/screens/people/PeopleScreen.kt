@@ -219,6 +219,7 @@ fun PeopleScreen(
     var combineSingleSourcePerson by remember { mutableStateOf<PersonSummary?>(null) }
     var showRebuildConfirmDialog by remember { mutableStateOf(false) }
     var renameTargetPerson by remember { mutableStateOf<PersonSummary?>(null) }
+    var showHideSingleUnnamedDialog by remember { mutableStateOf<List<String>?>(null) }
     var fullPhotoPreview by remember { mutableStateOf<PersonPhotoPreviewRequest?>(null) }
     var categoryFilter by remember { mutableStateOf(0) } // 0 = All, 1 = People, 2 = Pets
 
@@ -749,11 +750,31 @@ fun PeopleScreen(
                                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    Text(
-                                        text = "${singlePhotoFaces.size}",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
-                                    )
+                                    val unnamedSingleHumanIds = remember(singlePhotoFaces) {
+                                        singlePhotoFaces.filter { !it.isPet && !it.isNamed && !it.isFavorite }.map { it.personId }
+                                    }
+                                    if (!uiState.isSelectionMode && unnamedSingleHumanIds.size >= 3) {
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .clickable { showHideSingleUnnamedDialog = unnamedSingleHumanIds }
+                                        ) {
+                                            Text(
+                                                text = "Hide all (${unnamedSingleHumanIds.size})",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "${singlePhotoFaces.size}",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1113,6 +1134,38 @@ fun PeopleScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDragCombinePair = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    showHideSingleUnnamedDialog?.let { targetIds ->
+        AlertDialog(
+            onDismissRequest = { showHideSingleUnnamedDialog = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Text("Hide ${targetIds.size} unnamed faces?", fontWeight = FontWeight.SemiBold)
+            },
+            text = {
+                Text(
+                    text = "Moves these one-photo unnamed faces out of your People tab so it stays focused on friends, family, and pets. Named people, favorites, and pets are never touched, and you can restore hidden faces anytime.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showHideSingleUnnamedDialog = null
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        viewModel.hideSinglePhotoUnnamedFaces(targetIds)
+                    },
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Text("Hide all", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showHideSingleUnnamedDialog = null }) { Text("Cancel") }
             }
         )
     }

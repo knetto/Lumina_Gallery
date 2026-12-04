@@ -132,6 +132,17 @@ Benchmarked 3 subject-saliency models on CPU (`U2-Net-P` 4.6 MB / 250 ms vs. `Si
   - **COCO val2017 (250 photos):** Tiny `< 4.2%` background specks suppressed **230/231 (99.57%)** (leakage cut `2.20% → 0.43%`).
   - **JVM Unit Test Suite:** **235 / 235 passing** (`0` failures, `UiSafetyAuditTest` green).
 
+## Round 9 (`v1.5.0-ai`): Offline Natural-Language Semantic Photo Search (MobileCLIP-S0), XNNPACK Acceleration, Early Crowd Tile Skip & Smart Best-Shot Picker
+
+Benchmarked on-device vision-language encoders and pet Re-ID ablations before shipping:
+- **Offline Semantic Photo Search (`SemanticSearchEngine`, Apple MobileCLIP-S0):**
+  - Compared `MobileCLIP-S1 INT8` (`1,142 ms/img`, RepMixer Conv INT8 degraded cosine scores to `< 0.10`), `MobileCLIP-S1 FP16` (`70.8 ms/img`, `107.3 MB`), and **`MobileCLIP-S0` FP32 vision (`45.5 MB`) + INT8 text (`42.8 MB`, total `88.3 MB`)**:
+  - `MobileCLIP-S0` achieved **`37.9 ms/img`**, **`68 ms/query`**, **`min_cos = 0.9985`** 512-byte int8 Room storage fidelity (`MIGRATION_16_17`), and **7/7 (100%) #1 top-1 retrieval** across real user photos + COCO + Oxford pets (`"two people in winter jackets on a beach at sunset" -> 0.335` vs `0.133` runner-up; `"pink hair wig with white flowers" -> 0.252` vs `0.117`; `"huge crowd of people inside a convention hall" -> 0.257`; `"a cute cat"` -> all 3 cats ranked #1/#2/#3).
+  - Pure-Kotlin `ClipBpeTokenizer` (`mobileclip_bpe.txt.gz`, `523 KB`) verified bit-exact against OpenAI/Apple CLIP reference token IDs, with Dutch->English query enrichment and thermally-throttled background backfill.
+- **Pet Head-Zoom Ablation (Oxford-IIIT 60 same-breed cats, 12 breeds × 5 cats):**
+  - Full-body masked `DINOv2-Small-INT8` (`w_head = 0.00`: `med = 0.630, p90 = 0.750, p99 = 0.824`) outperformed naive upper-box head blending (`w_head = 0.25`: `0.659`; `w_head = 0.35`: `0.672`), so full-body masked `DINOv2-Small-INT8` was retained and accelerated via XNNPACK.
+- **Hardware & UX Upgrades:** Enabled ONNX Runtime **XNNPACK** SIMD acceleration across all 6 ONNX models (`OnnxRuntimeSupport`), added early `U2-Net-P` zero-subject crowd tile skip (`SmartRecognitionManager.shouldRunEarlyZeroSubjectCrowdCheck`), added AI **Best Shot** burst picker (`LocalMediaRepository.pickBestBurstShot` + `CleanOutScreen` badge), added 1-tap **"Hide all"** cleanup for 1-photo unnamed faces in `PeopleScreen`, added an **On-device AI engine** status card in `SettingsScreen`, and synced Android `versionName = "1.5.0"` (`versionCode = 5`).
+
 ## Reproducing the runs
 
 Install NumPy, Pillow, ONNX Runtime and ai-edge-litert in a Python environment. Put the WIDER validation archive and bounding-box split in `build/WIDER_val.zip` and `build/wider_face_split.zip`. Put the COCO 2017 validation images and train/validation instance annotations in `build/coco-val.zip` and `build/coco-instances.zip`. The face-outline script reads the FASSEG source archive from `build/fasseg.zip`. The optional selfie runs use `build/ucf-selfies.tar.gz` and `build/selfiebench.zip`.

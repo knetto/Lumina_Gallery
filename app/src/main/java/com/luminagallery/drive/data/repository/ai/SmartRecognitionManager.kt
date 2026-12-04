@@ -103,6 +103,17 @@ data class SmartIndexProgress(
 )
 
 @Immutable
+data class AiEngineDiagnostics(
+    val activeModelsSummary: String = "",
+    val isFlagshipStack: Boolean = false,
+    val isSemanticSearchAvailable: Boolean = false,
+    val isXnnpackEnabled: Boolean = false,
+    val semanticIndexedCount: Int = 0,
+    val totalIndexedCount: Int = 0,
+    val aiCacheBytes: Long = 0L
+)
+
+@Immutable
 data class PersonSummary(
     val personId: String,
     val name: String,
@@ -297,8 +308,11 @@ class SmartRecognitionManager(
         FaceDetection.getClient(options)
     }
 
-    /** Bundled 100% offline CPU YOLOv8n-seg instance segmenter (separates animals from humans & background). */
+    /** Bundled 100% offline CPU YOLO11s-seg instance segmenter (separates animals from humans & background). */
     private val semanticSegmentationEngine = SemanticSegmentationEngine(context)
+
+    /** 100% offline Apple MobileCLIP-S0 natural-language semantic photo search encoder (Flagship release). */
+    private val semanticSearchEngine = SemanticSearchEngine(context)
 
     /** Fast L1 in-memory cache of normalized `[0..1]` face & animal silhouette contours for instant re-opening. */
     private val faceContourCache = LruCache<String, List<FaceClusteringEngine.Point2D>>(160)
@@ -394,6 +408,7 @@ class SmartRecognitionManager(
         yuNetDetector.close()
         faceOutlineDetector.close()
         subjectSaliencyEngine.close()
+        semanticSearchEngine.close()
     }
 
     private fun currentThermalThrottleDelayMs(runningInBackground: Boolean): Long {
@@ -434,15 +449,54 @@ class SmartRecognitionManager(
      */
     private fun pruneUnusedCachedModelFiles() {
         val modelsDir = File(context.noBackupFilesDir, "models")
-        val activeModels = setOf(
-            faceEngine.activeModelAssetName,
-            scrfdDetector.activeModelAssetName,
-            petVisualEngine.activeModelAssetName,
-            SubjectSaliencyEngine.MODEL_ASSET_NAME
-        )
+        val activeModels = buildSet {
+            add(faceEngine.activeModelAssetName)
+            add(scrfdDetector.activeModelAssetName)
+            add(petVisualEngine.activeModelAssetName)
+            add(SubjectSaliencyEngine.MODEL_ASSET_NAME)
+            addAll(semanticSearchEngine.activeModelAssetNames)
+        }
         listStaleModelFilesToDelete(modelsDir, activeModels).forEach { stale ->
             runCatching { stale.delete() }
         }
+    }
+
+    val isSemanticSearchAvailable: Boolean
+        get() = semanticSearchEngine.isAvailable
+
+    fun encodeSemanticQuery(rawQuery: String): FloatArray? {
+        if (!semanticSearchEngine.isAvailable) return null
+        return semanticSearchEngine.encodeText(rawQuery)
+    }
+
+    suspend fun getAiDiagnosticsSnapshot(): AiEngineDiagnostics = withContext(Dispatchers.IO) {
+        val allIndex = smartIndexMapFlow.value
+        val semanticCount = allIndex.values.count { it.semanticEmbeddingBlob.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+        val isFlagship = faceEngine.activeModelAssetName == FaceEmbeddingEngine.FLAGSHIP_MODEL_ASSET_NAME
+        val models = buildList {
+            add(if (scrfdDetector.activeModelAssetName == ScrfdFaceDetector.FLAGSHIP_MODEL_ASSET_NAME) "SCRFD-10G" else "SCRFD-2.5G")
+            add(if (isFlagship) "ArcFace R50" else "ArcFace MBF")
+            add(if (petVisualEngine.activeModelAssetName == PetVisualEmbeddingEngine.DINOV2_ASSET_NAME) "DINOv2-Small" else "MV3+EffNet")
+            add("U2-Net-P")
+            add("YOLO11s-seg")
+            if (semanticSearchEngine.isAvailable) add("MobileCLIP-S0")
+        }
+        fun dirSizeBytes(dir: File): Long {
+            if (!dir.exists()) return 0L
+            return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }
+        val cacheBytes = dirSizeBytes(File(context.noBackupFilesDir, "models")) +
+            dirSizeBytes(faceContourCacheDir) +
+            dirSizeBytes(File(context.noBackupFilesDir, "face_avatars"))
+        AiEngineDiagnostics(
+            activeModelsSummary = models.joinToString(" · "),
+            isFlagshipStack = isFlagship,
+            isSemanticSearchAvailable = semanticSearchEngine.isAvailable,
+            isXnnpackEnabled = OnnxRuntimeSupport.isXnnpackEnabled,
+            semanticIndexedCount = semanticCount,
+            totalIndexedCount = allIndex.size,
+            aiCacheBytes = cacheBytes
+        )
     }
 
     fun getCachedPersons(): List<PersonClusterEntity> = allPersonsFlow.value
@@ -585,7 +639,8 @@ class SmartRecognitionManager(
                             savedMemoryLookup = savedMemoryLookup,
                             skipYoungChildren = skipYoungChildren,
                             photoCity = photoCity,
-                            sceneOverview = sceneOverview
+                            sceneOverview = sceneOverview,
+                            precomputedSaliencyMap = groupDetection.precomputedSaliencyMap
                         )
                         newFaces.addAll(processedHumanFaces)
                     } finally {
@@ -635,6 +690,7 @@ class SmartRecognitionManager(
                     }
 
                     val clustersToWrite = dirtyClusterIds.mapNotNull { inMemoryClusters[it]?.entity }
+                    val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                     val indexEntry = PhotoSmartIndexEntity(
                         itemId = item.id,
                         dateModifiedMs = item.createdTimeEpochMs,
@@ -642,7 +698,8 @@ class SmartRecognitionManager(
                         labelsCsv = mergedObjects.displayLabels.joinToString(","),
                         labelSearchTokens = mergedObjects.searchTokens,
                         isDriveItem = !item.isLocal,
-                        indexedAtEpochMs = now
+                        indexedAtEpochMs = now,
+                        semanticEmbeddingBlob = semanticBlob
                     )
                     database.withTransaction {
                         if (clustersToWrite.isNotEmpty()) smartDao.upsertPersons(clustersToWrite)
@@ -1670,18 +1727,30 @@ class SmartRecognitionManager(
 
             if (unindexedAll.isEmpty()) {
                 runCatching { reconcileSavedPersonMemoriesLocked() }
-                val remainingBackfill = backfillOutcome.remainingCount
+                val semanticRemaining = if (semanticSearchEngine.isAvailable) {
+                    backfillSemanticEmbeddingsIfNeeded(
+                        allEligible = allEligible,
+                        maxItemsPerRun = maxNewItemsPerRun,
+                        respectWifiOnlyForDrive = respectWifiOnlyForDrive,
+                        requireWifiThroughout = requireWifiThroughout,
+                        runningInBackgroundService = runningInBackgroundService,
+                        shouldStop = shouldStop,
+                        onProgressUpdate = onProgressUpdate
+                    )
+                } else 0
+                val remainingBackfill = backfillOutcome.remainingCount + semanticRemaining
                 val doneProgress = SmartIndexProgress(
                     isIndexing = false,
                     scannedInRun = backfillOutcome.processedCount,
                     totalInRun = backfillOutcome.processedCount + remainingBackfill,
-                    totalIndexedPhotos = (totalEligible - remainingBackfill).coerceAtLeast(0),
+                    totalIndexedPhotos = (totalEligible - backfillOutcome.remainingCount).coerceAtLeast(0),
                     totalEligiblePhotos = totalEligible,
                     remainingPhotos = remainingBackfill,
                     isRunningInBackground = false,
                     statusText = when {
                         backfillOutcome.waitingForDrive -> "Waiting for a connection to scan Drive items"
-                        remainingBackfill > 0 -> "Upgraded ${backfillOutcome.processedCount} photos · $remainingBackfill remaining"
+                        semanticRemaining > 0 -> "Indexing AI visual search · $semanticRemaining remaining"
+                        backfillOutcome.remainingCount > 0 -> "Upgraded ${backfillOutcome.processedCount} photos · ${backfillOutcome.remainingCount} remaining"
                         else -> null
                     }
                 )
@@ -2014,7 +2083,8 @@ class SmartRecognitionManager(
                             savedMemoryLookup = savedMemoryLookup,
                             skipYoungChildren = skipYoungChildren,
                             photoCity = cityByItemId[item.id],
-                            sceneOverview = sceneOverview
+                            sceneOverview = sceneOverview,
+                            precomputedSaliencyMap = groupDetection.precomputedSaliencyMap
                         )
                         acceptedFaces = processedHumanFaces.size
                         if (!skipYoungChildren) recordChildLocation(burst, item, processedHumanFaces, inMemoryClusters)
@@ -2071,6 +2141,7 @@ class SmartRecognitionManager(
                         pendingFacesBatch.addAll(extraVideoDetections)
                     }
 
+                    val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                     pendingIndexBatch.add(
                         PhotoSmartIndexEntity(
                             itemId = item.id,
@@ -2079,7 +2150,8 @@ class SmartRecognitionManager(
                             labelsCsv = mergedObjects.displayLabels.joinToString(","),
                             labelSearchTokens = mergedObjects.searchTokens,
                             isDriveItem = !item.isLocal,
-                            indexedAtEpochMs = now
+                            indexedAtEpochMs = now,
+                            semanticEmbeddingBlob = semanticBlob
                         )
                     )
 
@@ -2184,7 +2256,8 @@ class SmartRecognitionManager(
         val workingBitmap: Bitmap,
         val ownsWorkingBitmap: Boolean,
         val candidates: List<FaceEmbeddingEngine.DetectedFaceCandidate>,
-        val isGroupScene: Boolean
+        val isGroupScene: Boolean,
+        val precomputedSaliencyMap: SubjectSaliencyEngine.SaliencyMap? = null
     )
 
     private data class PreparedPhotoFace(
@@ -3224,6 +3297,33 @@ class SmartRecognitionManager(
             mergeDuplicate = ::mergeDetectedFaceCandidates
         )
 
+        // Early Pure-Crowd Zero-Subject Tile Skip: when YOLO11s-seg already sees a dense crowd of
+        // small scattered people (7+ persons, none taller than 45% of the frame) with no foreground
+        // face, run U2-Net-P ONCE before expanding 6–10 upscaled tiles. If U2-Net-P confirms ZERO
+        // foreground subject (`rawMax < 0.28`), skip all wasted crowd tiles (~80% faster & cooler!)
+        // and pass the saliency map straight into processPhotoFaces with zero duplicate work.
+        val maxScenePersonHeight = sceneOverview?.persons?.maxOfOrNull { it.box.height } ?: 0f
+        val maxPass1RelWidth = preTileMerged.maxOfOrNull { it.width / baseW } ?: 0f
+        val earlySaliencyMap = if (shouldRunEarlyZeroSubjectCrowdCheck(
+                forceDeepRescue = forceDeepRescue,
+                isVideo = item.isVideo,
+                scenePersonCount = sceneOverview?.persons?.size ?: 0,
+                maxScenePersonHeight = maxScenePersonHeight,
+                maxPass1FaceRelWidth = maxPass1RelWidth
+            )
+        ) {
+            subjectSaliencyEngine.computeSaliencyMap(baseBitmap)
+        } else null
+        if (earlySaliencyMap?.hasNoForegroundSubject == true) {
+            return GroupDetectionResult(
+                workingBitmap = baseBitmap,
+                ownsWorkingBitmap = false,
+                candidates = preTileMerged,
+                isGroupScene = preTileMerged.size >= 2 || hasGroupLabel,
+                precomputedSaliencyMap = earlySaliencyMap
+            )
+        }
+
         val hasSmallSingleFace = preTileMerged.size == 1 && preTileMerged[0].width < baseW * 0.14f
         val confirmedPortrait = preTileMerged.singleOrNull()?.let {
             (it.width >= baseW * 0.22f && it.detectedByMlKit && it.faceConfidence >= 0.76f) ||
@@ -3823,7 +3923,8 @@ class SmartRecognitionManager(
         previousFramePersonIds: Set<String> = emptySet(),
         existingHumanCount: Int = 0,
         stagedCrops: MutableSet<String>? = null,
-        sceneOverview: SemanticSegmentationEngine.SceneOverview? = null
+        sceneOverview: SemanticSegmentationEngine.SceneOverview? = null,
+        precomputedSaliencyMap: SubjectSaliencyEngine.SaliencyMap? = null
     ): List<DetectedFaceEntity> {
         if (candidates.isEmpty()) return emptyList()
 
@@ -3923,7 +4024,7 @@ class SmartRecognitionManager(
         // Compute U2-Net-P AI Subject Saliency once BEFORE Gate 2 on multi-face or small/medium-face
         // photos (0 ms on big solo close-ups, pets, landscapes, documents!) so BOTH Gate 2 foreground
         // protection (Beach sunset/cosplay portraits) AND post-Gate-3 crowd suppression share it!
-        val subjectSaliencyMap = if (gate1Passed.size >= 2 || gate1Passed.any { it.second.width / imgW < 0.11f }) {
+        val subjectSaliencyMap = precomputedSaliencyMap ?: if (gate1Passed.size >= 2 || gate1Passed.any { it.second.width / imgW < 0.11f }) {
             subjectSaliencyEngine.computeSaliencyMap(bitmap)
         } else null
 
@@ -5832,7 +5933,8 @@ class SmartRecognitionManager(
                             frameSuffix = "_bf$CURRENT_FACE_DETECTION_BACKFILL_VERSION",
                             alreadyAssignedPersonIds = existingAssignedPersonIds,
                             existingHumanCount = existingActiveHumanCount,
-                            sceneOverview = sceneOverview
+                            sceneOverview = sceneOverview,
+                            precomputedSaliencyMap = groupDetection.precomputedSaliencyMap
                         )
                     } else {
                         emptyList()
@@ -6032,6 +6134,95 @@ class SmartRecognitionManager(
             stoppedForThermal = stoppedForThermal,
             stoppedByUserOrSystem = stoppedByUserOrSystem
         )
+    }
+
+    /**
+     * Gentle, thermally-throttled background backfill computing 512-byte Apple MobileCLIP-S0
+     * semantic search embeddings (~38 ms/photo) for already-indexed photos without touching faces,
+     * pets, or names. Returns remaining photo count not yet encoded.
+     */
+    private suspend fun backfillSemanticEmbeddingsIfNeeded(
+        allEligible: List<MediaItem>,
+        maxItemsPerRun: Int,
+        respectWifiOnlyForDrive: Boolean,
+        requireWifiThroughout: Boolean,
+        runningInBackgroundService: Boolean,
+        shouldStop: () -> Boolean,
+        onProgressUpdate: (suspend (SmartIndexProgress) -> Unit)?
+    ): Int {
+        if (!semanticSearchEngine.isAvailable) return 0
+        val missingIds = smartDao.getItemIdsMissingSemanticEmbedding().toHashSet()
+        if (missingIds.isEmpty()) return 0
+        val prefs = runCatching { preferencesManager.getCurrentPreferences() }.getOrNull()
+        val net = networkMonitor.networkState.value
+        if (shouldStopScanForWifi(requireWifiThroughout = requireWifiThroughout, isUnmeteredWifi = net.isUnmeteredWifi)) {
+            return missingIds.size
+        }
+        val wifiForDrive = requireWifiThroughout || (respectWifiOnlyForDrive && prefs?.wifiOnlyHighRes == true)
+        val canFetchOnlineDrive = net.isOnline && (!wifiForDrive || net.isUnmeteredWifi)
+        val candidates = allEligible.filter { item ->
+            item.id in missingIds &&
+                !item.isRaw &&
+                (item.isLocal || canFetchOnlineDrive || (!item.isVideo && offlineMediaManager.getOfflineFilePath(item.id) != null))
+        }
+        if (candidates.isEmpty()) return 0
+
+        val budget = maxItemsPerRun.coerceAtMost(candidates.size).coerceAtLeast(1)
+        val pendingUpdates = ArrayList<Pair<String, ByteArray>>(24)
+        var processed = 0
+        val totalEligible = allEligible.size
+
+        suspend fun flushSemanticBatch() {
+            if (pendingUpdates.isEmpty()) return
+            val batch = pendingUpdates.toList()
+            pendingUpdates.clear()
+            database.withTransaction {
+                for ((id, blob) in batch) {
+                    smartDao.updateSemanticEmbedding(id, blob)
+                }
+            }
+        }
+
+        for (item in candidates.take(budget)) {
+            if (pauseRequested || shouldStop()) break
+            val curNet = networkMonitor.networkState.value
+            if (shouldStopScanForWifi(requireWifiThroughout = requireWifiThroughout, isUnmeteredWifi = curNet.isUnmeteredWifi)) {
+                break
+            }
+            val thermalDelay = currentThermalThrottleDelayMs(runningInBackground = runningInBackgroundService)
+            if (thermalDelay == THERMAL_PAUSE_SENTINEL_MS) break
+            if (thermalDelay > 0L) delay(thermalDelay)
+
+            val bitmap = decodeScanBitmap(item) ?: continue
+            try {
+                val blob = semanticSearchEngine.encodeImage(bitmap)
+                if (blob != null && blob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                    pendingUpdates.add(item.id to blob)
+                    processed++
+                    if (pendingUpdates.size >= 20) flushSemanticBatch()
+                }
+            } finally {
+                bitmap.recycle()
+            }
+
+            if (processed % 8 == 0) {
+                val remaining = (candidates.size - processed).coerceAtLeast(0)
+                val step = SmartIndexProgress(
+                    isIndexing = true,
+                    scannedInRun = processed,
+                    totalInRun = budget,
+                    totalIndexedPhotos = totalEligible,
+                    totalEligiblePhotos = totalEligible,
+                    remainingPhotos = remaining,
+                    isRunningInBackground = runningInBackgroundService,
+                    statusText = "Indexing AI visual search ($processed / $budget)…"
+                )
+                _progress.value = step
+                onProgressUpdate?.invoke(step)
+            }
+        }
+        flushSemanticBatch()
+        return (candidates.size - processed).coerceAtLeast(0)
     }
 
     /**
@@ -8912,6 +9103,7 @@ class SmartRecognitionManager(
                     if (freshFaces.isNotEmpty()) {
                         smartDao.upsertFaces(freshFaces)
                     }
+                    val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                     smartDao.upsertSmartIndex(
                         listOf(
                             PhotoSmartIndexEntity(
@@ -8921,7 +9113,8 @@ class SmartRecognitionManager(
                                 labelsCsv = mergedObjects.displayLabels.joinToString(","),
                                 labelSearchTokens = mergedObjects.searchTokens,
                                 isDriveItem = !item.isLocal,
-                                indexedAtEpochMs = now
+                                indexedAtEpochMs = now,
+                                semanticEmbeddingBlob = semanticBlob
                             )
                         )
                     )
@@ -11409,6 +11602,23 @@ class SmartRecognitionManager(
                     )
             }
         }
+
+        /**
+         * Returns `true` when a dense multi-person scene has no tall foreground person and no
+         * foreground face yet — triggering an early `U2-Net-P` zero-subject check before running
+         * 6–10 upscaled crowd tiles (~80% faster & cooler on wide crowd halls).
+         */
+        internal fun shouldRunEarlyZeroSubjectCrowdCheck(
+            forceDeepRescue: Boolean,
+            isVideo: Boolean,
+            scenePersonCount: Int,
+            maxScenePersonHeight: Float,
+            maxPass1FaceRelWidth: Float
+        ): Boolean = !forceDeepRescue &&
+            !isVideo &&
+            scenePersonCount >= 7 &&
+            maxScenePersonHeight in 0.01f..0.449f &&
+            maxPass1FaceRelWidth < 0.085f
 
         /**
          * Returns `true` only when a `BACKGROUND_PASSERBY` face has enough resolution and sharpness

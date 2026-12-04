@@ -196,7 +196,11 @@ fun SearchScreen(
                             onValueChange = viewModel::onQueryChanged,
                             placeholder = {
                                 Text(
-                                    text = "Search photos, people, pets, places…",
+                                    text = if (uiState.isSemanticSearchReady) {
+                                        "Describe a photo, person, pet or place…"
+                                    } else {
+                                        "Search photos, people, pets, places…"
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -916,7 +920,12 @@ fun SearchScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (uiState.results.size == 1) "1 result" else "${uiState.results.size} results",
+                                    text = buildString {
+                                        append(if (uiState.results.size == 1) "1 result" else "${uiState.results.size} results")
+                                        if (uiState.semanticMatchCount > 0) {
+                                            append(" · AI visual match")
+                                        }
+                                    },
                                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

@@ -856,7 +856,8 @@ class LocalMediaRepository(
      */
     suspend fun scanCleanOutSuggestions(
         items: List<MediaItem>,
-        ignoredIds: Set<String> = emptySet()
+        ignoredIds: Set<String> = emptySet(),
+        faceQualitiesByItemId: Map<String, List<Float>> = emptyMap()
     ): List<CleanOutGroup> =
         withContext(Dispatchers.IO) {
             val localOnly = items.filter { it.isLocal && it.id !in ignoredIds }
@@ -922,12 +923,17 @@ class LocalMediaRepository(
                 )
             }
 
-            // 3. Similar Burst Shots (photos taken within 2 seconds with same dimensions)
+            // 3. Similar Burst Shots (photos taken within 3 seconds with same dimensions)
+            //    Ranks each burst with AI face quality (eyes open, sharpness, frontal pose) +
+            //    native thumbnail sharpness so the sharpest/best-face shot is automatically crowned
+            //    "Best Shot" and kept safe while blurrier frames are pre-selected!
             val photosSorted = localOnly
                 .filter { !it.isVideo && it.createdTimeEpochMs > 0L }
                 .sortedByDescending { it.createdTimeEpochMs }
             val burstItems = mutableListOf<MediaItem>()
             val preselectedBursts = LinkedHashSet<String>()
+            val bestShotIds = LinkedHashSet<String>()
+            val bestShotReasonById = LinkedHashMap<String, String>()
             var idx = 0
             while (idx < photosSorted.size) {
                 val cluster = mutableListOf(photosSorted[idx])
@@ -935,7 +941,7 @@ class LocalMediaRepository(
                 while (next < photosSorted.size) {
                     val prev = cluster.last()
                     val candidate = photosSorted[next]
-                    val withinWindow = abs(prev.createdTimeEpochMs - candidate.createdTimeEpochMs) <= 2_000L
+                    val withinWindow = abs(prev.createdTimeEpochMs - candidate.createdTimeEpochMs) <= 3_000L
                     val sameDims = prev.width == candidate.width && prev.height == candidate.height
                     if (withinWindow && sameDims) {
                         cluster.add(candidate)
@@ -944,10 +950,26 @@ class LocalMediaRepository(
                         break
                     }
                 }
-                if (cluster.size >= 3) {
+                val isBurst = cluster.size >= 3 || (
+                    cluster.size == 2 &&
+                        abs(cluster[0].createdTimeEpochMs - cluster[1].createdTimeEpochMs) <= 1_500L
+                    )
+                if (isBurst) {
+                    val scoredInputs = cluster.map { item ->
+                        BurstShotQualityInput(
+                            itemId = item.id,
+                            faceQualities = faceQualitiesByItemId[item.id].orEmpty(),
+                            thumbnailSharpness = computeFastThumbnailSharpness(item.localContentUri),
+                            sizeBytes = item.sizeBytes
+                        )
+                    }
+                    val (bestId, reason) = pickBestBurstShot(scoredInputs)
+                    bestShotIds.add(bestId)
+                    bestShotReasonById[bestId] = reason
                     burstItems.addAll(cluster)
-                    // Keep first shot in burst, suggest extras for review
-                    cluster.drop(1).forEach { preselectedBursts.add(it.id) }
+                    for (item in cluster) {
+                        if (item.id != bestId) preselectedBursts.add(item.id)
+                    }
                 }
                 idx = next
             }
@@ -957,7 +979,9 @@ class LocalMediaRepository(
                         category = CleanOutCategory.BURST_SIMILAR,
                         items = burstItems,
                         reclaimableBytes = burstItems.filter { it.id in preselectedBursts }.sumOf { it.sizeBytes },
-                        preselectedIds = preselectedBursts
+                        preselectedIds = preselectedBursts,
+                        bestShotIds = bestShotIds,
+                        bestShotReasonById = bestShotReasonById
                     )
                 )
             }
@@ -1644,7 +1668,95 @@ class LocalMediaRepository(
         return ext in RAW_EXTS || mime.contains("dng", ignoreCase = true) || mime.contains("raw", ignoreCase = true)
     }
 
+    private fun computeFastThumbnailSharpness(uriString: String?): Float {
+        if (uriString.isNullOrBlank()) return 0f
+        val bmp = runCatching {
+            val uri = Uri.parse(uriString)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                context.contentResolver.loadThumbnail(uri, android.util.Size(160, 160), null)
+            } else {
+                val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 8 }
+                context.contentResolver.openInputStream(uri)?.use {
+                    android.graphics.BitmapFactory.decodeStream(it, null, opts)
+                }
+            }
+        }.getOrNull() ?: return 0f
+        return try {
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 8 || h < 8) return 0f
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            val luma = FloatArray(w * h) { i ->
+                val p = pixels[i]
+                0.299f * ((p ushr 16) and 0xFF) + 0.587f * ((p ushr 8) and 0xFF) + 0.114f * (p and 0xFF)
+            }
+            var sum = 0.0
+            var count = 0
+            // Measure focus sharpness across the central 70% frame where the subject sits
+            val x0 = (w * 0.15f).toInt().coerceAtLeast(1)
+            val x1 = (w * 0.85f).toInt().coerceAtMost(w - 2)
+            val y0 = (h * 0.15f).toInt().coerceAtLeast(1)
+            val y1 = (h * 0.85f).toInt().coerceAtMost(h - 2)
+            for (y in y0..y1) {
+                val row = y * w
+                for (x in x0..x1) {
+                    val lap = 4f * luma[row + x] - luma[row + x - 1] - luma[row + x + 1] -
+                        luma[row - w + x] - luma[row + w + x]
+                    sum += abs(lap).toDouble()
+                    count++
+                }
+            }
+            if (count > 0) (sum / count).toFloat() else 0f
+        } finally {
+            bmp.recycle()
+        }
+    }
+
     companion object {
+        internal data class BurstShotQualityInput(
+            val itemId: String,
+            val faceQualities: List<Float> = emptyList(),
+            val thumbnailSharpness: Float = 0f,
+            val sizeBytes: Long = 0L
+        )
+
+        /**
+         * Selects the best frame in a burst cluster using AI face quality (eyes open, smile,
+         * frontal pose, sharpness) when faces are present, falling back to native Laplacian
+         * sharpness and JPEG detail size. Returns `(bestItemId, reasonLabel)`.
+         */
+        internal fun pickBestBurstShot(candidates: List<BurstShotQualityInput>): Pair<String, String> {
+            if (candidates.isEmpty()) return "" to "Best Shot"
+            val maxSharp = candidates.maxOf { it.thumbnailSharpness }.coerceAtLeast(1e-3f)
+            val maxBytes = candidates.maxOf { it.sizeBytes }.coerceAtLeast(1L).toFloat()
+            val maxFaceCount = candidates.maxOf { it.faceQualities.size }
+            val hasFaces = maxFaceCount > 0 && candidates.any { it.faceQualities.any { q -> q > 0f } }
+
+            var best = candidates.first()
+            var bestScore = Float.NEGATIVE_INFINITY
+            for (c in candidates) {
+                val sharpNorm = (c.thumbnailSharpness / maxSharp).coerceIn(0f, 1f)
+                val sizeNorm = (c.sizeBytes.toFloat() / maxBytes).coerceIn(0f, 1f)
+                val score = if (hasFaces) {
+                    val faceCountRatio = c.faceQualities.size.toFloat() / maxFaceCount.toFloat()
+                    val faceMean = if (c.faceQualities.isNotEmpty()) c.faceQualities.average().toFloat() else 0f
+                    faceCountRatio * 0.35f + faceMean * 0.45f + sharpNorm * 0.16f + sizeNorm * 0.04f
+                } else {
+                    sharpNorm * 0.80f + sizeNorm * 0.20f
+                }
+                if (score > bestScore) {
+                    bestScore = score
+                    best = c
+                }
+            }
+            val reason = when {
+                hasFaces && best.faceQualities.isNotEmpty() -> "Best faces"
+                best.thumbnailSharpness > 0f -> "Sharpest"
+                else -> "Best quality"
+            }
+            return best.itemId to reason
+        }
         const val LOCAL_ITEM_PREFIX = "local_"
         const val LOCAL_BUCKET_PREFIX = "local_bucket_"
         const val LOCAL_BUCKET_ALL = "local_bucket_all_pictures"

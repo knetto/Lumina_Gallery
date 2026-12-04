@@ -23,6 +23,7 @@ import com.luminagallery.drive.data.repository.OcrIndexerManager
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
+import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartObjectChip
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
@@ -80,6 +81,8 @@ data class SearchUiState(
     val onlyWithText: Boolean = false,
     val ocrProgress: OcrIndexProgress = OcrIndexProgress(),
     val smartProgress: SmartIndexProgress = SmartIndexProgress(),
+    val isSemanticSearchReady: Boolean = false,
+    val semanticMatchCount: Int = 0,
     val gridColumns: Int = 3,
     val isUnmeteredWifi: Boolean = true,
     val selectedIds: Set<String> = emptySet(),
@@ -359,22 +362,70 @@ class SearchViewModel(
             .map { it.removePrefix("#").trim() }
             .filter { it.isNotEmpty() }
 
-        val filtered = allMedia.filter { item ->
+        val structuralCandidates = allMedia.filter { item ->
             if (selectedIntersectionPhotoIds != null && item.id !in selectedIntersectionPhotoIds) return@filter false
             if (params.mediaType != null && item.mediaType != params.mediaType) return@filter false
             if (params.fromEpochMs != null && item.createdTimeEpochMs < params.fromEpochMs) return@filter false
             if (params.toEpochMs != null && item.createdTimeEpochMs > params.toEpochMs) return@filter false
             val ocr = enrich.ocrByItem[item.id]
             if (params.onlyWithText && (ocr == null || !ocr.hasText)) return@filter false
-            if (tokens.isEmpty()) return@filter true
+            true
+        }
 
-            val loc = enrich.locationsByItem[item.id]
-            val ann = enrich.annotationsByItem[item.id]
-            val smart = enrich.smartIndexByItem[item.id]
-            val peopleNames = personNamesByPhoto[item.id]
-            val localCameraSummary = localCameraMetaCache[item.id]
-            tokens.all { token ->
-                matchesToken(item, loc, ann, ocr, smart, peopleNames, localCameraSummary, token)
+        val hasSemanticEmbeddings = smartRecognitionManager.isSemanticSearchAvailable &&
+            enrich.smartIndexByItem.values.any { it.semanticEmbeddingBlob.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+        var semanticMatchCount = 0
+
+        val filtered = if (tokens.isEmpty()) {
+            structuralCandidates
+        } else {
+            val exactMatches = structuralCandidates.filter { item ->
+                val loc = enrich.locationsByItem[item.id]
+                val ann = enrich.annotationsByItem[item.id]
+                val ocr = enrich.ocrByItem[item.id]
+                val smart = enrich.smartIndexByItem[item.id]
+                val peopleNames = personNamesByPhoto[item.id]
+                val localCameraSummary = localCameraMetaCache[item.id]
+                tokens.all { token ->
+                    matchesToken(item, loc, ann, ocr, smart, peopleNames, localCameraSummary, token)
+                }
+            }
+            val rawQuery = params.query.trim()
+            if (hasSemanticEmbeddings && rawQuery.length >= 3) {
+                val queryVec = smartRecognitionManager.encodeSemanticQuery(rawQuery)
+                if (queryVec != null) {
+                    val blobsById = HashMap<String, ByteArray>(structuralCandidates.size)
+                    for (item in structuralCandidates) {
+                        val blob = enrich.smartIndexByItem[item.id]?.semanticEmbeddingBlob
+                        if (blob != null && blob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                            blobsById[item.id] = blob
+                        }
+                    }
+                    val semanticRanked = SemanticEmbeddingCodec.rankMatches(
+                        queryNorm = queryVec,
+                        photoBlobs = blobsById,
+                        rawQuery = rawQuery
+                    )
+                    if (semanticRanked.isNotEmpty()) {
+                        val exactIds = exactMatches.mapTo(HashSet(exactMatches.size * 2)) { it.id }
+                        val itemById = structuralCandidates.associateBy { it.id }
+                        val extraVisual = semanticRanked.keys.mapNotNull { id ->
+                            if (id in exactIds) null else itemById[id]
+                        }
+                        semanticMatchCount = extraVisual.size
+                        if (exactMatches.isEmpty()) {
+                            extraVisual
+                        } else {
+                            exactMatches + extraVisual
+                        }
+                    } else {
+                        exactMatches
+                    }
+                } else {
+                    exactMatches
+                }
+            } else {
+                exactMatches
             }
         }
         val searchStripPeople = visiblePeople
@@ -392,7 +443,9 @@ class SearchViewModel(
             companionPeople = companionPeople,
             suggestedObjects = topObjects,
             ocrProgress = enrich.ocrProgress,
-            smartProgress = enrich.smartProgress
+            smartProgress = enrich.smartProgress,
+            isSemanticSearchReady = hasSemanticEmbeddings,
+            semanticMatchCount = semanticMatchCount
         )
     }.flowOn(Dispatchers.Default)
 
@@ -450,6 +503,8 @@ class SearchViewModel(
             onlyWithText = controls.onlyWithText,
             ocrProgress = computed.ocrProgress,
             smartProgress = computed.smartProgress,
+            isSemanticSearchReady = computed.isSemanticSearchReady,
+            semanticMatchCount = computed.semanticMatchCount,
             gridColumns = prefs.gridColumns,
             isUnmeteredWifi = net.isUnmeteredWifi || !prefs.wifiOnlyHighRes,
             selectedIds = interaction.selectedIds,
@@ -856,7 +911,9 @@ class SearchViewModel(
         val companionPeople: List<PersonSummary>,
         val suggestedObjects: List<SmartObjectChip>,
         val ocrProgress: OcrIndexProgress,
-        val smartProgress: SmartIndexProgress
+        val smartProgress: SmartIndexProgress,
+        val isSemanticSearchReady: Boolean = false,
+        val semanticMatchCount: Int = 0
     )
 
     private data class SearchControls(

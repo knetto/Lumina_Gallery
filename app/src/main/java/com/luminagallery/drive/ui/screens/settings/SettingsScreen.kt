@@ -505,6 +505,28 @@ fun SettingsScreen(
                         petsCount = uiState.recognizedPetsCount
                     )
 
+                    if (uiState.aiDiagnostics.activeModelsSummary.isNotBlank()) {
+                        val diag = uiState.aiDiagnostics
+                        OneUiDivider()
+                        val engineSubtitle = buildString {
+                            append(diag.activeModelsSummary)
+                            if (diag.isXnnpackEnabled) append(" · XNNPACK")
+                            if (diag.isSemanticSearchAvailable && diag.totalIndexedCount > 0) {
+                                append("\nAI visual search: ${diag.semanticIndexedCount} / ${diag.totalIndexedCount} photos")
+                            }
+                            if (diag.aiCacheBytes > 0L) {
+                                append(" · Cache ${FormatUtils.formatFileSize(diag.aiCacheBytes)}")
+                            }
+                        }
+                        OneUiActionRow(
+                            title = if (diag.isFlagshipStack) "On-device AI engine (Flagship)" else "On-device AI engine",
+                            subtitle = engineSubtitle,
+                            subtitleAccent = diag.isFlagshipStack,
+                            enabled = true,
+                            onClick = viewModel::refreshAiDiagnostics
+                        )
+                    }
+
                     OneUiDivider()
 
                     if (smartProg.isIndexing) {

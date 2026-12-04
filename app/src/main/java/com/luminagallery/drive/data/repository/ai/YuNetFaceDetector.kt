@@ -37,8 +37,7 @@ internal class YuNetFaceDetector(private val context: Context) {
         if (unavailable) return null
         return try {
             val detector = session ?: OrtSession.SessionOptions().use { options ->
-                options.setIntraOpNumThreads(2)
-                options.setInterOpNumThreads(1)
+                OnnxRuntimeSupport.configureSessionOptions(options, intraOpThreads = 2)
                 val bytes = context.assets.open("face_detection_yunet_2023mar.onnx").use { it.readBytes() }
                 env.createSession(bytes, options).also { session = it }
             }

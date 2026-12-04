@@ -89,9 +89,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             val file = materializeDinoModel() ?: return@runCatching
             val env = OrtEnvironment.getEnvironment()
             OrtSession.SessionOptions().use { opts ->
-                opts.setIntraOpNumThreads(2)
-                opts.setInterOpNumThreads(1)
-                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
                 val created = env.createSession(file.absolutePath, opts)
                 dinoInputName = created.inputNames.firstOrNull() ?: "pixel_values"
                 dinoSession = created
@@ -369,7 +367,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     }
 
     companion object {
-        private const val DINOV2_ASSET_NAME = "pet_embedder_dinov2_small_int8.onnx"
+        internal const val DINOV2_ASSET_NAME = "pet_embedder_dinov2_small_int8.onnx"
         private const val MODEL_ASSET_NAME = "pet_embedder_mobilenet_v3_small.tflite"
         const val DINOV2_DIM = 384
         private const val DEFAULT_INPUT_SIZE = 224

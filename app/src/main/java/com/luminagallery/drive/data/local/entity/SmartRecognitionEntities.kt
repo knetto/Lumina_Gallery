@@ -180,8 +180,34 @@ data class PhotoSmartIndexEntity(
     val labelsCsv: String,
     val labelSearchTokens: String,
     val isDriveItem: Boolean,
-    val indexedAtEpochMs: Long
-)
+    val indexedAtEpochMs: Long,
+    val semanticEmbeddingBlob: ByteArray = ByteArray(0)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PhotoSmartIndexEntity) return false
+        return itemId == other.itemId &&
+            dateModifiedMs == other.dateModifiedMs &&
+            faceCount == other.faceCount &&
+            labelsCsv == other.labelsCsv &&
+            labelSearchTokens == other.labelSearchTokens &&
+            isDriveItem == other.isDriveItem &&
+            indexedAtEpochMs == other.indexedAtEpochMs &&
+            semanticEmbeddingBlob.contentEquals(other.semanticEmbeddingBlob)
+    }
+
+    override fun hashCode(): Int {
+        var result = itemId.hashCode()
+        result = 31 * result + dateModifiedMs.hashCode()
+        result = 31 * result + faceCount
+        result = 31 * result + labelsCsv.hashCode()
+        result = 31 * result + labelSearchTokens.hashCode()
+        result = 31 * result + isDriveItem.hashCode()
+        result = 31 * result + indexedAtEpochMs.hashCode()
+        result = 31 * result + semanticEmbeddingBlob.contentHashCode()
+        return result
+    }
+}
 
 /**
  * Durable user-curated person identity (name, favorite, hidden state, custom cover, user-combined

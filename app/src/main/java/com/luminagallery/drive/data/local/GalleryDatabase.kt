@@ -60,7 +60,7 @@ import com.luminagallery.drive.data.local.entity.SyncStateEntity
         SavedPersonAnchorEntity::class,
         SavedRejectedMergeEntity::class
     ],
-    version = 16,
+    version = 17,
     exportSchema = true
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -428,6 +428,12 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `photo_smart_index` ADD COLUMN `semanticEmbeddingBlob` BLOB NOT NULL DEFAULT X''")
+            }
+        }
+
         fun build(context: Context): GalleryDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -449,7 +455,8 @@ abstract class GalleryDatabase : RoomDatabase() {
                     MIGRATION_12_13,
                     MIGRATION_13_14,
                     MIGRATION_14_15,
-                    MIGRATION_15_16
+                    MIGRATION_15_16,
+                    MIGRATION_16_17
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

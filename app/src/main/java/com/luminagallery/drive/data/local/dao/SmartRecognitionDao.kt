@@ -223,6 +223,12 @@ interface SmartRecognitionDao {
     @Upsert
     suspend fun upsertSmartIndex(entries: List<PhotoSmartIndexEntity>)
 
+    @Query("UPDATE photo_smart_index SET semanticEmbeddingBlob = :blob WHERE itemId = :itemId")
+    suspend fun updateSemanticEmbedding(itemId: String, blob: ByteArray)
+
+    @Query("SELECT itemId FROM photo_smart_index WHERE length(semanticEmbeddingBlob) < 512")
+    suspend fun getItemIdsMissingSemanticEmbedding(): List<String>
+
     @Query("DELETE FROM photo_smart_index WHERE itemId IN (:itemIds)")
     suspend fun deleteSmartIndexForPhotos(itemIds: List<String>)
 

@@ -218,6 +218,10 @@ class UiSafetyAuditTest {
             "GalleryDatabase must define explicit MIGRATION_15_16",
             dbText.contains("MIGRATION_15_16")
         )
+        assertTrue(
+            "GalleryDatabase must define explicit MIGRATION_16_17",
+            dbText.contains("MIGRATION_16_17")
+        )
         assertFalse(
             "GalleryDatabase must never use fallbackToDestructiveMigration",
             dbText.contains("fallbackToDestructiveMigration")

@@ -21,6 +21,7 @@ import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.OcrIndexProgress
 import com.luminagallery.drive.data.repository.OcrIndexerManager
 import com.luminagallery.drive.data.repository.OfflineMediaManager
+import com.luminagallery.drive.data.repository.ai.AiEngineDiagnostics
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
@@ -68,6 +69,7 @@ data class SettingsUiState(
     val recognizedPeopleCount: Int = 0,
     val recognizedPetsCount: Int = 0,
     val ocrIndexedPhotoCount: Int = 0,
+    val aiDiagnostics: AiEngineDiagnostics = AiEngineDiagnostics(),
     val snackbarMessage: String? = null
 )
 
@@ -91,6 +93,7 @@ class SettingsViewModel(
     val updateState: StateFlow<AppUpdateState> = appUpdateManager.state
 
     private val isClearingCacheFlow = MutableStateFlow(false)
+    private val aiDiagnosticsFlow = MutableStateFlow(AiEngineDiagnostics())
     private val snackbarFlow = MutableStateFlow<String?>(null)
 
     private val storageStatsFlow = combine(
@@ -175,8 +178,12 @@ class SettingsViewModel(
         preferencesManager.preferencesFlow,
         storageStatsFlow,
         localStatusFlow,
-        combine(cloudProfileSyncManager.status, smartStatusFlow) { cloud, ai -> cloud to ai }
-    ) { account, prefs, stats, local, (cloudSync, aiStatus) ->
+        combine(
+            cloudProfileSyncManager.status,
+            smartStatusFlow,
+            aiDiagnosticsFlow
+        ) { cloud, ai, diag -> Triple(cloud, ai, diag) }
+    ) { account, prefs, stats, local, (cloudSync, aiStatus, diag) ->
         SettingsUiState(
             serviceAccountState = account,
             preferences = prefs,
@@ -194,6 +201,7 @@ class SettingsViewModel(
             recognizedPeopleCount = aiStatus.peopleCount,
             recognizedPetsCount = aiStatus.petsCount,
             ocrIndexedPhotoCount = aiStatus.ocrIndexedCount,
+            aiDiagnostics = diag,
             snackbarMessage = local.snackbarMessage
         )
     }.stateIn(
@@ -211,6 +219,13 @@ class SettingsViewModel(
         refreshDiskUsage()
         viewModelScope.launch {
             smartRecognitionManager.refreshProgressSnapshot()
+            refreshAiDiagnostics()
+        }
+    }
+
+    fun refreshAiDiagnostics() {
+        viewModelScope.launch {
+            aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
         }
     }
 
@@ -233,6 +248,7 @@ class SettingsViewModel(
     fun pruneBlurryBackgroundFaces() {
         viewModelScope.launch(Dispatchers.IO) {
             val removed = smartRecognitionManager.pruneLowQualityUnnamedBackgroundFaces()
+            aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
             snackbarFlow.value = when {
                 removed <= 0 -> "No blurry background faces found to clean up"
                 removed == 1 -> "Cleaned up 1 blurry background face"
