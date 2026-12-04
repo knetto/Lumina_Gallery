@@ -5,12 +5,16 @@ import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Centralized ONNX Runtime session configuration with safe ARM64 XNNPACK SIMD acceleration.
+ * Centralized ONNX Runtime session configuration for safe, low-RSS Android ARM64 execution.
  *
- * Enabling XNNPACK accelerates Conv/MatMul/Depthwise ops across SCRFD-10G, ArcFace ResNet-50,
- * DINOv2-Small, U2-Net-P, MobileCLIP-S0, and YuNet on modern ARM64 phones (faster scanning,
- * lower heat & battery draw), while falling back transparently to standard CPU execution on
- * devices or JVM test hosts where XNNPACK is unavailable.
+ * Uses ONNX Runtime's built-in ARM64 MLAS SIMD CPU Execution Provider (`NEON`/`i8mm`/`fp16`)
+ * rather than ORT 1.20's XNNPACK EP:
+ *  - Eliminates a deterministic native `SIGABRT` (`gsl::narrowing_error` -> `std::terminate()`)
+ *    inside `XnnpackExecutionProvider::IsResizeSupported` during `PartitionOnnxFormatModelImpl` on
+ *    models with dynamic input shapes + `Resize` FPN upsample ops (`face_detection_scrfd_10g.onnx`,
+ *    `face_detection_scrfd_2.5g.onnx`, `depth_anything_v2_vits_int8.onnx`).
+ *  - Avoids XNNPACK weight-repacking RAM duplication (~250+ MB RSS saved on 248 MB `glintr100.onnx`
+ *    + `mobileclip_s0_vision.onnx` + `scrfd_10g.onnx`) and INT8 Q/DQ XNNPACK crashes.
  */
 internal object OnnxRuntimeSupport {
 
@@ -20,20 +24,27 @@ internal object OnnxRuntimeSupport {
     val isXnnpackEnabled: Boolean get() = xnnpackActive.get()
 
     /**
+     * Central safety switch for ORT 1.20 XNNPACK EP attachment (pure helper for JVM tests).
+     * Always returns `false` on ORT 1.20 to prevent native `gsl::narrowing_error` `SIGABRT`
+     * crashes during `OrtSession.createSession` and eliminate XNNPACK weight-repack RSS bloat.
+     */
+    internal fun shouldAttachXnnpack(
+        enableXnnpack: Boolean,
+        isQuantizedInt8: Boolean
+    ): Boolean = false
+
+    /**
      * Configures an ONNX Runtime session for safe, low-RSS Android ARM64 execution:
      *  - Always disables busy thread-spinning (`session.intra_op.allow_spinning = 0`) so concurrent
      *    ONNX sessions and background scanning never contend or trigger native thread deadlocks.
-     *  - For FP32 models with [enableXnnpack], follows official ONNX Runtime XNNPACK guidelines:
-     *    restricts ORT's main intra-op pool to 1 thread and delegates parallelism to XNNPACK.
-     *  - For INT8 quantized models ([isQuantizedInt8] = true), deliberately skips XNNPACK and uses
-     *    ORT's built-in ARM64 MLAS CPU kernels to avoid ORT 1.20 XNNPACK Q/DQ crashes & weight bloat.
+     *  - Uses ORT's native ARM64 MLAS CPU Execution Provider (never attaches ORT 1.20 XNNPACK EP).
      *  - When [minimizeMemory] is true, disables greedy per-session native CPU arenas so 6+ models
      *    can coexist cleanly on 6–12 GB phones without triggering HyperOS/Android `lmkd` kills.
      */
     fun configureSessionOptions(
         opts: OrtSession.SessionOptions,
         intraOpThreads: Int = 2,
-        enableXnnpack: Boolean = true,
+        enableXnnpack: Boolean = false,
         isQuantizedInt8: Boolean = false,
         minimizeMemory: Boolean = false
     ) {
@@ -46,8 +57,7 @@ internal object OnnxRuntimeSupport {
             runCatching { opts.setCPUArenaAllocator(false) }
             runCatching { opts.setMemoryPatternOptimization(false) }
         }
-        val shouldUseXnnpack = enableXnnpack && !isQuantizedInt8
-        if (shouldUseXnnpack) {
+        if (shouldAttachXnnpack(enableXnnpack = enableXnnpack, isQuantizedInt8 = isQuantizedInt8)) {
             val attached = runCatching {
                 opts.setIntraOpNumThreads(1)
                 opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
@@ -61,6 +71,7 @@ internal object OnnxRuntimeSupport {
                 opts.setIntraOpNumThreads(threads)
             }
         } else {
+            xnnpackActive.set(false)
             opts.setIntraOpNumThreads(threads)
         }
     }

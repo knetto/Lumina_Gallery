@@ -6643,5 +6643,14 @@ class SmartRecognitionTest {
             PetRecognitionEngine.clusterThresholdFor(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.CAT),
             0.0001f
         )
+
+        // 6. Guard against ORT 1.20 XNNPACK gsl::narrowing_error SIGABRT on dynamic Resize models (SCRFD-10G / 2.5G)
+        assertFalse(
+            "ORT 1.20 XNNPACK EP must stay disabled to prevent native gsl::narrowing_error SIGABRT during ScrfdFaceDetector.createSession",
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldAttachXnnpack(
+                enableXnnpack = true,
+                isQuantizedInt8 = false
+            )
+        )
     }
 }
