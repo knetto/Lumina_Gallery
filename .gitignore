@@ -17,3 +17,6 @@ app/src/main/assets/credentials.json
 # JVM crash / replay logs
 hs_err_pid*.log
 replay_pid*.log
+
+# Large flagship AI models (>100 MB) bundled into GitHub Releases APKs via -Plumina.flagshipModels=true
+app/src/main/flagship_assets/

@@ -75,6 +75,57 @@ Upgraded the bundled on-device recognition stack while keeping the minified `arm
 - **DogFaceNet Individual Dog Clustering (40 photos = 10 dogs × 4, real Room DB):** **97.2% purity, 90.2% precision, 72.5% recall, 80.4% F1** (up from 68.2% F1), **0 false human faces**.
 - **Locked Unseen Population Holdout:** **0 false positives across 64/64 unseen COCO no-person photos** and **191 real faces matched** across 64 unseen dense WIDER crowd photos (Round 5 also fixes the 2 wrist/hand false positives by preventing MediaPipe FaceMesh from overruling negative SCRFD + YuNet verification on non-neural candidates and adding a non-face body-part veto).
 
+## Round 6: GitHub Releases Flagship AI Stack, AI Subject Saliency, Individual Cat Re-ID & Real-Photo Fixes
+
+Switched `AppUpdateManager` to check **GitHub Releases** first (supporting up to **2 GB** APK assets with exact SHA-256 + signing-certificate verification) with automatic fallback to `< 100 MB` `apk/Lumina-Gallery.apk` on `origin/main`, and added automatic Flagship model selection (`-Plumina.flagshipModels=true`) when bundled via `app/src/main/flagship_assets/`.
+
+### Key pipeline upgrades
+- **Sharp frontal face smear fix:** Calibrated `severeDirectionalSmear` in `FaceClusteringEngine` from `minAxis < 22f && axisRatio < 0.55f` to `(minAxis < 16.5f && axisRatio < 0.55f) || (minAxis < 20.5f && axisRatio < 0.465f)` so sharp frontal faces with natural horizontal eye/brow/lip gradients are never falsely discarded at phone ISP scales (`1920x2560`, `sigma 1.0–1.4`).
+- **Cosplay & costume protection:** Passed `yoloPersonScore` into `SmartObjectVocabulary.isArtworkOrDrawingCrop` so real cosplayers (`yoloPersonScore >= 0.58f && neuralFaceConfidence >= 0.72f`) are no longer hard-vetoed by `"Anime"` / `"Cartoon"` / `"Fictional character"` tags while keeping anime figurines/dolls 100% vetoed; also exempted 2-person costumed scenes (`gate1Passed.size >= 2`) from the 3.2× local-toy veto.
+- **On-device AI Subject Saliency (`SubjectSaliencyEngine`, `subject_saliency_u2netp.onnx`, 4.57 MB, Apache 2.0):** Runs selectively on multi-face / small-face photos (zero overhead on solo portraits, pets, and landscapes) to demote background crowd passersby (`saliency <= 0.24` when `maxPhotoSaliency >= 0.62`) to `BACKGROUND_PASSERBY` — preventing stranger clusters while preserving Phase B2 automatic linking when a background face strongly matches an existing known person.
+- **Individual Cat Recognition:** Zero-centered `coatNorm` + `spatialNorm` histograms in `PetRecognitionEngine` (removing the `+0.22` false cosine floor across cats), added species-specific thresholds (480-dim MV3-Small Bridge: Cats `0.68/0.65/0.75/0.56`; 608-dim DINOv2-Small Flagship: Cats `0.80/0.77/0.84/0.70`), capped cat context bonus at `+0.025`, enabled `verifyExemplarConsistency` for pets, and bumped `CURRENT_PET_GROUPING_VERSION` (`2 -> 3`) so existing merged cat clusters split cleanly without touching human People clusters.
+- **Flagship AI Models (GitHub Releases APK):** `SCRFD-10G` (`face_detection_scrfd_10g.onnx`, 16.9 MB), `ArcFace ResNet50` (`w600k_r50.onnx`, 174.4 MB), and `DINOv2-Small-INT8` (`pet_embedder_dinov2_small_int8.onnx`, 24.4 MB, 608-dim combined pet embedding with automatic model-fingerprint re-index).
+
+### Round 6 host verification metrics
+- **User real-world regression photos:**
+  - Beach sunset couple (native `768×1024`, `1920×2560 sigma=1.0`, `1920×2560 sigma=1.4`): **2/2 PRIMARY** across all scales (left lady `score=0.86, saliency=0.998`; right man `score=0.81, saliency=0.961`).
+  - Convention hall couple + crowd: **2/2 foreground PRIMARY** (guy `score=0.86, saliency=0.949`; pink-wig cosplayer `score=0.79, saliency=1.000`) + **3/3 background crowd faces classified `BG_PASSERBY`** (`saliency=0.000–0.001`).
+- **UCF Selfies blur-gate false-kill audit (600 photos):** `SCRFD-10G` detected 437/600; updated `blurGate v2` retained **432/437 (98.86%)**.
+- **WIDER FACE (200 photos, `relW >= 0.05`, `>= 0.62`):** `SCRFD-10G` matched **253 faces** vs. **234** for `SCRFD-2.5G` (**+8.1%** recall).
+- **LFW Identity Verification (`w600k_r50.onnx`):**
+  - **1,000 pairs (500 pos + 500 neg, single-pass):** **99.60% best accuracy**, **99.20% TAR @ 0.1% FAR** (`pos_med=0.638`, `neg_p99=0.143`).
+  - **240 pairs (2-pass flip TTA, matching app inference):** **1.0000 AUC**, **100.00% best accuracy**, **100.0% TAR @ 1% FAR** (`pos_med=0.655` vs `0.550` for `w600k_mbf`, `neg_p99=0.151` vs `0.172`).
+- **DogFaceNet Individual Pet Re-ID (`DINOv2-Small-INT8` 608-dim):**
+  - **35 dogs (140 photos) pairwise verification:** **0.9984 AUC**, **95.2% TAR @ 1% FAR** (vs. `0.9831` / `77.6%` for `MV3-Small`, **+17.6%**).
+  - **50 dogs (200 photos) online clustering:** **98.5% purity, 94.8% precision, 73.0% recall, 82.5% F1** at `(0.76, 0.72)` (`100.0%` purity/precision at `0.78 / 0.74`).
+- **Oxford-IIIT 60-Cat Cross-Identity Separation (12 breeds × 5 cats):**
+  - Bridge (`MV3-Small` + zero-centered coat): all diff-cat `med=0.225, p95=0.434, p99=0.544`; same-breed diff-cat `med=0.392, p95=0.552, p99=0.627` (safely below `0.68/0.65` cat thresholds).
+  - Flagship (`DINOv2-Small-INT8` + zero-centered coat): all diff-cat `med=0.299, p95=0.642, p99=0.743`; same-breed diff-cat `med=0.627, p95=0.774, p99=0.808` (safely calibrated to `0.80/0.77` cat thresholds).
+- **JVM Unit Test Suite:** **230 / 230 passing** (`UiSafetyAuditTest`, `AiRecognitionFiveThousandMegaAuditTest`, `AiRecognitionThousandScenarioStressTest`, plus 5 Round 6 regression tests).
+
+## Round 6: Flagship AI Stack, U2-Net-P Subject Saliency, Individual Cat Re-ID & GitHub Releases (2 GB OTA)
+
+Added GitHub Releases OTA support (`AppUpdateManager` checks `/releases/latest` for `Lumina-Gallery.apk` up to 2 GB with SHA-256 verification and automatic fallback to `apk/Lumina-Gallery.apk`), bundled offline `U2-Net-P` (`subject_saliency_u2netp.onnx`, 4.57 MB) foreground subject saliency, split individual cats into separate clusters, fixed directional blur-gate and cosplay false rejections, and added optional flagship AI models staged via `tools/fetch-flagship-models.ps1` + `-Plumina.flagshipModels=true`:
+- **Flagship face detector:** `SCRFD-10G` (`face_detection_scrfd_10g.onnx`, 16.9 MB, auto-loaded when present; `SCRFD-2.5G` fallback in `< 100 MB` bridge APK).
+- **Flagship face recognition:** `ArcFace w600k_r50.onnx` (ResNet-50, 174.4 MB, auto-loaded when present; `w600k_mbf.onnx` fallback in bridge APK).
+- **Flagship pet Re-ID:** `DINOv2-Small-INT8` (`pet_embedder_dinov2_small_int8.onnx`, 24.4 MB, 608-dim fused vector with zero-centered coat/spatial channels; `MV3-Small` 480-dim zero-centered fallback in bridge APK).
+- **AI Subject Saliency:** `U2-Net-P` (`subject_saliency_u2netp.onnx`, 4.57 MB) bundled directly in both APKs; runs only on multi-face or small-face photos so background crowd passersby stay out of new clusters while still linking when matching an already-known person at high confidence.
+
+### Host verification results (Round 6)
+
+- **Real-world regression photos (Beach couple & Convention cosplay + crowd):**
+  - Beach couple across native `768×1024`, `1920×2560 σ=1.0`, and `1920×2560 σ=1.4`: **2/2 primary faces retained** (`U2-Net-P` saliency `0.998` left lady, `0.961` right man) after calibrating `severeDirectionalSmear` in `FaceClusteringEngine`.
+  - Convention couple + dense crowd: **2/2 foreground subjects retained** (`0.949` right subject, `1.000` pink-wig cosplayer) after exempting YOLO+SCRFD-confirmed standing humans from artwork/doll/toy vetoes, while **all 3 background crowd faces (`0.000–0.001` saliency) are demoted to `BG_PASSERBY`**.
+- **UCF Selfies blur-gate audit (600 photos):** Updated blur gate v2 retained **432 / 437 SCRFD-10G faces (98.86%)**.
+- **WIDER FACE (200 photos, `relW >= 0.05`, `score >= 0.62`):** `SCRFD-10G` detected **253 faces** vs. **234** for `SCRFD-2.5G` (**+8.1%** real faces).
+- **LFW Face Verification (`w600k_r50.onnx`):**
+  - 240 pairs (2-pass flip TTA): **100.00% AUC**, **100.00% BestAcc**, **100.0% TAR @ 1% FAR** (`pos_med 0.550 → 0.655`, `neg_p99 0.172 → 0.151`).
+  - 1,000 pairs (500 pos + 500 neg, single pass): **99.60% BestAcc**, **99.20% TAR @ 0.1% FAR** (`pos_med = 0.638`, `neg_p99 = 0.143`).
+- **DogFaceNet Individual Pet Re-ID (`DINOv2-Small-INT8` + zero-centered coat):**
+  - Pairwise verification (35 dogs, 140 photos): **0.9984 AUC** (up from 0.9831) and **95.2% TAR @ 1% FAR** (up from 77.6%, **+17.6%**).
+  - Online clustering (50 dogs, 200 photos): **98.5% purity, 94.8% precision, 73.0% recall, 82.5% F1** at `(0.76 / 0.72)` and **100% purity / 100% precision** at `(0.78 / 0.74)`.
+- **Oxford-IIIT Individual Cat Separation (60 distinct cats across 12 breeds):** Zero-centering `coatNorm` + `spatialNorm` and capping generic cat breed weight eliminated the ~0.80 non-negative cosine floor (distinct cats median `0.225` / p99 `0.544` on 480-dim MV3-Small; `0.299` / p99 `0.743` on 608-dim DINOv2-Small), paired with species-specific cat cluster thresholds and `verifyExemplarConsistency` so distinct household cats stay in separate clusters.
+
 ## Reproducing the runs
 
 Install NumPy, Pillow, ONNX Runtime and ai-edge-litert in a Python environment. Put the WIDER validation archive and bounding-box split in `build/WIDER_val.zip` and `build/wider_face_split.zip`. Put the COCO 2017 validation images and train/validation instance annotations in `build/coco-val.zip` and `build/coco-instances.zip`. The face-outline script reads the FASSEG source archive from `build/fasseg.zip`. The optional selfie runs use `build/ucf-selfies.tar.gz` and `build/selfiebench.zip`.

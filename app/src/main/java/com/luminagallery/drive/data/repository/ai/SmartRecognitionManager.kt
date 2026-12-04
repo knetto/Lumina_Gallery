@@ -237,6 +237,7 @@ class SmartRecognitionManager(
     private val scrfdDetector = ScrfdFaceDetector(context)
     private val yuNetDetector = YuNetFaceDetector(context)
     private val faceOutlineDetector = FaceOutlineDetector(context)
+    private val subjectSaliencyEngine = SubjectSaliencyEngine(context)
     private val objectEngine = ImageNetObjectEngine(context)
     private val metaPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val profileJson = Json { ignoreUnknownKeys = true }
@@ -391,6 +392,7 @@ class SmartRecognitionManager(
         scrfdDetector.close()
         yuNetDetector.close()
         faceOutlineDetector.close()
+        subjectSaliencyEngine.close()
     }
 
     private fun currentThermalThrottleDelayMs(runningInBackground: Boolean): Long {
@@ -740,6 +742,7 @@ class SmartRecognitionManager(
             metaPrefs.edit()
                 .remove(KEY_REJECTED_MERGE_PAIRS)
                 .putInt(KEY_AI_INDEX_VERSION, CURRENT_AI_INDEX_VERSION)
+                .putString(KEY_MODEL_FINGERPRINT, currentModelFingerprint())
                 .putInt(KEY_AVATAR_CROP_VERSION, CURRENT_AVATAR_CROP_VERSION)
                 .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
                 .putInt(KEY_FACE_DETECTION_BACKFILL_VERSION, CURRENT_FACE_DETECTION_BACKFILL_VERSION)
@@ -765,9 +768,24 @@ class SmartRecognitionManager(
         }
     }
 
+    private fun currentModelFingerprint(): String =
+        "${faceEngine.activeModelAssetName}|${petVisualEngine.activeModelAssetName}"
+
     private suspend fun ensureAiIndexVersionCurrent() {
         val savedVersion = metaPrefs.getInt(KEY_AI_INDEX_VERSION, 0)
-        if (savedVersion >= CURRENT_AI_INDEX_VERSION) return
+        val currentFp = currentModelFingerprint()
+        val savedFp = metaPrefs.getString(KEY_MODEL_FINGERPRINT, "").orEmpty()
+        // Only trigger a full model-upgrade rebuild when upgrading from an older model pack to a
+        // DIFFERENT embedding backbone (e.g. w600k_mbf -> w600k_r50 or MV3-Small -> DINOv2-Small).
+        // Existing installs running the same compact models just record the fingerprint seamlessly!
+        val modelBackboneUpgraded = savedFp.isNotBlank() && savedFp != currentFp ||
+            (savedFp.isBlank() && savedVersion >= CURRENT_AI_INDEX_VERSION && currentFp != COMPACT_MODEL_FINGERPRINT)
+        if (savedVersion >= CURRENT_AI_INDEX_VERSION && !modelBackboneUpgraded) {
+            if (savedFp.isBlank()) {
+                metaPrefs.edit().putString(KEY_MODEL_FINGERPRINT, currentFp).apply()
+            }
+            return
+        }
         ensurePersonMemoryMigrated()
         snapshotActiveRememberedClustersIntoMemory()
         database.withTransaction {
@@ -780,6 +798,7 @@ class SmartRecognitionManager(
         metaPrefs.edit()
             .remove(KEY_REJECTED_MERGE_PAIRS)
             .putInt(KEY_AI_INDEX_VERSION, CURRENT_AI_INDEX_VERSION)
+            .putString(KEY_MODEL_FINGERPRINT, currentFp)
             .putInt(KEY_AVATAR_CROP_VERSION, CURRENT_AVATAR_CROP_VERSION)
             .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
             .putInt(KEY_FACE_DETECTION_BACKFILL_VERSION, CURRENT_FACE_DETECTION_BACKFILL_VERSION)
@@ -3975,9 +3994,14 @@ class SmartRecognitionManager(
                 val subjectSceneLabels = if (toyLabelInSelfie) wholePhotoMlLabels.filterNot { it.first.equals("Toy", true) } else wholePhotoMlLabels
                 val inCostumedHumanGroup = confirmedHumanGroupScene &&
                     (activeScene?.persons?.size ?: 0) >= 2 &&
-                    gate1Passed.size >= 3 &&
-                    (cand.corroborated || cand.meshConfirmed || yoloPersonScore >= 0.35f)
-                if (!isUserExplicitAnchor && (toyScene || (hasToyCue && yoloPersonScore < 0.60f)) && !toyLabelInSelfie && !inCostumedHumanGroup) {
+                    gate1Passed.size >= 2 &&
+                    (cand.corroborated || cand.meshConfirmed || yoloPersonScore >= 0.45f)
+                val yoloBackedConfirmedHuman = yoloPersonScore >= 0.62f &&
+                    confirmedFace &&
+                    (cand.scrfdConfidence ?: 0f) >= 0.72f
+                if (!isUserExplicitAnchor && (toyScene || (hasToyCue && yoloPersonScore < 0.60f)) &&
+                    !toyLabelInSelfie && !inCostumedHumanGroup && !yoloBackedConfirmedHuman
+                ) {
                     // A tight crop on a figurine can look like a portrait. Ask about
                     // the object around this particular face before using a scene-wide toy label.
                     val contextCrop = faceEngine.extractUprightFaceCrop(bitmap, cand, paddingFactor = 3.2f, outputSize = 224)
@@ -4205,9 +4229,13 @@ class SmartRecognitionManager(
 
         if (rawPrepared.isEmpty()) return emptyList()
 
-        // Classify foreground subjects vs tiny/blurred background strangers: background passersby
-        // may attach cleanly to an ALREADY KNOWN person with 0 centroid drift, but NEVER spawn
-        // random unknown stranger clusters behind your main portrait subjects!
+        // Classify foreground subjects vs background crowd strangers using U2-Net-P AI Subject
+        // Saliency (run only when 2+ faces or a small face is present) plus geometric & focus cues:
+        // background passersby may STILL attach cleanly to an ALREADY KNOWN person at high ArcFace
+        // similarity (0 centroid drift), but NEVER spawn random unknown stranger clusters!
+        val subjectSaliencyMap = if (rawPrepared.size >= 2 || rawPrepared.any { it.box.width < 0.085f }) {
+            subjectSaliencyEngine.computeSaliencyMap(bitmap)
+        } else null
         val salienceByFaceIdx = FaceClusteringEngine.classifyFaceSalience(
             rawPrepared.map { pf ->
                 FaceClusteringEngine.FaceSalienceInput(
@@ -4217,7 +4245,8 @@ class SmartRecognitionManager(
                     ageBand = pf.ageBand,
                     edgeAcuityScore = pf.edgeAcuityScore,
                     matchedPersonHeight = pf.matchedPersonHeight,
-                    absEulerY = pf.absEulerY
+                    absEulerY = pf.absEulerY,
+                    aiSubjectSaliency = subjectSaliencyMap?.scoreFace(pf.box) ?: -1f
                 )
             }
         )
@@ -5267,13 +5296,41 @@ class SmartRecognitionManager(
      * and pet parrot photos upgrade cleanly without re-scanning landscapes or human portraits!
      */
     private suspend fun backfillPetsFromIndexedPhotosIfNeeded(allEligible: List<MediaItem>) {
-        if (metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0) >= CURRENT_PET_GROUPING_VERSION) return
+        val savedPetVersion = metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0)
+        if (savedPetVersion >= CURRENT_PET_GROUPING_VERSION) return
         val smartEntries = smartDao.getAllSmartIndex()
         if (smartEntries.isEmpty()) {
             metaPrefs.edit().putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION).apply()
             return
         }
         val itemsById = allEligible.associateBy { it.id }
+
+        // v3 upgrade: split previously over-merged cat/pet clusters cleanly into individual pets
+        // while preserving 100% of human clusters AND any user-named/favorited pet memories!
+        if (savedPetVersion < 3) {
+            ensurePersonMemoryMigrated()
+            snapshotActiveRememberedClustersIntoMemory()
+            val allPersons = smartDao.getAllPersons()
+            val legacyPetClusterIds = allPersons.filter { it.isPet }.map { it.personId }
+            val legacyPetFaces = smartDao.getAllActiveFacesSync().filter { face ->
+                isPetFaceId(face.faceId) || (face.personId != null && face.personId in legacyPetClusterIds)
+            }
+            if (legacyPetClusterIds.isNotEmpty() || legacyPetFaces.isNotEmpty()) {
+                database.withTransaction {
+                    if (legacyPetFaces.isNotEmpty()) {
+                        legacyPetFaces.map { it.faceId }.chunked(400).forEach { chunk ->
+                            smartDao.deleteFacesByIds(chunk)
+                        }
+                    }
+                    if (legacyPetClusterIds.isNotEmpty()) {
+                        legacyPetClusterIds.chunked(400).forEach { chunk ->
+                            smartDao.deletePersons(chunk)
+                        }
+                    }
+                }
+            }
+        }
+
         val activeFaces = smartDao.getAllActiveFacesSync()
         val facesByItemId = activeFaces.groupBy { it.itemId }
 
@@ -5284,10 +5341,9 @@ class SmartRecognitionManager(
                     SmartObjectVocabulary.tokensMatch(entry.labelSearchTokens, tok)
             }
             if (!matchesPetToken) return@mapNotNull null
-            // Skip if already upgraded with v3 224-dim pet embeddings
             val existingPetFaces = facesByItemId[entry.itemId].orEmpty().filter { isPetFaceId(it.faceId) }
-            val alreadyUpgraded = existingPetFaces.isNotEmpty() && existingPetFaces.all {
-                it.embeddingBlob.size == PetRecognitionEngine.PET_EMBEDDING_DIM * 4
+            val alreadyUpgraded = savedPetVersion >= 3 && existingPetFaces.isNotEmpty() && existingPetFaces.all {
+                PetRecognitionEngine.isDeepPetEmbedding(it.embeddingBlob.size / 4)
             }
             if (alreadyUpgraded) return@mapNotNull null
             itemsById[entry.itemId]
@@ -5356,8 +5412,10 @@ class SmartRecognitionManager(
                     photoCity = cityByItemId[item.id]
                 )
                 if (petFaces.isNotEmpty()) {
-                    // Replace obsolete 160-dim legacy `_pet0` rows on this item cleanly
-                    for (oldPet in existingForPhoto.filter { isPetFaceId(it.faceId) && it.embeddingBlob.size != PetRecognitionEngine.PET_EMBEDDING_DIM * 4 }) {
+                    // Replace obsolete legacy `_pet0` rows on this item cleanly
+                    for (oldPet in existingForPhoto.filter {
+                        isPetFaceId(it.faceId) && !PetRecognitionEngine.isDeepPetEmbedding(it.embeddingBlob.size / 4)
+                    }) {
                         obsoleteLegacyPetFaceIds.add(oldPet.faceId)
                         oldPet.personId?.let { affectedLegacyClusterIds.add(it) }
                     }
@@ -10813,6 +10871,8 @@ class SmartRecognitionManager(
     companion object {
         private const val PREFS_NAME = "lumina_smart_ai_meta"
         private const val KEY_AI_INDEX_VERSION = "smart_ai_index_version"
+        private const val KEY_MODEL_FINGERPRINT = "smart_ai_model_fingerprint"
+        private const val COMPACT_MODEL_FINGERPRINT = "w600k_mbf.onnx|pet_embedder_mobilenet_v3_small.tflite"
         private const val KEY_AVATAR_CROP_VERSION = "smart_avatar_crop_version"
         private const val KEY_PERSON_MEMORY_MIGRATED = "smart_person_memory_migrated_v"
         private const val KEY_PET_GROUPING_VERSION = "smart_pet_grouping_version"
@@ -10829,9 +10889,9 @@ class SmartRecognitionManager(
         private const val CURRENT_AI_INDEX_VERSION = 6
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
-        private const val CURRENT_PET_GROUPING_VERSION = 2
+        private const val CURRENT_PET_GROUPING_VERSION = 3
         private const val CURRENT_INANIMATE_PRUNE_VERSION = 7
-        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 7
+        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 8
         private const val MAX_CONTOUR_DISK_FILES = 650
         private const val CONTOUR_DISK_TRIM_TARGET = 520
 

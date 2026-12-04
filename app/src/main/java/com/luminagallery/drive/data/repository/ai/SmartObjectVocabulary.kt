@@ -257,6 +257,11 @@ object SmartObjectVocabulary {
         return (toy >= 0.60f && toy > living) || (toy >= 0.52f && living < 0.45f)
     }
 
+    /** Style labels that routinely fire on real living human cosplayers in wigs/costumes. */
+    private val COSPLAY_PRONE_ART_LABELS: Set<String> = setOf(
+        "anime", "manga", "fictional character", "cartoon", "animation", "animated cartoon"
+    )
+
     /** Explicit non-photographic art, drawing, illustration, stencil, graffiti, and cartoon labels. */
     private val ARTWORK_OR_DRAWING_LABELS: List<String> = listOf(
         "drawing", "illustration", "sketch", "line art", "cartoon", "anime", "manga",
@@ -341,8 +346,10 @@ object SmartObjectVocabulary {
         cropMlKitLabels: List<Pair<String, Float>>,
         cropImageNetLabels: List<Pair<String, Float>>,
         wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList(),
-        neuralFaceConfidence: Float = 0f
+        neuralFaceConfidence: Float = 0f,
+        yoloPersonScore: Float = -1f
     ): Boolean {
+        val yoloConfirmedLivingHuman = yoloPersonScore >= 0.58f && neuralFaceConfidence >= 0.72f
         var strongLivingHuman = 0f
         var anyHumanCue = 0f
         var explicitArtMl = 0f
@@ -364,7 +371,11 @@ object SmartObjectVocabulary {
             if (lower in ART_MEDIA_SURFACE_LABELS && score > mediaSurfaceMl) {
                 mediaSurfaceMl = score
             }
-            if (matchesAnyKeyword(lower, ARTWORK_OR_DRAWING_LABELS)) {
+            // Real living cosplayers (confirmed standing human body by YOLO >= 0.58 + strong neural face >= 0.72)
+            // routinely receive "Anime" / "Fictional character" / "Cartoon" tags on bright wigs — let the soft
+            // cosplay branch handle those instead of hard-vetoing a real person! Shelf figurines have YOLO <= 0.44.
+            val isCosplayStyleOnly = yoloConfirmedLivingHuman && lower in COSPLAY_PRONE_ART_LABELS
+            if (!isCosplayStyleOnly && matchesAnyKeyword(lower, ARTWORK_OR_DRAWING_LABELS)) {
                 if (score > explicitArtMl) explicitArtMl = score
                 if (score >= 0.45f) explicitArtCount++
             }
@@ -507,7 +518,7 @@ object SmartObjectVocabulary {
         var maxInanimateNoHumanConf = 0f
         var inanimateNoHumanCount = 0
         if (isPrintedObjectOrConfectionCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels)) return true
-        if (isArtworkOrDrawingCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels, neuralFaceConfidence)) return true
+        if (isArtworkOrDrawingCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels, neuralFaceConfidence, yoloPersonScore)) return true
 
         val yoloSawNoPerson = yoloPersonScore in 0f..0.44f
         val yoloConfirmedPerson = yoloPersonScore >= 0.58f
@@ -552,7 +563,11 @@ object SmartObjectVocabulary {
         for ((raw, conf) in cropMlKitLabels) {
             val lower = raw.trim().lowercase(Locale.US)
             if (lower !in HUMAN_FACE_CONFIRM_KEYWORDS && conf >= 0.45f && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
-                if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS) {
+                val cosplayDollOrToyOnRealPerson = yoloConfirmedPerson &&
+                    neuralFaceConfidence >= 0.74f &&
+                    (mlKitHasAnyHuman || maxStrongHumanOnlyConf >= 0.45f) &&
+                    lower in setOf("doll", "toy", "mask")
+                if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS || cosplayDollOrToyOnRealPerson) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
                 } else if (lower in MLKIT_NOISY_ON_HUMAN_FACE_LABELS) {
                     // ML Kit VisionIca routinely emits "Dog"/"Cat"/"Helmet"/"Goggles" (0.45..0.87)

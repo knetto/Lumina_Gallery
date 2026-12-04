@@ -1,20 +1,28 @@
-ocat# Lumina Gallery — AI Project Guidelines
+# Lumina Gallery — AI Project Guidelines
 
 ## Mandatory Commit & Phone Auto-Update Workflow
 
-The installed app on the user's phone checks `apk/Lumina-Gallery.apk` on `origin/main` (`knetto/Lumina_Gallery`) via `AppUpdateManager`. It compares the installed APK's Git Blob SHA-1 against the committed `apk/Lumina-Gallery.apk` on GitHub and verifies that the commit timestamp is newer than `BuildConfig.BASE_COMMIT_EPOCH_MS`.
+The installed app on the user's phone checks **GitHub Releases (`/repos/knetto/Lumina_Gallery/releases/latest`, asset `Lumina-Gallery.apk`, up to 2 GB)** FIRST via `AppUpdateManager` (verifying exact `SHA-256` + signing certificate), with automatic fallback to legacy `apk/Lumina-Gallery.apk` on `origin/main` (`< 100 MB` Git cap).
 
-**Whenever the user asks to commit app changes** (unless they explicitly say to skip the APK, or the commit only touches non-app docs/config files), ALWAYS perform these steps in order:
+- **Standard / Flagship AI Releases (> 100 MB, up to 2 GB — Recommended once the phone runs the GitHub Releases updater):**
+  Use `.\tools\publish-github-release.ps1 -Tag "v..." -Title "..." -Notes "..."` (requires `gh` CLI authenticated via `gh auth login`). It automatically:
+  1. Stages heavyweight models (`SCRFD-10G`, `ArcFace w600k_r50`, `DINOv2-Small-INT8`) into gitignored `app/src/main/flagship_assets/` via `.\tools\fetch-flagship-models.ps1`.
+  2. Runs `testDebugUnitTest` and builds `assembleRelease -Plumina.flagshipModels=true`.
+  3. Verifies `aapt2 dump badging` (`com.luminagallery.drive`) and `apksigner verify --print-certs`.
+  4. Publishes `Lumina-Gallery.apk` + `SHA256:<hex>` as the latest GitHub Release.
+
+- **Legacy / Bridge Releases (`< 100 MB` in `apk/Lumina-Gallery.apk` on `origin/main`):**
+  Whenever committing a `< 100 MB` update to `apk/Lumina-Gallery.apk` (unless explicitly skipped, or docs/config-only), ALWAYS perform these steps in order:
 
 1. **Run unit tests** (set JDK 21 first on Windows):
    ```powershell
    $env:JAVA_HOME = 'C:\Users\corne\.jdks\jdk-21.0.13.1+2'
-   .\gradlew.bat testDebugUnitTest --no-daemon
+   .\gradlew.bat testDebugUnitTest '-Dorg.gradle.jvmargs=-Xmx1792m' '-Dkotlin.daemon.jvmargs=-Xmx1024m' --no-daemon --max-workers=1
    ```
 2. **Build the minified release APK** BEFORE creating the commit (`BuildConfig.BASE_COMMIT_EPOCH_MS` reads `git log -1 --format=%ct`, so building before committing ensures the new commit timestamp is newer than the embedded base timestamp):
    ```powershell
    $env:JAVA_HOME = 'C:\Users\corne\.jdks\jdk-21.0.13.1+2'
-   .\gradlew.bat assembleRelease --no-daemon
+   .\gradlew.bat assembleRelease '-Dorg.gradle.jvmargs=-Xmx1792m' '-Dkotlin.daemon.jvmargs=-Xmx1024m' --no-daemon --max-workers=1
    ```
    - Always use `assembleRelease` (never `assembleDebug` or `assembleOptimized`) so the package ID is `com.luminagallery.drive` (no `.debug` suffix) and ABIs match `arm64-v8a` + `armeabi-v7a`.
 3. **Update the tracked APK**:

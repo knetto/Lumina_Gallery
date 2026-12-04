@@ -1,0 +1,264 @@
+package com.luminagallery.drive.data.repository.ai
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.util.Log
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Pure-Kotlin saliency mask normalization and face/torso foreground scoring helper, separated from
+ * Android/ORT classes for deterministic JVM unit testing.
+ */
+internal object SubjectSaliencyScorer {
+
+    const val INPUT_SIZE: Int = 320
+
+    /**
+     * Min-max normalizes a raw `width × height` saliency probability map in-place into `[0f..1f]`.
+     * Returns `false` if the map is degenerate/flat so callers know no foreground separation exists.
+     */
+    fun normalizeMaskInPlace(mask: FloatArray): Boolean {
+        if (mask.isEmpty()) return false
+        var minVal = Float.POSITIVE_INFINITY
+        var maxVal = Float.NEGATIVE_INFINITY
+        for (v in mask) {
+            if (!v.isFinite()) continue
+            if (v < minVal) minVal = v
+            if (v > maxVal) maxVal = v
+        }
+        val span = maxVal - minVal
+        if (!span.isFinite() || span < 0.05f || maxVal < 0.10f) return false
+        val invSpan = 1f / span
+        for (i in mask.indices) {
+            val v = mask[i]
+            mask[i] = if (v.isFinite()) ((v - minVal) * invSpan).coerceIn(0f, 1f) else 0f
+        }
+        return true
+    }
+
+    /**
+     * Scores how strongly a detected face (and the torso directly beneath it) belongs to the
+     * photo's intentional foreground subject(s) vs background crowd/scenery (`0f..1f`).
+     */
+    fun scoreFaceSubjectSaliency(
+        mask: FloatArray,
+        maskWidth: Int,
+        maskHeight: Int,
+        box: PersonMemoryEngine.FaceBox
+    ): Float {
+        if (maskWidth <= 0 || maskHeight <= 0 || mask.size < maskWidth * maskHeight || !box.isValidBox) {
+            return -1f
+        }
+        val faceMean = meanInRect(
+            mask = mask,
+            mw = maskWidth,
+            mh = maskHeight,
+            left = box.left,
+            top = box.top,
+            right = box.right,
+            bottom = box.bottom
+        )
+        val bw = box.width
+        val bh = box.height
+        val torsoTop = box.bottom
+        val torsoBottom = (box.bottom + bh * 2.2f).coerceAtMost(1f)
+        val torsoMean = if (torsoBottom - torsoTop >= 0.02f) {
+            meanInRect(
+                mask = mask,
+                mw = maskWidth,
+                mh = maskHeight,
+                left = (box.left - bw * 0.40f).coerceIn(0f, 1f),
+                top = torsoTop.coerceIn(0f, 1f),
+                right = (box.right + bw * 0.40f).coerceIn(0f, 1f),
+                bottom = torsoBottom.coerceIn(0f, 1f)
+            )
+        } else {
+            faceMean
+        }
+        return maxOf(faceMean, torsoMean * 0.95f).coerceIn(0f, 1f)
+    }
+
+    private fun meanInRect(
+        mask: FloatArray,
+        mw: Int,
+        mh: Int,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float
+    ): Float {
+        val x0 = (left * mw).toInt().coerceIn(0, mw - 1)
+        val y0 = (top * mh).toInt().coerceIn(0, mh - 1)
+        val x1 = (right * mw).toInt().coerceIn(x0 + 1, mw)
+        val y1 = (bottom * mh).toInt().coerceIn(y0 + 1, mh)
+        var sum = 0.0
+        var count = 0
+        for (y in y0 until y1) {
+            val rowOff = y * mw
+            for (x in x0 until x1) {
+                sum += mask[rowOff + x].toDouble()
+                count++
+            }
+        }
+        return if (count > 0) (sum / count).toFloat() else 0f
+    }
+}
+
+/**
+ * 100% offline AI Foreground Subject Saliency detector powered by U2-Net-P (`u2netp.onnx`, 4.7 MB)
+ * on ONNX Runtime CPU:
+ *  - Runs ONLY on multi-face or small-face crowd photos (0 ms overhead on solo portraits, selfies,
+ *    pets, landscapes, and documents!).
+ *  - Separates intentional foreground photo subjects (`~0.85–1.00`, e.g., a couple posing in a
+ *    crowded convention hall or friends in a group photo) from background crowd passersby (`~0.00`),
+ *    so background strangers never spawn random People clusters while known friends in the
+ *    background can still be linked cleanly via high-confidence ArcFace matching!
+ */
+internal class SubjectSaliencyEngine(private val context: Context) {
+
+    data class SaliencyMap(
+        val values: FloatArray,
+        val width: Int,
+        val height: Int
+    ) {
+        fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
+            SubjectSaliencyScorer.scoreFaceSubjectSaliency(values, width, height, box)
+    }
+
+    private val env get() = OrtEnvironment.getEnvironment()
+    private var session: OrtSession? = null
+    private var inputName: String = "input.1"
+    private var unavailable = false
+
+    private val modelsDir: File by lazy {
+        File(context.noBackupFilesDir, "models").apply { mkdirs() }
+    }
+
+    private class InputBuffers {
+        val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(SIZE * SIZE)
+        val channels = ByteBuffer.allocateDirect(SIZE * SIZE * 3 * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val dstRect = Rect(0, 0, SIZE, SIZE)
+    }
+
+    private var inputBuffers: InputBuffers? = null
+
+    private fun materializeModelFile(): File? = runCatching {
+        val target = File(modelsDir, MODEL_ASSET_NAME)
+        val expectedSize = runCatching {
+            context.assets.openFd(MODEL_ASSET_NAME).use { it.length }
+        }.getOrDefault(-1L)
+        if (target.isFile && target.length() > 1_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
+            return@runCatching target
+        }
+        val tmp = File(modelsDir, "$MODEL_ASSET_NAME.tmp")
+        context.assets.open(MODEL_ASSET_NAME).use { input ->
+            FileOutputStream(tmp).use { output ->
+                input.copyTo(output, bufferSize = 64 * 1024)
+            }
+        }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        target.takeIf { it.isFile && it.length() > 1_000_000L }
+    }.getOrNull()
+
+    private fun ensureSession(): OrtSession? {
+        session?.let { return it }
+        if (unavailable) return null
+        return try {
+            val file = materializeModelFile() ?: run {
+                unavailable = true
+                return null
+            }
+            OrtSession.SessionOptions().use { opts ->
+                opts.setIntraOpNumThreads(2)
+                opts.setInterOpNumThreads(1)
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                val created = env.createSession(file.absolutePath, opts)
+                inputName = created.inputNames.firstOrNull() ?: "input.1"
+                session = created
+                created
+            }
+        } catch (e: Exception) {
+            Log.w("SubjectSaliency", "U2NetP unavailable, falling back to geometric salience", e)
+            unavailable = true
+            null
+        }
+    }
+
+    @Synchronized
+    fun computeSaliencyMap(source: Bitmap): SaliencyMap? {
+        val detector = ensureSession() ?: return null
+        return try {
+            val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
+            Canvas(work.bitmap).drawBitmap(source, null, work.dstRect, work.paint)
+            work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+
+            val plane = SIZE * SIZE
+            val inv255 = 1f / 255f
+            for (i in work.pixels.indices) {
+                val rgb = work.pixels[i]
+                val r = ((rgb ushr 16) and 0xFF) * inv255
+                val g = ((rgb ushr 8) and 0xFF) * inv255
+                val b = (rgb and 0xFF) * inv255
+                work.channels.put(i, (r - MEAN_R) * INV_STD_R)
+                work.channels.put(i + plane, (g - MEAN_G) * INV_STD_G)
+                work.channels.put(i + 2 * plane, (b - MEAN_B) * INV_STD_B)
+            }
+            work.channels.rewind()
+
+            OnnxTensor.createTensor(env, work.channels, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong())).use { tensor ->
+                detector.run(mapOf(inputName to tensor)).use { result ->
+                    val firstTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
+                    val shape = firstTensor.info.shape
+                    val outH = if (shape.size >= 4) shape[2].toInt().coerceAtLeast(1) else SIZE
+                    val outW = if (shape.size >= 4) shape[3].toInt().coerceAtLeast(1) else SIZE
+                    val fb = firstTensor.floatBuffer
+                    val expected = outW * outH
+                    if (fb.remaining() < expected) return null
+                    val arr = FloatArray(expected)
+                    fb.get(arr)
+                    if (!SubjectSaliencyScorer.normalizeMaskInPlace(arr)) return null
+                    SaliencyMap(values = arr, width = outW, height = outH)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("SubjectSaliency", "Subject saliency inference error", e)
+            null
+        }
+    }
+
+    @Synchronized
+    fun close() {
+        runCatching { session?.close() }
+        session = null
+        unavailable = false
+        inputBuffers?.bitmap?.recycle()
+        inputBuffers = null
+    }
+
+    companion object {
+        const val MODEL_ASSET_NAME = "subject_saliency_u2netp.onnx"
+        private const val SIZE = SubjectSaliencyScorer.INPUT_SIZE
+        private const val MEAN_R = 0.485f
+        private const val MEAN_G = 0.456f
+        private const val MEAN_B = 0.406f
+        private const val INV_STD_R = 1f / 0.229f
+        private const val INV_STD_G = 1f / 0.224f
+        private const val INV_STD_B = 1f / 0.225f
+    }
+}

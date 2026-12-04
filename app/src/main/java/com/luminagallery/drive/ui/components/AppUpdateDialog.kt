@@ -267,7 +267,7 @@ fun AppUpdateDialogHost(
                                             verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             MetaPill(
-                                                text = "#${s.update.shortSha}",
+                                                text = if (s.update.isGitHubRelease) s.update.shortSha else "#${s.update.shortSha}",
                                                 accent = true,
                                                 monospace = true
                                             )
@@ -524,7 +524,11 @@ fun AppUpdateDialogHost(
                                         Spacer(Modifier.height(6.dp))
 
                                         MetaPill(
-                                            text = "Commit #${s.update.shortSha} verified",
+                                            text = if (s.update.isGitHubRelease) {
+                                                "Release ${s.update.shortSha} verified"
+                                            } else {
+                                                "Commit #${s.update.shortSha} verified"
+                                            },
                                             accent = !isPermNeeded,
                                             monospace = true
                                         )

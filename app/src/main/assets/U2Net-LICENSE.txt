@@ -1,0 +1,7 @@
+U-2-Net (u2netp.onnx / subject_saliency_u2netp.onnx)
+Source: https://github.com/xuebinqin/U-2-Net (ONNX export via danielgatis/rembg)
+License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+DINOv2-Small (pet_embedder_dinov2_small_int8.onnx, flagship release package)
+Source: Meta AI DINOv2 / onnx-community/dinov2-small-ONNX
+License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)

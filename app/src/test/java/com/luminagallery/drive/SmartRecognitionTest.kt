@@ -5,6 +5,7 @@ import com.luminagallery.drive.data.local.dao.ClusterFaceRow
 import com.luminagallery.drive.data.local.dao.IndexedItemStampRow
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.remote.DriveConstants
+import com.luminagallery.drive.data.repository.AppUpdateManager
 import com.luminagallery.drive.data.repository.DriveThumbnailFetcher
 import com.luminagallery.drive.data.repository.sync.SmartLibraryScanWorker
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager.ScanRunOutcome
@@ -28,6 +29,7 @@ import com.luminagallery.drive.data.repository.ai.ScrfdFaceDecoder
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SubjectSaliencyScorer
 import com.luminagallery.drive.domain.model.ExifMetadata
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.MediaType
@@ -5283,5 +5285,255 @@ class SmartRecognitionTest {
             "Clean smiling portrait ($cleanSmilingSara) must decisively beat sunglasses+phone crop ($sunglassesPhoneMouth)",
             cleanSmilingSara > sunglassesPhoneMouth + 0.25f
         )
+    }
+
+    @Test
+    fun beachSunsetLeftLady_andPinkWigCosplayer_surviveDirectionalSmearAndArtworkVetoes() {
+        // 1. Crisp frontal beach woman (sharp=18.8, edge=44.2, horizontal eye/brow/lip edges gy90=44.2 vs gx90=20.1,
+        //    axisRatio=0.45..0.51) MUST survive blur & saved-avatar checks!
+        assertFalse(
+            "Crisp beach woman with natural horizontal eye/lip gradient ratio (21.5/44.2) must NOT be killed as motion smear",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 139f, faceHeightPx = 189f, imageWidthPx = 1920f,
+                sharpnessScore = 18.8f, contrastScore = 30.0f, isGroupPhoto = true,
+                imageHeightPx = 2560f, edgeAcuityScore = 44.2f,
+                minAxisEdgeAcuity = 21.5f, maxAxisEdgeAcuity = 44.2f
+            )
+        )
+        assertFalse(
+            "Softer-ISP beach woman (sharp=15.3, minAxis=20.1, maxAxis=41.4) must survive blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 139f, faceHeightPx = 189f, imageWidthPx = 1920f,
+                sharpnessScore = 15.3f, contrastScore = 29.5f, isGroupPhoto = true,
+                imageHeightPx = 2560f, edgeAcuityScore = 41.4f,
+                minAxisEdgeAcuity = 20.1f, maxAxisEdgeAcuity = 41.4f
+            )
+        )
+        assertFalse(
+            "Beach woman saved avatar must NOT be pruned as directional smear",
+            FaceClusteringEngine.isSavedAvatarCropBlurryOrTiny(
+                sharpness48 = 18.8f, contrast48 = 30.0f, edgeAcuity48 = 44.2f,
+                bboxWidth = 0.072f, bboxHeight = 0.074f, qualityScore = 0.68f,
+                minAxisEdgeAcuity48 = 21.5f, maxAxisEdgeAcuity48 = 44.2f
+            )
+        )
+        // True horizontal walking motion-blur smear (sharp=6.8, minAxis=9.5, maxAxis=22.5) MUST still drop!
+        assertTrue(
+            "Genuine motion-smeared walker must still be dropped",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 110f, faceHeightPx = 130f, imageWidthPx = 1280f,
+                sharpnessScore = 8.2f, contrastScore = 24f, isGroupPhoto = true,
+                imageHeightPx = 1600f, edgeAcuityScore = 23.0f,
+                minAxisEdgeAcuity = 9.5f, maxAxisEdgeAcuity = 23.0f
+            )
+        )
+
+        // 2. Real human pink-wig cosplayer in convention hall: YOLO person=0.79 + SCRFD=0.79, ML Kit fires
+        //    "Anime" @ 0.72 + "Fictional character" @ 0.68 + "Doll" @ 0.52 alongside "Hair"/"Skin" -> KEPT!
+        assertFalse(
+            "YOLO-confirmed real human pink-wig cosplayer must NOT be killed by Anime/Fictional character/Doll ML Kit tags",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf(
+                    "Hair" to 0.85f, "Anime" to 0.72f, "Fictional character" to 0.68f,
+                    "Skin" to 0.58f, "Doll" to 0.52f
+                ),
+                cropImageNetLabels = listOf("wig" to 0.24f),
+                wholePhotoMlKitLabels = listOf("Event" to 0.82f, "Anime" to 0.70f, "Cosplay" to 0.68f, "People" to 0.84f),
+                isConfirmedHumanGroupScene = true,
+                neuralFaceConfidence = 0.79f,
+                yoloPersonScore = 0.79f
+            )
+        )
+        // Shelf anime figurine with weak/absent YOLO person MUST still be strictly vetoed!
+        assertTrue(
+            "Shelf anime figurine (YOLO person=0.25) with Anime + Doll labels must still be strictly vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Hair" to 0.80f, "Anime" to 0.72f, "Fictional character" to 0.68f, "Doll" to 0.58f),
+                cropImageNetLabels = emptyList(),
+                wholePhotoMlKitLabels = listOf("Action figure" to 0.78f, "Toy" to 0.75f),
+                isConfirmedHumanGroupScene = false,
+                neuralFaceConfidence = 0.80f,
+                yoloPersonScore = 0.25f
+            )
+        )
+    }
+
+    @Test
+    fun aiSubjectSaliency_separatesConventionCrowdFromForegroundCoupleWhileLinkingKnownFriend() {
+        // 1. Saliency map scoring: central couple pixels = 1.0, background crowd pixels = 0.0
+        val w = 32
+        val h = 32
+        val mask = FloatArray(w * h)
+        for (y in 12 until 30) {
+            for (x in 11 until 22) {
+                mask[y * w + x] = 0.96f
+            }
+        }
+        assertTrue(SubjectSaliencyScorer.normalizeMaskInPlace(mask))
+        val coupleGuyScore = SubjectSaliencyScorer.scoreFaceSubjectSaliency(
+            mask, w, h, PersonMemoryEngine.FaceBox(0.50f, 0.43f, 0.58f, 0.51f)
+        )
+        val crowdStrangerScore = SubjectSaliencyScorer.scoreFaceSubjectSaliency(
+            mask, w, h, PersonMemoryEngine.FaceBox(0.14f, 0.40f, 0.19f, 0.46f)
+        )
+        assertTrue("Foreground subject must score high (>= 0.85), was $coupleGuyScore", coupleGuyScore >= 0.85f)
+        assertTrue("Background crowd face must score near zero (<= 0.05), was $crowdStrangerScore", crowdStrangerScore <= 0.05f)
+
+        // 2. Salience classification: sharp background crowd member (relW=0.052, sharp=22) demoted to
+        //    BACKGROUND_PASSERBY by AI subject saliency, while BOTH couple members stay PRIMARY_SUBJECT!
+        val salience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0, box = PersonMemoryEngine.FaceBox(0.51f, 0.43f, 0.59f, 0.51f),
+                    sharpnessScore = 26f, edgeAcuityScore = 47f, matchedPersonHeight = 0.59f, aiSubjectSaliency = 0.96f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1, box = PersonMemoryEngine.FaceBox(0.41f, 0.49f, 0.49f, 0.57f),
+                    sharpnessScore = 14f, edgeAcuityScore = 30f, matchedPersonHeight = 0.55f, aiSubjectSaliency = 0.99f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 2, box = PersonMemoryEngine.FaceBox(0.14f, 0.40f, 0.192f, 0.46f),
+                    sharpnessScore = 22f, edgeAcuityScore = 42f, matchedPersonHeight = 0.30f, aiSubjectSaliency = 0.01f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, salience[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, salience[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, salience[2])
+
+        // 3. Even though index=2 is BACKGROUND_PASSERBY, if they have a very high ArcFace match to an
+        //    already-known person in the gallery, they STILL link cleanly!
+        val knownFriendVec = FloatArray(512) { if (it == 7) 1f else 0f }
+        val bgFriendVec = FaceClusteringEngine.l2Normalize(FloatArray(512) { if (it == 7) 0.94f else if (it == 8) 0.34f else 0f })
+        val knownCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_known_friend",
+            centroid = knownFriendVec,
+            sampleCount = 6,
+            isNamed = true,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(knownFriendVec, FaceClusteringEngine.FaceAgeBand.STANDARD))
+        )
+        val matches = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                FaceClusteringEngine.PhotoFaceForAssignment(
+                    faceIndex = 2,
+                    embedding = bgFriendVec,
+                    qualityScore = 0.6f,
+                    isBackgroundPasserby = true
+                )
+            ),
+            candidates = listOf(knownCluster)
+        )
+        assertEquals("Known friend in background crowd must still link on high ArcFace match", "p_known_friend", matches[2]?.personId)
+    }
+
+    @Test
+    fun individualCatRecognition_separatesDifferentHouseholdCatsIn480And608DimEmbeddings() {
+        // Two different domestic house cats sharing identical generic ImageNet tabby/tiger-cat probabilities
+        // (and living with the same owner/city!) MUST stay in separate individual clusters!
+        val sharedCatProbs = FloatArray(1000).apply {
+            this[281] = 0.55f // tabby
+            this[282] = 0.35f // tiger cat
+        }
+        val coatOrange = FloatArray(PetRecognitionEngine.PET_COAT_SLOTS) { if (it in 24..35) 0.8f else 0.1f }
+        val coatBlack = FloatArray(PetRecognitionEngine.PET_COAT_SLOTS) { if (it in 0..5) 0.85f else 0.1f }
+        val spatialOrange = FloatArray(PetRecognitionEngine.PET_SPATIAL_SLOTS) { if (it % 3 == 0) 0.7f else 0.15f }
+        val spatialBlack = FloatArray(PetRecognitionEngine.PET_SPATIAL_SLOTS) { if (it % 3 == 2) 0.7f else 0.15f }
+
+        // Test BOTH 480-dim (MV3-Small Bridge) and 608-dim (DINOv2-Small Flagship)!
+        for (visDim in listOf(PetRecognitionEngine.PET_VISUAL_SLOTS, PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS)) {
+            val visCatA1 = FaceClusteringEngine.l2Normalize(FloatArray(visDim) { if (it % 2 == 0) 1f else -0.2f })
+            val visCatA2 = FaceClusteringEngine.l2Normalize(FloatArray(visDim) { if (it % 2 == 0) 0.94f else -0.15f })
+            val visCatB = FaceClusteringEngine.l2Normalize(FloatArray(visDim) { if (it % 2 == 1) 0.85f else 0.30f })
+
+            val embA1 = PetRecognitionEngine.buildDeepPetEmbedding(PetRecognitionEngine.PetSpecies.CAT, sharedCatProbs, coatOrange, spatialOrange, visCatA1)
+            val embA2 = PetRecognitionEngine.buildDeepPetEmbedding(PetRecognitionEngine.PetSpecies.CAT, sharedCatProbs, coatOrange, spatialOrange, visCatA2)
+            val embB = PetRecognitionEngine.buildDeepPetEmbedding(PetRecognitionEngine.PetSpecies.CAT, sharedCatProbs, coatBlack, spatialBlack, visCatB)
+
+            val expectedDim = if (visDim == 384) PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM else PetRecognitionEngine.PET_DEEP_EMBEDDING_DIM
+            assertEquals(expectedDim, embA1.size)
+            assertTrue(PetRecognitionEngine.isValidPetEmbeddingDim(embA1.size))
+
+            val clusterCatA = FaceClusteringEngine.ClusterCandidate(
+                personId = "cat_luna",
+                centroid = embA1,
+                sampleCount = 4,
+                entityKind = PersonClusterEntity.KIND_PET_CAT,
+                prototypes = listOf(FaceClusteringEngine.FacePrototype(embA1, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+                companionAdultCounts = mapOf("owner_1" to 4),
+                recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(1_700_000_000_000L, "camera", "amsterdam"))
+            )
+            val homeCtx = FaceClusteringEngine.PhotoMatchContext(
+                photoEpochMs = 1_700_000_060_000L,
+                albumId = "camera",
+                city = "amsterdam",
+                coOccurringAdultIds = setOf("owner_1")
+            )
+
+            // Same individual cat MUST match!
+            val sameMatch = PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = embA2,
+                candidates = listOf(clusterCatA),
+                context = homeCtx
+            )
+            assertEquals("Same individual cat (dim=$expectedDim) must match its own cluster", "cat_luna", sameMatch?.personId)
+
+            // Different cat in the SAME household with the SAME owner MUST NOT merge into cat_luna!
+            val diffMatch = PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = embB,
+                candidates = listOf(clusterCatA),
+                context = homeCtx
+            )
+            assertNull("Different household cat (dim=$expectedDim) must get its own separate cluster, not merge into cat_luna", diffMatch)
+
+            // Auto-consolidation MUST also keep the two cats separate!
+            val clusterCatB = FaceClusteringEngine.ClusterCandidate(
+                personId = "cat_milo",
+                centroid = embB,
+                sampleCount = 3,
+                entityKind = PersonClusterEntity.KIND_PET_CAT,
+                prototypes = listOf(FaceClusteringEngine.FacePrototype(embB, FaceClusteringEngine.FaceAgeBand.STANDARD))
+            )
+            val autoMerges = FaceClusteringEngine.findAutoConsolidationPairs(listOf(clusterCatA, clusterCatB))
+            assertTrue("Auto-consolidation must NOT collapse two different cats (dim=$expectedDim)", autoMerges.isEmpty())
+        }
+    }
+
+    @Test
+    fun githubReleasesUpdater_parsesLarge2GbApkAssetsAndSha256Digests() {
+        val hex64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        val releaseJson = """
+            {
+              "tag_name": "v1.2.0-ai",
+              "name": "Lumina AI Flagship Update",
+              "draft": false,
+              "published_at": "2026-12-03T16:30:00Z",
+              "body": "Upgraded to SCRFD-10G, ArcFace ResNet50, DINOv2-Small individual cat & dog Re-ID, and U2-Net-P subject detection.\n\nSHA256:$hex64",
+              "assets": [
+                {
+                  "name": "Lumina-Gallery.apk",
+                  "size": 312456789,
+                  "digest": "sha256:$hex64",
+                  "updated_at": "2026-12-03T16:31:00Z",
+                  "browser_download_url": "https://github.com/knetto/Lumina_Gallery/releases/download/v1.2.0-ai/Lumina-Gallery.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = AppUpdateManager.parseLatestReleaseJson(releaseJson)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.isGitHubRelease)
+        assertEquals("v1.2.0-ai", parsed.releaseTag)
+        assertEquals(312456789L, parsed.apkSizeBytes)
+        assertEquals(hex64, parsed.apkSha256)
+        assertTrue(parsed.downloadUrl.endsWith("/Lumina-Gallery.apk"))
+        assertFalse("Machine SHA256 line should be stripped from user-visible release notes", parsed.commitMessage.contains("SHA256:"))
+
+        // Body fallback when GitHub asset.digest is absent
+        assertEquals(hex64, AppUpdateManager.extractReleaseSha256(null, "Notes\nSHA256:$hex64"))
+        // Draft releases must be ignored
+        assertNull(AppUpdateManager.parseLatestReleaseJson(releaseJson.replace("\"draft\": false", "\"draft\": true")))
     }
 }

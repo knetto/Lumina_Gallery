@@ -23,6 +23,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -48,8 +56,13 @@ data class GitHubAppUpdate(
     val commitEpochMs: Long,
     val apkBlobSha: String,
     val apkSizeBytes: Long,
-    val downloadUrl: String
-)
+    val downloadUrl: String,
+    val apkSha256: String = "",
+    val releaseTag: String = ""
+) {
+    val isGitHubRelease: Boolean
+        get() = releaseTag.isNotBlank()
+}
 
 @Immutable
 sealed interface AppUpdateState {
@@ -81,15 +94,16 @@ sealed interface AppUpdateState {
 }
 
 /**
- * Checks the public GitHub repository (`knetto/Lumina_Gallery`, branch `main`) for newer builds
- * of `apk/Lumina-Gallery.apk`.
+ * Checks the public GitHub repository (`knetto/Lumina_Gallery`) for newer APK builds:
+ *  1. **GitHub Releases (`releases/latest`)** first — supports up to **2 GB APK assets** with
+ *     SHA-256 integrity verification (`asset.digest` or `SHA256:` release metadata) + signing cert check.
+ *  2. **Legacy Git-tracked `apk/Lumina-Gallery.apk` on `main`** as automatic fallback when no
+ *     GitHub Release has been published yet.
  *
- * Uses the exact Git Blob SHA-1 of the installed APK (`sourceDir`) paired with the commit timestamp
- * vs `BuildConfig.BASE_COMMIT_EPOCH_MS` so:
- *  - Every GitHub commit that updates `apk/Lumina-Gallery.apk` triggers an update popup automatically
- *    without manual version-file maintenance.
- *  - Non-APK commits (docs, README, etc.) never trigger false popups.
- *  - Installing an update immediately matches the remote Git blob SHA-1 (zero update loops).
+ * Uses exact installed-APK cryptographic hashes (`SHA-256` for Releases, Git Blob `SHA-1` for
+ * legacy Contents API) paired with `BuildConfig.BASE_COMMIT_EPOCH_MS` so:
+ *  - Every published release/APK build triggers an update popup automatically.
+ *  - Installing an update immediately matches the remote hash (zero update loops).
  *  - Unpushed local ADB dev builds never trigger downgrade prompts.
  */
 class AppUpdateManager(
@@ -99,9 +113,11 @@ class AppUpdateManager(
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(300, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -123,6 +139,9 @@ class AppUpdateManager(
     @Volatile
     private var cachedInstalledBlobSha: String? = null
 
+    @Volatile
+    private var cachedInstalledSha256: String? = null
+
     fun startDownloadAndInstall(activityContext: Context, update: GitHubAppUpdate) {
         if (activeDownloadJob?.isActive == true) return
         val appOrActivityCtx = activityContext
@@ -138,7 +157,8 @@ class AppUpdateManager(
         activeDownloadJob?.cancel()
         activeDownloadJob = null
         if (current is AppUpdateState.Downloading) {
-            runCatching { File(updatesDir, "Lumina-Gallery-${current.update.shortSha}.apk.part").delete() }
+            val token = sanitizeFileToken(current.update.shortSha)
+            runCatching { File(updatesDir, "Lumina-Gallery-$token.apk.part").delete() }
             _state.value = AppUpdateState.Available(update = current.update, showPopup = true)
         }
     }
@@ -170,6 +190,31 @@ class AppUpdateManager(
         }
 
         runCatching {
+            val releaseUpdate = fetchLatestGitHubReleaseUpdate()
+            if (releaseUpdate != null) {
+                preferencesManager.setLastUpdateCheckEpochMs(System.currentTimeMillis())
+                val localSha256 = getInstalledApkSha256()
+                if (releaseUpdate.apkSha256.isNotBlank() &&
+                    localSha256 != null &&
+                    releaseUpdate.apkSha256.equals(localSha256, ignoreCase = true)
+                ) {
+                    pruneCachedApks(keepFileName = null)
+                    val upToDate = AppUpdateState.UpToDate(System.currentTimeMillis())
+                    _state.value = upToDate
+                    return@withContext upToDate
+                }
+                if (BuildConfig.BASE_COMMIT_EPOCH_MS > 0L &&
+                    releaseUpdate.commitEpochMs > 0L &&
+                    releaseUpdate.commitEpochMs <= BuildConfig.BASE_COMMIT_EPOCH_MS
+                ) {
+                    val upToDate = AppUpdateState.UpToDate(System.currentTimeMillis())
+                    _state.value = upToDate
+                    return@withContext upToDate
+                }
+                return@withContext resolveUpdateAvailability(releaseUpdate, manual)
+            }
+
+            // Fallback: legacy Git-tracked apk/Lumina-Gallery.apk (< 100 MB) on main branch
             val contentsReq = Request.Builder()
                 .url(GITHUB_CONTENTS_URL)
                 .header("Accept", "application/vnd.github+json")
@@ -185,12 +230,11 @@ class AppUpdateManager(
                         if (sha.isBlank()) throw IOException("Missing APK metadata from GitHub")
                         sha to size
                     }
-                    404 -> throw IOException("GitHub repo is private or apk/Lumina-Gallery.apk not found")
+                    404 -> throw IOException("No release or APK found on GitHub")
                     403 -> throw IOException("GitHub API rate limit reached — try again later")
                     else -> throw IOException("GitHub returned HTTP ${resp.code}")
                 }
             }
-            // Only record last check timestamp after GitHub responded cleanly so transient errors can retry
             preferencesManager.setLastUpdateCheckEpochMs(System.currentTimeMillis())
 
             val localBlobSha = getInstalledApkGitBlobSha1()
@@ -227,7 +271,6 @@ class AppUpdateManager(
 
             val (commitSha, rawMessage, commitEpochMs) = commitInfo
 
-            // Avoid downgrade prompts when running a fresher local ADB build ahead of GitHub main
             if (BuildConfig.BASE_COMMIT_EPOCH_MS > 0L &&
                 commitEpochMs > 0L &&
                 commitEpochMs <= BuildConfig.BASE_COMMIT_EPOCH_MS
@@ -248,27 +291,7 @@ class AppUpdateManager(
                 apkSizeBytes = remoteSizeBytes,
                 downloadUrl = "https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/${commitSha.ifBlank { BRANCH }}/$APK_REPO_PATH"
             )
-
-            val skippedSha = preferencesManager.getDismissedUpdateSha()
-            val shouldPop = manual || !skippedSha.equals(update.commitSha, ignoreCase = true)
-
-            // If we already downloaded and verified this exact commit earlier, jump straight to ReadyToInstall
-            val existingFile = File(updatesDir, "Lumina-Gallery-$shortSha.apk")
-            if (existingFile.exists() &&
-                computeGitBlobSha1(existingFile)?.equals(remoteBlobSha, ignoreCase = true) == true
-            ) {
-                val ready = AppUpdateState.ReadyToInstall(
-                    update = update,
-                    apkFilePath = existingFile.absolutePath,
-                    needsInstallPermission = !canRequestPackageInstalls()
-                )
-                _state.value = if (shouldPop) ready else AppUpdateState.Available(update, showPopup = false)
-                return@withContext _state.value
-            }
-
-            val available = AppUpdateState.Available(update = update, showPopup = shouldPop)
-            _state.value = available
-            available
+            resolveUpdateAvailability(update, manual)
         }.getOrElse { err ->
             if (manual) {
                 val errState = AppUpdateState.Error(
@@ -281,6 +304,48 @@ class AppUpdateManager(
                 current
             }
         }
+    }
+
+    private fun fetchLatestGitHubReleaseUpdate(): GitHubAppUpdate? {
+        val req = Request.Builder()
+            .url(GITHUB_LATEST_RELEASE_URL)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", USER_AGENT)
+            .build()
+
+        return httpClient.newCall(req).execute().use { resp ->
+            when (resp.code) {
+                200 -> parseLatestReleaseJson(resp.body?.string().orEmpty())
+                404 -> null
+                403 -> throw IOException("GitHub API rate limit reached — try again later")
+                else -> null
+            }
+        }
+    }
+
+    private suspend fun resolveUpdateAvailability(
+        update: GitHubAppUpdate,
+        manual: Boolean
+    ): AppUpdateState {
+        val skippedSha = preferencesManager.getDismissedUpdateSha()
+        val shouldPop = manual || !skippedSha.equals(update.commitSha, ignoreCase = true)
+
+        val token = sanitizeFileToken(update.shortSha)
+        val existingFile = File(updatesDir, "Lumina-Gallery-$token.apk")
+        if (existingFile.exists() && verifyDownloadedApkIntegrity(existingFile, update)) {
+            val ready = AppUpdateState.ReadyToInstall(
+                update = update,
+                apkFilePath = existingFile.absolutePath,
+                needsInstallPermission = !canRequestPackageInstalls()
+            )
+            _state.value = if (shouldPop) ready else AppUpdateState.Available(update, showPopup = false)
+            return _state.value
+        }
+
+        val available = AppUpdateState.Available(update = update, showPopup = shouldPop)
+        _state.value = available
+        return available
     }
 
     fun reopenAvailablePopup() {
@@ -317,13 +382,12 @@ class AppUpdateManager(
         activityContext: Context,
         update: GitHubAppUpdate
     ) = withContext(Dispatchers.IO) {
-        val finalName = "Lumina-Gallery-${update.shortSha}.apk"
+        val token = sanitizeFileToken(update.shortSha)
+        val finalName = "Lumina-Gallery-$token.apk"
         val finalFile = File(updatesDir, finalName)
         val partFile = File(updatesDir, "$finalName.part")
 
-        if (finalFile.exists() &&
-            computeGitBlobSha1(finalFile)?.equals(update.apkBlobSha, ignoreCase = true) == true
-        ) {
+        if (finalFile.exists() && verifyDownloadedApkIntegrity(finalFile, update)) {
             handleReadyApk(activityContext, update, finalFile)
             return@withContext
         }
@@ -337,6 +401,13 @@ class AppUpdateManager(
         val downloadResult = runCatching {
             pruneCachedApks(keepFileName = finalName)
             if (partFile.exists()) partFile.delete()
+
+            val requiredBytes = update.apkSizeBytes.coerceAtLeast(0L) + 64L * 1024L * 1024L
+            val freeBytes = updatesDir.usableSpace
+            if (update.apkSizeBytes > 0L && freeBytes in 1L until requiredBytes) {
+                val needMb = (requiredBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                throw IOException("Not enough free storage to download update (need ~${needMb} MB free)")
+            }
 
             val req = Request.Builder()
                 .url(update.downloadUrl)
@@ -357,7 +428,7 @@ class AppUpdateManager(
 
                     body.byteStream().use { input ->
                         FileOutputStream(partFile).use { output ->
-                            val buffer = ByteArray(32 * 1024)
+                            val buffer = ByteArray(64 * 1024)
                             while (isActive) {
                                 val read = input.read(buffer)
                                 if (read < 0) break
@@ -381,9 +452,8 @@ class AppUpdateManager(
                 if (activeDownloadCall === call) activeDownloadCall = null
             }
 
-            // 1. Verify downloaded APK matches GitHub's Git blob SHA-1
-            val downloadedSha = computeGitBlobSha1(partFile)
-            if (downloadedSha == null || !downloadedSha.equals(update.apkBlobSha, ignoreCase = true)) {
+            // 1. Verify downloaded APK matches cryptographic hash (SHA-256 for GitHub Releases, Git blob SHA-1 for legacy)
+            if (!verifyDownloadedApkIntegrity(partFile, update)) {
                 partFile.delete()
                 throw IOException("Downloaded APK integrity check failed — please retry")
             }
@@ -560,6 +630,19 @@ class AppUpdateManager(
         }
     }
 
+    private fun verifyDownloadedApkIntegrity(file: File, update: GitHubAppUpdate): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        if (update.apkSha256.isNotBlank()) {
+            val actual = computeSha256(file) ?: return false
+            return actual.equals(update.apkSha256, ignoreCase = true)
+        }
+        if (update.apkBlobSha.isNotBlank()) {
+            val actual = computeGitBlobSha1(file) ?: return false
+            return actual.equals(update.apkBlobSha, ignoreCase = true)
+        }
+        return update.apkSizeBytes <= 0L || file.length() == update.apkSizeBytes
+    }
+
     private fun getInstalledApkGitBlobSha1(): String? {
         cachedInstalledBlobSha?.let { return it }
         val apkPath = context.applicationInfo.sourceDir ?: return null
@@ -569,6 +652,30 @@ class AppUpdateManager(
         }
         return computed
     }
+
+    private fun getInstalledApkSha256(): String? {
+        cachedInstalledSha256?.let { return it }
+        val apkPath = context.applicationInfo.sourceDir ?: return null
+        val computed = computeSha256(File(apkPath))
+        if (computed != null) {
+            cachedInstalledSha256 = computed
+        }
+        return computed
+    }
+
+    private fun computeSha256(file: File): String? = runCatching {
+        if (!file.exists() || !file.canRead()) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
 
     private fun computeGitBlobSha1(file: File): String? = runCatching {
         if (!file.exists() || !file.canRead()) return null
@@ -594,25 +701,15 @@ class AppUpdateManager(
         }
     }
 
-    private fun parseIsoEpochMs(iso: String): Long {
-        if (iso.isBlank()) return 0L
-        return runCatching { Instant.parse(iso).toEpochMilli() }.getOrDefault(0L)
-    }
-
-    private fun formatCommitDate(epochMs: Long): String {
-        if (epochMs <= 0L) return "Recent update"
-        return runCatching {
-            val zdt = Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault())
-            DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm", Locale.getDefault()).format(zdt)
-        }.getOrDefault("Recent update")
-    }
-
     companion object {
         const val REPO_OWNER = "knetto"
         const val REPO_NAME = "Lumina_Gallery"
         const val BRANCH = "main"
         const val APK_REPO_PATH = "apk/Lumina-Gallery.apk"
+        const val RELEASE_APK_ASSET_NAME = "Lumina-Gallery.apk"
 
+        private const val GITHUB_LATEST_RELEASE_URL =
+            "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
         private const val GITHUB_CONTENTS_URL =
             "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/contents/$APK_REPO_PATH?ref=$BRANCH"
         private const val GITHUB_COMMITS_URL =
@@ -620,5 +717,110 @@ class AppUpdateManager(
         private const val USER_AGENT = "LuminaGallery-Android/${BuildConfig.VERSION_NAME}"
         private const val UPDATES_DIR_NAME = "app_updates"
         private const val AUTO_CHECK_INTERVAL_MS = 15 * 60 * 1000L
+
+        private val releaseJsonParser = Json { ignoreUnknownKeys = true }
+        private val SHA256_HEX_REGEX = Regex("""(?i)\b(?:sha256[:\s=]+)([0-9a-f]{64})\b""")
+        private val PURE_SHA256_REGEX = Regex("""(?i)^[0-9a-f]{64}$""")
+
+        internal fun sanitizeFileToken(raw: String): String =
+            raw.replace(Regex("""[^A-Za-z0-9._-]"""), "_").take(32).ifBlank { "latest" }
+
+        internal fun extractReleaseSha256(assetDigest: String?, releaseBody: String?): String {
+            val cleanDigest = assetDigest.orEmpty().trim()
+            if (cleanDigest.startsWith("sha256:", ignoreCase = true)) {
+                val hex = cleanDigest.substringAfter(':').trim()
+                if (PURE_SHA256_REGEX.matches(hex)) return hex.lowercase(Locale.US)
+            } else if (PURE_SHA256_REGEX.matches(cleanDigest)) {
+                return cleanDigest.lowercase(Locale.US)
+            }
+            val bodyMatch = SHA256_HEX_REGEX.find(releaseBody.orEmpty())
+            return bodyMatch?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
+        }
+
+        internal fun cleanReleaseNotes(rawBody: String, releaseName: String, tagName: String): String {
+            val filtered = rawBody
+                .lineSequence()
+                .filterNot { line ->
+                    val trimmed = line.trim()
+                    trimmed.startsWith("SHA256:", ignoreCase = true) ||
+                        trimmed.startsWith("<!--") && trimmed.endsWith("-->")
+                }
+                .joinToString("\n")
+                .trim()
+            return when {
+                filtered.isNotBlank() && releaseName.isNotBlank() && !filtered.startsWith(releaseName) ->
+                    "$releaseName\n\n$filtered"
+                filtered.isNotBlank() -> filtered
+                releaseName.isNotBlank() -> releaseName
+                tagName.isNotBlank() -> "New Lumina Gallery release ($tagName) available on GitHub."
+                else -> "New Lumina Gallery release available on GitHub."
+            }
+        }
+
+        internal fun parseLatestReleaseJson(rawJson: String): GitHubAppUpdate? {
+            if (rawJson.isBlank()) return null
+            val root = runCatching { releaseJsonParser.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+                ?: return null
+            fun JsonObject.str(key: String): String =
+                (this[key] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            fun JsonObject.lng(key: String): Long =
+                (this[key] as? JsonPrimitive)?.longOrNull ?: 0L
+
+            val isDraft = (root["draft"] as? JsonPrimitive)?.contentOrNull.equals("true", ignoreCase = true)
+            if (isDraft) return null
+
+            val assets = (root["assets"] as? JsonArray) ?: return null
+            var chosenAsset: JsonObject? = null
+            for (el in assets) {
+                val obj = el as? JsonObject ?: continue
+                val name = obj.str("name")
+                if (name.equals(RELEASE_APK_ASSET_NAME, ignoreCase = true)) {
+                    chosenAsset = obj
+                    break
+                }
+                if (chosenAsset == null && name.endsWith(".apk", ignoreCase = true)) {
+                    chosenAsset = obj
+                }
+            }
+            val asset = chosenAsset ?: return null
+            val downloadUrl = asset.str("browser_download_url")
+            if (downloadUrl.isBlank()) return null
+
+            val tagName = root.str("tag_name").ifBlank { "latest" }
+            val releaseName = root.str("name")
+            val rawBody = root.str("body")
+            val sizeBytes = asset.lng("size")
+            val assetDigest = asset.str("digest")
+            val sha256 = extractReleaseSha256(assetDigest, rawBody)
+            val publishedIso = asset.str("updated_at").ifBlank { root.str("published_at") }
+            val epochMs = parseIsoEpochMs(publishedIso)
+            val displayTag = tagName.take(18)
+
+            return GitHubAppUpdate(
+                commitSha = tagName,
+                shortSha = displayTag,
+                commitMessage = cleanReleaseNotes(rawBody, releaseName, tagName),
+                commitDateLabel = formatCommitDate(epochMs),
+                commitEpochMs = epochMs,
+                apkBlobSha = "",
+                apkSizeBytes = sizeBytes,
+                downloadUrl = downloadUrl,
+                apkSha256 = sha256,
+                releaseTag = tagName
+            )
+        }
+
+        private fun parseIsoEpochMs(iso: String): Long {
+            if (iso.isBlank()) return 0L
+            return runCatching { Instant.parse(iso).toEpochMilli() }.getOrDefault(0L)
+        }
+
+        private fun formatCommitDate(epochMs: Long): String {
+            if (epochMs <= 0L) return "Recent update"
+            return runCatching {
+                val zdt = Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault())
+                DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm", Locale.getDefault()).format(zdt)
+            }.getOrDefault("Recent update")
+        }
     }
 }

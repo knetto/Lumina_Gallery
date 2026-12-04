@@ -169,7 +169,8 @@ object FaceClusteringEngine {
         val ageBand: FaceAgeBand = FaceAgeBand.STANDARD,
         val edgeAcuityScore: Float = 0f,
         val matchedPersonHeight: Float = 0f,
-        val absEulerY: Float = 0f
+        val absEulerY: Float = 0f,
+        val aiSubjectSaliency: Float = -1f
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -1296,11 +1297,16 @@ object FaceClusteringEngine {
                 return true
             }
         }
-        // Directional 1D motion-blur smear on saved unnamed edge-walkers (e.g. horizontal walking blur)
+        // Directional 1D motion-blur smear on saved unnamed edge-walkers (e.g. horizontal walking blur).
+        // Require collapsed minor-axis acuity AND genuinely reduced sharpness so crisp frontal portraits
+        // with natural horizontal eye/brow/lip structure (gy90 ~ 44 vs gx90 ~ 21, sharp >= 15) survive!
         if (bboxWidth < 0.18f && minAxisEdgeAcuity48 > 0f && maxAxisEdgeAcuity48 >= 18f) {
             val axisRatio = minAxisEdgeAcuity48 / maxAxisEdgeAcuity48
             if ((minAxisEdgeAcuity48 < 12.5f && axisRatio < 0.56f && sharpness48 > 0f && sharpness48 < 11.0f) ||
-                (maxAxisEdgeAcuity48 >= 22f && minAxisEdgeAcuity48 < 22f && axisRatio < 0.55f)
+                (maxAxisEdgeAcuity48 >= 22f && (
+                    (minAxisEdgeAcuity48 < 16.5f && axisRatio < 0.55f) ||
+                        (minAxisEdgeAcuity48 < 20.5f && axisRatio < 0.465f)
+                    ))
             ) {
                 return true
             }
@@ -1388,16 +1394,18 @@ object FaceClusteringEngine {
                 return true
             }
             // Directional motion-blur smear (e.g. horizontal walking blur wiping out |gx| while keeping |gy|
-            // sharp — vertical brow/hairline edges can keep 2D Laplacian elevated even under severe 1D smear,
-            // and the min/max axis ratio stays contrast-invariant across both dim and bright skin tones!)
+            // sharp). Guard with strict minor-axis & sharpness ceilings so crisp frontal human portraits
+            // whose horizontal eye/brow/lip edges naturally exceed vertical edges (gx90 ~ 20..22 vs gy90 ~ 44,
+            // sharp ~ 15..30) are NEVER misclassified as motion blur!
             if (minAxisEdgeAcuity > 0f && maxAxisEdgeAcuity >= 18f) {
                 val axisRatio = minAxisEdgeAcuity / maxAxisEdgeAcuity
                 val moderateSmear = minAxisEdgeAcuity < 12.5f &&
                     axisRatio < 0.56f &&
                     sharpnessScore > 0f && sharpnessScore < 11.0f
-                val severeDirectionalSmear = maxAxisEdgeAcuity >= 22f &&
-                    minAxisEdgeAcuity < 22f &&
-                    axisRatio < 0.55f
+                val severeDirectionalSmear = maxAxisEdgeAcuity >= 22f && (
+                    (minAxisEdgeAcuity < 16.5f && axisRatio < 0.55f) ||
+                        (minAxisEdgeAcuity < 20.5f && axisRatio < 0.465f)
+                    )
                 if (moderateSmear || severeDirectionalSmear) {
                     return true
                 }
@@ -1460,7 +1468,9 @@ object FaceClusteringEngine {
         var maxForegroundSharpness = 0f
         var maxForegroundEdgeAcuity = 0f
         var maxForegroundPersonHeight = 0f
+        var maxPhotoSaliency = -1f
         for (f in faces) {
+            if (f.aiSubjectSaliency > maxPhotoSaliency) maxPhotoSaliency = f.aiSubjectSaliency
             if (f.box.width >= maxRelWidth * 0.55f) {
                 if (f.sharpnessScore > maxForegroundSharpness) maxForegroundSharpness = f.sharpnessScore
                 if (f.edgeAcuityScore > maxForegroundEdgeAcuity) maxForegroundEdgeAcuity = f.edgeAcuityScore
@@ -1475,16 +1485,31 @@ object FaceClusteringEngine {
                 f.box.centerY < 0.08f || f.box.centerY > 0.92f
             val nearMotionEdge = f.box.centerX < 0.15f || f.box.centerX > 0.85f ||
                 f.box.left < 0.025f || f.box.right > 0.975f
+            val aiConfirmedForegroundSubject = f.aiSubjectSaliency >= 0.68f
+
+            // 0. AI Foreground Subject Saliency (U2-Net-P): cleanly separates background convention/street
+            //    crowds (saliency ~0.00..0.22) from the photo's real posed foreground subjects (~0.85..1.00),
+            //    even when a background bystander happens to be in crisp focus! Still attaches cleanly
+            //    in Phase B2 if they strongly match an already-known person in the user's gallery.
+            val aiBackgroundCrowd = maxPhotoSaliency >= 0.62f &&
+                f.aiSubjectSaliency in 0f..0.24f && (
+                    (relW < 0.095f && relW < maxRelWidth * 0.75f) ||
+                        (f.aiSubjectSaliency <= 0.10f && relW < 0.085f &&
+                            (f.matchedPersonHeight <= 0f || maxForegroundPersonHeight <= 0f ||
+                                f.matchedPersonHeight < maxForegroundPersonHeight * 0.82f || nearMotionEdge))
+                    )
 
             // 1. Dwarfed background bystander behind foreground subjects (strictly `< 0.064f` so
             //    mid-ground group members like a 6.5% dinner-table guest stay PRIMARY_SUBJECT!)
             val severelyDwarfed = maxRelWidth >= 0.085f &&
                 relW < maxRelWidth * 0.44f &&
-                relW < 0.062f
-            val corroboratedDwarfedBackground = maxRelWidth >= 0.085f &&
+                relW < 0.062f &&
+                !aiConfirmedForegroundSubject
+            val corroboratedDwarfedBackground = !aiConfirmedForegroundSubject &&
+                maxRelWidth >= 0.085f &&
                 relW < maxRelWidth * 0.62f &&
                 relW < 0.064f && (
-                    // Physically much further back according to YOLOv8n-seg person body height
+                    // Physically much further back according to YOLO person body height
                     (maxForegroundPersonHeight >= 0.25f && f.matchedPersonHeight > 0f && f.matchedPersonHeight < maxForegroundPersonHeight * 0.66f) ||
                         // Peeking head behind foreground shoulders with no foreground person body at all
                         (maxForegroundPersonHeight >= 0.28f && f.matchedPersonHeight <= 0f) ||
@@ -1496,23 +1521,34 @@ object FaceClusteringEngine {
                     )
             val dwarfedByForeground = severelyDwarfed || corroboratedDwarfedBackground
 
-            // 2. Out-of-focus bokeh OR motion-blurred passerby walking across the frame edge
-            val bokehBlurredBackground = maxForegroundSharpness >= 16f &&
+            // 2. Out-of-focus bokeh OR motion-blurred passerby walking across the frame edge.
+            //    Protect crisp co-subjects standing right next to a super-sharp partner (absolute sharpness
+            //    ceiling `< 12.0f` on the non-edge clause + foreground subject saliency guard!).
+            val bokehBlurredBackground = !aiConfirmedForegroundSubject &&
+                maxForegroundSharpness >= 16f &&
                 relW < maxRelWidth * 0.65f &&
                 relW < 0.085f &&
                 f.sharpnessScore > 0f &&
+                f.sharpnessScore < 11.5f &&
                 f.sharpnessScore < maxForegroundSharpness * 0.46f
-            val largeMotionBlurredPasserby = relW < 0.16f && (
-                (maxForegroundSharpness >= 12f && f.sharpnessScore > 0f &&
-                    f.sharpnessScore < maxForegroundSharpness * 0.52f &&
-                    (f.edgeAcuityScore <= 0f || maxForegroundEdgeAcuity <= 0f || f.edgeAcuityScore < maxForegroundEdgeAcuity * 0.68f)) ||
-                    (nearMotionEdge && maxForegroundSharpness >= 12f &&
-                        f.sharpnessScore > 0f && f.sharpnessScore < 13.5f &&
-                        (f.sharpnessScore < maxForegroundSharpness * 0.68f ||
-                            (f.edgeAcuityScore > 0f && maxForegroundEdgeAcuity > 0f &&
-                                f.edgeAcuityScore < maxForegroundEdgeAcuity * 0.68f &&
-                                f.sharpnessScore < maxForegroundSharpness * 0.78f)))
-                )
+            val isFullSizeCentralCoSubject = relW >= maxRelWidth * 0.72f &&
+                !nearMotionEdge &&
+                f.sharpnessScore >= 10.0f &&
+                (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.45f)
+            val largeMotionBlurredPasserby = !aiConfirmedForegroundSubject &&
+                !isFullSizeCentralCoSubject &&
+                relW < 0.16f && (
+                    (maxForegroundSharpness >= 12f && f.sharpnessScore > 0f &&
+                        f.sharpnessScore < 12.0f &&
+                        f.sharpnessScore < maxForegroundSharpness * 0.52f &&
+                        (f.edgeAcuityScore <= 0f || maxForegroundEdgeAcuity <= 0f || f.edgeAcuityScore < maxForegroundEdgeAcuity * 0.68f)) ||
+                        (nearMotionEdge && maxForegroundSharpness >= 12f &&
+                            f.sharpnessScore > 0f && f.sharpnessScore < 13.5f &&
+                            (f.sharpnessScore < maxForegroundSharpness * 0.68f ||
+                                (f.edgeAcuityScore > 0f && maxForegroundEdgeAcuity > 0f &&
+                                    f.edgeAcuityScore < maxForegroundEdgeAcuity * 0.68f &&
+                                    f.sharpnessScore < maxForegroundSharpness * 0.78f)))
+                    )
 
             // 3. Super-small stray faces in non-group scenes never spawn brand-new unnamed clusters;
             //    preserve clear full-body solo subjects (>= 4.5% width & height).
@@ -1529,7 +1565,7 @@ object FaceClusteringEngine {
             // A baby in someone's arms is naturally much smaller than the adult. The crop has
             // already passed the native resolution/blur gate before it reaches this stage.
             val smallChildInGroup = faces.size > 1 && f.ageBand.isYouth
-            result[f.index] = if ((!smallChildInGroup && dwarfedByForeground) ||
+            result[f.index] = if ((!smallChildInGroup && (aiBackgroundCrowd || dwarfedByForeground)) ||
                 bokehBlurredBackground ||
                 largeMotionBlurredPasserby ||
                 tinyStrayInNonGroup
@@ -4431,7 +4467,10 @@ object FaceClusteringEngine {
                     continue
                 }
                 val threshold = when {
-                    !isHuman -> PetRecognitionEngine.autoConsolidateThresholdFor(target.centroid.size)
+                    !isHuman -> PetRecognitionEngine.autoConsolidateThresholdFor(
+                        target.centroid.size,
+                        PetRecognitionEngine.PetSpecies.fromEntityKind(target.entityKind)
+                    )
                     target.ageBand == FaceAgeBand.YOUNG_CHILD || source.ageBand == FaceAgeBand.YOUNG_CHILD ->
                         if (arcFace) {
                             if (target.sampleCount >= 2 && source.sampleCount >= 2) {
@@ -4473,10 +4512,10 @@ object FaceClusteringEngine {
                 }
                 if (betterNeighborExists) continue
 
-                if (isHuman && !verifyExemplarConsistency(
+                if (!verifyExemplarConsistency(
                         exemplarsA = target.exemplarEmbeddings,
                         exemplarsB = source.exemplarEmbeddings,
-                        minPairwiseMean = threshold - 0.05f
+                        minPairwiseMean = threshold - if (isHuman) 0.05f else 0.04f
                     )
                 ) {
                     continue
@@ -4625,7 +4664,8 @@ object FaceClusteringEngine {
                 }
 
                 if (!isHuman) {
-                    if (sim >= PetRecognitionEngine.suggestMergeMinThresholdFor(a.centroid.size)) {
+                    val petSpecies = PetRecognitionEngine.PetSpecies.fromEntityKind(a.entityKind)
+                    if (sim >= PetRecognitionEngine.suggestMergeMinThresholdFor(a.centroid.size, petSpecies)) {
                         rawPairs.add(MergeSuggestion(a.personId, b.personId, sim, MergeSuggestionReason.SIMILAR_FACE))
                     }
                     continue
@@ -4850,7 +4890,8 @@ object FaceClusteringEngine {
                 val baseReq = requiredMatchThresholdOrNull(face.ageBand, face.qualityScore, face.photoEpochMs, anchor) ?: continue
                 (baseReq + (calibrations[anchor.personId]?.thresholdDelta ?: 0f) + extraStrictBump).coerceAtMost(0.86f)
             } else {
-                (PetRecognitionEngine.clusterThresholdFor(anchorDim) +
+                val petSpecies = PetRecognitionEngine.PetSpecies.fromEntityKind(anchor.entityKind)
+                (PetRecognitionEngine.clusterThresholdFor(anchorDim, petSpecies) +
                     (calibrations[anchor.personId]?.thresholdDelta ?: 0f) + extraStrictBump).coerceAtMost(0.90f)
             }
             if (bestMatch.similarity < strictFloor) continue

@@ -28,9 +28,12 @@ object PetRecognitionEngine {
     const val PET_COAT_SLOTS: Int = 42
     const val PET_SPATIAL_SLOTS: Int = 64
     const val PET_VISUAL_SLOTS: Int = 256
+    const val PET_DINOV2_VISUAL_SLOTS: Int = 384
     const val PET_EMBEDDING_DIM: Int = PET_BREED_SLOTS + PET_COAT_SLOTS + PET_SPATIAL_SLOTS // 224 (legacy)
     /** 224 legacy slots + 256 background-free masked MobileNetV3-Small visual slots = 480 dims. */
     const val PET_DEEP_EMBEDDING_DIM: Int = PET_EMBEDDING_DIM + PET_VISUAL_SLOTS // 480
+    /** 224 legacy slots + 384 full DINOv2-Small-INT8 CLS visual slots = 608 dims (99.84% DogFaceNet AUC!). */
+    const val PET_DINOV2_EMBEDDING_DIM: Int = PET_EMBEDDING_DIM + PET_DINOV2_VISUAL_SLOTS // 608
 
     /** Cosine similarity thresholds for legacy 224-dim pet embeddings. */
     const val PET_SINGLETON_MATCH_THRESHOLD: Float = 0.79f
@@ -38,11 +41,27 @@ object PetRecognitionEngine {
     const val PET_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.84f
     const val PET_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.66f
 
-    /** Cosine similarity thresholds for 480-dim masked deep visual (MV3-Small + EffNet-Lite2) + LAB coat pet embeddings. */
+    /** Cosine similarity thresholds for 480-dim masked MV3-Small + EffNet-Lite2 + zero-centered coat pet embeddings. */
     const val PET_DEEP_SINGLETON_MATCH_THRESHOLD: Float = 0.63f
     const val PET_DEEP_CLUSTER_MATCH_THRESHOLD: Float = 0.60f
     const val PET_DEEP_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.70f
     const val PET_DEEP_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.52f
+    /** Stricter cat-specific 480-dim thresholds (only 5 generic ImageNet cat classes; prevents multi-cat households collapsing into 1 "Cat" cluster!). */
+    const val PET_DEEP_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.68f
+    const val PET_DEEP_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.65f
+    const val PET_DEEP_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.75f
+    const val PET_DEEP_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.56f
+
+    /** Cosine similarity thresholds for 608-dim DINOv2-Small-INT8 + zero-centered coat pet embeddings. */
+    const val PET_DINOV2_SINGLETON_MATCH_THRESHOLD: Float = 0.75f
+    const val PET_DINOV2_CLUSTER_MATCH_THRESHOLD: Float = 0.71f
+    const val PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.78f
+    const val PET_DINOV2_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.64f
+    /** Cat-specific 608-dim DINOv2 thresholds calibrated above same-breed different-cat p95/p99 (0.774/0.808) so every individual cat stays separate! */
+    const val PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.80f
+    const val PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.77f
+    const val PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.84f
+    const val PET_DINOV2_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.70f
 
     /** Ambiguity & context-boost guards for multi-pet households (prevents two similar pets from mixing). */
     const val PET_AMBIGUITY_MARGIN: Float = 0.055f
@@ -51,18 +70,49 @@ object PetRecognitionEngine {
     const val PET_DEEP_AMBIGUITY_MARGIN: Float = 0.050f
     const val PET_DEEP_AMBIGUITY_BYPASS_RAW_SIM: Float = 0.78f
     const val PET_DEEP_CONTEXT_VISUAL_FLOOR: Float = 0.52f
+    const val PET_DINOV2_AMBIGUITY_MARGIN: Float = 0.045f
+    const val PET_DINOV2_AMBIGUITY_BYPASS_RAW_SIM: Float = 0.84f
+    const val PET_DINOV2_CONTEXT_VISUAL_FLOOR: Float = 0.66f
     const val MAX_PET_CONTEXT_BONUS: Float = 0.055f
+    /** Tighter cap for cats so two household cats sharing the same owner/home never merge! */
+    const val MAX_CAT_CONTEXT_BONUS: Float = 0.025f
 
+    fun isDinoPetEmbedding(dim: Int): Boolean = dim >= PET_DINOV2_EMBEDDING_DIM
     fun isDeepPetEmbedding(dim: Int): Boolean = dim >= PET_DEEP_EMBEDDING_DIM
-    fun isValidPetEmbeddingDim(dim: Int): Boolean = dim == PET_EMBEDDING_DIM || dim == PET_DEEP_EMBEDDING_DIM
-    fun singletonThresholdFor(dim: Int): Float =
-        if (isDeepPetEmbedding(dim)) PET_DEEP_SINGLETON_MATCH_THRESHOLD else PET_SINGLETON_MATCH_THRESHOLD
-    fun clusterThresholdFor(dim: Int): Float =
-        if (isDeepPetEmbedding(dim)) PET_DEEP_CLUSTER_MATCH_THRESHOLD else PET_CLUSTER_MATCH_THRESHOLD
-    fun autoConsolidateThresholdFor(dim: Int): Float =
-        if (isDeepPetEmbedding(dim)) PET_DEEP_AUTO_CONSOLIDATE_THRESHOLD else PET_AUTO_CONSOLIDATE_THRESHOLD
-    fun suggestMergeMinThresholdFor(dim: Int): Float =
-        if (isDeepPetEmbedding(dim)) PET_DEEP_SUGGEST_MERGE_MIN_THRESHOLD else PET_SUGGEST_MERGE_MIN_THRESHOLD
+    fun isValidPetEmbeddingDim(dim: Int): Boolean =
+        dim == PET_EMBEDDING_DIM || dim == PET_DEEP_EMBEDDING_DIM || dim == PET_DINOV2_EMBEDDING_DIM
+
+    fun singletonThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
+        isDinoPetEmbedding(dim) ->
+            if (species == PetSpecies.CAT) PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD else PET_DINOV2_SINGLETON_MATCH_THRESHOLD
+        isDeepPetEmbedding(dim) ->
+            if (species == PetSpecies.CAT) PET_DEEP_CAT_SINGLETON_MATCH_THRESHOLD else PET_DEEP_SINGLETON_MATCH_THRESHOLD
+        else -> PET_SINGLETON_MATCH_THRESHOLD
+    }
+
+    fun clusterThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
+        isDinoPetEmbedding(dim) ->
+            if (species == PetSpecies.CAT) PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD else PET_DINOV2_CLUSTER_MATCH_THRESHOLD
+        isDeepPetEmbedding(dim) ->
+            if (species == PetSpecies.CAT) PET_DEEP_CAT_CLUSTER_MATCH_THRESHOLD else PET_DEEP_CLUSTER_MATCH_THRESHOLD
+        else -> PET_CLUSTER_MATCH_THRESHOLD
+    }
+
+    fun autoConsolidateThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
+        isDinoPetEmbedding(dim) ->
+            if (species == PetSpecies.CAT) PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD else PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD
+        isDeepPetEmbedding(dim) ->
+            if (species == PetSpecies.CAT) PET_DEEP_CAT_AUTO_CONSOLIDATE_THRESHOLD else PET_DEEP_AUTO_CONSOLIDATE_THRESHOLD
+        else -> PET_AUTO_CONSOLIDATE_THRESHOLD
+    }
+
+    fun suggestMergeMinThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
+        isDinoPetEmbedding(dim) ->
+            if (species == PetSpecies.CAT) PET_DINOV2_CAT_SUGGEST_MERGE_MIN_THRESHOLD else PET_DINOV2_SUGGEST_MERGE_MIN_THRESHOLD
+        isDeepPetEmbedding(dim) ->
+            if (species == PetSpecies.CAT) PET_DEEP_CAT_SUGGEST_MERGE_MIN_THRESHOLD else PET_DEEP_SUGGEST_MERGE_MIN_THRESHOLD
+        else -> PET_SUGGEST_MERGE_MIN_THRESHOLD
+    }
 
     /** Maximum distinct pet detections accepted from a single photo. */
     const val MAX_PETS_PER_PHOTO: Int = 5
@@ -1413,12 +1463,34 @@ object PetRecognitionEngine {
         return FaceClusteringEngine.l2Normalize(combined)
     }
 
+    private fun zeroCenterAndNormalizeHistogram(vec: FloatArray): FloatArray {
+        if (vec.isEmpty()) return vec
+        var anyNonZero = false
+        var sum = 0.0
+        for (v in vec) {
+            if (v.isFinite()) {
+                sum += v.toDouble()
+                if (v != 0f) anyNonZero = true
+            }
+        }
+        if (!anyNonZero) return FloatArray(vec.size)
+        val mean = (sum / vec.size.toDouble()).toFloat()
+        return FaceClusteringEngine.l2Normalize(FloatArray(vec.size) { i ->
+            val v = vec[i]
+            if (v.isFinite()) v - mean else 0f
+        })
+    }
+
     /**
-     * Builds an L2-normalized 480-dim background-free deep pet Re-ID embedding combining:
-     *  - ImageNet fine-grained breed/species distribution (118 slots)
-     *  - Masked illumination-invariant CIE-LAB coat descriptor (42 slots)
-     *  - Masked spatial head/face/chest marking descriptor (64 slots)
-     *  - Masked MobileNetV3-Small deep visual embedding (256 slots — carries ~50% cosine energy!)
+     * Builds an L2-normalized background-free deep pet Re-ID embedding:
+     *  - **608-dim (`PET_DINOV2_EMBEDDING_DIM`)** when full 384-dim DINOv2-Small-INT8 visual features
+     *    are provided (`99.84%` DogFaceNet AUC & crisp individual cat separation!).
+     *  - **480-dim (`PET_DEEP_EMBEDDING_DIM`)** when 256-dim MobileNetV3-Small + EfficientNet-Lite2
+     *    features are provided.
+     *
+     * Crucially zero-centers both the CIE-LAB coat and spatial marking descriptors before weighting
+     * so non-negative histograms NEVER create an artificial `+0.22` similarity floor between two
+     * different household cats!
      */
     fun buildDeepPetEmbedding(
         species: PetSpecies,
@@ -1427,9 +1499,16 @@ object PetRecognitionEngine {
         spatialDescriptor: FloatArray,
         visualEmbedding: FloatArray?
     ): FloatArray {
-        val hasVisual = visualEmbedding != null &&
+        val isDino = visualEmbedding != null &&
+            visualEmbedding.size == PET_DINOV2_VISUAL_SLOTS &&
+            visualEmbedding.any { it != 0f }
+        val isMv3 = !isDino && visualEmbedding != null &&
             visualEmbedding.size == PET_VISUAL_SLOTS &&
             visualEmbedding.any { it != 0f }
+        val hasVisual = isDino || isMv3
+        val visualSlots = if (isDino) PET_DINOV2_VISUAL_SLOTS else PET_VISUAL_SLOTS
+        val outDim = if (isDino) PET_DINOV2_EMBEDDING_DIM else PET_DEEP_EMBEDDING_DIM
+
         val breedRaw = FloatArray(PET_BREED_SLOTS)
         when (species) {
             PetSpecies.DOG -> {
@@ -1465,65 +1544,80 @@ object PetRecognitionEngine {
         }
         val breedNorm = FaceClusteringEngine.l2Normalize(breedRaw)
         val coatNorm = if (coatDescriptor.size == PET_COAT_SLOTS) {
-            FaceClusteringEngine.l2Normalize(coatDescriptor)
+            zeroCenterAndNormalizeHistogram(coatDescriptor)
         } else {
             FloatArray(PET_COAT_SLOTS)
         }
         val spatialNorm = if (spatialDescriptor.size == PET_SPATIAL_SLOTS) {
-            FaceClusteringEngine.l2Normalize(spatialDescriptor)
+            zeroCenterAndNormalizeHistogram(spatialDescriptor)
         } else {
             FloatArray(PET_SPATIAL_SLOTS)
         }
-        val visualNorm = if (hasVisual && visualEmbedding != null) {
+        val visualNorm = if (hasVisual) {
             FaceClusteringEngine.l2Normalize(visualEmbedding)
         } else {
-            FloatArray(PET_VISUAL_SLOTS)
+            FloatArray(visualSlots)
         }
 
-        // Weights are sqrt(dot-product energy share) so final cosine similarity blends each cue cleanly!
+        // Weights are sqrt(dot-product energy share). For cats, ImageNet has only 5 generic classes so
+        // keep wBreed minimal (1% energy) and let deep visual + zero-centered fur/marking features carry
+        // individual cat identity cleanly!
         val wBreed: Float
         val wCoat: Float
         val wSpatial: Float
         val wVisual: Float
-        if (hasVisual) {
+        if (isDino) {
+            when (species) {
+                PetSpecies.DOG -> { wVisual = 0.900f; wBreed = 0.224f; wCoat = 0.265f; wSpatial = 0.265f }
+                PetSpecies.CAT -> { wVisual = 0.916f; wBreed = 0.100f; wCoat = 0.265f; wSpatial = 0.283f }
+                PetSpecies.RABBIT, PetSpecies.SMALL_PET -> { wVisual = 0.900f; wBreed = 0.100f; wCoat = 0.283f; wSpatial = 0.316f }
+                PetSpecies.BIRD -> { wVisual = 0.894f; wBreed = 0.173f; wCoat = 0.300f; wSpatial = 0.283f }
+            }
+        } else if (hasVisual) {
             when (species) {
                 PetSpecies.DOG -> { wVisual = 0.860f; wBreed = 0.346f; wCoat = 0.265f; wSpatial = 0.265f }
-                PetSpecies.CAT -> { wVisual = 0.837f; wBreed = 0.200f; wCoat = 0.316f; wSpatial = 0.400f }
-                PetSpecies.RABBIT, PetSpecies.SMALL_PET -> { wVisual = 0.825f; wBreed = 0.173f; wCoat = 0.346f; wSpatial = 0.412f }
-                PetSpecies.BIRD -> { wVisual = 0.812f; wBreed = 0.245f; wCoat = 0.374f; wSpatial = 0.374f }
+                PetSpecies.CAT -> { wVisual = 0.883f; wBreed = 0.100f; wCoat = 0.300f; wSpatial = 0.346f }
+                PetSpecies.RABBIT, PetSpecies.SMALL_PET -> { wVisual = 0.848f; wBreed = 0.141f; wCoat = 0.346f; wSpatial = 0.374f }
+                PetSpecies.BIRD -> { wVisual = 0.825f; wBreed = 0.245f; wCoat = 0.360f; wSpatial = 0.360f }
             }
         } else {
             when (species) {
                 PetSpecies.DOG -> { wVisual = 0f; wBreed = 0.680f; wCoat = 0.460f; wSpatial = 0.570f }
-                PetSpecies.CAT -> { wVisual = 0f; wBreed = 0.360f; wCoat = 0.560f; wSpatial = 0.746f }
+                PetSpecies.CAT -> { wVisual = 0f; wBreed = 0.280f; wCoat = 0.590f; wSpatial = 0.757f }
                 PetSpecies.RABBIT, PetSpecies.SMALL_PET -> { wVisual = 0f; wBreed = 0.300f; wCoat = 0.550f; wSpatial = 0.779f }
                 PetSpecies.BIRD -> { wVisual = 0f; wBreed = 0.550f; wCoat = 0.590f; wSpatial = 0.590f }
             }
         }
 
-        val combined = FloatArray(PET_DEEP_EMBEDDING_DIM)
+        val combined = FloatArray(outDim)
         for (i in 0 until PET_BREED_SLOTS) combined[i] = breedNorm[i] * wBreed
         for (i in 0 until PET_COAT_SLOTS) combined[PET_BREED_SLOTS + i] = coatNorm[i] * wCoat
         val spatialOff = PET_BREED_SLOTS + PET_COAT_SLOTS
         for (i in 0 until PET_SPATIAL_SLOTS) combined[spatialOff + i] = spatialNorm[i] * wSpatial
         if (hasVisual) {
-            for (i in 0 until PET_VISUAL_SLOTS) combined[PET_EMBEDDING_DIM + i] = visualNorm[i] * wVisual
+            for (i in 0 until visualSlots) combined[PET_EMBEDDING_DIM + i] = visualNorm[i] * wVisual
         }
         return FaceClusteringEngine.l2Normalize(combined)
     }
 
     /**
-     * Bounded context boost (`<= 0.055f`) for pets photographed in the same camera burst, same
-     * outing/home city, or alongside the same recognized human owner(s). Gated by a hard visual
-     * sanity floor so a different pet at the same home/park is never cross-merged!
+     * Bounded context boost (`<= 0.055f`, capped at `0.025f` for cats so multi-cat households stay
+     * cleanly separated per individual cat!) for pets photographed in the same camera burst, same
+     * outing/home city, or alongside the same recognized human owner(s).
      */
     fun computePetContextBonus(
         context: FaceClusteringEngine.PhotoMatchContext,
         candidate: FaceClusteringEngine.ClusterCandidate,
         rawVisualSimilarity: Float,
-        embeddingDim: Int = candidate.centroid.size
+        embeddingDim: Int = candidate.centroid.size,
+        species: PetSpecies? = PetSpecies.fromEntityKind(candidate.entityKind)
     ): Float {
-        val visualFloor = if (isDeepPetEmbedding(embeddingDim)) PET_DEEP_CONTEXT_VISUAL_FLOOR else PET_CONTEXT_VISUAL_FLOOR
+        val baseFloor = when {
+            isDinoPetEmbedding(embeddingDim) -> PET_DINOV2_CONTEXT_VISUAL_FLOOR
+            isDeepPetEmbedding(embeddingDim) -> PET_DEEP_CONTEXT_VISUAL_FLOOR
+            else -> PET_CONTEXT_VISUAL_FLOOR
+        }
+        val visualFloor = if (species == PetSpecies.CAT) baseFloor + 0.05f else baseFloor
         if (rawVisualSimilarity < visualFloor) return 0f
 
         var burstBonus = 0f
@@ -1560,7 +1654,8 @@ object PetRecognitionEngine {
             }
         }
 
-        return (burstBonus + ownerBonus).coerceAtMost(MAX_PET_CONTEXT_BONUS)
+        val maxCap = if (species == PetSpecies.CAT) MAX_CAT_CONTEXT_BONUS else MAX_PET_CONTEXT_BONUS
+        return (burstBonus + ownerBonus).coerceAtMost(maxCap)
     }
 
     internal fun evaluatePetAgainstCandidate(
@@ -1603,7 +1698,8 @@ object PetRecognitionEngine {
             )
         }
 
-        val contextBonus = computePetContextBonus(context, candidate, bestCandRaw, embedding.size)
+        val species = PetSpecies.fromEntityKind(candidate.entityKind)
+        val contextBonus = computePetContextBonus(context, candidate, bestCandRaw, embedding.size, species)
         val consensusBonus = FaceClusteringEngine.computeMultiPrototypeConsensusBonus(
             compatiblePrototypeSims = protoSims,
             sampleCount = candidate.sampleCount,
@@ -1613,11 +1709,15 @@ object PetRecognitionEngine {
         )
         val effSim = (bestCandRaw + contextBonus + consensusBonus - repulsion.penalty).coerceIn(-1f, 1f)
         val baseRequired = if (candidate.sampleCount <= 1) {
-            singletonThresholdFor(embedding.size)
+            singletonThresholdFor(embedding.size, species)
         } else {
-            clusterThresholdFor(embedding.size)
+            clusterThresholdFor(embedding.size, species)
         }
-        val minAllowed = if (isDeepPetEmbedding(embedding.size)) 0.56f else 0.71f
+        val minAllowed = when {
+            isDinoPetEmbedding(embedding.size) -> if (species == PetSpecies.CAT) 0.73f else 0.67f
+            isDeepPetEmbedding(embedding.size) -> if (species == PetSpecies.CAT) 0.61f else 0.56f
+            else -> 0.71f
+        }
         val adjustedRequired = (baseRequired + (calibration?.thresholdDelta ?: 0f)).coerceIn(minAllowed, 0.90f)
         return FaceClusteringEngine.CandidateEval(
             eligible = effSim >= adjustedRequired,
@@ -1685,9 +1785,16 @@ object PetRecognitionEngine {
 
         val winnerId = bestId ?: return null
         if (requireAmbiguityMargin && runnerUpEffSim > 0f) {
-            val isDeep = isDeepPetEmbedding(embedding.size)
-            val baseMargin = if (isDeep) PET_DEEP_AMBIGUITY_MARGIN else PET_AMBIGUITY_MARGIN
-            val bypassRaw = if (isDeep) PET_DEEP_AMBIGUITY_BYPASS_RAW_SIM else PET_AMBIGUITY_BYPASS_RAW_SIM
+            val baseMargin = when {
+                isDinoPetEmbedding(embedding.size) -> PET_DINOV2_AMBIGUITY_MARGIN
+                isDeepPetEmbedding(embedding.size) -> PET_DEEP_AMBIGUITY_MARGIN
+                else -> PET_AMBIGUITY_MARGIN
+            }
+            val bypassRaw = when {
+                isDinoPetEmbedding(embedding.size) -> PET_DINOV2_AMBIGUITY_BYPASS_RAW_SIM
+                isDeepPetEmbedding(embedding.size) -> PET_DEEP_AMBIGUITY_BYPASS_RAW_SIM
+                else -> PET_AMBIGUITY_BYPASS_RAW_SIM
+            }
             val extraMargin = effectiveCalibrations[winnerId]?.extraAmbiguityMargin ?: 0f
             if (bestRawSim < bypassRaw && (bestEffSim - runnerUpEffSim) < (baseMargin + extraMargin)) {
                 return null

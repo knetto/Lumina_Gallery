@@ -173,16 +173,24 @@ internal class ScrfdFaceDetector(private val context: Context) {
 
     private var inputBuffers: InputBuffers? = null
 
-    private fun materializeModelFile(): File? = runCatching {
-        val target = File(modelsDir, MODEL_ASSET_NAME)
+    private fun materializeModelFile(): File? {
+        for (assetName in CANDIDATE_MODEL_ASSETS) {
+            val file = materializeAssetFile(assetName)
+            if (file != null) return file
+        }
+        return null
+    }
+
+    private fun materializeAssetFile(assetName: String): File? = runCatching {
+        val target = File(modelsDir, assetName)
         val expectedSize = runCatching {
-            context.assets.openFd(MODEL_ASSET_NAME).use { it.length }
+            context.assets.openFd(assetName).use { it.length }
         }.getOrDefault(-1L)
         if (target.isFile && target.length() > 1_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
             return@runCatching target
         }
-        val tmp = File(modelsDir, "$MODEL_ASSET_NAME.tmp")
-        context.assets.open(MODEL_ASSET_NAME).use { input ->
+        val tmp = File(modelsDir, "$assetName.tmp")
+        context.assets.open(assetName).use { input ->
             FileOutputStream(tmp).use { output ->
                 input.copyTo(output, bufferSize = 64 * 1024)
             }
@@ -333,7 +341,9 @@ internal class ScrfdFaceDetector(private val context: Context) {
     }
 
     companion object {
+        const val FLAGSHIP_MODEL_ASSET_NAME = "face_detection_scrfd_10g.onnx"
         const val MODEL_ASSET_NAME = "face_detection_scrfd_2.5g.onnx"
+        private val CANDIDATE_MODEL_ASSETS = listOf(FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
         private const val SIZE = ScrfdFaceDecoder.INPUT_SIZE
     }
 }

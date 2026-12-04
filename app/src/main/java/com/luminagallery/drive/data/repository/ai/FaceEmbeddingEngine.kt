@@ -47,6 +47,14 @@ class FaceEmbeddingEngine(private val context: Context) {
     private var reusableNchw1: FloatArray? = null
     private var reusableNchw2: FloatArray? = null
 
+    val activeModelAssetName: String
+        get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
+
+    private fun hasAsset(assetName: String): Boolean = runCatching {
+        context.assets.open(assetName).close()
+        true
+    }.getOrDefault(false)
+
     val faceCropsDir: File by lazy {
         File(context.noBackupFilesDir, "face_crops").apply { mkdirs() }
     }
@@ -62,7 +70,8 @@ class FaceEmbeddingEngine(private val context: Context) {
             if (initAttempted) return null
             initAttempted = true
             runCatching {
-                val modelFile = materializeModelFile(MODEL_ASSET_NAME) ?: return@runCatching
+                val modelFile = CANDIDATE_MODEL_ASSETS.firstNotNullOfOrNull { materializeModelFile(it) }
+                    ?: return@runCatching
                 val env = OrtEnvironment.getEnvironment()
                 val opts = OrtSession.SessionOptions().apply {
                     setIntraOpNumThreads(2)
@@ -664,7 +673,9 @@ class FaceEmbeddingEngine(private val context: Context) {
     )
 
     companion object {
+        private const val FLAGSHIP_MODEL_ASSET_NAME = "w600k_r50.onnx"
         private const val MODEL_ASSET_NAME = "w600k_mbf.onnx"
+        private val CANDIDATE_MODEL_ASSETS = listOf(FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
         private const val DEFAULT_INPUT_SIZE = 112
         const val DEFAULT_EMBEDDING_DIM = 512
         const val AVATAR_PADDING_FACTOR = 1.62f

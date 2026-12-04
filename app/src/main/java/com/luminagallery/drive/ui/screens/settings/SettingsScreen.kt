@@ -877,10 +877,16 @@ fun SettingsScreen(
 
                     val isCheckingUpdate = updateState is AppUpdateState.Checking
                     val updateSubtitle = when (val u = updateState) {
-                        is AppUpdateState.Checking -> "Checking GitHub for newer commits…"
-                        is AppUpdateState.Available -> "Update #${u.update.shortSha} available · tap to install"
+                        is AppUpdateState.Checking -> "Checking GitHub Releases for updates…"
+                        is AppUpdateState.Available -> {
+                            val badge = if (u.update.isGitHubRelease) u.update.shortSha else "#${u.update.shortSha}"
+                            "Update $badge available · tap to install"
+                        }
                         is AppUpdateState.Downloading -> "Downloading update… ${(u.progress * 100f).toInt()}%"
-                        is AppUpdateState.ReadyToInstall -> "Update #${u.update.shortSha} ready · tap to install"
+                        is AppUpdateState.ReadyToInstall -> {
+                            val badge = if (u.update.isGitHubRelease) u.update.shortSha else "#${u.update.shortSha}"
+                            "Update $badge ready · tap to install"
+                        }
                         is AppUpdateState.UpToDate -> "Up to date · version ${BuildConfig.VERSION_NAME}"
                         is AppUpdateState.Error -> u.message
                         AppUpdateState.Idle -> "Version ${BuildConfig.VERSION_NAME} · tap to check GitHub"

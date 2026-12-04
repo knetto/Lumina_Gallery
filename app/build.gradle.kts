@@ -114,6 +114,13 @@ android {
         noCompress += "tflite"
     }
 
+    val includeFlagshipModels = providers.gradleProperty("lumina.flagshipModels")
+        .map { it.equals("true", ignoreCase = true) }
+        .getOrElse(false)
+    if (includeFlagshipModels) {
+        sourceSets.getByName("main").assets.directories.add("src/main/flagship_assets")
+    }
+
     packaging {
         jniLibs {
             // Compress native .so libs inside the APK so GitHub OTA updates stay ~50 MB (well below 100 MB cap)
