@@ -18,7 +18,8 @@ param(
     [string]$Notes,
 
     [switch]$SkipTests,
-    [switch]$BuildOnly
+    [switch]$BuildOnly,
+    [switch]$UseExistingApk
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,28 +28,32 @@ Set-Location $repoRoot
 
 $env:JAVA_HOME = 'C:\Users\corne\.jdks\jdk-21.0.13.1+2'
 $gradleArgs = @(
-    '-Dorg.gradle.jvmargs=-Xmx1792m',
+    '-Dorg.gradle.jvmargs=-Xmx2304m',
     '-Dkotlin.daemon.jvmargs=-Xmx1024m',
     '--no-daemon',
     '--max-workers=1'
 )
 
-if (-not $SkipTests) {
-    Write-Host '==> Running unit tests (testDebugUnitTest)...' -ForegroundColor Cyan
-    & .\gradlew.bat testDebugUnitTest @gradleArgs
-    if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE" }
-}
+if (-not $UseExistingApk) {
+    if (-not $SkipTests) {
+        Write-Host '==> Running unit tests (testDebugUnitTest)...' -ForegroundColor Cyan
+        & .\gradlew.bat testDebugUnitTest @gradleArgs
+        if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE" }
+    }
 
-Write-Host '==> Ensuring flagship AI models (SCRFD-10G, ArcFace ResNet50, DINOv2-Small) are staged...' -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot 'fetch-flagship-models.ps1')
+    Write-Host '==> Ensuring flagship AI models (SCRFD-10G, ArcFace ResNet50, DINOv2-Small) are staged...' -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot 'fetch-flagship-models.ps1')
 
-Write-Host '==> Building minified flagship release APK (assembleRelease -Plumina.flagshipModels=true)...' -ForegroundColor Cyan
-$kotlincReleaseCache = Join-Path $repoRoot 'app\build\intermediates\built_in_kotlinc\release'
-if (Test-Path $kotlincReleaseCache) {
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $kotlincReleaseCache
+    Write-Host '==> Building minified flagship release APK (assembleRelease -Plumina.flagshipModels=true)...' -ForegroundColor Cyan
+    $kotlincReleaseCache = Join-Path $repoRoot 'app\build\intermediates\built_in_kotlinc\release'
+    if (Test-Path $kotlincReleaseCache) {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $kotlincReleaseCache
+    }
+    & .\gradlew.bat assembleRelease '-Plumina.flagshipModels=true' '-Pkotlin.incremental=false' @gradleArgs
+    if ($LASTEXITCODE -ne 0) { throw "assembleRelease failed with exit code $LASTEXITCODE" }
+} else {
+    Write-Host '==> -UseExistingApk specified; verifying already-built release APK...' -ForegroundColor Cyan
 }
-& .\gradlew.bat assembleRelease '-Plumina.flagshipModels=true' '-Pkotlin.incremental=false' @gradleArgs
-if ($LASTEXITCODE -ne 0) { throw "assembleRelease failed with exit code $LASTEXITCODE" }
 
 $apkPath = Join-Path $repoRoot 'app\build\outputs\apk\release\app-release.apk'
 if (-not (Test-Path $apkPath)) { throw "Release APK not found at $apkPath" }
