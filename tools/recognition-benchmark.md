@@ -103,29 +103,6 @@ Switched `AppUpdateManager` to check **GitHub Releases** first (supporting up to
   - Flagship (`DINOv2-Small-INT8` + zero-centered coat): all diff-cat `med=0.299, p95=0.642, p99=0.743`; same-breed diff-cat `med=0.627, p95=0.774, p99=0.808` (safely calibrated to `0.80/0.77` cat thresholds).
 - **JVM Unit Test Suite:** **230 / 230 passing** (`UiSafetyAuditTest`, `AiRecognitionFiveThousandMegaAuditTest`, `AiRecognitionThousandScenarioStressTest`, plus 5 Round 6 regression tests).
 
-## Round 6: Flagship AI Stack, U2-Net-P Subject Saliency, Individual Cat Re-ID & GitHub Releases (2 GB OTA)
-
-Added GitHub Releases OTA support (`AppUpdateManager` checks `/releases/latest` for `Lumina-Gallery.apk` up to 2 GB with SHA-256 verification and automatic fallback to `apk/Lumina-Gallery.apk`), bundled offline `U2-Net-P` (`subject_saliency_u2netp.onnx`, 4.57 MB) foreground subject saliency, split individual cats into separate clusters, fixed directional blur-gate and cosplay false rejections, and added optional flagship AI models staged via `tools/fetch-flagship-models.ps1` + `-Plumina.flagshipModels=true`:
-- **Flagship face detector:** `SCRFD-10G` (`face_detection_scrfd_10g.onnx`, 16.9 MB, auto-loaded when present; `SCRFD-2.5G` fallback in `< 100 MB` bridge APK).
-- **Flagship face recognition:** `ArcFace w600k_r50.onnx` (ResNet-50, 174.4 MB, auto-loaded when present; `w600k_mbf.onnx` fallback in bridge APK).
-- **Flagship pet Re-ID:** `DINOv2-Small-INT8` (`pet_embedder_dinov2_small_int8.onnx`, 24.4 MB, 608-dim fused vector with zero-centered coat/spatial channels; `MV3-Small` 480-dim zero-centered fallback in bridge APK).
-- **AI Subject Saliency:** `U2-Net-P` (`subject_saliency_u2netp.onnx`, 4.57 MB) bundled directly in both APKs; runs only on multi-face or small-face photos so background crowd passersby stay out of new clusters while still linking when matching an already-known person at high confidence.
-
-### Host verification results (Round 6)
-
-- **Real-world regression photos (Beach couple & Convention cosplay + crowd):**
-  - Beach couple across native `768×1024`, `1920×2560 σ=1.0`, and `1920×2560 σ=1.4`: **2/2 primary faces retained** (`U2-Net-P` saliency `0.998` left lady, `0.961` right man) after calibrating `severeDirectionalSmear` in `FaceClusteringEngine`.
-  - Convention couple + dense crowd: **2/2 foreground subjects retained** (`0.949` right subject, `1.000` pink-wig cosplayer) after exempting YOLO+SCRFD-confirmed standing humans from artwork/doll/toy vetoes, while **all 3 background crowd faces (`0.000–0.001` saliency) are demoted to `BG_PASSERBY`**.
-- **UCF Selfies blur-gate audit (600 photos):** Updated blur gate v2 retained **432 / 437 SCRFD-10G faces (98.86%)**.
-- **WIDER FACE (200 photos, `relW >= 0.05`, `score >= 0.62`):** `SCRFD-10G` detected **253 faces** vs. **234** for `SCRFD-2.5G` (**+8.1%** real faces).
-- **LFW Face Verification (`w600k_r50.onnx`):**
-  - 240 pairs (2-pass flip TTA): **100.00% AUC**, **100.00% BestAcc**, **100.0% TAR @ 1% FAR** (`pos_med 0.550 → 0.655`, `neg_p99 0.172 → 0.151`).
-  - 1,000 pairs (500 pos + 500 neg, single pass): **99.60% BestAcc**, **99.20% TAR @ 0.1% FAR** (`pos_med = 0.638`, `neg_p99 = 0.143`).
-- **DogFaceNet Individual Pet Re-ID (`DINOv2-Small-INT8` + zero-centered coat):**
-  - Pairwise verification (35 dogs, 140 photos): **0.9984 AUC** (up from 0.9831) and **95.2% TAR @ 1% FAR** (up from 77.6%, **+17.6%**).
-  - Online clustering (50 dogs, 200 photos): **98.5% purity, 94.8% precision, 73.0% recall, 82.5% F1** at `(0.76 / 0.72)` and **100% purity / 100% precision** at `(0.78 / 0.74)`.
-- **Oxford-IIIT Individual Cat Separation (60 distinct cats across 12 breeds):** Zero-centering `coatNorm` + `spatialNorm` and capping generic cat breed weight eliminated the ~0.80 non-negative cosine floor (distinct cats median `0.225` / p99 `0.544` on 480-dim MV3-Small; `0.299` / p99 `0.743` on 608-dim DINOv2-Small), paired with species-specific cat cluster thresholds and `verifyExemplarConsistency` so distinct household cats stay in separate clusters.
-
 ## Reproducing the runs
 
 Install NumPy, Pillow, ONNX Runtime and ai-edge-litert in a Python environment. Put the WIDER validation archive and bounding-box split in `build/WIDER_val.zip` and `build/wider_face_split.zip`. Put the COCO 2017 validation images and train/validation instance annotations in `build/coco-val.zip` and `build/coco-instances.zip`. The face-outline script reads the FASSEG source archive from `build/fasseg.zip`. The optional selfie runs use `build/ucf-selfies.tar.gz` and `build/selfiebench.zip`.

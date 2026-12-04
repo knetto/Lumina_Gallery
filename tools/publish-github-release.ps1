@@ -80,8 +80,15 @@ if ($LASTEXITCODE -ne 0) { throw "apksigner verification failed" }
 $sha256 = (Get-FileHash -Path $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "==> APK SHA-256: $sha256" -ForegroundColor Green
 
+$stagingDir = Join-Path $repoRoot 'build\release-upload'
+New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+$namedApk = Join-Path $stagingDir 'Lumina-Gallery.apk'
+Copy-Item -Force $apkPath $namedApk
+Write-Host "==> Staged Flagship APK: $namedApk ($sizeMb MB)" -ForegroundColor Green
+
 if ($BuildOnly) {
     Write-Host '==> -BuildOnly specified; skipping GitHub Release upload.' -ForegroundColor Yellow
+    Write-Host "    Upload $namedApk to GitHub Releases and include 'SHA256:$sha256' in the release notes." -ForegroundColor Yellow
     exit 0
 }
 
@@ -90,12 +97,8 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
 }
 
 $fullNotes = "$Notes`n`nSHA256:$sha256"
-$stagingDir = Join-Path $repoRoot 'build\release-upload'
-New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 $notesFile = Join-Path $stagingDir 'release-notes.tmp.md'
-$namedApk = Join-Path $stagingDir 'Lumina-Gallery.apk'
 Set-Content -Path $notesFile -Value $fullNotes -Encoding UTF8
-Copy-Item -Force $apkPath $namedApk
 
 try {
     Write-Host "==> Publishing GitHub Release '$Tag' (Lumina-Gallery.apk, $sizeMb MB)..." -ForegroundColor Cyan
