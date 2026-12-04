@@ -84,7 +84,25 @@ internal object SubjectSaliencyScorer {
         } else {
             faceMean
         }
-        return maxOf(faceMean, torsoMean * 0.95f).coerceIn(0f, 1f)
+        // Only let torso saliency lift a face that ALREADY sits on the foreground mask (>= 0.22),
+        // preventing a tiny background crowd head peeking over a foreground subject's shoulder/head
+        // from falsely inheriting the foreground subject's saliency!
+        val torsoContribution = if (faceMean >= 0.22f) {
+            torsoMean * 0.92f
+        } else {
+            minOf(torsoMean * 0.45f, faceMean * 2.0f + 0.08f)
+        }
+        return maxOf(faceMean, torsoContribution).coerceIn(0f, 1f)
+    }
+
+    /** Fraction of pixels in a normalized `[0..1]` saliency mask that belong to the salient foreground (`>= 0.50`). */
+    fun foregroundCoverageFraction(mask: FloatArray): Float {
+        if (mask.isEmpty()) return 0f
+        var count = 0
+        for (v in mask) {
+            if (v >= 0.50f) count++
+        }
+        return count.toFloat() / mask.size.toFloat()
     }
 
     private fun meanInRect(
@@ -128,7 +146,8 @@ internal class SubjectSaliencyEngine(private val context: Context) {
     data class SaliencyMap(
         val values: FloatArray,
         val width: Int,
-        val height: Int
+        val height: Int,
+        val foregroundCoverage: Float = SubjectSaliencyScorer.foregroundCoverageFraction(values)
     ) {
         fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
             SubjectSaliencyScorer.scoreFaceSubjectSaliency(values, width, height, box)

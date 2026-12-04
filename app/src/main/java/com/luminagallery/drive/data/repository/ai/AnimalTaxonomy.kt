@@ -292,7 +292,11 @@ object AnimalTaxonomy {
         // Monkeys / apes are by far the most common false positive for a human face detector.
         if (crop.primateMass >= 0.10f && crop.primateMass > humanEvidence * 0.8f) return true
         // Any clearly animal crop (dogs, cats, birds ... summed over all breeds / species).
-        if (crop.animalMass >= 0.30f && crop.animalMass > humanEvidence * 1.5f) return true
+        // When YOLO + SCRFD already confirmed a standing human body & strong human face, curly hair
+        // or fur-trimmed coats can leak 0.25..0.38 dog/fur mass — require >= 0.45f before vetoing!
+        val confirmedStandingHuman = yoloPersonScore >= 0.62f && neuralFaceConfidence >= 0.78f
+        val minAnimalMass = if (confirmedStandingHuman) 0.45f else 0.30f
+        if (crop.animalMass >= minAnimalMass && crop.animalMass > humanEvidence * 1.5f) return true
         if (yoloSawNoPerson && crop.animalMass >= 0.22f && crop.animalMass > semanticHumanEvidence * 1.3f) return true
         // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles
         if (crop.fakeFaceMass >= 0.22f && crop.fakeFaceMass > humanEvidence) return true

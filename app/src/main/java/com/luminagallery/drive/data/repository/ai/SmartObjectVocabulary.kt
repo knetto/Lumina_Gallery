@@ -257,9 +257,16 @@ object SmartObjectVocabulary {
         return (toy >= 0.60f && toy > living) || (toy >= 0.52f && living < 0.45f)
     }
 
-    /** Style labels that routinely fire on real living human cosplayers in wigs/costumes. */
+    /** Style/portrait labels that routinely fire on real living human cosplayers or dramatic sunset portraits. */
     private val COSPLAY_PRONE_ART_LABELS: Set<String> = setOf(
-        "anime", "manga", "fictional character", "cartoon", "animation", "animated cartoon"
+        "anime", "manga", "fictional character", "cartoon", "animation", "animated cartoon",
+        "painting", "portrait painting", "visual arts", "artwork", "illustration", "modern art",
+        "watercolor", "oil paint"
+    )
+
+    /** Human winter clothing labels containing the token "fur" that must never be vetoed as animal fur. */
+    private val HUMAN_FUR_CLOTHING_EXEMPTIONS: Set<String> = setOf(
+        "bearskin", "fur coat", "fur clothing", "faux fur", "fake fur", "fur trim", "fur hood"
     )
 
     /** Explicit non-photographic art, drawing, illustration, stencil, graffiti, and cartoon labels. */
@@ -510,7 +517,8 @@ object SmartObjectVocabulary {
         isConfirmedHumanGroupScene: Boolean = false,
         neuralFaceConfidence: Float = 0f,
         cropAnimalMass: Float = 0f,
-        yoloPersonScore: Float = -1f
+        yoloPersonScore: Float = -1f,
+        aiSubjectSaliency: Float = -1f
     ): Boolean {
         var maxHardVeto = 0f
         var maxSoftVeto = 0f
@@ -522,18 +530,22 @@ object SmartObjectVocabulary {
 
         val yoloSawNoPerson = yoloPersonScore in 0f..0.44f
         val yoloConfirmedPerson = yoloPersonScore >= 0.58f
+        val tripleConfirmedForegroundHuman = yoloPersonScore >= 0.65f &&
+            neuralFaceConfidence >= 0.78f &&
+            aiSubjectSaliency >= 0.65f &&
+            cropAnimalMass < 0.45f
 
         for ((raw, conf) in cropImageNetLabels) {
             val lower = raw.trim().lowercase(Locale.US)
-            // "bearskin" is a tall guardsman fur hat (ImageNet class 439), not an animal bear
-            if (lower != "bearskin" && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
+            // Exempt human winter outerwear ("bearskin", "fur coat") so fur-trimmed coats/hoods never veto real people
+            if (lower !in HUMAN_FUR_CLOTHING_EXEMPTIONS && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
                 if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
                 } else {
                     if (conf > maxHardVeto) maxHardVeto = conf
                 }
             }
-            if (isHumanClothingOrAccessoryImageNet(lower)) {
+            if (isHumanClothingOrAccessoryImageNet(lower) || lower in HUMAN_FUR_CLOTHING_EXEMPTIONS) {
                 if (conf > maxHumanConfirm) maxHumanConfirm = conf
             }
         }
@@ -562,19 +574,25 @@ object SmartObjectVocabulary {
             (neuralFaceConfidence >= 0.72f && !yoloSawNoPerson)
         for ((raw, conf) in cropMlKitLabels) {
             val lower = raw.trim().lowercase(Locale.US)
-            if (lower !in HUMAN_FACE_CONFIRM_KEYWORDS && conf >= 0.45f && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
+            if (lower !in HUMAN_FACE_CONFIRM_KEYWORDS &&
+                lower !in HUMAN_FUR_CLOTHING_EXEMPTIONS &&
+                conf >= 0.45f &&
+                matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)
+            ) {
                 val cosplayDollOrToyOnRealPerson = yoloConfirmedPerson &&
                     neuralFaceConfidence >= 0.74f &&
-                    (mlKitHasAnyHuman || maxStrongHumanOnlyConf >= 0.45f) &&
-                    lower in setOf("doll", "toy", "mask")
+                    (mlKitHasAnyHuman || maxStrongHumanOnlyConf >= 0.45f || tripleConfirmedForegroundHuman) &&
+                    lower in setOf("doll", "toy", "mask", "plush", "puppet", "statue", "sculpture")
                 if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS || cosplayDollOrToyOnRealPerson) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
                 } else if (lower in MLKIT_NOISY_ON_HUMAN_FACE_LABELS) {
-                    // ML Kit VisionIca routinely emits "Dog"/"Cat"/"Helmet"/"Goggles" (0.45..0.87)
-                    // on tight human face crops with curly hair, glasses, beards, or fur hoods.
-                    // Only let these generic tags veto when human evidence is absent OR fine-grained
-                    // EfficientNet-Lite2 corroborates real animal probability!
-                    val corroboratedByImageNet = cropAnimalMass >= 0.30f || (yoloSawNoPerson && cropAnimalMass >= 0.16f)
+                    // ML Kit VisionIca routinely emits "Dog"/"Cat"/"Fur"/"Helmet"/"Goggles" (0.45..0.87)
+                    // on tight human face crops with curly hair, glasses, beards, or fur-trimmed hoods.
+                    // When YOLO + SCRFD already confirmed a standing human body & face, require genuinely
+                    // high EfficientNet animal probability (>= 0.48) before vetoing!
+                    val animalCorroborationFloor = if (yoloPersonScore >= 0.62f && neuralFaceConfidence >= 0.78f) 0.48f else 0.30f
+                    val corroboratedByImageNet = cropAnimalMass >= animalCorroborationFloor ||
+                        (yoloSawNoPerson && cropAnimalMass >= 0.16f)
                     val overwhelmingWithWeakHuman = conf >= 0.90f && maxStrongHumanOnlyConf < 0.65f && neuralFaceConfidence < 0.72f
                     if (!hasStrongHumanFaceSignal || corroboratedByImageNet || overwhelmingWithWeakHuman) {
                         if (conf > maxHardVeto) maxHardVeto = conf

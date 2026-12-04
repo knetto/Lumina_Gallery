@@ -170,7 +170,9 @@ object FaceClusteringEngine {
         val edgeAcuityScore: Float = 0f,
         val matchedPersonHeight: Float = 0f,
         val absEulerY: Float = 0f,
-        val aiSubjectSaliency: Float = -1f
+        val aiSubjectSaliency: Float = -1f,
+        val maskForegroundFraction: Float = -1f,
+        val relMaxDim: Float = 0f
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -1353,7 +1355,8 @@ object FaceClusteringEngine {
         imageHeightPx: Float = 0f,
         edgeAcuityScore: Float = 0f,
         minAxisEdgeAcuity: Float = 0f,
-        maxAxisEdgeAcuity: Float = 0f
+        maxAxisEdgeAcuity: Float = 0f,
+        isConfirmedForegroundSubject: Boolean = false
     ): Boolean {
         val minSidePx = min(faceWidthPx, faceHeightPx)
         val relWidth = if (imageWidthPx > 0f) faceWidthPx / imageWidthPx else 0f
@@ -1394,20 +1397,27 @@ object FaceClusteringEngine {
                 return true
             }
             // Directional motion-blur smear (e.g. horizontal walking blur wiping out |gx| while keeping |gy|
-            // sharp). Guard with strict minor-axis & sharpness ceilings so crisp frontal human portraits
-            // whose horizontal eye/brow/lip edges naturally exceed vertical edges (gx90 ~ 20..22 vs gy90 ~ 44,
-            // sharp ~ 15..30) are NEVER misclassified as motion blur!
+            // sharp). Guard with strict minor-axis & sharpness ceilings AND skip on AI-confirmed
+            // foreground standing humans (U2-Net-P + YOLO person + SCRFD) with crisp sharpness/edges so
+            // frontal portraits whose horizontal eye/brow/lip edges naturally exceed vertical edges are
+            // NEVER misclassified as motion blur even under phone HDR skin denoising!
             if (minAxisEdgeAcuity > 0f && maxAxisEdgeAcuity >= 18f) {
-                val axisRatio = minAxisEdgeAcuity / maxAxisEdgeAcuity
-                val moderateSmear = minAxisEdgeAcuity < 12.5f &&
-                    axisRatio < 0.56f &&
-                    sharpnessScore > 0f && sharpnessScore < 11.0f
-                val severeDirectionalSmear = maxAxisEdgeAcuity >= 22f && (
-                    (minAxisEdgeAcuity < 16.5f && axisRatio < 0.55f) ||
-                        (minAxisEdgeAcuity < 20.5f && axisRatio < 0.465f)
-                    )
-                if (moderateSmear || severeDirectionalSmear) {
-                    return true
+                val protectCrispForegroundSubject = isConfirmedForegroundSubject &&
+                    sharpnessScore >= 9.5f &&
+                    edgeAcuityScore >= 26f &&
+                    minAxisEdgeAcuity >= 12.5f
+                if (!protectCrispForegroundSubject) {
+                    val axisRatio = minAxisEdgeAcuity / maxAxisEdgeAcuity
+                    val moderateSmear = minAxisEdgeAcuity < 12.5f &&
+                        axisRatio < 0.56f &&
+                        sharpnessScore > 0f && sharpnessScore < 11.0f
+                    val severeDirectionalSmear = maxAxisEdgeAcuity >= 22f && (
+                        (minAxisEdgeAcuity < 16.5f && axisRatio < 0.55f) ||
+                            (minAxisEdgeAcuity < 20.5f && axisRatio < 0.465f)
+                        )
+                    if (moderateSmear || severeDirectionalSmear) {
+                        return true
+                    }
                 }
             }
         }
@@ -1469,35 +1479,72 @@ object FaceClusteringEngine {
         var maxForegroundEdgeAcuity = 0f
         var maxForegroundPersonHeight = 0f
         var maxPhotoSaliency = -1f
+        var maxMaskFgFraction = -1f
         for (f in faces) {
             if (f.aiSubjectSaliency > maxPhotoSaliency) maxPhotoSaliency = f.aiSubjectSaliency
+            if (f.maskForegroundFraction > maxMaskFgFraction) maxMaskFgFraction = f.maskForegroundFraction
             if (f.box.width >= maxRelWidth * 0.55f) {
                 if (f.sharpnessScore > maxForegroundSharpness) maxForegroundSharpness = f.sharpnessScore
                 if (f.edgeAcuityScore > maxForegroundEdgeAcuity) maxForegroundEdgeAcuity = f.edgeAcuityScore
                 if (f.matchedPersonHeight > maxForegroundPersonHeight) maxForegroundPersonHeight = f.matchedPersonHeight
             }
         }
+        val hasSalientNonFaceSubjectElsewhere = maxMaskFgFraction >= 0.04f && maxPhotoSaliency in 0f..0.30f
         val result = HashMap<Int, FaceSalienceTier>(faces.size * 2)
         for (f in faces) {
             val relW = f.box.width
             val relH = f.box.height
+            val relMaxDim = f.relMaxDim
             val nearOuterBorder = f.box.centerX < 0.08f || f.box.centerX > 0.92f ||
                 f.box.centerY < 0.08f || f.box.centerY > 0.92f
             val nearMotionEdge = f.box.centerX < 0.15f || f.box.centerX > 0.85f ||
                 f.box.left < 0.025f || f.box.right > 0.975f
             val aiConfirmedForegroundSubject = f.aiSubjectSaliency >= 0.68f
 
-            // 0. AI Foreground Subject Saliency (U2-Net-P): cleanly separates background convention/street
-            //    crowds (saliency ~0.00..0.22) from the photo's real posed foreground subjects (~0.85..1.00),
-            //    even when a background bystander happens to be in crisp focus! Still attaches cleanly
-            //    in Phase B2 if they strongly match an already-known person in the user's gallery.
-            val aiBackgroundCrowd = maxPhotoSaliency >= 0.62f &&
+            // 0A. AI Foreground Subject Saliency (U2-Net-P): cleanly separates background convention/street
+            //     crowds (saliency ~0.00..0.24) from the photo's real posed foreground subjects (~0.85..1.00),
+            //     even when a background bystander happens to be in crisp focus! Still attaches cleanly
+            //     in Phase B2 if they strongly match an already-known person in the user's gallery.
+            val aiBackgroundCrowd = maxPhotoSaliency >= 0.58f &&
                 f.aiSubjectSaliency in 0f..0.24f && (
-                    (relW < 0.095f && relW < maxRelWidth * 0.75f) ||
-                        (f.aiSubjectSaliency <= 0.10f && relW < 0.085f &&
+                    (relW < 0.095f && relW < maxRelWidth * 0.78f) ||
+                        (f.aiSubjectSaliency <= 0.12f && relW < 0.085f &&
                             (f.matchedPersonHeight <= 0f || maxForegroundPersonHeight <= 0f ||
                                 f.matchedPersonHeight < maxForegroundPersonHeight * 0.82f || nearMotionEdge))
                     )
+
+            // 0B. Non-face foreground subject (e.g. back-of-head portrait, pet, object, wide hall):
+            //     U2-Net-P detected a clear foreground subject ELSEWHERE in the photo while this face
+            //     sits in pure background (saliency <= 0.15) -> never spawn an Unnamed crowd tag!
+            val aiBackgroundWithNonFaceSubject = f.aiSubjectSaliency in 0f..0.15f &&
+                relW < 0.090f && (
+                    hasSalientNonFaceSubjectElsewhere ||
+                        relW < 0.064f ||
+                        f.absEulerY >= 28f ||
+                        nearMotionEdge
+                    )
+
+            // 0C. Microscopic distant crowd specks (< 4.2% width or < 4.0% height or < 3.5% maxDim)
+            //     in ANY scene (including 5+ person wide convention halls, stadiums, and streets):
+            //     only survive as PRIMARY if AI saliency explicitly confirms a crisp small posed group (<= 8 faces)!
+            val posedSmallGroupException = f.aiSubjectSaliency >= 0.65f && relW >= 0.036f && faces.size <= 8
+            val microscopicCrowdSpeck = (relW < 0.042f || relH < 0.040f || (relMaxDim > 0f && relMaxDim < 0.035f)) &&
+                !posedSmallGroupException
+
+            // 0D. Small low-saliency crowd bystander (< 5.4% width and AI saliency <= 0.22) or
+            //     wide dense crowd (6+ faces) with zero prominent foreground subject!
+            val smallLowSaliencyCrowd = f.aiSubjectSaliency in 0f..0.22f &&
+                (relW < 0.054f || (relMaxDim > 0f && relMaxDim < 0.044f))
+            val wideDenseCrowdNoSubject = faces.size >= 6 &&
+                maxRelWidth < 0.058f &&
+                (f.aiSubjectSaliency in 0f..0.55f || relW < 0.046f)
+
+            // 0E. Bottom/edge turned-away silhouette walking past the lens (e.g. dark side head at
+            //     bottom-left of a wide convention shot), while protecting salient edge friends in groups!
+            val edgeTurnedSilhouette = (f.box.centerY > 0.74f ||
+                (nearMotionEdge && (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency < 0.55f))) &&
+                f.absEulerY >= 42f &&
+                relW < 0.075f
 
             // 1. Dwarfed background bystander behind foreground subjects (strictly `< 0.064f` so
             //    mid-ground group members like a 6.5% dinner-table guest stay PRIMARY_SUBJECT!)
@@ -1565,7 +1612,14 @@ object FaceClusteringEngine {
             // A baby in someone's arms is naturally much smaller than the adult. The crop has
             // already passed the native resolution/blur gate before it reaches this stage.
             val smallChildInGroup = faces.size > 1 && f.ageBand.isYouth
-            result[f.index] = if ((!smallChildInGroup && (aiBackgroundCrowd || dwarfedByForeground)) ||
+            val aiOrCrowdPasserby = aiBackgroundCrowd ||
+                aiBackgroundWithNonFaceSubject ||
+                microscopicCrowdSpeck ||
+                smallLowSaliencyCrowd ||
+                wideDenseCrowdNoSubject ||
+                edgeTurnedSilhouette ||
+                dwarfedByForeground
+            result[f.index] = if ((!smallChildInGroup && aiOrCrowdPasserby) ||
                 bokehBlurredBackground ||
                 largeMotionBlurredPasserby ||
                 tinyStrayInNonGroup

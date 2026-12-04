@@ -2176,7 +2176,9 @@ class SmartRecognitionManager(
         val isBackgroundPasserby: Boolean = false,
         val confirmedFace: Boolean = false,
         val torsoDescriptor: FloatArray? = null,
-        val isDegradedNoDrift: Boolean = false
+        val isDegradedNoDrift: Boolean = false,
+        val aiSubjectSaliency: Float = -1f,
+        val relMaxDim: Float = 0f
     )
 
     private fun hasWholePhotoGroupCue(wholePhotoMlLabels: List<Pair<String, Float>>): Boolean =
@@ -2968,13 +2970,25 @@ class SmartRecognitionManager(
             dup.neuralConfidence == null -> kept.neuralConfidence
             else -> maxOf(kept.neuralConfidence, dup.neuralConfidence)
         }
-        return kept.copy(
+        val mergedScrfd = listOfNotNull(kept.scrfdConfidence, dup.scrfdConfidence).maxOrNull()
+        val mergedYuNet = listOfNotNull(kept.yuNetConfidence, dup.yuNetConfidence).maxOrNull()
+        // When a strong SCRFD detection overlaps an ML Kit detection, prefer SCRFD's fuller face box
+        // (includes forehead, avoiding tight eyebrow-to-chin clipping on blur/smear metrics) and its
+        // canonical 5-point landmarks trained directly for InsightFace ArcFace, while preserving ML Kit's
+        // eye-open/smile classifications and corroboration flag!
+        val preferDupScrfdGeometry = kept.scrfdConfidence == null &&
+            (dup.scrfdConfidence ?: 0f) >= 0.72f &&
+            dup.landmarkCompletenessCount >= 4 &&
+            kotlin.math.abs(kept.eulerZ - dup.eulerZ) <= 25f
+        val base = if (preferDupScrfdGeometry) dup else kept
+        return base.copy(
             leftEyeOpenProb = kept.leftEyeOpenProb ?: dup.leftEyeOpenProb,
             rightEyeOpenProb = kept.rightEyeOpenProb ?: dup.rightEyeOpenProb,
             smilingProb = kept.smilingProb ?: dup.smilingProb,
+            eulerX = if (kept.detectedByMlKit) kept.eulerX else base.eulerX,
             neuralConfidence = mergedNeural,
-            yuNetConfidence = listOfNotNull(kept.yuNetConfidence, dup.yuNetConfidence).maxOrNull(),
-            scrfdConfidence = listOfNotNull(kept.scrfdConfidence, dup.scrfdConfidence).maxOrNull(),
+            yuNetConfidence = mergedYuNet,
+            scrfdConfidence = mergedScrfd,
             meshConfirmed = kept.meshConfirmed || dup.meshConfirmed,
             detectedByMlKit = kept.detectedByMlKit || dup.detectedByMlKit
         )
@@ -3806,7 +3820,8 @@ class SmartRecognitionManager(
             // when it occupies less than the usual fraction of a panoramic image.
             val confirmedGroupCandidate = isGroupPhoto && cand.hasStrongNeuralDetector && cand.corroborated
             val allowNeuralProfileGeometry = (cand.scrfdConfidence ?: 0f) >= 0.60f &&
-                cand.width >= 52f && cand.height >= 52f
+                cand.width >= 52f && cand.height >= 52f &&
+                cand.width / imgW >= 0.062f
             val frontalValid = FaceClusteringEngine.isHumanFaceGeometryValid(
                 bboxLeft = cand.left,
                 bboxTop = cand.top,
@@ -3876,6 +3891,13 @@ class SmartRecognitionManager(
             .filter { it.entityKind == PersonClusterEntity.KIND_HUMAN }
             .mapTo(HashSet()) { it.memoryId }
 
+        // Compute U2-Net-P AI Subject Saliency once BEFORE Gate 2 on multi-face or small/medium-face
+        // photos (0 ms on big solo close-ups, pets, landscapes, documents!) so BOTH Gate 2 foreground
+        // protection (Beach sunset/cosplay portraits) AND post-Gate-3 crowd suppression share it!
+        val subjectSaliencyMap = if (gate1Passed.size >= 2 || gate1Passed.any { it.second.width / imgW < 0.11f }) {
+            subjectSaliencyEngine.computeSaliencyMap(bitmap)
+        } else null
+
         // Phase A: Gate 2 (AI Non-Human Verification) + Age Classification + Gate 3 (5-Point Embedding)
         val wholePhotoHasExtremeColorCast = hasExtremeColorCast(bitmap)
         val rawPrepared = ArrayList<PreparedPhotoFace>(gate1Passed.size)
@@ -3916,6 +3938,7 @@ class SmartRecognitionManager(
             val matchedPersonHeight = if (activeScene != null) {
                 SemanticSegmentationEngine.matchedPersonHeightForFace(detectedBox, activeScene.persons)
             } else 0f
+            val aiSubjectSaliency = subjectSaliencyMap?.scoreFace(detectedBox) ?: -1f
 
             try {
                 val isUserExplicitAnchor = positiveAnchor?.isUserAssigned == true
@@ -4025,7 +4048,8 @@ class SmartRecognitionManager(
                         isConfirmedHumanGroupScene = confirmedHumanGroupScene,
                         neuralFaceConfidence = effectiveNeuralConf,
                         cropAnimalMass = cropAnimal?.animalMass ?: 0f,
-                        yoloPersonScore = yoloPersonScore
+                        yoloPersonScore = yoloPersonScore,
+                        aiSubjectSaliency = aiSubjectSaliency
                     )
                 ) {
                     continue
@@ -4141,6 +4165,9 @@ class SmartRecognitionManager(
 
                 // Gate 2.5: Drop unreadable blurry, motion-blurred, out-of-focus bokeh, or washed-out low-res
                 // smudges measured directly on native un-upscaled pixels (unless explicitly user-assigned!).
+                val isConfirmedForegroundSubject = aiSubjectSaliency >= 0.65f &&
+                    yoloPersonScore >= 0.60f &&
+                    (cand.scrfdConfidence ?: 0f) >= 0.76f
                 if (!isUserExplicitAnchor && FaceClusteringEngine.isFaceTooBlurryOrLowRes(
                         faceWidthPx = cand.width,
                         faceHeightPx = cand.height,
@@ -4151,7 +4178,8 @@ class SmartRecognitionManager(
                         imageHeightPx = imgH,
                         edgeAcuityScore = visualQuality.edgeAcuity,
                         minAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
-                        maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity
+                        maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity,
+                        isConfirmedForegroundSubject = isConfirmedForegroundSubject
                     )
                 ) {
                     continue
@@ -4222,20 +4250,20 @@ class SmartRecognitionManager(
                     matchedPersonHeight = matchedPersonHeight,
                     absEulerY = kotlin.math.abs(cand.eulerY),
                     torsoDescriptor = torsoDescriptor,
-                    isDegradedNoDrift = isDegradedNoDrift
+                    isDegradedNoDrift = isDegradedNoDrift,
+                    aiSubjectSaliency = aiSubjectSaliency,
+                    relMaxDim = ((cand.width + cand.height) * 0.5f) / maxDimPx
                 )
             )
         }
 
         if (rawPrepared.isEmpty()) return emptyList()
 
-        // Classify foreground subjects vs background crowd strangers using U2-Net-P AI Subject
-        // Saliency (run only when 2+ faces or a small face is present) plus geometric & focus cues:
-        // background passersby may STILL attach cleanly to an ALREADY KNOWN person at high ArcFace
-        // similarity (0 centroid drift), but NEVER spawn random unknown stranger clusters!
-        val subjectSaliencyMap = if (rawPrepared.size >= 2 || rawPrepared.any { it.box.width < 0.085f }) {
-            subjectSaliencyEngine.computeSaliencyMap(bitmap)
-        } else null
+        // Classify foreground subjects vs background crowd strangers using the already-computed
+        // U2-Net-P AI Subject Saliency map + geometric & focus cues: background passersby STILL
+        // attach cleanly to an ALREADY KNOWN person at high ArcFace similarity (0 centroid drift),
+        // but NEVER spawn unknown stranger clusters or "Unnamed" viewer tags!
+        val maskFgCoverage = subjectSaliencyMap?.foregroundCoverage ?: -1f
         val salienceByFaceIdx = FaceClusteringEngine.classifyFaceSalience(
             rawPrepared.map { pf ->
                 FaceClusteringEngine.FaceSalienceInput(
@@ -4246,7 +4274,9 @@ class SmartRecognitionManager(
                     edgeAcuityScore = pf.edgeAcuityScore,
                     matchedPersonHeight = pf.matchedPersonHeight,
                     absEulerY = pf.absEulerY,
-                    aiSubjectSaliency = subjectSaliencyMap?.scoreFace(pf.box) ?: -1f
+                    aiSubjectSaliency = pf.aiSubjectSaliency,
+                    maskForegroundFraction = maskFgCoverage,
+                    relMaxDim = pf.relMaxDim
                 )
             }
         )
@@ -4590,8 +4620,13 @@ class SmartRecognitionManager(
 
         return prepared.mapNotNull { pf ->
             val pid = assignedPersonByFaceIdx[pf.faceIndex]
-            // A confirmed profile or passerby can be outlined before it has an identity.
-            if (pid == null && !pf.confirmedFace) return@mapNotNull null
+            // Background crowd passersby & 3/4 side profiles ONLY persist when they genuinely
+            // matched an ALREADY KNOWN person at high ArcFace similarity (`pid != null`).
+            // Unmatched background strangers are cleanly dropped so they never clutter the viewer
+            // with "Unnamed" pills or spawn stranger clusters (users can still tap/+ Add manually).
+            if (pid == null && (pf.isBackgroundPasserby || pf.isSideProfileOnly || !pf.confirmedFace)) {
+                return@mapNotNull null
+            }
             DetectedFaceEntity(
                 faceId = pf.faceId,
                 itemId = item.id,
@@ -5975,6 +6010,35 @@ class SmartRecognitionManager(
         recoverAutoPrunedV3TombstonesIfNeeded()
         val previousVersion = metaPrefs.getInt(KEY_INANIMATE_PRUNE_VERSION, 0)
         if (previousVersion >= CURRENT_INANIMATE_PRUNE_VERSION) return
+
+        val allActiveLight = smartDao.getAllActiveLightFacesSync()
+        // One-time v8 cleanup: remove stale unmatched background-passerby rows (`personId == null`)
+        // left behind by earlier builds so crowd/back-of-head photos immediately clear "Unnamed" tags.
+        val orphanUnassignedBgFaces = allActiveLight.filter {
+            it.personId == null &&
+                !it.faceId.contains("_manual_") &&
+                !it.faceId.contains("_tap_") &&
+                !isPetFaceId(it.faceId)
+        }
+        if (orphanUnassignedBgFaces.isNotEmpty()) {
+            val orphanCrops = ArrayList<String>(orphanUnassignedBgFaces.size)
+            database.withTransaction {
+                val touchedItems = HashSet<String>(orphanUnassignedBgFaces.size)
+                val toDelete = ArrayList<String>(orphanUnassignedBgFaces.size)
+                for (row in orphanUnassignedBgFaces) {
+                    val live = smartDao.getFaceById(row.faceId) ?: continue
+                    if (live.personId != null || live.isExcludedByUser) continue
+                    toDelete.add(live.faceId)
+                    touchedItems.add(live.itemId)
+                    live.cropPath?.let(orphanCrops::add)
+                }
+                toDelete.chunked(400).forEach { smartDao.deleteFacesByIds(it) }
+                touchedItems.chunked(400).forEach { smartDao.refreshHumanFaceCounts(it) }
+            }
+            orphanCrops.forEach(faceEngine::deleteCropFile)
+            clusterMutationEpoch.incrementAndGet()
+        }
+
         fun isUncurated(person: PersonClusterEntity): Boolean = !person.isPet && person.name.isBlank() &&
             !person.isFavorite && !person.isHidden && person.memoryId.isNullOrBlank()
         val uncuratedPersons = smartDao.getAllPersons().filter(::isUncurated)
@@ -5988,7 +6052,7 @@ class SmartRecognitionManager(
             .filter { it.isUserAssigned && !it.isExcluded }
             .groupBy { it.itemId }
 
-        val activeFaces = smartDao.getAllActiveLightFacesSync().filter {
+        val activeFaces = allActiveLight.filter {
             it.personId in candidatePersonById &&
                 !it.cropPath.isNullOrBlank() &&
                 !it.faceId.contains("_manual_") &&
@@ -8676,11 +8740,20 @@ class SmartRecognitionManager(
                     if (item.parentId in computeBlockedFolderIdsFromDb()) return@withTransaction false
                     val current = smartDao.getFacesForPhotos(listOf(item.id))
                     if (current.toSet() != existingFaces.toSet()) return@withTransaction false
-                    if ((dirtyClusterIds + oldAffectedPersonIds).any { smartDao.getPersonById(it) != originalPersons[it] }) {
-                        return@withTransaction false
+                    val concurrentClusterDrift = (dirtyClusterIds + oldAffectedPersonIds).any {
+                        smartDao.getPersonById(it) != originalPersons[it]
                     }
                     plan.replaceable.map { it.faceId }.chunked(400).forEach { smartDao.deleteFacesByIds(it) }
-                    if (clustersToWrite.isNotEmpty()) {
+                    if (concurrentClusterDrift) {
+                        // A background scan updated an existing cluster concurrently: still commit
+                        // this user-initiated Rescan cleanly by creating any brand-new clusters,
+                        // saving the fresh faces, and recalculating all touched existing clusters
+                        // directly from live Room rows so Rescan is never silently discarded!
+                        val newOnly = clustersToWrite.filter { smartDao.getPersonById(it.personId) == null }
+                        if (newOnly.isNotEmpty()) {
+                            smartDao.upsertPersons(newOnly)
+                        }
+                    } else if (clustersToWrite.isNotEmpty()) {
                         smartDao.upsertPersons(clustersToWrite)
                     }
                     if (freshFaces.isNotEmpty()) {
@@ -8699,8 +8772,13 @@ class SmartRecognitionManager(
                             )
                         )
                     )
-                    // Recalculate any previously touched clusters so removed background passersby disappear cleanly
-                    for (pid in oldAffectedPersonIds) {
+                    // Recalculate any previously or concurrently touched clusters directly from Room
+                    val toRecalc = if (concurrentClusterDrift) {
+                        (oldAffectedPersonIds + dirtyClusterIds).toSet()
+                    } else {
+                        oldAffectedPersonIds
+                    }
+                    for (pid in toRecalc) {
                         recalculateClusterAfterRemoval(pid)
                     }
                     true
@@ -10109,11 +10187,28 @@ class SmartRecognitionManager(
             if (f.exists()) decodeFileScaled(f, INTERACTIVE_RESCAN_MAX_DIM_PX)?.let { return it }
         }
         if (!networkMonitor.isOnline()) return null
-        val thumb = item.thumbnailLink?.takeIf { it.isNotBlank() } ?: return null
-        val hiResUrl = DriveConstants.resizeThumbnailLink(thumb, "s1600")
-        fetchDriveScanBitmap(hiResUrl, skipAuth = false, maxDimPx = INTERACTIVE_RESCAN_MAX_DIM_PX)?.let { return it }
-        if (DriveThumbnailFetcher.isGoogleUserContentUrl(hiResUrl)) {
-            fetchDriveScanBitmap(hiResUrl, skipAuth = true, maxDimPx = INTERACTIVE_RESCAN_MAX_DIM_PX)?.let { return it }
+        fun tryHiRes(link: String): Bitmap? {
+            val hiResUrl = DriveConstants.resizeThumbnailLink(link, "s1600")
+            fetchDriveScanBitmap(hiResUrl, skipAuth = false, maxDimPx = INTERACTIVE_RESCAN_MAX_DIM_PX)?.let { return it }
+            if (DriveThumbnailFetcher.isGoogleUserContentUrl(hiResUrl)) {
+                fetchDriveScanBitmap(hiResUrl, skipAuth = true, maxDimPx = INTERACTIVE_RESCAN_MAX_DIM_PX)?.let { return it }
+            }
+            return null
+        }
+        item.thumbnailLink?.takeIf { it.isNotBlank() }?.let { tryHiRes(it) }?.let { return it }
+        // Self-heal expired Drive thumbnailLink on interactive Rescan so Drive photos on cellular
+        // still get crisp =s1600 detail instead of silently falling back to a low-res =s768 thumbnail!
+        val refreshedLink = try {
+            driveApi.getFile(fileId = item.id, fields = "id,thumbnailLink")
+                .thumbnailLink?.takeIf { it.isNotBlank() }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+        if (!refreshedLink.isNullOrBlank() && refreshedLink != item.thumbnailLink) {
+            runCatching { driveItemDao.updateThumbnailLink(item.id, refreshedLink) }
+            tryHiRes(refreshedLink)?.let { return it }
         }
         return null
     }
@@ -10890,8 +10985,8 @@ class SmartRecognitionManager(
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 3
-        private const val CURRENT_INANIMATE_PRUNE_VERSION = 7
-        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 8
+        private const val CURRENT_INANIMATE_PRUNE_VERSION = 8
+        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 9
         private const val MAX_CONTOUR_DISK_FILES = 650
         private const val CONTOUR_DISK_TRIM_TARGET = 520
 

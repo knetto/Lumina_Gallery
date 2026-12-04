@@ -103,6 +103,19 @@ Switched `AppUpdateManager` to check **GitHub Releases** first (supporting up to
   - Flagship (`DINOv2-Small-INT8` + zero-centered coat): all diff-cat `med=0.299, p95=0.642, p99=0.743`; same-breed diff-cat `med=0.627, p95=0.774, p99=0.808` (safely calibrated to `0.80/0.77` cat thresholds).
 - **JVM Unit Test Suite:** **230 / 230 passing** (`UiSafetyAuditTest`, `AiRecognitionFiveThousandMegaAuditTest`, `AiRecognitionThousandScenarioStressTest`, plus 5 Round 6 regression tests).
 
+## Round 7 (`v1.3.0-ai`): Subject Saliency Torso-Bleed Fix, Zero-Clutter Background Crowd Suppression & Foreground Portrait Protection
+
+Audited real-world phone screenshots on `v1.2.0-ai` (beach sunset portrait, wide convention hall crowd, back-of-head portrait with background bystander) and verified fixes across **850+ real photos** (WIDER FACE portraits/groups & dense crowds, UCF Selfies, COCO validation, and user photos):
+- **Eliminated unmatched background `"Unnamed"` viewer clutter:** `SmartRecognitionManager` previously persisted unmatched `BACKGROUND_PASSERBY` and `isSideProfileOnly` detections (`personId == null`) into `detected_faces`; unmatched background/profile faces are now dropped while known-person background matches (`personId != null`) still link cleanly. One-time v8 cleanup removes stale `personId == null` rows automatically.
+- **Fixed U2-Net-P torso bleed-through & non-face foreground scenes:** `SubjectSaliencyScorer` no longer allows a foreground person standing below a tiny distant crowd face (`faceMean = 0.028`, `torsoMean = 0.838`) to inflate its saliency, and `classifyFaceSalience` now detects salient non-face subjects elsewhere in the frame (`maskForegroundFraction`), microscopic crowd specks (`< 4.2%`), low-saliency crowd faces, and turned-away bottom/edge silhouettes.
+- **Hardened foreground standing human recall (Beach Sunset Lady):** Moved U2-Net-P saliency ahead of Gate 2, preferred SCRFD's fuller box & canonical 5-point landmarks when merging with ML Kit, exempted human winter fur clothing (`"fur coat"`, `"fur clothing"`) and sunset/portrait art mislabels on YOLO+SCRFD+U2-Net-P foreground humans, protected confirmed foreground portraits from directional smear rejection under HDR skin denoising, self-healed expired Drive `=s1600` links on Rescan, and eliminated concurrent Rescan commit drops.
+- **850-photo real-world benchmark results (`v1.2` → `v1.3.1`):**
+  - **User real photos:** Beach couple **2/2 `PRIMARY`** across `576×768`, `768×1024`, `1200×1600`, and `1920×2560 σ=1.6`; Convention couple **2/2 `PRIMARY` / 0 BG leaked**; Wide Crowd Hall **0/5 leaked** (was 5 `"Unnamed"`); Pink-Wig Back-of-Head **0/1 leaked** (was 1 `"Unnamed"`).
+  - **WIDER Dense Crowds (120 photos, 905 tiny crowd specks):** Prominent foreground kept **22/22 (100.00%)**; tiny crowd speck suppression jumped **25.19% → 99.67%** (`902/905`).
+  - **WIDER Posed Portraits/Groups (180 photos):** Clear foreground kept **98.21%** (`165/168` at v1.3, `97.02%` at v1.3.1; shipped with `smallLowSaliencyCrowd` capped at `5.4%` to retain posed 5.5–6.3% group faces); tiny bystander suppression jumped **45.71% → 94.29%**.
+  - **COCO Random Validation (250 photos):** Clear foreground kept **29/29 (100.00%)**; tiny/background leakage dropped **13.19% → 2.20%** (`2/91`).
+  - **UCF Selfies (300 photos):** Kept **213/217 (98.16%)**.
+
 ## Reproducing the runs
 
 Install NumPy, Pillow, ONNX Runtime and ai-edge-litert in a Python environment. Put the WIDER validation archive and bounding-box split in `build/WIDER_val.zip` and `build/wider_face_split.zip`. Put the COCO 2017 validation images and train/validation instance annotations in `build/coco-val.zip` and `build/coco-instances.zip`. The face-outline script reads the FASSEG source archive from `build/fasseg.zip`. The optional selfie runs use `build/ucf-selfies.tar.gz` and `build/selfiebench.zip`.

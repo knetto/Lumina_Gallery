@@ -5536,4 +5536,124 @@ class SmartRecognitionTest {
         // Draft releases must be ignored
         assertNull(AppUpdateManager.parseLatestReleaseJson(releaseJson.replace("\"draft\": false", "\"draft\": true")))
     }
+
+    @Test
+    fun subjectSaliencyScorer_preventsTorsoBleedThroughOntoTinyBackgroundFace() {
+        val w = 100
+        val h = 100
+        val mask = FloatArray(w * h)
+        // Salient foreground silhouette sits in the lower-left (y in 70..99, x in 10..40)
+        for (y in 70 until h) {
+            for (x in 10..40) {
+                mask[y * w + x] = 1.0f
+            }
+        }
+        // Tiny distant background crowd face peeks right above that foreground head (y in 56..62, x in 22..25)
+        val tinyBgFaceAboveFg = PersonMemoryEngine.FaceBox(0.22f, 0.56f, 0.25f, 0.62f)
+        val bgScore = SubjectSaliencyScorer.scoreFaceSubjectSaliency(mask, w, h, tinyBgFaceAboveFg)
+        assertTrue("Tiny background face above a foreground person must stay low saliency (was $bgScore)", bgScore <= 0.14f)
+
+        // Real foreground face sitting ON the salient mask still scores high
+        val fgFace = PersonMemoryEngine.FaceBox(0.18f, 0.72f, 0.30f, 0.86f)
+        val fgScore = SubjectSaliencyScorer.scoreFaceSubjectSaliency(mask, w, h, fgFace)
+        assertTrue("Real foreground face must stay high saliency (was $fgScore)", fgScore >= 0.90f)
+        assertTrue(SubjectSaliencyScorer.foregroundCoverageFraction(mask) >= 0.08f)
+    }
+
+    @Test
+    fun classifyFaceSalience_suppressesWideCrowdHallSpecksAndBackOfHeadBystander() {
+        // 1. Wide convention crowd hall (4 tiny distant crowd specks + 1 bottom-left turned silhouette) -> ALL 5 BG!
+        val crowdSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0, box = PersonMemoryEngine.FaceBox(0.22f, 0.78f, 0.263f, 0.855f),
+                    sharpnessScore = 13.6f, edgeAcuityScore = 30.2f, absEulerY = 56.5f,
+                    aiSubjectSaliency = 0.80f, maskForegroundFraction = 0.05f, relMaxDim = 0.055f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1, box = PersonMemoryEngine.FaceBox(0.22f, 0.56f, 0.248f, 0.608f),
+                    sharpnessScore = 15.0f, edgeAcuityScore = 31.0f, absEulerY = 8f,
+                    aiSubjectSaliency = 0.14f, maskForegroundFraction = 0.05f, relMaxDim = 0.036f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 2, box = PersonMemoryEngine.FaceBox(0.49f, 0.56f, 0.515f, 0.602f),
+                    sharpnessScore = 15.5f, edgeAcuityScore = 32.0f, absEulerY = 12f,
+                    aiSubjectSaliency = 0.005f, maskForegroundFraction = 0.05f, relMaxDim = 0.032f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 3, box = PersonMemoryEngine.FaceBox(0.725f, 0.625f, 0.755f, 0.673f),
+                    sharpnessScore = 15.0f, edgeAcuityScore = 30.0f, absEulerY = 15f,
+                    aiSubjectSaliency = 0.02f, maskForegroundFraction = 0.05f, relMaxDim = 0.038f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 4, box = PersonMemoryEngine.FaceBox(0.935f, 0.57f, 0.967f, 0.622f),
+                    sharpnessScore = 16.0f, edgeAcuityScore = 32.0f, absEulerY = 25f,
+                    aiSubjectSaliency = 0.001f, maskForegroundFraction = 0.05f, relMaxDim = 0.040f
+                )
+            )
+        )
+        for (i in 0..4) {
+            assertEquals("Wide crowd speck #$i must be BACKGROUND_PASSERBY", FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, crowdSalience[i])
+        }
+
+        // 2. Back-of-head portrait where the real foreground subject faces away (maskForegroundFraction=0.26)
+        //    and only 1 distant background girl is visible on the far left (aiSubjectSaliency=0.001) -> BG!
+        val backOfHeadSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0, box = PersonMemoryEngine.FaceBox(0.075f, 0.37f, 0.130f, 0.44f),
+                    sharpnessScore = 16.0f, edgeAcuityScore = 34.0f, absEulerY = 28f,
+                    aiSubjectSaliency = 0.001f, maskForegroundFraction = 0.266f, relMaxDim = 0.060f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, backOfHeadSalience[0])
+    }
+
+    @Test
+    fun beachLeftLady_survivesFurCoatAnimalMassAndPhoneDenoisedDirectionalSmear() {
+        // 1. Standing foreground human (YOLO=0.88, SCRFD=0.86, U2-Net-P=0.998) wearing winter coat
+        //    next to a fur-trimmed hood at orange sunset must survive ImageNet "fur coat" & noisy ML Kit labels!
+        assertFalse(
+            "Winter fur coat + curly hair on YOLO+SCRFD+U2NetP foreground human must NOT be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Fur" to 0.62f, "Fur clothing" to 0.58f, "Painting" to 0.64f, "Hair" to 0.72f),
+                cropImageNetLabels = listOf("fur coat" to 0.38f, "wig" to 0.18f, "bearskin" to 0.24f),
+                wholePhotoMlKitLabels = listOf("Beach" to 0.85f, "Sunset" to 0.82f, "Sky" to 0.90f),
+                isConfirmedHumanGroupScene = true,
+                neuralFaceConfidence = 0.86f,
+                cropAnimalMass = 0.35f,
+                yoloPersonScore = 0.88f,
+                aiSubjectSaliency = 0.998f
+            )
+        )
+        // 2. Same foreground human under phone low-light HDR denoising (ratio 0.41, minAxis 16.0, sharp 11.0, edge 39.0)
+        assertFalse(
+            "AI-confirmed foreground portrait under sunset HDR skin denoise must NOT be killed as motion smear",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 138f,
+                faceHeightPx = 175f,
+                imageWidthPx = 1920f,
+                sharpnessScore = 11.0f,
+                contrastScore = 28.0f,
+                isGroupPhoto = true,
+                imageHeightPx = 2560f,
+                edgeAcuityScore = 39.0f,
+                minAxisEdgeAcuity = 16.0f,
+                maxAxisEdgeAcuity = 39.0f,
+                isConfirmedForegroundSubject = true
+            )
+        )
+        // 3. Shelf doll figurine with ZERO YOLO person MUST still be strictly blocked!
+        assertTrue(
+            "Shelf doll with no YOLO person must still be vetoed",
+            SmartObjectVocabulary.isNonHumanFaceCrop(
+                cropMlKitLabels = listOf("Doll" to 0.78f, "Toy" to 0.74f),
+                cropImageNetLabels = emptyList(),
+                neuralFaceConfidence = 0.82f,
+                yoloPersonScore = 0.0f,
+                aiSubjectSaliency = 0.92f
+            )
+        )
+    }
 }
