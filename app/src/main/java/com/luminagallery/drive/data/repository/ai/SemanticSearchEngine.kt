@@ -218,6 +218,24 @@ internal object SemanticEmbeddingCodec {
         return (dot / sqrt(blobNormSq)).coerceIn(-1f, 1f)
     }
 
+    /** Zero-allocation cosine similarity between two 512-byte int8 MobileCLIP photo embeddings. */
+    fun cosineSimilarityInt8(blobA: ByteArray, blobB: ByteArray): Float {
+        if (blobA.size != EMBEDDING_DIM || blobB.size != EMBEDDING_DIM) return -1f
+        var dot = 0f
+        var normSqA = 0f
+        var normSqB = 0f
+        for (i in 0 until EMBEDDING_DIM) {
+            val a = blobA[i].toFloat()
+            val b = blobB[i].toFloat()
+            dot += a * b
+            normSqA += a * a
+            normSqB += b * b
+        }
+        val denom = sqrt(normSqA * normSqB)
+        if (!denom.isFinite() || denom < 1e-3f) return -1f
+        return (dot / denom).coerceIn(-1f, 1f)
+    }
+
     /**
      * Calibrated MobileCLIP-S0 cosine threshold:
      *  - Descriptive multi-word queries ("red jacket on beach at sunset") accept down to `0.195f`.
@@ -276,6 +294,89 @@ internal object SemanticEmbeddingCodec {
      */
     fun isBackOfHeadHairScore(realFaceScore: Float, hairScore: Float): Boolean =
         hairScore >= 0.220f && (hairScore - realFaceScore) >= 0.028f
+
+    data class NamedSearchTarget(
+        val personId: String,
+        val name: String
+    )
+
+    data class ParsedSmartSearchQuery(
+        val matchedPersonIds: List<String>,
+        val yearFilter: Int?,
+        val remainingSceneQuery: String
+    )
+
+    private val EDGE_CONNECTOR_WORDS = setOf(
+        "with", "and", "&", "at", "on", "in", "of", "by", "the", "a", "an",
+        "met", "en", "op", "bij", "van", "de", "het", "een"
+    )
+    private val YEAR_TOKEN_REGEX = Regex("""\b(199\d|20\d{2})\b""")
+
+    /**
+     * Parses natural-language mixed queries like `"Alex on the beach"`, `"Mom with cat"`, or
+     * `"Lisa beach 2024"` into structured `(matchedPersonIds, yearFilter, remainingSceneQuery)` so
+     * Search scopes strictly to those named People/Pets FIRST, then ranks their photos semantically
+     * with MobileCLIP using the clean scene phrase!
+     */
+    fun parsePersonAndSceneQuery(
+        rawQuery: String,
+        knownPeople: List<NamedSearchTarget>
+    ): ParsedSmartSearchQuery {
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) return ParsedSmartSearchQuery(emptyList(), null, "")
+
+        val namedTargets = knownPeople
+            .asSequence()
+            .map { it.personId to it.name.trim() }
+            .filter { (_, name) -> name.length >= 2 }
+            .sortedByDescending { (_, name) -> name.length }
+            .toList()
+
+        var working = trimmed
+        val matchedIds = ArrayList<String>(3)
+        for ((personId, name) in namedTargets) {
+            if (personId in matchedIds) continue
+            val escaped = Regex.escape(name)
+            val pattern = Regex("""(?i)(?<![\p{L}\p{N}])$escaped(?![\p{L}\p{N}])""")
+            if (pattern.containsMatchIn(working)) {
+                matchedIds.add(personId)
+                working = pattern.replaceFirst(working, " ").trim()
+            }
+        }
+
+        // Extract explicit 4-digit year ONLY when combined with a person or scene query
+        var yearFilter: Int? = null
+        val yearMatch = YEAR_TOKEN_REGEX.find(working)
+        if (yearMatch != null) {
+            val withoutYear = working.removeRange(yearMatch.range).trim()
+            if (matchedIds.isNotEmpty() || withoutYear.isNotEmpty()) {
+                yearFilter = yearMatch.groupValues[1].toIntOrNull()
+                working = withoutYear
+            }
+        }
+
+        if (matchedIds.isEmpty() && yearFilter == null) {
+            return ParsedSmartSearchQuery(emptyList(), null, trimmed)
+        }
+
+        // Trim leading/trailing connector words ("at", "with", "on", "in", "and", "met", "op")
+        val tokens = working
+            .split(Regex("""[\s,]+"""))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toMutableList()
+        while (tokens.isNotEmpty() && tokens.first().lowercase(Locale.US) in EDGE_CONNECTOR_WORDS) {
+            tokens.removeAt(0)
+        }
+        while (tokens.isNotEmpty() && tokens.last().lowercase(Locale.US) in EDGE_CONNECTOR_WORDS) {
+            tokens.removeAt(tokens.lastIndex)
+        }
+        return ParsedSmartSearchQuery(
+            matchedPersonIds = matchedIds,
+            yearFilter = yearFilter,
+            remainingSceneQuery = tokens.joinToString(" ")
+        )
+    }
 
     /** Lightweight bilingual Dutch -> English enrichment for common gallery search words. */
     fun prepareSemanticQueryText(rawQuery: String): String {

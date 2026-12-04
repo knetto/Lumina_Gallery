@@ -6377,4 +6377,113 @@ class SmartRecognitionTest {
         assertTrue("Report must stay strictly bounded <= 12,000 chars, got ${report.length}", report.length <= 12_000)
         assertTrue(report.endsWith("...[truncated]"))
     }
+
+    @Test
+    fun v190_glintR100Fiqa_petDualCropFusion_personSceneSearchAndVisualBursts() {
+        // 1. GlintR100-calibrated FIQA & QMagFace quality-weighted prototype pooling
+        assertTrue(
+            "GlintR100 non-face norm 14.8 with mid SCRFD must be rejected",
+            FaceClusteringEngine.isArcFaceR50NormUnrecognizable(14.8f, 0.80f, isFlagshipR100 = true)
+        )
+        assertTrue(
+            "GlintR100 weak norm 15.6 with weak SCRFD 0.68 must be rejected",
+            FaceClusteringEngine.isArcFaceR50NormUnrecognizable(15.6f, 0.68f, isFlagshipR100 = true)
+        )
+        assertFalse(
+            "Real dark/blurred GlintR100 face (min=16.41) must NEVER be dropped",
+            FaceClusteringEngine.isArcFaceR50NormUnrecognizable(16.45f, 0.65f, isFlagshipR100 = true)
+        )
+        val crispWeight = FaceClusteringEngine.computeCentroidUpdateWeight(
+            faceQuality = 0.78f,
+            existingSampleCount = 12,
+            rawFeatureNorm = 24.5f,
+            isFlagshipR50OrR100 = true
+        )
+        val weakWeight = FaceClusteringEngine.computeCentroidUpdateWeight(
+            faceQuality = 0.50f,
+            existingSampleCount = 12,
+            rawFeatureNorm = 17.0f,
+            isFlagshipR50OrR100 = true
+        )
+        val driftBlockedWeight = FaceClusteringEngine.computeCentroidUpdateWeight(
+            faceQuality = 0.50f,
+            existingSampleCount = 12,
+            rawFeatureNorm = 16.0f,
+            isFlagshipR50OrR100 = true
+        )
+        assertEquals(1.0f, crispWeight, 1e-4f)
+        assertTrue("Weak-norm face must carry substantially reduced prototype weight ($weakWeight)", weakWeight in 0.15f..0.40f)
+        assertEquals("Very low-norm face on established cluster must not drift prototypes", 0f, driftBlockedWeight, 1e-4f)
+
+        // 2. Pet Dual-Crop DINOv2 Fusion (0.75 body + 0.25 head -> 384-dim unit vector)
+        val rng = java.util.Random(1900L)
+        val body = FaceClusteringEngine.l2Normalize(FloatArray(384) { rng.nextGaussian().toFloat() })
+        val head = FaceClusteringEngine.l2Normalize(FloatArray(384) { rng.nextGaussian().toFloat() })
+        val fused = PetVisualEmbeddingEngine.fuseDualCropPetVectors(body, head, headWeight = 0.25f)
+        assertEquals(384, fused.size)
+        val simToBody = FaceClusteringEngine.cosineSimilarity(fused, body)
+        val simToHead = FaceClusteringEngine.cosineSimilarity(fused, head)
+        assertTrue("Fused pet vector must stay strongly aligned with body ($simToBody) while lifting head match ($simToHead)",
+            simToBody > 0.90f && simToHead > FaceClusteringEngine.cosineSimilarity(body, head) + 0.20f)
+
+        // 3. Natural-language Person + Scene + Year Smart Search parser
+        val people = listOf(
+            SemanticEmbeddingCodec.NamedSearchTarget("p_mary", "Mary"),
+            SemanticEmbeddingCodec.NamedSearchTarget("p_mj", "Mary Jane"),
+            SemanticEmbeddingCodec.NamedSearchTarget("p_alex", "Alex"),
+            SemanticEmbeddingCodec.NamedSearchTarget("p_lisa", "Lisa")
+        )
+        val q1 = SemanticEmbeddingCodec.parsePersonAndSceneQuery("Alex on the beach", people)
+        assertEquals(listOf("p_alex"), q1.matchedPersonIds)
+        assertNull(q1.yearFilter)
+        assertEquals("beach", q1.remainingSceneQuery)
+
+        val q2 = SemanticEmbeddingCodec.parsePersonAndSceneQuery("Mary Jane with cat 2024", people)
+        assertEquals(listOf("p_mj"), q2.matchedPersonIds)
+        assertEquals(2024, q2.yearFilter)
+        assertEquals("cat", q2.remainingSceneQuery)
+
+        val q3 = SemanticEmbeddingCodec.parsePersonAndSceneQuery("Alex & Lisa", people)
+        assertEquals(listOf("p_alex", "p_lisa"), q3.matchedPersonIds)
+        assertEquals("", q3.remainingSceneQuery)
+
+        val q4 = SemanticEmbeddingCodec.parsePersonAndSceneQuery("red jacket at sunset", people)
+        assertTrue(q4.matchedPersonIds.isEmpty())
+        assertNull(q4.yearFilter)
+        assertEquals("red jacket at sunset", q4.remainingSceneQuery)
+
+        val q5 = SemanticEmbeddingCodec.parsePersonAndSceneQuery("2024", people)
+        assertTrue(q5.matchedPersonIds.isEmpty())
+        assertNull("Standalone year stays handled by existing date/token search", q5.yearFilter)
+
+        // 4. MobileCLIP int8 visual burst & near-duplicate retake classification
+        val baseVec = FaceClusteringEngine.l2Normalize(FloatArray(512) { rng.nextGaussian().toFloat() })
+        val nearDupVec = FaceClusteringEngine.l2Normalize(FloatArray(512) { baseVec[it] * 0.94f + rng.nextGaussian().toFloat() * 0.015f })
+        val diffSceneVec = FaceClusteringEngine.l2Normalize(FloatArray(512) { rng.nextGaussian().toFloat() })
+        val baseBlob = SemanticEmbeddingCodec.encodeInt8(baseVec)
+        val nearDupBlob = SemanticEmbeddingCodec.encodeInt8(nearDupVec)
+        val diffBlob = SemanticEmbeddingCodec.encodeInt8(diffSceneVec)
+
+        assertTrue(SemanticEmbeddingCodec.cosineSimilarityInt8(baseBlob, nearDupBlob) >= 0.90f)
+        assertTrue(SemanticEmbeddingCodec.cosineSimilarityInt8(baseBlob, diffBlob) < 0.30f)
+
+        assertEquals(
+            com.luminagallery.drive.data.local.LocalMediaRepository.Companion.VisualBurstMatchKind.RAPID_BURST,
+            com.luminagallery.drive.data.local.LocalMediaRepository.classifyVisualBurstMatch(1_800L, true, baseBlob, nearDupBlob)
+        )
+        assertEquals(
+            "Rapid 2s shots of totally different scenes must NOT be falsely grouped as a burst",
+            com.luminagallery.drive.data.local.LocalMediaRepository.Companion.VisualBurstMatchKind.NONE,
+            com.luminagallery.drive.data.local.LocalMediaRepository.classifyVisualBurstMatch(1_800L, true, baseBlob, diffBlob)
+        )
+        assertEquals(
+            "Retaken near-identical selfie 18s later must be grouped as VISUAL_RETAKE",
+            com.luminagallery.drive.data.local.LocalMediaRepository.Companion.VisualBurstMatchKind.VISUAL_RETAKE,
+            com.luminagallery.drive.data.local.LocalMediaRepository.classifyVisualBurstMatch(18_000L, true, baseBlob, nearDupBlob)
+        )
+        assertEquals(
+            com.luminagallery.drive.data.local.LocalMediaRepository.Companion.VisualBurstMatchKind.NONE,
+            com.luminagallery.drive.data.local.LocalMediaRepository.classifyVisualBurstMatch(18_000L, true, baseBlob, diffBlob)
+        )
+    }
 }

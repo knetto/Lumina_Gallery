@@ -796,6 +796,27 @@ fun PersonDetailScreen(
                                                     )
                                                 }
                                             }
+                                            if (uiState.cameosCount > 0) {
+                                                item(key = "flt_cameos") {
+                                                    FilterChip(
+                                                        selected = uiState.activeFilter == PersonPhotoFilter.CAMEOS,
+                                                        onClick = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            viewModel.setActiveFilter(
+                                                                if (uiState.activeFilter == PersonPhotoFilter.CAMEOS) PersonPhotoFilter.ALL else PersonPhotoFilter.CAMEOS
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.PersonSearch,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                        },
+                                                        label = { Text("Cameos (${uiState.cameosCount})") }
+                                                    )
+                                                }
+                                            }
                                             lazyRowItems(
                                                 items = uiState.availableYears,
                                                 key = { "yr_$it" }

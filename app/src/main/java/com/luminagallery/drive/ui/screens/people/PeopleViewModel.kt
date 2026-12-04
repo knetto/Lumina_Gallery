@@ -758,7 +758,8 @@ enum class PersonPhotoFilter(val label: String) {
     ALL("All"),
     SOLO("Solo"),
     FAVORITES("Favorites"),
-    VIDEOS("Videos")
+    VIDEOS("Videos"),
+    CAMEOS("Cameos")
 }
 
 enum class PersonPhotoSort(val label: String) {
@@ -818,6 +819,7 @@ data class PersonDetailUiState(
     val soloCount: Int = 0,
     val favoritesCount: Int = 0,
     val videosCount: Int = 0,
+    val cameosCount: Int = 0,
     val highlightStory: GalleryStory? = null,
     val gridColumns: Int = 4,
     val isUnmeteredWifi: Boolean = true,
@@ -1038,6 +1040,15 @@ class PersonDetailViewModel(
             val count = sameKindPersonsByItem[p.id]?.size ?: 1
             if (count <= 1) soloPhotoIds.add(p.id)
         }
+        // Photos where this person appears ONLY as a background cameo (`_bg_` live match or `_bgc_` promoted memory)
+        val foregroundFaceItemIds = HashSet<String>()
+        val cameoCandidateItemIds = HashSet<String>()
+        for (f in faces) {
+            if (f.itemId !in mediaById) continue
+            val isCameo = f.faceId.contains("_bgc_") || f.faceId.contains("_bg_")
+            if (isCameo) cameoCandidateItemIds.add(f.itemId) else foregroundFaceItemIds.add(f.itemId)
+        }
+        val cameoPhotoIds = cameoCandidateItemIds.filterNotTo(HashSet()) { it in foregroundFaceItemIds }
 
         val cal = Calendar.getInstance()
         val yearSet = HashSet<Int>()
@@ -1057,6 +1068,7 @@ class PersonDetailViewModel(
             bestQualityByItem = bestQualityByItem,
             faceCropByItemId = faceCropByItem,
             soloPhotoIds = soloPhotoIds,
+            cameoPhotoIds = cameoPhotoIds,
             peopleNamesByItem = peopleNamesByItem,
             availableYears = availableYears,
             otherPersons = others,
@@ -1103,6 +1115,7 @@ class PersonDetailViewModel(
         val soloCount = base.count { it.id in content.soloPhotoIds }
         val favoritesCount = base.count { it.id in favIds }
         val videosCount = base.count { it.isVideo }
+        val cameosCount = base.count { it.id in content.cameoPhotoIds }
         val effectiveYear = params.selectedYear?.takeIf { it in content.availableYears }
 
         val cal = Calendar.getInstance()
@@ -1118,6 +1131,7 @@ class PersonDetailViewModel(
                 PersonPhotoFilter.SOLO -> item.id in content.soloPhotoIds
                 PersonPhotoFilter.FAVORITES -> item.id in favIds
                 PersonPhotoFilter.VIDEOS -> item.isVideo
+                PersonPhotoFilter.CAMEOS -> item.id in content.cameoPhotoIds
             }
             if (!passFilter) return@filter false
             if (effectiveYear != null && yearOf(item) != effectiveYear) return@filter false
@@ -1194,6 +1208,7 @@ class PersonDetailViewModel(
             soloCount = soloCount,
             favoritesCount = favoritesCount,
             videosCount = videosCount,
+            cameosCount = cameosCount,
             isSemanticSearchReady = hasSemanticEmbeddings,
             highlightStory = highlightStory
         )
@@ -1370,6 +1385,7 @@ class PersonDetailViewModel(
             soloCount = resolved.soloCount,
             favoritesCount = resolved.favoritesCount,
             videosCount = resolved.videosCount,
+            cameosCount = resolved.cameosCount,
             highlightStory = resolved.highlightStory,
             gridColumns = prefs.gridColumns,
             isUnmeteredWifi = net.isUnmeteredWifi || !prefs.wifiOnlyHighRes,
@@ -1955,6 +1971,7 @@ class PersonDetailViewModel(
         val bestQualityByItem: Map<String, Float>,
         val faceCropByItemId: Map<String, String>,
         val soloPhotoIds: Set<String>,
+        val cameoPhotoIds: Set<String>,
         val peopleNamesByItem: Map<String, List<String>>,
         val availableYears: List<Int>,
         val otherPersons: List<PersonSummary>,
@@ -1987,6 +2004,7 @@ class PersonDetailViewModel(
         val soloCount: Int,
         val favoritesCount: Int,
         val videosCount: Int,
+        val cameosCount: Int,
         val isSemanticSearchReady: Boolean,
         val highlightStory: GalleryStory?
     )

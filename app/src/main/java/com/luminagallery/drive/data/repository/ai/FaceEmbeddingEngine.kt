@@ -60,7 +60,8 @@ class FaceEmbeddingEngine(private val context: Context) {
     data class EmbeddingWithNorm(
         val embedding: FloatArray,
         val rawFeatureNorm: Float,
-        val isFlagshipR50: Boolean
+        val isFlagshipR50: Boolean,
+        val isFlagshipR100: Boolean = false
     )
 
     private fun hasAsset(assetName: String): Boolean = runCatching {
@@ -558,7 +559,8 @@ class FaceEmbeddingEngine(private val context: Context) {
         return EmbeddingWithNorm(
             embedding = merged,
             rawFeatureNorm = avgNorm,
-            isFlagshipR50 = isFlagshipR50Active
+            isFlagshipR50 = isFlagshipR50Active,
+            isFlagshipR100 = isFlagshipR100Active
         )
     }
 

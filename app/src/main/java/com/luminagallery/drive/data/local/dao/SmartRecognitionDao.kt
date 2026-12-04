@@ -76,6 +76,11 @@ data class FaceReconcileRow(
     val cropPath: String?
 )
 
+data class SemanticEmbeddingRow(
+    val itemId: String,
+    val semanticEmbeddingBlob: ByteArray
+)
+
 @Dao
 interface SmartRecognitionDao {
 
@@ -231,6 +236,9 @@ interface SmartRecognitionDao {
 
     @Query("SELECT COUNT(*) FROM photo_smart_index WHERE length(semanticEmbeddingBlob) = 512")
     suspend fun countSemanticIndexed(): Int
+
+    @Query("SELECT itemId, semanticEmbeddingBlob FROM photo_smart_index WHERE itemId IN (:itemIds) AND length(semanticEmbeddingBlob) = 512")
+    suspend fun getSemanticEmbeddingsForItems(itemIds: List<String>): List<SemanticEmbeddingRow>
 
     @Query("SELECT * FROM photo_smart_index WHERE itemId = :itemId LIMIT 1")
     fun observeSmartIndexForPhoto(itemId: String): Flow<PhotoSmartIndexEntity?>

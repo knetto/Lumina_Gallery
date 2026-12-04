@@ -192,10 +192,32 @@ class CleanOutViewModel(
                     faceQualitiesByItemId.getOrPut(row.itemId) { ArrayList(2) }.add(row.qualityScore)
                 }
             }
+            // Load 512-byte MobileCLIP visual embeddings ONLY for photos with a neighbor within 30s
+            // (fast O(N) scan — zero full-table Room BLOB load on 38k+ libraries!)
+            val burstCandidateIds = LinkedHashSet<String>()
+            val sortedLocalPhotos = allLocal
+                .filter { it.isLocal && !it.isVideo && it.id !in ignoredIds && it.createdTimeEpochMs > 0L }
+                .sortedByDescending { it.createdTimeEpochMs }
+            for (i in 0 until sortedLocalPhotos.size - 1) {
+                val a = sortedLocalPhotos[i]
+                val b = sortedLocalPhotos[i + 1]
+                if (kotlin.math.abs(a.createdTimeEpochMs - b.createdTimeEpochMs) <= LocalMediaRepository.VISUAL_BURST_MAX_WINDOW_MS &&
+                    a.width == b.width && a.height == b.height
+                ) {
+                    burstCandidateIds.add(a.id)
+                    burstCandidateIds.add(b.id)
+                }
+            }
+            val semanticEmbeddingsByItemId = if (burstCandidateIds.isNotEmpty() && smartRecognitionManager != null) {
+                smartRecognitionManager.getSemanticEmbeddingsForItems(burstCandidateIds)
+            } else {
+                emptyMap()
+            }
             val groups = localMediaRepository.scanCleanOutSuggestions(
                 items = allLocal,
                 ignoredIds = ignoredIds,
-                faceQualitiesByItemId = faceQualitiesByItemId
+                faceQualitiesByItemId = faceQualitiesByItemId,
+                semanticEmbeddingsByItemId = semanticEmbeddingsByItemId
             )
             val cacheBytes = coilCacheManager.refreshDiskUsage()
             _uiState.update {

@@ -379,44 +379,89 @@ class SearchViewModel(
         val filtered = if (tokens.isEmpty()) {
             structuralCandidates
         } else {
-            val exactMatches = structuralCandidates.filter { item ->
-                val loc = enrich.locationsByItem[item.id]
-                val ann = enrich.annotationsByItem[item.id]
-                val ocr = enrich.ocrByItem[item.id]
-                val smart = enrich.smartIndexByItem[item.id]
-                val peopleNames = personNamesByPhoto[item.id]
-                val localCameraSummary = localCameraMetaCache[item.id]
-                tokens.all { token ->
-                    matchesToken(item, loc, ann, ocr, smart, peopleNames, localCameraSummary, token)
-                }
-            }
             val rawQuery = params.query.trim()
-            if (hasSemanticEmbeddings && rawQuery.length >= 3) {
-                val queryVec = smartRecognitionManager.encodeSemanticQuery(rawQuery)
-                if (queryVec != null) {
-                    val blobsById = HashMap<String, ByteArray>(structuralCandidates.size)
-                    for (item in structuralCandidates) {
-                        val blob = enrich.smartIndexByItem[item.id]?.semanticEmbeddingBlob
-                        if (blob != null && blob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
-                            blobsById[item.id] = blob
-                        }
+            val namedTargets = visiblePeople.mapNotNull { p ->
+                val cleanName = p.name.trim()
+                if (cleanName.length >= 2) SemanticEmbeddingCodec.NamedSearchTarget(p.personId, cleanName) else null
+            }
+            val parsed = SemanticEmbeddingCodec.parsePersonAndSceneQuery(rawQuery, namedTargets)
+            val hasParsedScope = parsed.matchedPersonIds.isNotEmpty() || parsed.yearFilter != null
+
+            val scopedCandidates = if (hasParsedScope) {
+                val parsedPersonPhotoIds: Set<String>? = if (parsed.matchedPersonIds.isNotEmpty()) {
+                    var acc: Set<String>? = null
+                    for (pid in parsed.matchedPersonIds) {
+                        val pIds = visiblePeople.firstOrNull { it.personId == pid }?.photoIds.orEmpty()
+                        acc = if (acc == null) pIds else acc.intersect(pIds)
                     }
-                    val semanticRanked = SemanticEmbeddingCodec.rankMatches(
-                        queryNorm = queryVec,
-                        photoBlobs = blobsById,
-                        rawQuery = rawQuery
-                    )
-                    if (semanticRanked.isNotEmpty()) {
-                        val exactIds = exactMatches.mapTo(HashSet(exactMatches.size * 2)) { it.id }
-                        val itemById = structuralCandidates.associateBy { it.id }
-                        val extraVisual = semanticRanked.keys.mapNotNull { id ->
-                            if (id in exactIds) null else itemById[id]
+                    acc.orEmpty()
+                } else null
+                val cal = if (parsed.yearFilter != null) java.util.Calendar.getInstance() else null
+                structuralCandidates.filter { item ->
+                    if (parsedPersonPhotoIds != null && item.id !in parsedPersonPhotoIds) return@filter false
+                    if (parsed.yearFilter != null && cal != null) {
+                        if (item.createdTimeEpochMs <= 0L) return@filter false
+                        cal.timeInMillis = item.createdTimeEpochMs
+                        if (cal.get(java.util.Calendar.YEAR) != parsed.yearFilter) return@filter false
+                    }
+                    true
+                }
+            } else {
+                structuralCandidates
+            }
+
+            val sceneQuery = parsed.remainingSceneQuery
+            val effectiveTokens = if (hasParsedScope) {
+                sceneQuery.split(Regex("\\s+")).map { it.removePrefix("#").trim() }.filter { it.isNotEmpty() }
+            } else {
+                tokens
+            }
+
+            if (hasParsedScope && effectiveTokens.isEmpty()) {
+                // Pure "Alex", "Alex and Lisa", or "Alex 2024" query -> exact scoped person/year photos!
+                scopedCandidates
+            } else {
+                val exactMatches = scopedCandidates.filter { item ->
+                    val loc = enrich.locationsByItem[item.id]
+                    val ann = enrich.annotationsByItem[item.id]
+                    val ocr = enrich.ocrByItem[item.id]
+                    val smart = enrich.smartIndexByItem[item.id]
+                    val peopleNames = personNamesByPhoto[item.id]
+                    val localCameraSummary = localCameraMetaCache[item.id]
+                    effectiveTokens.all { token ->
+                        matchesToken(item, loc, ann, ocr, smart, peopleNames, localCameraSummary, token)
+                    }
+                }
+                val semanticQueryText = if (hasParsedScope) sceneQuery else rawQuery
+                if (hasSemanticEmbeddings && semanticQueryText.length >= 3 && scopedCandidates.isNotEmpty()) {
+                    val queryVec = smartRecognitionManager.encodeSemanticQuery(semanticQueryText)
+                    if (queryVec != null) {
+                        val blobsById = HashMap<String, ByteArray>(scopedCandidates.size)
+                        for (item in scopedCandidates) {
+                            val blob = enrich.smartIndexByItem[item.id]?.semanticEmbeddingBlob
+                            if (blob != null && blob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                                blobsById[item.id] = blob
+                            }
                         }
-                        semanticMatchCount = extraVisual.size
-                        if (exactMatches.isEmpty()) {
-                            extraVisual
+                        val semanticRanked = SemanticEmbeddingCodec.rankMatches(
+                            queryNorm = queryVec,
+                            photoBlobs = blobsById,
+                            rawQuery = semanticQueryText
+                        )
+                        if (semanticRanked.isNotEmpty()) {
+                            val exactIds = exactMatches.mapTo(HashSet(exactMatches.size * 2)) { it.id }
+                            val itemById = scopedCandidates.associateBy { it.id }
+                            val extraVisual = semanticRanked.keys.mapNotNull { id ->
+                                if (id in exactIds) null else itemById[id]
+                            }
+                            semanticMatchCount = extraVisual.size
+                            if (exactMatches.isEmpty()) {
+                                extraVisual
+                            } else {
+                                exactMatches + extraVisual
+                            }
                         } else {
-                            exactMatches + extraVisual
+                            exactMatches
                         }
                     } else {
                         exactMatches
@@ -424,8 +469,6 @@ class SearchViewModel(
                 } else {
                     exactMatches
                 }
-            } else {
-                exactMatches
             }
         }
         val searchStripPeople = visiblePeople

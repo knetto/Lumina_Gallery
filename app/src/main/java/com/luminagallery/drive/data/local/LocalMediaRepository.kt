@@ -22,6 +22,7 @@ import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import com.luminagallery.drive.data.local.dao.GalleryExtrasDao
 import com.luminagallery.drive.data.local.entity.LockedAlbumEntity
+import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.domain.model.CleanOutCategory
 import com.luminagallery.drive.domain.model.CleanOutGroup
 import com.luminagallery.drive.domain.model.DriveFolder
@@ -857,7 +858,8 @@ class LocalMediaRepository(
     suspend fun scanCleanOutSuggestions(
         items: List<MediaItem>,
         ignoredIds: Set<String> = emptySet(),
-        faceQualitiesByItemId: Map<String, List<Float>> = emptyMap()
+        faceQualitiesByItemId: Map<String, List<Float>> = emptyMap(),
+        semanticEmbeddingsByItemId: Map<String, ByteArray> = emptyMap()
     ): List<CleanOutGroup> =
         withContext(Dispatchers.IO) {
             val localOnly = items.filter { it.isLocal && it.id !in ignoredIds }
@@ -937,13 +939,22 @@ class LocalMediaRepository(
             var idx = 0
             while (idx < photosSorted.size) {
                 val cluster = mutableListOf(photosSorted[idx])
+                var matchedVisually = false
                 var next = idx + 1
                 while (next < photosSorted.size) {
                     val prev = cluster.last()
                     val candidate = photosSorted[next]
-                    val withinWindow = abs(prev.createdTimeEpochMs - candidate.createdTimeEpochMs) <= 3_000L
+                    val timeDeltaMs = abs(prev.createdTimeEpochMs - candidate.createdTimeEpochMs)
+                    if (timeDeltaMs > VISUAL_BURST_MAX_WINDOW_MS) break
                     val sameDims = prev.width == candidate.width && prev.height == candidate.height
-                    if (withinWindow && sameDims) {
+                    val matchKind = classifyVisualBurstMatch(
+                        timeDeltaMs = timeDeltaMs,
+                        sameDimensions = sameDims,
+                        embA = semanticEmbeddingsByItemId[prev.id],
+                        embB = semanticEmbeddingsByItemId[candidate.id]
+                    )
+                    if (matchKind != VisualBurstMatchKind.NONE) {
+                        if (matchKind == VisualBurstMatchKind.VISUAL_RETAKE) matchedVisually = true
                         cluster.add(candidate)
                         next++
                     } else {
@@ -951,8 +962,10 @@ class LocalMediaRepository(
                     }
                 }
                 val isBurst = cluster.size >= 3 || (
-                    cluster.size == 2 &&
-                        abs(cluster[0].createdTimeEpochMs - cluster[1].createdTimeEpochMs) <= 1_500L
+                    cluster.size == 2 && (
+                        matchedVisually ||
+                            abs(cluster[0].createdTimeEpochMs - cluster[1].createdTimeEpochMs) <= 1_500L
+                        )
                     )
                 if (isBurst) {
                     val scoredInputs = cluster.map { item ->
@@ -1720,6 +1733,43 @@ class LocalMediaRepository(
             val thumbnailSharpness: Float = 0f,
             val sizeBytes: Long = 0L
         )
+
+        internal enum class VisualBurstMatchKind {
+            NONE,
+            RAPID_BURST,
+            VISUAL_RETAKE
+        }
+
+        internal const val VISUAL_BURST_MAX_WINDOW_MS = 30_000L
+
+        /**
+         * Classifies whether two consecutive same-dimension photos belong to the same burst/retake:
+         *  - Within `3s`: verifies MobileCLIP similarity `>= 0.72` when both are indexed (preventing
+         *    false grouping of rapid shots pointed at totally different scenes), falling back cleanly
+         *    to timestamp + dimensions when unindexed.
+         *  - Within `3–30s`: automatically catches near-identical retaken selfies & pose retries when
+         *    MobileCLIP cosine similarity is `>= 0.88`!
+         */
+        internal fun classifyVisualBurstMatch(
+            timeDeltaMs: Long,
+            sameDimensions: Boolean,
+            embA: ByteArray?,
+            embB: ByteArray?
+        ): VisualBurstMatchKind {
+            if (!sameDimensions || timeDeltaMs < 0L || timeDeltaMs > VISUAL_BURST_MAX_WINDOW_MS) {
+                return VisualBurstMatchKind.NONE
+            }
+            val validA = embA?.takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+            val validB = embB?.takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+            if (timeDeltaMs <= 3_000L) {
+                if (validA == null || validB == null) return VisualBurstMatchKind.RAPID_BURST
+                val sim = SemanticEmbeddingCodec.cosineSimilarityInt8(validA, validB)
+                return if (sim >= 0.72f) VisualBurstMatchKind.RAPID_BURST else VisualBurstMatchKind.NONE
+            }
+            if (validA == null || validB == null) return VisualBurstMatchKind.NONE
+            val sim = SemanticEmbeddingCodec.cosineSimilarityInt8(validA, validB)
+            return if (sim >= 0.88f) VisualBurstMatchKind.VISUAL_RETAKE else VisualBurstMatchKind.NONE
+        }
 
         /**
          * Selects the best frame in a burst cluster using AI face quality (eyes open, smile,

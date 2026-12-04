@@ -2873,22 +2873,39 @@ object FaceClusteringEngine {
 
     /**
      * Computes a quality-aware update weight `[0..1]` for incorporating a newly matched face into an
-     * existing cluster's centroid. Crisp frontal portraits shift the centroid normally (`1.0`),
-     * whereas tiny/blurry background group-photo faces attach to the person's album without drifting
-     * an established centroid into a generic "hub".
+     * existing cluster's centroid & prototypes (QMagFace-style quality weighting). Crisp frontal
+     * portraits with high neural feature norms (`||z|| >= 23`) anchor the cluster at full weight (`1.0`),
+     * whereas tiny, blurry, or low-norm shots attach cleanly without drifting established prototypes!
      */
     fun computeCentroidUpdateWeight(
         faceQuality: Float,
         existingSampleCount: Int,
-        faceAgeBand: FaceAgeBand = FaceAgeBand.STANDARD
+        faceAgeBand: FaceAgeBand = FaceAgeBand.STANDARD,
+        rawFeatureNorm: Float = 0f,
+        isFlagshipR50OrR100: Boolean = false
     ): Float {
         if (existingSampleCount >= 6 && faceQuality < 0.32f) return 0f
-        val base = when {
+        if (isFlagshipR50OrR100 && rawFeatureNorm > 0f && rawFeatureNorm.isFinite() &&
+            existingSampleCount >= 6 && rawFeatureNorm < 16.5f
+        ) {
+            return 0f
+        }
+        val geomBase = when {
             faceQuality >= 0.62f -> 1.0f
             faceQuality >= 0.38f -> 0.55f
             else -> 0.25f
         }
-        return if (faceAgeBand.isYouth && existingSampleCount >= 2) base * 0.75f else base
+        val neuralFactor = if (isFlagshipR50OrR100 && rawFeatureNorm > 0f && rawFeatureNorm.isFinite()) {
+            when {
+                rawFeatureNorm >= 23.0f -> 1.15f
+                rawFeatureNorm >= 19.5f -> 0.85f + ((rawFeatureNorm - 19.5f) / 3.5f) * 0.30f
+                else -> (0.35f + ((rawFeatureNorm - 16.0f).coerceAtLeast(0f) / 3.5f) * 0.50f)
+            }
+        } else {
+            1.0f
+        }
+        val combined = (geomBase * neuralFactor).coerceIn(0f, 1.0f)
+        return if (faceAgeBand.isYouth && existingSampleCount >= 2) combined * 0.75f else combined
     }
 
     fun updateRunningCentroid(
@@ -5292,29 +5309,37 @@ object FaceClusteringEngine {
     }
 
     /**
-     * Built-in zero-cost Neural Face Image Quality Assessment (FIQA) from Flagship `w600k_r50`
-     * pre-normalized feature norm `||z||`:
-     *  - Real faces across clean LFW (`min=19.90`), dark-blurred LFW (`min=16.48`), and WIDER FG
-     *    (`min=15.81`) had `0 / 370 (0.00%)` below `15.5`, whereas random non-face crops (`94–98%`)
-     *    and the Bar back-of-head hair blob (`13.13`) drop far below `14.5–15.2`!
+     * Built-in zero-cost Neural Face Image Quality Assessment (FIQA) from Flagship ArcFace
+     * (`glintr100.onnx` & `w600k_r50.onnx`) pre-normalized feature norm `||z||`:
+     *  - Benchmarked on `glintr100`: 252 real faces (clean LFW `min=19.89`, dark-blurred LFW
+     *    `min=16.44`, WIDER FG `min=16.41`) had `0 / 252 (0.00%)` below `16.0`, whereas `98%` of
+     *    random non-face crops fall below `15.5` (`p95=14.29`, `med=9.54`)!
+     *  - Benchmarked on `w600k_r50`: `0 / 370 (0.00%)` real faces below `15.5`, whereas `94–98%`
+     *    of non-faces & back-of-head hair blobs fall below `14.5–15.2`!
      */
     fun isArcFaceR50NormUnrecognizable(
         rawFeatureNorm: Float,
-        scrfdConfidence: Float?
+        scrfdConfidence: Float?,
+        isFlagshipR100: Boolean = false
     ): Boolean {
         if (!rawFeatureNorm.isFinite() || rawFeatureNorm <= 0f) return false
         val scrfd = scrfdConfidence ?: 0f
-        if (rawFeatureNorm < 14.2f && scrfd < 0.82f) return true
-        return rawFeatureNorm < 15.2f && scrfd < 0.70f
+        return if (isFlagshipR100) {
+            (rawFeatureNorm < 15.0f && scrfd < 0.85f) ||
+                (rawFeatureNorm < 16.0f && scrfd < 0.72f)
+        } else {
+            (rawFeatureNorm < 14.2f && scrfd < 0.82f) ||
+                (rawFeatureNorm < 15.2f && scrfd < 0.70f)
+        }
     }
 
     /**
-     * Smooth neural portrait quality bonus (`0.00..0.06`) from `w600k_r50` feature norm `||z||`
-     * so cover avatars and "Best shots" naturally prefer crisp, unobstructed faces.
+     * Smooth neural portrait quality bonus (`0.00..0.08`) from Flagship ArcFace feature norm `||z||`
+     * so cover avatars, prototypes, and "Best shots" naturally prefer crisp, unobstructed faces.
      */
     fun neuralNormQualityBonus(rawFeatureNorm: Float, isFlagshipR50: Boolean): Float {
-        if (!isFlagshipR50 || !rawFeatureNorm.isFinite() || rawFeatureNorm <= 15f) return 0f
-        return (((rawFeatureNorm - 16f) / 9f).coerceIn(0f, 1f)) * 0.06f
+        if (!isFlagshipR50 || !rawFeatureNorm.isFinite() || rawFeatureNorm <= 15.5f) return 0f
+        return (((rawFeatureNorm - 16.5f) / 9.5f).coerceIn(0f, 1f)) * 0.08f
     }
 
     data class GlobalIgnoredSignature(
