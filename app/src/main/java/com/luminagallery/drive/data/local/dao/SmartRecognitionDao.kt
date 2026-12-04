@@ -50,6 +50,17 @@ data class LightFaceRow(
     val cropPath: String?
 )
 
+data class FaceBoxPruneRow(
+    val faceId: String,
+    val itemId: String,
+    val personId: String?,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float,
+    val cropPath: String?
+)
+
 @Dao
 interface SmartRecognitionDao {
 
@@ -102,6 +113,9 @@ interface SmartRecognitionDao {
 
     @Query("SELECT faceId, itemId, personId, qualityScore, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveLightFacesSync(): List<LightFaceRow>
+
+    @Query("SELECT faceId, itemId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
+    suspend fun getAllActiveFaceBoxesForPruneSync(): List<FaceBoxPruneRow>
 
     @Query("""
         SELECT f.itemId, f.photoEpochMs, f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom

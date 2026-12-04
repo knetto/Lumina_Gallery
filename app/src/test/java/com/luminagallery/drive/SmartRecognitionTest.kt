@@ -5697,4 +5697,127 @@ class SmartRecognitionTest {
             SmartRecognitionManager.computeThermalThrottleDelayMs(3, isCharging = true, isPowerSaveMode = false, runningInBackground = true)
         )
     }
+
+    @Test
+    fun zeroSubjectCrowdFiltering_suppressesPureCrowdSpecksAndPrunesInstantlyWhileLinkingKnownFriends() {
+        // 1. Wide convention crowd hall raw U2-Net-P peak = 0.106 (< 0.28): MUST return
+        //    NO_FOREGROUND_SUBJECT and zero the entire mask (never stretch noise 10x to 1.0!).
+        val crowdMask = FloatArray(16 * 16) { idx -> if (idx == 42) 0.106f else 0.008f }
+        val crowdStatus = SubjectSaliencyScorer.normalizeMaskWithSubjectCheck(crowdMask)
+        assertEquals(SubjectSaliencyScorer.MaskNormalizationStatus.NO_FOREGROUND_SUBJECT, crowdStatus)
+        assertTrue("Zero-subject mask must be zeroed in-place", crowdMask.all { it == 0f })
+        assertEquals(0f, SubjectSaliencyScorer.foregroundCoverageFraction(crowdMask), 1e-6f)
+
+        // Real posed portrait (rawMax = 0.96) still normalizes cleanly as HAS_SUBJECT.
+        val portraitMask = FloatArray(16 * 16) { idx -> if (idx in 96..160) 0.96f else 0.02f }
+        assertEquals(
+            SubjectSaliencyScorer.MaskNormalizationStatus.HAS_SUBJECT,
+            SubjectSaliencyScorer.normalizeMaskWithSubjectCheck(portraitMask)
+        )
+
+        // 2. Pure wide crowd (`hasNoForegroundSubject = true`) demotes even medium crowd people
+        //    (relW = 0.055, 0.072) to BACKGROUND_PASSERBY while protecting close-up subjects (>= 0.095).
+        val pureCrowdSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0, box = PersonMemoryEngine.FaceBox(0.20f, 0.60f, 0.255f, 0.675f),
+                    sharpnessScore = 18f, edgeAcuityScore = 34f, aiSubjectSaliency = 0f,
+                    maskForegroundFraction = 0f, relMaxDim = 0.055f,
+                    hasNoForegroundSubject = true, scenePersonCount = 14
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1, box = PersonMemoryEngine.FaceBox(0.48f, 0.56f, 0.552f, 0.655f),
+                    sharpnessScore = 20f, edgeAcuityScore = 38f, aiSubjectSaliency = 0f,
+                    maskForegroundFraction = 0f, relMaxDim = 0.072f,
+                    hasNoForegroundSubject = true, scenePersonCount = 14
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 2, box = PersonMemoryEngine.FaceBox(0.40f, 0.28f, 0.52f, 0.44f),
+                    sharpnessScore = 26f, edgeAcuityScore = 44f, aiSubjectSaliency = 0f,
+                    maskForegroundFraction = 0f, relMaxDim = 0.12f,
+                    hasNoForegroundSubject = true, scenePersonCount = 14
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, pureCrowdSalience[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, pureCrowdSalience[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, pureCrowdSalience[2])
+
+        // 3. Dense crowd (`scenePersonCount = 12`, low saliency `<= 0.20`) demotes mid-small 6.5% bystander,
+        //    while genuine 5-person posed group (`sal >= 0.80`) stays 100% PRIMARY_SUBJECT!
+        val denseCrowdSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0, box = PersonMemoryEngine.FaceBox(0.15f, 0.48f, 0.215f, 0.56f),
+                    sharpnessScore = 19f, edgeAcuityScore = 34f, aiSubjectSaliency = 0.08f,
+                    maskForegroundFraction = 0.22f, relMaxDim = 0.065f, scenePersonCount = 12
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1, box = PersonMemoryEngine.FaceBox(0.45f, 0.42f, 0.53f, 0.52f),
+                    sharpnessScore = 24f, edgeAcuityScore = 42f, aiSubjectSaliency = 0.92f,
+                    maskForegroundFraction = 0.22f, relMaxDim = 0.080f, scenePersonCount = 12
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, denseCrowdSalience[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, denseCrowdSalience[1])
+
+        // 4. Gate 2.5 rejects microscopic < 24px face smudges directly.
+        assertTrue(
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 20f, faceHeightPx = 21f, imageWidthPx = 1024f,
+                sharpnessScore = 24f, contrastScore = 38f, isGroupPhoto = true,
+                imageHeightPx = 768f, edgeAcuityScore = 42f
+            )
+        )
+
+        // 5. Readable background passerby guard: skips tiny 2.1% specks and blurry 5.0% smudges,
+        //    while keeping crisp 3.8% known-friend faces eligible for high-confidence matching!
+        assertFalse(
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = PersonMemoryEngine.FaceBox(0.949f, 0.601f, 0.970f, 0.630f),
+                sharpnessScore = 22f, edgeAcuityScore = 40f
+            )
+        )
+        assertFalse(
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = PersonMemoryEngine.FaceBox(0.40f, 0.40f, 0.45f, 0.46f),
+                sharpnessScore = 8.2f, edgeAcuityScore = 19f
+            )
+        )
+        assertTrue(
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = PersonMemoryEngine.FaceBox(0.40f, 0.40f, 0.438f, 0.450f),
+                sharpnessScore = 18.5f, edgeAcuityScore = 36f
+            )
+        )
+
+        // 6. Tightened ArcFace background-passerby match (raw >= 0.52, named OR sampleCount >= 4):
+        val base = FloatArray(512) { if (it == 0) 1f else 0f }
+        val vec58 = FaceClusteringEngine.l2Normalize(FloatArray(512) { if (it == 0) 0.58f else if (it == 1) 0.8146f else 0f })
+        val vec49 = FaceClusteringEngine.l2Normalize(FloatArray(512) { if (it == 0) 0.49f else if (it == 1) 0.8717f else 0f })
+        val namedFriend = FaceClusteringEngine.ClusterCandidate("p_friend", base, sampleCount = 2, isNamed = true)
+        val tentativeUnnamed3 = FaceClusteringEngine.ClusterCandidate("p_unnamed3", base, sampleCount = 3, isNamed = false)
+        assertEquals(
+            "p_friend",
+            FaceClusteringEngine.findBestMatchingCluster(vec58, listOf(namedFriend), isBackgroundPasserby = true)?.personId
+        )
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(vec49, listOf(namedFriend), isBackgroundPasserby = true)
+        )
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(vec58, listOf(tentativeUnnamed3), isBackgroundPasserby = true)
+        )
+
+        // 7. Instant startup microscopic crowd speck prune: deletes 1.6%..2.1% specks on uncurated
+        //    unnamed clusters immediately while protecting named people, user anchors, manual tags, and normal portraits!
+        val tinySpeck = PersonMemoryEngine.FaceBox(0.198f, 0.602f, 0.215f, 0.625f) // 1.7% x 2.3%
+        val normalPortrait = PersonMemoryEngine.FaceBox(0.45f, 0.35f, 0.52f, 0.45f) // 7.0% x 10.0%
+        assertTrue(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_f0", tinySpeck, 3, true, false))
+        assertFalse(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_f0", tinySpeck, 3, false, false))
+        assertFalse(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_f0", tinySpeck, 3, true, true))
+        assertFalse(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_manual_1", tinySpeck, 1, true, false))
+        assertFalse(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_pet0", tinySpeck, 1, true, false))
+        assertFalse(SmartRecognitionManager.shouldInstantPruneMicroscopicCrowdFace("item1_f0", normalPortrait, 1, true, false))
+    }
 }

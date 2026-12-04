@@ -99,8 +99,8 @@ object FaceClusteringEngine {
     const val ARCFACE_AMBIGUITY_MARGIN_INFANT: Float = 0.075f
     const val ARCFACE_SIDE_PROFILE_MIN_RAW_SIM: Float = 0.44f
     const val ARCFACE_SIDE_PROFILE_MIN_EFF_SIM: Float = 0.48f
-    const val ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM: Float = 0.48f
-    const val ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM: Float = 0.51f
+    const val ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM: Float = 0.52f
+    const val ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM: Float = 0.54f
     const val ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD: Float = 0.54f
     const val ARCFACE_AUTO_CONSOLIDATE_SINGLE_THRESHOLD: Float = 0.60f
     const val ARCFACE_AUTO_CONSOLIDATE_CHILD_MULTI_THRESHOLD: Float = 0.64f
@@ -172,7 +172,9 @@ object FaceClusteringEngine {
         val absEulerY: Float = 0f,
         val aiSubjectSaliency: Float = -1f,
         val maskForegroundFraction: Float = -1f,
-        val relMaxDim: Float = 0f
+        val relMaxDim: Float = 0f,
+        val hasNoForegroundSubject: Boolean = false,
+        val scenePersonCount: Int = 0
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -1451,7 +1453,9 @@ object FaceClusteringEngine {
             }
         }
 
-        // 5. Very small distant face requires genuinely crisp focus & strong contrast to survive
+        // 5. Very small distant face requires genuinely crisp focus & strong contrast to survive;
+        //    microscopic < 24px faces collapse ArcFace TAR to ~8-27% and are unreadable smudges.
+        if (minSidePx > 0f && minSidePx < 24f) return true
         val isVerySmallFace = (relWidth in 0.001f..0.044f) ||
             (imageHeightPx > 0f && relMaxDim < 0.038f) ||
             minSidePx < 28f
@@ -1531,15 +1535,23 @@ object FaceClusteringEngine {
             val microscopicCrowdSpeck = (relW < 0.042f || relH < 0.040f || (relMaxDim > 0f && relMaxDim < 0.035f)) &&
                 !posedSmallGroupException
 
-            // 0D. Small low-saliency crowd bystander (< 5.4% width and AI saliency <= 0.22) or
-            //     wide dense crowd (6+ faces) with zero prominent foreground subject!
-            val smallLowSaliencyCrowd = f.aiSubjectSaliency in 0f..0.22f &&
-                (relW < 0.054f || (relMaxDim > 0f && relMaxDim < 0.044f))
-            val wideDenseCrowdNoSubject = faces.size >= 6 &&
-                maxRelWidth < 0.058f &&
-                (f.aiSubjectSaliency in 0f..0.55f || relW < 0.046f)
+            // 0D. Small/mid-ground low-saliency crowd bystander or wide dense crowd with zero
+            //     prominent foreground subject!
+            val smallLowSaliencyCrowd = f.aiSubjectSaliency in 0f..0.22f && (
+                relW < 0.054f ||
+                    (relMaxDim > 0f && relMaxDim < 0.044f) ||
+                    ((faces.size >= 5 || f.scenePersonCount >= 7) && f.aiSubjectSaliency <= 0.20f && relW < 0.072f)
+                )
+            val wideDenseCrowdNoSubject = (faces.size >= 6 || (f.scenePersonCount >= 8 && faces.size >= 3)) &&
+                maxRelWidth < 0.064f &&
+                (f.aiSubjectSaliency in 0f..0.45f || relW < 0.048f)
 
-            // 0E. Bottom/edge turned-away silhouette walking past the lens (e.g. dark side head at
+            // 0E. Pure wide crowd / scenery photo where U2-Net-P explicitly found ZERO foreground
+            //     subject (`rawMax < 0.28`): never spawn random Unnamed clusters for non-close-up
+            //     crowd faces (known friends who are readable still link in Phase B2!).
+            val pureCrowdZeroSubject = f.hasNoForegroundSubject && relW < 0.095f
+
+            // 0F. Bottom/edge turned-away silhouette walking past the lens (e.g. dark side head at
             //     bottom-left of a wide convention shot), while protecting salient edge friends in groups!
             val edgeTurnedSilhouette = (f.box.centerY > 0.74f ||
                 (nearMotionEdge && (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency < 0.55f))) &&
@@ -1617,6 +1629,7 @@ object FaceClusteringEngine {
                 microscopicCrowdSpeck ||
                 smallLowSaliencyCrowd ||
                 wideDenseCrowdNoSubject ||
+                pureCrowdZeroSubject ||
                 edgeTurnedSilhouette ||
                 dwarfedByForeground
             result[f.index] = if ((!smallChildInGroup && aiOrCrowdPasserby) ||
@@ -4164,7 +4177,7 @@ object FaceClusteringEngine {
         for (candidate in candidates) {
             if (candidate.personId in forbiddenPersonIds) continue
             if (isSideProfileOnly && candidate.sampleCount < 2) continue
-            if (isBackgroundPasserby && !candidate.isNamed && candidate.sampleCount < 3) continue
+            if (isBackgroundPasserby && !candidate.isNamed && candidate.sampleCount < 4) continue
             val eval = evaluateFaceAgainstCandidate(
                 embedding = embedding,
                 faceAgeBand = faceAgeBand,

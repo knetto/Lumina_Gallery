@@ -116,6 +116,22 @@ Audited real-world phone screenshots on `v1.2.0-ai` (beach sunset portrait, wide
   - **COCO Random Validation (250 photos):** Clear foreground kept **29/29 (100.00%)**; tiny/background leakage dropped **13.19% → 2.20%** (`2/91`).
   - **UCF Selfies (300 photos):** Kept **213/217 (98.16%)**.
 
+## Round 8 (`v1.4.0-ai`): Zero-Subject Crowd Saliency, Unreadable Crowd Speck Guard & Instant Startup Prune
+
+Benchmarked 3 subject-saliency models on CPU (`U2-Net-P` 4.6 MB / 250 ms vs. `Silueta` 44.2 MB / 760 ms vs. `RMBG-1.4-INT8` 44.4 MB / 5,150 ms) and measured `ArcFace w600k_r50` accuracy across `16–64 px` query face sizes (300 LFW pairs + 444 LFW gallery negatives) to eliminate residual tiny/blurry crowd tags without adding APK bloat or battery drain:
+- **Subject Saliency Showdown:** `U2-Net-P` (already bundled, 3× faster than `Silueta`, 20× faster than `RMBG-1.4-INT8`) matched or outperformed heavier models on every user photo and produced the most decisive zero-subject signal (`rawMax = 0.106` on the wide convention crowd hall vs. `min = 0.866, p05 = 0.987, median = 1.000` across 200 WIDER posed groups).
+- **Zero-Subject Saliency Fix (`SubjectSaliencyScorer.normalizeMaskWithSubjectCheck`):** Raw maps with `maxVal < 0.28f` now zero the mask and return a valid `SaliencyMap(hasNoForegroundSubject = true)` instead of stretching noise 10× into fake `1.0` peaks or returning `null`.
+- **Pure-Crowd & Dense-Crowd Suppression (`FaceClusteringEngine`):** Added `hasNoForegroundSubject` (`relW < 0.095f`) and dense-crowd (`faces >= 5` or `scenePersonCount >= 7`, `saliency <= 0.20`, `relW < 0.072f`) rules in `classifyFaceSalience`, raised `confirmedGroupCandidate` floor from `20 px / 1.0%` to `26 px / 2.4%`, rejected `< 24 px` unreadable smudges in Gate 2.5, skipped tiny/blurry background passersby before ArcFace matching (`isReadableBackgroundPasserbyForKnownMatch`), and tightened ArcFace background known-friend matching to `raw >= 0.52f / eff >= 0.54f` on named or `4+`-photo clusters (`70–83%` TAR at `0.0%` FAR on `34–64 px` LFW pairs; `0/444` false matches on crowd specks).
+- **Instant `< 50 ms` Startup Crowd-Speck Prune (`SmartRecognitionManager.pruneOrphanAndMicroscopicCrowdSpecksInstant`):** Runs zero-ML-Kit Room box pruning immediately on app startup after update (plus incremental 30-row batch commits inside `pruneExistingInanimateFalseFacesIfNeeded` v9, moved ahead of pet backfill) so already-indexed `< 3.6%` unnamed crowd specks clear immediately without touching named, favorited, hidden, custom-cover, manual/tap, or user-anchored faces.
+- **1,054-photo real-world validation (`v1.4.0-ai`):**
+  - **User photos:** Beach Couple **2/2 `PRIMARY`**; Convention Couple+Crowd **2/2 `PRIMARY` / 0 BG**; Wide Crowd Hall (`1024×768` & `2560×1920` Rescan) **0/0** (`rawMax = 0.106/0.121 -> hasNoForegroundSubject = true`); Pink-Wig Back-of-Head **0/0**.
+  - **LFW Real Portraits (150 photos):** **150/150 (100.0%)** `PRIMARY` kept.
+  - **WIDER Small Posed Groups (1–5 faces, 250 photos + 100-photo sharp audit):** Sharp foreground kept **74/74 (100.0%, `0` salience demotions)**; tiny `< 4.2%` background specks suppressed **73/77 (94.81%)**.
+  - **WIDER Medium Groups (6–12 faces, 150 photos):** Tiny `< 4.2%` background specks suppressed **440/441 (99.77%)**.
+  - **WIDER Dense Crowds (15+ faces, 250 photos):** Tiny `< 4.2%` crowd specks suppressed **3,788/3,788 (100.00%)**; mid-small `4.2–7.2%` dense-crowd bystanders suppressed **451/515 (87.6%)**.
+  - **COCO val2017 (250 photos):** Tiny `< 4.2%` background specks suppressed **230/231 (99.57%)** (leakage cut `2.20% → 0.43%`).
+  - **JVM Unit Test Suite:** **235 / 235 passing** (`0` failures, `UiSafetyAuditTest` green).
+
 ## Reproducing the runs
 
 Install NumPy, Pillow, ONNX Runtime and ai-edge-litert in a Python environment. Put the WIDER validation archive and bounding-box split in `build/WIDER_val.zip` and `build/wider_face_split.zip`. Put the COCO 2017 validation images and train/validation instance annotations in `build/coco-val.zip` and `build/coco-instances.zip`. The face-outline script reads the FASSEG source archive from `build/fasseg.zip`. The optional selfie runs use `build/ucf-selfies.tar.gz` and `build/selfiebench.zip`.

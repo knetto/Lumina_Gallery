@@ -38,6 +38,7 @@ import com.luminagallery.drive.data.local.HiddenLockedFolderManager
 import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.data.local.PreferencesManager
 import com.luminagallery.drive.data.local.dao.LightFaceRow
+import com.luminagallery.drive.data.local.dao.FaceBoxPruneRow
 import com.luminagallery.drive.data.local.dao.IndexedItemStampRow
 import com.luminagallery.drive.data.local.dao.ClusterFaceRow
 import com.luminagallery.drive.data.local.dao.ChildFaceLocation
@@ -418,6 +419,7 @@ class SmartRecognitionManager(
             launch(Dispatchers.IO) {
                 runCatching { ensurePersonMemoryMigrated() }
                 runCatching { pruneUnusedCachedModelFiles() }
+                runCatching { pruneOrphanAndMicroscopicCrowdSpecksInstant() }
             }
             launch { allPersonsFlow.collect {} }
             launch { allActiveLightFacesFlow.collect {} }
@@ -1589,16 +1591,17 @@ class SmartRecognitionManager(
             // face-centered crops (preserves all person names, favorites, clusters, and embeddings!)
             migrateLegacyRotatedAvatarsIfNeeded(allEligible)
 
+            // One-time fast verification pruning previously detected 3D prints, figurines & tiny
+            // crowd false positives from unnamed, uncurated human clusters (runs BEFORE pet
+            // backfill so stale background specks clear immediately after an app update!)
+            pruneExistingInanimateFalseFacesIfNeeded()
+
             // One-time targeted backfill grouping already-indexed domestic dog & cat photos into
             // Pets without re-scanning the rest of the library!
             backfillPetsFromIndexedPhotosIfNeeded(
                 allEligible = allEligible,
                 runningInBackgroundService = runningInBackgroundService
             )
-
-            // One-time fast verification pruning previously detected 3D prints, figurines & inanimate
-            // false positives from unnamed, unpinned human clusters (never touches named/pinned people!)
-            pruneExistingInanimateFalseFacesIfNeeded()
 
             var childBurstForRun: ChildPhotoBurst? = null
             suspend fun childBurst(): ChildPhotoBurst = childBurstForRun ?: loadChildPhotoBurst(allEligible).also { childBurstForRun = it }
@@ -3861,8 +3864,8 @@ class SmartRecognitionManager(
                 nose = cand.nose,
                 mouth = cand.primaryMouthPoint,
                 hasClassification = cand.hasClassification || cand.faceConfidence >= 0.72f,
-                minFacePx = if (confirmedGroupCandidate) 20f else minFacePx,
-                minRelSizeOverride = if (confirmedGroupCandidate) 0.01f else null,
+                minFacePx = if (confirmedGroupCandidate) 26f else minFacePx,
+                minRelSizeOverride = if (confirmedGroupCandidate) 0.024f else null,
                 isGroupPhoto = isGroupPhoto,
                 allowPartialForegroundLandmarks = allowPartialForeground,
                 allowLargeRoll = isLargeRoll,
@@ -4290,6 +4293,8 @@ class SmartRecognitionManager(
         // attach cleanly to an ALREADY KNOWN person at high ArcFace similarity (0 centroid drift),
         // but NEVER spawn unknown stranger clusters or "Unnamed" viewer tags!
         val maskFgCoverage = subjectSaliencyMap?.foregroundCoverage ?: -1f
+        val hasNoForegroundSubject = subjectSaliencyMap?.hasNoForegroundSubject == true
+        val scenePersonCount = activeScene?.persons?.size ?: 0
         val salienceByFaceIdx = FaceClusteringEngine.classifyFaceSalience(
             rawPrepared.map { pf ->
                 FaceClusteringEngine.FaceSalienceInput(
@@ -4302,7 +4307,9 @@ class SmartRecognitionManager(
                     absEulerY = pf.absEulerY,
                     aiSubjectSaliency = pf.aiSubjectSaliency,
                     maskForegroundFraction = maskFgCoverage,
-                    relMaxDim = pf.relMaxDim
+                    relMaxDim = pf.relMaxDim,
+                    hasNoForegroundSubject = hasNoForegroundSubject,
+                    scenePersonCount = scenePersonCount
                 )
             }
         )
@@ -4503,13 +4510,22 @@ class SmartRecognitionManager(
             waveFaces: List<PreparedPhotoFace>,
             coOccurringAdultIds: Set<String>
         ) {
-            if (waveFaces.isEmpty()) return
+            // Skip matching tiny or blurry background crowd specks whose identity cannot be read
+            // reliably; crisp, readable background faces STILL link to known people at high match!
+            val matchableFaces = waveFaces.filter { pf ->
+                !pf.isBackgroundPasserby || isReadableBackgroundPasserbyForKnownMatch(
+                    box = pf.box,
+                    sharpnessScore = pf.sharpnessScore,
+                    edgeAcuityScore = pf.edgeAcuityScore
+                )
+            }
+            if (matchableFaces.isEmpty()) return
             val humanCandidates = clusters.values
                 .filter { it.entity.entityKind == PersonClusterEntity.KIND_HUMAN }
                 .map { it.toClusterCandidate() }
             if (humanCandidates.isEmpty()) return
 
-            val assignmentInputs = waveFaces.map { pf ->
+            val assignmentInputs = matchableFaces.map { pf ->
                 val excludedPids = if (pf.excludedMemoryIds.isEmpty()) {
                     emptySet()
                 } else {
@@ -4540,7 +4556,7 @@ class SmartRecognitionManager(
                 candidates = humanCandidates,
                 alreadyUsedPersonIds = usedPersonIdsInPhoto
             )
-            for (pf in waveFaces) {
+            for (pf in matchableFaces) {
                 val match = optimalMatches[pf.faceIndex] ?: continue
                 val matchedState = clusters[match.personId] ?: continue
                 if (match.personId in usedPersonIdsInPhoto) continue
@@ -6054,6 +6070,99 @@ class SmartRecognitionManager(
     }
 
     /**
+     * Sub-50 ms zero-ML-Kit cleanup pass that runs immediately on startup after an update (and at
+     * the start of [pruneExistingInanimateFalseFacesIfNeeded]) to clear:
+     *  1. Stale unmatched background-passerby rows (`personId == null`) from earlier builds.
+     *  2. Microscopic auto-detected crowd specks (`< 3.6%` width or `< 3.2%` height, or `< 4.4%`
+     *     for unnamed singletons) attached to uncurated unnamed clusters.
+     *
+     * Never touches named, favorited, hidden, custom-cover, pet, manual/tap, or user-anchored faces.
+     */
+    private suspend fun pruneOrphanAndMicroscopicCrowdSpecksInstant(force: Boolean = false) {
+        if (!force && metaPrefs.getInt(KEY_INSTANT_CROWD_PRUNE_VERSION, 0) >= CURRENT_INSTANT_CROWD_PRUNE_VERSION) {
+            return
+        }
+        val allBoxRows = smartDao.getAllActiveFaceBoxesForPruneSync()
+        if (allBoxRows.isEmpty()) {
+            metaPrefs.edit().putInt(KEY_INSTANT_CROWD_PRUNE_VERSION, CURRENT_INSTANT_CROWD_PRUNE_VERSION).apply()
+            return
+        }
+        val personsById = smartDao.getAllPersons().associateBy { it.personId }
+        val memoriesById = smartDao.getAllSavedPersonMemories().associateBy { it.memoryId }
+        val userAssignedByItem = smartDao.getAllSavedPersonAnchors()
+            .filter { it.isUserAssigned && !it.isExcluded }
+            .groupBy { it.itemId }
+
+        fun isUncuratedUnnamedHuman(person: PersonClusterEntity): Boolean {
+            if (person.isPet || person.name.isNotBlank() || person.isFavorite || person.isHidden) return false
+            val mem = person.memoryId?.let { memoriesById[it] } ?: return true
+            return mem.name.isBlank() && !mem.isFavorite && !mem.isHidden && mem.coverItemId.isNullOrBlank()
+        }
+
+        val orphanIds = ArrayList<String>()
+        val microscopicRows = ArrayList<FaceBoxPruneRow>()
+        for (row in allBoxRows) {
+            if (row.faceId.contains("_manual_") || row.faceId.contains("_tap_") || isPetFaceId(row.faceId)) {
+                continue
+            }
+            if (row.personId == null) {
+                orphanIds.add(row.faceId)
+                continue
+            }
+            val owner = personsById[row.personId] ?: continue
+            if (!isUncuratedUnnamedHuman(owner)) continue
+            val box = PersonMemoryEngine.FaceBox(row.bboxLeft, row.bboxTop, row.bboxRight, row.bboxBottom)
+            val isUserProtected = userAssignedByItem[row.itemId].orEmpty().any { anc ->
+                PersonMemoryEngine.isSameFaceLocation(box, anc.toFaceBox(), singleFaceInPhoto = false)
+            }
+            if (shouldInstantPruneMicroscopicCrowdFace(
+                    faceId = row.faceId,
+                    box = box,
+                    ownerSampleCount = owner.sampleCount,
+                    isUncuratedUnnamedHuman = true,
+                    isUserProtected = isUserProtected
+                )
+            ) {
+                microscopicRows.add(row)
+            }
+        }
+
+        if (orphanIds.isNotEmpty() || microscopicRows.isNotEmpty()) {
+            val removedCrops = ArrayList<String>(orphanIds.size + microscopicRows.size)
+            database.withTransaction {
+                val touchedItems = HashSet<String>(orphanIds.size + microscopicRows.size)
+                val affectedPersonIds = HashSet<String>()
+                val toDelete = ArrayList<String>(orphanIds.size + microscopicRows.size)
+                for (fid in orphanIds) {
+                    val live = smartDao.getFaceById(fid) ?: continue
+                    if (live.personId != null || live.isExcludedByUser) continue
+                    toDelete.add(live.faceId)
+                    touchedItems.add(live.itemId)
+                    live.cropPath?.let(removedCrops::add)
+                }
+                for (row in microscopicRows) {
+                    val live = smartDao.getFaceById(row.faceId) ?: continue
+                    if (live.isExcludedByUser) continue
+                    val owner = live.personId?.let { smartDao.getPersonById(it) } ?: continue
+                    if (owner.personId != row.personId || !isUncuratedUnnamedHuman(owner)) continue
+                    toDelete.add(live.faceId)
+                    touchedItems.add(live.itemId)
+                    affectedPersonIds.add(owner.personId)
+                    live.cropPath?.let(removedCrops::add)
+                }
+                toDelete.chunked(400).forEach { smartDao.deleteFacesByIds(it) }
+                for (pid in affectedPersonIds) {
+                    recalculateClusterAfterRemoval(pid)
+                }
+                touchedItems.chunked(400).forEach { smartDao.refreshHumanFaceCounts(it) }
+            }
+            removedCrops.forEach(faceEngine::deleteCropFile)
+            clusterMutationEpoch.incrementAndGet()
+        }
+        metaPrefs.edit().putInt(KEY_INSTANT_CROWD_PRUNE_VERSION, CURRENT_INSTANT_CROWD_PRUNE_VERSION).apply()
+    }
+
+    /**
      * One-time lightweight verification pass over already-cached `160x160` portrait crops of
      * unnamed, unpinned human clusters to remove 3D prints, figurines, statues, drawings, and
      * tiny blurry background false positives without touching named people or planting user
@@ -6064,36 +6173,17 @@ class SmartRecognitionManager(
         val previousVersion = metaPrefs.getInt(KEY_INANIMATE_PRUNE_VERSION, 0)
         if (previousVersion >= CURRENT_INANIMATE_PRUNE_VERSION) return
 
-        val allActiveLight = smartDao.getAllActiveLightFacesSync()
-        // One-time v8 cleanup: remove stale unmatched background-passerby rows (`personId == null`)
-        // left behind by earlier builds so crowd/back-of-head photos immediately clear "Unnamed" tags.
-        val orphanUnassignedBgFaces = allActiveLight.filter {
-            it.personId == null &&
-                !it.faceId.contains("_manual_") &&
-                !it.faceId.contains("_tap_") &&
-                !isPetFaceId(it.faceId)
-        }
-        if (orphanUnassignedBgFaces.isNotEmpty()) {
-            val orphanCrops = ArrayList<String>(orphanUnassignedBgFaces.size)
-            database.withTransaction {
-                val touchedItems = HashSet<String>(orphanUnassignedBgFaces.size)
-                val toDelete = ArrayList<String>(orphanUnassignedBgFaces.size)
-                for (row in orphanUnassignedBgFaces) {
-                    val live = smartDao.getFaceById(row.faceId) ?: continue
-                    if (live.personId != null || live.isExcludedByUser) continue
-                    toDelete.add(live.faceId)
-                    touchedItems.add(live.itemId)
-                    live.cropPath?.let(orphanCrops::add)
-                }
-                toDelete.chunked(400).forEach { smartDao.deleteFacesByIds(it) }
-                touchedItems.chunked(400).forEach { smartDao.refreshHumanFaceCounts(it) }
-            }
-            orphanCrops.forEach(faceEngine::deleteCropFile)
-            clusterMutationEpoch.incrementAndGet()
-        }
+        // Pass 1 (instant, < 50 ms, zero ML Kit): immediately clear stale orphan & microscopic
+        // unnamed crowd specks in their own atomic transaction so user navigation can never abort it.
+        pruneOrphanAndMicroscopicCrowdSpecksInstant(force = true)
 
-        fun isUncurated(person: PersonClusterEntity): Boolean = !person.isPet && person.name.isBlank() &&
-            !person.isFavorite && !person.isHidden && person.memoryId.isNullOrBlank()
+        val allActiveLight = smartDao.getAllActiveLightFacesSync()
+        val memoriesById = smartDao.getAllSavedPersonMemories().associateBy { it.memoryId }
+        fun isUncurated(person: PersonClusterEntity): Boolean {
+            if (person.isPet || person.name.isNotBlank() || person.isFavorite || person.isHidden) return false
+            val mem = person.memoryId?.let { memoriesById[it] } ?: return true
+            return mem.name.isBlank() && !mem.isFavorite && !mem.isHidden && mem.coverItemId.isNullOrBlank()
+        }
         val uncuratedPersons = smartDao.getAllPersons().filter(::isUncurated)
         val candidatePersonById = uncuratedPersons.associateBy { it.personId }
         if (candidatePersonById.isEmpty()) {
@@ -6119,6 +6209,32 @@ class SmartRecognitionManager(
         val badFaces = ArrayList<LightFaceRow>()
         var interrupted = false
 
+        suspend fun flushBadFacesBatch() {
+            if (badFaces.isEmpty()) return
+            val batch = badFaces.toList()
+            badFaces.clear()
+            val removedCrops = ArrayList<String>(batch.size)
+            database.withTransaction {
+                val affectedPersonIds = HashSet<String>()
+                val affectedItems = HashSet<String>()
+                for (candidate in batch) {
+                    val current = smartDao.getFaceById(candidate.faceId) ?: continue
+                    val owner = current.personId?.let { smartDao.getPersonById(it) } ?: continue
+                    if (owner.personId != candidate.personId || current.cropPath != candidate.cropPath || !isUncurated(owner)) continue
+                    smartDao.deleteFacesByIds(listOf(current.faceId))
+                    affectedPersonIds.add(owner.personId)
+                    affectedItems.add(current.itemId)
+                    current.cropPath?.let(removedCrops::add)
+                }
+                for (pid in affectedPersonIds) {
+                    recalculateClusterAfterRemoval(pid)
+                }
+                affectedItems.chunked(400).forEach { smartDao.refreshHumanFaceCounts(it) }
+            }
+            removedCrops.forEach(faceEngine::deleteCropFile)
+            clusterMutationEpoch.incrementAndGet()
+        }
+
         for (face in activeFaces) {
             if (pauseRequested) {
                 interrupted = true
@@ -6140,9 +6256,10 @@ class SmartRecognitionManager(
             val isUnnamedSingleton = owner.sampleCount <= 1
             // Super-small distant background specks never belong in auto-detected unnamed groups
             if ((isUnnamedSingleton && (box.width < 0.044f || box.height < 0.040f)) ||
-                (box.width < 0.034f || box.height < 0.030f)
+                (box.width < 0.036f || box.height < 0.032f)
             ) {
                 badFaces.add(face)
+                if (badFaces.size >= 30) flushBadFacesBatch()
                 continue
             }
 
@@ -6165,6 +6282,7 @@ class SmartRecognitionManager(
                     )
                 ) {
                     badFaces.add(face)
+                    if (badFaces.size >= 30) flushBadFacesBatch()
                     continue
                 }
 
@@ -6221,34 +6339,16 @@ class SmartRecognitionManager(
                             cropAnimalMass = cropAnimal?.animalMass ?: 0f
                         )
                         ))
-                if (isFake) badFaces.add(face)
+                if (isFake) {
+                    badFaces.add(face)
+                    if (badFaces.size >= 30) flushBadFacesBatch()
+                }
             } finally {
                 bmp.recycle()
             }
         }
 
-        if (badFaces.isNotEmpty()) {
-            val removedCrops = ArrayList<String>()
-            database.withTransaction {
-                val affectedPersonIds = HashSet<String>()
-                val affectedItems = HashSet<String>()
-                for (candidate in badFaces) {
-                    val current = smartDao.getFaceById(candidate.faceId) ?: continue
-                    val owner = current.personId?.let { smartDao.getPersonById(it) } ?: continue
-                    if (owner.personId != candidate.personId || current.cropPath != candidate.cropPath || !isUncurated(owner)) continue
-                    smartDao.deleteFacesByIds(listOf(current.faceId))
-                    affectedPersonIds.add(owner.personId)
-                    affectedItems.add(current.itemId)
-                    current.cropPath?.let(removedCrops::add)
-                }
-                for (pid in affectedPersonIds) {
-                    recalculateClusterAfterRemoval(pid)
-                }
-                affectedItems.chunked(400).forEach { smartDao.refreshHumanFaceCounts(it) }
-            }
-            removedCrops.forEach(faceEngine::deleteCropFile)
-            clusterMutationEpoch.incrementAndGet()
-        }
+        flushBadFacesBatch()
 
         // Auto-cover quality healing (v6): if an auto-selected cover (NOT user-pinned!) on any
         // multi-photo human cluster is a pure hair/wig crop with ZERO facial anatomy (e.g. back of
@@ -11025,6 +11125,7 @@ class SmartRecognitionManager(
         private const val KEY_PERSON_MEMORY_MIGRATED = "smart_person_memory_migrated_v"
         private const val KEY_PET_GROUPING_VERSION = "smart_pet_grouping_version"
         private const val KEY_INANIMATE_PRUNE_VERSION = "smart_inanimate_prune_version"
+        private const val KEY_INSTANT_CROWD_PRUNE_VERSION = "smart_instant_crowd_prune_version"
         private const val KEY_V3_TOMBSTONE_RECOVERED = "smart_v3_tombstone_recovered"
         private const val KEY_FACE_DETECTION_BACKFILL_VERSION = "smart_face_detection_backfill_version"
         private const val KEY_V1_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_ms"
@@ -11038,7 +11139,8 @@ class SmartRecognitionManager(
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 3
-        private const val CURRENT_INANIMATE_PRUNE_VERSION = 8
+        private const val CURRENT_INANIMATE_PRUNE_VERSION = 9
+        private const val CURRENT_INSTANT_CROWD_PRUNE_VERSION = 1
         private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 9
         private const val MAX_CONTOUR_DISK_FILES = 650
         private const val CONTOUR_DISK_TRIM_TARGET = 520
@@ -11306,6 +11408,41 @@ class SmartRecognitionManager(
                         (f.name in supersededNames && f.name !in activeModelNames)
                     )
             }
+        }
+
+        /**
+         * Returns `true` only when a `BACKGROUND_PASSERBY` face has enough resolution and sharpness
+         * for `ArcFace w600k_r50` to reliably recognize an already-known person (`~70-83%` TAR at
+         * `0.0%` FAR on LFW >= 28px); tiny or blurry crowd smudges are skipped completely.
+         */
+        internal fun isReadableBackgroundPasserbyForKnownMatch(
+            box: PersonMemoryEngine.FaceBox,
+            sharpnessScore: Float,
+            edgeAcuityScore: Float
+        ): Boolean {
+            if (box.width < 0.028f || box.height < 0.028f) return false
+            if (sharpnessScore > 0f && sharpnessScore < 10.5f) return false
+            if (edgeAcuityScore > 0f && edgeAcuityScore < 22f) return false
+            return true
+        }
+
+        /**
+         * Instant zero-ML-Kit prune predicate for microscopic distant crowd specks attached to
+         * uncurated unnamed clusters. Protects manual/tap tags, pets, named/favorited/hidden
+         * people, user-assigned anchors, and normal-sized portraits.
+         */
+        internal fun shouldInstantPruneMicroscopicCrowdFace(
+            faceId: String,
+            box: PersonMemoryEngine.FaceBox,
+            ownerSampleCount: Int,
+            isUncuratedUnnamedHuman: Boolean,
+            isUserProtected: Boolean
+        ): Boolean {
+            if (!isUncuratedUnnamedHuman || isUserProtected) return false
+            if (faceId.contains("_manual_") || faceId.contains("_tap_") || isPetFaceId(faceId)) return false
+            if (!box.isValidBox || box.isLegacyWholePhotoPlaceholder) return false
+            if (box.width < 0.036f || box.height < 0.032f) return true
+            return ownerSampleCount <= 1 && (box.width < 0.044f || box.height < 0.040f)
         }
 
         internal data class DeepRescanPlan(
