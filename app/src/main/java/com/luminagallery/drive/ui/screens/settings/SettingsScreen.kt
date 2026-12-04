@@ -99,6 +99,7 @@ import com.luminagallery.drive.domain.model.ThemeMode
 import com.luminagallery.drive.ui.components.BiometricLockHelper
 import com.luminagallery.drive.ui.components.FormatUtils
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
+import com.luminagallery.drive.ui.components.PersonAvatar
 import com.luminagallery.drive.widget.LuminaPhotoWidgetProvider
 import com.luminagallery.drive.widget.WidgetManagerSheetContent
 import com.luminagallery.drive.widget.listPlacedWidgets
@@ -153,6 +154,7 @@ fun SettingsScreen(
     var showCloudProfileDialog by remember { mutableStateOf(false) }
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showRebuildAiDialog by remember { mutableStateOf(false) }
+    var showIgnoredRulesSheet by remember { mutableStateOf(false) }
     var showResetDefaultsDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
 
@@ -596,6 +598,36 @@ fun SettingsScreen(
                         checked = prefs.skipYoungChildrenInPeople,
                         onCheckedChange = viewModel::setSkipYoungChildrenInPeople
                     )
+
+                    OneUiDivider()
+
+                    OneUiActionRow(
+                        title = if (uiState.isOptimizingPeople) "Optimizing People & Pets…" else "Optimize People & Pets",
+                        subtitle = "Global graph regrouping on saved AI embeddings (~3s, zero rescan, preserves all names & rejections)",
+                        enabled = !smartProg.isIndexing && !uiState.isOptimizingPeople,
+                        trailingContent = if (uiState.isOptimizingPeople) {
+                            {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        } else null,
+                        onClick = viewModel::optimizePeopleClusters
+                    )
+
+                    if (uiState.ignoredSignatures.isNotEmpty()) {
+                        OneUiDivider()
+                        val sigCount = uiState.ignoredSignatures.size
+                        val totalBlocked = uiState.ignoredSignatures.sumOf { it.matchCount }
+                        OneUiActionRow(
+                            title = "Taught 'Not a face' rules ($sigCount)",
+                            subtitle = "Blocking $totalBlocked recurring poster / non-face detections · tap to review or undo",
+                            showChevron = true,
+                            onClick = { showIgnoredRulesSheet = true }
+                        )
+                    }
 
                     OneUiDivider()
 
@@ -1362,6 +1394,98 @@ fun SettingsScreen(
                 TextButton(onClick = { showRebuildAiDialog = false }) { Text("Cancel") }
             }
         )
+    }
+
+    if (showIgnoredRulesSheet) {
+        if (uiState.ignoredSignatures.isEmpty()) {
+            LaunchedEffect(Unit) { showIgnoredRulesSheet = false }
+        } else {
+            ModalBottomSheet(
+                onDismissRequest = { showIgnoredRulesSheet = false },
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Taught 'Not a face' rules",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Text(
+                                text = "Posters, figurines & non-faces you taught the AI to ignore. Undo any rule anytime.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                viewModel.clearAllIgnoredSignatures()
+                                showIgnoredRulesSheet = false
+                            }
+                        ) {
+                            Text("Clear all", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(
+                            items = uiState.ignoredSignatures,
+                            key = { _, sig -> sig.signatureId }
+                        ) { _, sig ->
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    PersonAvatar(
+                                        cropPath = sig.cropPath,
+                                        contentDescription = sig.label,
+                                        size = 44.dp
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = sig.label.ifBlank { "Ignored non-face" },
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (sig.matchCount <= 1) "Blocked 1 detection" else "Blocked ${sig.matchCount} detections",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    TextButton(onClick = { viewModel.removeIgnoredSignature(sig.signatureId) }) {
+                                        Text("Undo", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
+        }
     }
 
     if (showResetDefaultsDialog) {

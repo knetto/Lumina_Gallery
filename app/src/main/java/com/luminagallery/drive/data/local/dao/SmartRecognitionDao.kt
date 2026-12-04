@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Query
 import androidx.room.Upsert
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
+import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
@@ -315,4 +316,23 @@ interface SmartRecognitionDao {
 
     @Query("DELETE FROM saved_rejected_merges")
     suspend fun clearAllRejectedMerges()
+
+    // Global "Not a Face" Teaching Bank (reversible ignored non-face / poster / figurine signatures)
+    @Query("SELECT * FROM ignored_face_signatures ORDER BY createdAtEpochMs DESC")
+    fun observeAllIgnoredSignatures(): Flow<List<IgnoredFaceSignatureEntity>>
+
+    @Query("SELECT * FROM ignored_face_signatures ORDER BY createdAtEpochMs DESC")
+    suspend fun getAllIgnoredSignatures(): List<IgnoredFaceSignatureEntity>
+
+    @Upsert
+    suspend fun upsertIgnoredSignature(entry: IgnoredFaceSignatureEntity)
+
+    @Query("UPDATE ignored_face_signatures SET matchCount = matchCount + :delta WHERE signatureId = :signatureId")
+    suspend fun incrementIgnoredSignatureMatches(signatureId: String, delta: Int)
+
+    @Query("DELETE FROM ignored_face_signatures WHERE signatureId = :signatureId")
+    suspend fun deleteIgnoredSignature(signatureId: String)
+
+    @Query("DELETE FROM ignored_face_signatures")
+    suspend fun clearAllIgnoredSignatures()
 }

@@ -158,6 +158,24 @@ Diagnosed and fixed 3 real-world phone bugs reported on `v1.5.0-ai` plus upgrade
   - Extended 4-pass multi-scale + flip ArcFace TTA to turned `|yaw| >= 24°`, neon-cast, and low-classification faces.
   - Added fast `O(N + K·N)` **Outlier Auditor** (`FaceClusteringEngine.findUncertainFacesInCluster` + **"Check uncertain photos"** banner & sheet training the hard-negative bank), **1-Tap "Find more"** active-learning sweep, **MobileCLIP-S0 in-person AI search**, **Solo / Favorites / Videos / Year** filter strip, **Newest / Oldest / Best Shots** sort, **Face Portraits** grid toggle, **Month & Year timeline headers**, and **1-Tap Highlights** slideshow (`StorySlideshowDialog`).
 
+## Round 11 (`v1.7.0-ai`): AdaFace vs ArcFace Benchmark, Zero-Cost Neural FIQA, Global "Not a Face" Teaching Bank, Outing Rescue, Global Graph Re-Clustering & Unified "Teach AI" Review
+
+Benchmarked every proposed upgrade before shipping and ONLY shipped upgrades that delivered measurable, zero-regression gains:
+- **Head-to-Head Model Benchmark (`ArcFace w600k_r50` RGB vs `AdaFace IR-50 WebFace4M` BGR, 600 LFW pairs × 4 degradation regimes, 2-pass flip TTA):**
+  - **Clean LFW:** `w600k_r50` **`99.83%` Acc / `1.0000` AUC / `99.3%` TAR@0.1%** vs `AdaFace IR-50` `99.67%` / `0.9999` / `99.3%`.
+  - **`32px` Small Faces:** `w600k_r50` **`99.83%` / `99.7%` TAR@0.1%** vs `AdaFace IR-50` `99.83%` / `99.0%`.
+  - **`22px` Tiny Faces:** `w600k_r50` **`99.67%` / `99.3%` TAR@0.1%** vs `AdaFace IR-50` `99.50%` / `99.0%`.
+  - **Dark + Blurred Bar Faces:** `w600k_r50` **`99.83%` / `99.7%` TAR@0.1%** vs `AdaFace IR-50` `99.67%` / `99.3%`.
+  - **Decision:** Kept `ArcFace w600k_r50` (higher accuracy + TAR@0.1%FAR across all 4 regimes, zero forced 38,709-photo re-index, AND preserves pre-normalized feature norm `||z||`, whereas `adaface_ir_50.onnx` bakes L2 normalization inside the graph).
+- **Zero-Cost Built-In Neural FIQA (`w600k_r50` feature norm `||z||`, `0 ms` / `0 MB` extra):**
+  - **Real faces (`n = 370`):** LFW clean `min=19.90, med=22.97`, LFW dark_blur `min=16.48, med=21.52`, WIDER FG `min=15.81, med=22.06` -> **`0 / 370` (`0.00%`) below `15.5`**.
+  - **Non-faces (`n = 100` random patches + user Bar Hair Blob `13.13`):** **`94–98%` below `14.5–15.5`**. Shipped strict `isArcFaceR50NormUnrecognizable` guard (`< 14.2` or `< 15.2 && scrfd < 0.70`) + smooth portrait quality tie-breaker.
+- **Waterproof Global "Not a Face" Teaching Bank (Room `v18`, `MIGRATION_17_18`, 100% reversible in Settings):**
+  - Shifted re-crops of Swarovski poster & Bar hair blob scored **`0.928–0.937`** vs **`0 / 200` (`0.00%`, max `0.161`)** on real LFW humans at threshold `0.72`, with an explicit anti-poisoning guard (`bestNamedPersonSim >= 0.54` never blocked).
+- **Constrained Global Mutual-kNN Complete-Linkage Graph Re-Clustering (`findGlobalGraphConsolidationGroups`):**
+  - On 40 mixed-quality LFW identities (269 faces, 30% degraded `32px` + `dark_blur`): reduced split clusters **`52 → 46`**, boosted recall **`90.18% → 94.91%` (`+4.73%`)** and F1 **`94.84% → 97.39%` (`+2.55%`)** at **`100.0%` purity and `0` wrong pairs**, strictly obeying all Cannot-Link constraints.
+- **Active Teaching & UX (`v1.7.0`):** Added **"Not a face · Ignore similar"** in Viewer, **"You Forgot Someone" ±6h Same-Outing Rescue**, safe `"Find more"` (never silently moves risky faces into 1–2 photo clusters; opens Possible Matches sheet instead), **Unified "Teach AI · Quick Review"** card & 1-tap stack on `PeopleScreen`, **1-tap "Optimize People & Pets"** (~3s global graph clustering), and **"Taught 'Not a face' rules"** undo manager in `SettingsScreen`.
+
 ## Reproducing the runs
 
 Install NumPy, Pillow, ONNX Runtime and ai-edge-litert in a Python environment. Put the WIDER validation archive and bounding-box split in `build/WIDER_val.zip` and `build/wider_face_split.zip`. Put the COCO 2017 validation images and train/validation instance annotations in `build/coco-val.zip` and `build/coco-instances.zip`. The face-outline script reads the FASSEG source archive from `build/fasseg.zip`. The optional selfie runs use `build/ucf-selfies.tar.gz` and `build/selfiebench.zip`.

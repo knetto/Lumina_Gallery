@@ -313,3 +313,53 @@ data class SavedRejectedMergeEntity(
     val memoryIdB: String,
     val createdAtEpochMs: Long
 )
+
+/**
+ * Durable on-device Global "Not a Face" Teaching Bank entry: stores the exact visual signature
+ * of a poster, figurine, statue, mannequin, or hair-blob hallucination the user explicitly marked
+ * as "Not a real person · Ignore similar", suppressing recurring false detections across the
+ * library while staying 100% transparent and reversible from Settings.
+ */
+@Entity(
+    tableName = "ignored_face_signatures",
+    indices = [
+        Index(value = ["entityKind"]),
+        Index(value = ["createdAtEpochMs"])
+    ]
+)
+data class IgnoredFaceSignatureEntity(
+    @PrimaryKey
+    val signatureId: String,
+    val embeddingBlob: ByteArray,
+    val semanticBlob: ByteArray = ByteArray(0),
+    val entityKind: String = PersonClusterEntity.KIND_HUMAN,
+    val label: String = "",
+    val cropPath: String? = null,
+    val matchCount: Int = 1,
+    val createdAtEpochMs: Long
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is IgnoredFaceSignatureEntity) return false
+        return signatureId == other.signatureId &&
+            embeddingBlob.contentEquals(other.embeddingBlob) &&
+            semanticBlob.contentEquals(other.semanticBlob) &&
+            entityKind == other.entityKind &&
+            label == other.label &&
+            cropPath == other.cropPath &&
+            matchCount == other.matchCount &&
+            createdAtEpochMs == other.createdAtEpochMs
+    }
+
+    override fun hashCode(): Int {
+        var result = signatureId.hashCode()
+        result = 31 * result + embeddingBlob.contentHashCode()
+        result = 31 * result + semanticBlob.contentHashCode()
+        result = 31 * result + entityKind.hashCode()
+        result = 31 * result + label.hashCode()
+        result = 31 * result + (cropPath?.hashCode() ?: 0)
+        result = 31 * result + matchCount
+        result = 31 * result + createdAtEpochMs.hashCode()
+        return result
+    }
+}

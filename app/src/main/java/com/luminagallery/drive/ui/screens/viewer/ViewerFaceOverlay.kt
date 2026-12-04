@@ -44,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropFree
@@ -1665,6 +1666,7 @@ internal fun FaceRescanLinkBottomSheet(
     onAdjustBox: () -> Unit,
     onOpenPersonAlbum: ((personId: String) -> Unit)?,
     onRemoveDetection: ((faceId: String) -> Unit)?,
+    onIgnoreSimilar: ((faceId: String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val imageLoader = LocalGalleryImageLoader.current
@@ -2016,29 +2018,53 @@ internal fun FaceRescanLinkBottomSheet(
                 }
             }
 
-            // Optional "Remove false detection" footer for existing boxes
+            // Optional "Remove / Ignore similar (Not a face)" footer for existing boxes
             val existingId = scanResult.existingFaceId
-            if (existingId != null && onRemoveDetection != null) {
+            if (existingId != null && (onRemoveDetection != null || onIgnoreSimilar != null)) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(
-                        onClick = { onRemoveDetection(existingId) }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(17.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "Remove this detection",
-                            color = MaterialTheme.colorScheme.error,
-                            fontWeight = FontWeight.Medium
-                        )
+                    if (onIgnoreSimilar != null) {
+                        TextButton(
+                            onClick = { onIgnoreSimilar(existingId) }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Block,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "Not a face · Ignore similar",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.width(1.dp))
+                    }
+                    if (onRemoveDetection != null) {
+                        TextButton(
+                            onClick = { onRemoveDetection(existingId) }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "Remove",
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
             }

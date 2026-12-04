@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.luminagallery.drive.AppContainer
 import com.luminagallery.drive.data.local.PreferencesManager
+import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
 import com.luminagallery.drive.data.remote.NetworkMonitor
 import com.luminagallery.drive.data.remote.auth.CredentialStore
 import com.luminagallery.drive.data.remote.auth.ServiceAccountTokenManager
@@ -70,6 +71,8 @@ data class SettingsUiState(
     val recognizedPetsCount: Int = 0,
     val ocrIndexedPhotoCount: Int = 0,
     val aiDiagnostics: AiEngineDiagnostics = AiEngineDiagnostics(),
+    val ignoredSignatures: List<IgnoredFaceSignatureEntity> = emptyList(),
+    val isOptimizingPeople: Boolean = false,
     val snackbarMessage: String? = null
 )
 
@@ -93,6 +96,7 @@ class SettingsViewModel(
     val updateState: StateFlow<AppUpdateState> = appUpdateManager.state
 
     private val isClearingCacheFlow = MutableStateFlow(false)
+    private val isOptimizingPeopleFlow = MutableStateFlow(false)
     private val aiDiagnosticsFlow = MutableStateFlow(AiEngineDiagnostics())
     private val snackbarFlow = MutableStateFlow<String?>(null)
 
@@ -181,15 +185,20 @@ class SettingsViewModel(
         combine(
             cloudProfileSyncManager.status,
             smartStatusFlow,
-            aiDiagnosticsFlow
-        ) { cloud, ai, diag -> Triple(cloud, ai, diag) }
-    ) { account, prefs, stats, local, (cloudSync, aiStatus, diag) ->
+            aiDiagnosticsFlow,
+            smartRecognitionManager.allIgnoredSignaturesFlow,
+            isOptimizingPeopleFlow
+        ) { cloud, ai, diag, ignoredSigs, optimizing ->
+            SettingsAiBundle(cloud, ai, diag, ignoredSigs, optimizing)
+        }
+    ) { account, prefs, stats, local, bundle ->
+        val aiStatus = bundle.aiStatus
         SettingsUiState(
             serviceAccountState = account,
             preferences = prefs,
             storageStats = stats,
             syncStatus = local.syncStatus,
-            cloudProfileSyncStatus = cloudSync,
+            cloudProfileSyncStatus = bundle.cloudSync,
             networkState = local.networkState,
             hiddenAlbumCount = local.hiddenAlbumCount,
             ignoredCleanOutCount = local.ignoredCleanOutCount,
@@ -201,7 +210,9 @@ class SettingsViewModel(
             recognizedPeopleCount = aiStatus.peopleCount,
             recognizedPetsCount = aiStatus.petsCount,
             ocrIndexedPhotoCount = aiStatus.ocrIndexedCount,
-            aiDiagnostics = diag,
+            aiDiagnostics = bundle.diagnostics,
+            ignoredSignatures = bundle.ignoredSignatures,
+            isOptimizingPeople = bundle.isOptimizingPeople,
             snackbarMessage = local.snackbarMessage
         )
     }.stateIn(
@@ -254,6 +265,42 @@ class SettingsViewModel(
                 removed == 1 -> "Cleaned up 1 blurry background face"
                 else -> "Cleaned up $removed blurry background faces"
             }
+        }
+    }
+
+    fun optimizePeopleClusters() {
+        if (isOptimizingPeopleFlow.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            isOptimizingPeopleFlow.value = true
+            try {
+                val res = smartRecognitionManager.optimizeAllClustersGlobally()
+                aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
+                snackbarFlow.value = when {
+                    res.totalChanges == 0 -> "People & Pets are already cleanly grouped"
+                    res.mergedClustersCount > 0 && res.pulledFacesCount > 0 ->
+                        "Optimized · merged ${res.mergedClustersCount} split group(s) & matched ${res.pulledFacesCount} face(s)"
+                    res.mergedClustersCount > 0 ->
+                        "Optimized · merged ${res.mergedClustersCount} split group(s)"
+                    else ->
+                        "Optimized · matched ${res.pulledFacesCount} additional face(s)"
+                }
+            } finally {
+                isOptimizingPeopleFlow.value = false
+            }
+        }
+    }
+
+    fun removeIgnoredSignature(signatureId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            smartRecognitionManager.removeIgnoredSignature(signatureId)
+            snackbarFlow.value = "Removed taught ignore rule"
+        }
+    }
+
+    fun clearAllIgnoredSignatures() {
+        viewModelScope.launch(Dispatchers.IO) {
+            smartRecognitionManager.clearAllIgnoredSignatures()
+            snackbarFlow.value = "Cleared all taught 'Not a face' rules"
         }
     }
 
@@ -677,6 +724,14 @@ class SettingsViewModel(
         val offlineBytes: Long,
         val isClearingCache: Boolean,
         val snackbarMessage: String?
+    )
+
+    private data class SettingsAiBundle(
+        val cloudSync: CloudProfileSyncStatus,
+        val aiStatus: SettingsAiStatus,
+        val diagnostics: AiEngineDiagnostics,
+        val ignoredSignatures: List<IgnoredFaceSignatureEntity>,
+        val isOptimizingPeople: Boolean
     )
 
     private data class SettingsAiStatus(

@@ -65,7 +65,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Face
@@ -92,6 +94,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
@@ -101,6 +104,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.Composable
@@ -218,6 +222,7 @@ fun PeopleScreen(
     var showCombineDialog by remember { mutableStateOf(false) }
     var combineSingleSourcePerson by remember { mutableStateOf<PersonSummary?>(null) }
     var showRebuildConfirmDialog by remember { mutableStateOf(false) }
+    var showTeachAiSheet by remember { mutableStateOf(false) }
     var renameTargetPerson by remember { mutableStateOf<PersonSummary?>(null) }
     var showHideSingleUnnamedDialog by remember { mutableStateOf<List<String>?>(null) }
     var fullPhotoPreview by remember { mutableStateOf<PersonPhotoPreviewRequest?>(null) }
@@ -269,7 +274,11 @@ fun PeopleScreen(
             var offset = 0
             if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0) offset += 1
             if (showCategoryChips) offset += 1
-            if (!uiState.showHiddenSection && !uiState.isSelectionMode && uiState.mergeSuggestions.isNotEmpty()) offset += 1
+            val hasTopReviewCard = !uiState.showHiddenSection && !uiState.isSelectionMode && (
+                (uiState.teachAiQueue.isNotEmpty() && !uiState.teachAiDismissed) ||
+                    uiState.mergeSuggestions.isNotEmpty()
+                )
+            if (hasTopReviewCard) offset += 1
             val recurring = if (uiState.showHiddenSection) {
                 activeList
             } else {
@@ -443,6 +452,19 @@ fun PeopleScreen(
                                     onClick = {
                                         showOverflowMenu = false
                                         viewModel.toggleSkipYoungChildren()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (uiState.isOptimizingClusters) "Optimizing People & Pets…"
+                                            else "Optimize People & Pets"
+                                        )
+                                    },
+                                    enabled = !uiState.isOptimizingClusters && !uiState.progress.isIndexing,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        viewModel.optimizeAllClusters()
                                     }
                                 )
                                 DropdownMenuItem(
@@ -654,9 +676,23 @@ fun PeopleScreen(
                     }
                 }
 
-                // Interactive "Same person?" merge suggestion card (Google Photos / Apple Photos style)
+                // Unified "Teach AI · Quick Review" card (aggregates high-impact merges, borderline
+                // named matches, stray outliers & suspicious non-face detections into 1 clean stack!)
+                val showTeachCard = !uiState.showHiddenSection && !uiState.isSelectionMode &&
+                    uiState.teachAiQueue.isNotEmpty() && !uiState.teachAiDismissed
                 val topSuggestion = uiState.mergeSuggestions.firstOrNull()
-                if (!uiState.showHiddenSection && !uiState.isSelectionMode && topSuggestion != null) {
+                if (showTeachCard) {
+                    item(key = "teach_ai_review_card", span = { GridItemSpan(maxLineSpan) }) {
+                        TeachAiQuickReviewBannerCard(
+                            items = uiState.teachAiQueue,
+                            onStartReview = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showTeachAiSheet = true
+                            },
+                            onDismiss = viewModel::dismissTeachAiBanner
+                        )
+                    }
+                } else if (!uiState.showHiddenSection && !uiState.isSelectionMode && topSuggestion != null) {
                     item(key = "merge_suggestion_card", span = { GridItemSpan(maxLineSpan) }) {
                         MergeSuggestionCard(
                             suggestion = topSuggestion,
@@ -1001,6 +1037,26 @@ fun PeopleScreen(
     }
 
     // Drag-to-Combine confirmation dialog (dropping one person circle onto another)
+    if (showTeachAiSheet) {
+        if (uiState.teachAiQueue.isEmpty()) {
+            LaunchedEffect(Unit) { showTeachAiSheet = false }
+        } else {
+            TeachAiReviewSheet(
+                items = uiState.teachAiQueue,
+                isUnmeteredWifi = uiState.isUnmeteredWifi,
+                onPositive = { item ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.handleTeachAiPositive(item)
+                },
+                onNegative = { item ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.handleTeachAiNegative(item)
+                },
+                onDismiss = { showTeachAiSheet = false }
+            )
+        }
+    }
+
     pendingDragCombinePair?.let { (dragged, target) ->
         val (primary, secondary) = remember(dragged.personId, target.personId) {
             PeopleViewModel.resolveCombineOrder(dragged = dragged, target = target)
@@ -2816,6 +2872,377 @@ internal fun PersonFullPhotoPreviewDialog(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TeachAiQuickReviewBannerCard(
+    items: List<TeachAiReviewItemUi>,
+    onStartReview: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val mergeCount = items.count { it is TeachAiReviewItemUi.MergePair }
+    val matchCount = items.count { it is TeachAiReviewItemUi.PossibleMatch }
+    val auditCount = items.count { it is TeachAiReviewItemUi.UncertainOutlier || it is TeachAiReviewItemUi.SuspiciousUnnamed }
+    val subtitleText = buildList {
+        if (mergeCount > 0) add("$mergeCount merge${if (mergeCount > 1) "s" else ""}")
+        if (matchCount > 0) add("$matchCount match${if (matchCount > 1) "es" else ""}")
+        if (auditCount > 0) add("$auditCount check${if (auditCount > 1) "s" else ""}")
+    }.joinToString(" · ").ifBlank { "1-tap feedback sharpens recognition" }
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onStartReview)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Teach AI · ${items.size} quick check${if (items.size > 1) "s" else ""}",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.primary
+            ) {
+                Text(
+                    text = "Review",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(28.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TeachAiReviewSheet(
+    items: List<TeachAiReviewItemUi>,
+    isUnmeteredWifi: Boolean,
+    onPositive: (TeachAiReviewItemUi) -> Unit,
+    onNegative: (TeachAiReviewItemUi) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = LocalContext.current
+    val imageLoader = LocalGalleryImageLoader.current
+    val active = items.firstOrNull() ?: return
+
+    val titleText = when (active) {
+        is TeachAiReviewItemUi.MergePair -> if (active.suggestion.target.isPet) "Same pet?" else "Same person?"
+        is TeachAiReviewItemUi.PossibleMatch -> "Is this ${active.targetPerson.displayTitle}?"
+        is TeachAiReviewItemUi.UncertainOutlier -> "Still ${active.ownerPerson.displayTitle}?"
+        is TeachAiReviewItemUi.SuspiciousUnnamed -> "Is this a real person?"
+    }
+    val subText = when (active) {
+        is TeachAiReviewItemUi.MergePair ->
+            "${items.size} left · Combine ${active.suggestion.target.photoCount} + ${active.suggestion.source.photoCount} photos (${(active.suggestion.similarity * 100f).roundToInt().coerceIn(1, 99)}%)"
+        is TeachAiReviewItemUi.PossibleMatch ->
+            "${items.size} left · ${(active.similarity * 100f).roundToInt().coerceIn(1, 99)}% match"
+        is TeachAiReviewItemUi.UncertainOutlier ->
+            "${items.size} left · low confidence (${(active.similarity * 100f).roundToInt().coerceIn(1, 99)}%)"
+        is TeachAiReviewItemUi.SuspiciousUnnamed ->
+            "${items.size} left · low-clarity 1-photo detection"
+    }
+    val helperText = when (active) {
+        is TeachAiReviewItemUi.MergePair -> "Combining merges all photos & keeps both appearances. Saying Different prevents future mix-ups."
+        is TeachAiReviewItemUi.PossibleMatch -> "Confirming teaches this look & finds more photos. Rejecting trains the look-alike filter."
+        is TeachAiReviewItemUi.UncertainOutlier -> "Removing trains the AI to repel look-alikes. Keeping locks this photo permanently."
+        is TeachAiReviewItemUi.SuspiciousUnnamed -> "Marking Not a face ignores similar posters/non-faces across your entire library (reversible in Settings)."
+    }
+    val positiveLabel = when (active) {
+        is TeachAiReviewItemUi.MergePair -> "Yes, combine"
+        is TeachAiReviewItemUi.PossibleMatch -> "Yes, it's ${active.targetPerson.displayTitle}"
+        is TeachAiReviewItemUi.UncertainOutlier -> "Keep"
+        is TeachAiReviewItemUi.SuspiciousUnnamed -> "Keep person"
+    }
+    val negativeLabel = when (active) {
+        is TeachAiReviewItemUi.MergePair -> "Different"
+        is TeachAiReviewItemUi.PossibleMatch -> "Not ${active.targetPerson.displayTitle}"
+        is TeachAiReviewItemUi.UncertainOutlier -> "Not ${active.ownerPerson.displayTitle}"
+        is TeachAiReviewItemUi.SuspiciousUnnamed -> "Not a face"
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = titleText,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close")
+                }
+            }
+
+            if (active is TeachAiReviewItemUi.MergePair) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        PersonAvatar(
+                            cropPath = active.suggestion.target.coverCropPath,
+                            contentDescription = active.suggestion.target.displayTitle,
+                            size = 96.dp,
+                            isPet = active.suggestion.target.isPet,
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = active.suggestion.target.displayTitle,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "${active.suggestion.target.photoCount} photos",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Merge,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        PersonAvatar(
+                            cropPath = active.suggestion.source.coverCropPath,
+                            contentDescription = active.suggestion.source.displayTitle,
+                            size = 96.dp,
+                            isPet = active.suggestion.source.isPet,
+                            borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = active.suggestion.source.displayTitle,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "${active.suggestion.source.photoCount} photos",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                val previewItem: MediaItem
+                val cropPath: String?
+                val isPet: Boolean
+                when (active) {
+                    is TeachAiReviewItemUi.PossibleMatch -> {
+                        previewItem = active.item
+                        cropPath = active.cropPath
+                        isPet = active.targetPerson.isPet
+                    }
+                    is TeachAiReviewItemUi.UncertainOutlier -> {
+                        previewItem = active.item
+                        cropPath = active.cropPath
+                        isPet = active.ownerPerson.isPet
+                    }
+                    is TeachAiReviewItemUi.SuspiciousUnnamed -> {
+                        previewItem = active.item
+                        cropPath = active.cropPath
+                        isPet = active.person.isPet
+                    }
+                    is TeachAiReviewItemUi.MergePair -> return@Column
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(265.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val model: Any? = when {
+                        previewItem.isLocal && !previewItem.localContentUri.isNullOrBlank() ->
+                            Uri.parse(previewItem.localContentUri)
+                        !previewItem.isLocal ->
+                            DriveThumbnailRequest(
+                                fileId = previewItem.id,
+                                thumbnailLink = previewItem.thumbnailLink,
+                                isUnmeteredWifi = isUnmeteredWifi,
+                                isVideo = previewItem.isVideo,
+                                sizeBytes = previewItem.sizeBytes,
+                                requestedMaxPx = if (isUnmeteredWifi) 960 else 640
+                            )
+                        else -> null
+                    }
+                    val request = remember(model) {
+                        ImageRequest.Builder(context)
+                            .data(model)
+                            .crossfade(true)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = request,
+                        imageLoader = imageLoader,
+                        contentDescription = previewItem.name,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (!cropPath.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(12.dp)
+                        ) {
+                            PersonAvatar(
+                                cropPath = cropPath,
+                                contentDescription = null,
+                                size = 64.dp,
+                                isPet = isPet,
+                                borderColor = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = helperText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onNegative(active) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 14.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (active is TeachAiReviewItemUi.SuspiciousUnnamed) Icons.Rounded.Block else Icons.Rounded.Close,
+                            contentDescription = null,
+                            tint = if (active is TeachAiReviewItemUi.SuspiciousUnnamed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = negativeLabel,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Button(
+                    onClick = { onPositive(active) },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = positiveLabel,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

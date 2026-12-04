@@ -535,7 +535,9 @@ fun PersonDetailScreen(
                                             AssistChip(
                                                 onClick = {
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    viewModel.findMorePhotos()
+                                                    viewModel.findMorePhotos(
+                                                        onHasPossibleMatchesToReview = { showPossibleMatchesSheet = true }
+                                                    )
                                                 },
                                                 enabled = !uiState.isFindingMorePhotos,
                                                 leadingIcon = {

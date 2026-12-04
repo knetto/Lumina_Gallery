@@ -22,6 +22,7 @@ import com.luminagallery.drive.data.local.entity.FavoriteItemEntity
 import com.luminagallery.drive.data.local.entity.FavoriteStoryEntity
 import com.luminagallery.drive.data.local.entity.HiddenAlbumEntity
 import com.luminagallery.drive.data.local.entity.IgnoredCleanOutEntity
+import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
 import com.luminagallery.drive.data.local.entity.LockedAlbumEntity
 import com.luminagallery.drive.data.local.entity.MediaAnnotationEntity
 import com.luminagallery.drive.data.local.entity.OfflinePinnedEntity
@@ -58,9 +59,10 @@ import com.luminagallery.drive.data.local.entity.SyncStateEntity
         PhotoSmartIndexEntity::class,
         SavedPersonMemoryEntity::class,
         SavedPersonAnchorEntity::class,
-        SavedRejectedMergeEntity::class
+        SavedRejectedMergeEntity::class,
+        IgnoredFaceSignatureEntity::class
     ],
-    version = 17,
+    version = 18,
     exportSchema = true
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -434,6 +436,32 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ignored_face_signatures` (
+                        `signatureId` TEXT NOT NULL,
+                        `embeddingBlob` BLOB NOT NULL,
+                        `semanticBlob` BLOB NOT NULL,
+                        `entityKind` TEXT NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `cropPath` TEXT,
+                        `matchCount` INTEGER NOT NULL,
+                        `createdAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`signatureId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_ignored_face_signatures_entityKind` ON `ignored_face_signatures` (`entityKind`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_ignored_face_signatures_createdAtEpochMs` ON `ignored_face_signatures` (`createdAtEpochMs`)"
+                )
+            }
+        }
+
         fun build(context: Context): GalleryDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -456,7 +484,8 @@ abstract class GalleryDatabase : RoomDatabase() {
                     MIGRATION_13_14,
                     MIGRATION_14_15,
                     MIGRATION_15_16,
-                    MIGRATION_16_17
+                    MIGRATION_16_17,
+                    MIGRATION_17_18
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

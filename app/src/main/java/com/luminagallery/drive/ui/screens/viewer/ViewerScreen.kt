@@ -1681,6 +1681,18 @@ fun ViewerScreen(
                     viewModel.showMessage("Removed face detection")
                 }
             },
+            onIgnoreSimilar = { faceIdToIgnore ->
+                activeTargetedFaceScan = null
+                coroutineScope.launch {
+                    val removedTotal = appContainer.smartRecognitionManager.teachNotAFaceAndIgnoreSimilar(faceIdToIgnore)
+                    val msg = if (removedTotal > 1) {
+                        "Ignored · removed $removedTotal similar non-face detections (undo in Settings)"
+                    } else {
+                        "Ignored similar non-faces across your library (undo in Settings)"
+                    }
+                    viewModel.showMessage(msg)
+                }
+            },
             onDismiss = { activeTargetedFaceScan = null }
         )
     }

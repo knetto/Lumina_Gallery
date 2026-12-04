@@ -50,6 +50,15 @@ class FaceEmbeddingEngine(private val context: Context) {
     val activeModelAssetName: String
         get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
 
+    val isFlagshipR50Active: Boolean
+        get() = activeModelAssetName == FLAGSHIP_MODEL_ASSET_NAME
+
+    data class EmbeddingWithNorm(
+        val embedding: FloatArray,
+        val rawFeatureNorm: Float,
+        val isFlagshipR50: Boolean
+    )
+
     private fun hasAsset(assetName: String): Boolean = runCatching {
         context.assets.open(assetName).close()
         true
@@ -475,12 +484,28 @@ class FaceEmbeddingEngine(private val context: Context) {
         source: Bitmap,
         candidate: DetectedFaceCandidate,
         enhancedMultiScaleTta: Boolean = false
-    ): FloatArray? {
+    ): FloatArray? = computeEmbeddingWithNorm(
+        source = source,
+        candidate = candidate,
+        enhancedMultiScaleTta = enhancedMultiScaleTta
+    )?.embedding
+
+    /**
+     * Computes the L2-normalized ArcFace embedding alongside its average pre-normalized feature
+     * norm (`||z||`) at zero extra compute cost — serving as a built-in neural Face Image Quality
+     * Assessment (FIQA) score on Flagship `w600k_r50` (`19–27` real faces vs `8–14.5` non-faces).
+     */
+    fun computeEmbeddingWithNorm(
+        source: Bitmap,
+        candidate: DetectedFaceCandidate,
+        enhancedMultiScaleTta: Boolean = false
+    ): EmbeddingWithNorm? {
         if (ensureSession() == null) return null
         val useMultiScaleTta = enhancedMultiScaleTta ||
             kotlin.math.abs(candidate.eulerY) >= 20f ||
             kotlin.math.abs(candidate.eulerZ) >= 18f
         val embeddings = ArrayList<FloatArray>(if (useMultiScaleTta) 4 else 2)
+        val rawNorms = ArrayList<Float>(if (useMultiScaleTta) 4 else 2)
 
         val primaryCrop = extractCanonicalRecognitionCrop(
             source = source,
@@ -489,7 +514,7 @@ class FaceEmbeddingEngine(private val context: Context) {
             templateScaleFactor = 1.0f
         ) ?: return null
         try {
-            runInferenceFlippedPair(primaryCrop, embeddings)
+            runInferenceFlippedPair(primaryCrop, embeddings, rawNorms)
         } finally {
             primaryCrop.recycle()
         }
@@ -503,7 +528,7 @@ class FaceEmbeddingEngine(private val context: Context) {
             )
             if (wideCrop != null) {
                 try {
-                    runInferenceFlippedPair(wideCrop, embeddings)
+                    runInferenceFlippedPair(wideCrop, embeddings, rawNorms)
                 } finally {
                     wideCrop.recycle()
                 }
@@ -511,11 +536,17 @@ class FaceEmbeddingEngine(private val context: Context) {
         }
 
         if (embeddings.isEmpty()) return null
-        return if (embeddings.size == 1) {
+        val merged = if (embeddings.size == 1) {
             FaceClusteringEngine.l2Normalize(embeddings[0])
         } else {
             FaceClusteringEngine.averageNormalizedEmbeddings(embeddings)
         }
+        val avgNorm = if (rawNorms.isNotEmpty()) rawNorms.average().toFloat() else 0f
+        return EmbeddingWithNorm(
+            embedding = merged,
+            rawFeatureNorm = avgNorm,
+            isFlagshipR50 = isFlagshipR50Active
+        )
     }
 
     /**
@@ -525,13 +556,19 @@ class FaceEmbeddingEngine(private val context: Context) {
     fun computeEmbeddingFromCrop(faceCrop: Bitmap): FloatArray? {
         if (ensureSession() == null) return null
         val embeddings = ArrayList<FloatArray>(2)
-        runInferenceFlippedPair(faceCrop, embeddings)
+        runInferenceFlippedPair(faceCrop, embeddings, null)
         if (embeddings.isEmpty()) return null
         return if (embeddings.size == 1) {
             FaceClusteringEngine.l2Normalize(embeddings[0])
         } else {
             FaceClusteringEngine.averageNormalizedEmbeddings(embeddings)
         }
+    }
+
+    private fun vectorL2Norm(v: FloatArray): Float {
+        var sumSq = 0.0
+        for (x in v) sumSq += x.toDouble() * x.toDouble()
+        return kotlin.math.sqrt(sumSq).toFloat()
     }
 
     /**
@@ -541,7 +578,8 @@ class FaceEmbeddingEngine(private val context: Context) {
      */
     private fun runInferenceFlippedPair(
         bitmap: Bitmap,
-        outEmbeddings: MutableList<FloatArray>
+        outEmbeddings: MutableList<FloatArray>,
+        outRawNorms: MutableList<Float>? = null
     ) = synchronized(inferenceLock) {
         val session = ensureSession() ?: return@synchronized
         val env = ortEnv ?: return@synchronized
@@ -591,6 +629,8 @@ class FaceEmbeddingEngine(private val context: Context) {
                                     val v0 = rows[0] as? FloatArray
                                     val v1 = rows[1] as? FloatArray
                                     if (v0 != null && v0.size >= 32 && v1 != null && v1.size >= 32) {
+                                        outRawNorms?.add(vectorL2Norm(v0))
+                                        outRawNorms?.add(vectorL2Norm(v1))
                                         outEmbeddings.add(FaceClusteringEngine.l2Normalize(v0))
                                         outEmbeddings.add(FaceClusteringEngine.l2Normalize(v1))
                                         true
@@ -617,6 +657,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                                 else -> null
                             }
                             if (rawVec != null && rawVec.size >= 32) {
+                                outRawNorms?.add(vectorL2Norm(rawVec))
                                 outEmbeddings.add(FaceClusteringEngine.l2Normalize(rawVec))
                             }
                         }

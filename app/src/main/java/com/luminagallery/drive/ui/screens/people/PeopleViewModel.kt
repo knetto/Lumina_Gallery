@@ -26,6 +26,7 @@ import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.TeachAiReviewItem
 import com.luminagallery.drive.data.repository.sync.SmartScanScheduler
 import com.luminagallery.drive.domain.model.GalleryStory
 import com.luminagallery.drive.domain.model.MediaItem
@@ -52,10 +53,55 @@ import java.util.Calendar
 import java.util.Locale
 
 @Immutable
+sealed interface TeachAiReviewItemUi {
+    val id: String
+
+    @Immutable
+    data class MergePair(
+        override val id: String,
+        val suggestion: PersonMergeSuggestionUi
+    ) : TeachAiReviewItemUi
+
+    @Immutable
+    data class PossibleMatch(
+        override val id: String,
+        val targetPerson: PersonSummary,
+        val faceId: String,
+        val item: MediaItem,
+        val cropPath: String?,
+        val similarity: Float
+    ) : TeachAiReviewItemUi
+
+    @Immutable
+    data class UncertainOutlier(
+        override val id: String,
+        val ownerPerson: PersonSummary,
+        val faceId: String,
+        val item: MediaItem,
+        val cropPath: String?,
+        val similarity: Float
+    ) : TeachAiReviewItemUi
+
+    @Immutable
+    data class SuspiciousUnnamed(
+        override val id: String,
+        val person: PersonSummary,
+        val faceId: String,
+        val item: MediaItem,
+        val qualityScore: Float,
+        val cropPath: String?
+    ) : TeachAiReviewItemUi
+}
+
+@Immutable
 data class PeopleUiState(
     val visiblePersons: List<PersonSummary> = emptyList(),
     val hiddenPersons: List<PersonSummary> = emptyList(),
     val mergeSuggestions: List<PersonMergeSuggestionUi> = emptyList(),
+    val teachAiQueue: List<TeachAiReviewItemUi> = emptyList(),
+    val teachAiDismissed: Boolean = false,
+    val isOptimizingClusters: Boolean = false,
+    val isUnmeteredWifi: Boolean = true,
     val showHiddenSection: Boolean = false,
     val skipYoungChildrenInPeople: Boolean = false,
     val selectedPersonIds: Set<String> = emptySet(),
@@ -79,18 +125,24 @@ class PeopleViewModel(
     private val selectedIdsFlow = MutableStateFlow<Set<String>>(emptySet())
     private val selectionModeActiveFlow = MutableStateFlow(false)
     private val snackbarFlow = MutableStateFlow<String?>(null)
+    private val teachAiQueueFlow = MutableStateFlow<List<TeachAiReviewItemUi>>(emptyList())
+    private val teachAiDismissedFlow = MutableStateFlow(false)
+    private val teachAiRefreshTick = MutableStateFlow(0)
+    private val isOptimizingClustersFlow = MutableStateFlow(false)
 
-    private val visibleMediaIdsFlow = combine(
+    private val visibleMediaByIdFlow = combine(
         localMediaRepository.observeAllLocalMedia(),
         repository.searchMedia("", null, null, null),
         extrasRepository.excludedAlbumIdsFlow
     ) { local, drive, excluded ->
         val blocked = repository.expandBlockedFolderIds(excluded)
-        (local + drive)
-            .asSequence()
-            .filterNot { it.parentId in blocked }
-            .mapTo(HashSet()) { it.id }
+        val map = HashMap<String, MediaItem>(local.size + drive.size)
+        for (item in local) if (item.parentId !in blocked) map[item.id] = item
+        for (item in drive) if (item.parentId !in blocked) map[item.id] = item
+        map
     }.flowOn(Dispatchers.Default)
+
+    private val visibleMediaIdsFlow = visibleMediaByIdFlow.map { it.keys }
 
     private val allPersonsWithHiddenFlow = smartRecognitionManager.observeVisiblePersons(
         visibleItemIdsFlow = visibleMediaIdsFlow,
@@ -161,18 +213,27 @@ class PeopleViewModel(
         combine(allPersonsWithHiddenFlow, mergeSuggestionsFlow) { persons, suggs -> persons to suggs },
         combine(
             showHiddenFlow,
-            preferencesManager.preferencesFlow.map { it.skipYoungChildrenInPeople }
-        ) { hidden, skipKids -> hidden to skipKids },
+            preferencesManager.preferencesFlow.map { it.skipYoungChildrenInPeople },
+            networkMonitor.networkState.map { it.isUnmeteredWifi }
+        ) { hidden, skipKids, wifi -> Triple(hidden, skipKids, wifi) },
         combine(selectedIdsFlow, selectionModeActiveFlow) { ids, active -> ids to active },
-        smartRecognitionManager.progress,
-        snackbarFlow
-    ) { (allPersons, suggestions), (showHidden, skipKids), (selectedIds, modeActive), progress, snackbar ->
+        combine(
+            teachAiQueueFlow,
+            teachAiDismissedFlow,
+            isOptimizingClustersFlow
+        ) { queue, dismissed, optimizing -> Triple(queue, dismissed, optimizing) },
+        combine(smartRecognitionManager.progress, snackbarFlow) { progress, snackbar -> progress to snackbar }
+    ) { (allPersons, suggestions), (showHidden, skipKids, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed, optimizing), (progress, snackbar) ->
         val visible = allPersons.filterNot { it.isHidden }
         val hidden = allPersons.filter { it.isHidden }
         PeopleUiState(
             visiblePersons = visible,
             hiddenPersons = hidden,
             mergeSuggestions = suggestions,
+            teachAiQueue = teachQueue,
+            teachAiDismissed = teachDismissed,
+            isOptimizingClusters = optimizing,
+            isUnmeteredWifi = isWifi || !preferencesManager.latestPreferences.wifiOnlyHighRes,
             showHiddenSection = showHidden,
             skipYoungChildrenInPeople = skipKids,
             selectedPersonIds = selectedIds,
@@ -216,6 +277,140 @@ class PeopleViewModel(
                 includeDrive = true,
                 respectWifiOnlyForDrive = true
             )
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            delay(500L)
+            combine(
+                allPersonsWithHiddenFlow.map { it.size }.distinctUntilChanged(),
+                visibleMediaByIdFlow,
+                teachAiRefreshTick
+            ) { _, mediaById, _ -> mediaById }.collect { mediaById ->
+                if (mediaById.isEmpty()) {
+                    teachAiQueueFlow.value = emptyList()
+                } else {
+                    val raw = runCatching {
+                        smartRecognitionManager.buildTeachAiReviewQueue(mediaById.keys, maxItems = 15)
+                    }.getOrDefault(emptyList())
+                    teachAiQueueFlow.value = raw.mapNotNull { item ->
+                        when (item) {
+                            is TeachAiReviewItem.MergePair -> TeachAiReviewItemUi.MergePair(item.id, item.suggestion)
+                            is TeachAiReviewItem.PossibleMatch -> mediaById[item.match.itemId]?.let { media ->
+                                TeachAiReviewItemUi.PossibleMatch(
+                                    id = item.id,
+                                    targetPerson = item.targetPerson,
+                                    faceId = item.match.faceId,
+                                    item = media,
+                                    cropPath = item.match.cropPath,
+                                    similarity = item.match.similarity
+                                )
+                            }
+                            is TeachAiReviewItem.UncertainOutlier -> mediaById[item.match.itemId]?.let { media ->
+                                TeachAiReviewItemUi.UncertainOutlier(
+                                    id = item.id,
+                                    ownerPerson = item.ownerPerson,
+                                    faceId = item.match.faceId,
+                                    item = media,
+                                    cropPath = item.match.cropPath,
+                                    similarity = item.match.similarity
+                                )
+                            }
+                            is TeachAiReviewItem.SuspiciousUnnamed -> mediaById[item.itemId]?.let { media ->
+                                TeachAiReviewItemUi.SuspiciousUnnamed(
+                                    id = item.id,
+                                    person = item.person,
+                                    faceId = item.faceId,
+                                    item = media,
+                                    qualityScore = item.qualityScore,
+                                    cropPath = item.cropPath
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun optimizeAllClusters() {
+        if (isOptimizingClustersFlow.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            isOptimizingClustersFlow.value = true
+            try {
+                val res = smartRecognitionManager.optimizeAllClustersGlobally()
+                teachAiRefreshTick.update { it + 1 }
+                snackbarFlow.value = when {
+                    res.totalChanges == 0 -> "People & Pets are already cleanly grouped"
+                    res.mergedClustersCount > 0 && res.pulledFacesCount > 0 ->
+                        "Optimized · merged ${res.mergedClustersCount} split group(s) & matched ${res.pulledFacesCount} face(s)"
+                    res.mergedClustersCount > 0 ->
+                        "Optimized · merged ${res.mergedClustersCount} split group(s)"
+                    else ->
+                        "Optimized · matched ${res.pulledFacesCount} additional face(s)"
+                }
+            } finally {
+                isOptimizingClustersFlow.value = false
+            }
+        }
+    }
+
+    fun dismissTeachAiBanner() {
+        teachAiDismissedFlow.value = true
+    }
+
+    fun handleTeachAiPositive(item: TeachAiReviewItemUi) {
+        teachAiQueueFlow.update { list -> list.filterNot { it.id == item.id } }
+        viewModelScope.launch {
+            when (item) {
+                is TeachAiReviewItemUi.MergePair -> {
+                    val s = item.suggestion
+                    smartRecognitionManager.mergePersons(s.target.personId, listOf(s.source.personId))
+                    val label = s.target.name.ifBlank { s.source.name }.ifBlank { "1 person" }
+                    snackbarFlow.value = "Combined into $label"
+                }
+                is TeachAiReviewItemUi.PossibleMatch -> {
+                    smartRecognitionManager.confirmPossibleMatchForPerson(item.targetPerson.personId, item.faceId)
+                    snackbarFlow.value = "Added to ${item.targetPerson.displayTitle} · AI learning updated"
+                }
+                is TeachAiReviewItemUi.UncertainOutlier -> {
+                    smartRecognitionManager.confirmUncertainFaceForPerson(item.ownerPerson.personId, item.faceId)
+                    snackbarFlow.value = "Confirmed in ${item.ownerPerson.displayTitle}"
+                }
+                is TeachAiReviewItemUi.SuspiciousUnnamed -> {
+                    smartRecognitionManager.confirmUncertainFaceForPerson(item.person.personId, item.faceId)
+                    snackbarFlow.value = "Kept face in People"
+                }
+            }
+            teachAiRefreshTick.update { it + 1 }
+        }
+    }
+
+    fun handleTeachAiNegative(item: TeachAiReviewItemUi) {
+        teachAiQueueFlow.update { list -> list.filterNot { it.id == item.id } }
+        viewModelScope.launch {
+            when (item) {
+                is TeachAiReviewItemUi.MergePair -> {
+                    val s = item.suggestion
+                    smartRecognitionManager.dismissMergeSuggestion(s.target.personId, s.source.personId)
+                    snackbarFlow.value = "Marked as different people"
+                }
+                is TeachAiReviewItemUi.PossibleMatch -> {
+                    smartRecognitionManager.rejectPossibleMatchForPerson(item.targetPerson.personId, item.faceId)
+                    snackbarFlow.value = "Marked not ${item.targetPerson.displayTitle} · look-alike repelled"
+                }
+                is TeachAiReviewItemUi.UncertainOutlier -> {
+                    smartRecognitionManager.excludeSingleFaceDetection(item.faceId)
+                    snackbarFlow.value = "Removed from ${item.ownerPerson.displayTitle} · AI updated"
+                }
+                is TeachAiReviewItemUi.SuspiciousUnnamed -> {
+                    val removed = smartRecognitionManager.teachNotAFaceAndIgnoreSimilar(item.faceId)
+                    snackbarFlow.value = if (removed > 1) {
+                        "Not a face · removed $removed similar detections (undo in Settings)"
+                    } else {
+                        "Ignored similar non-faces across your library (undo in Settings)"
+                    }
+                }
+            }
+            teachAiRefreshTick.update { it + 1 }
         }
     }
 
@@ -1224,7 +1419,7 @@ class PersonDetailViewModel(
         searchQueryFlow.value = ""
     }
 
-    fun findMorePhotos() {
+    fun findMorePhotos(onHasPossibleMatchesToReview: () -> Unit = {}) {
         if (isFindingMorePhotosFlow.value) return
         val label = uiState.value.person?.displayTitle ?: "person"
         viewModelScope.launch {
@@ -1234,10 +1429,15 @@ class PersonDetailViewModel(
                 possibleMatchesDismissedFlow.value = false
                 possibleMatchesRefreshTick.update { it + 1 }
                 uncertainRefreshTick.update { it + 1 }
-                snackbarFlow.value = when {
-                    added == 1 -> "Found 1 more photo of $label"
-                    added > 1 -> "Found $added more photos of $label"
-                    else -> "No extra auto-matches · check Possible matches below"
+                if (added > 0) {
+                    snackbarFlow.value = if (added == 1) "Found 1 more photo of $label" else "Found $added more photos of $label"
+                } else {
+                    delay(180L)
+                    if (possibleMatchesFlow.value.isNotEmpty()) {
+                        onHasPossibleMatchesToReview()
+                    } else {
+                        snackbarFlow.value = "No extra matches found right now"
+                    }
                 }
             } finally {
                 isFindingMorePhotosFlow.value = false

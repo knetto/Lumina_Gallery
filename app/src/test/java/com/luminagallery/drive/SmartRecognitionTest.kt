@@ -6050,4 +6050,101 @@ class SmartRecognitionTest {
         )
         assertEquals("Only the uncorroborated stray stranger face should be flagged", listOf("stray1"), uncertain.map { it.faceId })
     }
+
+    @Test
+    fun v17NeuralFiqaNorm_globalIgnoreBank_andConstrainedGraphClustering_safetySuite() {
+        // 1. Free w600k_r50 feature-norm FIQA guard: rejects Bar hair blob (13.13) & weak non-face patches,
+        //    NEVER rejects real LFW/WIDER/Beach faces (15.81..27.51)!
+        assertTrue(FaceClusteringEngine.isArcFaceR50NormUnrecognizable(rawFeatureNorm = 13.13f, scrfdConfidence = 0.0f))
+        assertTrue(FaceClusteringEngine.isArcFaceR50NormUnrecognizable(rawFeatureNorm = 14.9f, scrfdConfidence = 0.55f))
+        assertFalse(FaceClusteringEngine.isArcFaceR50NormUnrecognizable(rawFeatureNorm = 15.81f, scrfdConfidence = 0.72f))
+        assertFalse(FaceClusteringEngine.isArcFaceR50NormUnrecognizable(rawFeatureNorm = 22.37f, scrfdConfidence = 0.85f))
+        assertTrue(
+            FaceClusteringEngine.neuralNormQualityBonus(24.5f, isFlagshipR50 = true) >
+                FaceClusteringEngine.neuralNormQualityBonus(17.0f, isFlagshipR50 = true)
+        )
+
+        // 2. Waterproof Global "Not a Face" Teaching Bank:
+        val dim = FaceClusteringEngine.ARCFACE_EMBEDDING_DIM
+        val rng = java.util.Random(170L)
+        fun unitVec(): FloatArray = FaceClusteringEngine.l2Normalize(FloatArray(dim) { rng.nextGaussian().toFloat() })
+        fun mix(a: FloatArray, b: FloatArray, cosA: Float): FloatArray {
+            val sinA = kotlin.math.sqrt((1f - cosA * cosA).coerceAtLeast(0f))
+            val dot = FaceClusteringEngine.cosineSimilarity(a, b)
+            val bOrth = FaceClusteringEngine.l2Normalize(FloatArray(dim) { i -> b[i] - dot * a[i] })
+            return FaceClusteringEngine.l2Normalize(FloatArray(dim) { i -> cosA * a[i] + sinA * bOrth[i] })
+        }
+
+        val posterVec = unitVec()
+        val posterRecrop = mix(posterVec, unitVec(), 0.93f)
+        val sig = FaceClusteringEngine.GlobalIgnoredSignature(signatureId = "sig_poster", embedding = posterVec)
+        assertEquals(
+            "Shifted re-crop of taught poster must match Global Ignore Bank",
+            "sig_poster",
+            FaceClusteringEngine.matchGlobalIgnoredSignature(posterRecrop, listOf(sig))
+        )
+        // Anti-poison guard: NEVER block a face strongly matching a Named person!
+        assertNull(
+            "Anti-poison guard must NEVER block a face matching a Named person (>= 0.54)",
+            FaceClusteringEngine.matchGlobalIgnoredSignature(posterRecrop, listOf(sig), bestNamedPersonSim = 0.62f)
+        )
+        // 0/100 false vetoes on unrelated real human faces
+        var falseHits = 0
+        repeat(100) {
+            if (FaceClusteringEngine.matchGlobalIgnoredSignature(unitVec(), listOf(sig)) != null) falseHits++
+        }
+        assertEquals("Global Ignore Bank must have 0/100 false vetoes on unrelated real humans", 0, falseHits)
+
+        // 3. Constrained Global Graph Re-Clustering: unifies 3 split fragments of Person A while strictly
+        //    enforcing Cannot-Link rules (distinct named people, shared photos, rejected pairs, twin ambiguity)!
+        val baseA = unitVec()
+        val a1 = mix(baseA, unitVec(), 0.92f)
+        val a2 = mix(baseA, unitVec(), 0.88f)
+        val a3 = mix(baseA, unitVec(), 0.85f)
+        val baseB = unitVec()
+        val b1 = mix(baseB, unitVec(), 0.92f)
+        val candidates = listOf(
+            FaceClusteringEngine.ClusterCandidate("A1", a1, sampleCount = 10, isNamed = true, photoIds = setOf("p1", "p_shared"), exemplarEmbeddings = listOf(a1)),
+            FaceClusteringEngine.ClusterCandidate("A2", a2, sampleCount = 4, isNamed = false, photoIds = setOf("p2"), exemplarEmbeddings = listOf(a2)),
+            FaceClusteringEngine.ClusterCandidate("A3", a3, sampleCount = 3, isNamed = false, photoIds = setOf("p3"), exemplarEmbeddings = listOf(a3)),
+            FaceClusteringEngine.ClusterCandidate("B1", b1, sampleCount = 8, isNamed = false, photoIds = setOf("p5"), exemplarEmbeddings = listOf(b1))
+        )
+        // With rejected pair (A1, A3), A1 absorbs ONLY A2; A3 and B1 stay separate!
+        val groupsWithReject = FaceClusteringEngine.findGlobalGraphConsolidationGroups(
+            clusters = candidates,
+            rejectedPairs = setOf(FaceClusteringEngine.canonicalPairKey("A1", "A3"))
+        )
+        assertEquals(1, groupsWithReject.size)
+        assertEquals("A1", groupsWithReject[0].targetPersonId)
+        assertEquals(listOf("A2"), groupsWithReject[0].sourcePersonIds)
+
+        // Without the rejection on A3, ALL THREE fragments {A1, A2, A3} unify into A1 cleanly!
+        val groupsAll = FaceClusteringEngine.findGlobalGraphConsolidationGroups(clusters = candidates)
+        assertEquals(1, groupsAll.size)
+        assertEquals("A1", groupsAll[0].targetPersonId)
+        assertEquals(setOf("A2", "A3"), groupsAll[0].sourcePersonIds.toSet())
+
+        // Cannot-Link guard: two clusters sharing a photo OR two distinct Named clusters NEVER merge,
+        // and an ambiguous unnamed cluster between two Named look-alike twins NEVER gets auto-guessed!
+        val twinBase = unitVec()
+        val twin1 = mix(twinBase, unitVec(), 0.90f)
+        val twin2 = mix(twinBase, unitVec(), 0.90f)
+        val ambigUnnamed = mix(twinBase, unitVec(), 0.88f)
+        val twinGroups = FaceClusteringEngine.findGlobalGraphConsolidationGroups(
+            clusters = listOf(
+                FaceClusteringEngine.ClusterCandidate("T1", twin1, sampleCount = 8, isNamed = true, photoIds = setOf("pt1"), exemplarEmbeddings = listOf(twin1)),
+                FaceClusteringEngine.ClusterCandidate("T2", twin2, sampleCount = 7, isNamed = true, photoIds = setOf("pt2"), exemplarEmbeddings = listOf(twin2)),
+                FaceClusteringEngine.ClusterCandidate("U", ambigUnnamed, sampleCount = 2, isNamed = false, photoIds = setOf("pt3"), exemplarEmbeddings = listOf(ambigUnnamed))
+            )
+        )
+        assertTrue("Ambiguous cluster between two Named look-alike twins must NOT be auto-merged, got $twinGroups", twinGroups.isEmpty())
+
+        val samePhotoGroups = FaceClusteringEngine.findGlobalGraphConsolidationGroups(
+            clusters = listOf(
+                FaceClusteringEngine.ClusterCandidate("S1", a1, sampleCount = 5, isNamed = false, photoIds = setOf("p_shared"), exemplarEmbeddings = listOf(a1)),
+                FaceClusteringEngine.ClusterCandidate("S2", a2, sampleCount = 4, isNamed = false, photoIds = setOf("p_shared"), exemplarEmbeddings = listOf(a2))
+            )
+        )
+        assertTrue("Two clusters sharing a photo must NEVER be merged", samePhotoGroups.isEmpty())
+    }
 }

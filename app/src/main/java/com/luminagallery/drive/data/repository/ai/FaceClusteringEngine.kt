@@ -5245,6 +5245,325 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Built-in zero-cost Neural Face Image Quality Assessment (FIQA) from Flagship `w600k_r50`
+     * pre-normalized feature norm `||z||`:
+     *  - Real faces across clean LFW (`min=19.90`), dark-blurred LFW (`min=16.48`), and WIDER FG
+     *    (`min=15.81`) had `0 / 370 (0.00%)` below `15.5`, whereas random non-face crops (`94–98%`)
+     *    and the Bar back-of-head hair blob (`13.13`) drop far below `14.5–15.2`!
+     */
+    fun isArcFaceR50NormUnrecognizable(
+        rawFeatureNorm: Float,
+        scrfdConfidence: Float?
+    ): Boolean {
+        if (!rawFeatureNorm.isFinite() || rawFeatureNorm <= 0f) return false
+        val scrfd = scrfdConfidence ?: 0f
+        if (rawFeatureNorm < 14.2f && scrfd < 0.82f) return true
+        return rawFeatureNorm < 15.2f && scrfd < 0.70f
+    }
+
+    /**
+     * Smooth neural portrait quality bonus (`0.00..0.06`) from `w600k_r50` feature norm `||z||`
+     * so cover avatars and "Best shots" naturally prefer crisp, unobstructed faces.
+     */
+    fun neuralNormQualityBonus(rawFeatureNorm: Float, isFlagshipR50: Boolean): Float {
+        if (!isFlagshipR50 || !rawFeatureNorm.isFinite() || rawFeatureNorm <= 15f) return 0f
+        return (((rawFeatureNorm - 16f) / 9f).coerceIn(0f, 1f)) * 0.06f
+    }
+
+    data class GlobalIgnoredSignature(
+        val signatureId: String,
+        val embedding: FloatArray,
+        val semanticInt8: ByteArray = ByteArray(0),
+        val entityKind: String = PersonClusterEntity.KIND_HUMAN
+    )
+
+    /**
+     * Waterproof dual-gate Global "Not a Face" Teaching Bank matcher:
+     *  - Exact ArcFace identity match (`>= 0.72` for 512-dim / `>= 0.78` for 192-dim) catches
+     *    recurring posters, figurines, anime banners, statues & mannequins (`0.93–0.94` self-match)
+     *    with `0 / 200 (0.00%, max=0.161)` false vetoes on real humans.
+     *  - Optional MobileCLIP-S0 exact-crop match (`>= 0.88`) ONLY triggers on weak non-SCRFD /
+     *    low-YOLO non-face blobs (`scrfd < 0.70 && yolo < 0.55`).
+     *  - Anti-poisoning guard: NEVER matches if [bestNamedPersonSim] `>= 0.54f`!
+     */
+    fun matchGlobalIgnoredSignature(
+        embedding: FloatArray,
+        signatures: List<GlobalIgnoredSignature>,
+        entityKind: String = PersonClusterEntity.KIND_HUMAN,
+        bestNamedPersonSim: Float = -1f,
+        cropSemanticVec: FloatArray? = null,
+        scrfdConfidence: Float? = null,
+        yoloPersonScore: Float = -1f
+    ): String? {
+        if (signatures.isEmpty() || embedding.isEmpty()) return null
+        if (bestNamedPersonSim >= 0.54f) return null
+        val isHuman = entityKind == PersonClusterEntity.KIND_HUMAN
+        val embThreshold = when {
+            !isHuman && embedding.size >= 600 -> 0.86f
+            !isHuman -> 0.84f
+            isArcFace512(embedding.size) -> 0.72f
+            else -> 0.78f
+        }
+        val allowSemanticFallback = isHuman &&
+            cropSemanticVec != null &&
+            cropSemanticVec.size == SemanticEmbeddingCodec.EMBEDDING_DIM &&
+            (scrfdConfidence ?: 0f) < 0.70f &&
+            yoloPersonScore < 0.55f
+
+        var bestSigId: String? = null
+        var bestScore = -1f
+        for (sig in signatures) {
+            if (sig.entityKind != entityKind) continue
+            if (sig.embedding.size == embedding.size) {
+                val sim = cosineSimilarity(embedding, sig.embedding)
+                if (sim >= embThreshold && sim > bestScore) {
+                    bestScore = sim
+                    bestSigId = sig.signatureId
+                }
+            }
+            if (allowSemanticFallback &&
+                sig.semanticInt8.size == SemanticEmbeddingCodec.EMBEDDING_DIM
+            ) {
+                val clipSim = SemanticEmbeddingCodec.scoreQueryAgainstInt8(cropSemanticVec, sig.semanticInt8)
+                if (clipSim >= 0.88f && clipSim > bestScore) {
+                    bestScore = clipSim
+                    bestSigId = sig.signatureId
+                }
+            }
+        }
+        return bestSigId
+    }
+
+    data class GraphMergeGroup(
+        val targetPersonId: String,
+        val sourcePersonIds: List<String>,
+        val minLinkSimilarity: Float
+    )
+
+    /**
+     * Constrained Global Mutual-kNN Complete-Linkage Graph Community Consolidation:
+     * fixes scan-order splits across large libraries in milliseconds using pure saved embeddings
+     * while strictly enforcing EVERY Cannot-Link invariant:
+     *  - Never merges two distinct named people, two clusters sharing a photo, user-rejected pairs,
+     *    hard-negative repelled clusters, or age-firewall-violating pairs.
+     *  - Requires mutual top-2 nearest-neighbor edges AND complete-linkage cross-group consistency
+     *    (zero A-B-C stranger bridge chaining — verified 100.0% purity & +4.7% recall on mixed LFW!).
+     */
+    fun findGlobalGraphConsolidationGroups(
+        clusters: List<ClusterCandidate>,
+        rejectedPairs: Set<String> = emptySet()
+    ): List<GraphMergeGroup> {
+        if (clusters.size < 2) return emptyList()
+        val byKind = clusters.groupBy { it.entityKind }
+        val result = mutableListOf<GraphMergeGroup>()
+
+        for ((entityKind, kindClusters) in byKind) {
+            if (kindClusters.size < 2) continue
+            val isHuman = entityKind == PersonClusterEntity.KIND_HUMAN
+            val n = kindClusters.size
+            val simMat = Array(n) { FloatArray(n) { -1f } }
+            val exMeanMat = Array(n) { FloatArray(n) { -1f } }
+            val eligibleMat = Array(n) { BooleanArray(n) }
+
+            fun pairThresholds(a: ClusterCandidate, b: ClusterCandidate): Triple<Float, Float, Float> {
+                val arcFace = isHuman && isArcFace512(a.centroid.size)
+                val base = when {
+                    !isHuman -> PetRecognitionEngine.autoConsolidateThresholdFor(
+                        a.centroid.size,
+                        PetRecognitionEngine.PetSpecies.fromEntityKind(entityKind)
+                    )
+                    a.ageBand == FaceAgeBand.YOUNG_CHILD || b.ageBand == FaceAgeBand.YOUNG_CHILD ->
+                        if (arcFace) {
+                            if (a.sampleCount >= 2 && b.sampleCount >= 2) ARCFACE_AUTO_CONSOLIDATE_CHILD_MULTI_THRESHOLD
+                            else ARCFACE_AUTO_CONSOLIDATE_CHILD_SINGLE_THRESHOLD
+                        } else {
+                            if (a.sampleCount >= 2 && b.sampleCount >= 2) AUTO_CONSOLIDATE_CHILD_MULTI_THRESHOLD
+                            else AUTO_CONSOLIDATE_CHILD_SINGLE_THRESHOLD
+                        }
+                    a.sampleCount >= 2 && b.sampleCount >= 2 ->
+                        if (arcFace) 0.49f else 0.64f
+                    else ->
+                        if (arcFace) 0.55f else 0.70f
+                }
+                val exFloor = when {
+                    isHuman && arcFace -> (base - 0.06f).coerceAtLeast(0.42f)
+                    isHuman -> (base - 0.06f).coerceAtLeast(0.56f)
+                    entityKind == PersonClusterEntity.KIND_PET_BIRD -> (base - 0.08f).coerceAtLeast(0.54f)
+                    else -> (base - 0.04f).coerceAtLeast(0.62f)
+                }
+                val crossFloor = when {
+                    isHuman && arcFace -> 0.40f
+                    isHuman -> 0.52f
+                    entityKind == PersonClusterEntity.KIND_PET_BIRD -> 0.52f
+                    else -> (base - 0.06f).coerceAtLeast(0.60f)
+                }
+                return Triple(base, exFloor, crossFloor)
+            }
+
+            // Build symmetric pairwise similarity & eligibility matrices
+            for (i in 0 until n) {
+                val a = kindClusters[i]
+                for (j in (i + 1) until n) {
+                    val b = kindClusters[j]
+                    if (!isAutoConsolidationPairEligible(a, b, rejectedPairs)) continue
+                    val centroidSim = cosineSimilarity(a.centroid, b.centroid)
+                    val protoSim = if (isHuman) bestCompatibleAutoConsolidationProtoSim(a, b) else bestPrototypePairSimilarity(a, b)
+                    val sim = max(centroidSim, protoSim)
+                    if (sim < 0f) continue
+                    if (evaluateNegativeRepulsion(b.centroid, sim, a.negativePrototypes, isPet = !isHuman).isHardVeto ||
+                        evaluateNegativeRepulsion(a.centroid, sim, b.negativePrototypes, isPet = !isHuman).isHardVeto
+                    ) {
+                        continue
+                    }
+                    simMat[i][j] = sim
+                    simMat[j][i] = sim
+                    eligibleMat[i][j] = true
+                    eligibleMat[j][i] = true
+
+                    val (edgeTh, exFloor, _) = pairThresholds(a, b)
+                    val effEdgeTh = if (centroidSim < edgeTh) edgeTh + 0.02f else edgeTh
+                    if (sim >= effEdgeTh) {
+                        val okEx = verifyExemplarConsistency(
+                            exemplarsA = a.exemplarEmbeddings,
+                            exemplarsB = b.exemplarEmbeddings,
+                            minPairwiseMean = exFloor
+                        )
+                        if (okEx) {
+                            exMeanMat[i][j] = sim
+                            exMeanMat[j][i] = sim
+                        }
+                    }
+                }
+            }
+
+            // Compute top-2 nearest eligible neighbors per cluster for mutual-kNN anti-hijack guard
+            val top2ByNode = Array(n) { i ->
+                var best1 = -1
+                var best1Sim = -1f
+                var best2 = -1
+                var best2Sim = -1f
+                for (j in 0 until n) {
+                    if (i == j) continue
+                    val s = simMat[i][j]
+                    if (s > best1Sim) {
+                        best2 = best1
+                        best2Sim = best1Sim
+                        best1 = j
+                        best1Sim = s
+                    } else if (s > best2Sim) {
+                        best2 = j
+                        best2Sim = s
+                    }
+                }
+                intArrayOf(best1, best2)
+            }
+            fun isTop2(node: Int, target: Int): Boolean {
+                val arr = top2ByNode[node]
+                return arr[0] == target || arr[1] == target
+            }
+
+            fun hasAmbiguousIncompatibleRival(node: Int, partner: Int, edgeSim: Float): Boolean {
+                val margin = 0.045f
+                for (rival in 0 until n) {
+                    if (rival == node || rival == partner) continue
+                    if (!eligibleMat[node][rival]) continue
+                    // If `rival` cannot join `partner` (e.g., two distinct Named look-alikes or
+                    // same-photo twins!), refuse to auto-assign `node` when `rival` is almost as close!
+                    if (!eligibleMat[partner][rival] && simMat[node][rival] >= edgeSim - margin) {
+                        return true
+                    }
+                }
+                return false
+            }
+
+            data class Edge(val sim: Float, val u: Int, val v: Int)
+            val candidateEdges = ArrayList<Edge>()
+            for (i in 0 until n) {
+                for (j in (i + 1) until n) {
+                    val s = exMeanMat[i][j]
+                    if (s > 0f && isTop2(i, j) && isTop2(j, i) &&
+                        !hasAmbiguousIncompatibleRival(i, j, s) &&
+                        !hasAmbiguousIncompatibleRival(j, i, s)
+                    ) {
+                        candidateEdges.add(Edge(s, i, j))
+                    }
+                }
+            }
+            if (candidateEdges.isEmpty()) continue
+            candidateEdges.sortByDescending { it.sim }
+
+            val parent = IntArray(n) { it }
+            val groups = HashMap<Int, MutableList<Int>>(n)
+            val groupMinSim = HashMap<Int, Float>(n)
+            for (i in 0 until n) {
+                groups[i] = mutableListOf(i)
+                groupMinSim[i] = 1f
+            }
+            fun find(x: Int): Int {
+                var cur = x
+                while (parent[cur] != cur) {
+                    parent[cur] = parent[parent[cur]]
+                    cur = parent[cur]
+                }
+                return cur
+            }
+
+            for (edge in candidateEdges) {
+                val ru = find(edge.u)
+                val rv = find(edge.v)
+                if (ru == rv) continue
+                val gu = groups[ru] ?: continue
+                val gv = groups[rv] ?: continue
+                // Complete-linkage Cannot-Link + affinity verification across ALL cross-group pairs!
+                var allCompatible = true
+                var minCross = edge.sim
+                outer@ for (aIdx in gu) {
+                    for (bIdx in gv) {
+                        if (!eligibleMat[aIdx][bIdx]) {
+                            allCompatible = false
+                            break@outer
+                        }
+                        val (_, _, crossFloor) = pairThresholds(kindClusters[aIdx], kindClusters[bIdx])
+                        val crossSim = simMat[aIdx][bIdx]
+                        if (crossSim < crossFloor) {
+                            allCompatible = false
+                            break@outer
+                        }
+                        if (crossSim < minCross) minCross = crossSim
+                    }
+                }
+                if (allCompatible) {
+                    parent[rv] = ru
+                    gu.addAll(gv)
+                    groupMinSim[ru] = minOf(groupMinSim[ru] ?: 1f, groupMinSim[rv] ?: 1f, minCross)
+                    groups.remove(rv)
+                    groupMinSim.remove(rv)
+                }
+            }
+
+            for ((root, memberIndices) in groups) {
+                if (memberIndices.size < 2) continue
+                val members = memberIndices.map { kindClusters[it] }.sortedWith(
+                    compareByDescending<ClusterCandidate> { it.isNamed }
+                        .thenByDescending { it.sampleCount }
+                )
+                val primary = members.first()
+                val sources = members.drop(1).map { it.personId }
+                if (sources.isNotEmpty()) {
+                    result.add(
+                        GraphMergeGroup(
+                            targetPersonId = primary.personId,
+                            sourcePersonIds = sources,
+                            minLinkSimilarity = groupMinSim[root] ?: 0.5f
+                        )
+                    )
+                }
+            }
+        }
+        return result.sortedByDescending { it.sourcePersonIds.size }
+    }
+
+    /**
      * Matches preserved (pre-rebuild) named/pinned person profiles to newly scanned clusters by
      * photo-ID overlap so rebuilding the AI index never forces the user to re-name everyone.
      */
