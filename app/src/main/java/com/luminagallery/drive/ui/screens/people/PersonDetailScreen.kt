@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,21 +49,28 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PersonRemove
+import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -118,8 +126,10 @@ import com.luminagallery.drive.data.repository.DriveThumbnailRequest
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
+import com.luminagallery.drive.ui.screens.stories.StorySlideshowDialog
 import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
 import com.luminagallery.drive.ui.screens.viewer.drawPlainFaceMask
 import com.luminagallery.drive.ui.components.FastScrollThumb
@@ -164,10 +174,15 @@ fun PersonDetailScreen(
     var showWrongPersonSheet by remember { mutableStateOf(false) }
     var showCoverPickerSheet by remember { mutableStateOf(false) }
     var showPossibleMatchesSheet by remember { mutableStateOf(false) }
+    var showUncertainFacesSheet by remember { mutableStateOf(false) }
+    var showHighlightsStory by remember { mutableStateOf(false) }
     var showCollagePdfSheet by remember { mutableStateOf(false) }
 
     BackHandler(enabled = uiState.isSelectionMode) {
         viewModel.clearSelection()
+    }
+    BackHandler(enabled = !uiState.isSelectionMode && uiState.isSearchActive) {
+        viewModel.clearSearch()
     }
 
     LaunchedEffect(uiState.isSelectionMode) {
@@ -249,6 +264,12 @@ fun PersonDetailScreen(
                             )
                         }
                     } else if (person != null) {
+                        IconButton(onClick = viewModel::toggleSearchActive) {
+                            Icon(
+                                imageVector = if (uiState.isSearchActive) Icons.Rounded.Close else Icons.Rounded.Search,
+                                contentDescription = if (uiState.isSearchActive) "Close search" else "Search photos"
+                            )
+                        }
                         IconButton(onClick = { showRenameDialog = true }) {
                             Icon(Icons.Rounded.Edit, contentDescription = "Edit name")
                         }
@@ -265,356 +286,686 @@ fun PersonDetailScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            PinchZoomGridContainer(
-                currentColumns = uiState.gridColumns,
-                onColumnsChange = viewModel::setGridColumns,
-                minColumns = 1,
-                maxColumns = 6,
-                modifier = Modifier.fillMaxSize()
-            ) {
-                val orderedPhotoIds = remember(uiState.photos) { uiState.photos.map { it.id } }
-                com.luminagallery.drive.ui.components.ReturnMorphScrollEffect(
-                    gridState = gridState,
-                    lastViewedItemId = lastViewedItemId,
-                    itemIds = orderedPhotoIds,
-                    onConsumed = onConsumedLastViewedItemId
-                )
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(uiState.gridColumns),
-                    state = gridState,
-                    contentPadding = PaddingValues(
-                        start = 6.dp,
-                        end = 6.dp,
-                        top = 4.dp,
-                        bottom = if (uiState.isSelectionMode) 116.dp else 28.dp
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .photoGridDragSelect(
-                            gridState = gridState,
-                            orderedItemIds = orderedPhotoIds,
-                            keyToItemId = { key ->
-                                (key as? String)?.takeUnless { it == "person_hero_header" }
-                            },
-                            selectedIds = uiState.selectedIds,
-                            onSetItemSelected = viewModel::setItemSelected,
-                            onSetRangeSelected = viewModel::setItemsSelectedRange
-                        )
-                ) {
-                    if (person != null) {
-                        item(key = "person_hero_header", span = { GridItemSpan(maxLineSpan) }) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 12.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                // Large circular portrait with 1-tap cover face picker badge
-                                Box(
-                                    modifier = Modifier
-                                        .clickable(enabled = uiState.personFaces.size > 1) {
-                                            showCoverPickerSheet = true
-                                        }
-                                ) {
-                                    PersonAvatar(
-                                        cropPath = person.coverCropPath,
-                                        contentDescription = person.displayTitle,
-                                        size = 96.dp,
-                                        isPet = person.isPet,
-                                        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                                    )
-                                    if (uiState.personFaces.size > 1) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                                                .border(1.5.dp, MaterialTheme.colorScheme.background, CircleShape),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.PhotoCamera,
-                                                contentDescription = "Change cover photo",
-                                                tint = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                        }
-                                    }
+            Column(modifier = Modifier.fillMaxSize()) {
+                AnimatedVisibility(visible = uiState.isSearchActive && !uiState.isSelectionMode && person != null) {
+                    OutlinedTextField(
+                        value = uiState.searchQuery,
+                        onValueChange = viewModel::setSearchQuery,
+                        placeholder = {
+                            Text(
+                                text = if (uiState.isSemanticSearchReady) {
+                                    "AI search ${person?.displayTitle ?: ""}'s photos (e.g. beach, sunset)…"
+                                } else {
+                                    "Search ${person?.displayTitle ?: ""}'s photos, places, text…"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (uiState.isSemanticSearchReady) Icons.Rounded.AutoAwesome else Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        trailingIcon = {
+                            if (uiState.searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { viewModel.setSearchQuery("") }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
                                 }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
 
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                PinchZoomGridContainer(
+                    currentColumns = uiState.gridColumns,
+                    onColumnsChange = viewModel::setGridColumns,
+                    minColumns = 1,
+                    maxColumns = 6,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
+                    val orderedPhotoIds = remember(uiState.photos) { uiState.photos.map { it.id } }
+                    val showTimelineHeaders = uiState.sortMode != PersonPhotoSort.BEST_SHOTS &&
+                        uiState.searchQuery.isBlank() &&
+                        uiState.photos.size >= 8
+                    val gridEntries = remember(uiState.photos, showTimelineHeaders) {
+                        buildPersonGridEntries(uiState.photos, includeMonthHeaders = showTimelineHeaders)
+                    }
+                    val returnMorphKeys = remember(gridEntries, person != null) {
+                        buildList(gridEntries.size + 1) {
+                            if (person != null) add("person_hero_header")
+                            gridEntries.forEach { add(it.key) }
+                        }
+                    }
+                    com.luminagallery.drive.ui.components.ReturnMorphScrollEffect(
+                        gridState = gridState,
+                        lastViewedItemId = lastViewedItemId,
+                        itemIds = returnMorphKeys,
+                        onConsumed = onConsumedLastViewedItemId
+                    )
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(uiState.gridColumns),
+                        state = gridState,
+                        contentPadding = PaddingValues(
+                            start = 6.dp,
+                            end = 6.dp,
+                            top = 4.dp,
+                            bottom = if (uiState.isSelectionMode) 116.dp else 28.dp
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .photoGridDragSelect(
+                                gridState = gridState,
+                                orderedItemIds = orderedPhotoIds,
+                                keyToItemId = { key ->
+                                    (key as? String)?.takeUnless {
+                                        it == "person_hero_header" ||
+                                            it == "person_empty_filter" ||
+                                            it.startsWith("month_hdr_")
+                                    }
+                                },
+                                selectedIds = uiState.selectedIds,
+                                onSetItemSelected = viewModel::setItemSelected,
+                                onSetRangeSelected = viewModel::setItemsSelectedRange
+                            )
+                    ) {
+                        if (person != null) {
+                            item(key = "person_hero_header", span = { GridItemSpan(maxLineSpan) }) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 12.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    // Large circular portrait with 1-tap cover face picker badge
+                                    Box(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable { showRenameDialog = true }
-                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                            .clickable(enabled = uiState.personFaces.size > 1) {
+                                                showCoverPickerSheet = true
+                                            }
                                     ) {
-                                        Text(
-                                            text = if (person.isNamed) person.name else "Add a name",
-                                            style = MaterialTheme.typography.headlineSmall.copy(
-                                                fontWeight = FontWeight.SemiBold,
-                                                fontSize = 22.sp
-                                            ),
-                                            color = if (person.isNamed) {
-                                                MaterialTheme.colorScheme.onSurface
-                                            } else {
-                                                MaterialTheme.colorScheme.primary
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                        PersonAvatar(
+                                            cropPath = person.coverCropPath,
+                                            contentDescription = person.displayTitle,
+                                            size = 96.dp,
+                                            isPet = person.isPet,
+                                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
                                         )
-                                        Icon(
-                                            imageVector = Icons.Rounded.Edit,
-                                            contentDescription = "Rename",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                    val localCount = uiState.photos.count { it.isLocal }
-                                    val driveCount = uiState.photos.size - localCount
-                                    val originBase = when {
-                                        localCount > 0 && driveCount > 0 -> "${uiState.photos.size} photos ($localCount local · $driveCount Drive)"
-                                        driveCount > 0 -> "${uiState.photos.size} photos on Google Drive"
-                                        else -> if (uiState.photos.size == 1) "1 photo" else "${uiState.photos.size} photos"
-                                    }
-                                    val originSummary = buildList {
-                                        person.petSpeciesLabel?.takeIf { person.isNamed }?.let { add(it) }
-                                        add(originBase)
-                                        person.yearSpanLabel?.let { add(it) }
-                                    }.joinToString(" · ")
-                                    Text(
-                                        text = originSummary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    if (person.hasLinkedMultiAgePrototypes) {
-                                        Surface(
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                                            modifier = Modifier.padding(top = 4.dp)
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                        if (uiState.personFaces.size > 1) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomEnd)
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                                    .border(1.5.dp, MaterialTheme.colorScheme.background, CircleShape),
+                                                contentAlignment = Alignment.Center
                                             ) {
                                                 Icon(
-                                                    imageVector = Icons.Rounded.AutoAwesome,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(13.dp)
-                                                )
-                                                Text(
-                                                    text = if (person.isPet) {
-                                                        "Multi-template pet recognition active · lighting & growth"
-                                                    } else {
-                                                        "Multi-age recognition active · baby & adult templates"
-                                                    },
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                    imageVector = Icons.Rounded.PhotoCamera,
+                                                    contentDescription = "Change cover photo",
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(14.dp)
                                                 )
                                             }
                                         }
                                     }
-                                }
 
-                                // Clean One UI quick-action chip bar
-                                LazyRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    contentPadding = PaddingValues(horizontal = 4.dp)
-                                ) {
-                                    item(key = "act_pin") {
-                                        FilterChip(
-                                            selected = person.isFavorite,
-                                            onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                viewModel.toggleFavorite()
-                                            },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = if (person.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            },
-                                            label = { Text(if (person.isFavorite) "Pinned" else "Pin") }
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .clickable { showRenameDialog = true }
+                                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = if (person.isNamed) person.name else "Add a name",
+                                                style = MaterialTheme.typography.headlineSmall.copy(
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 22.sp
+                                                ),
+                                                color = if (person.isNamed) {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                } else {
+                                                    MaterialTheme.colorScheme.primary
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.Edit,
+                                                contentDescription = "Rename",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        val localCount = uiState.photos.count { it.isLocal }
+                                        val driveCount = uiState.photos.size - localCount
+                                        val originBase = when {
+                                            uiState.hasActivePhotoFilters && uiState.allPhotosCount > 0 ->
+                                                "${uiState.photos.size} of ${uiState.allPhotosCount} photos"
+                                            localCount > 0 && driveCount > 0 ->
+                                                "${uiState.photos.size} photos ($localCount local · $driveCount Drive)"
+                                            driveCount > 0 ->
+                                                "${uiState.photos.size} photos on Google Drive"
+                                            else ->
+                                                if (uiState.photos.size == 1) "1 photo" else "${uiState.photos.size} photos"
+                                        }
+                                        val originSummary = buildList {
+                                            person.petSpeciesLabel?.takeIf { person.isNamed }?.let { add(it) }
+                                            add(originBase)
+                                            person.yearSpanLabel?.let { add(it) }
+                                        }.joinToString(" · ")
+                                        Text(
+                                            text = originSummary,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        if (person.hasLinkedMultiAgePrototypes) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                                modifier = Modifier.padding(top = 4.dp)
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.AutoAwesome,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    Text(
+                                                        text = if (person.isPet) {
+                                                            "Multi-template pet recognition active · lighting & growth"
+                                                        } else {
+                                                            "Multi-age recognition active · baby & adult templates"
+                                                        },
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
-                                    if (sameKindOtherPersons.isNotEmpty()) {
-                                        item(key = "act_combine") {
+
+                                    // Clean One UI quick-action chip bar
+                                    LazyRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp)
+                                    ) {
+                                        if (uiState.highlightStory != null) {
+                                            item(key = "act_highlights") {
+                                                AssistChip(
+                                                    onClick = {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        showHighlightsStory = true
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.PlayArrow,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(17.dp)
+                                                        )
+                                                    },
+                                                    label = { Text("Highlights") }
+                                                )
+                                            }
+                                        }
+                                        item(key = "act_find_more") {
                                             AssistChip(
-                                                onClick = { showCombineSheet = true },
+                                                onClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    viewModel.findMorePhotos()
+                                                },
+                                                enabled = !uiState.isFindingMorePhotos,
+                                                leadingIcon = {
+                                                    if (uiState.isFindingMorePhotos) {
+                                                        CircularProgressIndicator(
+                                                            strokeWidth = 1.8.dp,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    } else {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.PersonSearch,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                },
+                                                label = { Text(if (uiState.isFindingMorePhotos) "Searching…" else "Find more") }
+                                            )
+                                        }
+                                        item(key = "act_pin") {
+                                            FilterChip(
+                                                selected = person.isFavorite,
+                                                onClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    viewModel.toggleFavorite()
+                                                },
                                                 leadingIcon = {
                                                     Icon(
-                                                        imageVector = Icons.Rounded.Merge,
+                                                        imageVector = if (person.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarOutline,
                                                         contentDescription = null,
                                                         modifier = Modifier.size(16.dp)
                                                     )
                                                 },
-                                                label = { Text("Combine with…") }
+                                                label = { Text(if (person.isFavorite) "Pinned" else "Pin") }
+                                            )
+                                        }
+                                        if (sameKindOtherPersons.isNotEmpty()) {
+                                            item(key = "act_combine") {
+                                                AssistChip(
+                                                    onClick = { showCombineSheet = true },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Merge,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    },
+                                                    label = { Text("Combine with…") }
+                                                )
+                                            }
+                                        }
+                                        item(key = "act_hide") {
+                                            AssistChip(
+                                                onClick = { viewModel.setHidden(!person.isHidden) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = if (person.isHidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                },
+                                                label = { Text(if (person.isHidden) "Unhide" else "Hide") }
                                             )
                                         }
                                     }
-                                    item(key = "act_hide") {
-                                        AssistChip(
-                                            onClick = { viewModel.setHidden(!person.isHidden) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = if (person.isHidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
+
+                                    // "Frequently with…" companion strip -> 1-tap filter to photos of BOTH together!
+                                    if (uiState.frequentCompanions.isNotEmpty()) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 4.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = if (uiState.selectedCompanion != null) {
+                                                        "Together with ${uiState.selectedCompanion?.displayTitle}"
+                                                    } else {
+                                                        "Frequently with"
+                                                    },
+                                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = if (uiState.selectedCompanion != null) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    }
                                                 )
+                                                if (uiState.selectedCompanion != null) {
+                                                    Text(
+                                                        text = "Show all",
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier
+                                                            .clickable(onClick = viewModel::clearCompanionFilter)
+                                                            .padding(4.dp)
+                                                    )
+                                                }
+                                            }
+                                            LazyRow(
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 2.dp)
+                                            ) {
+                                                lazyRowItems(
+                                                    items = uiState.frequentCompanions,
+                                                    key = { "comp_${it.personId}" }
+                                                ) { comp ->
+                                                    val isActiveComp = uiState.selectedCompanion?.personId == comp.personId
+                                                    Column(
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        modifier = Modifier
+                                                            .width(62.dp)
+                                                            .clip(RoundedCornerShape(14.dp))
+                                                            .clickable {
+                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                viewModel.toggleCompanionFilter(comp.personId)
+                                                            }
+                                                            .padding(vertical = 3.dp, horizontal = 2.dp)
+                                                    ) {
+                                                        PersonAvatar(
+                                                            cropPath = comp.coverCropPath,
+                                                            contentDescription = comp.displayTitle,
+                                                            size = 50.dp,
+                                                            isSelected = isActiveComp
+                                                        )
+                                                        Spacer(Modifier.height(3.dp))
+                                                        Text(
+                                                            text = comp.displayTitle,
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = if (isActiveComp) FontWeight.SemiBold else FontWeight.Normal,
+                                                            color = if (isActiveComp) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            textAlign = TextAlign.Center
+                                                        )
+                                                        Text(
+                                                            text = "${comp.photoCount}",
+                                                            fontSize = 9.5.sp,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Active-learning "Review possible matches" banner card
+                                    if (uiState.possibleMatches.isNotEmpty() && !uiState.possibleMatchesDismissed) {
+                                        PossibleMatchesBannerCard(
+                                            personName = person.displayTitle,
+                                            isPet = person.isPet,
+                                            matches = uiState.possibleMatches,
+                                            onReview = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                showPossibleMatchesSheet = true
                                             },
-                                            label = { Text(if (person.isHidden) "Unhide" else "Hide") }
+                                            onDismiss = viewModel::dismissPossibleMatchesBanner
                                         )
                                     }
-                                }
 
-                                // "Frequently with…" companion strip -> 1-tap filter to photos of BOTH together!
-                                if (uiState.frequentCompanions.isNotEmpty()) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 4.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
+                                    // Outlier auditor "Check uncertain photos" banner card
+                                    if (uiState.uncertainFaces.isNotEmpty() && !uiState.uncertainFacesDismissed) {
+                                        UncertainFacesBannerCard(
+                                            personName = person.displayTitle,
+                                            isPet = person.isPet,
+                                            matches = uiState.uncertainFaces,
+                                            onReview = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                showUncertainFacesSheet = true
+                                            },
+                                            onDismiss = viewModel::dismissUncertainFacesBanner
+                                        )
+                                    }
+
+                                    // Smart Filters · Years · Sort · Face Portraits View Toggle
+                                    if (uiState.allPhotosCount > 1) {
+                                        LazyRow(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 2.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                            contentPadding = PaddingValues(horizontal = 2.dp)
+                                        ) {
+                                            item(key = "flt_all") {
+                                                FilterChip(
+                                                    selected = uiState.activeFilter == PersonPhotoFilter.ALL && uiState.selectedYear == null,
+                                                    onClick = {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        viewModel.setActiveFilter(PersonPhotoFilter.ALL)
+                                                        if (uiState.selectedYear != null) {
+                                                            uiState.selectedYear?.let(viewModel::toggleYearFilter)
+                                                        }
+                                                    },
+                                                    label = { Text("All") }
+                                                )
+                                            }
+                                            if (uiState.soloCount in 1 until uiState.allPhotosCount) {
+                                                item(key = "flt_solo") {
+                                                    FilterChip(
+                                                        selected = uiState.activeFilter == PersonPhotoFilter.SOLO,
+                                                        onClick = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            viewModel.setActiveFilter(
+                                                                if (uiState.activeFilter == PersonPhotoFilter.SOLO) PersonPhotoFilter.ALL else PersonPhotoFilter.SOLO
+                                                            )
+                                                        },
+                                                        label = { Text("Solo (${uiState.soloCount})") }
+                                                    )
+                                                }
+                                            }
+                                            if (uiState.favoritesCount > 0) {
+                                                item(key = "flt_fav") {
+                                                    FilterChip(
+                                                        selected = uiState.activeFilter == PersonPhotoFilter.FAVORITES,
+                                                        onClick = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            viewModel.setActiveFilter(
+                                                                if (uiState.activeFilter == PersonPhotoFilter.FAVORITES) PersonPhotoFilter.ALL else PersonPhotoFilter.FAVORITES
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Favorite,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(14.dp)
+                                                            )
+                                                        },
+                                                        label = { Text("${uiState.favoritesCount}") }
+                                                    )
+                                                }
+                                            }
+                                            if (uiState.videosCount > 0) {
+                                                item(key = "flt_vid") {
+                                                    FilterChip(
+                                                        selected = uiState.activeFilter == PersonPhotoFilter.VIDEOS,
+                                                        onClick = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            viewModel.setActiveFilter(
+                                                                if (uiState.activeFilter == PersonPhotoFilter.VIDEOS) PersonPhotoFilter.ALL else PersonPhotoFilter.VIDEOS
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Videocam,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                        },
+                                                        label = { Text("Videos (${uiState.videosCount})") }
+                                                    )
+                                                }
+                                            }
+                                            lazyRowItems(
+                                                items = uiState.availableYears,
+                                                key = { "yr_$it" }
+                                            ) { yr ->
+                                                FilterChip(
+                                                    selected = uiState.selectedYear == yr,
+                                                    onClick = {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        viewModel.toggleYearFilter(yr)
+                                                    },
+                                                    label = { Text("$yr") }
+                                                )
+                                            }
+                                            item(key = "flt_sort") {
+                                                AssistChip(
+                                                    onClick = {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        viewModel.cycleSortMode()
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.SwapVert,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(15.dp)
+                                                        )
+                                                    },
+                                                    label = { Text(uiState.sortMode.label) }
+                                                )
+                                            }
+                                            if (uiState.faceCropByItemId.isNotEmpty()) {
+                                                item(key = "flt_faces_mode") {
+                                                    FilterChip(
+                                                        selected = uiState.showFacePortraitsMode,
+                                                        onClick = {
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            viewModel.toggleFacePortraitsMode()
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Face,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                        },
+                                                        label = { Text(if (person.isPet) "Portraits" else "Faces") }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (gridEntries.isEmpty() && uiState.allPhotosCount > 0 && uiState.hasActivePhotoFilters) {
+                            item(key = "person_empty_filter", span = { GridItemSpan(maxLineSpan) }) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 24.dp, vertical = 40.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "No matching photos",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                                    )
+                                    Text(
+                                        text = "Try a different filter, year, or search phrase.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    TextButton(onClick = viewModel::resetPhotoFilters) {
+                                        Text("Reset filters", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        } else {
+                            items(
+                                items = gridEntries,
+                                key = { it.key },
+                                span = { entry ->
+                                    when (entry) {
+                                        is PersonGridEntry.MonthHeader -> GridItemSpan(maxLineSpan)
+                                        is PersonGridEntry.Photo -> GridItemSpan(1)
+                                    }
+                                },
+                                contentType = { entry ->
+                                    when (entry) {
+                                        is PersonGridEntry.MonthHeader -> "person_month_header"
+                                        is PersonGridEntry.Photo -> if (uiState.showFacePortraitsMode) "person_face_tile" else "person_photo"
+                                    }
+                                }
+                            ) { entry ->
+                                when (entry) {
+                                    is PersonGridEntry.MonthHeader -> {
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 4.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                                .padding(start = 6.dp, end = 6.dp, top = 12.dp, bottom = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
                                             Text(
-                                                text = if (uiState.selectedCompanion != null) {
-                                                    "Together with ${uiState.selectedCompanion?.displayTitle}"
-                                                } else {
-                                                    "Frequently with"
-                                                },
-                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                                color = if (uiState.selectedCompanion != null) {
-                                                    MaterialTheme.colorScheme.primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                }
+                                                text = entry.label,
+                                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSurface
                                             )
-                                            if (uiState.selectedCompanion != null) {
-                                                Text(
-                                                    text = "Show all",
-                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier
-                                                        .clickable(onClick = viewModel::clearCompanionFilter)
-                                                        .padding(4.dp)
-                                                )
-                                            }
-                                        }
-                                        LazyRow(
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            contentPadding = PaddingValues(horizontal = 2.dp)
-                                        ) {
-                                            lazyRowItems(
-                                                items = uiState.frequentCompanions,
-                                                key = { "comp_${it.personId}" }
-                                            ) { comp ->
-                                                val isActiveComp = uiState.selectedCompanion?.personId == comp.personId
-                                                Column(
-                                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                                    modifier = Modifier
-                                                        .width(62.dp)
-                                                        .clip(RoundedCornerShape(14.dp))
-                                                        .clickable {
-                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            viewModel.toggleCompanionFilter(comp.personId)
-                                                        }
-                                                        .padding(vertical = 3.dp, horizontal = 2.dp)
-                                                ) {
-                                                    PersonAvatar(
-                                                        cropPath = comp.coverCropPath,
-                                                        contentDescription = comp.displayTitle,
-                                                        size = 50.dp,
-                                                        isSelected = isActiveComp
-                                                    )
-                                                    Spacer(Modifier.height(3.dp))
-                                                    Text(
-                                                        text = comp.displayTitle,
-                                                        fontSize = 10.5.sp,
-                                                        fontWeight = if (isActiveComp) FontWeight.SemiBold else FontWeight.Normal,
-                                                        color = if (isActiveComp) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        textAlign = TextAlign.Center
-                                                    )
-                                                    Text(
-                                                        text = "${comp.photoCount}",
-                                                        fontSize = 9.5.sp,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                            }
+                                            Text(
+                                                text = "${entry.count}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
                                         }
                                     }
-                                }
-
-                                // Active-learning "Review possible matches" banner card
-                                if (uiState.possibleMatches.isNotEmpty() && !uiState.possibleMatchesDismissed) {
-                                    PossibleMatchesBannerCard(
-                                        personName = person.displayTitle,
-                                        isPet = person.isPet,
-                                        matches = uiState.possibleMatches,
-                                        onReview = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            showPossibleMatchesSheet = true
-                                        },
-                                        onDismiss = viewModel::dismissPossibleMatchesBanner
-                                    )
+                                    is PersonGridEntry.Photo -> {
+                                        val item = entry.item
+                                        val faceCrop = if (uiState.showFacePortraitsMode) uiState.faceCropByItemId[item.id] else null
+                                        val openOrToggle: () -> Unit = {
+                                            if (uiState.isSelectionMode) {
+                                                viewModel.toggleSelection(item.id)
+                                            } else {
+                                                val activeIds = buildList {
+                                                    add(personId)
+                                                    uiState.selectedCompanion?.personId?.let { add(it) }
+                                                }
+                                                onOpenViewer(activeIds, item.id)
+                                            }
+                                        }
+                                        if (faceCrop != null) {
+                                            FacePortraitGridTile(
+                                                cropPath = faceCrop,
+                                                isVideo = item.isVideo,
+                                                isFavorite = item.id in favoriteIds,
+                                                isSelectionMode = uiState.isSelectionMode,
+                                                isSelected = item.id in uiState.selectedIds,
+                                                onClick = openOrToggle,
+                                                modifier = Modifier.animateItem()
+                                            )
+                                        } else {
+                                            MediaGridItem(
+                                                item = item,
+                                                isUnmeteredWifi = uiState.isUnmeteredWifi,
+                                                isSelectionMode = uiState.isSelectionMode,
+                                                isSelected = item.id in uiState.selectedIds,
+                                                isFavorite = item.id in favoriteIds,
+                                                showCloudBadge = true,
+                                                onClick = openOrToggle,
+                                                onLongClick = null,
+                                                modifier = Modifier.animateItem()
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    items(
-                        items = uiState.photos,
-                        key = { it.id },
-                        contentType = { "person_photo" }
-                    ) { item ->
-                        MediaGridItem(
-                            item = item,
-                            isUnmeteredWifi = uiState.isUnmeteredWifi,
-                            isSelectionMode = uiState.isSelectionMode,
-                            isSelected = item.id in uiState.selectedIds,
-                            isFavorite = item.id in favoriteIds,
-                            showCloudBadge = true,
-                            onClick = {
-                                if (uiState.isSelectionMode) {
-                                    viewModel.toggleSelection(item.id)
-                                } else {
-                                    val activeIds = buildList {
-                                        add(personId)
-                                        uiState.selectedCompanion?.personId?.let { add(it) }
-                                    }
-                                    onOpenViewer(activeIds, item.id)
+                    if (gridEntries.isNotEmpty()) {
+                        FastScrollThumb(
+                            gridState = gridState,
+                            totalItemCount = gridEntries.size + (if (person != null) 1 else 0),
+                            labelForIndex = { idx ->
+                                when (val entry = gridEntries.getOrNull(idx - 1)) {
+                                    is PersonGridEntry.MonthHeader -> entry.label
+                                    is PersonGridEntry.Photo -> entry.item.monthYearLabel
+                                    null -> null
                                 }
                             },
-                            onLongClick = null,
-                            modifier = Modifier.animateItem()
+                            modifier = Modifier.align(Alignment.CenterEnd)
                         )
                     }
-                }
-
-                if (uiState.photos.isNotEmpty()) {
-                    FastScrollThumb(
-                        gridState = gridState,
-                        totalItemCount = uiState.photos.size + 1,
-                        labelForIndex = { idx -> uiState.photos.getOrNull(idx - 1)?.monthYearLabel },
-                        modifier = Modifier.align(Alignment.CenterEnd)
-                    )
                 }
             }
 
@@ -729,6 +1080,46 @@ fun PersonDetailScreen(
                 onDismiss = { showPossibleMatchesSheet = false }
             )
         }
+    }
+
+    // Outlier auditor "Check uncertain photos" Bottom Sheet
+    if (showUncertainFacesSheet && person != null) {
+        if (uiState.uncertainFaces.isEmpty()) {
+            LaunchedEffect(Unit) { showUncertainFacesSheet = false }
+        } else {
+            UncertainFacesReviewSheet(
+                person = person,
+                matches = uiState.uncertainFaces,
+                isUnmeteredWifi = uiState.isUnmeteredWifi,
+                onKeep = { match ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.confirmUncertainFace(match)
+                },
+                onRemove = { match ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.rejectUncertainFace(match)
+                },
+                onDismiss = { showUncertainFacesSheet = false }
+            )
+        }
+    }
+
+    // 1-Tap Person Highlights Slideshow Dialog
+    val highlightStory = uiState.highlightStory
+    if (showHighlightsStory && highlightStory != null) {
+        StorySlideshowDialog(
+            story = highlightStory,
+            isUnmeteredWifi = uiState.isUnmeteredWifi,
+            onOpenItem = { item ->
+                showHighlightsStory = false
+                val activeIds = buildList {
+                    add(personId)
+                    uiState.selectedCompanion?.personId?.let { add(it) }
+                }
+                onOpenViewer(activeIds, item.id)
+            },
+            onDismiss = { showHighlightsStory = false }
+        )
     }
 
     // Unified "Combine with…" Bottom Sheet (handles same-age merges AND baby/earlier-age linking seamlessly!)
@@ -2328,6 +2719,387 @@ private fun PossibleMatchesReviewSheet(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = "Yes, it's $displayName",
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+private sealed interface PersonGridEntry {
+    val key: String
+    data class MonthHeader(val label: String, val count: Int, override val key: String) : PersonGridEntry
+    data class Photo(val item: MediaItem, override val key: String = item.id) : PersonGridEntry
+}
+
+private fun buildPersonGridEntries(
+    photos: List<MediaItem>,
+    includeMonthHeaders: Boolean
+): List<PersonGridEntry> {
+    if (photos.isEmpty()) return emptyList()
+    if (!includeMonthHeaders) return photos.map { PersonGridEntry.Photo(it) }
+    val out = ArrayList<PersonGridEntry>(photos.size + 12)
+    var i = 0
+    while (i < photos.size) {
+        val label = photos[i].monthYearLabel.ifBlank { "Photos" }
+        var end = i + 1
+        while (end < photos.size && photos[end].monthYearLabel.ifBlank { "Photos" } == label) {
+            end++
+        }
+        val groupCount = end - i
+        out.add(PersonGridEntry.MonthHeader(label = label, count = groupCount, key = "month_hdr_${i}_$label"))
+        for (j in i until end) {
+            out.add(PersonGridEntry.Photo(photos[j]))
+        }
+        i = end
+    }
+    return out
+}
+
+@Composable
+private fun FacePortraitGridTile(
+    cropPath: String,
+    isVideo: Boolean,
+    isFavorite: Boolean,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val imageLoader = LocalGalleryImageLoader.current
+    val request = remember(cropPath) {
+        ImageRequest.Builder(context)
+            .data(File(cropPath))
+            .crossfade(true)
+            .build()
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable(onClick = onClick)
+    ) {
+        AsyncImage(
+            model = request,
+            imageLoader = imageLoader,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (isSelected) {
+                        Modifier
+                            .padding(5.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    } else Modifier
+                )
+        )
+        if (isVideo) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(5.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.58f))
+                    .padding(3.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Videocam,
+                    contentDescription = "Video",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
+        }
+        if (isFavorite) {
+            Icon(
+                imageVector = Icons.Rounded.Favorite,
+                contentDescription = "Favorite",
+                tint = Color(0xFFFF5E7E),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(5.dp)
+                    .size(14.dp)
+            )
+        }
+        if (isSelectionMode) {
+            Icon(
+                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = null,
+                tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(5.dp)
+                    .size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun UncertainFacesBannerCard(
+    personName: String,
+    isPet: Boolean,
+    matches: List<UncertainFaceMatchUi>,
+    onReview: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onReview)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp)
+        ) {
+            val preview = matches.take(3)
+            Box(modifier = Modifier.width((34 + (preview.size - 1).coerceAtLeast(0) * 18).dp)) {
+                preview.forEachIndexed { idx, m ->
+                    Box(modifier = Modifier.offset(x = (idx * 18).dp)) {
+                        PersonAvatar(
+                            cropPath = m.cropPath,
+                            contentDescription = null,
+                            size = 34.dp,
+                            isPet = isPet,
+                            borderColor = MaterialTheme.colorScheme.background
+                        )
+                    }
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (matches.size == 1) {
+                        "Check 1 uncertain photo"
+                    } else {
+                        "Check ${matches.size} uncertain photos"
+                    },
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Confirm or remove stray detections in $personName",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.secondary
+            ) {
+                Text(
+                    text = "Audit",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSecondary,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(28.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UncertainFacesReviewSheet(
+    person: PersonSummary,
+    matches: List<UncertainFaceMatchUi>,
+    isUnmeteredWifi: Boolean,
+    onKeep: (UncertainFaceMatchUi) -> Unit,
+    onRemove: (UncertainFaceMatchUi) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = LocalContext.current
+    val imageLoader = LocalGalleryImageLoader.current
+    val active = matches.firstOrNull() ?: return
+    val displayName = person.displayTitle
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    PersonAvatar(
+                        cropPath = person.coverCropPath,
+                        contentDescription = displayName,
+                        size = 40.dp,
+                        isPet = person.isPet
+                    )
+                    Column {
+                        Text(
+                            text = "Still $displayName?",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${matches.size} to check · low confidence (${(active.similarity * 100f).roundToInt().coerceIn(1, 99)}%)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close")
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(280.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                val model: Any? = when {
+                    active.item.isLocal && !active.item.localContentUri.isNullOrBlank() ->
+                        Uri.parse(active.item.localContentUri)
+                    !active.item.isLocal ->
+                        DriveThumbnailRequest(
+                            fileId = active.item.id,
+                            thumbnailLink = active.item.thumbnailLink,
+                            isUnmeteredWifi = isUnmeteredWifi,
+                            isVideo = active.item.isVideo,
+                            sizeBytes = active.item.sizeBytes,
+                            requestedMaxPx = if (isUnmeteredWifi) 960 else 640
+                        )
+                    else -> null
+                }
+                val request = remember(model) {
+                    ImageRequest.Builder(context)
+                        .data(model)
+                        .crossfade(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
+                    imageLoader = imageLoader,
+                    contentDescription = active.item.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (!active.cropPath.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(12.dp)
+                    ) {
+                        PersonAvatar(
+                            cropPath = active.cropPath,
+                            contentDescription = null,
+                            size = 64.dp,
+                            isPet = person.isPet,
+                            borderColor = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "Removing trains the AI to repel similar look-alikes. Keeping locks this photo into $displayName permanently.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onRemove(active) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 14.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PersonRemove,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (person.isPet) "Not this pet" else "Not $displayName",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Button(
+                    onClick = { onKeep(active) },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Keep",
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis

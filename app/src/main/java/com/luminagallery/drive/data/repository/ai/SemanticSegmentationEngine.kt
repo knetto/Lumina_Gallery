@@ -1504,7 +1504,12 @@ class SemanticSegmentationEngine(private val context: Context) {
                 .filter { p ->
                     val majorDim = max(p.box.width, p.box.height)
                     val minorDim = min(p.box.width, p.box.height)
-                    p.score >= 0.40f &&
+                    // Skip tiny disembodied low-confidence person fragments (e.g. back of a head
+                    // peeking behind someone's shoulder in a dark bar) so 3x head-rescue zoom
+                    // never hallucinates a face on pure hair!
+                    val isDisembodiedSmallFragment = p.box.height < 0.14f && p.score < 0.60f
+                    !isDisembodiedSmallFragment &&
+                        p.score >= 0.40f &&
                         minorDim >= 0.055f &&
                         majorDim >= 0.09f &&
                         (majorDim >= maxPersonDim * 0.32f || p.box.width >= 0.09f)

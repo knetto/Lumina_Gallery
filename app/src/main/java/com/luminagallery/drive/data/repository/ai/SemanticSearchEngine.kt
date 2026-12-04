@@ -263,6 +263,20 @@ internal object SemanticEmbeddingCodec {
         return out
     }
 
+    /**
+     * Calibrated MobileCLIP-S0 printed-poster / storefront-billboard face veto
+     * (validated on Swarovski storefront ad `+0.010..+0.030` vs 309 real human faces: `0/309` = `0.00%` false vetoes).
+     */
+    fun isPrintedPosterScore(realFaceScore: Float, posterScore: Float): Boolean =
+        posterScore >= 0.195f && (posterScore - realFaceScore) >= 0.008f
+
+    /**
+     * Calibrated MobileCLIP-S0 back-of-head hair-blob veto for non-SCRFD hallucinations
+     * (applied ONLY when SCRFD-10G did not confidently detect a face, protecting cosplayers/wigs).
+     */
+    fun isBackOfHeadHairScore(realFaceScore: Float, hairScore: Float): Boolean =
+        hairScore >= 0.220f && (hairScore - realFaceScore) >= 0.028f
+
     /** Lightweight bilingual Dutch -> English enrichment for common gallery search words. */
     fun prepareSemanticQueryText(rawQuery: String): String {
         val trimmed = rawQuery.trim()
@@ -347,6 +361,10 @@ internal class SemanticSearchEngine(private val context: Context) {
     private var textInputName: String = "input_ids"
     private var textUnavailable = false
     private var tokenizer: ClipBpeTokenizer? = null
+
+    @Volatile private var cachedRealFacePromptVec: FloatArray? = null
+    @Volatile private var cachedPosterPromptVec: FloatArray? = null
+    @Volatile private var cachedBackOfHeadHairPromptVec: FloatArray? = null
 
     private val queryCache = object : LinkedHashMap<String, FloatArray>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean = size > 32
@@ -527,6 +545,122 @@ internal class SemanticSearchEngine(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "MobileCLIP text encoding error", e)
+            null
+        }
+    }
+
+    /**
+     * Zero-shot MobileCLIP-S0 storefront / billboard / printed-poster face verifier.
+     * Extracts a 3.4× context crop around [faceBox] so surrounding window frames or poster
+     * borders are visible, achieving `0 / 309 (0.00%)` false vetoes on real humans while
+     * catching printed shop-window ads & billboards.
+     */
+    fun isPrintedPosterOrBillboardFace(
+        source: Bitmap,
+        faceBox: PersonMemoryEngine.FaceBox
+    ): Boolean {
+        if (!isAvailable || !faceBox.isValidBox) return false
+        val (realVec, posterVec) = ensurePosterPromptVectors() ?: return false
+        val cropVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.7f) ?: return false
+        val realScore = FaceClusteringEngine.cosineSimilarity(cropVec, realVec)
+        val posterScore = FaceClusteringEngine.cosineSimilarity(cropVec, posterVec)
+        return SemanticEmbeddingCodec.isPrintedPosterScore(realScore, posterScore)
+    }
+
+    /**
+     * Zero-shot MobileCLIP-S0 back-of-head / hair-blob verifier for weak non-SCRFD candidates.
+     */
+    fun isBackOfHeadHairCrop(
+        source: Bitmap,
+        faceBox: PersonMemoryEngine.FaceBox
+    ): Boolean {
+        if (!isAvailable || !faceBox.isValidBox) return false
+        val realVec = ensurePosterPromptVectors()?.first ?: return false
+        val hairVec = ensureBackOfHeadPromptVector() ?: return false
+        val cropVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.1f) ?: return false
+        val realScore = FaceClusteringEngine.cosineSimilarity(cropVec, realVec)
+        val hairScore = FaceClusteringEngine.cosineSimilarity(cropVec, hairVec)
+        return SemanticEmbeddingCodec.isBackOfHeadHairScore(realScore, hairScore)
+    }
+
+    private fun ensurePosterPromptVectors(): Pair<FloatArray, FloatArray>? {
+        val r = cachedRealFacePromptVec
+        val p = cachedPosterPromptVec
+        if (r != null && p != null) return r to p
+        val real1 = encodeText("a close-up photograph of a real living human face with eyes, nose, and mouth") ?: return null
+        val real2 = encodeText("a real person looking at the camera") ?: return null
+        val post1 = encodeText("a printed advertisement poster or billboard inside a shop window") ?: return null
+        val post2 = encodeText("a framed poster, magazine cover, or billboard advertisement on a wall") ?: return null
+        val avgReal = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(real1, real2))
+        val avgPost = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(post1, post2))
+        if (avgReal.size != SemanticEmbeddingCodec.EMBEDDING_DIM || avgPost.size != SemanticEmbeddingCodec.EMBEDDING_DIM) {
+            return null
+        }
+        cachedRealFacePromptVec = avgReal
+        cachedPosterPromptVec = avgPost
+        return avgReal to avgPost
+    }
+
+    private fun ensureBackOfHeadPromptVector(): FloatArray? {
+        cachedBackOfHeadHairPromptVec?.let { return it }
+        val h1 = encodeText("the back of a person's head showing only hair with no face visible") ?: return null
+        val h2 = encodeText("blurry hair, clothing, or neck with no eyes or face") ?: return null
+        val avg = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(h1, h2))
+        if (avg.size != SemanticEmbeddingCodec.EMBEDDING_DIM) return null
+        cachedBackOfHeadHairPromptVec = avg
+        return avg
+    }
+
+    private fun encodeFaceContextCropFloat(
+        source: Bitmap,
+        faceBox: PersonMemoryEngine.FaceBox,
+        padHalfMultiplier: Float
+    ): FloatArray? = synchronized(visionLock) {
+        val sess = ensureVisionSession() ?: return null
+        val imgW = source.width
+        val imgH = source.height
+        if (imgW < 32 || imgH < 32) return null
+        val bw = faceBox.width * imgW
+        val bh = faceBox.height * imgH
+        val cx = faceBox.centerX * imgW
+        val cy = faceBox.centerY * imgH
+        val half = maxOf(bw, bh) * padHalfMultiplier
+        val left = (cx - half).toInt().coerceIn(0, imgW - 2)
+        val top = (cy - half).toInt().coerceIn(0, imgH - 2)
+        val right = (cx + half).toInt().coerceIn(left + 2, imgW)
+        val bottom = (cy + half).toInt().coerceIn(top + 2, imgH)
+        return try {
+            val work = visionBuffers ?: VisionBuffers().also { visionBuffers = it }
+            val srcRect = Rect(left, top, right, bottom)
+            Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
+            work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
+
+            val plane = IMAGE_SIZE * IMAGE_SIZE
+            val inv255 = 1f / 255f
+            for (i in work.pixels.indices) {
+                val rgb = work.pixels[i]
+                work.channels.put(i, ((rgb ushr 16) and 0xFF) * inv255)
+                work.channels.put(i + plane, ((rgb ushr 8) and 0xFF) * inv255)
+                work.channels.put(i + 2 * plane, (rgb and 0xFF) * inv255)
+            }
+            work.channels.rewind()
+
+            OnnxTensor.createTensor(
+                env,
+                work.channels,
+                longArrayOf(1L, 3L, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong())
+            ).use { tensor ->
+                sess.run(mapOf(visionInputName to tensor)).use { result ->
+                    val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
+                    val fb = outTensor.floatBuffer
+                    if (fb.remaining() < SemanticEmbeddingCodec.EMBEDDING_DIM) return null
+                    val vec = FloatArray(SemanticEmbeddingCodec.EMBEDDING_DIM)
+                    fb.get(vec)
+                    FaceClusteringEngine.l2Normalize(vec).takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MobileCLIP crop verification error", e)
             null
         }
     }

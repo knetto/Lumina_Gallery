@@ -5926,4 +5926,128 @@ class SmartRecognitionTest {
         assertEquals("land_2", bestSharpShot)
         assertEquals("Sharpest", sharpReason)
     }
+
+    @Test
+    fun v16StorefrontPosterHairBlobHeadTile_andBirdUnification_regressionSuite() {
+        // 1. MobileCLIP-S0 storefront/billboard printed poster veto (Swarovski vs 309 real humans)
+        assertTrue(
+            "Swarovski storefront poster (real=0.204, poster=0.214) must be vetoed",
+            SemanticEmbeddingCodec.isPrintedPosterScore(realFaceScore = 0.204f, posterScore = 0.214f)
+        )
+        assertFalse(
+            "Real Beach sunset portrait (real=0.261, poster=0.187) must NEVER be vetoed",
+            SemanticEmbeddingCodec.isPrintedPosterScore(realFaceScore = 0.261f, posterScore = 0.187f)
+        )
+        assertFalse(
+            "Real Convention cosplayer (real=0.249, poster=0.198) must NEVER be vetoed",
+            SemanticEmbeddingCodec.isPrintedPosterScore(realFaceScore = 0.249f, posterScore = 0.198f)
+        )
+
+        // 2. MobileCLIP-S0 back-of-head hair blob veto
+        assertTrue(
+            "Back-of-head hair blob (real=0.190, hair=0.255) must be vetoed",
+            SemanticEmbeddingCodec.isBackOfHeadHairScore(realFaceScore = 0.190f, hairScore = 0.255f)
+        )
+        assertFalse(
+            "Real face (real=0.265, hair=0.210) must NOT be vetoed as back-of-head hair",
+            SemanticEmbeddingCodec.isBackOfHeadHairScore(realFaceScore = 0.265f, hairScore = 0.210f)
+        )
+
+        // 3. computeUnmatchedPersonHeadTiles skips tiny disembodied low-score fragments (Bar hair blob: h=0.096, score=0.523)
+        //    while still generating a head tile for a real standing unmatched person (h=0.45, score=0.86)!
+        val tinyFragment = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.18f, 0.34f, 0.29f, 0.436f),
+            score = 0.523f
+        )
+        val standingHuman = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.45f, 0.25f, 0.65f, 0.72f),
+            score = 0.86f
+        )
+        val tiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTiles(
+            imageWidth = 1000,
+            imageHeight = 1400,
+            persons = listOf(tinyFragment, standingHuman),
+            existingFaceBoxes = emptyList()
+        )
+        assertEquals("Only the real standing human should get a head-rescue tile", 1, tiles.size)
+        assertTrue("Tile must center on standing human (x~550), got left=${tiles[0].left}", tiles[0].left >= 350)
+
+        // 4. Bird-calibrated DINOv2 thresholds unify front/back Rainbow Lorikeet while cats remain strictly individual
+        assertEquals(
+            0.59f,
+            PetRecognitionEngine.clusterThresholdFor(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.BIRD),
+            1e-4f
+        )
+        assertEquals(
+            0.77f,
+            PetRecognitionEngine.clusterThresholdFor(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.CAT),
+            1e-4f
+        )
+        val dim = PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM
+        val baseBird = FaceClusteringEngine.l2Normalize(FloatArray(dim) { i -> if (i % 2 == 0) 1f else 0.2f })
+        val orthBird = FaceClusteringEngine.l2Normalize(FloatArray(dim) { i -> if (i % 2 == 0) -0.2f else 1f })
+        // Construct a cross-pose bird vector at cosine ~0.62 to baseBird (above BIRD 0.59, well below CAT 0.77!)
+        val backPoseBird = FaceClusteringEngine.l2Normalize(FloatArray(dim) { i -> 0.62f * baseBird[i] + 0.7846f * orthBird[i] })
+        val birdCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "bird_1",
+            centroid = baseBird,
+            sampleCount = 6,
+            entityKind = PersonClusterEntity.KIND_PET_BIRD,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(baseBird, FaceClusteringEngine.FaceAgeBand.STANDARD, sampleCount = 6))
+        )
+        val birdMatch = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetRecognitionEngine.PetSpecies.BIRD,
+            embedding = backPoseBird,
+            candidates = listOf(birdCluster)
+        )
+        assertNotNull("Front/back Rainbow Lorikeet (cos=0.62) must stay unified in 1 Pet Bird cluster", birdMatch)
+        assertEquals("bird_1", birdMatch?.personId)
+
+        val catCluster = birdCluster.copy(personId = "cat_1", entityKind = PersonClusterEntity.KIND_PET_CAT)
+        val catMatch = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetRecognitionEngine.PetSpecies.CAT,
+            embedding = backPoseBird,
+            candidates = listOf(catCluster)
+        )
+        assertNull("Two distinct cats at cos=0.62 must NEVER merge into 1 Cat cluster", catMatch)
+    }
+
+    @Test
+    fun outlierAuditor_flagsStrayFace_protectsConfirmedAndStyleSubclusters() {
+        val dim = FaceClusteringEngine.ARCFACE_EMBEDDING_DIM
+        val rng = java.util.Random(160L)
+        fun unitVec(): FloatArray = FaceClusteringEngine.l2Normalize(FloatArray(dim) { rng.nextGaussian().toFloat() })
+        fun mix(a: FloatArray, b: FloatArray, cosA: Float): FloatArray {
+            val sinA = kotlin.math.sqrt((1f - cosA * cosA).coerceAtLeast(0f))
+            // Gram-Schmidt orthogonalize b against a
+            val dot = FaceClusteringEngine.cosineSimilarity(a, b)
+            val bOrth = FaceClusteringEngine.l2Normalize(FloatArray(dim) { i -> b[i] - dot * a[i] })
+            return FaceClusteringEngine.l2Normalize(FloatArray(dim) { i -> cosA * a[i] + sinA * bOrth[i] })
+        }
+
+        val core = unitVec()
+        val cosplayBase = mix(core, unitVec(), 0.36f)
+        val stranger = mix(core, unitVec(), 0.24f)
+        val confirmedEdge = mix(core, unitVec(), 0.26f)
+
+        val members = listOf(
+            FaceClusteringEngine.ClusterMemberFace("f1", "p1", mix(core, unitVec(), 0.90f), 0.9f),
+            FaceClusteringEngine.ClusterMemberFace("f2", "p2", mix(core, unitVec(), 0.88f), 0.85f),
+            FaceClusteringEngine.ClusterMemberFace("f3", "p3", mix(core, unitVec(), 0.86f), 0.8f),
+            FaceClusteringEngine.ClusterMemberFace("f4", "p4", mix(core, unitVec(), 0.89f), 0.85f),
+            // 2 genuine cosplay photos: low sim to normal core (~0.36) BUT strongly corroborate each other (~0.78)!
+            FaceClusteringEngine.ClusterMemberFace("cos1", "p5", mix(cosplayBase, unitVec(), 0.88f), 0.7f),
+            FaceClusteringEngine.ClusterMemberFace("cos2", "p6", mix(cosplayBase, unitVec(), 0.88f), 0.7f),
+            // 1 user-confirmed hard photo: MUST NEVER be re-flagged!
+            FaceClusteringEngine.ClusterMemberFace("conf1", "p7", confirmedEdge, 0.6f, isUserConfirmed = true),
+            // 1 drifted stranger outlier: low sim to core (~0.24) AND no matching peer!
+            FaceClusteringEngine.ClusterMemberFace("stray1", "p8", stranger, 0.5f, isUserConfirmed = false)
+        )
+
+        val uncertain = FaceClusteringEngine.findUncertainFacesInCluster(
+            faces = members,
+            entityKind = PersonClusterEntity.KIND_HUMAN
+        )
+        assertEquals("Only the uncorroborated stray stranger face should be flagged", listOf("stray1"), uncertain.map { it.faceId })
+    }
 }

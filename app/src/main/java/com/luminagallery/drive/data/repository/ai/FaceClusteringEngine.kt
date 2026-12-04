@@ -4582,7 +4582,11 @@ object FaceClusteringEngine {
                 if (!verifyExemplarConsistency(
                         exemplarsA = target.exemplarEmbeddings,
                         exemplarsB = source.exemplarEmbeddings,
-                        minPairwiseMean = threshold - if (isHuman) 0.05f else 0.04f
+                        minPairwiseMean = threshold - when {
+                            isHuman -> 0.05f
+                            target.entityKind == PersonClusterEntity.KIND_PET_BIRD -> 0.08f
+                            else -> 0.04f
+                        }
                     )
                 ) {
                     continue
@@ -5006,13 +5010,16 @@ object FaceClusteringEngine {
         val arcFace = isHuman && isArcFace512(dim)
         val targetHasYouth = target.ageBand.isYouth || target.prototypes.any { it.ageBand.isYouth }
 
+        val isBird = target.entityKind == PersonClusterEntity.KIND_PET_BIRD
         val minRawSim = when {
+            isBird && dim >= 400 -> 0.48f
             !isHuman && dim >= 400 -> 0.56f
             !isHuman -> 0.67f
             arcFace -> 0.35f
             else -> 0.46f
         }
         val minEffSim = when {
+            isBird && dim >= 400 -> 0.50f
             !isHuman && dim >= 400 -> 0.58f
             !isHuman -> 0.69f
             arcFace -> 0.37f
@@ -5102,6 +5109,139 @@ object FaceClusteringEngine {
         return matchesByItem.values
             .sortedByDescending { it.similarity }
             .take(maxResults)
+    }
+
+    data class ClusterMemberFace(
+        val faceId: String,
+        val itemId: String,
+        val embedding: FloatArray,
+        val qualityScore: Float = 0.6f,
+        val isUserConfirmed: Boolean = false,
+        val cropPath: String? = null,
+        val bboxLeft: Float = 0f,
+        val bboxTop: Float = 0f,
+        val bboxRight: Float = 0f,
+        val bboxBottom: Float = 0f
+    )
+
+    data class UncertainFaceMatch(
+        val faceId: String,
+        val itemId: String,
+        val similarity: Float,
+        val cropPath: String? = null,
+        val bboxLeft: Float = 0f,
+        val bboxTop: Float = 0f,
+        val bboxRight: Float = 0f,
+        val bboxBottom: Float = 0f
+    )
+
+    /**
+     * Fast O(N + K·N) outlier auditor for the Person Detail "Check uncertain photos" sheet:
+     * scores every non-user-confirmed face against its leave-one-out quality-weighted cluster core
+     * AND verifies no peer face strongly corroborates it (protecting multi-photo cosplay/age groups).
+     */
+    fun findUncertainFacesInCluster(
+        faces: List<ClusterMemberFace>,
+        entityKind: String = PersonClusterEntity.KIND_HUMAN,
+        maxResults: Int = 20
+    ): List<UncertainFaceMatch> {
+        if (faces.size < 4 || maxResults <= 0) return emptyList()
+        val nonEmpty = faces.filter { it.embedding.isNotEmpty() }
+        if (nonEmpty.size < 4) return emptyList()
+        val primaryDim = nonEmpty.groupingBy { it.embedding.size }.eachCount().maxByOrNull { it.value }?.key
+            ?: return emptyList()
+        val sameDim = nonEmpty.filter { it.embedding.size == primaryDim }
+        if (sameDim.size < 4) return emptyList()
+
+        val isPet = entityKind != PersonClusterEntity.KIND_HUMAN
+        val isBird = entityKind == PersonClusterEntity.KIND_PET_BIRD
+        val uncertainCentroidThreshold = when {
+            !isPet && isArcFace512(primaryDim) -> 0.45f
+            !isPet -> 0.56f
+            isBird && primaryDim >= 600 -> 0.55f
+            isBird -> 0.48f
+            primaryDim >= 600 -> 0.65f
+            else -> 0.56f
+        }
+        val peerProtectThreshold = when {
+            !isPet && isArcFace512(primaryDim) -> 0.56f
+            !isPet -> 0.66f
+            isBird && primaryDim >= 600 -> 0.66f
+            isBird -> 0.60f
+            primaryDim >= 600 -> 0.76f
+            else -> 0.68f
+        }
+
+        // Precompute weighted global sum once so leave-one-out core centroid is O(D) per face!
+        val weights = FloatArray(sameDim.size) { idx ->
+            val f = sameDim[idx]
+            val q = if (f.qualityScore.isFinite()) f.qualityScore.coerceIn(0.25f, 1.0f) else 0.5f
+            if (f.isUserConfirmed) q * 1.6f else q
+        }
+        val totalSum = FloatArray(primaryDim)
+        for (i in sameDim.indices) {
+            val w = weights[i]
+            val vec = sameDim[i].embedding
+            for (d in 0 until primaryDim) {
+                totalSum[d] += vec[d] * w
+            }
+        }
+
+        val looCentroid = FloatArray(primaryDim)
+        val flagged = ArrayList<UncertainFaceMatch>()
+        for (i in sameDim.indices) {
+            val face = sameDim[i]
+            if (face.isUserConfirmed) continue
+            val w = weights[i]
+            val vec = face.embedding
+            var normSq = 0f
+            for (d in 0 until primaryDim) {
+                val v = totalSum[d] - vec[d] * w
+                looCentroid[d] = v
+                normSq += v * v
+            }
+            if (normSq <= 1e-8f) continue
+            val invNorm = 1f / sqrt(normSq)
+            var dot = 0f
+            var vecNormSq = 0f
+            for (d in 0 until primaryDim) {
+                dot += vec[d] * (looCentroid[d] * invNorm)
+                vecNormSq += vec[d] * vec[d]
+            }
+            if (vecNormSq <= 1e-8f) continue
+            val simToCore = (dot / sqrt(vecNormSq)).coerceIn(-1f, 1f)
+            if (simToCore >= uncertainCentroidThreshold) continue
+
+            // Protect genuine style/age sub-clusters (e.g. 2+ cosplay or glasses photos) if any peer strongly matches!
+            var bestPeerSim = -1f
+            for (j in sameDim.indices) {
+                if (i == j) continue
+                val peerSim = cosineSimilarity(vec, sameDim[j].embedding)
+                if (peerSim > bestPeerSim) {
+                    bestPeerSim = peerSim
+                    if (bestPeerSim >= peerProtectThreshold) break
+                }
+            }
+            if (bestPeerSim >= peerProtectThreshold) continue
+
+            flagged.add(
+                UncertainFaceMatch(
+                    faceId = face.faceId,
+                    itemId = face.itemId,
+                    similarity = simToCore.coerceIn(0f, 1f),
+                    cropPath = face.cropPath,
+                    bboxLeft = face.bboxLeft,
+                    bboxTop = face.bboxTop,
+                    bboxRight = face.bboxRight,
+                    bboxBottom = face.bboxBottom
+                )
+            )
+        }
+        val cap = min(maxResults, (sameDim.size / 3).coerceAtLeast(1))
+        return flagged
+            .sortedBy { it.similarity }
+            .distinctBy { it.itemId }
+            .take(cap)
     }
 
     /**

@@ -435,6 +435,7 @@ class SmartRecognitionManager(
                 runCatching { ensurePersonMemoryMigrated() }
                 runCatching { pruneUnusedCachedModelFiles() }
                 runCatching { pruneOrphanAndMicroscopicCrowdSpecksInstant() }
+                runCatching { consolidateSplitBirdClustersIfNeeded() }
             }
             launch { allPersonsFlow.collect {} }
             launch { allActiveLightFacesFlow.collect {} }
@@ -1652,6 +1653,7 @@ class SmartRecognitionManager(
             // crowd false positives from unnamed, uncurated human clusters (runs BEFORE pet
             // backfill so stale background specks clear immediately after an app update!)
             pruneExistingInanimateFalseFacesIfNeeded()
+            consolidateSplitBirdClustersIfNeeded(alreadyHoldingScanMutex = true)
 
             // One-time targeted backfill grouping already-indexed domestic dog & cat photos into
             // Pets without re-scanning the rest of the library!
@@ -3867,15 +3869,14 @@ class SmartRecognitionManager(
                 }
 
             if (candidate.scrfdConfidence == null) {
-                // ML Kit / BlazeFace-only candidate (including potential wrist/hand/clothing hallucinations
-                // inside a YOLO person box): require an independent strong face detector (SCRFD or YuNet)
-                // on the zoomed upright crop — do NOT let MediaPipe FaceMesh alone override both, as
-                // FaceMesh is a landmark regressor that can output high logits on tilted skin/wrists!
+                // ML Kit / BlazeFace-only candidate (including potential back-of-head hair, wrist,
+                // hand, or clothing hallucinations inside a YOLO person box): when SCRFD-10G is
+                // available, require it to confirm a real face on the zoomed upright crop — NEVER
+                // let weaker YuNet overrule SCRFD-10G == false! Only fall back to YuNet when SCRFD
+                // is unavailable (returns null).
                 val scrfdConfirmed = matchesCenter(scrfdDetector.detect(crop, minScore = 0.48f))
-                if (scrfdConfirmed == true) return true
-                val yunetConfirmed = matchesCenter(yuNetDetector.detect(crop))
-                if (yunetConfirmed == true) return true
-                return if (scrfdConfirmed == false || yunetConfirmed == false) false else null
+                if (scrfdConfirmed != null) return scrfdConfirmed
+                return matchesCenter(yuNetDetector.detect(crop))
             }
 
             val hits = when {
@@ -4235,14 +4236,36 @@ class SmartRecognitionManager(
                 if (!isUserExplicitAnchor && isZeroPersonTinyLabel) {
                     continue
                 }
-                // Reject BlazeFace-only hallucinations on back-of-head cosplay wigs / pure hair with zero face anatomy,
-                // and reject non-face body parts (wrists, hands, bracelets, knees) lacking facial features!
-                if (!isUserExplicitAnchor && !cand.detectedByMlKit && !cand.hasStrongNeuralDetector && isHairOnlyCrop) {
+                // Reject non-SCRFD hallucinations on back-of-head hair/wigs with zero face anatomy,
+                // non-face body parts (wrists, hands, bracelets, knees), and storefront/billboard
+                // printed posters (validated 0/309 = 0.00% false vetoes on real humans!).
+                if (!isUserExplicitAnchor && (cand.scrfdConfidence ?: 0f) < 0.70f && isHairOnlyCrop) {
+                    continue
+                }
+                if (!isUserExplicitAnchor &&
+                    (cand.scrfdConfidence ?: 0f) < 0.65f &&
+                    !cand.corroborated &&
+                    semanticSearchEngine.isAvailable &&
+                    semanticSearchEngine.isBackOfHeadHairCrop(bitmap, detectedBox)
+                ) {
                     continue
                 }
                 if (!isUserExplicitAnchor && !cand.corroborated &&
                     (cand.scrfdConfidence ?: 0f) < 0.72f &&
                     SmartObjectVocabulary.isBodyPartOnlyWithoutFaceAnatomy(cropMlLabels)
+                ) {
+                    continue
+                }
+                val shouldCheckPrintedPoster = !isUserExplicitAnchor && semanticSearchEngine.isAvailable && (
+                    (activeScene != null && yoloPersonScore < 0.65f) ||
+                        (!confirmedHumanGroupScene && (
+                            detectedBox.left < 0.08f ||
+                                detectedBox.right > 0.92f ||
+                                SmartObjectVocabulary.mayContainPrintedFaces(wholePhotoMlLabels)
+                            ))
+                    )
+                if (shouldCheckPrintedPoster &&
+                    semanticSearchEngine.isPrintedPosterOrBillboardFace(bitmap, detectedBox)
                 ) {
                     continue
                 }
@@ -4315,9 +4338,14 @@ class SmartRecognitionManager(
                     continue
                 }
 
-                // Gate 3: Canonical 5-point InsightFace aligned MobileFaceNet embedding
-                // Babies, young kids & small group faces automatically get 4-pass multi-scale + flip TTA!
-                val useEnhancedTta = ageBand.isYouth || cand.width < 68f
+                // Gate 3: Canonical 5-point InsightFace aligned ArcFace embedding.
+                // Youth, small group faces, turned 3/4 poses, neon lighting & low-classification
+                // shots automatically get 4-pass multi-scale + flip TTA for higher cross-pose accuracy!
+                val useEnhancedTta = ageBand.isYouth ||
+                    cand.width < 68f ||
+                    kotlin.math.abs(cand.eulerY) >= 24f ||
+                    hasNeonFaceCast ||
+                    !cand.hasClassification
                 embedding = faceEngine.computeEmbedding(
                     source = bitmap,
                     candidate = cand,
@@ -6510,7 +6538,7 @@ class SmartRecognitionManager(
                     hasExtremeColorCast(bmp) &&
                     mlKitHumanConf < 0.48f &&
                     !SmartObjectVocabulary.hasStrongLivingHumanCropCue(cropMlLabels)
-                val isHairOnlyFake = isUnnamedSingleton &&
+                val isHairOnlyFake = owner.sampleCount <= 3 &&
                     SmartObjectVocabulary.isHairOnlyWithoutFaceAnatomy(cropMlLabels)
 
                 val isFake = isDrawnGraphic ||
@@ -6920,7 +6948,7 @@ class SmartRecognitionManager(
         anchor: PersonClusterEntity,
         allSameKindPersons: List<PersonClusterEntity>,
         maxUnnamedSampleCount: Int,
-        maxCandidateFaces: Int = 600
+        maxCandidateFaces: Int = 3_000
     ): Triple<List<FaceClusteringEngine.ClusterCandidate>, List<FaceClusteringEngine.RetroactiveFaceCandidate>, Set<String>> {
         val allPersons = smartDao.getAllPersons().filterNot { it.isHidden }
         val lightFaces = smartDao.getAllActiveLightFacesSync()
@@ -6940,14 +6968,28 @@ class SmartRecognitionManager(
             val comps = companionsByPerson[cand.personId]
             if (comps.isNullOrEmpty()) cand else cand.copy(companionAdultCounts = comps)
         }
+        val candById = candidates.associateBy { it.personId }
+        val anchorCand = candById[anchor.personId]
 
+        // Rank unnamed source clusters by highest prototype/centroid similarity to the anchor FIRST
+        // (instead of recency) so even in 35,000+ photo libraries older matching faces are never missed!
         val sourcePersonIds = allSameKindPersons.asSequence()
             .filter { p ->
                 p.personId != anchor.personId &&
                     p.name.isBlank() &&
                     p.sampleCount <= maxUnnamedSampleCount
             }
-            .sortedByDescending { it.updatedAtEpochMs }
+            .sortedWith(
+                compareByDescending<PersonClusterEntity> { p ->
+                    val otherCand = candById[p.personId]
+                    if (anchorCand != null && otherCand != null) {
+                        maxOf(
+                            FaceClusteringEngine.cosineSimilarity(anchorCand.centroid, otherCand.centroid),
+                            FaceClusteringEngine.bestPrototypePairSimilarity(anchorCand, otherCand)
+                        )
+                    } else -1f
+                }.thenByDescending { it.updatedAtEpochMs }
+            )
             .map { it.personId }
             .toList()
 
@@ -7001,7 +7043,12 @@ class SmartRecognitionManager(
      *  2. Face-level retroactive pulling from unnamed 1–2 photo clusters using full Top-K consensus,
      *     adaptive rival self-calibration, hard-negative repulsion, and social-graph context!
      */
-    private suspend fun runActiveLearningSweepForPerson(anchorPersonId: String): Int = runCatching {
+    private suspend fun runActiveLearningSweepForPerson(
+        anchorPersonId: String,
+        maxUnnamedSampleCount: Int = 2,
+        maxCandidateFaces: Int = 1_800,
+        allowSmallNamedAnchor: Boolean = false
+    ): Int = runCatching {
         val anchor = smartDao.getPersonById(anchorPersonId) ?: return@runCatching 0
         if (anchor.isHidden) return@runCatching 0
         val pool = smartDao.getAllPersons().filter { p ->
@@ -7025,23 +7072,27 @@ class SmartRecognitionManager(
             }
             val srcEntity = smartDao.getPersonById(sourceToAbsorb) ?: continue
             if (srcEntity.name.isNotBlank()) continue
+            val absorbedSamples = srcEntity.sampleCount.coerceAtLeast(1)
             mergePersons(
                 targetPersonId = anchorPersonId,
                 sourcePersonIds = listOf(sourceToAbsorb),
                 isUserInitiated = false,
                 runActiveLearning = false
             )
-            changedCount++
+            changedCount += absorbedSamples
         }
 
-        // Stage 2: Face-level retroactive pulling from small unnamed 1–2 photo clusters
+        // Stage 2: Face-level retroactive pulling from unnamed clusters (similarity-ranked across full library)
         val refreshedAnchor = smartDao.getPersonById(anchorPersonId) ?: return@runCatching changedCount
-        if (refreshedAnchor.sampleCount >= 3) {
+        val eligibleForPull = refreshedAnchor.sampleCount >= 3 ||
+            (allowSmallNamedAnchor && (refreshedAnchor.sampleCount >= 2 || refreshedAnchor.name.isNotBlank()))
+        if (eligibleForPull) {
             val allSameKind = smartDao.getAllPersons().filter { !it.isHidden && it.entityKind == refreshedAnchor.entityKind }
             val (allCandidates, facePool, excludedItemIds) = loadRetroactiveFacePool(
                 anchor = refreshedAnchor,
                 allSameKindPersons = allSameKind,
-                maxUnnamedSampleCount = 2
+                maxUnnamedSampleCount = maxUnnamedSampleCount,
+                maxCandidateFaces = maxCandidateFaces
             )
             val anchorCand = allCandidates.firstOrNull { it.personId == anchorPersonId }
             if (anchorCand != null && facePool.isNotEmpty()) {
@@ -7051,7 +7102,7 @@ class SmartRecognitionManager(
                     candidateFaces = facePool,
                     rejectedPairs = rejectedPairs,
                     excludedPhotoIdsForAnchor = excludedItemIds,
-                    maxPulls = 20
+                    maxPulls = if (allowSmallNamedAnchor) 40 else 20
                 )
                 if (pulls.isNotEmpty()) {
                     val touchedSourceIds = HashSet<String>()
@@ -7065,6 +7116,7 @@ class SmartRecognitionManager(
                         }
                         recalculateClusterAfterRemoval(anchorPersonId)
                     }
+                    clusterMutationEpoch.incrementAndGet()
                     changedCount += pulls.size
                 }
             }
@@ -7073,23 +7125,38 @@ class SmartRecognitionManager(
     }.getOrDefault(0)
 
     /**
+     * User-triggered 1-tap "Find more photos" active-learning sweep from `PersonDetailScreen`:
+     * scans up to 3,000 similarity-ranked unnamed faces & split clusters across the full library
+     * and returns how many newly matched photos were pulled into [personId].
+     */
+    suspend fun findMorePhotosForPerson(personId: String): Int = withContext(Dispatchers.IO) {
+        runActiveLearningSweepForPerson(
+            anchorPersonId = personId,
+            maxUnnamedSampleCount = 12,
+            maxCandidateFaces = 3_000,
+            allowSmallNamedAnchor = true
+        )
+    }
+
+    /**
      * Computes borderline active-learning face/pet match candidates for `PersonDetailScreen`'s
      * "Review possible matches" banner & sheet. Runs cleanly on IO/Default without blocking UI!
      */
     suspend fun getPossibleMatchesForPerson(
         personId: String,
         visibleItemIds: Set<String> = emptySet(),
-        maxResults: Int = 16
+        maxResults: Int = 20
     ): List<FaceClusteringEngine.PossibleFaceMatch> = withContext(Dispatchers.Default) {
         val anchor = withContext(Dispatchers.IO) { smartDao.getPersonById(personId) } ?: return@withContext emptyList()
-        if (anchor.isHidden || anchor.sampleCount < 2) return@withContext emptyList()
+        if (anchor.isHidden) return@withContext emptyList()
+        if (anchor.sampleCount < 2 && anchor.name.isBlank()) return@withContext emptyList()
         val (allCandidates, facePool, excludedItemIds, rejectedPairs) = withContext(Dispatchers.IO) {
             val allSameKind = smartDao.getAllPersons().filter { !it.isHidden && it.entityKind == anchor.entityKind }
             val (cands, pool, excl) = loadRetroactiveFacePool(
                 anchor = anchor,
                 allSameKindPersons = allSameKind,
-                maxUnnamedSampleCount = 8,
-                maxCandidateFaces = 400
+                maxUnnamedSampleCount = 16,
+                maxCandidateFaces = 3_000
             )
             val filteredPool = if (visibleItemIds.isEmpty()) pool else pool.filter { it.itemId in visibleItemIds }
             val rej = getAllEffectiveRejectedPairKeys()
@@ -7105,6 +7172,80 @@ class SmartRecognitionManager(
             maxResults = maxResults
         )
     }
+
+    /**
+     * Audits [personId] for low-confidence outlier detections ("Check uncertain photos" sheet)
+     * using fast leave-one-out similarity + peer protection while skipping user-confirmed anchors.
+     */
+    suspend fun getUncertainFacesForPerson(
+        personId: String,
+        visibleItemIds: Set<String> = emptySet(),
+        maxResults: Int = 20
+    ): List<FaceClusteringEngine.UncertainFaceMatch> = withContext(Dispatchers.Default) {
+        val (person, faces, confirmedAnchorsByItem) = withContext(Dispatchers.IO) {
+            val p = smartDao.getPersonById(personId) ?: return@withContext Triple(null, emptyList(), emptyMap())
+            val allFaces = smartDao.getFacesForPerson(personId).let { rows ->
+                if (visibleItemIds.isEmpty()) rows else rows.filter { it.itemId in visibleItemIds }
+            }
+            val confirmed = p.memoryId?.takeIf { it.isNotBlank() }?.let { memId ->
+                smartDao.getAnchorsForMemory(memId)
+                    .filter { it.isUserAssigned && !it.isExcluded }
+                    .groupBy { it.itemId }
+            }.orEmpty()
+            Triple(p, allFaces, confirmed)
+        }
+        if (person == null || faces.size < 4) return@withContext emptyList()
+        val memberFaces = faces.mapNotNull { f ->
+            val emb = FaceClusteringEngine.decodeEmbedding(f.embeddingBlob)
+            if (emb.isEmpty()) return@mapNotNull null
+            val box = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+            val isManual = f.faceId.contains("_manual_") || f.faceId.contains("_tap_")
+            val isConfirmedAnchor = isManual || confirmedAnchorsByItem[f.itemId].orEmpty().any { anc ->
+                PersonMemoryEngine.isSameFaceLocation(box, anc.toFaceBox(), singleFaceInPhoto = false)
+            }
+            FaceClusteringEngine.ClusterMemberFace(
+                faceId = f.faceId,
+                itemId = f.itemId,
+                embedding = emb,
+                qualityScore = f.qualityScore,
+                isUserConfirmed = isConfirmedAnchor,
+                cropPath = f.cropPath,
+                bboxLeft = f.bboxLeft,
+                bboxTop = f.bboxTop,
+                bboxRight = f.bboxRight,
+                bboxBottom = f.bboxBottom
+            )
+        }
+        FaceClusteringEngine.findUncertainFacesInCluster(
+            faces = memberFaces,
+            entityKind = person.entityKind,
+            maxResults = maxResults
+        )
+    }
+
+    /**
+     * Marks an uncertain face in [personId] as explicitly confirmed by the user so it is durably
+     * trusted across future audits and rebuilds.
+     */
+    suspend fun confirmUncertainFaceForPerson(personId: String, faceId: String) =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            database.withTransaction {
+                val person = smartDao.getPersonById(personId) ?: return@withTransaction
+                val face = smartDao.getFaceById(faceId) ?: return@withTransaction
+                if (face.personId != personId) return@withTransaction
+                val mem = ensureMemoryForPersonLocked(personId = personId, now = now) ?: return@withTransaction
+                val anchor = face.toSavedAnchor(
+                    memoryId = mem.memoryId,
+                    originGroupId = person.personId,
+                    isUserAssigned = true,
+                    isExcluded = false,
+                    now = now
+                )
+                mergeAnchorsForMemoryLocked(mem.memoryId, mem, listOf(anchor))
+            }
+            clusterMutationEpoch.incrementAndGet()
+        }
 
     private data class Tuple4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
@@ -7286,6 +7427,33 @@ class SmartRecognitionManager(
             prunedCount
         } finally {
             scanMutex.unlock()
+        }
+    }
+
+    /**
+     * One-time instant startup consolidation after updating to calibrated Bird thresholds so
+     * split front/back/feeding parrot & lorikeet clusters unify cleanly without rescanning.
+     */
+    private suspend fun consolidateSplitBirdClustersIfNeeded(alreadyHoldingScanMutex: Boolean = false) {
+        if (metaPrefs.getInt(KEY_BIRD_CONSOLIDATE_VERSION, 0) >= CURRENT_BIRD_CONSOLIDATE_VERSION) {
+            return
+        }
+        if (!alreadyHoldingScanMutex && !scanMutex.tryLock()) return
+        try {
+            if (metaPrefs.getInt(KEY_BIRD_CONSOLIDATE_VERSION, 0) >= CURRENT_BIRD_CONSOLIDATE_VERSION) {
+                return
+            }
+            val birdCount = smartDao.getAllPersons().count {
+                !it.isHidden && it.entityKind == PersonClusterEntity.KIND_PET_BIRD
+            }
+            if (birdCount >= 2) {
+                repeat(2) {
+                    consolidateSplitClusters()
+                }
+            }
+            metaPrefs.edit().putInt(KEY_BIRD_CONSOLIDATE_VERSION, CURRENT_BIRD_CONSOLIDATE_VERSION).apply()
+        } finally {
+            if (!alreadyHoldingScanMutex) scanMutex.unlock()
         }
     }
 
@@ -10283,10 +10451,15 @@ class SmartRecognitionManager(
                         }
                         val excl = face.toSavedAnchor(memId, oldPersonId, isUserAssigned = true, isExcluded = true, now = now)
                         mergeAnchorsForMemoryLocked(memId, updatedMem, listOf(excl))
+                        val refreshedPerson = smartDao.getPersonById(oldPersonId)
+                        if (refreshedPerson != null && refreshedPerson.negativePrototypesBlob.isNotEmpty()) {
+                            smartDao.updateSavedMemoryNegativePrototypes(memId, refreshedPerson.negativePrototypesBlob, now)
+                        }
                     }
                 }
             }
         }
+        clusterMutationEpoch.incrementAndGet()
     }
 
     private suspend fun recalculateClusterAfterRemoval(personId: String) {
@@ -11319,6 +11492,7 @@ class SmartRecognitionManager(
         private const val KEY_PET_GROUPING_VERSION = "smart_pet_grouping_version"
         private const val KEY_INANIMATE_PRUNE_VERSION = "smart_inanimate_prune_version"
         private const val KEY_INSTANT_CROWD_PRUNE_VERSION = "smart_instant_crowd_prune_version"
+        private const val KEY_BIRD_CONSOLIDATE_VERSION = "smart_bird_consolidate_version"
         private const val KEY_V3_TOMBSTONE_RECOVERED = "smart_v3_tombstone_recovered"
         private const val KEY_FACE_DETECTION_BACKFILL_VERSION = "smart_face_detection_backfill_version"
         private const val KEY_V1_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_ms"
@@ -11332,8 +11506,9 @@ class SmartRecognitionManager(
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 3
-        private const val CURRENT_INANIMATE_PRUNE_VERSION = 9
+        private const val CURRENT_INANIMATE_PRUNE_VERSION = 10
         private const val CURRENT_INSTANT_CROWD_PRUNE_VERSION = 1
+        private const val CURRENT_BIRD_CONSOLIDATE_VERSION = 1
         private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 9
         private const val MAX_CONTOUR_DISK_FILES = 650
         private const val CONTOUR_DISK_TRIM_TARGET = 520

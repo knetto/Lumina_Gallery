@@ -143,6 +143,21 @@ Benchmarked on-device vision-language encoders and pet Re-ID ablations before sh
   - Full-body masked `DINOv2-Small-INT8` (`w_head = 0.00`: `med = 0.630, p90 = 0.750, p99 = 0.824`) outperformed naive upper-box head blending (`w_head = 0.25`: `0.659`; `w_head = 0.35`: `0.672`), so full-body masked `DINOv2-Small-INT8` was retained and accelerated via XNNPACK.
 - **Hardware & UX Upgrades:** Enabled ONNX Runtime **XNNPACK** SIMD acceleration across all 6 ONNX models (`OnnxRuntimeSupport`), added early `U2-Net-P` zero-subject crowd tile skip (`SmartRecognitionManager.shouldRunEarlyZeroSubjectCrowdCheck`), added AI **Best Shot** burst picker (`LocalMediaRepository.pickBestBurstShot` + `CleanOutScreen` badge), added 1-tap **"Hide all"** cleanup for 1-photo unnamed faces in `PeopleScreen`, added an **On-device AI engine** status card in `SettingsScreen`, and synced Android `versionName = "1.5.0"` (`versionCode = 5`).
 
+## Round 10 (`v1.6.0-ai`): Printed Poster & Back-of-Head Vetoes, Bird Cluster Unification, Active-Learning Accuracy & Person Page Overhaul
+
+Diagnosed and fixed 3 real-world phone bugs reported on `v1.5.0-ai` plus upgraded matching accuracy and the Person Detail experience:
+- **Storefront / Billboard Printed Poster Veto (`SemanticSearchEngine.isPrintedPosterOrBillboardFace`):**
+  - Calibrated MobileCLIP-S0 zero-shot contrast (`posterScore >= 0.195f && posterScore - realScore >= 0.008f`) on suspicious candidates (`yoloPersonScore < 0.65f` or edge/print-surface scenes, `0 ms` overhead on clear foreground humans).
+  - Validated across **309 real human faces** (`200` LFW portraits + `105` WIDER real foreground faces + `4` user Beach/Convention subjects): **`0 / 309` (`0.00%`) false vetoes** (LFW `max diff = -0.023`), while **100% catching** the Swarovski shop-window advertisement poster (`diff = +0.010..+0.030`).
+- **Back-of-Head Hair Blob Fix (`SemanticSegmentationEngine` + `SmartRecognitionManager`):**
+  - Skipped tiny disembodied low-confidence YOLO person fragments (`h < 0.14f && score < 0.60f`) in `computeUnmatchedPersonHeadTiles`, prevented weaker `YuNet` from overruling `SCRFD-10G == false` in `verifyIsolatedFace`, enforced `isHairOnlyCrop` whenever `(scrfdConfidence ?: 0f) < 0.70f`, added non-SCRFD MobileCLIP back-of-head veto (`isBackOfHeadHairCrop`), and widened startup prune v10 to clear stale small unnamed hair blobs (`sampleCount <= 3`).
+- **Pet Bird Unification (`PetRecognitionEngine` + startup consolidation):**
+  - Added species-calibrated `PetSpecies.BIRD` DINOv2 (`0.63 / 0.59 / 0.66 / 0.52`, `minAllowed = 0.55f`) and 480-dim (`0.57 / 0.54 / 0.62 / 0.46`) thresholds + one-time startup bird consolidation (`consolidateSplitBirdClustersIfNeeded`) so front/back/feeding Rainbow Lorikeet clusters unify into one `Pet Bird` group while keeping individual cats strictly separated (`0.80 / 0.77`).
+- **Matching Accuracy & Person Detail Page UX (`v1.6.0`):**
+  - Removed the 400-face blind spot in `loadRetroactiveFacePool` (similarity-ranked unnamed candidate pool across full library, raised cap `400 -> 3,000`, `maxUnnamedSampleCount = 16`, enabled possible matches for 1-photo named people/pets).
+  - Extended 4-pass multi-scale + flip ArcFace TTA to turned `|yaw| >= 24°`, neon-cast, and low-classification faces.
+  - Added fast `O(N + K·N)` **Outlier Auditor** (`FaceClusteringEngine.findUncertainFacesInCluster` + **"Check uncertain photos"** banner & sheet training the hard-negative bank), **1-Tap "Find more"** active-learning sweep, **MobileCLIP-S0 in-person AI search**, **Solo / Favorites / Videos / Year** filter strip, **Newest / Oldest / Best Shots** sort, **Face Portraits** grid toggle, **Month & Year timeline headers**, and **1-Tap Highlights** slideshow (`StorySlideshowDialog`).
+
 ## Reproducing the runs
 
 Install NumPy, Pillow, ONNX Runtime and ai-edge-litert in a Python environment. Put the WIDER validation archive and bounding-box split in `build/WIDER_val.zip` and `build/wider_face_split.zip`. Put the COCO 2017 validation images and train/validation instance annotations in `build/coco-val.zip` and `build/coco-instances.zip`. The face-outline script reads the FASSEG source archive from `build/fasseg.zip`. The optional selfie runs use `build/ucf-selfies.tar.gz` and `build/selfiebench.zip`.

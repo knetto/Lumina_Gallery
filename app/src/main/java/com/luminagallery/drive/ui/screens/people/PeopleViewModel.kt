@@ -10,6 +10,11 @@ import com.luminagallery.drive.AppContainer
 import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.data.local.PreferencesManager
 import com.luminagallery.drive.data.local.dao.LightFaceRow
+import com.luminagallery.drive.data.local.entity.MediaAnnotationEntity
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.local.entity.PhotoLocationEntity
+import com.luminagallery.drive.data.local.entity.PhotoOcrEntity
+import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
 import com.luminagallery.drive.data.remote.NetworkMonitor
 import com.luminagallery.drive.data.repository.CloudProfileSyncManager
 import com.luminagallery.drive.data.repository.GalleryExtrasRepository
@@ -17,17 +22,25 @@ import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
 import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
+import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.sync.SmartScanScheduler
+import com.luminagallery.drive.domain.model.GalleryStory
 import com.luminagallery.drive.domain.model.MediaItem
+import com.luminagallery.drive.domain.model.StoryCategory
+import com.luminagallery.drive.domain.model.StoryKind
+import com.luminagallery.drive.domain.model.StoryLook
 import com.luminagallery.drive.domain.usecase.ExportMediaUseCase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -35,6 +48,8 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.Calendar
+import java.util.Locale
 
 @Immutable
 data class PeopleUiState(
@@ -503,8 +518,33 @@ data class LinkableAgeCandidateUi(
     val subtitleHint: String
 )
 
+enum class PersonPhotoFilter(val label: String) {
+    ALL("All"),
+    SOLO("Solo"),
+    FAVORITES("Favorites"),
+    VIDEOS("Videos")
+}
+
+enum class PersonPhotoSort(val label: String) {
+    NEWEST("Newest"),
+    OLDEST("Oldest"),
+    BEST_SHOTS("Best shots")
+}
+
 @Immutable
 data class PossibleFaceMatchUi(
+    val faceId: String,
+    val item: MediaItem,
+    val cropPath: String?,
+    val similarity: Float,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float
+)
+
+@Immutable
+data class UncertainFaceMatchUi(
     val faceId: String,
     val item: MediaItem,
     val cropPath: String?,
@@ -519,13 +559,30 @@ data class PossibleFaceMatchUi(
 data class PersonDetailUiState(
     val person: PersonSummary? = null,
     val photos: List<MediaItem> = emptyList(),
+    val allPhotosCount: Int = 0,
     val personFaces: List<LightFaceRow> = emptyList(),
+    val faceCropByItemId: Map<String, String> = emptyMap(),
     val otherPersons: List<PersonSummary> = emptyList(),
     val linkableEarlierCandidates: List<LinkableAgeCandidateUi> = emptyList(),
     val possibleMatches: List<PossibleFaceMatchUi> = emptyList(),
     val possibleMatchesDismissed: Boolean = false,
+    val uncertainFaces: List<UncertainFaceMatchUi> = emptyList(),
+    val uncertainFacesDismissed: Boolean = false,
+    val isFindingMorePhotos: Boolean = false,
     val frequentCompanions: List<PersonSummary> = emptyList(),
     val selectedCompanion: PersonSummary? = null,
+    val searchQuery: String = "",
+    val isSearchActive: Boolean = false,
+    val isSemanticSearchReady: Boolean = false,
+    val activeFilter: PersonPhotoFilter = PersonPhotoFilter.ALL,
+    val selectedYear: Int? = null,
+    val availableYears: List<Int> = emptyList(),
+    val sortMode: PersonPhotoSort = PersonPhotoSort.NEWEST,
+    val showFacePortraitsMode: Boolean = false,
+    val soloCount: Int = 0,
+    val favoritesCount: Int = 0,
+    val videosCount: Int = 0,
+    val highlightStory: GalleryStory? = null,
     val gridColumns: Int = 4,
     val isUnmeteredWifi: Boolean = true,
     val selectedIds: Set<String> = emptySet(),
@@ -538,8 +595,11 @@ data class PersonDetailUiState(
     val personRemovedOrMerged: Boolean = false
 ) {
     val isSelectionMode: Boolean get() = selectedIds.isNotEmpty()
+    val hasActivePhotoFilters: Boolean
+        get() = activeFilter != PersonPhotoFilter.ALL || selectedYear != null || searchQuery.isNotBlank()
 }
 
+@OptIn(FlowPreview::class)
 class PersonDetailViewModel(
     private val personId: String,
     private val repository: GalleryRepository,
@@ -553,6 +613,12 @@ class PersonDetailViewModel(
 
     private val selectedIdsFlow = MutableStateFlow<Set<String>>(emptySet())
     private val selectedCompanionIdFlow = MutableStateFlow<String?>(null)
+    private val searchQueryFlow = MutableStateFlow("")
+    private val isSearchActiveFlow = MutableStateFlow(false)
+    private val activeFilterFlow = MutableStateFlow(PersonPhotoFilter.ALL)
+    private val selectedYearFlow = MutableStateFlow<Int?>(null)
+    private val sortModeFlow = MutableStateFlow(PersonPhotoSort.NEWEST)
+    private val showFacePortraitsModeFlow = MutableStateFlow(false)
     private val isExportingFlow = MutableStateFlow(false)
     private val exportProgressFlow = MutableStateFlow<String?>(null)
     private val infoSheetFlow = MutableStateFlow<Pair<MediaItem, String>?>(null)
@@ -562,6 +628,10 @@ class PersonDetailViewModel(
     private val possibleMatchesFlow = MutableStateFlow<List<PossibleFaceMatchUi>>(emptyList())
     private val possibleMatchesDismissedFlow = MutableStateFlow(false)
     private val possibleMatchesRefreshTick = MutableStateFlow(0)
+    private val uncertainFacesFlow = MutableStateFlow<List<UncertainFaceMatchUi>>(emptyList())
+    private val uncertainFacesDismissedFlow = MutableStateFlow(false)
+    private val uncertainRefreshTick = MutableStateFlow(0)
+    private val isFindingMorePhotosFlow = MutableStateFlow(false)
 
     private val visibleMediaIndexFlow = combine(
         localMediaRepository.observeAllLocalMedia(),
@@ -696,14 +766,196 @@ class PersonDetailViewModel(
         } else {
             emptyList()
         }
+
+        // Compute per-photo best face quality, portrait crop map, solo photo IDs & companion names for search
+        val bestQualityByItem = HashMap<String, Float>(safeFaces.size)
+        val faceCropByItem = HashMap<String, String>(safeFaces.size)
+        for (f in safeFaces.sortedByDescending { it.qualityScore }) {
+            if (f.itemId !in bestQualityByItem) {
+                bestQualityByItem[f.itemId] = f.qualityScore
+                f.cropPath?.takeIf { it.isNotBlank() }?.let { faceCropByItem[f.itemId] = it }
+            }
+        }
+        val personById = rawPersons.associateBy { it.personId }
+        val sameKindPersonsByItem = HashMap<String, HashSet<String>>()
+        val peopleNamesByItem = HashMap<String, MutableList<String>>()
+        val targetKind = current?.entityKind ?: PersonClusterEntity.KIND_HUMAN
+        val currentPhotoIdSet = current?.photoIds.orEmpty()
+        for (f in allFaces) {
+            if (f.itemId !in currentPhotoIdSet) continue
+            val pid = f.personId ?: continue
+            val owner = personById[pid] ?: continue
+            if (owner.isHidden) continue
+            if (owner.entityKind == targetKind) {
+                sameKindPersonsByItem.getOrPut(f.itemId) { HashSet(4) }.add(pid)
+            }
+            if (owner.name.isNotBlank()) {
+                peopleNamesByItem.getOrPut(f.itemId) { ArrayList(4) }.add(owner.name)
+            }
+        }
+        val soloPhotoIds = HashSet<String>()
+        for (p in personPhotos) {
+            val count = sameKindPersonsByItem[p.id]?.size ?: 1
+            if (count <= 1) soloPhotoIds.add(p.id)
+        }
+
+        val cal = Calendar.getInstance()
+        val yearSet = HashSet<Int>()
+        for (p in personPhotos) {
+            if (p.createdTimeEpochMs > 0L) {
+                cal.timeInMillis = p.createdTimeEpochMs
+                val y = cal.get(Calendar.YEAR)
+                if (y in 1900..2100) yearSet.add(y)
+            }
+        }
+        val availableYears = if (yearSet.size >= 2) yearSet.sortedDescending() else emptyList()
+
         PersonDetailContent(
             person = current,
-            photos = personPhotos,
+            basePhotos = personPhotos,
             faces = safeFaces,
+            bestQualityByItem = bestQualityByItem,
+            faceCropByItemId = faceCropByItem,
+            soloPhotoIds = soloPhotoIds,
+            peopleNamesByItem = peopleNamesByItem,
+            availableYears = availableYears,
             otherPersons = others,
             linkableEarlier = linkableEarlier,
             frequentCompanions = companions,
             selectedCompanion = activeCompanion
+        )
+    }.flowOn(Dispatchers.Default)
+
+    private val photoFilterParamsFlow = combine(
+        searchQueryFlow.debounce { q -> if (q.isBlank()) 0L else 60L },
+        isSearchActiveFlow,
+        activeFilterFlow,
+        selectedYearFlow,
+        combine(sortModeFlow, showFacePortraitsModeFlow) { sort, facesMode -> sort to facesMode }
+    ) { query, searchActive, filter, year, (sort, facesMode) ->
+        PersonPhotoViewParams(
+            searchQuery = query,
+            isSearchActive = searchActive,
+            activeFilter = filter,
+            selectedYear = year,
+            sortMode = sort,
+            showFacePortraitsMode = facesMode
+        )
+    }
+
+    private val searchEnrichmentFlow = combine(
+        extrasRepository.favoriteItemIdsFlow,
+        extrasRepository.cachedLocationsMapFlow,
+        extrasRepository.mediaAnnotationsFlow,
+        extrasRepository.ocrTextMapFlow,
+        smartRecognitionManager.smartIndexMapFlow
+    ) { favs, locs, anns, ocrs, smartMap ->
+        PersonSearchEnrichment(favs, locs, anns, ocrs, smartMap)
+    }.flowOn(Dispatchers.Default)
+
+    private val resolvedPhotosFlow = combine(
+        personContentFlow,
+        photoFilterParamsFlow,
+        searchEnrichmentFlow
+    ) { content, params, enrich ->
+        val base = content.basePhotos
+        val favIds = enrich.favoriteIds
+        val soloCount = base.count { it.id in content.soloPhotoIds }
+        val favoritesCount = base.count { it.id in favIds }
+        val videosCount = base.count { it.isVideo }
+        val effectiveYear = params.selectedYear?.takeIf { it in content.availableYears }
+
+        val cal = Calendar.getInstance()
+        fun yearOf(item: MediaItem): Int {
+            if (item.createdTimeEpochMs <= 0L) return -1
+            cal.timeInMillis = item.createdTimeEpochMs
+            return cal.get(Calendar.YEAR)
+        }
+
+        val structurallyFiltered = base.filter { item ->
+            val passFilter = when (params.activeFilter) {
+                PersonPhotoFilter.ALL -> true
+                PersonPhotoFilter.SOLO -> item.id in content.soloPhotoIds
+                PersonPhotoFilter.FAVORITES -> item.id in favIds
+                PersonPhotoFilter.VIDEOS -> item.isVideo
+            }
+            if (!passFilter) return@filter false
+            if (effectiveYear != null && yearOf(item) != effectiveYear) return@filter false
+            true
+        }
+
+        val hasSemanticEmbeddings = smartRecognitionManager.isSemanticSearchAvailable &&
+            base.any { (enrich.smartIndexByItem[it.id]?.semanticEmbeddingBlob?.size ?: 0) == SemanticEmbeddingCodec.EMBEDDING_DIM }
+
+        val rawQuery = params.searchQuery.trim()
+        val searched = if (rawQuery.isEmpty()) {
+            structurallyFiltered
+        } else {
+            val tokens = rawQuery.split(Regex("\\s+")).map { it.removePrefix("#").trim() }.filter { it.isNotEmpty() }
+            val exactMatches = structurallyFiltered.filter { item ->
+                val loc = enrich.locationsByItem[item.id]
+                val ann = enrich.annotationsByItem[item.id]
+                val ocr = enrich.ocrByItem[item.id]
+                val smart = enrich.smartIndexByItem[item.id]
+                val names = content.peopleNamesByItem[item.id]
+                tokens.all { tok -> matchesPersonPhotoToken(item, loc, ann, ocr, smart, names, tok) }
+            }
+            if (hasSemanticEmbeddings && rawQuery.length >= 3) {
+                val queryVec = smartRecognitionManager.encodeSemanticQuery(rawQuery)
+                if (queryVec != null) {
+                    val blobsById = HashMap<String, ByteArray>(structurallyFiltered.size)
+                    for (item in structurallyFiltered) {
+                        val blob = enrich.smartIndexByItem[item.id]?.semanticEmbeddingBlob
+                        if (blob != null && blob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                            blobsById[item.id] = blob
+                        }
+                    }
+                    val semanticRanked = SemanticEmbeddingCodec.rankMatches(
+                        queryNorm = queryVec,
+                        photoBlobs = blobsById,
+                        rawQuery = rawQuery
+                    )
+                    if (semanticRanked.isNotEmpty()) {
+                        val exactIds = exactMatches.mapTo(HashSet(exactMatches.size * 2)) { it.id }
+                        val itemById = structurallyFiltered.associateBy { it.id }
+                        val extraVisual = semanticRanked.keys.mapNotNull { id ->
+                            if (id in exactIds) null else itemById[id]
+                        }
+                        if (exactMatches.isEmpty()) extraVisual else exactMatches + extraVisual
+                    } else exactMatches
+                } else exactMatches
+            } else exactMatches
+        }
+
+        val sortedPhotos = when (params.sortMode) {
+            PersonPhotoSort.NEWEST -> if (rawQuery.isNotEmpty()) searched else searched.sortedByDescending { it.createdTimeEpochMs }
+            PersonPhotoSort.OLDEST -> searched.sortedBy { it.createdTimeEpochMs }
+            PersonPhotoSort.BEST_SHOTS -> searched.sortedWith(
+                compareByDescending<MediaItem> { item ->
+                    (if (item.id in favIds) 0.35f else 0f) + (content.bestQualityByItem[item.id] ?: 0.4f)
+                }.thenByDescending { it.createdTimeEpochMs }
+            )
+        }
+
+        val highlightStory = content.person?.let { p ->
+            buildHighlightStory(
+                person = p,
+                basePhotos = base,
+                favoriteIds = favIds,
+                soloPhotoIds = content.soloPhotoIds,
+                bestQualityByItem = content.bestQualityByItem
+            )
+        }
+
+        ResolvedPersonPhotos(
+            content = content,
+            params = params.copy(selectedYear = effectiveYear),
+            photos = sortedPhotos,
+            soloCount = soloCount,
+            favoritesCount = favoritesCount,
+            videosCount = videosCount,
+            isSemanticSearchReady = hasSemanticEmbeddings,
+            highlightStory = highlightStory
         )
     }.flowOn(Dispatchers.Default)
 
@@ -713,13 +965,26 @@ class PersonDetailViewModel(
         exportProgressFlow,
         infoSheetFlow,
         combine(
-            pendingShareFlow,
-            snackbarFlow,
-            mergedAwayFlow,
-            possibleMatchesFlow,
-            possibleMatchesDismissedFlow
-        ) { share, snack, merged, possible, dismissed ->
-            PossibleInteractionExtras(share, snack, merged, possible, dismissed)
+            combine(pendingShareFlow, snackbarFlow, mergedAwayFlow) { share, snack, merged ->
+                Triple(share, snack, merged)
+            },
+            combine(possibleMatchesFlow, possibleMatchesDismissedFlow) { possible, dismissed ->
+                possible to dismissed
+            },
+            combine(uncertainFacesFlow, uncertainFacesDismissedFlow, isFindingMorePhotosFlow) { unc, uncDis, finding ->
+                Triple(unc, uncDis, finding)
+            }
+        ) { (share, snack, merged), (possible, dismissed), (uncertain, uncDismissed, findingMore) ->
+            PossibleInteractionExtras(
+                pendingShareUris = share,
+                snackbarMessage = snack,
+                mergedAway = merged,
+                possibleMatches = possible,
+                possibleMatchesDismissed = dismissed,
+                uncertainFaces = uncertain,
+                uncertainFacesDismissed = uncDismissed,
+                isFindingMorePhotos = findingMore
+            )
         }
     ) { sel, exp, prog, info, extras ->
         PersonDetailInteraction(
@@ -731,7 +996,10 @@ class PersonDetailViewModel(
             snackbarMessage = extras.snackbarMessage,
             mergedAway = extras.mergedAway,
             possibleMatches = extras.possibleMatches,
-            possibleMatchesDismissed = extras.possibleMatchesDismissed
+            possibleMatchesDismissed = extras.possibleMatchesDismissed,
+            uncertainFaces = extras.uncertainFaces,
+            uncertainFacesDismissed = extras.uncertainFacesDismissed,
+            isFindingMorePhotos = extras.isFindingMorePhotos
         )
     }
 
@@ -745,17 +1013,17 @@ class PersonDetailViewModel(
                     .distinctUntilChanged(),
                 visibleMediaIndexFlow,
                 possibleMatchesRefreshTick
-            ) { (count, _), mediaById, _ ->
-                count to mediaById
-            }.collect { (photoCount, mediaById) ->
-                if (photoCount < 2 || mediaById.isEmpty()) {
+            ) { (count, isNamed), mediaById, _ ->
+                Triple(count, isNamed, mediaById)
+            }.collect { (photoCount, isNamed, mediaById) ->
+                if ((photoCount < 2 && !isNamed) || mediaById.isEmpty()) {
                     possibleMatchesFlow.value = emptyList()
                 } else {
                     val raw = runCatching {
                         smartRecognitionManager.getPossibleMatchesForPerson(
                             personId = personId,
                             visibleItemIds = mediaById.keys,
-                            maxResults = 16
+                            maxResults = 20
                         )
                     }.getOrDefault(emptyList())
                     possibleMatchesFlow.value = raw.mapNotNull { m ->
@@ -774,24 +1042,80 @@ class PersonDetailViewModel(
                 }
             }
         }
+        viewModelScope.launch(Dispatchers.Default) {
+            delay(460L)
+            combine(
+                personContentFlow
+                    .map { it.person?.photoCount ?: 0 }
+                    .distinctUntilChanged(),
+                visibleMediaIndexFlow,
+                uncertainRefreshTick
+            ) { count, mediaById, _ ->
+                count to mediaById
+            }.collect { (photoCount, mediaById) ->
+                if (photoCount < 4 || mediaById.isEmpty()) {
+                    uncertainFacesFlow.value = emptyList()
+                } else {
+                    val raw = runCatching {
+                        smartRecognitionManager.getUncertainFacesForPerson(
+                            personId = personId,
+                            visibleItemIds = mediaById.keys,
+                            maxResults = 20
+                        )
+                    }.getOrDefault(emptyList())
+                    uncertainFacesFlow.value = raw.mapNotNull { m ->
+                        val item = mediaById[m.itemId] ?: return@mapNotNull null
+                        UncertainFaceMatchUi(
+                            faceId = m.faceId,
+                            item = item,
+                            cropPath = m.cropPath,
+                            similarity = m.similarity,
+                            bboxLeft = m.bboxLeft,
+                            bboxTop = m.bboxTop,
+                            bboxRight = m.bboxRight,
+                            bboxBottom = m.bboxBottom
+                        )
+                    }
+                }
+            }
+        }
     }
 
     val uiState: StateFlow<PersonDetailUiState> = combine(
-        personContentFlow,
+        resolvedPhotosFlow,
         preferencesManager.preferencesFlow,
         networkMonitor.networkState,
         interactionFlow
-    ) { content, prefs, net, inter ->
+    ) { resolved, prefs, net, inter ->
+        val content = resolved.content
+        val params = resolved.params
         PersonDetailUiState(
             person = content.person,
-            photos = content.photos,
+            photos = resolved.photos,
+            allPhotosCount = content.basePhotos.size,
             personFaces = content.faces,
+            faceCropByItemId = content.faceCropByItemId,
             otherPersons = content.otherPersons,
             linkableEarlierCandidates = content.linkableEarlier,
             possibleMatches = inter.possibleMatches,
             possibleMatchesDismissed = inter.possibleMatchesDismissed,
+            uncertainFaces = inter.uncertainFaces,
+            uncertainFacesDismissed = inter.uncertainFacesDismissed,
+            isFindingMorePhotos = inter.isFindingMorePhotos,
             frequentCompanions = content.frequentCompanions,
             selectedCompanion = content.selectedCompanion,
+            searchQuery = params.searchQuery,
+            isSearchActive = params.isSearchActive,
+            isSemanticSearchReady = resolved.isSemanticSearchReady,
+            activeFilter = params.activeFilter,
+            selectedYear = params.selectedYear,
+            availableYears = content.availableYears,
+            sortMode = params.sortMode,
+            showFacePortraitsMode = params.showFacePortraitsMode,
+            soloCount = resolved.soloCount,
+            favoritesCount = resolved.favoritesCount,
+            videosCount = resolved.videosCount,
+            highlightStory = resolved.highlightStory,
             gridColumns = prefs.gridColumns,
             isUnmeteredWifi = net.isUnmeteredWifi || !prefs.wifiOnlyHighRes,
             selectedIds = inter.selectedIds,
@@ -836,15 +1160,114 @@ class PersonDetailViewModel(
             }.sortedByDescending { it.createdTimeEpochMs }
         } else emptyList()
         val faces = smartRecognitionManager.getCachedLightFacesForPerson(personId, visibleIds)
+        val faceCropMap = HashMap<String, String>(faces.size)
+        for (f in faces) {
+            if (f.itemId !in faceCropMap) {
+                f.cropPath?.takeIf { it.isNotBlank() }?.let { faceCropMap[f.itemId] = it }
+            }
+        }
         return PersonDetailUiState(
             person = current,
             photos = photos,
+            allPhotosCount = photos.size,
             personFaces = faces,
+            faceCropByItemId = faceCropMap,
             otherPersons = others,
             frequentCompanions = companions,
             gridColumns = prefs.gridColumns,
             isUnmeteredWifi = net.isUnmeteredWifi || !prefs.wifiOnlyHighRes
         )
+    }
+
+    fun toggleSearchActive() {
+        val next = !isSearchActiveFlow.value
+        isSearchActiveFlow.value = next
+        if (!next) searchQueryFlow.value = ""
+    }
+
+    fun setSearchQuery(query: String) {
+        searchQueryFlow.value = query
+    }
+
+    fun clearSearch() {
+        searchQueryFlow.value = ""
+        isSearchActiveFlow.value = false
+    }
+
+    fun setActiveFilter(filter: PersonPhotoFilter) {
+        activeFilterFlow.value = filter
+        selectedIdsFlow.value = emptySet()
+    }
+
+    fun toggleYearFilter(year: Int) {
+        selectedYearFlow.update { cur -> if (cur == year) null else year }
+        selectedIdsFlow.value = emptySet()
+    }
+
+    fun cycleSortMode() {
+        sortModeFlow.update { cur ->
+            when (cur) {
+                PersonPhotoSort.NEWEST -> PersonPhotoSort.OLDEST
+                PersonPhotoSort.OLDEST -> PersonPhotoSort.BEST_SHOTS
+                PersonPhotoSort.BEST_SHOTS -> PersonPhotoSort.NEWEST
+            }
+        }
+    }
+
+    fun toggleFacePortraitsMode() {
+        showFacePortraitsModeFlow.update { !it }
+    }
+
+    fun resetPhotoFilters() {
+        activeFilterFlow.value = PersonPhotoFilter.ALL
+        selectedYearFlow.value = null
+        searchQueryFlow.value = ""
+    }
+
+    fun findMorePhotos() {
+        if (isFindingMorePhotosFlow.value) return
+        val label = uiState.value.person?.displayTitle ?: "person"
+        viewModelScope.launch {
+            isFindingMorePhotosFlow.value = true
+            try {
+                val added = smartRecognitionManager.findMorePhotosForPerson(personId)
+                possibleMatchesDismissedFlow.value = false
+                possibleMatchesRefreshTick.update { it + 1 }
+                uncertainRefreshTick.update { it + 1 }
+                snackbarFlow.value = when {
+                    added == 1 -> "Found 1 more photo of $label"
+                    added > 1 -> "Found $added more photos of $label"
+                    else -> "No extra auto-matches · check Possible matches below"
+                }
+            } finally {
+                isFindingMorePhotosFlow.value = false
+            }
+        }
+    }
+
+    fun confirmUncertainFace(match: UncertainFaceMatchUi) {
+        val label = uiState.value.person?.displayTitle ?: "person"
+        uncertainFacesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
+        viewModelScope.launch {
+            smartRecognitionManager.confirmUncertainFaceForPerson(personId, match.faceId)
+            uncertainRefreshTick.update { it + 1 }
+            snackbarFlow.value = "Confirmed in $label"
+        }
+    }
+
+    fun rejectUncertainFace(match: UncertainFaceMatchUi) {
+        val label = uiState.value.person?.displayTitle ?: "this person"
+        uncertainFacesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
+        viewModelScope.launch {
+            smartRecognitionManager.excludeSingleFaceDetection(match.faceId)
+            uncertainRefreshTick.update { it + 1 }
+            possibleMatchesRefreshTick.update { it + 1 }
+            snackbarFlow.value = "Removed from $label · AI look-alike filter updated"
+        }
+    }
+
+    fun dismissUncertainFacesBanner() {
+        uncertainFacesDismissedFlow.value = true
     }
 
     fun setGridColumns(columns: Int) {
@@ -1197,14 +1620,111 @@ class PersonDetailViewModel(
         }
     }
 
+    private fun matchesPersonPhotoToken(
+        item: MediaItem,
+        loc: PhotoLocationEntity?,
+        ann: MediaAnnotationEntity?,
+        ocr: PhotoOcrEntity?,
+        smart: PhotoSmartIndexEntity?,
+        peopleNames: List<String>?,
+        token: String
+    ): Boolean {
+        val q = token.lowercase(Locale.US)
+        if (item.name.lowercase(Locale.US).contains(q)) return true
+        if (item.monthYearLabel.lowercase(Locale.US).contains(q)) return true
+        if (loc != null && loc.hasLocation) {
+            if (loc.city.lowercase(Locale.US).contains(q) || loc.country.lowercase(Locale.US).contains(q)) return true
+        }
+        if (ann != null) {
+            if (ann.tagsCsv.lowercase(Locale.US).contains(q) || ann.note.lowercase(Locale.US).contains(q)) return true
+        }
+        if (ocr != null && ocr.hasText && ocr.extractedText.lowercase(Locale.US).contains(q)) return true
+        if (smart != null) {
+            if (smart.labelsCsv.lowercase(Locale.US).contains(q)) return true
+            if (SmartObjectVocabulary.tokensMatch(smart.labelSearchTokens, q)) return true
+        }
+        if (peopleNames != null && peopleNames.any { it.lowercase(Locale.US).contains(q) }) return true
+        return false
+    }
+
+    private fun buildHighlightStory(
+        person: PersonSummary,
+        basePhotos: List<MediaItem>,
+        favoriteIds: Set<String>,
+        soloPhotoIds: Set<String>,
+        bestQualityByItem: Map<String, Float>
+    ): GalleryStory? {
+        if (basePhotos.size < 3) return null
+        val stills = basePhotos.filterNot { it.isVideo }
+        val pool = if (stills.size >= 3) stills else basePhotos
+        val picked = pool
+            .sortedWith(
+                compareByDescending<MediaItem> { item ->
+                    val favBonus = if (item.id in favoriteIds) 0.45f else 0f
+                    val soloBonus = if (item.id in soloPhotoIds) 0.12f else 0f
+                    val q = bestQualityByItem[item.id] ?: 0.45f
+                    favBonus + soloBonus + q
+                }.thenByDescending { it.createdTimeEpochMs }
+            )
+            .take(20)
+            .sortedBy { it.createdTimeEpochMs }
+        if (picked.size < 3) return null
+        return GalleryStory(
+            id = "person_highlights_${person.personId}",
+            title = "${person.displayTitle} Highlights",
+            subtitle = "${picked.size} best moments",
+            dateRangeLabel = person.yearSpanLabel ?: "",
+            daySpanLabel = null,
+            category = StoryCategory.FEATURED,
+            coverItem = picked.last(),
+            items = picked,
+            kind = StoryKind.FAVORITES,
+            defaultLook = StoryLook.NATURAL,
+            badgeLabel = "Highlights"
+        )
+    }
+
     private data class PersonDetailContent(
         val person: PersonSummary?,
-        val photos: List<MediaItem>,
+        val basePhotos: List<MediaItem>,
         val faces: List<LightFaceRow>,
+        val bestQualityByItem: Map<String, Float>,
+        val faceCropByItemId: Map<String, String>,
+        val soloPhotoIds: Set<String>,
+        val peopleNamesByItem: Map<String, List<String>>,
+        val availableYears: List<Int>,
         val otherPersons: List<PersonSummary>,
         val linkableEarlier: List<LinkableAgeCandidateUi>,
         val frequentCompanions: List<PersonSummary>,
         val selectedCompanion: PersonSummary?
+    )
+
+    private data class PersonPhotoViewParams(
+        val searchQuery: String,
+        val isSearchActive: Boolean,
+        val activeFilter: PersonPhotoFilter,
+        val selectedYear: Int?,
+        val sortMode: PersonPhotoSort,
+        val showFacePortraitsMode: Boolean
+    )
+
+    private data class PersonSearchEnrichment(
+        val favoriteIds: Set<String>,
+        val locationsByItem: Map<String, PhotoLocationEntity>,
+        val annotationsByItem: Map<String, MediaAnnotationEntity>,
+        val ocrByItem: Map<String, PhotoOcrEntity>,
+        val smartIndexByItem: Map<String, PhotoSmartIndexEntity>
+    )
+
+    private data class ResolvedPersonPhotos(
+        val content: PersonDetailContent,
+        val params: PersonPhotoViewParams,
+        val photos: List<MediaItem>,
+        val soloCount: Int,
+        val favoritesCount: Int,
+        val videosCount: Int,
+        val isSemanticSearchReady: Boolean,
+        val highlightStory: GalleryStory?
     )
 
     private data class PossibleInteractionExtras(
@@ -1212,7 +1732,10 @@ class PersonDetailViewModel(
         val snackbarMessage: String?,
         val mergedAway: Boolean,
         val possibleMatches: List<PossibleFaceMatchUi>,
-        val possibleMatchesDismissed: Boolean
+        val possibleMatchesDismissed: Boolean,
+        val uncertainFaces: List<UncertainFaceMatchUi>,
+        val uncertainFacesDismissed: Boolean,
+        val isFindingMorePhotos: Boolean
     )
 
     private data class PersonDetailInteraction(
@@ -1224,7 +1747,10 @@ class PersonDetailViewModel(
         val snackbarMessage: String?,
         val mergedAway: Boolean,
         val possibleMatches: List<PossibleFaceMatchUi>,
-        val possibleMatchesDismissed: Boolean
+        val possibleMatchesDismissed: Boolean,
+        val uncertainFaces: List<UncertainFaceMatchUi>,
+        val uncertainFacesDismissed: Boolean,
+        val isFindingMorePhotos: Boolean
     )
 
     class Factory(
