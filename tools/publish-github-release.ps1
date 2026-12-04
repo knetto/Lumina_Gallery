@@ -43,7 +43,11 @@ Write-Host '==> Ensuring flagship AI models (SCRFD-10G, ArcFace ResNet50, DINOv2
 & (Join-Path $PSScriptRoot 'fetch-flagship-models.ps1')
 
 Write-Host '==> Building minified flagship release APK (assembleRelease -Plumina.flagshipModels=true)...' -ForegroundColor Cyan
-& .\gradlew.bat assembleRelease '-Plumina.flagshipModels=true' @gradleArgs
+$kotlincReleaseCache = Join-Path $repoRoot 'app\build\intermediates\built_in_kotlinc\release'
+if (Test-Path $kotlincReleaseCache) {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $kotlincReleaseCache
+}
+& .\gradlew.bat assembleRelease '-Plumina.flagshipModels=true' '-Pkotlin.incremental=false' @gradleArgs
 if ($LASTEXITCODE -ne 0) { throw "assembleRelease failed with exit code $LASTEXITCODE" }
 
 $apkPath = Join-Path $repoRoot 'app\build\outputs\apk\release\app-release.apk'
