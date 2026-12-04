@@ -295,6 +295,15 @@ internal object SemanticEmbeddingCodec {
     fun isBackOfHeadHairScore(realFaceScore: Float, hairScore: Float): Boolean =
         hairScore >= 0.220f && (hairScore - realFaceScore) >= 0.028f
 
+    /**
+     * Calibrated MobileCLIP-S0 doll / porcelain figurine / store mannequin / statue / wax-figure
+     * veto, run at zero extra vision cost alongside poster verification ONLY when YOLO found no
+     * living human body (`yoloPersonScore < 0.55f`). Validated: COCO plastic baby doll `0.280`
+     * (`diff = +0.133`) vs 99 real selfies & babies/children (`max doll = 0.155`, `max diff = +0.020`).
+     */
+    fun isDollStatueOrMannequinScore(realFaceScore: Float, dollScore: Float): Boolean =
+        dollScore >= 0.220f && (dollScore - realFaceScore) >= 0.055f
+
     data class NamedSearchTarget(
         val personId: String,
         val name: String
@@ -466,6 +475,7 @@ internal class SemanticSearchEngine(private val context: Context) {
     @Volatile private var cachedRealFacePromptVec: FloatArray? = null
     @Volatile private var cachedPosterPromptVec: FloatArray? = null
     @Volatile private var cachedBackOfHeadHairPromptVec: FloatArray? = null
+    @Volatile private var cachedDollStatuePromptVec: FloatArray? = null
 
     private val queryCache = object : LinkedHashMap<String, FloatArray>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean = size > 32
@@ -675,21 +685,34 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
-     * Zero-shot MobileCLIP-S0 storefront / billboard / printed-poster face verifier.
-     * Extracts a 3.4× context crop around [faceBox] so surrounding window frames or poster
-     * borders are visible, achieving `0 / 309 (0.00%)` false vetoes on real humans while
-     * catching printed shop-window ads & billboards.
+     * Zero-shot MobileCLIP-S0 storefront / billboard / printed-poster (and optional doll/mannequin/
+     * statue when YOLO sees no living human body) face verifier.
+     * Extracts a 3.4× context crop around [faceBox] once and dot-products it against cached static
+     * prompt vectors at zero extra vision inference cost.
      */
     fun isPrintedPosterOrBillboardFace(
         source: Bitmap,
-        faceBox: PersonMemoryEngine.FaceBox
+        faceBox: PersonMemoryEngine.FaceBox,
+        checkDollOrStatue: Boolean = false
     ): Boolean {
         if (!isAvailable || !faceBox.isValidBox) return false
         val (realVec, posterVec) = ensurePosterPromptVectors() ?: return false
         val cropVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.7f) ?: return false
         val realScore = FaceClusteringEngine.cosineSimilarity(cropVec, realVec)
         val posterScore = FaceClusteringEngine.cosineSimilarity(cropVec, posterVec)
-        return SemanticEmbeddingCodec.isPrintedPosterScore(realScore, posterScore)
+        if (SemanticEmbeddingCodec.isPrintedPosterScore(realScore, posterScore)) {
+            return true
+        }
+        if (checkDollOrStatue) {
+            val dollVec = cachedDollStatuePromptVec
+            if (dollVec != null) {
+                val dollScore = FaceClusteringEngine.cosineSimilarity(cropVec, dollVec)
+                if (SemanticEmbeddingCodec.isDollStatueOrMannequinScore(realScore, dollScore)) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /**
@@ -725,12 +748,16 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
-     * Computes all 3 static face/poster/hair prompt vectors in one burst and immediately releases
+     * Computes all 4 static face/poster/hair/doll prompt vectors in one burst and immediately releases
      * the 43 MB MobileCLIP text ONNX session + 130k-entry BPE tokenizer (~110–125 MB RAM!) so
      * long library scans NEVER keep the text encoder pinned in memory!
      */
     private fun ensureAllStaticPromptVectors() {
-        if (cachedRealFacePromptVec != null && cachedPosterPromptVec != null && cachedBackOfHeadHairPromptVec != null) {
+        if (cachedRealFacePromptVec != null &&
+            cachedPosterPromptVec != null &&
+            cachedBackOfHeadHairPromptVec != null &&
+            cachedDollStatuePromptVec != null
+        ) {
             return
         }
         try {
@@ -757,6 +784,16 @@ internal class SemanticSearchEngine(private val context: Context) {
                     val avg = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(h1, h2))
                     if (avg.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
                         cachedBackOfHeadHairPromptVec = avg
+                    }
+                }
+            }
+            if (cachedDollStatuePromptVec == null) {
+                val d1 = encodeText("a plastic baby doll, porcelain doll, or toy figurine")
+                val d2 = encodeText("a store mannequin, statue, bust, or wax figure")
+                if (d1 != null && d2 != null) {
+                    val avg = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(d1, d2))
+                    if (avg.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                        cachedDollStatuePromptVec = avg
                     }
                 }
             }

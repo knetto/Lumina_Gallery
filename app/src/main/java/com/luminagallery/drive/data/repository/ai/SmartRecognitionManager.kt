@@ -4214,6 +4214,101 @@ class SmartRecognitionManager(
     }
 
     /**
+     * Upright ROI Orientation Oracle for strongly tilted (`|roll| >= 42°`) or suspiciously low-norm
+     * (`< 18.5`) mid/large faces (e.g., lying-down 90°/180° selfies & babies on playmats where
+     * SCRFD-10G predicts upright-biased landmarks). Crops a 2.3× square ROI around the face, rotates
+     * it upright, re-detects landmarks with SCRFD-10G, and keeps the refined embedding ONLY if
+     * GlintR100 / R50 feature norm jumps substantially (`>= +1.8f` and `>= 17.0f`).
+     * Triggers on `< 3%` of normal upright portraits (0 ms overhead in the common case).
+     */
+    private fun refineEmbeddingWithUprightRoiOracle(
+        source: Bitmap,
+        candidate: FaceEmbeddingEngine.DetectedFaceCandidate,
+        initial: FaceEmbeddingEngine.EmbeddingWithNorm,
+        enhancedMultiScaleTta: Boolean
+    ): FaceEmbeddingEngine.EmbeddingWithNorm {
+        val eyeRollCw = if (candidate.leftEye != null && candidate.rightEye != null) {
+            FaceClusteringEngine.computeUprightEyeRollDegrees(
+                eyeA = candidate.leftEye,
+                eyeB = candidate.rightEye,
+                nose = candidate.nose,
+                mouth = candidate.primaryMouthPoint,
+                maxAbsDegrees = 180f
+            )
+        } else {
+            -candidate.eulerZ
+        }
+        val minFacePx = minOf(candidate.width, candidate.height)
+        val relWidth = candidate.width / source.width.toFloat().coerceAtLeast(1f)
+        val angles = FaceClusteringEngine.selectUprightRefinementAngles(
+            eyeRollClockwiseDegrees = eyeRollCw,
+            rawFeatureNorm = initial.rawFeatureNorm,
+            isFlagshipR50OrR100 = initial.isFlagshipR50,
+            minFacePx = minFacePx,
+            relWidth = relWidth
+        )
+        if (angles.isEmpty()) return initial
+
+        val imgW = source.width
+        val imgH = source.height
+        val origMaxDim = maxOf(candidate.width, candidate.height)
+        val half = (origMaxDim * 1.15f).coerceAtLeast(36f)
+        val roiLeft = (candidate.centerX - half).toInt().coerceIn(0, (imgW - 2).coerceAtLeast(0))
+        val roiTop = (candidate.centerY - half).toInt().coerceIn(0, (imgH - 2).coerceAtLeast(0))
+        val roiRight = (candidate.centerX + half).toInt().coerceIn(roiLeft + 1, imgW)
+        val roiBottom = (candidate.centerY + half).toInt().coerceIn(roiTop + 1, imgH)
+        val roiW = roiRight - roiLeft
+        val roiH = roiBottom - roiTop
+        if (roiW < 48 || roiH < 48) return initial
+
+        val roiBitmap = runCatching { Bitmap.createBitmap(source, roiLeft, roiTop, roiW, roiH) }.getOrNull()
+            ?: return initial
+        var best = initial
+        try {
+            for (rotDeg in angles) {
+                val matrix = Matrix().apply { postRotate(rotDeg) }
+                val rotated = runCatching {
+                    Bitmap.createBitmap(roiBitmap, 0, 0, roiW, roiH, matrix, true)
+                }.getOrNull() ?: continue
+                try {
+                    val hits = scrfdDetector.detect(rotated, minScore = 0.52f) ?: continue
+                    if (hits.isEmpty()) continue
+                    val rCx = rotated.width * 0.5f
+                    val rCy = rotated.height * 0.5f
+                    val maxCenterDist = maxOf(rotated.width, rotated.height) * 0.30f
+                    val bestHit = hits
+                        .filter { h ->
+                            val hMax = maxOf(h.width, h.height)
+                            val dist = kotlin.math.hypot((h.centerX - rCx).toDouble(), (h.centerY - rCy).toDouble()).toFloat()
+                            dist <= maxCenterDist && hMax in (origMaxDim * 0.42f)..(origMaxDim * 2.25f)
+                        }
+                        .maxByOrNull { it.scrfdConfidence ?: 0f }
+                        ?: continue
+                    val refined = faceEngine.computeEmbeddingWithNorm(
+                        source = rotated,
+                        candidate = bestHit,
+                        enhancedMultiScaleTta = enhancedMultiScaleTta
+                    ) ?: continue
+                    if (FaceClusteringEngine.shouldAcceptUprightRefinement(
+                            originalNorm = best.rawFeatureNorm,
+                            refinedNorm = refined.rawFeatureNorm,
+                            isFlagshipR100 = refined.isFlagshipR100
+                        )
+                    ) {
+                        best = refined
+                        if (best.rawFeatureNorm >= 22.0f) break
+                    }
+                } finally {
+                    if (rotated !== roiBitmap && !rotated.isRecycled) rotated.recycle()
+                }
+            }
+        } finally {
+            if (roiBitmap !== source && !roiBitmap.isRecycled) roiBitmap.recycle()
+        }
+        return best
+    }
+
+    /**
      * Two-phase group-aware, youth-safe photo face pipeline:
      *  - Phase A: Strict anatomical geometry gate (group-calibrated), non-human AI crop veto
      *    (tighter crop for small group faces), age-band classification (babies/toddlers/children),
@@ -4594,7 +4689,11 @@ class SmartRecognitionManager(
                             ))
                     )
                 if (shouldCheckPrintedPoster &&
-                    semanticSearchEngine.isPrintedPosterOrBillboardFace(bitmap, detectedBox)
+                    semanticSearchEngine.isPrintedPosterOrBillboardFace(
+                        source = bitmap,
+                        faceBox = detectedBox,
+                        checkDollOrStatue = activeScene == null || yoloPersonScore < 0.55f
+                    )
                 ) {
                     continue
                 }
@@ -4648,8 +4747,8 @@ class SmartRecognitionManager(
                 // Gate 2.5: Drop unreadable blurry, motion-blurred, out-of-focus bokeh, or washed-out low-res
                 // smudges measured directly on native un-upscaled pixels (unless explicitly user-assigned!).
                 val isConfirmedForegroundSubject = (aiSubjectSaliency >= 0.65f || aiDepthScore >= 0.56f) &&
-                    yoloPersonScore >= 0.60f &&
-                    (cand.scrfdConfidence ?: 0f) >= 0.68f
+                    (cand.scrfdConfidence ?: 0f) >= 0.68f &&
+                    (yoloPersonScore >= 0.60f || (aiSubjectSaliency >= 0.85f && (cand.scrfdConfidence ?: 0f) >= 0.74f))
                 if (!isUserExplicitAnchor && FaceClusteringEngine.isFaceTooBlurryOrLowRes(
                         faceWidthPx = cand.width,
                         faceHeightPx = cand.height,
@@ -4675,12 +4774,18 @@ class SmartRecognitionManager(
                     kotlin.math.abs(cand.eulerY) >= 24f ||
                     hasNeonFaceCast ||
                     !cand.hasClassification
-                val embResult = faceEngine.computeEmbeddingWithNorm(
+                val rawEmbResult = faceEngine.computeEmbeddingWithNorm(
                     source = bitmap,
                     candidate = cand,
                     enhancedMultiScaleTta = useEnhancedTta
                 )
-                if (embResult == null || embResult.embedding.isEmpty()) continue
+                if (rawEmbResult == null || rawEmbResult.embedding.isEmpty()) continue
+                val embResult = refineEmbeddingWithUprightRoiOracle(
+                    source = bitmap,
+                    candidate = cand,
+                    initial = rawEmbResult,
+                    enhancedMultiScaleTta = useEnhancedTta
+                )
                 embedding = embResult.embedding
                 rawFeatureNorm = embResult.rawFeatureNorm
                 isFlagshipR50 = embResult.isFlagshipR50

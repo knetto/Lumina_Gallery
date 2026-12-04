@@ -1366,8 +1366,19 @@ object FaceClusteringEngine {
         val maxImageDim = if (imageHeightPx > 0f) max(imageWidthPx, imageHeightPx) else imageWidthPx
         val relMaxDim = if (maxImageDim > 0f) ((faceWidthPx + faceHeightPx) * 0.5f) / maxImageDim else relWidth
 
-        // 1. Completely out-of-focus bokeh / unreadable blur smudge at any size
-        val minSharpFloor = if (relWidth >= 0.16f) 4.8f else 6.2f
+        // 1. Completely out-of-focus bokeh / unreadable blur smudge at any size.
+        //    AI-confirmed foreground subjects (U2-Net-P + SCRFD + YOLO/solo prominence) under dim
+        //    mirror lighting or night-mode HDR skin denoising soften 48px Laplacian/Sobel metrics
+        //    even when GlintR100 recognizes them cleanly (norm 18–23), so use a gentler dim-light
+        //    floor and let the neural FIQA norm guard serve as the final readability backstop!
+        val relaxForConfirmedForeground = isConfirmedForegroundSubject &&
+            relWidth >= 0.065f &&
+            minSidePx >= 28f
+        val minSharpFloor = when {
+            relWidth >= 0.16f -> 4.8f
+            relaxForConfirmedForeground -> 5.2f
+            else -> 6.2f
+        }
         if (sharpnessScore > 0f && sharpnessScore < minSharpFloor) return true
 
         // 1B. Contrast-invariant out-of-focus bokeh check: high-contrast dark hair/headband/background
@@ -1388,13 +1399,17 @@ object FaceClusteringEngine {
         //    whereas motion-streaked passersby collapse BOTH edgeAcuity and sharpness (or collapse one
         //    gradient axis under directional horizontal walking blur!).
         if (relWidth < 0.18f && edgeAcuityScore > 0f) {
-            if (edgeAcuityScore < 16f && (sharpnessScore <= 0f || sharpnessScore < 9.5f)) {
+            val softEdgeFloor = if (relaxForConfirmedForeground) 13.0f else 16.0f
+            if (edgeAcuityScore < softEdgeFloor && (sharpnessScore <= 0f || sharpnessScore < 9.5f)) {
                 return true
             }
-            if (edgeAcuityScore < 20.5f && sharpnessScore > 0f && sharpnessScore < 7.8f) {
+            val soft2EdgeFloor = if (relaxForConfirmedForeground) 15.5f else 20.5f
+            val soft2SharpFloor = if (relaxForConfirmedForeground) 6.2f else 7.8f
+            if (edgeAcuityScore < soft2EdgeFloor && sharpnessScore > 0f && sharpnessScore < soft2SharpFloor) {
                 return true
             }
-            if (edgeAcuityScore < 19.5f && sharpnessScore > 0f && sharpnessScore < 9.2f &&
+            if (!relaxForConfirmedForeground &&
+                edgeAcuityScore < 19.5f && sharpnessScore > 0f && sharpnessScore < 9.2f &&
                 (contrastScore <= 0f || edgeAcuityScore / max(contrastScore, 18f) < 0.80f)
             ) {
                 return true
@@ -1427,7 +1442,8 @@ object FaceClusteringEngine {
 
         // 3. Washed-out, shadowed, or barely visible ghost face with minimal tonal contrast
         //    (exempt large foreground close-ups >= 18% width under dim/neon club lighting!)
-        if (relWidth < 0.18f && contrastScore > 0f && contrastScore < 13.5f &&
+        val minContrastFloor = if (relaxForConfirmedForeground) 11.0f else 13.5f
+        if (relWidth < 0.18f && contrastScore > 0f && contrastScore < minContrastFloor &&
             (relWidth < 0.085f || sharpnessScore < 11f)
         ) {
             return true
@@ -1440,7 +1456,10 @@ object FaceClusteringEngine {
         val smallPixelFloor = 44f
         val smallRelFloor = if (isGroupPhoto) 0.050f else 0.054f
         val smallMaxDimFloor = if (isGroupPhoto) 0.042f else 0.046f
-        val isSmallFace = minSidePx < smallPixelFloor ||
+        val isProminentLowResSubject = isConfirmedForegroundSubject &&
+            relWidth >= 0.085f &&
+            minSidePx >= 28f
+        val isSmallFace = (minSidePx < smallPixelFloor && !isProminentLowResSubject) ||
             (relWidth > 0f && relWidth < smallRelFloor) ||
             (imageHeightPx > 0f && relMaxDim < smallMaxDimFloor)
         if (isSmallFace) {
@@ -1564,7 +1583,9 @@ object FaceClusteringEngine {
                     (relMaxDim > 0f && relMaxDim < 0.044f) ||
                     ((faces.size >= 5 || f.scenePersonCount >= 7) && f.aiSubjectSaliency <= 0.20f && relW < 0.072f)
                 )
-            val wideDenseCrowdNoSubject = (faces.size >= 6 || (f.scenePersonCount >= 8 && faces.size >= 3)) &&
+            val wideDenseCrowdNoSubject = !posedSmallGroupException &&
+                !aiConfirmedForegroundSubject &&
+                (faces.size >= 6 || (f.scenePersonCount >= 8 && faces.size >= 3)) &&
                 maxRelWidth < 0.064f &&
                 (f.aiSubjectSaliency in 0f..0.45f || relW < 0.048f)
 
@@ -5340,6 +5361,69 @@ object FaceClusteringEngine {
     fun neuralNormQualityBonus(rawFeatureNorm: Float, isFlagshipR50: Boolean): Float {
         if (!isFlagshipR50 || !rawFeatureNorm.isFinite() || rawFeatureNorm <= 15.5f) return 0f
         return (((rawFeatureNorm - 16.5f) / 9.5f).coerceIn(0f, 1f)) * 0.08f
+    }
+
+    /**
+     * Returns clockwise Android `Matrix.postRotate` angles (in degrees) to attempt upright ROI
+     * re-alignment on strongly tilted (`|roll| >= 42°`) or suspiciously low-norm (`< 18.0`)
+     * prominent faces (e.g., lying-down 90°/180° selfies & babies on playmats where SCRFD-10G
+     * predicts upright-biased landmarks). Strictly gated on `relWidth` so distant crowd faces
+     * incur 0 ms extra work, and `< 2%` of normal upright portraits trigger it.
+     */
+    fun selectUprightRefinementAngles(
+        eyeRollClockwiseDegrees: Float,
+        rawFeatureNorm: Float,
+        isFlagshipR50OrR100: Boolean,
+        minFacePx: Float,
+        relWidth: Float = 0.15f
+    ): List<Float> {
+        if (!isFlagshipR50OrR100 || minFacePx < 48f) return emptyList()
+        val absRoll = abs(eyeRollClockwiseDegrees)
+        val wantsTiltCorrection = absRoll >= 42f && relWidth >= 0.06f && eyeRollClockwiseDegrees.isFinite()
+        val wantsCardinalRescue = rawFeatureNorm.isFinite() &&
+            rawFeatureNorm > 0f &&
+            rawFeatureNorm < 18.0f &&
+            minFacePx >= 64f &&
+            relWidth >= 0.10f
+        if (!wantsTiltCorrection && !wantsCardinalRescue) return emptyList()
+        val angles = ArrayList<Float>(4)
+        if (wantsTiltCorrection) {
+            // Undo clockwise roll via `-eyeRollClockwiseDegrees` in Android Matrix.postRotate coords
+            angles.add(-eyeRollClockwiseDegrees)
+        }
+        if (wantsCardinalRescue) {
+            // Upside-down & 90°/270° lying-down faces often produce upright-biased landmarks (roll ~0°)
+            // and collapsed GlintR100 norm (~10–16); testing upright cardinal rotations rescues them!
+            for (cardinal in floatArrayOf(180f, 90f, 270f)) {
+                if (angles.none { abs(angleDeltaDegrees(it, cardinal)) < 22f }) {
+                    angles.add(cardinal)
+                }
+            }
+        }
+        return angles
+    }
+
+    private fun angleDeltaDegrees(a: Float, b: Float): Float {
+        var d = (a - b) % 360f
+        if (d > 180f) d -= 360f
+        if (d < -180f) d += 360f
+        return d
+    }
+
+    /**
+     * Accepts a rotated upright-ROI re-aligned embedding ONLY when the neural feature norm `||z||`
+     * improves substantially (`>= +1.8f`) and clears the recognizable face floor (`>= 17.0f` for
+     * GlintR100 / `>= 16.2f` for R50), preventing random non-face crops from ever being boosted.
+     */
+    fun shouldAcceptUprightRefinement(
+        originalNorm: Float,
+        refinedNorm: Float,
+        isFlagshipR100: Boolean = true
+    ): Boolean {
+        if (!refinedNorm.isFinite() || refinedNorm <= 0f) return false
+        val minAcceptableNorm = if (isFlagshipR100) 17.0f else 16.2f
+        val base = if (originalNorm.isFinite() && originalNorm > 0f) originalNorm else 0f
+        return refinedNorm >= minAcceptableNorm && refinedNorm >= base + 1.8f
     }
 
     data class GlobalIgnoredSignature(

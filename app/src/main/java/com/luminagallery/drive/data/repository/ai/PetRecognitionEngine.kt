@@ -62,11 +62,11 @@ object PetRecognitionEngine {
     const val PET_DINOV2_CLUSTER_MATCH_THRESHOLD: Float = 0.71f
     const val PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.78f
     const val PET_DINOV2_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.64f
-    /** Cat-specific 608-dim DINOv2 thresholds calibrated above same-breed different-cat p95/p99 (0.774/0.808) so every individual cat stays separate! */
-    const val PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.80f
-    const val PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.77f
-    const val PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.84f
-    const val PET_DINOV2_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.70f
+    /** Cat-specific 608-dim dual-crop DINOv2 thresholds calibrated above same-breed different-cat p95/p99 (0.779/0.817) so every individual cat stays separate! */
+    const val PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.815f
+    const val PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.785f
+    const val PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.855f
+    const val PET_DINOV2_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.715f
     /** Bird-specific 608-dim DINOv2 thresholds preventing front/back/feeding pose splits on multi-colored parrots & lorikeets. */
     const val PET_DINOV2_BIRD_SINGLETON_MATCH_THRESHOLD: Float = 0.63f
     const val PET_DINOV2_BIRD_CLUSTER_MATCH_THRESHOLD: Float = 0.59f

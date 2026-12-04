@@ -5980,7 +5980,7 @@ class SmartRecognitionTest {
             1e-4f
         )
         assertEquals(
-            0.77f,
+            PetRecognitionEngine.PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD,
             PetRecognitionEngine.clusterThresholdFor(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.CAT),
             1e-4f
         )
@@ -6484,6 +6484,164 @@ class SmartRecognitionTest {
         assertEquals(
             com.luminagallery.drive.data.local.LocalMediaRepository.Companion.VisualBurstMatchKind.NONE,
             com.luminagallery.drive.data.local.LocalMediaRepository.classifyVisualBurstMatch(18_000L, true, baseBlob, diffBlob)
+        )
+    }
+
+    @Test
+    fun v191StressAuditFixes_uprightOracleDimForegroundStageSalienceDollVetoAndCatCalibration() {
+        // 1. Upright ROI Orientation Oracle: triggers on >=42deg roll or <18.5 norm (mid/large faces),
+        //    stays 0-ms idle on normal upright portraits, and only accepts substantial norm jumps.
+        assertTrue(
+            "Normal upright crisp face must skip upright ROI oracle (0 ms overhead)",
+            FaceClusteringEngine.selectUprightRefinementAngles(
+                eyeRollClockwiseDegrees = 6f,
+                rawFeatureNorm = 23.4f,
+                isFlagshipR50OrR100 = true,
+                minFacePx = 120f
+            ).isEmpty()
+        )
+        val sidewaysAngles = FaceClusteringEngine.selectUprightRefinementAngles(
+            eyeRollClockwiseDegrees = 88f,
+            rawFeatureNorm = 19.8f,
+            isFlagshipR50OrR100 = true,
+            minFacePx = 96f
+        )
+        assertEquals("90deg sideways selfie must propose -88deg upright undo angle", listOf(-88f), sidewaysAngles)
+
+        val upsideDownAngles = FaceClusteringEngine.selectUprightRefinementAngles(
+            eyeRollClockwiseDegrees = 4f,
+            rawFeatureNorm = 12.4f,
+            isFlagshipR50OrR100 = true,
+            minFacePx = 110f
+        )
+        assertEquals(
+            "Upside-down face with upright-biased landmarks & collapsed norm must test 180/90/270deg",
+            listOf(180f, 90f, 270f),
+            upsideDownAngles
+        )
+        assertTrue(
+            "Tiny <48px crowd speck must never trigger upright ROI oracle",
+            FaceClusteringEngine.selectUprightRefinementAngles(
+                eyeRollClockwiseDegrees = 90f,
+                rawFeatureNorm = 12.0f,
+                isFlagshipR50OrR100 = true,
+                minFacePx = 32f
+            ).isEmpty()
+        )
+        assertTrue(
+            "Distant crowd face (rw=0.05, 52px) with low norm must NOT trigger 3-angle cardinal oracle (0 ms crowd overhead)",
+            FaceClusteringEngine.selectUprightRefinementAngles(
+                eyeRollClockwiseDegrees = 5f,
+                rawFeatureNorm = 15.0f,
+                isFlagshipR50OrR100 = true,
+                minFacePx = 52f,
+                relWidth = 0.05f
+            ).isEmpty()
+        )
+        assertFalse(
+            "Confirmed foreground compressed WhatsApp/Instagram mirror selfie (34px on 306px photo, rw=0.11, s=8.2, c=13.0, e=14.9) must survive blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 34f, faceHeightPx = 40f, imageWidthPx = 306f, imageHeightPx = 306f,
+                sharpnessScore = 8.2f, contrastScore = 13.0f, isGroupPhoto = false,
+                edgeAcuityScore = 14.9f, isConfirmedForegroundSubject = true
+            )
+        )
+        assertTrue(
+            "Norm jump 12.4 -> 23.1 must be accepted",
+            FaceClusteringEngine.shouldAcceptUprightRefinement(12.4f, 23.1f, isFlagshipR100 = true)
+        )
+        assertFalse(
+            "Tiny noise wiggle 18.0 -> 19.1 (< +1.8) must NOT replace original embedding",
+            FaceClusteringEngine.shouldAcceptUprightRefinement(18.0f, 19.1f, isFlagshipR100 = true)
+        )
+        assertFalse(
+            "Non-face crop jumping 9.0 -> 14.5 (< 17.0 floor) must NEVER be accepted",
+            FaceClusteringEngine.shouldAcceptUprightRefinement(9.0f, 14.5f, isFlagshipR100 = true)
+        )
+
+        // 2. Dim-light / night-mode confirmed foreground subject protection in isFaceTooBlurryOrLowRes
+        //    Mirror selfie (sal=1.00, SCRFD=0.81, rw=0.11, s=8.2, c=13.0, e=14.9) & ballroom dancers
+        //    (s=5.9, c=18.2, e=16.4) must pass when confirmed foreground, while unconfirmed background
+        //    passersby with identical soft blur metrics stay strictly rejected!
+        assertFalse(
+            "Confirmed foreground dim mirror selfie (s=8.2, c=13.0, e=14.9) must survive blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 88f, faceHeightPx = 104f, imageWidthPx = 800f, imageHeightPx = 800f,
+                sharpnessScore = 8.2f, contrastScore = 13.0f, isGroupPhoto = false,
+                edgeAcuityScore = 14.9f, isConfirmedForegroundSubject = true
+            )
+        )
+        assertTrue(
+            "Unconfirmed background walker with identical dim/soft metrics (s=8.2, c=13.0, e=14.9) must still be dropped",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 88f, faceHeightPx = 104f, imageWidthPx = 800f, imageHeightPx = 800f,
+                sharpnessScore = 8.2f, contrastScore = 13.0f, isGroupPhoto = false,
+                edgeAcuityScore = 14.9f, isConfirmedForegroundSubject = false
+            )
+        )
+        assertFalse(
+            "Confirmed foreground dark ballroom dancer (s=5.9, c=18.2, e=16.4) must survive blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 78f, faceHeightPx = 92f, imageWidthPx = 1024f, imageHeightPx = 768f,
+                sharpnessScore = 5.9f, contrastScore = 18.2f, isGroupPhoto = true,
+                edgeAcuityScore = 16.4f, isConfirmedForegroundSubject = true
+            )
+        )
+
+        // 3. Stage performers with high AI saliency (sal=0.72..0.75, rw=0.041) in front of 4 dark audience
+        //    heads must remain PRIMARY_SUBJECT instead of being overridden by wideDenseCrowdNoSubject!
+        val stageAndAudience = listOf(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 0, box = PersonMemoryEngine.FaceBox(0.32f, 0.14f, 0.361f, 0.195f),
+                sharpnessScore = 23.6f, edgeAcuityScore = 56.1f, aiSubjectSaliency = 0.72f, relMaxDim = 0.046f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 1, box = PersonMemoryEngine.FaceBox(0.61f, 0.16f, 0.650f, 0.215f),
+                sharpnessScore = 16.1f, edgeAcuityScore = 55.5f, aiSubjectSaliency = 0.75f, relMaxDim = 0.045f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 2, box = PersonMemoryEngine.FaceBox(0.10f, 0.76f, 0.132f, 0.800f),
+                sharpnessScore = 18.0f, edgeAcuityScore = 35.0f, aiSubjectSaliency = 0.04f, relMaxDim = 0.036f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 3, box = PersonMemoryEngine.FaceBox(0.25f, 0.78f, 0.281f, 0.820f),
+                sharpnessScore = 16.0f, edgeAcuityScore = 32.0f, aiSubjectSaliency = 0.02f, relMaxDim = 0.035f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 4, box = PersonMemoryEngine.FaceBox(0.45f, 0.79f, 0.480f, 0.830f),
+                sharpnessScore = 15.0f, edgeAcuityScore = 30.0f, aiSubjectSaliency = 0.01f, relMaxDim = 0.034f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 5, box = PersonMemoryEngine.FaceBox(0.75f, 0.77f, 0.782f, 0.810f),
+                sharpnessScore = 17.0f, edgeAcuityScore = 31.0f, aiSubjectSaliency = 0.03f, relMaxDim = 0.035f
+            )
+        )
+        val stageTiers = FaceClusteringEngine.classifyFaceSalience(stageAndAudience)
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, stageTiers[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, stageTiers[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, stageTiers[2])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, stageTiers[5])
+
+        // 4. MobileCLIP Doll / Mannequin / Statue veto kills COCO plastic baby doll with huge safety margin over real humans/babies
+        assertTrue(
+            "COCO plastic baby doll (real=0.146, doll=0.280) must be vetoed",
+            SemanticEmbeddingCodec.isDollStatueOrMannequinScore(realFaceScore = 0.146f, dollScore = 0.280f)
+        )
+        assertFalse(
+            "Worst-case real child / selfie (real=0.135, doll=0.155) must NEVER be vetoed",
+            SemanticEmbeddingCodec.isDollStatueOrMannequinScore(realFaceScore = 0.135f, dollScore = 0.155f)
+        )
+
+        // 5. Dual-crop DINOv2 cat thresholds stay safely above same-breed different-cat p99 (0.817)
+        assertEquals(
+            0.815f,
+            PetRecognitionEngine.singletonThresholdFor(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.CAT),
+            0.0001f
+        )
+        assertEquals(
+            0.785f,
+            PetRecognitionEngine.clusterThresholdFor(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.CAT),
+            0.0001f
         )
     }
 }
