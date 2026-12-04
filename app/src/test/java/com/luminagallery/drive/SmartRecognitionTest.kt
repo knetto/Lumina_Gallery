@@ -5656,4 +5656,45 @@ class SmartRecognitionTest {
             )
         )
     }
+
+    @Test
+    fun hardwareSafety_cleansSupersededCompactModelsAndThrottlesWarmCharging() {
+        val tmpDir = kotlin.io.path.createTempDirectory("lumina_models_test").toFile()
+        try {
+            val activeR50 = java.io.File(tmpDir, "w600k_r50.onnx").apply { writeText("r50") }
+            val staleMbf = java.io.File(tmpDir, "w600k_mbf.onnx").apply { writeText("mbf") }
+            val activeScrfd10 = java.io.File(tmpDir, "face_detection_scrfd_10g.onnx").apply { writeText("10g") }
+            val staleScrfd25 = java.io.File(tmpDir, "face_detection_scrfd_2.5g.onnx").apply { writeText("25g") }
+            val activeU2 = java.io.File(tmpDir, "subject_saliency_u2netp.onnx").apply { writeText("u2") }
+            val leftoverTmp = java.io.File(tmpDir, "w600k_r50.onnx.tmp").apply { writeText("partial") }
+
+            val stale = SmartRecognitionManager.listStaleModelFilesToDelete(
+                modelsDir = tmpDir,
+                activeModelNames = setOf(
+                    "w600k_r50.onnx",
+                    "face_detection_scrfd_10g.onnx",
+                    "pet_embedder_dinov2_small_int8.onnx",
+                    "subject_saliency_u2netp.onnx"
+                )
+            ).map { it.name }.toSet()
+
+            assertEquals(setOf("w600k_mbf.onnx", "face_detection_scrfd_2.5g.onnx", "w600k_r50.onnx.tmp"), stale)
+            assertFalse(activeR50.name in stale)
+            assertFalse(activeScrfd10.name in stale)
+            assertFalse(activeU2.name in stale)
+            assertTrue(staleMbf.exists() && staleScrfd25.exists() && leftoverTmp.exists())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+
+        // Warm charging gets gentler lithium-friendly throttling while cool charging remains full speed
+        assertEquals(0L, SmartRecognitionManager.computeThermalThrottleDelayMs(0, isCharging = true, isPowerSaveMode = false, runningInBackground = true))
+        assertTrue(SmartRecognitionManager.computeThermalThrottleDelayMs(1, isCharging = true, isPowerSaveMode = false, runningInBackground = true) >= 75L)
+        assertTrue(SmartRecognitionManager.computeThermalThrottleDelayMs(2, isCharging = true, isPowerSaveMode = false, runningInBackground = true) >= 220L)
+        assertTrue(SmartRecognitionManager.computeThermalThrottleDelayMs(3, isCharging = true, isPowerSaveMode = false, runningInBackground = false) >= 1500L)
+        assertEquals(
+            SmartRecognitionManager.THERMAL_PAUSE_SENTINEL_MS,
+            SmartRecognitionManager.computeThermalThrottleDelayMs(3, isCharging = true, isPowerSaveMode = false, runningInBackground = true)
+        )
+    }
 }

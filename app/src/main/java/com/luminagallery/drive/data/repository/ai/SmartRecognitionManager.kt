@@ -415,10 +415,31 @@ class SmartRecognitionManager(
 
     fun warmCaches() {
         managerScope.launch {
-            launch(Dispatchers.IO) { runCatching { ensurePersonMemoryMigrated() } }
+            launch(Dispatchers.IO) {
+                runCatching { ensurePersonMemoryMigrated() }
+                runCatching { pruneUnusedCachedModelFiles() }
+            }
             launch { allPersonsFlow.collect {} }
             launch { allActiveLightFacesFlow.collect {} }
             launch { smartIndexMapFlow.collect {} }
+        }
+    }
+
+    /**
+     * Removes superseded compact ONNX models (e.g. `w600k_mbf.onnx` / `face_detection_scrfd_2.5g.onnx`
+     * once flagship `w600k_r50.onnx` / `face_detection_scrfd_10g.onnx` are active) and any interrupted
+     * `*.tmp` extraction files from `noBackupFilesDir/models/` to keep flash storage lean.
+     */
+    private fun pruneUnusedCachedModelFiles() {
+        val modelsDir = File(context.noBackupFilesDir, "models")
+        val activeModels = setOf(
+            faceEngine.activeModelAssetName,
+            scrfdDetector.activeModelAssetName,
+            petVisualEngine.activeModelAssetName,
+            SubjectSaliencyEngine.MODEL_ASSET_NAME
+        )
+        listStaleModelFilesToDelete(modelsDir, activeModels).forEach { stale ->
+            runCatching { stale.delete() }
         }
     }
 
@@ -1570,7 +1591,10 @@ class SmartRecognitionManager(
 
             // One-time targeted backfill grouping already-indexed domestic dog & cat photos into
             // Pets without re-scanning the rest of the library!
-            backfillPetsFromIndexedPhotosIfNeeded(allEligible)
+            backfillPetsFromIndexedPhotosIfNeeded(
+                allEligible = allEligible,
+                runningInBackgroundService = runningInBackgroundService
+            )
 
             // One-time fast verification pruning previously detected 3D prints, figurines & inanimate
             // false positives from unnamed, unpinned human clusters (never touches named/pinned people!)
@@ -1608,6 +1632,7 @@ class SmartRecognitionManager(
                 backfillOutcome.stoppedByUserOrSystem -> ScanRunOutcome.PAUSED_BY_USER
                 backfillOutcome.modelDownloading -> ScanRunOutcome.MODEL_DOWNLOADING
                 backfillOutcome.stoppedForWifi -> ScanRunOutcome.WAITING_FOR_WIFI
+                backfillOutcome.stoppedForThermal -> ScanRunOutcome.PARTIAL_BATCH
                 else -> null
             }
             if (interruption != null) {
@@ -1618,9 +1643,10 @@ class SmartRecognitionManager(
                     totalEligiblePhotos = totalEligible,
                     remainingPhotos = awaitingScan,
                     isDownloadingModels = backfillOutcome.modelDownloading,
-                    statusText = when (interruption) {
-                        ScanRunOutcome.MODEL_DOWNLOADING -> "Preparing on-device AI models…"
-                        ScanRunOutcome.WAITING_FOR_WIFI -> "Paused · resumes automatically on Wi-Fi"
+                    statusText = when {
+                        backfillOutcome.stoppedForThermal -> "Paused to keep device cool · $awaitingScan remaining"
+                        interruption == ScanRunOutcome.MODEL_DOWNLOADING -> "Preparing on-device AI models…"
+                        interruption == ScanRunOutcome.WAITING_FOR_WIFI -> "Paused · resumes automatically on Wi-Fi"
                         else -> "Paused · $awaitingScan remaining"
                     }
                 )
@@ -5330,7 +5356,10 @@ class SmartRecognitionManager(
      * `Rabbit`, `Rodent`, `Parrot`, `Pet`, `Animal`) so existing multi-pet, bunny, hamster/guinea pig,
      * and pet parrot photos upgrade cleanly without re-scanning landscapes or human portraits!
      */
-    private suspend fun backfillPetsFromIndexedPhotosIfNeeded(allEligible: List<MediaItem>) {
+    private suspend fun backfillPetsFromIndexedPhotosIfNeeded(
+        allEligible: List<MediaItem>,
+        runningInBackgroundService: Boolean = false
+    ) {
         val savedPetVersion = metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0)
         if (savedPetVersion >= CURRENT_PET_GROUPING_VERSION) return
         val smartEntries = smartDao.getAllSmartIndex()
@@ -5398,12 +5427,23 @@ class SmartRecognitionManager(
         var anyDeferred = false
         val now = System.currentTimeMillis()
 
+        var petProcessedCount = 0
         for (item in candidatePetItems) {
             currentCoroutineContext().ensureActive()
             if (pauseRequested) {
                 anyDeferred = true
                 break
             }
+            if (petProcessedCount > 0 && petProcessedCount % THERMAL_CHECK_INTERVAL == 0) {
+                val thermalDelay = currentThermalThrottleDelayMs(runningInBackgroundService)
+                if (thermalDelay == THERMAL_PAUSE_SENTINEL_MS) {
+                    anyDeferred = true
+                    break
+                } else if (thermalDelay > 0L) {
+                    delay(thermalDelay)
+                }
+            }
+            petProcessedCount++
             val bitmap = decodeScanBitmap(item)
             if (bitmap == null) {
                 anyDeferred = true
@@ -5502,6 +5542,7 @@ class SmartRecognitionManager(
         val remainingCount: Int = 0,
         val waitingForDrive: Boolean = false,
         val stoppedForWifi: Boolean = false,
+        val stoppedForThermal: Boolean = false,
         val stoppedByUserOrSystem: Boolean = false,
         val modelDownloading: Boolean = false
     )
@@ -5608,6 +5649,7 @@ class SmartRecognitionManager(
         var facesAddedSinceConsolidation = false
         var anyDeferred = deferredByNetworkOrCap > 0 || hasDeferredDriveEntries
         var stoppedForWifi = false
+        var stoppedForThermal = false
         var stoppedByUserOrSystem = false
 
         suspend fun flushBackfillBatch() {
@@ -5662,6 +5704,16 @@ class SmartRecognitionManager(
                 stoppedForWifi = true
                 anyDeferred = true
                 break
+            }
+            if (processed > 0 && processed % THERMAL_CHECK_INTERVAL == 0) {
+                val thermalDelay = currentThermalThrottleDelayMs(runningInBackgroundService)
+                if (thermalDelay == THERMAL_PAUSE_SENTINEL_MS) {
+                    stoppedForThermal = true
+                    anyDeferred = true
+                    break
+                } else if (thermalDelay > 0L) {
+                    delay(thermalDelay)
+                }
             }
 
             if (index % BATCH_WRITE_SIZE == 0) {
@@ -5950,7 +6002,7 @@ class SmartRecognitionManager(
         }
 
         val finalRemaining = (eligiblePairs.size - processed).coerceAtLeast(0)
-        if (!anyDeferred && !stoppedForWifi && !stoppedByUserOrSystem && finalRemaining == 0) {
+        if (!anyDeferred && !stoppedForWifi && !stoppedForThermal && !stoppedByUserOrSystem && finalRemaining == 0) {
             metaPrefs.edit()
                 .putInt(KEY_FACE_DETECTION_BACKFILL_VERSION, CURRENT_FACE_DETECTION_BACKFILL_VERSION)
                 .remove(KEY_FACE_BACKFILL_CUTOFF_MS)
@@ -5961,6 +6013,7 @@ class SmartRecognitionManager(
             remainingCount = finalRemaining,
             waitingForDrive = networkFiltered.size < eligiblePairs.size,
             stoppedForWifi = stoppedForWifi,
+            stoppedForThermal = stoppedForThermal,
             stoppedByUserOrSystem = stoppedByUserOrSystem
         )
     }
@@ -11206,19 +11259,53 @@ class SmartRecognitionManager(
             runningInBackground: Boolean
         ): Long {
             // PowerManager.THERMAL_STATUS_SEVERE = 3, MODERATE = 2, LIGHT = 1, NONE = 0
+            // Charging while already warm accelerates lithium-ion wear, so apply extra cooldown when charging + warm.
             if (thermalStatus >= 3) {
-                return if (runningInBackground) THERMAL_PAUSE_SENTINEL_MS else 1200L
+                return if (runningInBackground) {
+                    THERMAL_PAUSE_SENTINEL_MS
+                } else if (isCharging) {
+                    1800L
+                } else {
+                    1500L
+                }
             }
             if (thermalStatus == 2) {
-                return if (isCharging) 100L else 220L
+                return if (isCharging) 260L else 220L
             }
             if (isPowerSaveMode && !isCharging) {
                 return 300L
             }
-            if (thermalStatus == 1 && !isCharging && runningInBackground) {
-                return 75L
+            if (thermalStatus == 1 && runningInBackground) {
+                return if (isCharging) 90L else 75L
             }
             return 0L
+        }
+
+        /**
+         * Identifies stale cached ONNX model files under [modelsDir] safe to delete:
+         *  - Any interrupted `*.tmp` staging file
+         *  - Superseded compact models (`w600k_mbf.onnx`, `face_detection_scrfd_2.5g.onnx`)
+         *    when their flagship replacements are active.
+         */
+        internal fun listStaleModelFilesToDelete(
+            modelsDir: File,
+            activeModelNames: Set<String>
+        ): List<File> {
+            if (!modelsDir.isDirectory) return emptyList()
+            val files = modelsDir.listFiles() ?: return emptyList()
+            val supersededNames = HashSet<String>(4)
+            if (FaceEmbeddingEngine.FLAGSHIP_MODEL_ASSET_NAME in activeModelNames) {
+                supersededNames.add(FaceEmbeddingEngine.MODEL_ASSET_NAME)
+            }
+            if (ScrfdFaceDetector.FLAGSHIP_MODEL_ASSET_NAME in activeModelNames) {
+                supersededNames.add(ScrfdFaceDetector.MODEL_ASSET_NAME)
+            }
+            return files.filter { f ->
+                f.isFile && (
+                    f.name.endsWith(".tmp", ignoreCase = true) ||
+                        (f.name in supersededNames && f.name !in activeModelNames)
+                    )
+            }
         }
 
         internal data class DeepRescanPlan(

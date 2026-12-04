@@ -673,8 +673,8 @@ class FaceEmbeddingEngine(private val context: Context) {
     )
 
     companion object {
-        private const val FLAGSHIP_MODEL_ASSET_NAME = "w600k_r50.onnx"
-        private const val MODEL_ASSET_NAME = "w600k_mbf.onnx"
+        internal const val FLAGSHIP_MODEL_ASSET_NAME = "w600k_r50.onnx"
+        internal const val MODEL_ASSET_NAME = "w600k_mbf.onnx"
         private val CANDIDATE_MODEL_ASSETS = listOf(FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
         private const val DEFAULT_INPUT_SIZE = 112
         const val DEFAULT_EMBEDDING_DIM = 512

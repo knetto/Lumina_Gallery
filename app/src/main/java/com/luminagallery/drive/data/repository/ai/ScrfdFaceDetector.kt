@@ -159,6 +159,14 @@ internal class ScrfdFaceDetector(private val context: Context) {
     private var outputNames: List<String> = emptyList()
     private var unavailable = false
 
+    val activeModelAssetName: String
+        get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
+
+    private fun hasAsset(assetName: String): Boolean = runCatching {
+        context.assets.open(assetName).close()
+        true
+    }.getOrDefault(false)
+
     private val modelsDir: File by lazy {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
     }
