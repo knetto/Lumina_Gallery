@@ -532,9 +532,13 @@ class PeopleViewModel(
                     return@launch
                 }
             }
-            smartRecognitionManager.renamePerson(personId, clean)
+            val cameosFound = smartRecognitionManager.renamePerson(personId, clean)
             clearSelection()
-            snackbarFlow.value = if (clean.isNotEmpty()) "Named \"$clean\"" else "Name cleared"
+            snackbarFlow.value = when {
+                clean.isEmpty() -> "Name cleared"
+                cameosFound > 0 -> "Named \"$clean\" · found $cameosFound background ${if (cameosFound == 1) "cameo" else "cameos"}!"
+                else -> "Named \"$clean\""
+            }
         }
     }
 
@@ -1502,8 +1506,12 @@ class PersonDetailViewModel(
                     return@launch
                 }
             }
-            smartRecognitionManager.renamePerson(personId, clean)
-            snackbarFlow.value = if (clean.isNotEmpty()) "Named \"$clean\"" else "Name cleared"
+            val cameosFound = smartRecognitionManager.renamePerson(personId, clean)
+            snackbarFlow.value = when {
+                clean.isEmpty() -> "Name cleared"
+                cameosFound > 0 -> "Named \"$clean\" · found $cameosFound background ${if (cameosFound == 1) "cameo" else "cameos"}!"
+                else -> "Named \"$clean\""
+            }
         }
     }
 

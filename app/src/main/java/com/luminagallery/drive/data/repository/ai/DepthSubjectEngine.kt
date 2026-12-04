@@ -1,0 +1,298 @@
+package com.luminagallery.drive.data.repository.ai
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.util.Log
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Pure-Kotlin 3D relative depth normalization and foreground-vs-background face scoring helper
+ * for Depth Anything V2 Small INT8, separated from Android/ORT classes for JVM unit testing.
+ *
+ * Depth Anything V2 outputs relative inverse depth (larger values = physically closer to camera).
+ */
+internal object DepthSubjectScorer {
+
+    /** 18 × 14 ViT-S/14 input grid: crisp 3D scene separation at low on-device CPU latency. */
+    const val INPUT_SIZE: Int = 252
+
+    /**
+     * Robustly normalizes a raw inverse-depth map into `[0f..1f]` in-place using its 2nd and 98th
+     * percentiles (preventing single outlier pixels from compressing foreground/background depth).
+     * Returns `false` if the map is empty, non-finite, or completely flat.
+     */
+    fun normalizeDepthMapInPlace(depth: FloatArray): Boolean {
+        if (depth.isEmpty()) return false
+        // Sample up to ~2048 evenly-spaced pixels for O(1) percentile estimation
+        val step = (depth.size / 2048).coerceAtLeast(1)
+        val sample = FloatArray((depth.size + step - 1) / step)
+        var n = 0
+        var i = 0
+        while (i < depth.size && n < sample.size) {
+            val v = depth[i]
+            if (v.isFinite()) sample[n++] = v
+            i += step
+        }
+        if (n < 8) return false
+        sample.sort(0, n)
+        val p2 = sample[((n - 1) * 0.02f).toInt().coerceIn(0, n - 1)]
+        val p98 = sample[((n - 1) * 0.98f).toInt().coerceIn(0, n - 1)]
+        val span = p98 - p2
+        if (!span.isFinite() || span < 1e-4f) {
+            depth.fill(0f)
+            return false
+        }
+        val invSpan = 1f / span
+        for (idx in depth.indices) {
+            val v = depth[idx]
+            depth[idx] = if (v.isFinite()) ((v - p2) * invSpan).coerceIn(0f, 1f) else 0f
+        }
+        return true
+    }
+
+    /**
+     * Scores how physically close a face (and its attached torso) is to the camera in `[0f..1f]`
+     * (`1.0` = nearest foreground plane, `0.0` = distant background).
+     *
+     * Crucially caps torso lift to `faceDepth + 0.12f` so a distant background head peeking above
+     * a close foreground person's shoulder NEVER inherits the foreground person's close 3D depth!
+     */
+    fun scoreFaceDepth(
+        depthMap: FloatArray,
+        mapWidth: Int,
+        mapHeight: Int,
+        box: PersonMemoryEngine.FaceBox
+    ): Float {
+        if (mapWidth <= 0 || mapHeight <= 0 || depthMap.size < mapWidth * mapHeight || !box.isValidBox) {
+            return -1f
+        }
+        val faceDepth = quantileInRect(
+            map = depthMap,
+            mw = mapWidth,
+            mh = mapHeight,
+            left = box.left,
+            top = box.top,
+            right = box.right,
+            bottom = box.bottom,
+            quantile = 0.65f
+        )
+        val bw = box.width
+        val bh = box.height
+        val torsoTop = box.bottom
+        val torsoBottom = (box.bottom + bh * 1.8f).coerceAtMost(1f)
+        val torsoDepth = if (torsoBottom - torsoTop >= 0.02f) {
+            quantileInRect(
+                map = depthMap,
+                mw = mapWidth,
+                mh = mapHeight,
+                left = (box.left - bw * 0.25f).coerceIn(0f, 1f),
+                top = torsoTop.coerceIn(0f, 1f),
+                right = (box.right + bw * 0.25f).coerceIn(0f, 1f),
+                bottom = torsoBottom.coerceIn(0f, 1f),
+                quantile = 0.65f
+            )
+        } else {
+            faceDepth
+        }
+        return maxOf(faceDepth, minOf(torsoDepth, faceDepth + 0.12f)).coerceIn(0f, 1f)
+    }
+
+    private fun quantileInRect(
+        map: FloatArray,
+        mw: Int,
+        mh: Int,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        quantile: Float
+    ): Float {
+        val x0 = (left * mw).toInt().coerceIn(0, mw - 1)
+        val y0 = (top * mh).toInt().coerceIn(0, mh - 1)
+        val x1 = (right * mw).toInt().coerceIn(x0 + 1, mw)
+        val y1 = (bottom * mh).toInt().coerceIn(y0 + 1, mh)
+        val area = (x1 - x0) * (y1 - y0)
+        if (area <= 0) return 0f
+        val stride = if (area > 256) (area / 256).coerceAtLeast(1) else 1
+        val vals = FloatArray((area + stride - 1) / stride)
+        var count = 0
+        var linear = 0
+        for (y in y0 until y1) {
+            val rowOff = y * mw
+            for (x in x0 until x1) {
+                if (linear % stride == 0 && count < vals.size) {
+                    vals[count++] = map[rowOff + x]
+                }
+                linear++
+            }
+        }
+        if (count == 0) return 0f
+        vals.sort(0, count)
+        val idx = ((count - 1) * quantile).toInt().coerceIn(0, count - 1)
+        return vals[idx]
+    }
+}
+
+/**
+ * 100% offline 3D monocular depth estimator powered by Depth Anything V2 Small INT8
+ * (`depth_anything_v2_vits_int8.onnx`, 26.0 MB, flagship asset) on ONNX Runtime CPU:
+ *  - Selectively runs ONLY on multi-face or small-face crowd photos (`0 ms` overhead on solo
+ *    portraits, selfies, pets, landscapes, and documents!).
+ *  - Fused with U2-Net-P saliency to separate close foreground subjects (even near frame edges or
+ *    in dim bars/restaurants) from physically distant background bystanders & photobombers!
+ */
+internal class DepthSubjectEngine(private val context: Context) {
+
+    data class DepthMap(
+        val values: FloatArray,
+        val width: Int,
+        val height: Int
+    ) {
+        fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
+            DepthSubjectScorer.scoreFaceDepth(values, width, height, box)
+    }
+
+    private val env get() = OrtEnvironment.getEnvironment()
+    private var session: OrtSession? = null
+    private var inputName: String = "pixel_values"
+    private var unavailable = false
+
+    val isAvailable: Boolean
+        get() = !unavailable && (session != null || hasAsset(MODEL_ASSET_NAME))
+
+    private fun hasAsset(assetName: String): Boolean = runCatching {
+        context.assets.open(assetName).close()
+        true
+    }.getOrDefault(false)
+
+    private val modelsDir: File by lazy {
+        File(context.noBackupFilesDir, "models").apply { mkdirs() }
+    }
+
+    private class InputBuffers {
+        val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(SIZE * SIZE)
+        val channels = ByteBuffer.allocateDirect(SIZE * SIZE * 3 * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val dstRect = Rect(0, 0, SIZE, SIZE)
+    }
+
+    private var inputBuffers: InputBuffers? = null
+
+    private fun materializeModelFile(): File? = runCatching {
+        val target = File(modelsDir, MODEL_ASSET_NAME)
+        val expectedSize = runCatching {
+            context.assets.openFd(MODEL_ASSET_NAME).use { it.length }
+        }.getOrDefault(-1L)
+        if (target.isFile && target.length() > 10_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
+            return@runCatching target
+        }
+        val tmp = File(modelsDir, "$MODEL_ASSET_NAME.tmp")
+        context.assets.open(MODEL_ASSET_NAME).use { input ->
+            FileOutputStream(tmp).use { output ->
+                input.copyTo(output, bufferSize = 64 * 1024)
+            }
+        }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        target.takeIf { it.isFile && it.length() > 10_000_000L }
+    }.getOrNull()
+
+    private fun ensureSession(): OrtSession? {
+        session?.let { return it }
+        if (unavailable) return null
+        return try {
+            val file = materializeModelFile() ?: run {
+                unavailable = true
+                return null
+            }
+            OrtSession.SessionOptions().use { opts ->
+                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                val created = env.createSession(file.absolutePath, opts)
+                inputName = created.inputNames.firstOrNull() ?: "pixel_values"
+                session = created
+                created
+            }
+        } catch (e: Exception) {
+            Log.w("DepthSubject", "Depth Anything V2 Small unavailable, falling back to U2-Net-P", e)
+            unavailable = true
+            null
+        }
+    }
+
+    @Synchronized
+    fun computeDepthMap(source: Bitmap): DepthMap? {
+        val detector = ensureSession() ?: return null
+        return try {
+            val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
+            Canvas(work.bitmap).drawBitmap(source, null, work.dstRect, work.paint)
+            work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+
+            val plane = SIZE * SIZE
+            val inv255 = 1f / 255f
+            val buf = work.channels
+            for (i in 0 until plane) {
+                val px = work.pixels[i]
+                val r = ((px shr 16) and 0xFF) * inv255
+                val g = ((px shr 8) and 0xFF) * inv255
+                val b = (px and 0xFF) * inv255
+                buf.put(i, (r - MEAN_R) * INV_STD_R)
+                buf.put(i + plane, (g - MEAN_G) * INV_STD_G)
+                buf.put(i + 2 * plane, (b - MEAN_B) * INV_STD_B)
+            }
+            buf.rewind()
+
+            OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong())).use { tensor ->
+                detector.run(mapOf(inputName to tensor)).use { result ->
+                    val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
+                    val shape = outTensor.info.shape
+                    val outH = if (shape.size >= 3) shape[shape.size - 2].toInt() else SIZE
+                    val outW = if (shape.size >= 2) shape[shape.size - 1].toInt() else SIZE
+                    if (outW <= 0 || outH <= 0) return null
+                    val fb = outTensor.floatBuffer
+                    val expected = outW * outH
+                    if (fb.remaining() < expected) return null
+                    val depth = FloatArray(expected)
+                    fb.get(depth)
+                    if (!DepthSubjectScorer.normalizeDepthMapInPlace(depth)) return null
+                    DepthMap(values = depth, width = outW, height = outH)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("DepthSubject", "Depth Anything V2 inference failed", e)
+            null
+        }
+    }
+
+    @Synchronized
+    fun close() {
+        runCatching { session?.close() }
+        session = null
+        inputBuffers?.bitmap?.recycle()
+        inputBuffers = null
+    }
+
+    companion object {
+        const val MODEL_ASSET_NAME = "depth_anything_v2_vits_int8.onnx"
+        private const val SIZE = DepthSubjectScorer.INPUT_SIZE
+        private const val MEAN_R = 0.485f
+        private const val MEAN_G = 0.456f
+        private const val MEAN_B = 0.406f
+        private const val INV_STD_R = 1f / 0.229f
+        private const val INV_STD_G = 1f / 0.224f
+        private const val INV_STD_B = 1f / 0.225f
+    }
+}

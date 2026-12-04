@@ -176,6 +176,30 @@ Benchmarked every proposed upgrade before shipping and ONLY shipped upgrades tha
   - On 40 mixed-quality LFW identities (269 faces, 30% degraded `32px` + `dark_blur`): reduced split clusters **`52 → 46`**, boosted recall **`90.18% → 94.91%` (`+4.73%`)** and F1 **`94.84% → 97.39%` (`+2.55%`)** at **`100.0%` purity and `0` wrong pairs**, strictly obeying all Cannot-Link constraints.
 - **Active Teaching & UX (`v1.7.0`):** Added **"Not a face · Ignore similar"** in Viewer, **"You Forgot Someone" ±6h Same-Outing Rescue**, safe `"Find more"` (never silently moves risky faces into 1–2 photo clusters; opens Possible Matches sheet instead), **Unified "Teach AI · Quick Review"** card & 1-tap stack on `PeopleScreen`, **1-tap "Optimize People & Pets"** (~3s global graph clustering), and **"Taught 'Not a face' rules"** undo manager in `SettingsScreen`.
 
+## Round 12 (`v1.8.0-ai`): 3D Depth + Saliency Fusion, ArcFace GlintR100, YOLO11m-seg, Pipeline Detection Fixes & Silent Background Cameo Memory (`< 500 MB`)
+
+Every candidate model was benchmarked head-to-head on real datasets before shipping; models that regressed or tied were rejected (`DINOv2-Base-INT8` collapsed from `96.6%` to `74.4%` Rank-1 due to ViT-B quantization; `DINOv2-Small-FP16` tied `DINOv2-Small-INT8` at `96.6%` while 2× larger/slower; `LVFace-T` lagged at `47.0%` vs `63.0%` TAR@0.50 on `24px` cameos and lacked FIQA norm separation):
+
+- **3D Main-Subject Separation (`Depth Anything V2 Small INT8`, 26.0 MB, `DepthSubjectEngine.kt`, `252×252` selective multi-face only):**
+  - On 135 multi-face WIDER photos: foreground co-subjects median depth **`0.765`** (`p10 = 0.544`) vs distant bystanders **`0.285`** (`0/47 = 0.0%` false demotions on foreground co-subjects); rescued **`2/3` (`66.7%`)** edge foreground co-subjects where U2-Net-P dipped `< 0.30`.
+  - On real bar/convention photos: separated foreground bar subject (`Depth = 0.56, U2 = 0.88`) from distant bartender (`Depth = 0.14`, even where `U2 = 0.27 > 0.24`), and convention couple (`Depth = 0.94–0.99`) from all 14 background crowd strangers (`Depth = 0.09–0.37`).
+- **Upgraded Face Identity Backbone (`ArcFace glintr100.onnx`, ResNet-100 Glint360K, 248.6 MB, RGB, 400 LFW pairs + 103 hard-yaw pairs, 2-pass flip TTA):**
+  - **Hard Cross-Pose / Yaw (`posP10`):** **`0.553 → 0.602` (`+0.049`)** (`100.0%` Acc & `100.0%` TAR@0.1%FAR).
+  - **Dark / Blurred Bar Scenes (`TAR@0.50`, `0.0%` FAR):** **`66.5% → 74.0%` (`+7.5%` recall)**.
+  - **Clean & `24px` Background Cameos (`TAR@0.50`, `0.0%` FAR):** **`96.0% → 97.0%`** and **`62.0% → 63.0%`**.
+  - **Free Neural FIQA `||z||` Separation:** random non-face `p90` dropped from `14.25` to **`9.67`** (vs real faces `p05 = 19.2`, bar hair blob `13.90 < 15.2`).
+- **Upgraded Scene & Pet Segmentation (`YOLO11m-seg-int8.tflite`, 22.2 MB, drop-in over `YOLO11s-seg-int8` 10.2 MB):**
+  - **470 COCO Pet Photos (847 masks):** Cats **`85.1% → 90.6%`** (`+5.5%`, meanIoU `0.744 → 0.801`), Dogs **`78.4% → 84.4%`** (`+6.0%`, meanIoU `0.682 → 0.738`), Birds **`46.1% → 49.2%`** (`+3.1%`, crisp `>=0.85` outlines **`54 → 70`**, `+30%`).
+  - **150 COCO Person Photos:** Recall **`89.1% → 92.1%`** (`+3.0%`), **`0` false positives** on storefront posters.
+- **3 Real Pipeline Detection Fixes:**
+  - Foreground candid 3/4–side profile rescue (`allowNeuralProfileGeometry` portrait-width fix + `confirmedFace` & `isConfirmedForegroundSubject` alignment for strong `SCRFD + YOLO + Saliency/Depth` subjects).
+  - Dark-scene (`meanLuma < 60`) shadow-lifted **`SCRFD-10G`** pass in `runShadowLiftFacePass`.
+  - Local video extra keyframes upgraded to **`SCRFD-10G`** in `scanAdditionalVideoFrames`.
+- **Silent Background Sighting Memory + Retroactive Named-Match Discovery (Room `v19`, `MIGRATION_18_19`):**
+  - Readable background passersby match **Named** people immediately (`raw >= 0.50, eff >= 0.52`, `0.0%` FAR on LFW clean/24px/dark_blur, unconditional ambiguity margin).
+  - Unmatched readable background faces are silently stored in `background_face_memory` (capped at 6/photo & 12,000 global, 0 unnamed clutter, strict locked/hidden vault purge) and automatically promoted in `< 5 ms` the moment anyone is given a name or merged into a named person.
+- **Flagship Packaging (`< 500 MB`):** Excludes 4 superseded compact model duplicates (`~31 MB`) in `-Plumina.flagshipModels=true` builds while preserving `< 100 MB` fallback builds untouched.
+
 ## Reproducing the runs
 
 Install NumPy, Pillow, ONNX Runtime and ai-edge-litert in a Python environment. Put the WIDER validation archive and bounding-box split in `build/WIDER_val.zip` and `build/wider_face_split.zip`. Put the COCO 2017 validation images and train/validation instance annotations in `build/coco-val.zip` and `build/coco-instances.zip`. The face-outline script reads the FASSEG source archive from `build/fasseg.zip`. The optional selfie runs use `build/ucf-selfies.tar.gz` and `build/selfiebench.zip`.

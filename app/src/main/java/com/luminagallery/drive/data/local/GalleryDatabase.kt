@@ -15,6 +15,7 @@ import com.luminagallery.drive.data.local.dao.SyncStateDao
 import com.luminagallery.drive.data.local.entity.AlbumCollectionEntity
 import com.luminagallery.drive.data.local.entity.AlbumLayoutEntity
 import com.luminagallery.drive.data.local.entity.AlbumViewPrefEntity
+import com.luminagallery.drive.data.local.entity.BackgroundFaceMemoryEntity
 import com.luminagallery.drive.data.local.entity.CustomAlbumCoverEntity
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.DriveItemEntity
@@ -60,9 +61,10 @@ import com.luminagallery.drive.data.local.entity.SyncStateEntity
         SavedPersonMemoryEntity::class,
         SavedPersonAnchorEntity::class,
         SavedRejectedMergeEntity::class,
-        IgnoredFaceSignatureEntity::class
+        IgnoredFaceSignatureEntity::class,
+        BackgroundFaceMemoryEntity::class
     ],
-    version = 18,
+    version = 19,
     exportSchema = true
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -462,6 +464,38 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `background_face_memory` (
+                        `bgFaceId` TEXT NOT NULL,
+                        `itemId` TEXT NOT NULL,
+                        `embeddingBlob` BLOB NOT NULL,
+                        `bboxLeft` REAL NOT NULL,
+                        `bboxTop` REAL NOT NULL,
+                        `bboxRight` REAL NOT NULL,
+                        `bboxBottom` REAL NOT NULL,
+                        `qualityScore` REAL NOT NULL,
+                        `ageBand` TEXT NOT NULL,
+                        `photoEpochMs` INTEGER NOT NULL,
+                        `detectedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`bgFaceId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_background_face_memory_itemId` ON `background_face_memory` (`itemId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_background_face_memory_photoEpochMs` ON `background_face_memory` (`photoEpochMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_background_face_memory_detectedAtEpochMs` ON `background_face_memory` (`detectedAtEpochMs`)"
+                )
+            }
+        }
+
         fun build(context: Context): GalleryDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -485,7 +519,8 @@ abstract class GalleryDatabase : RoomDatabase() {
                     MIGRATION_14_15,
                     MIGRATION_15_16,
                     MIGRATION_16_17,
-                    MIGRATION_17_18
+                    MIGRATION_17_18,
+                    MIGRATION_18_19
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

@@ -142,6 +142,14 @@ class SemanticSegmentationEngine(private val context: Context) {
     private var cachedMinTeddyScore: Float = 1f
     private var cachedSnapshot: InferenceSnapshot? = null
 
+    val activeModelAssetName: String
+        get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
+
+    private fun hasAsset(assetName: String): Boolean = runCatching {
+        context.assets.open(assetName).close()
+        true
+    }.getOrDefault(false)
+
     private fun ensureInitialized(): Boolean {
         if (interpreter != null) return true
         synchronized(inferenceLock) {
@@ -149,7 +157,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             if (initAttempted) return false
             initAttempted = true
             runCatching {
-                val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
+                val modelBuffer = CANDIDATE_MODEL_ASSETS.firstNotNullOfOrNull { loadModelBuffer(it) }
+                    ?: return@runCatching
                 val opts = Interpreter.Options().apply {
                     setNumThreads(2)
                     setUseXNNPACK(true)
@@ -1338,7 +1347,9 @@ class SemanticSegmentationEngine(private val context: Context) {
                 other.height in (target.height * 0.50f)..(target.height * 2.0f)
             } >= 4
         }
-        private const val MODEL_ASSET_NAME = "yolo11s-seg-int8.tflite"
+        const val FLAGSHIP_MODEL_ASSET_NAME = "yolo11m-seg-int8.tflite"
+        const val MODEL_ASSET_NAME = "yolo11s-seg-int8.tflite"
+        private val CANDIDATE_MODEL_ASSETS = listOf(FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
         private const val DEFAULT_INPUT_SIZE = 640
         private const val COCO_CLASS_COUNT = 80
         private const val MASK_PROTO_CHANNELS = 32

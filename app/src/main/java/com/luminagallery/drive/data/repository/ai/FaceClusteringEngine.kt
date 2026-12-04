@@ -99,8 +99,8 @@ object FaceClusteringEngine {
     const val ARCFACE_AMBIGUITY_MARGIN_INFANT: Float = 0.075f
     const val ARCFACE_SIDE_PROFILE_MIN_RAW_SIM: Float = 0.44f
     const val ARCFACE_SIDE_PROFILE_MIN_EFF_SIM: Float = 0.48f
-    const val ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM: Float = 0.52f
-    const val ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM: Float = 0.54f
+    const val ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM: Float = 0.50f
+    const val ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM: Float = 0.52f
     const val ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD: Float = 0.54f
     const val ARCFACE_AUTO_CONSOLIDATE_SINGLE_THRESHOLD: Float = 0.60f
     const val ARCFACE_AUTO_CONSOLIDATE_CHILD_MULTI_THRESHOLD: Float = 0.64f
@@ -174,7 +174,8 @@ object FaceClusteringEngine {
         val maskForegroundFraction: Float = -1f,
         val relMaxDim: Float = 0f,
         val hasNoForegroundSubject: Boolean = false,
-        val scenePersonCount: Int = 0
+        val scenePersonCount: Int = 0,
+        val aiDepthScore: Float = -1f
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -1484,9 +1485,11 @@ object FaceClusteringEngine {
         var maxForegroundPersonHeight = 0f
         var maxPhotoSaliency = -1f
         var maxMaskFgFraction = -1f
+        var maxPhotoDepth = -1f
         for (f in faces) {
             if (f.aiSubjectSaliency > maxPhotoSaliency) maxPhotoSaliency = f.aiSubjectSaliency
             if (f.maskForegroundFraction > maxMaskFgFraction) maxMaskFgFraction = f.maskForegroundFraction
+            if (f.aiDepthScore > maxPhotoDepth) maxPhotoDepth = f.aiDepthScore
             if (f.box.width >= maxRelWidth * 0.55f) {
                 if (f.sharpnessScore > maxForegroundSharpness) maxForegroundSharpness = f.sharpnessScore
                 if (f.edgeAcuityScore > maxForegroundEdgeAcuity) maxForegroundEdgeAcuity = f.edgeAcuityScore
@@ -1503,19 +1506,38 @@ object FaceClusteringEngine {
                 f.box.centerY < 0.08f || f.box.centerY > 0.92f
             val nearMotionEdge = f.box.centerX < 0.15f || f.box.centerX > 0.85f ||
                 f.box.left < 0.025f || f.box.right > 0.975f
-            val aiConfirmedForegroundSubject = f.aiSubjectSaliency >= 0.68f
+            val edgeTurnedSilhouette = (f.box.centerY > 0.74f ||
+                (nearMotionEdge && (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency < 0.55f))) &&
+                f.absEulerY >= 42f &&
+                relW < 0.075f
+            // 3D Depth + U2-Net-P Foreground Protection: Depth Anything V2 rescues genuine foreground
+            // co-subjects standing in the closest 3D plane even when U2-Net-P dips near frame edges,
+            // while never rescuing bottom/edge turned-away silhouettes walking past the camera!
+            val depthConfirmedForeground = f.aiDepthScore >= 0.62f &&
+                (maxPhotoDepth <= 0f || (maxPhotoDepth - f.aiDepthScore) <= 0.16f) &&
+                (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.25f || relW >= maxRelWidth * 0.60f) &&
+                !edgeTurnedSilhouette
+            val aiConfirmedForegroundSubject = f.aiSubjectSaliency >= 0.68f ||
+                (depthConfirmedForeground && relW >= 0.055f)
 
-            // 0A. AI Foreground Subject Saliency (U2-Net-P): cleanly separates background convention/street
-            //     crowds (saliency ~0.00..0.24) from the photo's real posed foreground subjects (~0.85..1.00),
-            //     even when a background bystander happens to be in crisp focus! Still attaches cleanly
-            //     in Phase B2 if they strongly match an already-known person in the user's gallery.
-            val aiBackgroundCrowd = maxPhotoSaliency >= 0.58f &&
+            // 0A. AI Foreground Subject Saliency (U2-Net-P) + 3D Depth Separation (Depth Anything V2):
+            //     cleanly separates distant background crowd/bar/restaurant bystanders from the photo's
+            //     true foreground subjects, even when a distant bystander sits in crisp focus or bright light!
+            //     Matched named friends STILL attach immediately; unmatched readable background faces are
+            //     silently remembered in `background_face_memory` until they get a name!
+            val aiBackgroundCrowd = !depthConfirmedForeground && maxPhotoSaliency >= 0.58f &&
                 f.aiSubjectSaliency in 0f..0.24f && (
                     (relW < 0.095f && relW < maxRelWidth * 0.78f) ||
                         (f.aiSubjectSaliency <= 0.12f && relW < 0.085f &&
                             (f.matchedPersonHeight <= 0f || maxForegroundPersonHeight <= 0f ||
                                 f.matchedPersonHeight < maxForegroundPersonHeight * 0.82f || nearMotionEdge))
                     )
+            val aiDepthBackgroundBystander = !aiConfirmedForegroundSubject &&
+                maxPhotoDepth >= 0.50f &&
+                f.aiDepthScore in 0f..0.44f &&
+                (maxPhotoDepth - f.aiDepthScore) >= 0.28f &&
+                relW < maxRelWidth * 0.72f &&
+                relW < 0.095f
 
             // 0B. Non-face foreground subject (e.g. back-of-head portrait, pet, object, wide hall):
             //     U2-Net-P detected a clear foreground subject ELSEWHERE in the photo while this face
@@ -1550,13 +1572,6 @@ object FaceClusteringEngine {
             //     subject (`rawMax < 0.28`): never spawn random Unnamed clusters for non-close-up
             //     crowd faces (known friends who are readable still link in Phase B2!).
             val pureCrowdZeroSubject = f.hasNoForegroundSubject && relW < 0.095f
-
-            // 0F. Bottom/edge turned-away silhouette walking past the lens (e.g. dark side head at
-            //     bottom-left of a wide convention shot), while protecting salient edge friends in groups!
-            val edgeTurnedSilhouette = (f.box.centerY > 0.74f ||
-                (nearMotionEdge && (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency < 0.55f))) &&
-                f.absEulerY >= 42f &&
-                relW < 0.075f
 
             // 1. Dwarfed background bystander behind foreground subjects (strictly `< 0.064f` so
             //    mid-ground group members like a 6.5% dinner-table guest stay PRIMARY_SUBJECT!)
@@ -1625,6 +1640,7 @@ object FaceClusteringEngine {
             // already passed the native resolution/blur gate before it reaches this stage.
             val smallChildInGroup = faces.size > 1 && f.ageBand.isYouth
             val aiOrCrowdPasserby = aiBackgroundCrowd ||
+                aiDepthBackgroundBystander ||
                 aiBackgroundWithNonFaceSubject ||
                 microscopicCrowdSpeck ||
                 smallLowSaliencyCrowd ||
@@ -4177,7 +4193,10 @@ object FaceClusteringEngine {
         for (candidate in candidates) {
             if (candidate.personId in forbiddenPersonIds) continue
             if (isSideProfileOnly && candidate.sampleCount < 2) continue
-            if (isBackgroundPasserby && !candidate.isNamed && candidate.sampleCount < 4) continue
+            // Background passersby only attach immediately to Named people (never cluttering unnamed
+            // stranger clusters); unmatched readable background faces are silently remembered in
+            // `background_face_memory` and promoted automatically the instant that person gets a name!
+            if (isBackgroundPasserby && !candidate.isNamed) continue
             val eval = evaluateFaceAgainstCandidate(
                 embedding = embedding,
                 faceAgeBand = faceAgeBand,
@@ -5699,5 +5718,115 @@ object FaceClusteringEngine {
         }
 
         return (sizeScore + frontalScore + eyeScore + smileBonus + sharpnessBonus - verificationPenalty).coerceIn(0f, 1f)
+    }
+
+    /** Lightweight remembered background face sighting evaluated when a user names a person. */
+    data class BackgroundMemorySighting(
+        val bgFaceId: String,
+        val itemId: String,
+        val embedding: FloatArray,
+        val bboxLeft: Float,
+        val bboxTop: Float,
+        val bboxRight: Float,
+        val bboxBottom: Float,
+        val qualityScore: Float,
+        val ageBand: FaceAgeBand = FaceAgeBand.STANDARD,
+        val photoEpochMs: Long = 0L
+    )
+
+    data class BackgroundMemoryPromotion(
+        val sighting: BackgroundMemorySighting,
+        val rawVisualSimilarity: Float,
+        val effectiveSimilarity: Float
+    )
+
+    /**
+     * Retroactively scans silent [sightings] from `background_face_memory` for a newly Named person
+     * [anchor] (`anchor.isNamed` MUST be true). Enforces strict ArcFace background thresholds
+     * (`raw >= 0.50`, `eff >= 0.52`), hard-negative repulsion, photo exclusion guards, and full
+     * ambiguity margin against ALL rival clusters in [allClusters] so siblings/look-alikes are
+     * never falsely promoted into background cameos. Deduplicates to at most one cameo per photo.
+     */
+    fun findBackgroundMemoryMatchesForNamedPerson(
+        anchor: ClusterCandidate,
+        allClusters: List<ClusterCandidate>,
+        sightings: List<BackgroundMemorySighting>,
+        excludedPhotoIdsForAnchor: Set<String> = emptySet(),
+        alreadyPresentPhotoIdsForAnchor: Set<String> = emptySet(),
+        maxPromotions: Int = 200
+    ): List<BackgroundMemoryPromotion> {
+        if (!anchor.isNamed || anchor.entityKind != PersonClusterEntity.KIND_HUMAN) return emptyList()
+        if (sightings.isEmpty() || anchor.centroid.isEmpty()) return emptyList()
+
+        val humanClusters = allClusters.filter { it.entityKind == PersonClusterEntity.KIND_HUMAN }
+        val calibrations = computeClusterCalibrations(humanClusters)
+        val anchorCal = calibrations[anchor.personId]
+        val rivals = humanClusters.filter { it.personId != anchor.personId }
+        val bestByPhotoId = HashMap<String, BackgroundMemoryPromotion>()
+
+        for (sighting in sightings) {
+            if (sighting.embedding.size != anchor.centroid.size) continue
+            if (sighting.itemId in excludedPhotoIdsForAnchor) continue
+            if (sighting.itemId in alreadyPresentPhotoIdsForAnchor) continue
+            val arcFace = isArcFace512(sighting.embedding.size)
+            val minRaw = if (arcFace) ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM else BACKGROUND_PASSERBY_MIN_RAW_SIM
+            val minEff = if (arcFace) ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM else BACKGROUND_PASSERBY_MIN_EFF_SIM
+
+            val ctx = PhotoMatchContext(photoEpochMs = sighting.photoEpochMs)
+            val eval = evaluateFaceAgainstCandidate(
+                embedding = sighting.embedding,
+                faceAgeBand = sighting.ageBand,
+                faceQuality = sighting.qualityScore,
+                context = ctx,
+                candidate = anchor,
+                calibration = anchorCal
+            )
+            if (!eval.eligible || eval.wasNegativeVeto) continue
+            if (eval.rawSim < minRaw || eval.effectiveSim < minEff) continue
+
+            // Check ambiguity against EVERY rival human cluster (named or unnamed) so we never
+            // falsely assign a look-alike or family member from a crowd background!
+            var runnerUpEff = -1f
+            var runnerUpRaw = -1f
+            for (rival in rivals) {
+                if (rival.centroid.size != sighting.embedding.size) continue
+                val rEval = evaluateFaceAgainstCandidate(
+                    embedding = sighting.embedding,
+                    faceAgeBand = sighting.ageBand,
+                    faceQuality = sighting.qualityScore,
+                    context = ctx,
+                    candidate = rival,
+                    calibration = calibrations[rival.personId]
+                )
+                if (!rEval.wasNegativeVeto) {
+                    if (rEval.effectiveSim > runnerUpEff) runnerUpEff = rEval.effectiveSim
+                    if (rEval.strongestCompatibleRaw > runnerUpRaw) runnerUpRaw = rEval.strongestCompatibleRaw
+                }
+            }
+            if (runnerUpEff > 0f) {
+                val (minMargin, _) = ambiguityRuleFor(sighting.ageBand, eval.matchedBand, sighting.embedding.size)
+                val effectiveMinMargin = minMargin + (anchorCal?.extraAmbiguityMargin ?: 0f)
+                val infantMatch = sighting.ageBand == FaceAgeBand.INFANT_OR_TODDLER ||
+                    eval.matchedBand == FaceAgeBand.INFANT_OR_TODDLER
+                val infantMinMargin = if (arcFace) ARCFACE_AMBIGUITY_MARGIN_INFANT else AMBIGUITY_MARGIN_INFANT
+                if (infantMatch && eval.rawSim - runnerUpRaw < infantMinMargin) continue
+                // Never bypass ambiguity margin on silent background cameos: if a rival cluster
+                // (e.g. twin or sibling) is nearly as close, skip promoting the background sighting!
+                if ((eval.effectiveSim - runnerUpEff) < effectiveMinMargin) continue
+            }
+
+            val promo = BackgroundMemoryPromotion(
+                sighting = sighting,
+                rawVisualSimilarity = eval.rawSim.coerceIn(0f, 1f),
+                effectiveSimilarity = eval.effectiveSim.coerceIn(0f, 1f)
+            )
+            val existing = bestByPhotoId[sighting.itemId]
+            if (existing == null || promo.effectiveSimilarity > existing.effectiveSimilarity) {
+                bestByPhotoId[sighting.itemId] = promo
+            }
+        }
+        return bestByPhotoId.values
+            .sortedByDescending { it.effectiveSimilarity }
+            .take(maxPromotions)
     }
 }

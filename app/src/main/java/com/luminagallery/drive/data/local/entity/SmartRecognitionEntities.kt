@@ -363,3 +363,63 @@ data class IgnoredFaceSignatureEntity(
         return result
     }
 }
+
+/**
+ * Silent on-device sighting memory for readable, sharp background faces (`BACKGROUND_PASSERBY`)
+ * that did not match any Named person during scan. Never spawns unnamed clusters or clutters the
+ * Viewer; the instant the user gives a person a name, matching background sightings are promoted
+ * automatically into `detected_faces` so named friends & family show up in background cameos too!
+ */
+@Entity(
+    tableName = "background_face_memory",
+    indices = [
+        Index(value = ["itemId"]),
+        Index(value = ["photoEpochMs"]),
+        Index(value = ["detectedAtEpochMs"])
+    ]
+)
+data class BackgroundFaceMemoryEntity(
+    @PrimaryKey
+    val bgFaceId: String,
+    val itemId: String,
+    val embeddingBlob: ByteArray,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float,
+    val qualityScore: Float,
+    val ageBand: String = PersonClusterEntity.AGE_STANDARD,
+    val photoEpochMs: Long = 0L,
+    val detectedAtEpochMs: Long
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BackgroundFaceMemoryEntity) return false
+        return bgFaceId == other.bgFaceId &&
+            itemId == other.itemId &&
+            embeddingBlob.contentEquals(other.embeddingBlob) &&
+            bboxLeft == other.bboxLeft &&
+            bboxTop == other.bboxTop &&
+            bboxRight == other.bboxRight &&
+            bboxBottom == other.bboxBottom &&
+            qualityScore == other.qualityScore &&
+            ageBand == other.ageBand &&
+            photoEpochMs == other.photoEpochMs &&
+            detectedAtEpochMs == other.detectedAtEpochMs
+    }
+
+    override fun hashCode(): Int {
+        var result = bgFaceId.hashCode()
+        result = 31 * result + itemId.hashCode()
+        result = 31 * result + embeddingBlob.contentHashCode()
+        result = 31 * result + bboxLeft.hashCode()
+        result = 31 * result + bboxTop.hashCode()
+        result = 31 * result + bboxRight.hashCode()
+        result = 31 * result + bboxBottom.hashCode()
+        result = 31 * result + qualityScore.hashCode()
+        result = 31 * result + ageBand.hashCode()
+        result = 31 * result + photoEpochMs.hashCode()
+        result = 31 * result + detectedAtEpochMs.hashCode()
+        return result
+    }
+}

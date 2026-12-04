@@ -18,6 +18,7 @@ import com.luminagallery.drive.data.local.entity.SavedPersonMemoryEntity
 import com.luminagallery.drive.data.repository.ai.AnimalTaxonomy
 import com.luminagallery.drive.data.repository.ai.BlazeFaceFullRangeDecoder
 import com.luminagallery.drive.data.repository.ai.ChildPhotoBurst
+import com.luminagallery.drive.data.repository.ai.DepthSubjectScorer
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.ImageNetObjectEngine
@@ -6146,5 +6147,145 @@ class SmartRecognitionTest {
             )
         )
         assertTrue("Two clusters sharing a photo must NEVER be merged", samePhotoGroups.isEmpty())
+    }
+
+    @Test
+    fun v18_depthFusionAndSilentBackgroundMemory_areAccurateAndWaterproof() {
+        // 1. DepthSubjectScorer percentile normalization & anti-shoulder-bleed face scoring
+        val flat = FloatArray(100) { 3.5f }
+        assertFalse(DepthSubjectScorer.normalizeDepthMapInPlace(flat))
+
+        val depthGrid = FloatArray(100 * 100) { 10f }
+        // Foreground subject body occupies lower-middle right (depth ~ 80), single outlier spike = 9999
+        depthGrid[0] = 9999f
+        for (y in 30 until 90) {
+            for (x in 35 until 65) {
+                depthGrid[y * 100 + x] = 80f
+            }
+        }
+        // Distant background head peeking just above shoulder at (48..55, 20..30) stays at depth = 10
+        assertTrue(DepthSubjectScorer.normalizeDepthMapInPlace(depthGrid))
+        val fgScore = DepthSubjectScorer.scoreFaceDepth(
+            depthGrid, 100, 100,
+            PersonMemoryEngine.FaceBox(0.38f, 0.32f, 0.50f, 0.44f)
+        )
+        val peekingBgScore = DepthSubjectScorer.scoreFaceDepth(
+            depthGrid, 100, 100,
+            PersonMemoryEngine.FaceBox(0.48f, 0.20f, 0.55f, 0.29f)
+        )
+        assertTrue("Foreground subject must score high 3D depth, got $fgScore", fgScore >= 0.85f)
+        assertTrue("Peeking background head above foreground shoulder must stay clamped low (<=0.15), got $peekingBgScore", peekingBgScore <= 0.15f)
+
+        // 2. 3D Depth + U2-Net-P Saliency Fusion in classifyFaceSalience:
+        //    - Bar Photo: foreground man (U2=0.88, Depth=0.56) stays PRIMARY; distant bartender
+        //      who fooled U2-Net-P (U2=0.27 > 0.24) is caught by 3D depth (0.14) -> BACKGROUND_PASSERBY!
+        //    - Foreground co-subject near frame edge where U2-Net-P dipped (U2=0.20, Depth=0.72)
+        //      is RESCUED as PRIMARY_SUBJECT by 3D depth!
+        //    - Bottom-left walking silhouette (U2=0.00, Depth=0.99, centerY=0.82, yaw=65) STILL dropped!
+        val barSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0,
+                    box = PersonMemoryEngine.FaceBox(0.39f, 0.31f, 0.50f, 0.42f),
+                    sharpnessScore = 15f, edgeAcuityScore = 27f, absEulerY = 65f,
+                    aiSubjectSaliency = 0.88f, aiDepthScore = 0.56f, relMaxDim = 0.085f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1,
+                    box = PersonMemoryEngine.FaceBox(0.49f, 0.49f, 0.535f, 0.535f),
+                    sharpnessScore = 19f, edgeAcuityScore = 38f, absEulerY = 25f,
+                    aiSubjectSaliency = 0.27f, aiDepthScore = 0.14f, relMaxDim = 0.044f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, barSalience[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, barSalience[1])
+
+        val edgeFriendSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0,
+                    box = PersonMemoryEngine.FaceBox(0.42f, 0.35f, 0.52f, 0.48f),
+                    sharpnessScore = 22f, edgeAcuityScore = 36f,
+                    aiSubjectSaliency = 0.96f, aiDepthScore = 0.78f, relMaxDim = 0.10f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1,
+                    box = PersonMemoryEngine.FaceBox(0.10f, 0.36f, 0.188f, 0.48f),
+                    sharpnessScore = 20f, edgeAcuityScore = 34f,
+                    aiSubjectSaliency = 0.20f, aiDepthScore = 0.72f, relMaxDim = 0.088f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 2,
+                    box = PersonMemoryEngine.FaceBox(0.21f, 0.78f, 0.258f, 0.87f),
+                    sharpnessScore = 18f, edgeAcuityScore = 30f, absEulerY = 65f,
+                    aiSubjectSaliency = 0.00f, aiDepthScore = 0.99f, relMaxDim = 0.048f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, edgeFriendSalience[0])
+        assertEquals("Edge co-subject in front 3D depth plane must be rescued by Depth Anything V2", FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, edgeFriendSalience[1])
+        assertEquals("Bottom-edge turned-away walking silhouette must stay BACKGROUND_PASSERBY", FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, edgeFriendSalience[2])
+
+        // 3. Named-only live background matching + Silent Background Sighting Memory retroactive promotion!
+        val rng = java.util.Random(1800L)
+        fun unitVec(): FloatArray {
+            val v = FloatArray(512) { rng.nextGaussian().toFloat() }
+            return FaceClusteringEngine.l2Normalize(v)
+        }
+        fun mix(a: FloatArray, b: FloatArray, cosTarget: Float): FloatArray {
+            // Make b orthogonal to a first so dot(a, out) == cosTarget accurately!
+            val dot = FaceClusteringEngine.cosineSimilarity(a, b)
+            val orth = FloatArray(512) { b[it] - dot * a[it] }
+            val orthNorm = FaceClusteringEngine.l2Normalize(orth)
+            val sinTarget = kotlin.math.sqrt((1f - cosTarget * cosTarget).coerceAtLeast(0f))
+            return FaceClusteringEngine.l2Normalize(FloatArray(512) { a[it] * cosTarget + orthNorm[it] * sinTarget })
+        }
+
+        val alexBase = unitVec()
+        val rivalBase = unitVec()
+        val alexUnnamed = FaceClusteringEngine.ClusterCandidate("p_alex", alexBase, sampleCount = 8, isNamed = false, photoIds = setOf("p_existing"))
+        val alexNamed = alexUnnamed.copy(isNamed = true)
+        val rivalNamed = FaceClusteringEngine.ClusterCandidate("p_rival", rivalBase, sampleCount = 5, isNamed = true, photoIds = setOf("p_r1"))
+
+        val strongCameo = mix(alexBase, unitVec(), 0.58f)
+        val weakCameo = mix(alexBase, unitVec(), 0.45f)
+        // Live scan: background passerby NEVER attaches to unnamed cluster (even with 8 photos!),
+        // but IMMEDIATELY attaches once that person is Named!
+        assertNull(
+            "Unnamed cluster must not absorb background passersby during scan",
+            FaceClusteringEngine.findBestMatchingCluster(strongCameo, listOf(alexUnnamed), isBackgroundPasserby = true)
+        )
+        assertEquals(
+            "Named person MUST match clear background cameo immediately",
+            "p_alex",
+            FaceClusteringEngine.findBestMatchingCluster(strongCameo, listOf(alexNamed), isBackgroundPasserby = true)?.personId
+        )
+
+        // Retroactive promotion from silent background_face_memory when user names Alex:
+        val twinLikeVec = FaceClusteringEngine.l2Normalize(FloatArray(512) { alexBase[it] * 0.56f + rivalBase[it] * 0.55f })
+        val sightings = listOf(
+            FaceClusteringEngine.BackgroundMemorySighting("bg_hit1", "photo_cameo_1", strongCameo, 0.1f, 0.2f, 0.15f, 0.26f, 0.65f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_hit1_dup", "photo_cameo_1", mix(alexBase, unitVec(), 0.53f), 0.7f, 0.2f, 0.75f, 0.26f, 0.55f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_weak", "photo_weak", weakCameo, 0.2f, 0.2f, 0.25f, 0.26f, 0.60f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_excluded", "photo_excluded", strongCameo, 0.2f, 0.2f, 0.25f, 0.26f, 0.70f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_present", "p_existing", strongCameo, 0.2f, 0.2f, 0.25f, 0.26f, 0.70f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_ambig", "photo_ambig", twinLikeVec, 0.2f, 0.2f, 0.25f, 0.26f, 0.70f)
+        )
+        // Refuses unnamed anchor!
+        assertTrue(
+            FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(alexUnnamed, listOf(alexUnnamed, rivalNamed), sightings).isEmpty()
+        )
+        // Promotes ONLY the single strongest unambiguous cameo (`bg_hit1`), skipping dup/weak/excluded/already-present/ambiguous!
+        val promoted = FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(
+            anchor = alexNamed,
+            allClusters = listOf(alexNamed, rivalNamed),
+            sightings = sightings,
+            excludedPhotoIdsForAnchor = setOf("photo_excluded"),
+            alreadyPresentPhotoIdsForAnchor = setOf("p_existing")
+        )
+        assertEquals("Expected exactly 1 clean promoted cameo, got $promoted", 1, promoted.size)
+        assertEquals("bg_hit1", promoted[0].sighting.bgFaceId)
+        assertEquals("photo_cameo_1", promoted[0].sighting.itemId)
     }
 }

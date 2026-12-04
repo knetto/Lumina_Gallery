@@ -22,8 +22,8 @@ android {
         applicationId = "com.luminagallery.drive"
         minSdk = 26
         targetSdk = 37
-        versionCode = 7
-        versionName = "1.7.0"
+        versionCode = 8
+        versionName = "1.8.0"
 
         val baseCommitEpochMs = providers.exec {
             commandLine("git", "log", "-1", "--format=%ct")
@@ -110,13 +110,19 @@ android {
         buildConfig = true
     }
 
-    androidResources {
-        noCompress += "tflite"
-    }
-
     val includeFlagshipModels = providers.gradleProperty("lumina.flagshipModels")
         .map { it.equals("true", ignoreCase = true) }
         .getOrElse(false)
+
+    androidResources {
+        noCompress += "tflite"
+        if (includeFlagshipModels) {
+            // Exclude superseded compact duplicates in Flagship APKs (~31 MB saved) so total APK stays well under 500 MB
+            ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!" +
+                "w600k_mbf.onnx:!face_detection_scrfd_2.5g.onnx:!pet_embedder_mobilenet_v3_small.tflite:!yolo11s-seg-int8.tflite"
+        }
+    }
+
     if (includeFlagshipModels) {
         sourceSets.getByName("main").assets.directories.add("src/main/flagship_assets")
     }

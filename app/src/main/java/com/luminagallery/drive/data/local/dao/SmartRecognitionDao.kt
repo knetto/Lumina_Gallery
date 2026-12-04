@@ -3,6 +3,7 @@ package com.luminagallery.drive.data.local.dao
 import androidx.room.Dao
 import androidx.room.Query
 import androidx.room.Upsert
+import com.luminagallery.drive.data.local.entity.BackgroundFaceMemoryEntity
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
@@ -335,4 +336,26 @@ interface SmartRecognitionDao {
 
     @Query("DELETE FROM ignored_face_signatures")
     suspend fun clearAllIgnoredSignatures()
+
+    // Silent Background Face Sighting Memory (retroactive named-person cameo discovery)
+    @Query("SELECT * FROM background_face_memory ORDER BY qualityScore DESC")
+    suspend fun getAllBackgroundFaceMemories(): List<BackgroundFaceMemoryEntity>
+
+    @Query("SELECT COUNT(*) FROM background_face_memory")
+    suspend fun countBackgroundFaceMemories(): Int
+
+    @Upsert
+    suspend fun upsertBackgroundFaceMemories(entries: List<BackgroundFaceMemoryEntity>)
+
+    @Query("DELETE FROM background_face_memory WHERE bgFaceId IN (:bgFaceIds)")
+    suspend fun deleteBackgroundFaceMemoriesByIds(bgFaceIds: List<String>)
+
+    @Query("DELETE FROM background_face_memory WHERE itemId IN (:itemIds)")
+    suspend fun deleteBackgroundFaceMemoriesForPhotos(itemIds: List<String>)
+
+    @Query("DELETE FROM background_face_memory WHERE bgFaceId IN (SELECT bgFaceId FROM background_face_memory ORDER BY detectedAtEpochMs ASC LIMIT :trimCount)")
+    suspend fun trimOldestBackgroundFaceMemories(trimCount: Int)
+
+    @Query("DELETE FROM background_face_memory")
+    suspend fun clearAllBackgroundFaceMemories()
 }

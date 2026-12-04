@@ -51,7 +51,11 @@ class FaceEmbeddingEngine(private val context: Context) {
         get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
 
     val isFlagshipR50Active: Boolean
-        get() = activeModelAssetName == FLAGSHIP_MODEL_ASSET_NAME
+        get() = activeModelAssetName == FLAGSHIP_R100_MODEL_ASSET_NAME ||
+            activeModelAssetName == FLAGSHIP_MODEL_ASSET_NAME
+
+    val isFlagshipR100Active: Boolean
+        get() = activeModelAssetName == FLAGSHIP_R100_MODEL_ASSET_NAME
 
     data class EmbeddingWithNorm(
         val embedding: FloatArray,
@@ -712,9 +716,14 @@ class FaceEmbeddingEngine(private val context: Context) {
     )
 
     companion object {
+        internal const val FLAGSHIP_R100_MODEL_ASSET_NAME = "glintr100.onnx"
         internal const val FLAGSHIP_MODEL_ASSET_NAME = "w600k_r50.onnx"
         internal const val MODEL_ASSET_NAME = "w600k_mbf.onnx"
-        private val CANDIDATE_MODEL_ASSETS = listOf(FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
+        private val CANDIDATE_MODEL_ASSETS = listOf(
+            FLAGSHIP_R100_MODEL_ASSET_NAME,
+            FLAGSHIP_MODEL_ASSET_NAME,
+            MODEL_ASSET_NAME
+        )
         private const val DEFAULT_INPUT_SIZE = 112
         const val DEFAULT_EMBEDDING_DIM = 512
         const val AVATAR_PADDING_FACTOR = 1.62f
