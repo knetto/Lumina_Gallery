@@ -523,7 +523,7 @@ fun ViewerScreen(
     LaunchedEffect(currentItem.id) {
         if (currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
         delay(380L)
-        if (appContainer.smartRecognitionManager.getCachedSmartIndexMap()[currentItem.id] != null) {
+        if (appContainer.smartRecognitionManager.isPhotoIndexed(currentItem.id)) {
             appContainer.smartRecognitionManager.prewarmFaceContoursForPhoto(currentItem)
         }
     }
@@ -574,7 +574,7 @@ fun ViewerScreen(
 
     LaunchedEffect(showFaceOverlay, currentItem.id) {
         if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
-        val alreadyIndexed = appContainer.smartRecognitionManager.getCachedSmartIndexMap()[currentItem.id] != null
+        val alreadyIndexed = appContainer.smartRecognitionManager.isPhotoIndexed(currentItem.id)
         if (!alreadyIndexed) {
             isRescanningOverlayPhoto = true
             try {

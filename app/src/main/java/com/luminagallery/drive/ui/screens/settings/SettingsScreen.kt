@@ -529,6 +529,27 @@ fun SettingsScreen(
                         )
                     }
 
+                    uiState.lastCrashReport?.let { crashText ->
+                        OneUiDivider()
+                        OneUiActionRow(
+                            title = "Last crash report",
+                            subtitle = "Tap to copy diagnostic stack trace to clipboard",
+                            subtitleAccent = true,
+                            trailingContent = {
+                                TextButton(onClick = viewModel::clearLastCrashReport) {
+                                    Text("Clear", fontWeight = FontWeight.SemiBold)
+                                }
+                            },
+                            onClick = {
+                                val clipboard = context.getSystemService(
+                                    Context.CLIPBOARD_SERVICE
+                                ) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Lumina Crash Report", crashText))
+                                viewModel.showMessage("Copied crash report to clipboard")
+                            }
+                        )
+                    }
+
                     OneUiDivider()
 
                     if (smartProg.isIndexing) {

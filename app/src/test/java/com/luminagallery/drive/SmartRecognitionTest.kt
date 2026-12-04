@@ -6288,4 +6288,93 @@ class SmartRecognitionTest {
         assertEquals("bg_hit1", promoted[0].sighting.bgFaceId)
         assertEquals("photo_cameo_1", promoted[0].sighting.itemId)
     }
+
+    @Test
+    fun v181_largeLibraryOomGuards_linearOutlierDetectorAndCrashReportFormatting() {
+        val rng = java.util.Random(1810L)
+        fun unitVec(): FloatArray = FaceClusteringEngine.l2Normalize(FloatArray(512) { rng.nextGaussian().toFloat() })
+        fun mix(a: FloatArray, b: FloatArray, cosTarget: Float): FloatArray {
+            val dot = FaceClusteringEngine.cosineSimilarity(a, b)
+            val orth = FaceClusteringEngine.l2Normalize(FloatArray(512) { b[it] - dot * a[it] })
+            val sinTarget = kotlin.math.sqrt((1f - cosTarget * cosTarget).coerceAtLeast(0f))
+            return FaceClusteringEngine.l2Normalize(FloatArray(512) { a[it] * cosTarget + orth[it] * sinTarget })
+        }
+
+        // 1. Bounded Global Graph Consolidation: 700 clusters (above 550 cap) must NEVER OOM,
+        //    must stay fast, and MUST still merge the split Named + Recurring clusters!
+        val mainBase = unitVec()
+        val splitA = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_named_a",
+            centroid = mainBase,
+            sampleCount = 45,
+            isNamed = true,
+            photoIds = setOf("img_a1", "img_a2"),
+            exemplarEmbeddings = listOf(mainBase, mix(mainBase, unitVec(), 0.84f))
+        )
+        val splitBVec = mix(mainBase, unitVec(), 0.72f)
+        val splitB = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_split_b",
+            centroid = splitBVec,
+            sampleCount = 12,
+            isNamed = false,
+            photoIds = setOf("img_b1", "img_b2"),
+            exemplarEmbeddings = listOf(splitBVec, mix(mainBase, unitVec(), 0.70f))
+        )
+        val bigPool = ArrayList<FaceClusteringEngine.ClusterCandidate>(702)
+        bigPool.add(splitA)
+        bigPool.add(splitB)
+        for (i in 0 until 700) {
+            val v = unitVec()
+            bigPool.add(
+                FaceClusteringEngine.ClusterCandidate(
+                    personId = "p_rand_$i",
+                    centroid = v,
+                    sampleCount = 1,
+                    isNamed = false,
+                    photoIds = setOf("img_r_$i"),
+                    exemplarEmbeddings = listOf(v)
+                )
+            )
+        }
+        val groups = FaceClusteringEngine.findGlobalGraphConsolidationGroups(bigPool)
+        assertTrue(
+            "Priority-bounded global consolidation must still unify split named cluster in 700-cluster pool: $groups",
+            groups.any { it.targetPersonId == "p_named_a" && "p_split_b" in it.sourcePersonIds }
+        )
+
+        // 2. Exact O(N) linear outlier detection on a 300-face cluster: ejects ONLY the lone stranger
+        //    while keeping all 300 core faces AND protecting 2 corroborating cosplay/style peers!
+        val coreBase = unitVec()
+        val cosplayBase = unitVec()
+        val strangerVec = unitVec()
+        val faces = ArrayList<Pair<String, FloatArray>>(305)
+        for (i in 0 until 300) {
+            faces.add("core_$i" to mix(coreBase, unitVec(), 0.72f))
+        }
+        faces.add("cosplay_1" to cosplayBase)
+        faces.add("cosplay_2" to mix(cosplayBase, unitVec(), 0.80f))
+        faces.add("stranger_only" to strangerVec)
+
+        val outliers = FaceClusteringEngine.findOutlierFaceIds(faces)
+        assertEquals(listOf("stranger_only"), outliers)
+
+        // 3. Persistent CrashLogRecorder formats clean bounded diagnostic reports!
+        val hugeMsg = "X".repeat(20_000)
+        val report = com.luminagallery.drive.data.local.CrashLogRecorder.formatCrashReport(
+            versionName = "1.8.1",
+            versionCode = 9,
+            androidApi = 35,
+            deviceLabel = "Xiaomi 14",
+            threadName = "DefaultDispatcher-worker-1",
+            usedHeapMb = 240L,
+            maxHeapMb = 512L,
+            timestampEpochMs = 1_700_000_000_000L,
+            throwable = IllegalStateException(hugeMsg)
+        )
+        assertTrue(report.contains("Version: 1.8.1 (code 9)"))
+        assertTrue(report.contains("Xiaomi 14 · Android API 35"))
+        assertTrue(report.contains("Heap: 240 MB / 512 MB"))
+        assertTrue("Report must stay strictly bounded <= 12,000 chars, got ${report.length}", report.length <= 12_000)
+        assertTrue(report.endsWith("...[truncated]"))
+    }
 }

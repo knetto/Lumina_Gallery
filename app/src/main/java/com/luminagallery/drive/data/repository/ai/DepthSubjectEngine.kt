@@ -220,12 +220,20 @@ internal class DepthSubjectEngine(private val context: Context) {
                 return null
             }
             OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                OnnxRuntimeSupport.configureSessionOptions(
+                    opts,
+                    intraOpThreads = 2,
+                    isQuantizedInt8 = true,
+                    minimizeMemory = true
+                )
                 val created = env.createSession(file.absolutePath, opts)
                 inputName = created.inputNames.firstOrNull() ?: "pixel_values"
                 session = created
                 created
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w("DepthSubject", "Depth Anything V2 Small OOM — falling back to U2-Net-P", oom)
+            null
         } catch (e: Exception) {
             Log.w("DepthSubject", "Depth Anything V2 Small unavailable, falling back to U2-Net-P", e)
             unavailable = true
@@ -271,6 +279,9 @@ internal class DepthSubjectEngine(private val context: Context) {
                     DepthMap(values = depth, width = outW, height = outH)
                 }
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w("DepthSubject", "Depth Anything V2 OOM — skipping depth pass", oom)
+            null
         } catch (e: Exception) {
             Log.w("DepthSubject", "Depth Anything V2 inference failed", e)
             null
@@ -281,6 +292,7 @@ internal class DepthSubjectEngine(private val context: Context) {
     fun close() {
         runCatching { session?.close() }
         session = null
+        unavailable = false
         inputBuffers?.bitmap?.recycle()
         inputBuffers = null
     }

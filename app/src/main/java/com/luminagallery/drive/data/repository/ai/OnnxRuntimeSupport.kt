@@ -19,22 +19,49 @@ internal object OnnxRuntimeSupport {
 
     val isXnnpackEnabled: Boolean get() = xnnpackActive.get()
 
+    /**
+     * Configures an ONNX Runtime session for safe, low-RSS Android ARM64 execution:
+     *  - Always disables busy thread-spinning (`session.intra_op.allow_spinning = 0`) so concurrent
+     *    ONNX sessions and background scanning never contend or trigger native thread deadlocks.
+     *  - For FP32 models with [enableXnnpack], follows official ONNX Runtime XNNPACK guidelines:
+     *    restricts ORT's main intra-op pool to 1 thread and delegates parallelism to XNNPACK.
+     *  - For INT8 quantized models ([isQuantizedInt8] = true), deliberately skips XNNPACK and uses
+     *    ORT's built-in ARM64 MLAS CPU kernels to avoid ORT 1.20 XNNPACK Q/DQ crashes & weight bloat.
+     *  - When [minimizeMemory] is true, disables greedy per-session native CPU arenas so 6+ models
+     *    can coexist cleanly on 6–12 GB phones without triggering HyperOS/Android `lmkd` kills.
+     */
     fun configureSessionOptions(
         opts: OrtSession.SessionOptions,
         intraOpThreads: Int = 2,
-        enableXnnpack: Boolean = true
+        enableXnnpack: Boolean = true,
+        isQuantizedInt8: Boolean = false,
+        minimizeMemory: Boolean = false
     ) {
         val threads = intraOpThreads.coerceIn(1, 4)
-        opts.setIntraOpNumThreads(threads)
         opts.setInterOpNumThreads(1)
         opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        if (enableXnnpack) {
-            runCatching {
+        runCatching { opts.addConfigEntry("session.intra_op.allow_spinning", "0") }
+        runCatching { opts.addConfigEntry("session.inter_op.allow_spinning", "0") }
+        if (minimizeMemory) {
+            runCatching { opts.setCPUArenaAllocator(false) }
+            runCatching { opts.setMemoryPatternOptimization(false) }
+        }
+        val shouldUseXnnpack = enableXnnpack && !isQuantizedInt8
+        if (shouldUseXnnpack) {
+            val attached = runCatching {
+                opts.setIntraOpNumThreads(1)
                 opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
                 xnnpackActive.set(true)
-            }.onFailure { err ->
+                true
+            }.getOrElse { err ->
                 Log.d(TAG, "XNNPACK unavailable on this host/device, using default CPU EP: ${err.message}")
+                false
             }
+            if (!attached) {
+                opts.setIntraOpNumThreads(threads)
+            }
+        } else {
+            opts.setIntraOpNumThreads(threads)
         }
     }
 }

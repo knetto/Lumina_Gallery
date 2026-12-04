@@ -109,6 +109,9 @@ class SmartLibraryScanWorker(
             resultForFullScan(outcome, runAttemptCount)
         } catch (ce: CancellationException) {
             throw ce
+        } catch (oom: OutOfMemoryError) {
+            runCatching { smartRecognitionManager.onSystemMemoryPressure(critical = true) }
+            resultForFullScan(SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH, runAttemptCount)
         } catch (_: Exception) {
             resultForFullScan(SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH, runAttemptCount)
         } finally {

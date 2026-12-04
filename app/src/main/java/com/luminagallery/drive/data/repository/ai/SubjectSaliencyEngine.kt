@@ -235,12 +235,19 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                 return null
             }
             OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                OnnxRuntimeSupport.configureSessionOptions(
+                    opts,
+                    intraOpThreads = 2,
+                    minimizeMemory = true
+                )
                 val created = env.createSession(file.absolutePath, opts)
                 inputName = created.inputNames.firstOrNull() ?: "input.1"
                 session = created
                 created
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w("SubjectSaliency", "U2NetP OOM — falling back to geometric salience", oom)
+            null
         } catch (e: Exception) {
             Log.w("SubjectSaliency", "U2NetP unavailable, falling back to geometric salience", e)
             unavailable = true

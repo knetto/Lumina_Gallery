@@ -4647,27 +4647,50 @@ object FaceClusteringEngine {
         val effMinMean = minMeanPeerSim ?: if (isArcFace512(dim)) 0.28f else 0.40f
         val effMinBest = minBestPeerSim ?: if (isArcFace512(dim)) 0.36f else 0.48f
 
-        val outliers = ArrayList<String>()
-        for (i in sameDim.indices) {
-            val (faceId, vec) = sameDim[i]
-            var sum = 0f
-            var bestPeer = -1f
-            var peerCount = 0
-            for (j in sameDim.indices) {
-                if (i == j) continue
-                val s = cosineSimilarity(vec, sameDim[j].second)
-                sum += s
-                if (s > bestPeer) bestPeer = s
-                peerCount++
+        // Pre-normalize once and accumulate sum vector so exact leave-one-out mean peer similarity
+        // is O(N·D) instead of O(N²·D), preventing freezes on 2,000+ photo person clusters!
+        val unitVecs = ArrayList<Pair<String, FloatArray>>(sameDim.size)
+        val sumVec = FloatArray(dim)
+        for ((faceId, rawVec) in sameDim) {
+            val unit = l2Normalize(rawVec)
+            if (unit.size != dim) continue
+            unitVecs.add(faceId to unit)
+            for (d in 0 until dim) {
+                sumVec[d] += unit[d]
             }
-            if (peerCount <= 0) continue
-            val meanPeer = sum / peerCount.toFloat()
-            if (meanPeer < effMinMean && bestPeer < effMinBest) {
+        }
+        val n = unitVecs.size
+        if (n < 5) return emptyList()
+        val invPeers = 1f / (n - 1).toFloat()
+
+        val outliers = ArrayList<String>()
+        for (i in 0 until n) {
+            val (faceId, vec) = unitVecs[i]
+            var dotWithSum = 0f
+            for (d in 0 until dim) {
+                dotWithSum += vec[d] * sumVec[d]
+            }
+            val meanPeer = ((dotWithSum - 1f) * invPeers).coerceIn(-1f, 1f)
+            if (meanPeer >= effMinMean) continue
+
+            // Only scan peers for rare mean-peer outlier candidates, breaking immediately if corroborated!
+            var hasStrongPeer = false
+            for (j in 0 until n) {
+                if (i == j) continue
+                var s = 0f
+                val other = unitVecs[j].second
+                for (d in 0 until dim) s += vec[d] * other[d]
+                if (s >= effMinBest) {
+                    hasStrongPeer = true
+                    break
+                }
+            }
+            if (!hasStrongPeer) {
                 outliers.add(faceId)
             }
         }
         // Safety cap: never eject more than 20% of a cluster in a single self-healing pass
-        val maxEject = (sameDim.size / 5).coerceAtLeast(1)
+        val maxEject = (n / 5).coerceAtLeast(1)
         return if (outliers.size <= maxEject) outliers else outliers.take(maxEject)
     }
 
@@ -4714,13 +4737,18 @@ object FaceClusteringEngine {
     fun findInteractiveMergeSuggestions(
         clusters: List<ClusterCandidate>,
         rejectedPairs: Set<String> = emptySet(),
-        maxSuggestions: Int = 6
+        maxSuggestions: Int = 6,
+        maxEvaluatedClusters: Int = 400
     ): List<MergeSuggestion> {
         if (clusters.size < 2) return emptyList()
         val sorted = clusters.sortedWith(
             compareByDescending<ClusterCandidate> { it.isNamed }
                 .thenByDescending { it.sampleCount }
-        )
+                .thenByDescending { it.maxPhotoEpochMs }
+        ).let { list ->
+            if (maxEvaluatedClusters > 0 && list.size > maxEvaluatedClusters) list.take(maxEvaluatedClusters)
+            else list
+        }
         val rawPairs = mutableListOf<MergeSuggestion>()
         val ageBridgeMaxGapMs = 30L * 30L * 24L * 60L * 60L * 1000L // ~30 months
 
@@ -5370,14 +5398,27 @@ object FaceClusteringEngine {
      */
     fun findGlobalGraphConsolidationGroups(
         clusters: List<ClusterCandidate>,
-        rejectedPairs: Set<String> = emptySet()
+        rejectedPairs: Set<String> = emptySet(),
+        maxNodesPerKind: Int = MAX_GLOBAL_GRAPH_NODES_PER_KIND
     ): List<GraphMergeGroup> {
         if (clusters.size < 2) return emptyList()
         val byKind = clusters.groupBy { it.entityKind }
         val result = mutableListOf<GraphMergeGroup>()
+        val nodeCap = maxNodesPerKind.coerceAtLeast(2)
 
-        for ((entityKind, kindClusters) in byKind) {
-            if (kindClusters.size < 2) continue
+        for ((entityKind, rawKindClusters) in byKind) {
+            if (rawKindClusters.size < 2) continue
+            // Bound O(N^2) pairwise matrices strictly (<= 550^2 * 9B ~= 2.7 MB) so 30k+ photo
+            // libraries with thousands of unnamed singletons NEVER OOM during graph consolidation!
+            val kindClusters = if (rawKindClusters.size > nodeCap) {
+                rawKindClusters.sortedWith(
+                    compareByDescending<ClusterCandidate> { it.isNamed }
+                        .thenByDescending { it.sampleCount }
+                        .thenByDescending { it.maxPhotoEpochMs }
+                ).take(nodeCap)
+            } else {
+                rawKindClusters
+            }
             val isHuman = entityKind == PersonClusterEntity.KIND_HUMAN
             val n = kindClusters.size
             val simMat = Array(n) { FloatArray(n) { -1f } }
@@ -5721,6 +5762,8 @@ object FaceClusteringEngine {
     }
 
     /** Lightweight remembered background face sighting evaluated when a user names a person. */
+    private const val MAX_GLOBAL_GRAPH_NODES_PER_KIND: Int = 550
+
     data class BackgroundMemorySighting(
         val bgFaceId: String,
         val itemId: String,

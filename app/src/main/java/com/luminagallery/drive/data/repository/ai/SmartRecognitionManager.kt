@@ -1,5 +1,6 @@
 package com.luminagallery.drive.data.repository.ai
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -63,6 +64,7 @@ import com.luminagallery.drive.domain.model.MediaItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -74,6 +76,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
@@ -385,7 +389,10 @@ class SmartRecognitionManager(
         ObjectDetection.getClient(options)
     }
 
+    @OptIn(FlowPreview::class)
     val allPersonsFlow: StateFlow<List<PersonClusterEntity>> = smartDao.observeAllPersons()
+        .conflate()
+        .debounce { if (_progress.value.isIndexing) 1_200L else 0L }
         .stateIn(
             scope = managerScope,
             started = SharingStarted.Lazily,
@@ -393,7 +400,10 @@ class SmartRecognitionManager(
         )
 
     /** Lightweight face stream omitting 768-byte embedding BLOBs for instant People/Search/Viewer loads. */
+    @OptIn(FlowPreview::class)
     val allActiveLightFacesFlow: StateFlow<List<LightFaceRow>> = smartDao.observeAllActiveLightFaces()
+        .conflate()
+        .debounce { if (_progress.value.isIndexing) 1_200L else 0L }
         .stateIn(
             scope = managerScope,
             started = SharingStarted.Lazily,
@@ -402,13 +412,21 @@ class SmartRecognitionManager(
 
     val allActiveFacesFlow: Flow<List<DetectedFaceEntity>> = smartDao.observeAllActiveFaces()
 
+    /**
+     * Full photo smart index map (including 512-byte semantic vectors): kept active ONLY while
+     * Search / PersonDetail / Search-Viewer are subscribed (`WhileSubscribed(5s)`) and heavily
+     * throttled during active 30k+ library scans so Room never re-reads 30+ MB of BLOBs every 20 photos!
+     */
+    @OptIn(FlowPreview::class)
     val smartIndexMapFlow: StateFlow<Map<String, PhotoSmartIndexEntity>> =
         smartDao.observeAllSmartIndex()
+            .conflate()
+            .debounce { if (_progress.value.isIndexing) 8_000L else 0L }
             .map { list -> list.associateBy { it.itemId } }
             .flowOn(Dispatchers.Default)
             .stateIn(
                 scope = managerScope,
-                started = SharingStarted.Lazily,
+                started = SharingStarted.WhileSubscribed(5_000L),
                 initialValue = emptyMap()
             )
 
@@ -480,6 +498,56 @@ class SmartRecognitionManager(
         semanticSearchEngine.close()
     }
 
+    /**
+     * Proactively frees transient/secondary ONNX & TFLite sessions (~200–350 MB native RSS) when
+     * Android/HyperOS signals memory pressure (`onTrimMemory`) or during heavy 30k+ library scans,
+     * safely keeping active scan progress intact while preventing `lmkd` kills & native OOM crashes!
+     */
+    fun onSystemMemoryPressure(critical: Boolean = false) {
+        runCatching { faceContourCache.evictAll() }
+        runCatching { semanticSearchEngine.releaseTextEncoder() }
+        runCatching { depthSubjectEngine.close() }
+        runCatching { petVisualEngine.close() }
+        runCatching { yuNetDetector.close() }
+        runCatching { faceOutlineDetector.close() }
+        runCatching { subjectSaliencyEngine.close() }
+        if (critical) {
+            runCatching { semanticSearchEngine.releaseVisionEncoder() }
+            runCatching { blazeFaceDetector.close() }
+            runCatching { objectEngine.close() }
+        }
+        releaseHeavyAiModelsIfIdle()
+    }
+
+    private fun maybeReleaseTransientModelsUnderMemoryPressure() {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        var systemLow = false
+        var systemCritical = false
+        if (am != null) {
+            val info = ActivityManager.MemoryInfo()
+            runCatching { am.getMemoryInfo(info) }
+            if (info.lowMemory || info.availMem in 1L until 260L * 1024L * 1024L) {
+                systemCritical = true
+                systemLow = true
+            } else if (info.availMem in 1L until 420L * 1024L * 1024L) {
+                systemLow = true
+            }
+        }
+        val rt = Runtime.getRuntime()
+        val usedHeap = rt.totalMemory() - rt.freeMemory()
+        val maxHeap = rt.maxMemory().coerceAtLeast(1L)
+        val heapRatio = usedHeap.toDouble() / maxHeap.toDouble()
+        if (heapRatio >= 0.84) {
+            systemCritical = true
+            systemLow = true
+        } else if (heapRatio >= 0.74) {
+            systemLow = true
+        }
+        if (systemLow) {
+            onSystemMemoryPressure(critical = systemCritical)
+        }
+    }
+
     private fun currentThermalThrottleDelayMs(runningInBackground: Boolean): Long {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
@@ -508,7 +576,6 @@ class SmartRecognitionManager(
             }
             launch { allPersonsFlow.collect {} }
             launch { allActiveLightFacesFlow.collect {} }
-            launch { smartIndexMapFlow.collect {} }
             launch { allIgnoredSignaturesFlow.collect {} }
         }
     }
@@ -542,8 +609,8 @@ class SmartRecognitionManager(
     }
 
     suspend fun getAiDiagnosticsSnapshot(): AiEngineDiagnostics = withContext(Dispatchers.IO) {
-        val allIndex = smartIndexMapFlow.value
-        val semanticCount = allIndex.values.count { it.semanticEmbeddingBlob.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+        val totalIndexedCount = runCatching { smartDao.countSmartIndex() }.getOrDefault(0)
+        val semanticCount = runCatching { smartDao.countSemanticIndexed() }.getOrDefault(0)
         val isFlagship = faceEngine.isFlagshipR50Active
         val models = buildList {
             add(if (scrfdDetector.activeModelAssetName == ScrfdFaceDetector.FLAGSHIP_MODEL_ASSET_NAME) "SCRFD-10G" else "SCRFD-2.5G")
@@ -573,9 +640,16 @@ class SmartRecognitionManager(
             isSemanticSearchAvailable = semanticSearchEngine.isAvailable,
             isXnnpackEnabled = OnnxRuntimeSupport.isXnnpackEnabled,
             semanticIndexedCount = semanticCount,
-            totalIndexedCount = allIndex.size,
+            totalIndexedCount = totalIndexedCount,
             aiCacheBytes = cacheBytes
         )
+    }
+
+    suspend fun isPhotoIndexed(itemId: String): Boolean {
+        if (smartIndexMapFlow.value.containsKey(itemId)) return true
+        return withContext(Dispatchers.IO) {
+            runCatching { smartDao.getSmartIndexForPhoto(itemId) != null }.getOrDefault(false)
+        }
     }
 
     fun getCachedPersons(): List<PersonClusterEntity> = allPersonsFlow.value
@@ -1141,7 +1215,7 @@ class SmartRecognitionManager(
         val anchors = smartDao.getAllSavedPersonAnchors()
         val persons = smartDao.getAllPersons()
         if (persons.isEmpty()) return
-        val activeFaces = smartDao.getAllActiveFacesSync()
+        val activeFaces = smartDao.getAllActiveFacesForReconcileSync()
 
         val facesByPerson = activeFaces.groupBy { it.personId }
         val clusterSnapshots = persons.map { p ->
@@ -2257,6 +2331,7 @@ class SmartRecognitionManager(
                     deferredItemIds.remove(item.id)
                     if (pendingIndexBatch.size >= BATCH_WRITE_SIZE) {
                         flushPending()
+                        maybeReleaseTransientModelsUnderMemoryPressure()
                     }
                     // Periodically consolidate split clusters & re-apply saved memories during large 30k runs
                     if (newlyIndexedCount % PERIODIC_CONSOLIDATE_INTERVAL == 0) {
@@ -2286,6 +2361,13 @@ class SmartRecognitionManager(
                     )
                     _progress.value = stepProgress
                     onProgressUpdate?.invoke(stepProgress)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (oom: OutOfMemoryError) {
+                    android.util.Log.w("SmartRecognition", "Recoverable OOM on item ${item.id}; releasing transient AI models", oom)
+                    onSystemMemoryPressure(critical = true)
+                    deferredItemIds.add(item.id)
+                    processedInQueue++
                 } finally {
                     bitmap.recycle()
                 }
@@ -2333,6 +2415,14 @@ class SmartRecognitionManager(
         } catch (ce: CancellationException) {
             _progress.value = _progress.value.copy(isIndexing = false, isRunningInBackground = false)
             throw ce
+        } catch (oom: OutOfMemoryError) {
+            android.util.Log.w("SmartRecognition", "Library scan paused on low memory", oom)
+            onSystemMemoryPressure(critical = true)
+            _progress.value = _progress.value.copy(
+                isIndexing = false, isRunningInBackground = false, isDownloadingModels = false,
+                statusText = "Scan paused (low memory) · saved progress will resume automatically"
+            )
+            ScanRunOutcome.PARTIAL_BATCH
         } catch (e: Exception) {
             android.util.Log.w("SmartRecognition", "Library scan interrupted", e)
             _progress.value = _progress.value.copy(
@@ -6969,7 +7059,10 @@ class SmartRecognitionManager(
     private suspend fun selfHealClusterOutliers() {
         val allHumans = smartDao.getAllPersons().filter { !it.isHidden && !it.isPet }
         if (allHumans.isEmpty()) return
-        val largeHumans = allHumans.filter { it.sampleCount >= 6 }
+        val largeHumans = allHumans
+            .filter { it.sampleCount >= 6 }
+            .sortedByDescending { it.sampleCount }
+            .take(24)
         if (largeHumans.isEmpty()) return
 
         val userAssignedByItem = smartDao.getAllSavedPersonAnchors()
@@ -7398,37 +7491,11 @@ class SmartRecognitionManager(
         runCatching {
             val anchor = smartDao.getPersonById(personId) ?: return@runCatching 0
             if (anchor.isPet || anchor.isHidden || anchor.name.isBlank()) return@runCatching 0
-            val rawBg = smartDao.getAllBackgroundFaceMemories()
-            if (rawBg.isEmpty()) return@runCatching 0
+            val totalBg = smartDao.countBackgroundFaceMemories()
+            if (totalBg <= 0) return@runCatching 0
 
             val allHumans = smartDao.getAllPersons().filter { !it.isHidden && !it.isPet }
-            val allActiveFaces = smartDao.getAllActiveFacesSync()
-            val facesByPerson = allActiveFaces.groupBy { it.personId }
-            val allCandidates = allHumans.map { p ->
-                val pFaces = facesByPerson[p.personId].orEmpty()
-                val centroid = FaceClusteringEngine.decodeEmbedding(p.centroidBlob)
-                val protos = FaceClusteringEngine.decodePrototypes(p.prototypesBlob)
-                val negatives = FaceClusteringEngine.decodeNegativePrototypes(p.negativePrototypesBlob)
-                val exemplars = pFaces.sortedByDescending { it.qualityScore }
-                    .take(10)
-                    .map { FaceClusteringEngine.decodeEmbedding(it.embeddingBlob) }
-                    .filter { it.isNotEmpty() }
-                FaceClusteringEngine.ClusterCandidate(
-                    personId = p.personId,
-                    centroid = centroid,
-                    sampleCount = p.sampleCount,
-                    isNamed = p.name.isNotBlank(),
-                    photoIds = pFaces.mapTo(HashSet()) { it.itemId },
-                    memoryId = p.memoryId,
-                    entityKind = p.entityKind,
-                    ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(p.ageBand),
-                    minPhotoEpochMs = p.minPhotoEpochMs,
-                    maxPhotoEpochMs = p.maxPhotoEpochMs,
-                    exemplarEmbeddings = exemplars,
-                    prototypes = protos,
-                    negativePrototypes = negatives
-                )
-            }
+            val allCandidates = buildClusterCandidatesForConsolidation(allHumans)
             val anchorCand = allCandidates.firstOrNull { it.personId == personId } ?: return@runCatching 0
             val excludedItemIds = HashSet<String>().apply {
                 anchor.memoryId?.takeIf { it.isNotBlank() }?.let { memId ->
@@ -7436,22 +7503,34 @@ class SmartRecognitionManager(
                 }
             }
             val blockedFolders = computeBlockedFolderIdsFromDb()
-            val sightings = rawBg.mapNotNull { row ->
-                val emb = FaceClusteringEngine.decodeEmbedding(row.embeddingBlob)
-                if (emb.isEmpty()) null
-                else FaceClusteringEngine.BackgroundMemorySighting(
-                    bgFaceId = row.bgFaceId,
-                    itemId = row.itemId,
-                    embedding = emb,
-                    bboxLeft = row.bboxLeft,
-                    bboxTop = row.bboxTop,
-                    bboxRight = row.bboxRight,
-                    bboxBottom = row.bboxBottom,
-                    qualityScore = row.qualityScore,
-                    ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(row.ageBand),
-                    photoEpochMs = row.photoEpochMs
-                )
+            val sightings = ArrayList<FaceClusteringEngine.BackgroundMemorySighting>(minOf(totalBg, MAX_BACKGROUND_MEMORY_ROWS))
+            var pageOffset = 0
+            val pageSize = 1_000
+            while (pageOffset < MAX_BACKGROUND_MEMORY_ROWS) {
+                val page = smartDao.getBackgroundFaceMemoriesPage(limit = pageSize, offset = pageOffset)
+                if (page.isEmpty()) break
+                for (row in page) {
+                    val emb = FaceClusteringEngine.decodeEmbedding(row.embeddingBlob)
+                    if (emb.isEmpty()) continue
+                    sightings.add(
+                        FaceClusteringEngine.BackgroundMemorySighting(
+                            bgFaceId = row.bgFaceId,
+                            itemId = row.itemId,
+                            embedding = emb,
+                            bboxLeft = row.bboxLeft,
+                            bboxTop = row.bboxTop,
+                            bboxRight = row.bboxRight,
+                            bboxBottom = row.bboxBottom,
+                            qualityScore = row.qualityScore,
+                            ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(row.ageBand),
+                            photoEpochMs = row.photoEpochMs
+                        )
+                    )
+                }
+                if (page.size < pageSize) break
+                pageOffset += pageSize
             }
+            if (sightings.isEmpty()) return@runCatching 0
             val promotions = FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(
                 anchor = anchorCand,
                 allClusters = allCandidates,
@@ -7777,7 +7856,7 @@ class SmartRecognitionManager(
             }
         }
 
-        // 2. Borderline possible matches for top Named / Favorite / Recurring people (up to 5 total, max 2/person)
+        // 2. Borderline possible matches for top Named / Favorite / Recurring people (up to 4 total, max 2/person)
         val priorityTargets = summaries
             .filter { it.isNamed || it.isFavorite || it.photoCount >= 4 }
             .sortedWith(
@@ -7785,12 +7864,17 @@ class SmartRecognitionManager(
                     .thenByDescending { it.isNamed }
                     .thenByDescending { it.photoCount }
             )
-            .take(6)
+            .take(4)
         var addedPossible = 0
         for (target in priorityTargets) {
             if (addedPossible >= 5 || out.size >= maxItems) break
             val matches = runCatching {
-                getPossibleMatchesForPerson(target.personId, visibleItemIds = visibleItemIds, maxResults = 3)
+                getPossibleMatchesForPerson(
+                    personId = target.personId,
+                    visibleItemIds = visibleItemIds,
+                    maxResults = 3,
+                    maxCandidateFaces = 1_200
+                )
             }.getOrDefault(emptyList())
             var perPerson = 0
             for (m in matches) {
@@ -7813,7 +7897,7 @@ class SmartRecognitionManager(
         val auditTargets = summaries
             .filter { it.photoCount >= 5 && (it.isNamed || it.isFavorite || it.photoCount >= 8) }
             .sortedWith(compareByDescending<PersonSummary> { it.isNamed }.thenByDescending { it.photoCount })
-            .take(6)
+            .take(4)
         var addedOutliers = 0
         for (owner in auditTargets) {
             if (addedOutliers >= 4 || out.size >= maxItems) break
@@ -7878,7 +7962,8 @@ class SmartRecognitionManager(
     suspend fun getPossibleMatchesForPerson(
         personId: String,
         visibleItemIds: Set<String> = emptySet(),
-        maxResults: Int = 20
+        maxResults: Int = 20,
+        maxCandidateFaces: Int = 3_000
     ): List<FaceClusteringEngine.PossibleFaceMatch> = withContext(Dispatchers.Default) {
         val anchor = withContext(Dispatchers.IO) { smartDao.getPersonById(personId) } ?: return@withContext emptyList()
         if (anchor.isHidden) return@withContext emptyList()
@@ -7889,7 +7974,7 @@ class SmartRecognitionManager(
                 anchor = anchor,
                 allSameKindPersons = allSameKind,
                 maxUnnamedSampleCount = 16,
-                maxCandidateFaces = 3_000
+                maxCandidateFaces = maxCandidateFaces
             )
             val filteredPool = if (visibleItemIds.isEmpty()) pool else pool.filter { it.itemId in visibleItemIds }
             val rej = getAllEffectiveRejectedPairKeys()
@@ -8225,6 +8310,12 @@ class SmartRecognitionManager(
                 }
                 val pulledCount = pullRetroactiveFacesForEstablishedAnchors()
                 GlobalOptimizeResult(mergedClustersCount = mergedCount, pulledFacesCount = pulledCount)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (oom: OutOfMemoryError) {
+                android.util.Log.w("SmartRecognition", "Cluster optimization paused on low memory", oom)
+                onSystemMemoryPressure(critical = true)
+                GlobalOptimizeResult(0, 0)
             } finally {
                 if (!alreadyHoldingScanMutex) scanMutex.unlock()
             }
@@ -11942,7 +12033,7 @@ class SmartRecognitionManager(
     private suspend fun migrateLegacyRotatedAvatarsIfNeeded(allEligible: List<MediaItem>) {
         if (metaPrefs.getInt(KEY_AVATAR_CROP_VERSION, 1) >= CURRENT_AVATAR_CROP_VERSION) return
         val persons = smartDao.getAllPersons()
-        val allFaces = smartDao.getAllActiveFacesSync()
+        val allFaces = smartDao.getAllActiveFacesForReconcileSync()
         if (persons.isEmpty() && allFaces.isEmpty()) {
             metaPrefs.edit().putInt(KEY_AVATAR_CROP_VERSION, CURRENT_AVATAR_CROP_VERSION).apply()
             return
@@ -12425,10 +12516,10 @@ class SmartRecognitionManager(
         private const val THERMAL_CHECK_INTERVAL = 4
         private const val IDLE_MODEL_UNLOAD_DELAY_MS = 45_000L
         internal const val THERMAL_PAUSE_SENTINEL_MS = -1L
-        private const val PERIODIC_CONSOLIDATE_INTERVAL = 100
+        private const val PERIODIC_CONSOLIDATE_INTERVAL = 250
         private const val ORPHAN_PRUNE_THRESHOLD = 100
         private const val MAX_BACKGROUND_MEMORY_PER_PHOTO = 6
-        private const val MAX_BACKGROUND_MEMORY_ROWS = 12_000
+        private const val MAX_BACKGROUND_MEMORY_ROWS = 6_000
 
         /**
          * Returns `true` only when ML Kit found at least one strong non-living scene label

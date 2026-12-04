@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.luminagallery.drive.AppContainer
+import com.luminagallery.drive.data.local.CrashLogRecorder
 import com.luminagallery.drive.data.local.PreferencesManager
 import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
 import com.luminagallery.drive.data.remote.NetworkMonitor
@@ -37,6 +38,7 @@ import com.luminagallery.drive.domain.model.SyncStatus
 import com.luminagallery.drive.domain.model.ThemeMode
 import com.luminagallery.drive.domain.model.UserPreferences
 import com.luminagallery.drive.domain.usecase.SyncGalleryUseCase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -73,6 +75,7 @@ data class SettingsUiState(
     val aiDiagnostics: AiEngineDiagnostics = AiEngineDiagnostics(),
     val ignoredSignatures: List<IgnoredFaceSignatureEntity> = emptyList(),
     val isOptimizingPeople: Boolean = false,
+    val lastCrashReport: String? = null,
     val snackbarMessage: String? = null
 )
 
@@ -98,6 +101,7 @@ class SettingsViewModel(
     private val isClearingCacheFlow = MutableStateFlow(false)
     private val isOptimizingPeopleFlow = MutableStateFlow(false)
     private val aiDiagnosticsFlow = MutableStateFlow(AiEngineDiagnostics())
+    private val lastCrashReportFlow = MutableStateFlow<String?>(null)
     private val snackbarFlow = MutableStateFlow<String?>(null)
 
     private val storageStatsFlow = combine(
@@ -187,9 +191,9 @@ class SettingsViewModel(
             smartStatusFlow,
             aiDiagnosticsFlow,
             smartRecognitionManager.allIgnoredSignaturesFlow,
-            isOptimizingPeopleFlow
-        ) { cloud, ai, diag, ignoredSigs, optimizing ->
-            SettingsAiBundle(cloud, ai, diag, ignoredSigs, optimizing)
+            combine(isOptimizingPeopleFlow, lastCrashReportFlow) { optimizing, crashReport -> optimizing to crashReport }
+        ) { cloud, ai, diag, ignoredSigs, (optimizing, crashReport) ->
+            SettingsAiBundle(cloud, ai, diag, ignoredSigs, optimizing, crashReport)
         }
     ) { account, prefs, stats, local, bundle ->
         val aiStatus = bundle.aiStatus
@@ -213,6 +217,7 @@ class SettingsViewModel(
             aiDiagnostics = bundle.diagnostics,
             ignoredSignatures = bundle.ignoredSignatures,
             isOptimizingPeople = bundle.isOptimizingPeople,
+            lastCrashReport = bundle.lastCrashReport,
             snackbarMessage = local.snackbarMessage
         )
     }.stateIn(
@@ -235,8 +240,17 @@ class SettingsViewModel(
     }
 
     fun refreshAiDiagnostics() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
+            lastCrashReportFlow.value = CrashLogRecorder.readLastCrashReport(appContext)
+        }
+    }
+
+    fun clearLastCrashReport() {
+        viewModelScope.launch(Dispatchers.IO) {
+            CrashLogRecorder.clearLastCrashReport(appContext)
+            lastCrashReportFlow.value = null
+            snackbarFlow.value = "Cleared saved crash report"
         }
     }
 
@@ -258,12 +272,18 @@ class SettingsViewModel(
 
     fun pruneBlurryBackgroundFaces() {
         viewModelScope.launch(Dispatchers.IO) {
-            val removed = smartRecognitionManager.pruneLowQualityUnnamedBackgroundFaces()
-            aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
-            snackbarFlow.value = when {
-                removed <= 0 -> "No blurry background faces found to clean up"
-                removed == 1 -> "Cleaned up 1 blurry background face"
-                else -> "Cleaned up $removed blurry background faces"
+            try {
+                val removed = smartRecognitionManager.pruneLowQualityUnnamedBackgroundFaces()
+                aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
+                snackbarFlow.value = when {
+                    removed <= 0 -> "No blurry background faces found to clean up"
+                    removed == 1 -> "Cleaned up 1 blurry background face"
+                    else -> "Cleaned up $removed blurry background faces"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                snackbarFlow.value = "Could not finish cleanup right now — try again"
             }
         }
     }
@@ -284,6 +304,10 @@ class SettingsViewModel(
                     else ->
                         "Optimized · matched ${res.pulledFacesCount} additional face(s)"
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                snackbarFlow.value = "Could not finish optimization right now — try again after scanning"
             } finally {
                 isOptimizingPeopleFlow.value = false
             }
@@ -292,14 +316,14 @@ class SettingsViewModel(
 
     fun removeIgnoredSignature(signatureId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            smartRecognitionManager.removeIgnoredSignature(signatureId)
+            runCatching { smartRecognitionManager.removeIgnoredSignature(signatureId) }
             snackbarFlow.value = "Removed taught ignore rule"
         }
     }
 
     fun clearAllIgnoredSignatures() {
         viewModelScope.launch(Dispatchers.IO) {
-            smartRecognitionManager.clearAllIgnoredSignatures()
+            runCatching { smartRecognitionManager.clearAllIgnoredSignatures() }
             snackbarFlow.value = "Cleared all taught 'Not a face' rules"
         }
     }
@@ -731,7 +755,8 @@ class SettingsViewModel(
         val aiStatus: SettingsAiStatus,
         val diagnostics: AiEngineDiagnostics,
         val ignoredSignatures: List<IgnoredFaceSignatureEntity>,
-        val isOptimizingPeople: Boolean
+        val isOptimizingPeople: Boolean,
+        val lastCrashReport: String?
     )
 
     private data class SettingsAiStatus(

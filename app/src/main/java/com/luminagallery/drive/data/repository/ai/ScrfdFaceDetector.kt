@@ -220,13 +220,20 @@ internal class ScrfdFaceDetector(private val context: Context) {
                 return null
             }
             OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                OnnxRuntimeSupport.configureSessionOptions(
+                    opts,
+                    intraOpThreads = 2,
+                    minimizeMemory = true
+                )
                 val created = env.createSession(file.absolutePath, opts)
                 inputName = created.inputNames.firstOrNull() ?: "input.1"
                 outputNames = created.outputNames.toList()
                 session = created
                 created
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w("ScrfdFace", "SCRFD OOM — falling back to YuNet/BlazeFace", oom)
+            null
         } catch (e: Exception) {
             Log.w("ScrfdFace", "SCRFD-2.5G unavailable, falling back to YuNet/BlazeFace", e)
             unavailable = true
@@ -312,6 +319,9 @@ internal class ScrfdFaceDetector(private val context: Context) {
                     )
                 }
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w("ScrfdFace", "SCRFD inference OOM", oom)
+            null
         } catch (e: Exception) {
             Log.w("ScrfdFace", "SCRFD-2.5G inference error", e)
             null

@@ -87,7 +87,11 @@ class FaceEmbeddingEngine(private val context: Context) {
                     ?: return@runCatching
                 val env = OrtEnvironment.getEnvironment()
                 val session = OrtSession.SessionOptions().use { opts ->
-                    OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                    OnnxRuntimeSupport.configureSessionOptions(
+                        opts,
+                        intraOpThreads = 2,
+                        minimizeMemory = true
+                    )
                     env.createSession(modelFile.absolutePath, opts)
                 }
                 val firstIn = session.inputNames.firstOrNull()
@@ -114,6 +118,11 @@ class FaceEmbeddingEngine(private val context: Context) {
                 }
                 ortEnv = env
                 ortSession = session
+            }.onFailure { err ->
+                if (err is OutOfMemoryError) {
+                    // Allow retrying once transient memory pressure clears
+                    initAttempted = false
+                }
             }
             return ortSession
         }

@@ -89,7 +89,12 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             val file = materializeDinoModel() ?: return@runCatching
             val env = OrtEnvironment.getEnvironment()
             OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                OnnxRuntimeSupport.configureSessionOptions(
+                    opts,
+                    intraOpThreads = 2,
+                    isQuantizedInt8 = true,
+                    minimizeMemory = true
+                )
                 val created = env.createSession(file.absolutePath, opts)
                 dinoInputName = created.inputNames.firstOrNull() ?: "pixel_values"
                 dinoSession = created

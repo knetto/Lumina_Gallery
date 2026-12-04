@@ -63,6 +63,19 @@ data class FaceBoxPruneRow(
     val cropPath: String?
 )
 
+/** Lightweight face row for memory reconciliation & avatar migration (omits 2 KB `embeddingBlob`). */
+data class FaceReconcileRow(
+    val faceId: String,
+    val itemId: String,
+    val personId: String?,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float,
+    val qualityScore: Float,
+    val cropPath: String?
+)
+
 @Dao
 interface SmartRecognitionDao {
 
@@ -118,6 +131,9 @@ interface SmartRecognitionDao {
 
     @Query("SELECT faceId, itemId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveFaceBoxesForPruneSync(): List<FaceBoxPruneRow>
+
+    @Query("SELECT faceId, itemId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom, qualityScore, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
+    suspend fun getAllActiveFacesForReconcileSync(): List<FaceReconcileRow>
 
     @Query("""
         SELECT f.itemId, f.photoEpochMs, f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom
@@ -209,6 +225,12 @@ interface SmartRecognitionDao {
 
     @Query("SELECT itemId, dateModifiedMs, isDriveItem FROM photo_smart_index")
     suspend fun getIndexedItemStamps(): List<IndexedItemStampRow>
+
+    @Query("SELECT COUNT(*) FROM photo_smart_index")
+    suspend fun countSmartIndex(): Int
+
+    @Query("SELECT COUNT(*) FROM photo_smart_index WHERE length(semanticEmbeddingBlob) = 512")
+    suspend fun countSemanticIndexed(): Int
 
     @Query("SELECT * FROM photo_smart_index WHERE itemId = :itemId LIMIT 1")
     fun observeSmartIndexForPhoto(itemId: String): Flow<PhotoSmartIndexEntity?>
@@ -340,6 +362,9 @@ interface SmartRecognitionDao {
     // Silent Background Face Sighting Memory (retroactive named-person cameo discovery)
     @Query("SELECT * FROM background_face_memory ORDER BY qualityScore DESC")
     suspend fun getAllBackgroundFaceMemories(): List<BackgroundFaceMemoryEntity>
+
+    @Query("SELECT * FROM background_face_memory ORDER BY qualityScore DESC LIMIT :limit OFFSET :offset")
+    suspend fun getBackgroundFaceMemoriesPage(limit: Int, offset: Int): List<BackgroundFaceMemoryEntity>
 
     @Query("SELECT COUNT(*) FROM background_face_memory")
     suspend fun countBackgroundFaceMemories(): Int

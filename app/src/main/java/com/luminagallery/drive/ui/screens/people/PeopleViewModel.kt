@@ -34,12 +34,14 @@ import com.luminagallery.drive.domain.model.StoryCategory
 import com.luminagallery.drive.domain.model.StoryKind
 import com.luminagallery.drive.domain.model.StoryLook
 import com.luminagallery.drive.domain.usecase.ExportMediaUseCase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -110,6 +112,7 @@ data class PeopleUiState(
     val snackbarMessage: String? = null
 )
 
+@OptIn(FlowPreview::class)
 class PeopleViewModel(
     private val appContext: Context,
     private val repository: GalleryRepository,
@@ -130,7 +133,7 @@ class PeopleViewModel(
     private val teachAiRefreshTick = MutableStateFlow(0)
     private val isOptimizingClustersFlow = MutableStateFlow(false)
 
-    private val visibleMediaByIdFlow = combine(
+    private val visibleMediaByIdFlow: StateFlow<Map<String, MediaItem>> = combine(
         localMediaRepository.observeAllLocalMedia(),
         repository.searchMedia("", null, null, null),
         extrasRepository.excludedAlbumIdsFlow
@@ -140,7 +143,11 @@ class PeopleViewModel(
         for (item in local) if (item.parentId !in blocked) map[item.id] = item
         for (item in drive) if (item.parentId !in blocked) map[item.id] = item
         map
-    }.flowOn(Dispatchers.Default)
+    }.flowOn(Dispatchers.Default).stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = emptyMap()
+    )
 
     private val visibleMediaIdsFlow = visibleMediaByIdFlow.map { it.keys }
 
@@ -279,15 +286,30 @@ class PeopleViewModel(
             )
         }
         viewModelScope.launch(Dispatchers.Default) {
-            delay(500L)
+            delay(700L)
             combine(
                 allPersonsWithHiddenFlow.map { it.size }.distinctUntilChanged(),
                 visibleMediaByIdFlow,
+                smartRecognitionManager.progress.map { it.isIndexing }.distinctUntilChanged(),
                 teachAiRefreshTick
-            ) { _, mediaById, _ -> mediaById }.collect { mediaById ->
-                if (mediaById.isEmpty()) {
-                    teachAiQueueFlow.value = emptyList()
-                } else {
+            ) { personCount, mediaById, isIndexing, tick ->
+                Triple(personCount, mediaById, isIndexing to tick)
+            }
+                .debounce(1_200L)
+                .collectLatest { (personCount, mediaById, scanAndTick) ->
+                    val (isIndexing, tick) = scanAndTick
+                    if (mediaById.isEmpty() || personCount == 0) {
+                        teachAiQueueFlow.value = emptyList()
+                        return@collectLatest
+                    }
+                    // Never fight the active AI library scanner for RAM & Room locks every 20 photos;
+                    // allow explicit manual ticks (e.g., user answered a card) or once scan settles!
+                    if (isIndexing && tick == 0 && teachAiQueueFlow.value.isNotEmpty()) {
+                        return@collectLatest
+                    }
+                    if (isIndexing && tick == 0) {
+                        return@collectLatest
+                    }
                     val raw = runCatching {
                         smartRecognitionManager.buildTeachAiReviewQueue(mediaById.keys, maxItems = 15)
                     }.getOrDefault(emptyList())
@@ -327,7 +349,6 @@ class PeopleViewModel(
                         }
                     }
                 }
-            }
         }
     }
 
@@ -347,6 +368,10 @@ class PeopleViewModel(
                     else ->
                         "Optimized · matched ${res.pulledFacesCount} additional face(s)"
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                snackbarFlow.value = "Could not finish optimization right now — try again after scanning"
             } finally {
                 isOptimizingClustersFlow.value = false
             }
@@ -359,58 +384,70 @@ class PeopleViewModel(
 
     fun handleTeachAiPositive(item: TeachAiReviewItemUi) {
         teachAiQueueFlow.update { list -> list.filterNot { it.id == item.id } }
-        viewModelScope.launch {
-            when (item) {
-                is TeachAiReviewItemUi.MergePair -> {
-                    val s = item.suggestion
-                    smartRecognitionManager.mergePersons(s.target.personId, listOf(s.source.personId))
-                    val label = s.target.name.ifBlank { s.source.name }.ifBlank { "1 person" }
-                    snackbarFlow.value = "Combined into $label"
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                when (item) {
+                    is TeachAiReviewItemUi.MergePair -> {
+                        val s = item.suggestion
+                        smartRecognitionManager.mergePersons(s.target.personId, listOf(s.source.personId))
+                        val label = s.target.name.ifBlank { s.source.name }.ifBlank { "1 person" }
+                        snackbarFlow.value = "Combined into $label"
+                    }
+                    is TeachAiReviewItemUi.PossibleMatch -> {
+                        smartRecognitionManager.confirmPossibleMatchForPerson(item.targetPerson.personId, item.faceId)
+                        snackbarFlow.value = "Added to ${item.targetPerson.displayTitle} · AI learning updated"
+                    }
+                    is TeachAiReviewItemUi.UncertainOutlier -> {
+                        smartRecognitionManager.confirmUncertainFaceForPerson(item.ownerPerson.personId, item.faceId)
+                        snackbarFlow.value = "Confirmed in ${item.ownerPerson.displayTitle}"
+                    }
+                    is TeachAiReviewItemUi.SuspiciousUnnamed -> {
+                        smartRecognitionManager.confirmUncertainFaceForPerson(item.person.personId, item.faceId)
+                        snackbarFlow.value = "Kept face in People"
+                    }
                 }
-                is TeachAiReviewItemUi.PossibleMatch -> {
-                    smartRecognitionManager.confirmPossibleMatchForPerson(item.targetPerson.personId, item.faceId)
-                    snackbarFlow.value = "Added to ${item.targetPerson.displayTitle} · AI learning updated"
-                }
-                is TeachAiReviewItemUi.UncertainOutlier -> {
-                    smartRecognitionManager.confirmUncertainFaceForPerson(item.ownerPerson.personId, item.faceId)
-                    snackbarFlow.value = "Confirmed in ${item.ownerPerson.displayTitle}"
-                }
-                is TeachAiReviewItemUi.SuspiciousUnnamed -> {
-                    smartRecognitionManager.confirmUncertainFaceForPerson(item.person.personId, item.faceId)
-                    snackbarFlow.value = "Kept face in People"
-                }
+                teachAiRefreshTick.update { it + 1 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                snackbarFlow.value = "Could not save AI feedback — please retry"
             }
-            teachAiRefreshTick.update { it + 1 }
         }
     }
 
     fun handleTeachAiNegative(item: TeachAiReviewItemUi) {
         teachAiQueueFlow.update { list -> list.filterNot { it.id == item.id } }
-        viewModelScope.launch {
-            when (item) {
-                is TeachAiReviewItemUi.MergePair -> {
-                    val s = item.suggestion
-                    smartRecognitionManager.dismissMergeSuggestion(s.target.personId, s.source.personId)
-                    snackbarFlow.value = "Marked as different people"
-                }
-                is TeachAiReviewItemUi.PossibleMatch -> {
-                    smartRecognitionManager.rejectPossibleMatchForPerson(item.targetPerson.personId, item.faceId)
-                    snackbarFlow.value = "Marked not ${item.targetPerson.displayTitle} · look-alike repelled"
-                }
-                is TeachAiReviewItemUi.UncertainOutlier -> {
-                    smartRecognitionManager.excludeSingleFaceDetection(item.faceId)
-                    snackbarFlow.value = "Removed from ${item.ownerPerson.displayTitle} · AI updated"
-                }
-                is TeachAiReviewItemUi.SuspiciousUnnamed -> {
-                    val removed = smartRecognitionManager.teachNotAFaceAndIgnoreSimilar(item.faceId)
-                    snackbarFlow.value = if (removed > 1) {
-                        "Not a face · removed $removed similar detections (undo in Settings)"
-                    } else {
-                        "Ignored similar non-faces across your library (undo in Settings)"
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                when (item) {
+                    is TeachAiReviewItemUi.MergePair -> {
+                        val s = item.suggestion
+                        smartRecognitionManager.dismissMergeSuggestion(s.target.personId, s.source.personId)
+                        snackbarFlow.value = "Marked as different people"
+                    }
+                    is TeachAiReviewItemUi.PossibleMatch -> {
+                        smartRecognitionManager.rejectPossibleMatchForPerson(item.targetPerson.personId, item.faceId)
+                        snackbarFlow.value = "Marked not ${item.targetPerson.displayTitle} · look-alike repelled"
+                    }
+                    is TeachAiReviewItemUi.UncertainOutlier -> {
+                        smartRecognitionManager.excludeSingleFaceDetection(item.faceId)
+                        snackbarFlow.value = "Removed from ${item.ownerPerson.displayTitle} · AI updated"
+                    }
+                    is TeachAiReviewItemUi.SuspiciousUnnamed -> {
+                        val removed = smartRecognitionManager.teachNotAFaceAndIgnoreSimilar(item.faceId)
+                        snackbarFlow.value = if (removed > 1) {
+                            "Not a face · removed $removed similar detections (undo in Settings)"
+                        } else {
+                            "Ignored similar non-faces across your library (undo in Settings)"
+                        }
                     }
                 }
+                teachAiRefreshTick.update { it + 1 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                snackbarFlow.value = "Could not save AI feedback — please retry"
             }
-            teachAiRefreshTick.update { it + 1 }
         }
     }
 
@@ -832,7 +869,7 @@ class PersonDetailViewModel(
     private val uncertainRefreshTick = MutableStateFlow(0)
     private val isFindingMorePhotosFlow = MutableStateFlow(false)
 
-    private val visibleMediaIndexFlow = combine(
+    private val visibleMediaIndexFlow: StateFlow<Map<String, MediaItem>> = combine(
         localMediaRepository.observeAllLocalMedia(),
         repository.searchMedia("", null, null, null),
         extrasRepository.excludedAlbumIdsFlow
@@ -846,7 +883,11 @@ class PersonDetailViewModel(
             if (item.parentId !in blocked) byId[item.id] = item
         }
         byId
-    }.flowOn(Dispatchers.Default)
+    }.flowOn(Dispatchers.Default).stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = emptyMap()
+    )
 
     private val visibleMediaIdsFlow = visibleMediaIndexFlow
         .map { it.keys }
@@ -1205,19 +1246,28 @@ class PersonDetailViewModel(
     init {
         viewModelScope.launch(Dispatchers.Default) {
             // Defer briefly so the circular morph entrance transition paints at full 120fps first
-            delay(320L)
+            delay(360L)
             combine(
                 personContentFlow
                     .map { (it.person?.photoCount ?: 0) to (it.person?.isNamed ?: false) }
                     .distinctUntilChanged(),
                 visibleMediaIndexFlow,
+                smartRecognitionManager.progress.map { it.isIndexing }.distinctUntilChanged(),
                 possibleMatchesRefreshTick
-            ) { (count, isNamed), mediaById, _ ->
-                Triple(count, isNamed, mediaById)
-            }.collect { (photoCount, isNamed, mediaById) ->
-                if ((photoCount < 2 && !isNamed) || mediaById.isEmpty()) {
-                    possibleMatchesFlow.value = emptyList()
-                } else {
+            ) { (count, isNamed), mediaById, isIndexing, tick ->
+                Triple(count to isNamed, mediaById, isIndexing to tick)
+            }
+                .debounce(700L)
+                .collectLatest { (meta, mediaById, scanAndTick) ->
+                    val (photoCount, isNamed) = meta
+                    val (isIndexing, tick) = scanAndTick
+                    if ((photoCount < 2 && !isNamed) || mediaById.isEmpty()) {
+                        possibleMatchesFlow.value = emptyList()
+                        return@collectLatest
+                    }
+                    if (isIndexing && tick == 0 && possibleMatchesFlow.value.isNotEmpty()) {
+                        return@collectLatest
+                    }
                     val raw = runCatching {
                         smartRecognitionManager.getPossibleMatchesForPerson(
                             personId = personId,
@@ -1239,22 +1289,29 @@ class PersonDetailViewModel(
                         )
                     }
                 }
-            }
         }
         viewModelScope.launch(Dispatchers.Default) {
-            delay(460L)
+            delay(500L)
             combine(
                 personContentFlow
                     .map { it.person?.photoCount ?: 0 }
                     .distinctUntilChanged(),
                 visibleMediaIndexFlow,
+                smartRecognitionManager.progress.map { it.isIndexing }.distinctUntilChanged(),
                 uncertainRefreshTick
-            ) { count, mediaById, _ ->
-                count to mediaById
-            }.collect { (photoCount, mediaById) ->
-                if (photoCount < 4 || mediaById.isEmpty()) {
-                    uncertainFacesFlow.value = emptyList()
-                } else {
+            ) { count, mediaById, isIndexing, tick ->
+                Triple(count, mediaById, isIndexing to tick)
+            }
+                .debounce(700L)
+                .collectLatest { (photoCount, mediaById, scanAndTick) ->
+                    val (isIndexing, tick) = scanAndTick
+                    if (photoCount < 4 || mediaById.isEmpty()) {
+                        uncertainFacesFlow.value = emptyList()
+                        return@collectLatest
+                    }
+                    if (isIndexing && tick == 0 && uncertainFacesFlow.value.isNotEmpty()) {
+                        return@collectLatest
+                    }
                     val raw = runCatching {
                         smartRecognitionManager.getUncertainFacesForPerson(
                             personId = personId,
@@ -1276,7 +1333,6 @@ class PersonDetailViewModel(
                         )
                     }
                 }
-            }
         }
     }
 

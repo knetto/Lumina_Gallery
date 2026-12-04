@@ -429,12 +429,19 @@ internal class SemanticSearchEngine(private val context: Context) {
                 return null
             }
             OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                OnnxRuntimeSupport.configureSessionOptions(
+                    opts,
+                    intraOpThreads = 2,
+                    minimizeMemory = true
+                )
                 val created = env.createSession(file.absolutePath, opts)
                 visionInputName = created.inputNames.firstOrNull() ?: "pixel_values"
                 visionSession = created
                 created
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "MobileCLIP vision encoder OOM — skipping for now", oom)
+            null
         } catch (e: Exception) {
             Log.w(TAG, "MobileCLIP vision encoder unavailable", e)
             visionUnavailable = true
@@ -457,7 +464,12 @@ internal class SemanticSearchEngine(private val context: Context) {
                     return null
                 }
                 OrtSession.SessionOptions().use { opts ->
-                    OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2)
+                    OnnxRuntimeSupport.configureSessionOptions(
+                        opts,
+                        intraOpThreads = 2,
+                        isQuantizedInt8 = true,
+                        minimizeMemory = true
+                    )
                     val created = env.createSession(file.absolutePath, opts)
                     textInputName = created.inputNames.firstOrNull() ?: "input_ids"
                     textSession = created
@@ -465,6 +477,12 @@ internal class SemanticSearchEngine(private val context: Context) {
                 }
             }
             sess to tok
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "MobileCLIP text encoder OOM — releasing text session", oom)
+            runCatching { textSession?.close() }
+            textSession = null
+            tokenizer = null
+            null
         } catch (e: Exception) {
             Log.w(TAG, "MobileCLIP text encoder unavailable", e)
             textUnavailable = true
@@ -510,6 +528,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                     SemanticEmbeddingCodec.encodeInt8(vec).takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
                 }
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "MobileCLIP image encoding OOM", oom)
+            null
         } catch (e: Exception) {
             Log.w(TAG, "MobileCLIP image encoding error", e)
             null
@@ -543,6 +564,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                     } else null
                 }
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "MobileCLIP text encoding OOM", oom)
+            null
         } catch (e: Exception) {
             Log.w(TAG, "MobileCLIP text encoding error", e)
             null
@@ -587,28 +611,57 @@ internal class SemanticSearchEngine(private val context: Context) {
         val r = cachedRealFacePromptVec
         val p = cachedPosterPromptVec
         if (r != null && p != null) return r to p
-        val real1 = encodeText("a close-up photograph of a real living human face with eyes, nose, and mouth") ?: return null
-        val real2 = encodeText("a real person looking at the camera") ?: return null
-        val post1 = encodeText("a printed advertisement poster or billboard inside a shop window") ?: return null
-        val post2 = encodeText("a framed poster, magazine cover, or billboard advertisement on a wall") ?: return null
-        val avgReal = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(real1, real2))
-        val avgPost = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(post1, post2))
-        if (avgReal.size != SemanticEmbeddingCodec.EMBEDDING_DIM || avgPost.size != SemanticEmbeddingCodec.EMBEDDING_DIM) {
-            return null
-        }
-        cachedRealFacePromptVec = avgReal
-        cachedPosterPromptVec = avgPost
-        return avgReal to avgPost
+        ensureAllStaticPromptVectors()
+        val r2 = cachedRealFacePromptVec ?: return null
+        val p2 = cachedPosterPromptVec ?: return null
+        return r2 to p2
     }
 
     private fun ensureBackOfHeadPromptVector(): FloatArray? {
         cachedBackOfHeadHairPromptVec?.let { return it }
-        val h1 = encodeText("the back of a person's head showing only hair with no face visible") ?: return null
-        val h2 = encodeText("blurry hair, clothing, or neck with no eyes or face") ?: return null
-        val avg = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(h1, h2))
-        if (avg.size != SemanticEmbeddingCodec.EMBEDDING_DIM) return null
-        cachedBackOfHeadHairPromptVec = avg
-        return avg
+        ensureAllStaticPromptVectors()
+        return cachedBackOfHeadHairPromptVec
+    }
+
+    /**
+     * Computes all 3 static face/poster/hair prompt vectors in one burst and immediately releases
+     * the 43 MB MobileCLIP text ONNX session + 130k-entry BPE tokenizer (~110–125 MB RAM!) so
+     * long library scans NEVER keep the text encoder pinned in memory!
+     */
+    private fun ensureAllStaticPromptVectors() {
+        if (cachedRealFacePromptVec != null && cachedPosterPromptVec != null && cachedBackOfHeadHairPromptVec != null) {
+            return
+        }
+        try {
+            if (cachedRealFacePromptVec == null || cachedPosterPromptVec == null) {
+                val real1 = encodeText("a close-up photograph of a real living human face with eyes, nose, and mouth")
+                val real2 = encodeText("a real person looking at the camera")
+                val post1 = encodeText("a printed advertisement poster or billboard inside a shop window")
+                val post2 = encodeText("a framed poster, magazine cover, or billboard advertisement on a wall")
+                if (real1 != null && real2 != null && post1 != null && post2 != null) {
+                    val avgReal = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(real1, real2))
+                    val avgPost = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(post1, post2))
+                    if (avgReal.size == SemanticEmbeddingCodec.EMBEDDING_DIM &&
+                        avgPost.size == SemanticEmbeddingCodec.EMBEDDING_DIM
+                    ) {
+                        cachedRealFacePromptVec = avgReal
+                        cachedPosterPromptVec = avgPost
+                    }
+                }
+            }
+            if (cachedBackOfHeadHairPromptVec == null) {
+                val h1 = encodeText("the back of a person's head showing only hair with no face visible")
+                val h2 = encodeText("blurry hair, clothing, or neck with no eyes or face")
+                if (h1 != null && h2 != null) {
+                    val avg = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(h1, h2))
+                    if (avg.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                        cachedBackOfHeadHairPromptVec = avg
+                    }
+                }
+            }
+        } finally {
+            releaseTextEncoder()
+        }
     }
 
     private fun encodeFaceContextCropFloat(
@@ -659,13 +712,25 @@ internal class SemanticSearchEngine(private val context: Context) {
                     FaceClusteringEngine.l2Normalize(vec).takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
                 }
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "MobileCLIP crop verification OOM", oom)
+            null
         } catch (e: Exception) {
             Log.w(TAG, "MobileCLIP crop verification error", e)
             null
         }
     }
 
-    fun close() {
+    fun releaseTextEncoder() {
+        synchronized(textLock) {
+            runCatching { textSession?.close() }
+            textSession = null
+            tokenizer = null
+            textUnavailable = false
+        }
+    }
+
+    fun releaseVisionEncoder() {
         synchronized(visionLock) {
             runCatching { visionSession?.close() }
             visionSession = null
@@ -673,11 +738,11 @@ internal class SemanticSearchEngine(private val context: Context) {
             visionBuffers?.bitmap?.recycle()
             visionBuffers = null
         }
-        synchronized(textLock) {
-            runCatching { textSession?.close() }
-            textSession = null
-            textUnavailable = false
-        }
+    }
+
+    fun close() {
+        releaseVisionEncoder()
+        releaseTextEncoder()
     }
 
     companion object {
