@@ -358,11 +358,15 @@ class PeopleViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             // Defer incremental AI scan briefly so the entrance transition & avatars paint at 120fps
             delay(800L)
-            smartRecognitionManager.syncSmartIndex(
-                maxNewItemsPerRun = 140,
-                includeDrive = true,
-                respectWifiOnlyForDrive = true
-            )
+            if (smartRecognitionManager.isScanPausedByUser) {
+                smartRecognitionManager.refreshProgressSnapshot()
+            } else {
+                smartRecognitionManager.syncSmartIndex(
+                    maxNewItemsPerRun = 140,
+                    includeDrive = true,
+                    respectWifiOnlyForDrive = true
+                )
+            }
         }
         viewModelScope.launch(Dispatchers.Default) {
             delay(700L)
@@ -535,30 +539,35 @@ class PeopleViewModel(
             smartRecognitionManager.syncSmartIndex(
                 maxNewItemsPerRun = maxNewItems,
                 includeDrive = true,
-                respectWifiOnlyForDrive = true
+                respectWifiOnlyForDrive = true,
+                userInitiatedResume = true
             )
         }
     }
 
     fun scanEntireLibrary() {
+        val wasPaused = smartRecognitionManager.isScanPausedByUser
+        smartRecognitionManager.resumeLibraryScan()
         val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
         SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
-        snackbarFlow.value = if (onWifi) {
-            "Scanning in background on Wi-Fi · safe to lock screen"
-        } else {
-            "Scanning local photos in background · connect to Wi-Fi for Drive"
+        snackbarFlow.value = when {
+            wasPaused && onWifi -> "Resumed library scan on Wi-Fi · safe to lock screen"
+            wasPaused -> "Resumed local library scan · connect to Wi-Fi for Drive"
+            onWifi -> "Scanning in background on Wi-Fi · safe to lock screen"
+            else -> "Scanning local photos in background · connect to Wi-Fi for Drive"
         }
     }
 
     fun pauseScan() {
-        smartRecognitionManager.pauseActiveScan()
+        smartRecognitionManager.pauseLibraryScan()
         SmartScanScheduler.cancelActiveScan(appContext)
+        snackbarFlow.value = "Library scan paused · stays paused until you resume"
     }
 
     fun rebuildAllSmartIndex(clearSavedPeopleMemory: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             clearSelection()
-            smartRecognitionManager.pauseActiveScan()
+            smartRecognitionManager.pauseActiveScanForMaintenance()
             SmartScanScheduler.cancelActiveScan(appContext)
             if (clearSavedPeopleMemory) {
                 snackbarFlow.value = "Resetting People, Pets & Google backup memory…"
@@ -573,6 +582,7 @@ class PeopleViewModel(
                 snackbarFlow.value = "Rebuilding People & Objects in background (keeping saved names & combines)…"
                 smartRecognitionManager.resetAllIndexData(preserveNames = true)
             }
+            smartRecognitionManager.resumeLibraryScan()
             val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
             SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
         }

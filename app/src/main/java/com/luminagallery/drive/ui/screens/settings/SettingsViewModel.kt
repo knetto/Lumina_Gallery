@@ -255,19 +255,33 @@ class SettingsViewModel(
     }
 
     fun startFullSmartScan() {
+        val wasPaused = smartRecognitionManager.isScanPausedByUser
+        smartRecognitionManager.resumeLibraryScan()
         val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
         SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
-        snackbarFlow.value = if (onWifi) {
-            "Scanning people, pets & objects on Wi-Fi · safe to lock screen"
+        snackbarFlow.value = when {
+            wasPaused && onWifi -> "Resumed library scan on Wi-Fi · safe to lock screen"
+            wasPaused -> "Resumed local library scan · connect to Wi-Fi for Drive"
+            onWifi -> "Scanning people, pets & objects on Wi-Fi · safe to lock screen"
+            else -> "Scanning local photos in background · connect to Wi-Fi for Drive"
+        }
+    }
+
+    fun resumeSmartScan() {
+        val prog = smartRecognitionManager.progress.value
+        val hasRemaining = prog.remainingPhotos > 0 || prog.totalEligiblePhotos == 0
+        if (hasRemaining) {
+            startFullSmartScan()
         } else {
-            "Scanning local photos in background · connect to Wi-Fi for Drive"
+            smartRecognitionManager.resumeLibraryScan()
+            snackbarFlow.value = "Library scan unpaused · automatic scanning resumed"
         }
     }
 
     fun pauseSmartScan() {
-        smartRecognitionManager.pauseActiveScan()
+        smartRecognitionManager.pauseLibraryScan()
         SmartScanScheduler.cancelActiveScan(appContext)
-        snackbarFlow.value = "Paused recognition scan"
+        snackbarFlow.value = "Library scan paused · stays paused until you unpause"
     }
 
     fun pruneBlurryBackgroundFaces() {
@@ -330,7 +344,7 @@ class SettingsViewModel(
 
     fun rebuildSmartRecognitionIndex(clearSavedPeopleMemory: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
-            smartRecognitionManager.pauseActiveScan()
+            smartRecognitionManager.pauseActiveScanForMaintenance()
             SmartScanScheduler.cancelActiveScan(appContext)
             if (clearSavedPeopleMemory) {
                 snackbarFlow.value = "Resetting People, Pets & Google backup memory…"
@@ -345,6 +359,7 @@ class SettingsViewModel(
                 snackbarFlow.value = "Rebuilding People, Pets & Objects (keeping saved names & combines)…"
                 smartRecognitionManager.resetAllIndexData(preserveNames = true)
             }
+            smartRecognitionManager.resumeLibraryScan()
             val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
             SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
         }

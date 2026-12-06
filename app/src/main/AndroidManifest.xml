@@ -195,6 +195,11 @@
             </intent-filter>
         </receiver>
 
+        <!-- Notification "Pause" action for background AI library scan (persists durable user pause) -->
+        <receiver
+            android:name=".data.repository.sync.SmartScanActionReceiver"
+            android:exported="false" />
+
         <!-- FileProvider for temporary on-demand Android Share Sheet exports -->
         <provider
             android:name="androidx.core.content.FileProvider"

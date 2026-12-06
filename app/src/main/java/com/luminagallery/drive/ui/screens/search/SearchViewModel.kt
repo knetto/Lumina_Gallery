@@ -150,8 +150,10 @@ class SearchViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             // Defer background scanning briefly so opening Search renders at 120fps on Frame 0
             delay(650L)
-            launch {
-                smartRecognitionManager.syncSmartIndex(maxNewItemsPerRun = 100, includeDrive = true)
+            if (!smartRecognitionManager.isScanPausedByUser) {
+                launch {
+                    smartRecognitionManager.syncSmartIndex(maxNewItemsPerRun = 100, includeDrive = true)
+                }
             }
             val cachedLocal = localMediaRepository.getCachedAllMedia()
             if (cachedLocal.isNotEmpty()) {
@@ -806,18 +808,22 @@ class SearchViewModel(
     }
 
     fun scanEntireLibrary() {
+        val wasPaused = smartRecognitionManager.isScanPausedByUser
+        smartRecognitionManager.resumeLibraryScan()
         val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
         SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
-        snackbarFlow.value = if (onWifi) {
-            "Scanning in background on Wi-Fi · safe to lock screen"
-        } else {
-            "Scanning local photos in background · connect to Wi-Fi for Drive"
+        snackbarFlow.value = when {
+            wasPaused && onWifi -> "Resumed library scan on Wi-Fi · safe to lock screen"
+            wasPaused -> "Resumed local library scan · connect to Wi-Fi for Drive"
+            onWifi -> "Scanning in background on Wi-Fi · safe to lock screen"
+            else -> "Scanning local photos in background · connect to Wi-Fi for Drive"
         }
     }
 
     fun pauseSmartScan() {
-        smartRecognitionManager.pauseActiveScan()
+        smartRecognitionManager.pauseLibraryScan()
         SmartScanScheduler.cancelActiveScan(appContext)
+        snackbarFlow.value = "Library scan paused · stays paused until you resume"
     }
 
     fun toggleOnlyWithText() {

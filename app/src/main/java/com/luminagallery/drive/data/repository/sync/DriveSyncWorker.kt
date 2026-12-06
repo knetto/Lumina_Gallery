@@ -60,6 +60,10 @@ class MediaIndexWorker(
 ) : CoroutineWorker(appContext, workerParams) {
 
     override suspend fun doWork(): Result {
+        // Respect durable user Pause: never run periodic background library indexing while paused!
+        if (smartRecognitionManager.isScanPausedByUser) {
+            return Result.success()
+        }
         if (localMediaRepository.hasMediaPermission()) {
             val localItems = runCatching {
                 localMediaRepository.observeAllLocalMedia().first()

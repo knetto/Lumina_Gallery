@@ -306,6 +306,28 @@ class SmartRecognitionTest {
         for (outcome in listOf(ScanRunOutcome.PAUSED_BY_USER, ScanRunOutcome.COMPLETED_ALL)) {
             assertEquals(ListenableWorker.Result.success(), SmartLibraryScanWorker.resultForFullScan(outcome, 0))
         }
+        // When the user durably paused library scanning, NO outcome may ever reschedule a retry!
+        for (outcome in ScanRunOutcome.entries) {
+            assertEquals(
+                "Expected Result.success() while paused for $outcome",
+                ListenableWorker.Result.success(),
+                SmartLibraryScanWorker.resultForFullScan(outcome, attempt = 0, isPausedByUser = true)
+            )
+        }
+    }
+
+    @Test
+    fun durableUserPauseBlocksAutomaticScansUntilExplicitResume() {
+        // Automatic/background triggers (userInitiatedResume = false) MUST be blocked while paused
+        assertTrue(SmartRecognitionManager.shouldBlockLibraryScan(isPausedByUser = true, userInitiatedResume = false))
+        // Explicit user Resume / Scan now MUST bypass the pause block and unpause
+        assertFalse(SmartRecognitionManager.shouldBlockLibraryScan(isPausedByUser = true, userInitiatedResume = true))
+        // When not paused, both automatic and explicit scans are allowed
+        assertFalse(SmartRecognitionManager.shouldBlockLibraryScan(isPausedByUser = false, userInitiatedResume = false))
+        assertFalse(SmartRecognitionManager.shouldBlockLibraryScan(isPausedByUser = false, userInitiatedResume = true))
+
+        assertEquals("Library scan paused", SmartRecognitionManager.buildPausedStatusText(0))
+        assertEquals("Library scan paused · 42 remaining", SmartRecognitionManager.buildPausedStatusText(42))
     }
 
     @Test

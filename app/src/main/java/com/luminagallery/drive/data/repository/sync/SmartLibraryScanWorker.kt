@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -19,6 +20,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.luminagallery.drive.LuminaApplication
 import com.luminagallery.drive.MainActivity
 import com.luminagallery.drive.R
 import com.luminagallery.drive.data.remote.NetworkMonitor
@@ -49,6 +51,10 @@ class SmartLibraryScanWorker(
     private var lastNotificationUpdateMs: Long = 0L
 
     override suspend fun doWork(): Result {
+        if (smartRecognitionManager.isScanPausedByUser) {
+            cancelNotification(applicationContext)
+            return Result.success()
+        }
         val requireWifi = inputData.getBoolean(KEY_REQUIRE_WIFI, false)
         if (requireWifi && !networkMonitor.networkState.value.isUnmeteredWifi) {
             return Result.retry()
@@ -92,8 +98,9 @@ class SmartLibraryScanWorker(
                 respectWifiOnlyForDrive = true,
                 requireWifiThroughout = requireWifi,
                 runningInBackgroundService = true,
-                shouldStop = { isStopped },
+                shouldStop = { isStopped || smartRecognitionManager.isScanPausedByUser },
                 onProgressUpdate = { prog ->
+                    if (isStopped || smartRecognitionManager.isScanPausedByUser) return@syncSmartIndex
                     val now = System.currentTimeMillis()
                     if (wakeLock != null && (now - lastWakeLockRenewMs) >= WAKE_LOCK_RENEW_INTERVAL_MS) {
                         runCatching { wakeLock.acquire(WAKE_LOCK_SLICE_MS) }
@@ -103,17 +110,37 @@ class SmartLibraryScanWorker(
                         lastNotificationUpdateMs = now
                         updateProgressNotification(prog, requireWifi)
                     }
-                }
+                },
+                userInitiatedResume = false
             )
 
-            resultForFullScan(outcome, runAttemptCount)
+            val pausedByUser = smartRecognitionManager.isScanPausedByUser
+            if (pausedByUser) {
+                cancelNotification(applicationContext)
+            }
+            resultForFullScan(outcome, runAttemptCount, isPausedByUser = pausedByUser)
         } catch (ce: CancellationException) {
+            if (smartRecognitionManager.isScanPausedByUser) {
+                cancelNotification(applicationContext)
+            }
             throw ce
         } catch (oom: OutOfMemoryError) {
             runCatching { smartRecognitionManager.onSystemMemoryPressure(critical = true) }
-            resultForFullScan(SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH, runAttemptCount)
+            val pausedByUser = smartRecognitionManager.isScanPausedByUser
+            if (pausedByUser) cancelNotification(applicationContext)
+            resultForFullScan(
+                SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
+                runAttemptCount,
+                isPausedByUser = pausedByUser
+            )
         } catch (_: Exception) {
-            resultForFullScan(SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH, runAttemptCount)
+            val pausedByUser = smartRecognitionManager.isScanPausedByUser
+            if (pausedByUser) cancelNotification(applicationContext)
+            resultForFullScan(
+                SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
+                runAttemptCount,
+                isPausedByUser = pausedByUser
+            )
         } finally {
             runCatching {
                 if (wakeLock?.isHeld == true) wakeLock.release()
@@ -183,8 +210,15 @@ class SmartLibraryScanWorker(
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val pausePendingIntent = WorkManager.getInstance(applicationContext)
-            .createCancelPendingIntent(id)
+        val pauseIntent = Intent(applicationContext, SmartScanActionReceiver::class.java).apply {
+            action = SmartScanActionReceiver.ACTION_PAUSE_SCAN
+        }
+        val pausePendingIntent = PendingIntent.getBroadcast(
+            applicationContext,
+            PAUSE_ACTION_REQUEST_CODE,
+            pauseIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
         return NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -228,8 +262,13 @@ class SmartLibraryScanWorker(
     }
 
     companion object {
-        internal fun resultForFullScan(outcome: SmartRecognitionManager.ScanRunOutcome, attempt: Int): Result =
-            when (outcome) {
+        internal fun resultForFullScan(
+            outcome: SmartRecognitionManager.ScanRunOutcome,
+            attempt: Int,
+            isPausedByUser: Boolean = false
+        ): Result {
+            if (isPausedByUser) return Result.success()
+            return when (outcome) {
                 SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL,
                 SmartRecognitionManager.ScanRunOutcome.PAUSED_BY_USER -> Result.success()
                 SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH ->
@@ -238,14 +277,47 @@ class SmartLibraryScanWorker(
                 SmartRecognitionManager.ScanRunOutcome.MODEL_DOWNLOADING,
                 SmartRecognitionManager.ScanRunOutcome.ALREADY_BUSY -> Result.retry()
             }
+        }
+
+        internal fun cancelNotification(context: Context) {
+            runCatching {
+                val manager = context.applicationContext
+                    .getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                manager?.cancel(NOTIFICATION_ID)
+            }
+        }
 
         const val UNIQUE_WORK_NAME = "lumina_smart_ai_library_scan"
         const val KEY_REQUIRE_WIFI = "require_wifi"
         private const val CHANNEL_ID = "lumina_ai_library_scan"
         private const val NOTIFICATION_ID = 4108
+        private const val PAUSE_ACTION_REQUEST_CODE = 4109
         private const val NOTIFICATION_UPDATE_INTERVAL_MS = 1_500L
         private const val WAKE_LOCK_SLICE_MS = 25L * 60L * 1000L
         private const val WAKE_LOCK_RENEW_INTERVAL_MS = 15L * 60L * 1000L
+    }
+}
+
+/**
+ * Handles the 1-tap "Pause" action button directly on the foreground scan notification so
+ * pausing from the lock screen / notification shade persists the exact same durable user pause
+ * as pausing inside People or Settings.
+ */
+class SmartScanActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != ACTION_PAUSE_SCAN) return
+        val appContext = context.applicationContext
+        val app = appContext as? LuminaApplication
+        if (app != null) {
+            runCatching { app.container.smartRecognitionManager.pauseLibraryScan() }
+        } else {
+            SmartRecognitionManager.persistUserScanPausedFlag(appContext, paused = true)
+        }
+        SmartScanScheduler.cancelActiveScan(appContext)
+    }
+
+    companion object {
+        const val ACTION_PAUSE_SCAN = "com.luminagallery.drive.action.PAUSE_SMART_SCAN"
     }
 }
 
@@ -280,7 +352,9 @@ object SmartScanScheduler {
     }
 
     fun cancelActiveScan(context: Context) {
-        WorkManager.getInstance(context.applicationContext)
+        val appContext = context.applicationContext
+        WorkManager.getInstance(appContext)
             .cancelUniqueWork(SmartLibraryScanWorker.UNIQUE_WORK_NAME)
+        SmartLibraryScanWorker.cancelNotification(appContext)
     }
 }

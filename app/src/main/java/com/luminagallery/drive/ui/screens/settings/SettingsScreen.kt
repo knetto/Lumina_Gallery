@@ -551,10 +551,25 @@ fun SettingsScreen(
 
                     OneUiDivider()
 
+                    OneUiToggleRow(
+                        title = "Pause library scan",
+                        subtitle = when {
+                            smartProg.isPausedByUser -> "Paused · won't scan automatically until you unpause"
+                            smartProg.isIndexing -> "Scanning now · turn on to pause immediately"
+                            else -> "Pause all automatic & background People, Pets & Objects scans"
+                        },
+                        checked = smartProg.isPausedByUser,
+                        onCheckedChange = { paused ->
+                            if (paused) viewModel.pauseSmartScan() else viewModel.resumeSmartScan()
+                        }
+                    )
+
+                    OneUiDivider()
+
                     if (smartProg.isIndexing) {
                         OneUiActionRow(
                             title = "Pause recognition scan",
-                            subtitle = "Progress is saved automatically · resume anytime",
+                            subtitle = "Stops immediately · stays paused until you unpause",
                             subtitleAccent = true,
                             trailingContent = {
                                 CircularProgressIndicator(
@@ -564,6 +579,14 @@ fun SettingsScreen(
                                 )
                             },
                             onClick = viewModel::pauseSmartScan
+                        )
+                    } else if (smartProg.isPausedByUser) {
+                        OneUiActionRow(
+                            title = "Resume library scan",
+                            subtitle = "Unpauses and continues scanning from saved progress",
+                            subtitleAccent = true,
+                            enabled = !smartProg.isDownloadingModels,
+                            onClick = viewModel::startFullSmartScan
                         )
                     } else {
                         val hasRemaining = smartProg.remainingPhotos > 0 || smartProg.totalEligiblePhotos == 0
@@ -1838,6 +1861,7 @@ private fun OneUiSmartRecognitionMeterBlock(
     val titleText = when {
         progress.isDownloadingModels -> "Downloading AI models…"
         progress.isIndexing -> "Recognizing people, pets & objects"
+        progress.isPausedByUser -> "Library scan paused"
         total > 0 && progress.remainingPhotos == 0 -> "Recognition up to date"
         total > 0 -> "$percent% indexed"
         else -> "People, pets & objects"
@@ -1845,6 +1869,10 @@ private fun OneUiSmartRecognitionMeterBlock(
     val subtitleText = when {
         progress.isDownloadingModels -> "Downloading on-device models via Google Play Services"
         progress.isIndexing -> progress.statusText ?: "Scanning local & Drive · 100% on-device"
+        progress.isPausedByUser && total > 0 && progress.remainingPhotos > 0 ->
+            "${progress.remainingPhotos} remaining · stays paused until you unpause"
+        progress.isPausedByUser ->
+            "Automatic background scans stay paused until you unpause"
         total > 0 && progress.remainingPhotos > 0 -> "${progress.remainingPhotos} remaining · locked albums skipped"
         total > 0 -> "All $total eligible items indexed · 100% on-device"
         else -> "100% on-device · locked & hidden albums always skipped"

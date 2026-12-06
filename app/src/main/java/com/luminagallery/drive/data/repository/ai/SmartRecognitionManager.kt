@@ -107,6 +107,7 @@ data class SmartIndexProgress(
     val remainingPhotos: Int = 0,
     val isDownloadingModels: Boolean = false,
     val isRunningInBackground: Boolean = false,
+    val isPausedByUser: Boolean = false,
     val statusText: String? = null
 )
 
@@ -313,8 +314,24 @@ class SmartRecognitionManager(
     private var activeAiOperations: Int = 0
     @Volatile
     private var pauseRequested: Boolean = false
+    @Volatile
+    private var userScanPaused: Boolean = metaPrefs.getBoolean(KEY_SCAN_PAUSED_BY_USER, false)
+    @Volatile
+    private var activePrefetchJob: Job? = null
 
-    private val _progress = MutableStateFlow(SmartIndexProgress())
+    val isScanPausedByUser: Boolean
+        get() = userScanPaused
+
+    private val _progress = MutableStateFlow(
+        if (userScanPaused) {
+            SmartIndexProgress(
+                isPausedByUser = true,
+                statusText = buildPausedStatusText(0)
+            )
+        } else {
+            SmartIndexProgress()
+        }
+    )
     val progress: StateFlow<SmartIndexProgress> = _progress.asStateFlow()
 
     private val _rejectedMergePairs = MutableStateFlow(
@@ -1053,8 +1070,93 @@ class SmartRecognitionManager(
         }
     }
 
-    fun pauseActiveScan() {
+    private fun isScanStopRequested(shouldStop: () -> Boolean = { false }): Boolean =
+        pauseRequested || userScanPaused || shouldStop()
+
+    private suspend fun pauseAwareDelay(delayMs: Long, shouldStop: () -> Boolean = { false }): Boolean {
+        var remaining = delayMs
+        while (remaining > 0L) {
+            if (isScanStopRequested(shouldStop)) return true
+            val step = remaining.coerceAtMost(100L)
+            delay(step)
+            remaining -= step
+        }
+        return isScanStopRequested(shouldStop)
+    }
+
+    private suspend fun emitActiveProgressIfAllowed(
+        progress: SmartIndexProgress,
+        shouldStop: () -> Boolean,
+        onProgressUpdate: (suspend (SmartIndexProgress) -> Unit)?
+    ) {
+        if (isScanStopRequested(shouldStop)) return
+        _progress.value = progress
+        onProgressUpdate?.invoke(progress)
+    }
+
+    /**
+     * Durable user pause: stops any active library scan immediately, cancels prefetching,
+     * persists across screen navigation and app restarts, and blocks ALL automatic / background
+     * scans until the user explicitly resumes.
+     */
+    fun pauseLibraryScan() {
+        userScanPaused = true
         pauseRequested = true
+        activePrefetchJob?.cancel()
+        activePrefetchJob = null
+        metaPrefs.edit().putBoolean(KEY_SCAN_PAUSED_BY_USER, true).apply()
+        managerScope.launch(Dispatchers.IO) {
+            runCatching {
+                metaPrefs.edit().putBoolean(KEY_SCAN_PAUSED_BY_USER, true).commit()
+            }
+        }
+        val cur = _progress.value
+        _progress.value = cur.copy(
+            isIndexing = false,
+            isRunningInBackground = false,
+            isDownloadingModels = false,
+            isPausedByUser = true,
+            statusText = buildPausedStatusText(cur.remainingPhotos)
+        )
+    }
+
+    /**
+     * Explicitly clears the persisted user pause flag so library scanning can resume.
+     */
+    fun resumeLibraryScan() {
+        userScanPaused = false
+        pauseRequested = false
+        metaPrefs.edit().putBoolean(KEY_SCAN_PAUSED_BY_USER, false).apply()
+        managerScope.launch(Dispatchers.IO) {
+            runCatching {
+                metaPrefs.edit().putBoolean(KEY_SCAN_PAUSED_BY_USER, false).commit()
+            }
+        }
+        val cur = _progress.value
+        if (cur.isPausedByUser) {
+            _progress.value = cur.copy(
+                isPausedByUser = false,
+                statusText = if (cur.remainingPhotos > 0) {
+                    "${cur.remainingPhotos} items ready to scan"
+                } else {
+                    null
+                }
+            )
+        }
+    }
+
+    /**
+     * Transiently stops an active scan for internal maintenance (e.g. Rebuild or Prune) without
+     * persisting the durable user pause preference.
+     */
+    fun pauseActiveScanForMaintenance() {
+        pauseRequested = true
+        activePrefetchJob?.cancel()
+        activePrefetchJob = null
+    }
+
+    fun pauseActiveScan() {
+        pauseLibraryScan()
     }
 
     fun dismissMergeSuggestion(personIdA: String, personIdB: String) {
@@ -1102,7 +1204,7 @@ class SmartRecognitionManager(
      * completely intact in SQLite!
      */
     suspend fun resetAllIndexData(preserveNames: Boolean = true) = withContext(Dispatchers.IO) {
-        pauseRequested = true
+        pauseActiveScanForMaintenance()
         scanMutex.lock()
         try {
             ensurePersonMemoryMigrated()
@@ -1135,7 +1237,14 @@ class SmartRecognitionManager(
                 .putInt(KEY_FACE_DETECTION_BACKFILL_VERSION, CURRENT_FACE_DETECTION_BACKFILL_VERSION)
                 .remove(KEY_FACE_BACKFILL_CUTOFF_MS)
                 .apply()
-            _progress.value = SmartIndexProgress()
+            _progress.value = if (userScanPaused) {
+                SmartIndexProgress(
+                    isPausedByUser = true,
+                    statusText = buildPausedStatusText(0)
+                )
+            } else {
+                SmartIndexProgress()
+            }
         } finally {
             scanMutex.unlock()
         }
@@ -1346,10 +1455,14 @@ class SmartRecognitionManager(
                 total - filterUnindexedItems(allEligible, stamps).size
             }
             if (!_progress.value.isIndexing && !_progress.value.isDownloadingModels) {
+                val remaining = (total - indexed).coerceAtLeast(0)
+                val paused = userScanPaused
                 _progress.value = _progress.value.copy(
                     totalIndexedPhotos = indexed,
                     totalEligiblePhotos = total,
-                    remainingPhotos = total - indexed
+                    remainingPhotos = remaining,
+                    isPausedByUser = paused,
+                    statusText = if (paused) buildPausedStatusText(remaining) else _progress.value.statusText
                 )
             }
         }
@@ -1900,9 +2013,19 @@ class SmartRecognitionManager(
         requireWifiThroughout: Boolean = false,
         runningInBackgroundService: Boolean = false,
         shouldStop: () -> Boolean = { false },
-        onProgressUpdate: (suspend (SmartIndexProgress) -> Unit)? = null
+        onProgressUpdate: (suspend (SmartIndexProgress) -> Unit)? = null,
+        userInitiatedResume: Boolean = false
     ): ScanRunOutcome = withContext(Dispatchers.IO) {
+        if (userInitiatedResume) {
+            resumeLibraryScan()
+        } else if (shouldBlockLibraryScan(isPausedByUser = userScanPaused, userInitiatedResume = false)) {
+            return@withContext ScanRunOutcome.PAUSED_BY_USER
+        }
         if (!scanMutex.tryLock()) return@withContext ScanRunOutcome.ALREADY_BUSY
+        if (shouldBlockLibraryScan(isPausedByUser = userScanPaused, userInitiatedResume = userInitiatedResume)) {
+            scanMutex.unlock()
+            return@withContext ScanRunOutcome.PAUSED_BY_USER
+        }
         pauseRequested = false
         beginAiUsage()
         val prevThreadPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
@@ -1912,10 +2035,30 @@ class SmartRecognitionManager(
                 else Process.THREAD_PRIORITY_LESS_FAVORABLE
             )
         }
+        fun emitEarlyPauseOutcome(): ScanRunOutcome {
+            val cur = _progress.value
+            val pausedByUser = userScanPaused
+            _progress.value = cur.copy(
+                isIndexing = false,
+                isRunningInBackground = false,
+                isDownloadingModels = false,
+                isPausedByUser = pausedByUser,
+                statusText = if (pausedByUser) {
+                    buildPausedStatusText(cur.remainingPhotos)
+                } else if (cur.remainingPhotos > 0) {
+                    "Paused · ${cur.remainingPhotos} remaining"
+                } else {
+                    "Paused"
+                }
+            )
+            return ScanRunOutcome.PAUSED_BY_USER
+        }
         try {
             ensurePersonMemoryMigrated()
             ensureAiIndexVersionCurrent()
+            if (isScanStopRequested(shouldStop)) return@withContext emitEarlyPauseOutcome()
             runCatching { reconcileSavedPersonMemoriesLocked() }
+            if (isScanStopRequested(shouldStop)) return@withContext emitEarlyPauseOutcome()
 
             val blockedFolderIds = computeBlockedFolderIdsFromDb()
 
@@ -1952,23 +2095,29 @@ class SmartRecognitionManager(
 
             // Purge any previously cached face/object data that now belongs to a locked/hidden album
             purgeBlockedItemsFromCache(blockedFolderIds)
+            if (isScanStopRequested(shouldStop)) return@withContext emitEarlyPauseOutcome()
 
             // One-time fast upgrade of any legacy rotated black-corner avatars to clean unrotated
             // face-centered crops (preserves all person names, favorites, clusters, and embeddings!)
-            migrateLegacyRotatedAvatarsIfNeeded(allEligible)
+            migrateLegacyRotatedAvatarsIfNeeded(allEligible, shouldStop)
+            if (isScanStopRequested(shouldStop)) return@withContext emitEarlyPauseOutcome()
 
             // One-time fast verification pruning previously detected 3D prints, figurines & tiny
             // crowd false positives from unnamed, uncurated human clusters (runs BEFORE pet
             // backfill so stale background specks clear immediately after an app update!)
-            pruneExistingInanimateFalseFacesIfNeeded()
+            pruneExistingInanimateFalseFacesIfNeeded(shouldStop)
+            if (isScanStopRequested(shouldStop)) return@withContext emitEarlyPauseOutcome()
             consolidateSplitBirdClustersIfNeeded(alreadyHoldingScanMutex = true)
+            if (isScanStopRequested(shouldStop)) return@withContext emitEarlyPauseOutcome()
 
             // One-time targeted backfill grouping already-indexed domestic dog & cat photos into
             // Pets without re-scanning the rest of the library!
             backfillPetsFromIndexedPhotosIfNeeded(
                 allEligible = allEligible,
-                runningInBackgroundService = runningInBackgroundService
+                runningInBackgroundService = runningInBackgroundService,
+                shouldStop = shouldStop
             )
+            if (isScanStopRequested(shouldStop)) return@withContext emitEarlyPauseOutcome()
 
             var childBurstForRun: ChildPhotoBurst? = null
             suspend fun childBurst(): ChildPhotoBurst = childBurstForRun ?: loadChildPhotoBurst(allEligible).also { childBurstForRun = it }
@@ -1998,22 +2147,27 @@ class SmartRecognitionManager(
             val totalEligible = allEligible.size
             val awaitingScan = unindexedAll.size + backfillOutcome.remainingCount
             val alreadyIndexed = (totalEligible - awaitingScan).coerceAtLeast(0)
+            val stoppedByPause = backfillOutcome.stoppedByUserOrSystem || isScanStopRequested(shouldStop)
             val interruption = when {
-                backfillOutcome.stoppedByUserOrSystem -> ScanRunOutcome.PAUSED_BY_USER
+                stoppedByPause -> ScanRunOutcome.PAUSED_BY_USER
                 backfillOutcome.modelDownloading -> ScanRunOutcome.MODEL_DOWNLOADING
                 backfillOutcome.stoppedForWifi -> ScanRunOutcome.WAITING_FOR_WIFI
                 backfillOutcome.stoppedForThermal -> ScanRunOutcome.PARTIAL_BATCH
                 else -> null
             }
             if (interruption != null) {
+                val pausedByUser = userScanPaused
                 val stopped = SmartIndexProgress(
                     scannedInRun = backfillOutcome.processedCount,
                     totalInRun = backfillOutcome.processedCount + backfillOutcome.remainingCount,
                     totalIndexedPhotos = alreadyIndexed,
                     totalEligiblePhotos = totalEligible,
                     remainingPhotos = awaitingScan,
-                    isDownloadingModels = backfillOutcome.modelDownloading,
+                    isDownloadingModels = backfillOutcome.modelDownloading && !pausedByUser,
+                    isRunningInBackground = false,
+                    isPausedByUser = pausedByUser,
                     statusText = when {
+                        pausedByUser -> buildPausedStatusText(awaitingScan)
                         backfillOutcome.stoppedForThermal -> "Paused to keep device cool · $awaitingScan remaining"
                         interruption == ScanRunOutcome.MODEL_DOWNLOADING -> "Preparing on-device AI models…"
                         interruption == ScanRunOutcome.WAITING_FOR_WIFI -> "Paused · resumes automatically on Wi-Fi"
@@ -2021,7 +2175,7 @@ class SmartRecognitionManager(
                     }
                 )
                 _progress.value = stopped
-                onProgressUpdate?.invoke(stopped)
+                if (!pausedByUser) onProgressUpdate?.invoke(stopped)
                 return@withContext interruption
             }
 
@@ -2037,7 +2191,7 @@ class SmartRecognitionManager(
 
             if (unindexedAll.isEmpty()) {
                 runCatching { reconcileSavedPersonMemoriesLocked() }
-                val semanticRemaining = if (semanticSearchEngine.isAvailable) {
+                val semanticRemaining = if (semanticSearchEngine.isAvailable && !isScanStopRequested(shouldStop)) {
                     backfillSemanticEmbeddingsIfNeeded(
                         allEligible = allEligible,
                         maxItemsPerRun = maxNewItemsPerRun,
@@ -2049,6 +2203,8 @@ class SmartRecognitionManager(
                     )
                 } else 0
                 val remainingBackfill = backfillOutcome.remainingCount + semanticRemaining
+                val pausedAfterSemantic = isScanStopRequested(shouldStop)
+                val pausedByUser = userScanPaused
                 val doneProgress = SmartIndexProgress(
                     isIndexing = false,
                     scannedInRun = backfillOutcome.processedCount,
@@ -2057,7 +2213,10 @@ class SmartRecognitionManager(
                     totalEligiblePhotos = totalEligible,
                     remainingPhotos = remainingBackfill,
                     isRunningInBackground = false,
+                    isPausedByUser = pausedByUser,
                     statusText = when {
+                        pausedByUser -> buildPausedStatusText(remainingBackfill)
+                        pausedAfterSemantic -> "Paused · $remainingBackfill remaining"
                         backfillOutcome.waitingForDrive -> "Waiting for a connection to scan Drive items"
                         semanticRemaining > 0 -> "Indexing AI visual search · $semanticRemaining remaining"
                         backfillOutcome.remainingCount > 0 -> "Upgraded ${backfillOutcome.processedCount} photos · ${backfillOutcome.remainingCount} remaining"
@@ -2065,8 +2224,9 @@ class SmartRecognitionManager(
                     }
                 )
                 _progress.value = doneProgress
-                onProgressUpdate?.invoke(doneProgress)
+                if (!pausedByUser) onProgressUpdate?.invoke(doneProgress)
                 return@withContext when {
+                    pausedAfterSemantic || pausedByUser -> ScanRunOutcome.PAUSED_BY_USER
                     backfillOutcome.waitingForDrive -> ScanRunOutcome.WAITING_FOR_WIFI
                     remainingBackfill > 0 -> ScanRunOutcome.PARTIAL_BATCH
                     else -> ScanRunOutcome.COMPLETED_ALL
@@ -2076,6 +2236,7 @@ class SmartRecognitionManager(
             val prefs = runCatching { preferencesManager.getCurrentPreferences() }.getOrNull()
             val net = networkMonitor.networkState.value
             if (shouldStopScanForWifi(requireWifiThroughout = requireWifiThroughout, isUnmeteredWifi = net.isUnmeteredWifi)) {
+                val pausedByUser = userScanPaused
                 val waitingProgress = SmartIndexProgress(
                     isIndexing = false,
                     scannedInRun = 0,
@@ -2084,11 +2245,12 @@ class SmartRecognitionManager(
                     totalEligiblePhotos = totalEligible,
                     remainingPhotos = awaitingScan,
                     isRunningInBackground = false,
-                    statusText = "Paused · resumes automatically on Wi-Fi"
+                    isPausedByUser = pausedByUser,
+                    statusText = if (pausedByUser) buildPausedStatusText(awaitingScan) else "Paused · resumes automatically on Wi-Fi"
                 )
                 _progress.value = waitingProgress
-                onProgressUpdate?.invoke(waitingProgress)
-                return@withContext ScanRunOutcome.WAITING_FOR_WIFI
+                if (!pausedByUser) onProgressUpdate?.invoke(waitingProgress)
+                return@withContext if (pausedByUser) ScanRunOutcome.PAUSED_BY_USER else ScanRunOutcome.WAITING_FOR_WIFI
             }
 
             val wifiForDownload = requireWifiThroughout || (respectWifiOnlyForDrive && prefs?.wifiOnlyHighRes == true)
@@ -2101,7 +2263,10 @@ class SmartRecognitionManager(
             val runQueue = nextScanBatch(filteredByNetwork, maxNewItemsPerRun, deferredItemIds) { it.id }
 
             if (runQueue.isEmpty()) {
-                val waitMsg = if (!net.isOnline) {
+                val pausedByUser = userScanPaused
+                val waitMsg = if (pausedByUser) {
+                    buildPausedStatusText(awaitingScan)
+                } else if (!net.isOnline) {
                     "Connect to the internet to scan Google Drive items"
                 } else {
                     "Waiting for Wi-Fi to scan Google Drive thumbnails"
@@ -2114,11 +2279,12 @@ class SmartRecognitionManager(
                     totalEligiblePhotos = totalEligible,
                     remainingPhotos = awaitingScan,
                     isRunningInBackground = false,
+                    isPausedByUser = pausedByUser,
                     statusText = waitMsg
                 )
                 _progress.value = waitingProgress
-                onProgressUpdate?.invoke(waitingProgress)
-                return@withContext ScanRunOutcome.WAITING_FOR_WIFI
+                if (!pausedByUser) onProgressUpdate?.invoke(waitingProgress)
+                return@withContext if (pausedByUser) ScanRunOutcome.PAUSED_BY_USER else ScanRunOutcome.WAITING_FOR_WIFI
             }
 
             var savedMemoryLookup = loadSavedMemoryLookup()
@@ -2152,8 +2318,7 @@ class SmartRecognitionManager(
                     "Scanning new photos & videos…"
                 }
             )
-            _progress.value = initialProgress
-            onProgressUpdate?.invoke(initialProgress)
+            emitActiveProgressIfAllowed(initialProgress, shouldStop, onProgressUpdate)
 
             val pendingIndexBatch = ArrayList<PhotoSmartIndexEntity>(BATCH_WRITE_SIZE)
             val pendingFacesBatch = ArrayList<DetectedFaceEntity>(BATCH_WRITE_SIZE * 2)
@@ -2274,7 +2439,7 @@ class SmartRecognitionManager(
                 val producerJob = launch(Dispatchers.IO) {
                     try {
                         for (candidateItem in runQueue) {
-                            if (stopPrefetch.get() || pauseRequested || shouldStop()) break
+                            if (stopPrefetch.get() || isScanStopRequested(shouldStop)) break
                             if (shouldStopScanForWifi(
                                     requireWifiThroughout = requireWifiThroughout,
                                     isUnmeteredWifi = networkMonitor.networkState.value.isUnmeteredWifi
@@ -2294,7 +2459,7 @@ class SmartRecognitionManager(
                                 onSystemMemoryPressure(critical = true)
                                 null
                             }
-                            if (stopPrefetch.get() || pauseRequested || shouldStop()) {
+                            if (stopPrefetch.get() || isScanStopRequested(shouldStop)) {
                                 decoded?.recycle()
                                 break
                             }
@@ -2309,6 +2474,7 @@ class SmartRecognitionManager(
                         prefetchChannel.close()
                     }
                 }
+                activePrefetchJob = producerJob
 
                 try {
                     for (prefetched in prefetchChannel) {
@@ -2316,7 +2482,7 @@ class SmartRecognitionManager(
                         var bitmap = prefetched.bitmap
                         try {
                             currentCoroutineContext().ensureActive()
-                            if (pauseRequested || shouldStop()) {
+                            if (isScanStopRequested(shouldStop)) {
                                 stoppedByUserOrSystem = true
                                 break
                             }
@@ -2340,7 +2506,10 @@ class SmartRecognitionManager(
                                     stoppedForThermal = true
                                     break
                                 } else if (thermalDelay > 0L) {
-                                    delay(thermalDelay)
+                                    if (pauseAwareDelay(thermalDelay, shouldStop)) {
+                                        stoppedByUserOrSystem = true
+                                        break
+                                    }
                                 }
                             }
                             if (prefetched.skippedBlocked || item.parentId in activeBlockedRef.get()) {
@@ -2365,8 +2534,7 @@ class SmartRecognitionManager(
                                         requireWifi = requireWifiThroughout
                                     )
                                 )
-                                _progress.value = stepProgress
-                                onProgressUpdate?.invoke(stepProgress)
+                                emitActiveProgressIfAllowed(stepProgress, shouldStop, onProgressUpdate)
                                 continue
                             }
 
@@ -2547,8 +2715,7 @@ class SmartRecognitionManager(
                                     requireWifi = requireWifiThroughout
                                 )
                             )
-                            _progress.value = stepProgress
-                            onProgressUpdate?.invoke(stepProgress)
+                            emitActiveProgressIfAllowed(stepProgress, shouldStop, onProgressUpdate)
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (oom: OutOfMemoryError) {
@@ -2562,6 +2729,7 @@ class SmartRecognitionManager(
                         }
                     }
                 } finally {
+                    activePrefetchJob = null
                     stopPrefetch.set(true)
                     prefetchChannel.close()
                     producerJob.cancel()
@@ -2573,7 +2741,8 @@ class SmartRecognitionManager(
                 }
             }
 
-            if (stoppedForModelDownload) {
+            val pausedNow = stoppedByUserOrSystem || isScanStopRequested(shouldStop)
+            if (stoppedForModelDownload && !pausedNow) {
                 val dlProgress = SmartIndexProgress(
                     isIndexing = false,
                     scannedInRun = processedInQueue,
@@ -2583,6 +2752,7 @@ class SmartRecognitionManager(
                     remainingPhotos = (awaitingScan - newlyIndexedCount).coerceAtLeast(0),
                     isDownloadingModels = true,
                     isRunningInBackground = false,
+                    isPausedByUser = userScanPaused,
                     statusText = "Downloading on-device AI models via Google Play Services…"
                 )
                 _progress.value = dlProgress
@@ -2593,7 +2763,8 @@ class SmartRecognitionManager(
             flushPending()
 
             // Post-scan durable memory restoration (names, combines, covers) & split cluster consolidation
-            if (newlyIndexedCount > 0) {
+            // Skip heavy global consolidation when the user paused so Pause finishes immediately!
+            if (newlyIndexedCount > 0 && !pausedNow) {
                 runCatching { reconcileSavedPersonMemoriesLocked() }
                 runCatching { consolidateSplitClusters() }
             }
@@ -2601,9 +2772,11 @@ class SmartRecognitionManager(
             val finalRemaining = (awaitingScan - newlyIndexedCount).coerceAtLeast(0)
             val waitingForDrive = backfillOutcome.waitingForDrive ||
                 (!canFetchOnlineDrive && filteredByNetwork.size < unindexedAll.size)
+            val pausedByUser = userScanPaused
             val finalStatus = when {
+                pausedByUser -> buildPausedStatusText(finalRemaining)
                 stoppedForThermal && finalRemaining > 0 -> "Paused to keep device cool · $finalRemaining remaining"
-                stoppedByUserOrSystem && finalRemaining > 0 -> "Paused · $finalRemaining remaining"
+                pausedNow && finalRemaining > 0 -> "Paused · $finalRemaining remaining"
                 stoppedForWifi -> "Paused · resumes automatically on Wi-Fi"
                 waitingForDrive -> "Waiting for a connection to scan Drive items"
                 finalRemaining > 0 -> "$finalRemaining items still need scanning"
@@ -2617,36 +2790,60 @@ class SmartRecognitionManager(
                 totalEligiblePhotos = totalEligible,
                 remainingPhotos = finalRemaining,
                 isRunningInBackground = false,
+                isPausedByUser = pausedByUser,
                 statusText = finalStatus
             )
             _progress.value = finalProgress
-            onProgressUpdate?.invoke(finalProgress)
+            if (!pausedByUser) onProgressUpdate?.invoke(finalProgress)
 
             when {
+                pausedByUser || pausedNow -> ScanRunOutcome.PAUSED_BY_USER
                 stoppedForThermal -> ScanRunOutcome.PARTIAL_BATCH
-                stoppedByUserOrSystem -> ScanRunOutcome.PAUSED_BY_USER
                 stoppedForWifi || waitingForDrive -> ScanRunOutcome.WAITING_FOR_WIFI
                 finalRemaining == 0 -> ScanRunOutcome.COMPLETED_ALL
                 else -> ScanRunOutcome.PARTIAL_BATCH
             }
         } catch (ce: CancellationException) {
-            _progress.value = _progress.value.copy(isIndexing = false, isRunningInBackground = false)
+            val pausedByUser = userScanPaused
+            _progress.value = _progress.value.copy(
+                isIndexing = false,
+                isRunningInBackground = false,
+                isDownloadingModels = false,
+                isPausedByUser = pausedByUser,
+                statusText = if (pausedByUser) buildPausedStatusText(_progress.value.remainingPhotos) else _progress.value.statusText
+            )
             throw ce
         } catch (oom: OutOfMemoryError) {
             android.util.Log.w("SmartRecognition", "Library scan paused on low memory", oom)
             onSystemMemoryPressure(critical = true)
+            val pausedByUser = userScanPaused
             _progress.value = _progress.value.copy(
-                isIndexing = false, isRunningInBackground = false, isDownloadingModels = false,
-                statusText = "Scan paused (low memory) · saved progress will resume automatically"
+                isIndexing = false,
+                isRunningInBackground = false,
+                isDownloadingModels = false,
+                isPausedByUser = pausedByUser,
+                statusText = if (pausedByUser) {
+                    buildPausedStatusText(_progress.value.remainingPhotos)
+                } else {
+                    "Scan paused (low memory) · saved progress will resume automatically"
+                }
             )
-            ScanRunOutcome.PARTIAL_BATCH
+            if (pausedByUser) ScanRunOutcome.PAUSED_BY_USER else ScanRunOutcome.PARTIAL_BATCH
         } catch (e: Exception) {
             android.util.Log.w("SmartRecognition", "Library scan interrupted", e)
+            val pausedByUser = userScanPaused
             _progress.value = _progress.value.copy(
-                isIndexing = false, isRunningInBackground = false, isDownloadingModels = false,
-                statusText = "Scan interrupted · saved progress will resume on the next scan"
+                isIndexing = false,
+                isRunningInBackground = false,
+                isDownloadingModels = false,
+                isPausedByUser = pausedByUser,
+                statusText = if (pausedByUser) {
+                    buildPausedStatusText(_progress.value.remainingPhotos)
+                } else {
+                    "Scan interrupted · saved progress will resume on the next scan"
+                }
             )
-            ScanRunOutcome.PARTIAL_BATCH
+            if (pausedByUser) ScanRunOutcome.PAUSED_BY_USER else ScanRunOutcome.PARTIAL_BATCH
         } finally {
             if (prevThreadPriority != null) {
                 runCatching { Process.setThreadPriority(prevThreadPriority) }
@@ -6194,7 +6391,8 @@ class SmartRecognitionManager(
      */
     private suspend fun backfillPetsFromIndexedPhotosIfNeeded(
         allEligible: List<MediaItem>,
-        runningInBackgroundService: Boolean = false
+        runningInBackgroundService: Boolean = false,
+        shouldStop: () -> Boolean = { false }
     ) {
         val savedPetVersion = metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0)
         if (savedPetVersion >= CURRENT_PET_GROUPING_VERSION) return
@@ -6266,7 +6464,7 @@ class SmartRecognitionManager(
         var petProcessedCount = 0
         for (item in candidatePetItems) {
             currentCoroutineContext().ensureActive()
-            if (pauseRequested) {
+            if (isScanStopRequested(shouldStop)) {
                 anyDeferred = true
                 break
             }
@@ -6276,7 +6474,10 @@ class SmartRecognitionManager(
                     anyDeferred = true
                     break
                 } else if (thermalDelay > 0L) {
-                    delay(thermalDelay)
+                    if (pauseAwareDelay(thermalDelay, shouldStop)) {
+                        anyDeferred = true
+                        break
+                    }
                 }
             }
             petProcessedCount++
@@ -6351,8 +6552,10 @@ class SmartRecognitionManager(
                     recalculateClusterAfterRemoval(pid)
                 }
             }
-            runCatching { reconcileSavedPersonMemoriesLocked() }
-            runCatching { consolidateSplitClusters() }
+            if (!isScanStopRequested(shouldStop)) {
+                runCatching { reconcileSavedPersonMemoriesLocked() }
+                runCatching { consolidateSplitClusters() }
+            }
         }
         if (!anyDeferred) {
             metaPrefs.edit().putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION).apply()
@@ -6525,13 +6728,12 @@ class SmartRecognitionManager(
             isRunningInBackground = runningInBackgroundService,
             statusText = "Upgrading face detection…"
         )
-        _progress.value = startProgress
-        onProgressUpdate?.invoke(startProgress)
+        emitActiveProgressIfAllowed(startProgress, shouldStop, onProgressUpdate)
 
         for ((index, pair) in runPairs.withIndex()) {
             currentCoroutineContext().ensureActive()
             val (item, entry) = pair
-            if (pauseRequested || shouldStop()) {
+            if (isScanStopRequested(shouldStop)) {
                 stoppedByUserOrSystem = true
                 anyDeferred = true
                 break
@@ -6552,7 +6754,11 @@ class SmartRecognitionManager(
                     anyDeferred = true
                     break
                 } else if (thermalDelay > 0L) {
-                    delay(thermalDelay)
+                    if (pauseAwareDelay(thermalDelay, shouldStop)) {
+                        stoppedByUserOrSystem = true
+                        anyDeferred = true
+                        break
+                    }
                 }
             }
 
@@ -6830,15 +7036,14 @@ class SmartRecognitionManager(
                     isRunningInBackground = runningInBackgroundService,
                     statusText = "Upgrading face detection…"
                 )
-                _progress.value = stepProgress
-                onProgressUpdate?.invoke(stepProgress)
+                emitActiveProgressIfAllowed(stepProgress, shouldStop, onProgressUpdate)
             } finally {
                 bitmap.recycle()
             }
         }
 
         flushBackfillBatch()
-        if (facesAddedSinceConsolidation) {
+        if (facesAddedSinceConsolidation && !stoppedByUserOrSystem && !isScanStopRequested(shouldStop)) {
             runCatching { reconcileSavedPersonMemoriesLocked() }
             runCatching { consolidateSplitClusters() }
         }
@@ -6908,14 +7113,14 @@ class SmartRecognitionManager(
         }
 
         for (item in candidates.take(budget)) {
-            if (pauseRequested || shouldStop()) break
+            if (isScanStopRequested(shouldStop)) break
             val curNet = networkMonitor.networkState.value
             if (shouldStopScanForWifi(requireWifiThroughout = requireWifiThroughout, isUnmeteredWifi = curNet.isUnmeteredWifi)) {
                 break
             }
             val thermalDelay = currentThermalThrottleDelayMs(runningInBackground = runningInBackgroundService)
             if (thermalDelay == THERMAL_PAUSE_SENTINEL_MS) break
-            if (thermalDelay > 0L) delay(thermalDelay)
+            if (thermalDelay > 0L && pauseAwareDelay(thermalDelay, shouldStop)) break
 
             val bitmap = decodeScanBitmap(item) ?: continue
             try {
@@ -6941,8 +7146,7 @@ class SmartRecognitionManager(
                     isRunningInBackground = runningInBackgroundService,
                     statusText = "Indexing AI visual search ($processed / $budget)…"
                 )
-                _progress.value = step
-                onProgressUpdate?.invoke(step)
+                emitActiveProgressIfAllowed(step, shouldStop, onProgressUpdate)
             }
         }
         flushSemanticBatch()
@@ -7083,7 +7287,9 @@ class SmartRecognitionManager(
      * tiny blurry background false positives without touching named people or planting user
      * exclusion tombstones that would block future Rescans.
      */
-    private suspend fun pruneExistingInanimateFalseFacesIfNeeded() {
+    private suspend fun pruneExistingInanimateFalseFacesIfNeeded(
+        shouldStop: () -> Boolean = { false }
+    ) {
         recoverAutoPrunedV3TombstonesIfNeeded()
         val previousVersion = metaPrefs.getInt(KEY_INANIMATE_PRUNE_VERSION, 0)
         if (previousVersion >= CURRENT_INANIMATE_PRUNE_VERSION) return
@@ -7151,7 +7357,7 @@ class SmartRecognitionManager(
         }
 
         for (face in activeFaces) {
-            if (pauseRequested) {
+            if (isScanStopRequested(shouldStop)) {
                 interrupted = true
                 break
             }
@@ -7273,7 +7479,7 @@ class SmartRecognitionManager(
             val memoriesById = smartDao.getAllSavedPersonMemories().associateBy { it.memoryId }
             val now = System.currentTimeMillis()
             for (person in allHumans) {
-                if (pauseRequested) {
+                if (isScanStopRequested(shouldStop)) {
                     interrupted = true
                     break
                 }
@@ -8486,7 +8692,7 @@ class SmartRecognitionManager(
      * named/favorited people, pets, user-assigned faces, or forcing a full library rescan!
      */
     suspend fun pruneLowQualityUnnamedBackgroundFaces(): Int = withContext(Dispatchers.IO) {
-        if (_progress.value.isIndexing) pauseRequested = true
+        if (_progress.value.isIndexing) pauseActiveScanForMaintenance()
         scanMutex.lock()
         val cropPathsToDelete = ArrayList<String>()
         var prunedCount = 0
@@ -12415,7 +12621,10 @@ class SmartRecognitionManager(
      * the normalized face boxes already saved in Room. Preserves all person names, favorites,
      * hidden states, merges, and MobileFaceNet embeddings.
      */
-    private suspend fun migrateLegacyRotatedAvatarsIfNeeded(allEligible: List<MediaItem>) {
+    private suspend fun migrateLegacyRotatedAvatarsIfNeeded(
+        allEligible: List<MediaItem>,
+        shouldStop: () -> Boolean = { false }
+    ) {
         if (metaPrefs.getInt(KEY_AVATAR_CROP_VERSION, 1) >= CURRENT_AVATAR_CROP_VERSION) return
         val persons = smartDao.getAllPersons()
         val allFaces = smartDao.getAllActiveFacesForReconcileSync()
@@ -12448,6 +12657,11 @@ class SmartRecognitionManager(
         var anyCoverDeferred = false
         val now = System.currentTimeMillis()
         for (itemId in orderedPhotoIds) {
+            currentCoroutineContext().ensureActive()
+            if (isScanStopRequested(shouldStop)) {
+                anyCoverDeferred = true
+                break
+            }
             val facesInPhoto = groupedByPhoto[itemId].orEmpty()
             val item = itemsById[itemId] ?: continue
             val bitmap = decodeScanBitmap(item)
@@ -12774,6 +12988,7 @@ class SmartRecognitionManager(
         private const val KEY_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v6_ms"
         private const val KEY_REJECTED_MERGE_PAIRS = "rejected_merge_pairs"
         private const val KEY_PRESERVED_PROFILES = "preserved_person_profiles_json"
+        private const val KEY_SCAN_PAUSED_BY_USER = "smart_library_scan_paused_by_user"
         private const val CURRENT_AI_INDEX_VERSION = 6
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
@@ -13329,6 +13544,27 @@ class SmartRecognitionManager(
             requireWifiThroughout: Boolean,
             isUnmeteredWifi: Boolean
         ): Boolean = requireWifiThroughout && !isUnmeteredWifi
+
+        /**
+         * Returns true when a library scan request must be blocked because the user paused
+         * scanning and this call is NOT an explicit user-initiated Resume/Scan action.
+         */
+        internal fun shouldBlockLibraryScan(
+            isPausedByUser: Boolean,
+            userInitiatedResume: Boolean
+        ): Boolean = isPausedByUser && !userInitiatedResume
+
+        internal fun buildPausedStatusText(remainingPhotos: Int): String =
+            if (remainingPhotos > 0) "Library scan paused · $remainingPhotos remaining"
+            else "Library scan paused"
+
+        internal fun persistUserScanPausedFlag(context: Context, paused: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SCAN_PAUSED_BY_USER, paused)
+                .apply()
+        }
 
         /**
          * Builds a map `personId -> (adultCompanionPersonId -> sharedPhotoCount)` from active face

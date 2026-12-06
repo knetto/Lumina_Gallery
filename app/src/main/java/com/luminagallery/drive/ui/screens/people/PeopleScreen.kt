@@ -271,7 +271,7 @@ fun PeopleScreen(
         val targetIndex = visibleIdx ?: run {
             val prog = uiState.progress
             var offset = 0
-            if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0) offset += 1
+            if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0 || prog.isPausedByUser) offset += 1
             if (showCategoryChips) offset += 1
             val hasTopReviewCard = !uiState.showHiddenSection && !uiState.isSelectionMode &&
                 uiState.mergeSuggestions.isNotEmpty()
@@ -464,13 +464,38 @@ fun PeopleScreen(
                                         viewModel.optimizeAllClusters()
                                     }
                                 )
-                                DropdownMenuItem(
-                                    text = { Text("Scan entire library") },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        startBackgroundScan()
-                                    }
-                                )
+                                if (uiState.progress.isPausedByUser) {
+                                    DropdownMenuItem(
+                                        text = { Text("Resume library scan") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            startBackgroundScan()
+                                        }
+                                    )
+                                } else if (uiState.progress.isIndexing) {
+                                    DropdownMenuItem(
+                                        text = { Text("Pause library scan") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            viewModel.pauseScan()
+                                        }
+                                    )
+                                } else {
+                                    DropdownMenuItem(
+                                        text = { Text("Scan entire library") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            startBackgroundScan()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Pause library scan") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            viewModel.pauseScan()
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Rebuild People & Objects") },
                                     onClick = {
@@ -606,9 +631,9 @@ fun PeopleScreen(
                         }
                     }
             ) {
-                // Live scan status banner (shown while scanning or if remaining unindexed items exist)
+                // Live scan status banner (shown while scanning, paused by user, or if remaining unindexed items exist)
                 val prog = uiState.progress
-                if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0) {
+                if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0 || prog.isPausedByUser) {
                     item(key = "smart_scan_banner", span = { GridItemSpan(maxLineSpan) }) {
                         SmartScanProgressBanner(
                             progress = prog,
@@ -704,6 +729,7 @@ fun PeopleScreen(
                         PeopleEmptyState(
                             isHiddenView = uiState.showHiddenSection,
                             isScanning = prog.isIndexing || prog.isDownloadingModels,
+                            isPaused = prog.isPausedByUser && !prog.isIndexing,
                             onScanNow = startBackgroundScan
                         )
                     }
@@ -2181,9 +2207,17 @@ private fun SmartScanProgressBanner(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
+                        imageVector = if (progress.isPausedByUser && !progress.isIndexing) {
+                            Icons.Rounded.Pause
+                        } else {
+                            Icons.Rounded.AutoAwesome
+                        },
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = if (progress.isPausedByUser && !progress.isIndexing) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
                         modifier = Modifier.size(18.dp)
                     )
                     Column {
@@ -2191,6 +2225,7 @@ private fun SmartScanProgressBanner(
                             text = when {
                                 progress.isDownloadingModels -> "Preparing on-device AI models…"
                                 progress.isIndexing -> progress.statusText ?: "Analyzing photos & videos on-device…"
+                                progress.isPausedByUser -> progress.statusText ?: "Library scan paused"
                                 !progress.statusText.isNullOrBlank() -> progress.statusText
                                 else -> "${progress.remainingPhotos} more items ready to scan"
                             },
@@ -2200,7 +2235,14 @@ private fun SmartScanProgressBanner(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${progress.totalIndexedPhotos}/${progress.totalEligiblePhotos} indexed · Local & Drive · Locked skipped",
+                            text = when {
+                                progress.isPausedByUser && !progress.isIndexing && progress.totalEligiblePhotos > 0 ->
+                                    "${progress.totalIndexedPhotos}/${progress.totalEligiblePhotos} indexed · Stays paused until you resume"
+                                progress.isPausedByUser && !progress.isIndexing ->
+                                    "Automatic background scans paused until you resume"
+                                else ->
+                                    "${progress.totalIndexedPhotos}/${progress.totalEligiblePhotos} indexed · Local & Drive · Locked skipped"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -2210,17 +2252,27 @@ private fun SmartScanProgressBanner(
                 }
                 if (progress.isIndexing) {
                     IconButton(onClick = onPause, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Rounded.Pause, contentDescription = "Pause scan", modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Pause, contentDescription = "Pause library scan", modifier = Modifier.size(18.dp))
                     }
                 } else if (!progress.isDownloadingModels) {
-                    FilledTonalButton(
-                        onClick = onScanAll,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier.height(32.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("Scan all", fontSize = 12.sp)
+                        if (!progress.isPausedByUser && progress.statusText?.contains("Wi-Fi", ignoreCase = true) == true) {
+                            IconButton(onClick = onPause, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.Pause, contentDescription = "Pause library scan", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = onScanAll,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(if (progress.isPausedByUser) "Resume" else "Scan all", fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -2254,6 +2306,7 @@ private fun SmartScanProgressBanner(
 private fun PeopleEmptyState(
     isHiddenView: Boolean,
     isScanning: Boolean,
+    isPaused: Boolean = false,
     onScanNow: () -> Unit
 ) {
     Column(
@@ -2281,6 +2334,7 @@ private fun PeopleEmptyState(
             text = when {
                 isHiddenView -> "No hidden people"
                 isScanning -> "Finding faces on your device…"
+                isPaused -> "Library scan paused"
                 else -> "No people grouped yet"
             },
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -2320,9 +2374,13 @@ private fun PeopleEmptyState(
             if (!isScanning) {
                 Spacer(Modifier.height(4.dp))
                 Button(onClick = onScanNow, shape = RoundedCornerShape(20.dp)) {
-                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Spacer(Modifier.width(6.dp))
-                    Text("Scan photos now", fontWeight = FontWeight.SemiBold)
+                    Text(if (isPaused) "Resume library scan" else "Scan photos now", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
