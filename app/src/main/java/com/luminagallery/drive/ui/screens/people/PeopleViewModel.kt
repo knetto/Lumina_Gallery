@@ -1254,7 +1254,7 @@ class PersonDetailViewModel(
         }
 
         val hasSemanticEmbeddings = smartRecognitionManager.isSemanticSearchAvailable &&
-            base.any { (enrich.smartIndexByItem[it.id]?.semanticEmbeddingBlob?.size ?: 0) == SemanticEmbeddingCodec.EMBEDDING_DIM }
+            base.any { SemanticEmbeddingCodec.isValidEmbeddingDim(enrich.smartIndexByItem[it.id]?.semanticEmbeddingBlob?.size ?: 0) }
 
         val rawQuery = params.searchQuery.trim()
         val searched = if (rawQuery.isEmpty()) {
@@ -1275,7 +1275,7 @@ class PersonDetailViewModel(
                     val blobsById = HashMap<String, ByteArray>(structurallyFiltered.size)
                     for (item in structurallyFiltered) {
                         val blob = enrich.smartIndexByItem[item.id]?.semanticEmbeddingBlob
-                        if (blob != null && blob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                        if (blob != null && blob.size == queryVec.size) {
                             blobsById[item.id] = blob
                         }
                     }

@@ -529,6 +529,24 @@ fun ViewerScreen(
             appContainer.smartRecognitionManager.prewarmFaceContoursForPhoto(currentItem)
         }
     }
+    var overlayPixelMasks by remember(currentItem.id) {
+        mutableStateOf<Map<String, com.luminagallery.drive.data.repository.ai.SubjectPixelMask>>(emptyMap())
+    }
+    LaunchedEffect(showFaceOverlay, currentItem.id, overlayContourKey) {
+        if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
+        val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
+        if (localized.isEmpty()) {
+            overlayPixelMasks = emptyMap()
+            return@LaunchedEffect
+        }
+        val boxes = localized.associate { it.faceId to it.normalizedBox }
+        val petIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
+        overlayPixelMasks = appContainer.smartRecognitionManager.extractSubjectPixelMasksForPhoto(
+            item = currentItem,
+            faceBoxesById = boxes,
+            petFaceIds = petIds
+        )
+    }
     LaunchedEffect(showFaceOverlay, currentItem.id, overlayContourKey) {
         if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
         val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
@@ -902,6 +920,7 @@ fun ViewerScreen(
                     activePersonIds = viewModel.activePersonIds,
                     activeFaceId = activeTargetedFaceScan?.existingFaceId,
                     faceContoursByFaceId = effectiveOverlayContours,
+                    subjectPixelMasksByFaceId = overlayPixelMasks,
                     isAddBoxMode = isManualAddBoxMode,
                     adjustingBox = adjustingFaceBox,
                     onAdjustingBoxChanged = { updated -> adjustingFaceBox = updated },

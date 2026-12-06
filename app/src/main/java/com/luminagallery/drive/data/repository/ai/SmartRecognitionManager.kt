@@ -298,7 +298,9 @@ class SmartRecognitionManager(
     private val faceOutlineDetector = FaceOutlineDetector(context)
     private val subjectSaliencyEngine = SubjectSaliencyEngine(context)
     private val depthSubjectEngine = DepthSubjectEngine(context)
+    private val subjectHighlightMaskEngine = SubjectHighlightMaskEngine(context)
     private val objectEngine = ImageNetObjectEngine(context)
+    private val pixelMaskCache = android.util.LruCache<String, SubjectPixelMask>(18)
     private val metaPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val profileJson = Json { ignoreUnknownKeys = true }
 
@@ -514,6 +516,7 @@ class SmartRecognitionManager(
         faceOutlineDetector.close()
         subjectSaliencyEngine.close()
         depthSubjectEngine.close()
+        subjectHighlightMaskEngine.close()
         semanticSearchEngine.close()
     }
 
@@ -524,8 +527,10 @@ class SmartRecognitionManager(
      */
     fun onSystemMemoryPressure(critical: Boolean = false) {
         runCatching { faceContourCache.evictAll() }
+        runCatching { pixelMaskCache.evictAll() }
         runCatching { semanticSearchEngine.releaseTextEncoder() }
         runCatching { depthSubjectEngine.close() }
+        runCatching { subjectHighlightMaskEngine.close() }
         runCatching { petVisualEngine.close() }
         runCatching { yuNetDetector.close() }
         runCatching { faceOutlineDetector.close() }
@@ -612,6 +617,7 @@ class SmartRecognitionManager(
             add(petVisualEngine.activeModelAssetName)
             add(SubjectSaliencyEngine.MODEL_ASSET_NAME)
             if (depthSubjectEngine.isAvailable) add(DepthSubjectEngine.MODEL_ASSET_NAME)
+            addAll(subjectHighlightMaskEngine.activeModelAssetNames)
             addAll(semanticSearchEngine.activeModelAssetNames)
         }
         listStaleModelFilesToDelete(modelsDir, activeModels).forEach { stale ->
@@ -650,7 +656,7 @@ class SmartRecognitionManager(
     suspend fun ensureSemanticEmbeddingForItem(item: MediaItem): ByteArray? = withContext(Dispatchers.IO) {
         if (!semanticSearchEngine.isAvailable) return@withContext null
         val cached = runCatching { smartDao.getSmartIndexForPhoto(item.id)?.semanticEmbeddingBlob }.getOrNull()
-        if (cached != null && cached.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+        if (cached != null && cached.size == semanticSearchEngine.embeddingDim) {
             return@withContext cached
         }
         beginAiUsage()
@@ -769,11 +775,19 @@ class SmartRecognitionManager(
                     else -> "ArcFace MBF"
                 }
             )
-            add(if (petVisualEngine.activeModelAssetName == PetVisualEmbeddingEngine.DINOV2_ASSET_NAME) "DINOv2-Small" else "MV3+EffNet")
+            add(
+                when {
+                    petVisualEngine.isDinoBaseActive -> "DINOv2-Base"
+                    petVisualEngine.activeModelAssetName == PetVisualEmbeddingEngine.DINOV2_ASSET_NAME -> "DINOv2-Small"
+                    else -> "MV3+EffNet"
+                }
+            )
             add("U2-Net-P")
             if (depthSubjectEngine.isAvailable) add("DepthV2-Small")
             add(if (semanticSegmentationEngine.activeModelAssetName == SemanticSegmentationEngine.FLAGSHIP_MODEL_ASSET_NAME) "YOLO11m-seg" else "YOLO11s-seg")
             if (semanticSearchEngine.isAvailable) add(semanticSearchEngine.displayModelName)
+            if (subjectHighlightMaskEngine.isEdgeSamAvailable) add("EdgeSAM")
+            if (subjectHighlightMaskEngine.isSelfieMulticlassAvailable) add("SelfieSeg")
         }
         fun dirSizeBytes(dir: File): Long {
             if (!dir.exists()) return 0L
@@ -809,7 +823,7 @@ class SmartRecognitionManager(
                 runCatching { smartDao.getSemanticEmbeddingsForItems(chunk) }
                     .getOrDefault(emptyList())
                     .forEach { row ->
-                        if (row.semanticEmbeddingBlob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                        if (SemanticEmbeddingCodec.isValidEmbeddingDim(row.semanticEmbeddingBlob.size)) {
                             out[row.itemId] = row.semanticEmbeddingBlob
                         }
                     }
@@ -1265,7 +1279,11 @@ class SmartRecognitionManager(
     }
 
     private fun currentModelFingerprint(): String {
-        val vlmTag = if (semanticSearchEngine.isMobileClip2Active) "|mobileclip2_s0" else ""
+        val vlmTag = when {
+            semanticSearchEngine.isSigLip2Active -> "|siglip2_base_256"
+            semanticSearchEngine.isMobileClip2Active -> "|mobileclip2_s0"
+            else -> ""
+        }
         return "${faceEngine.activeModelAssetName}|${petVisualEngine.activeModelAssetName}$vlmTag"
     }
 
@@ -4387,7 +4405,7 @@ class SmartRecognitionManager(
                 existingFaceBoxes = merged.map { it.toNormalizedBox(imgW, imgH) },
                 imageWidth = workBitmap.width,
                 imageHeight = workBitmap.height,
-                maxTiles = 4
+                maxTiles = 6
             )
             if (headTiles.isNotEmpty()) {
                 val headRescued = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(headTiles.size * 2)
@@ -4418,7 +4436,7 @@ class SmartRecognitionManager(
                             localHits.add(FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(mlFace, sourceTileScale = hScale))
                         }
                         localHits.addAll(blazeFaceDetector.detectCandidates(headBmp, minScore = 0.56f, sourceTileScale = hScale))
-                        scrfdDetector.detect(headBmp, minScore = 0.58f, sourceTileScale = hScale)?.let(localHits::addAll)
+                        scrfdDetector.detect(headBmp, minScore = 0.52f, sourceTileScale = hScale)?.let(localHits::addAll)
                             ?: yuNetDetector.detect(headBmp)?.let(localHits::addAll)
 
                         if (localHits.isEmpty()) {
@@ -4433,6 +4451,7 @@ class SmartRecognitionManager(
                                         localHits.add(FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(mlFace, sourceTileScale = hScale))
                                     }
                                     localHits.addAll(blazeFaceDetector.detectCandidates(liftedHead, minScore = 0.56f, sourceTileScale = hScale))
+                                    scrfdDetector.detect(liftedHead, minScore = 0.54f, sourceTileScale = hScale)?.let(localHits::addAll)
                                     // If still empty (e.g. candid head tilted while looking down at a car/baby/pet),
                                     // try mild ±22° rotation on the shadow-lifted head tile!
                                     if (localHits.isEmpty()) {
@@ -4773,7 +4792,7 @@ class SmartRecognitionManager(
         val subjectSaliencyMap = precomputedSaliencyMap ?: if (needsMultiSubjectSceneModels) {
             subjectSaliencyEngine.computeSaliencyMap(bitmap)
         } else null
-        val depthSubjectMap = if (needsMultiSubjectSceneModels && depthSubjectEngine.isAvailable) {
+        var depthSubjectMap = if (needsMultiSubjectSceneModels && depthSubjectEngine.isAvailable) {
             depthSubjectEngine.computeDepthMap(bitmap)
         } else null
 
@@ -5020,16 +5039,25 @@ class SmartRecognitionManager(
                         kotlin.math.abs(cand.eulerY) >= 48f ||
                         SmartObjectVocabulary.mayContainPrintedFaces(wholePhotoMlLabels)
                     )
-                if (shouldCheckWorldKnowledgeFace &&
-                    semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
-                        source = bitmap,
-                        faceBox = detectedBox,
-                        checkPoster = true,
-                        checkStatueOrDoll = activeScene == null || yoloPersonScore < 0.65f || aiSubjectSaliency in 0f..0.25f,
-                        checkMonkey = activeScene == null || yoloPersonScore < 0.65f
-                    )
-                ) {
-                    continue
+                if (shouldCheckWorldKnowledgeFace) {
+                    val noYoloBody = activeScene != null && yoloPersonScore < 0.50f
+                    val isDepthFlatPlane = if (noYoloBody && depthSubjectEngine.isAvailable) {
+                        val dMap = depthSubjectMap ?: depthSubjectEngine.computeDepthMap(bitmap)?.also { depthSubjectMap = it }
+                        dMap?.measureFlatness(detectedBox)?.isLikelyFlatPrintedPlane == true
+                    } else {
+                        false
+                    }
+                    if (semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
+                            source = bitmap,
+                            faceBox = detectedBox,
+                            checkPoster = true,
+                            checkStatueOrDoll = activeScene == null || yoloPersonScore < 0.65f || aiSubjectSaliency in 0f..0.25f,
+                            checkMonkey = activeScene == null || yoloPersonScore < 0.65f,
+                            isDepthFlatPlane = isDepthFlatPlane
+                        )
+                    ) {
+                        continue
+                    }
                 }
 
                 // Pixel-level drawing / stencil / line-art / cel-shaded illustration / vinyl figurine veto
@@ -7125,7 +7153,7 @@ class SmartRecognitionManager(
             val bitmap = decodeScanBitmap(item) ?: continue
             try {
                 val blob = semanticSearchEngine.encodeImage(bitmap)
-                if (blob != null && blob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                if (blob != null && blob.size == semanticSearchEngine.embeddingDim) {
                     pendingUpdates.add(item.id to blob)
                     processed++
                     if (pendingUpdates.size >= 20) flushSemanticBatch()
@@ -10474,6 +10502,80 @@ class SmartRecognitionManager(
                 }
             }
             result
+            } finally {
+                bitmap.recycle()
+            }
+        } finally {
+            endAiUsage()
+        }
+    }
+
+    /**
+     * On-demand pixel-exact highlight masks for the interactive Viewer overlay:
+     *  - **Human faces -> full head (`face + hair + glasses/hat`)** via MediaPipe Selfie Multiclass 256×256.
+     *  - **Pets -> fur/ear/paw/tail silhouette** via EdgeSAM 3x (single-pass image encoder + fast box decoder).
+     * Results are cached in a small in-memory [LruCache] so reopening the overlay on the same photo is 0 ms.
+     */
+    suspend fun extractSubjectPixelMasksForPhoto(
+        item: MediaItem,
+        faceBoxesById: Map<String, PersonMemoryEngine.FaceBox>,
+        petFaceIds: Set<String> = emptySet()
+    ): Map<String, SubjectPixelMask> = withContext(Dispatchers.IO) {
+        if (faceBoxesById.isEmpty() || item.isVideo || item.isRaw) return@withContext emptyMap()
+        if (!subjectHighlightMaskEngine.isSelfieMulticlassAvailable && !subjectHighlightMaskEngine.isEdgeSamAvailable) {
+            return@withContext emptyMap()
+        }
+
+        val result = LinkedHashMap<String, SubjectPixelMask>(faceBoxesById.size)
+        val missing = ArrayList<Triple<String, PersonMemoryEngine.FaceBox, Boolean>>(faceBoxesById.size)
+        for ((faceId, box) in faceBoxesById) {
+            if (!box.isValidBox) continue
+            val isPet = faceId in petFaceIds || isPetFaceId(faceId)
+            val cacheKey = "pm:${contourCacheKey(item.id, faceId, box, isPet)}"
+            val cached = pixelMaskCache.get(cacheKey)
+            if (cached != null && !cached.alphaBitmap.isRecycled && !cached.edgeBitmap.isRecycled) {
+                result[faceId] = cached
+            } else {
+                missing.add(Triple(faceId, box, isPet))
+            }
+        }
+        if (missing.isEmpty()) return@withContext result
+
+        beginAiUsage()
+        try {
+            val bitmap = decodeInteractiveHiResBitmap(item) ?: decodeScanBitmap(item) ?: return@withContext result
+            try {
+                val humanBoxes = faceBoxesById.entries
+                    .filter { (fid, b) -> b.isValidBox && fid !in petFaceIds && !isPetFaceId(fid) }
+                    .map { it.value }
+                val photoKey = "${item.id}:${item.createdTimeEpochMs}"
+
+                for ((faceId, box, isPet) in missing) {
+                    currentCoroutineContext().ensureActive()
+                    val mask = if (isPet) {
+                        subjectHighlightMaskEngine.extractPetOrSubjectMask(
+                            source = bitmap,
+                            photoKey = photoKey,
+                            faceId = faceId,
+                            targetBox = box,
+                            humanFaceBoxes = humanBoxes,
+                            isPet = true
+                        )
+                    } else {
+                        subjectHighlightMaskEngine.extractHumanHeadMask(
+                            source = bitmap,
+                            faceId = faceId,
+                            faceBox = box,
+                            otherHumanBoxes = humanBoxes
+                        )
+                    }
+                    if (mask != null) {
+                        val cacheKey = "pm:${contourCacheKey(item.id, faceId, box, isPet)}"
+                        pixelMaskCache.put(cacheKey, mask)
+                        result[faceId] = mask
+                    }
+                }
+                result
             } finally {
                 bitmap.recycle()
             }

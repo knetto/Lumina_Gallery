@@ -1759,16 +1759,19 @@ class LocalMediaRepository(
             if (!sameDimensions || timeDeltaMs < 0L || timeDeltaMs > VISUAL_BURST_MAX_WINDOW_MS) {
                 return VisualBurstMatchKind.NONE
             }
-            val validA = embA?.takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
-            val validB = embB?.takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+            val validA = embA?.takeIf { SemanticEmbeddingCodec.isValidEmbeddingDim(it.size) }
+            val validB = embB?.takeIf { SemanticEmbeddingCodec.isValidEmbeddingDim(it.size) && validA != null && it.size == validA.size }
+            val isSigLip2 = validA != null && SemanticEmbeddingCodec.isSigLip2Dim(validA.size)
+            val rapidMinSim = if (isSigLip2) 0.82f else 0.72f
+            val retakeMinSim = if (isSigLip2) 0.91f else 0.88f
             if (timeDeltaMs <= 3_000L) {
                 if (validA == null || validB == null) return VisualBurstMatchKind.RAPID_BURST
                 val sim = SemanticEmbeddingCodec.cosineSimilarityInt8(validA, validB)
-                return if (sim >= 0.72f) VisualBurstMatchKind.RAPID_BURST else VisualBurstMatchKind.NONE
+                return if (sim >= rapidMinSim) VisualBurstMatchKind.RAPID_BURST else VisualBurstMatchKind.NONE
             }
             if (validA == null || validB == null) return VisualBurstMatchKind.NONE
             val sim = SemanticEmbeddingCodec.cosineSimilarityInt8(validA, validB)
-            return if (sim >= 0.88f) VisualBurstMatchKind.VISUAL_RETAKE else VisualBurstMatchKind.NONE
+            return if (sim >= retakeMinSim) VisualBurstMatchKind.VISUAL_RETAKE else VisualBurstMatchKind.NONE
         }
 
         /**

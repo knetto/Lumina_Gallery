@@ -49,26 +49,34 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     private var reusableOut4d: Array<Array<Array<FloatArray>>>? = null
 
     val activeModelAssetName: String
-        get() = if (runCatching { context.assets.open(DINOV2_ASSET_NAME).close(); true }.getOrDefault(false)) {
-            DINOV2_ASSET_NAME
-        } else {
-            MODEL_ASSET_NAME
+        get() = when {
+            runCatching { context.assets.open(DINOV2_BASE_ASSET_NAME).close(); true }.getOrDefault(false) -> DINOV2_BASE_ASSET_NAME
+            runCatching { context.assets.open(DINOV2_ASSET_NAME).close(); true }.getOrDefault(false) -> DINOV2_ASSET_NAME
+            else -> MODEL_ASSET_NAME
         }
+
+    val isDinoBaseActive: Boolean
+        get() = activeModelAssetName == DINOV2_BASE_ASSET_NAME
+
+    private val expectedDinoDim: Int
+        get() = if (isDinoBaseActive) DINOV2_BASE_DIM else DINOV2_DIM
 
     private val modelsDir: File by lazy {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
     }
 
     private fun materializeDinoModel(): File? = runCatching {
-        val target = File(modelsDir, DINOV2_ASSET_NAME)
+        val assetName = activeModelAssetName
+        if (assetName != DINOV2_BASE_ASSET_NAME && assetName != DINOV2_ASSET_NAME) return@runCatching null
+        val target = File(modelsDir, assetName)
         val expectedSize = runCatching {
-            context.assets.openFd(DINOV2_ASSET_NAME).use { it.length }
+            context.assets.openFd(assetName).use { it.length }
         }.getOrDefault(-1L)
         if (target.isFile && target.length() > 5_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
             return@runCatching target
         }
-        val tmp = File(modelsDir, "$DINOV2_ASSET_NAME.tmp")
-        context.assets.open(DINOV2_ASSET_NAME).use { input ->
+        val tmp = File(modelsDir, "$assetName.tmp")
+        context.assets.open(assetName).use { input ->
             FileOutputStream(tmp).use { output ->
                 input.copyTo(output, bufferSize = 64 * 1024)
             }
@@ -134,7 +142,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             session.run(mapOf(dinoInputName to tensor)).use { result ->
                 val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@runCatching null
                 val shape = outTensor.info.shape
-                val dim = if (shape.isNotEmpty()) shape.last().toInt() else DINOV2_DIM
+                val dim = if (shape.isNotEmpty()) shape.last().toInt() else expectedDinoDim
                 if (dim < 64) return@runCatching null
                 val fb = outTensor.floatBuffer
                 if (fb.remaining() < dim) return@runCatching null
@@ -235,9 +243,11 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     v2 != null -> v2
                     else -> null
                 }
-                if (bodyVec != null && bodyVec.size == DINOV2_DIM) {
+                val targetDim = expectedDinoDim
+                if (bodyVec != null && (bodyVec.size == targetDim || bodyVec.size == DINOV2_BASE_DIM || bodyVec.size == DINOV2_DIM)) {
+                    val actualDim = bodyVec.size
                     // Dual-crop Head/Upper-Body + Whole-Body DINOv2 Fusion (benchmarked +3.6% body<->closeup
-                    // recall and +2.2% same-breed margin on Oxford cats & dogs while staying 100% 384-dim compatible!)
+                    // recall and +2.2% same-breed margin on Oxford cats & dogs!)
                     val fused = if (petCrop.width >= 120 && petCrop.height >= 120) {
                         val hx0 = (petCrop.width * 0.11f).toInt().coerceIn(0, petCrop.width - 16)
                         val hx1 = (petCrop.width * 0.89f).toInt().coerceIn(hx0 + 16, petCrop.width)
@@ -276,7 +286,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                                 headScaled.recycle()
                             }
                         } else null
-                        if (headVec != null && headVec.size == DINOV2_DIM) {
+                        if (headVec != null && headVec.size == actualDim) {
                             fuseDualCropPetVectors(bodyVec, headVec, headWeight = 0.25f)
                         } else {
                             bodyVec
@@ -420,8 +430,10 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     }
 
     companion object {
+        internal const val DINOV2_BASE_ASSET_NAME = "pet_embedder_dinov2_base_int8.onnx"
         internal const val DINOV2_ASSET_NAME = "pet_embedder_dinov2_small_int8.onnx"
         private const val MODEL_ASSET_NAME = "pet_embedder_mobilenet_v3_small.tflite"
+        const val DINOV2_BASE_DIM = 768
         const val DINOV2_DIM = 384
         private const val DEFAULT_INPUT_SIZE = 224
         private const val NEUTRAL_BG_GRAY = 128

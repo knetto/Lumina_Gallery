@@ -5485,7 +5485,7 @@ object FaceClusteringEngine {
         }
         val allowSemanticFallback = isHuman &&
             cropSemanticVec != null &&
-            cropSemanticVec.size == SemanticEmbeddingCodec.EMBEDDING_DIM &&
+            SemanticEmbeddingCodec.isValidEmbeddingDim(cropSemanticVec.size) &&
             (scrfdConfidence ?: 0f) < 0.70f &&
             yoloPersonScore < 0.55f
 
@@ -5501,10 +5501,12 @@ object FaceClusteringEngine {
                 }
             }
             if (allowSemanticFallback &&
-                sig.semanticInt8.size == SemanticEmbeddingCodec.EMBEDDING_DIM
+                cropSemanticVec != null &&
+                sig.semanticInt8.size == cropSemanticVec.size
             ) {
                 val clipSim = SemanticEmbeddingCodec.scoreQueryAgainstInt8(cropSemanticVec, sig.semanticInt8)
-                if (clipSim >= 0.88f && clipSim > bestScore) {
+                val semThreshold = if (SemanticEmbeddingCodec.isSigLip2Dim(cropSemanticVec.size)) 0.91f else 0.88f
+                if (clipSim >= semThreshold && clipSim > bestScore) {
                     bestScore = clipSim
                     bestSigId = sig.signatureId
                 }

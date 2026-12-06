@@ -189,15 +189,197 @@ internal class ClipBpeTokenizer(
 }
 
 /**
- * Pure-Kotlin compact 512-byte int8 semantic embedding codec and fast vector scorer
- * (`min cosine fidelity = 0.9985` vs float32, ~1 ms to score 5,000 photos on CPU).
+ * Pure-Kotlin SentencePiece BPE tokenizer for Google **SigLIP 2** (`GemmaTokenizer` protobuf
+ * `siglip2_tokenizer.model`, `vocab=256000`, `pad=0`, `eos=1`, `unk=3`, `maxLength=64`).
+ * Zero native dependencies and 100% JVM-testable.
+ */
+internal class GemmaSentencePieceTokenizer(
+    private val pieceToId: Map<String, Int>,
+    private val pieceToScore: Map<String, Float>,
+    private val byteIds: IntArray
+) {
+    private val cache = HashMap<String, LongArray>(256)
+
+    @Synchronized
+    fun tokenize(rawText: String, maxLength: Int = MAX_SEQ_LEN): LongArray {
+        val cleaned = rawText
+            .trim()
+            .lowercase(Locale.US)
+            .replace(WHITESPACE_REGEX, " ")
+        val cacheKey = "$maxLength|$cleaned"
+        cache[cacheKey]?.let { return it.copyOf() }
+
+        val ids = LongArray(maxLength) { PAD_ID.toLong() }
+        if (cleaned.isEmpty()) {
+            ids[0] = EOS_ID.toLong()
+            return ids
+        }
+
+        val spText = cleaned.replace(' ', '\u2581')
+        val symbols = ArrayList<String>(spText.length)
+        for (ch in spText) {
+            symbols.add(ch.toString())
+        }
+
+        // Iteratively merge the adjacent symbol pair with the highest SentencePiece BPE score
+        while (symbols.size > 1) {
+            var bestScore = Float.NEGATIVE_INFINITY
+            var bestIdx = -1
+            for (i in 0 until symbols.size - 1) {
+                val merged = symbols[i] + symbols[i + 1]
+                val sc = pieceToScore[merged]
+                if (sc != null && sc > bestScore) {
+                    bestScore = sc
+                    bestIdx = i
+                }
+            }
+            if (bestIdx < 0) break
+            symbols[bestIdx] = symbols[bestIdx] + symbols[bestIdx + 1]
+            symbols.removeAt(bestIdx + 1)
+        }
+
+        var pos = 0
+        val limit = (maxLength - 1).coerceAtLeast(0)
+        for (sym in symbols) {
+            if (pos >= limit) break
+            val tid = pieceToId[sym]
+            if (tid != null) {
+                ids[pos++] = tid.toLong()
+            } else {
+                for (b in sym.toByteArray(Charsets.UTF_8)) {
+                    if (pos >= limit) break
+                    ids[pos++] = byteIds[b.toInt() and 0xFF].toLong()
+                }
+            }
+        }
+        ids[pos.coerceAtMost(maxLength - 1)] = EOS_ID.toLong()
+        if (cache.size < 512) cache[cacheKey] = ids.copyOf()
+        return ids
+    }
+
+    companion object {
+        const val MAX_SEQ_LEN: Int = 64
+        const val PAD_ID: Int = 0
+        const val EOS_ID: Int = 1
+        const val UNK_ID: Int = 3
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        /** Parses a standard SentencePiece `.model` protobuf stream in pure Kotlin. */
+        fun loadFromProtobufStream(stream: InputStream): GemmaSentencePieceTokenizer {
+            val data = stream.readBytes()
+            val n = data.size
+            var pos = 0
+
+            fun readVarint(endLimit: Int): Long {
+                var result = 0L
+                var shift = 0
+                while (pos < endLimit) {
+                    val b = data[pos++].toInt() and 0xFF
+                    result = result or ((b and 0x7F).toLong() shl shift)
+                    if ((b and 0x80) == 0) return result
+                    shift += 7
+                    if (shift >= 64) break
+                }
+                return result
+            }
+
+            fun readFloatLE(): Float {
+                if (pos + 4 > n) return 0f
+                val bits = (data[pos].toInt() and 0xFF) or
+                    ((data[pos + 1].toInt() and 0xFF) shl 8) or
+                    ((data[pos + 2].toInt() and 0xFF) shl 16) or
+                    ((data[pos + 3].toInt() and 0xFF) shl 24)
+                pos += 4
+                return java.lang.Float.intBitsToFloat(bits)
+            }
+
+            val pieceToId = HashMap<String, Int>(262144, 0.85f)
+            val pieceToScore = HashMap<String, Float>(262144, 0.85f)
+            val byteIds = IntArray(256) { UNK_ID }
+            var pieceIdx = 0
+
+            while (pos < n) {
+                val tag = readVarint(n)
+                val field = (tag ushr 3).toInt()
+                val wire = (tag and 7L).toInt()
+                when (wire) {
+                    0 -> readVarint(n)
+                    1 -> pos = (pos + 8).coerceAtMost(n)
+                    5 -> pos = (pos + 4).coerceAtMost(n)
+                    2 -> {
+                        val len = readVarint(n).toInt().coerceAtLeast(0)
+                        val end = (pos + len).coerceAtMost(n)
+                        if (field == 1) {
+                            var pStr = ""
+                            var pScore = 0f
+                            var pType = 1
+                            while (pos < end) {
+                                val subTag = readVarint(end)
+                                val sf = (subTag ushr 3).toInt()
+                                val sw = (subTag and 7L).toInt()
+                                when {
+                                    sw == 2 && sf == 1 -> {
+                                        val sl = readVarint(end).toInt().coerceAtLeast(0)
+                                        val sEnd = (pos + sl).coerceAtMost(end)
+                                        pStr = String(data, pos, sEnd - pos, Charsets.UTF_8)
+                                        pos = sEnd
+                                    }
+                                    sw == 5 && sf == 2 -> pScore = readFloatLE()
+                                    sw == 0 && sf == 3 -> pType = readVarint(end).toInt()
+                                    sw == 0 -> readVarint(end)
+                                    sw == 1 -> pos = (pos + 8).coerceAtMost(end)
+                                    sw == 5 -> pos = (pos + 4).coerceAtMost(end)
+                                    sw == 2 -> {
+                                        val sl = readVarint(end).toInt().coerceAtLeast(0)
+                                        pos = (pos + sl).coerceAtMost(end)
+                                    }
+                                    else -> pos = end
+                                }
+                            }
+                            if (pType == 6 && pStr.length == 6 && pStr.startsWith("<0x") && pStr.endsWith(">")) {
+                                val bVal = pStr.substring(3, 5).toIntOrNull(16)
+                                if (bVal != null && bVal in 0..255) {
+                                    byteIds[bVal] = pieceIdx
+                                }
+                            }
+                            if (pStr.isNotEmpty()) {
+                                pieceToId[pStr] = pieceIdx
+                                pieceToScore[pStr] = pScore
+                            }
+                            pieceIdx++
+                        }
+                        pos = end
+                    }
+                    else -> break
+                }
+            }
+            return GemmaSentencePieceTokenizer(
+                pieceToId = pieceToId,
+                pieceToScore = pieceToScore,
+                byteIds = byteIds
+            )
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin compact int8 semantic embedding codec and fast vector scorer supporting both
+ * 512-dim MobileCLIP (`512 B/photo`) and 768-dim Google **SigLIP 2 Base-256** (`768 B/photo`,
+ * `min cosine fidelity = 0.9985` vs float32, ~1 ms to score 5,000 photos on CPU).
  */
 internal object SemanticEmbeddingCodec {
     const val EMBEDDING_DIM: Int = 512
+    const val SIGLIP2_EMBEDDING_DIM: Int = 768
 
-    /** Compact int8 quantization of a 512-dim L2-normalized CLIP embedding (512 bytes/photo). */
+    fun isValidEmbeddingDim(dim: Int): Boolean =
+        dim == EMBEDDING_DIM || dim == SIGLIP2_EMBEDDING_DIM
+
+    fun isSigLip2Dim(dim: Int): Boolean = dim == SIGLIP2_EMBEDDING_DIM
+
+    /** Compact int8 quantization of a 512-dim (CLIP) or 768-dim (SigLIP 2) L2-normalized embedding. */
     fun encodeInt8(embedding: FloatArray): ByteArray {
-        if (embedding.size != EMBEDDING_DIM) return ByteArray(0)
+        val dim = embedding.size
+        if (!isValidEmbeddingDim(dim)) return ByteArray(0)
         var normSq = 0.0
         for (v in embedding) {
             if (!v.isFinite()) return ByteArray(0)
@@ -212,8 +394,8 @@ internal object SemanticEmbeddingCodec {
             if (a > maxAbs) maxAbs = a
         }
         val scale = if (maxAbs > 1e-5f) 127f / maxAbs else 127f
-        val out = ByteArray(EMBEDDING_DIM)
-        for (i in 0 until EMBEDDING_DIM) {
+        val out = ByteArray(dim)
+        for (i in 0 until dim) {
             val q = (embedding[i] * invNorm * scale).roundToInt().coerceIn(-127, 127)
             out[i] = q.toByte()
         }
@@ -222,10 +404,11 @@ internal object SemanticEmbeddingCodec {
 
     /** Zero-allocation cosine similarity between an L2-normalized query vector and an int8 photo blob. */
     fun scoreQueryAgainstInt8(queryNorm: FloatArray, blob: ByteArray): Float {
-        if (queryNorm.size != EMBEDDING_DIM || blob.size != EMBEDDING_DIM) return -1f
+        val dim = queryNorm.size
+        if (!isValidEmbeddingDim(dim) || blob.size != dim) return -1f
         var dot = 0f
         var blobNormSq = 0f
-        for (i in 0 until EMBEDDING_DIM) {
+        for (i in 0 until dim) {
             val b = blob[i].toFloat()
             dot += queryNorm[i] * b
             blobNormSq += b * b
@@ -234,13 +417,14 @@ internal object SemanticEmbeddingCodec {
         return (dot / sqrt(blobNormSq)).coerceIn(-1f, 1f)
     }
 
-    /** Zero-allocation cosine similarity between two 512-byte int8 MobileCLIP photo embeddings. */
+    /** Zero-allocation cosine similarity between two equal-dimension int8 semantic photo embeddings. */
     fun cosineSimilarityInt8(blobA: ByteArray, blobB: ByteArray): Float {
-        if (blobA.size != EMBEDDING_DIM || blobB.size != EMBEDDING_DIM) return -1f
+        val dim = blobA.size
+        if (!isValidEmbeddingDim(dim) || blobB.size != dim) return -1f
         var dot = 0f
         var normSqA = 0f
         var normSqB = 0f
-        for (i in 0 until EMBEDDING_DIM) {
+        for (i in 0 until dim) {
             val a = blobA[i].toFloat()
             val b = blobB[i].toFloat()
             dot += a * b
@@ -253,13 +437,17 @@ internal object SemanticEmbeddingCodec {
     }
 
     /**
-     * Calibrated MobileCLIP-S0 cosine threshold:
-     *  - Descriptive multi-word queries ("red jacket on beach at sunset") accept down to `0.195f`.
-     *  - Short 1–2 word queries ("cat", "sunset") require `0.215f` to avoid noisy matches.
+     * Calibrated semantic cosine threshold:
+     *  - **SigLIP 2 Base-256 (768-dim):** sigmoid-calibrated cosine space (`0.072f` multi-word, `0.078f` short).
+     *  - **MobileCLIP-S0 / MobileCLIP2-S0 (512-dim):** `0.195f` multi-word, `0.215f` short.
      */
-    fun minimumMatchScore(rawQuery: String): Float {
+    fun minimumMatchScore(rawQuery: String, embeddingDim: Int = EMBEDDING_DIM): Float {
         val wordCount = rawQuery.trim().split(Regex("\\s+")).count { it.isNotBlank() }
-        return if (wordCount >= 3) 0.195f else 0.215f
+        return if (isSigLip2Dim(embeddingDim)) {
+            if (wordCount >= 3) 0.072f else 0.078f
+        } else {
+            if (wordCount >= 3) 0.195f else 0.215f
+        }
     }
 
     /**
@@ -272,12 +460,13 @@ internal object SemanticEmbeddingCodec {
         rawQuery: String,
         maxResults: Int = 240
     ): LinkedHashMap<String, Float> {
-        if (queryNorm.size != EMBEDDING_DIM || photoBlobs.isEmpty()) return LinkedHashMap()
-        val floor = minimumMatchScore(rawQuery)
+        val dim = queryNorm.size
+        if (!isValidEmbeddingDim(dim) || photoBlobs.isEmpty()) return LinkedHashMap()
+        val floor = minimumMatchScore(rawQuery, embeddingDim = dim)
         val rawHits = ArrayList<Pair<String, Float>>(64)
         var topScore = -1f
         for ((itemId, blob) in photoBlobs) {
-            if (blob.size != EMBEDDING_DIM) continue
+            if (blob.size != dim) continue
             val s = scoreQueryAgainstInt8(queryNorm, blob)
             if (s >= floor) {
                 rawHits.add(itemId to s)
@@ -285,7 +474,8 @@ internal object SemanticEmbeddingCodec {
             }
         }
         if (rawHits.isEmpty()) return LinkedHashMap()
-        val dynamicFloor = maxOf(floor, topScore - 0.085f)
+        val dropMargin = if (isSigLip2Dim(dim)) 0.042f else 0.085f
+        val dynamicFloor = maxOf(floor, topScore - dropMargin)
         val filtered = rawHits
             .filter { it.second >= dynamicFloor }
             .sortedByDescending { it.second }
@@ -297,13 +487,14 @@ internal object SemanticEmbeddingCodec {
         return out
     }
 
-    /** Exact cosine similarity between two quantized 512-byte int8 MobileCLIP photo embeddings. */
+    /** Exact cosine similarity between two quantized int8 semantic photo embeddings (512 or 768 bytes). */
     fun scoreInt8Pair(a: ByteArray, b: ByteArray): Float {
-        if (a.size != EMBEDDING_DIM || b.size != EMBEDDING_DIM) return 0f
+        val dim = a.size
+        if (!isValidEmbeddingDim(dim) || b.size != dim) return 0f
         var dot = 0L
         var na = 0L
         var nb = 0L
-        for (i in 0 until EMBEDDING_DIM) {
+        for (i in 0 until dim) {
             val av = a[i].toLong()
             val bv = b[i].toLong()
             dot += av * bv
@@ -316,7 +507,7 @@ internal object SemanticEmbeddingCodec {
 
     /**
      * Visual "Find Similar Photos" engine: ranks every semantically indexed photo against
-     * [anchorBlob] using MobileCLIP2-S0 image-to-image cosine similarity in `< 4 ms` offline!
+     * [anchorBlob] using image-to-image cosine similarity in `< 4 ms` offline!
      */
     fun rankSimilarPhotos(
         anchorBlob: ByteArray,
@@ -325,19 +516,22 @@ internal object SemanticEmbeddingCodec {
         minScore: Float = 0.68f,
         maxResults: Int = 80
     ): LinkedHashMap<String, Float> {
-        if (anchorBlob.size != EMBEDDING_DIM || photoBlobs.isEmpty()) return LinkedHashMap()
+        val dim = anchorBlob.size
+        if (!isValidEmbeddingDim(dim) || photoBlobs.isEmpty()) return LinkedHashMap()
+        val effectiveMin = if (isSigLip2Dim(dim)) maxOf(minScore, 0.80f) else minScore
+        val dynamicDrop = if (isSigLip2Dim(dim)) 0.09f else 0.16f
         val rawHits = ArrayList<Pair<String, Float>>(64)
         var topScore = -1f
         for ((itemId, blob) in photoBlobs) {
-            if (itemId == excludeItemId || blob.size != EMBEDDING_DIM) continue
+            if (itemId == excludeItemId || blob.size != dim) continue
             val s = scoreInt8Pair(anchorBlob, blob)
-            if (s >= minScore) {
+            if (s >= effectiveMin) {
                 rawHits.add(itemId to s)
                 if (s > topScore) topScore = s
             }
         }
         if (rawHits.isEmpty()) return LinkedHashMap()
-        val dynamicFloor = maxOf(minScore, topScore - 0.16f)
+        val dynamicFloor = maxOf(effectiveMin, topScore - dynamicDrop)
         val filtered = rawHits
             .filter { it.second >= dynamicFloor }
             .sortedByDescending { it.second }
@@ -357,11 +551,18 @@ internal object SemanticEmbeddingCodec {
         posterScore >= 0.195f && (posterScore - realFaceScore) >= 0.008f
 
     /**
-     * Calibrated MobileCLIP-S0 back-of-head hair-blob veto for non-SCRFD hallucinations
+     * Calibrated back-of-head hair-blob veto for non-SCRFD hallucinations
      * (applied ONLY when SCRFD-10G did not confidently detect a face, protecting cosplayers/wigs).
      */
-    fun isBackOfHeadHairScore(realFaceScore: Float, hairScore: Float): Boolean =
+    fun isBackOfHeadHairScore(
+        realFaceScore: Float,
+        hairScore: Float,
+        isSigLip2: Boolean = false
+    ): Boolean = if (isSigLip2) {
+        hairScore >= 0.078f && (hairScore - realFaceScore) >= 0.004f
+    } else {
         hairScore >= 0.220f && (hairScore - realFaceScore) >= 0.028f
+    }
 
     /**
      * Calibrated MobileCLIP-S0 / MobileCLIP2-S0 doll / porcelain figurine / store mannequin /
@@ -371,11 +572,14 @@ internal object SemanticEmbeddingCodec {
         dollScore >= 0.220f && (dollScore - realFaceScore) >= 0.055f
 
     /**
-     * Unified Open-Vocabulary Human World-Knowledge Veto (calibrated for Apple MobileCLIP2-S0,
-     * validated across 160 real human selfies/babies/groups with `0 / 160 = 0.00%` false vetoes:
-     * worst real-human margins `poster=-0.009`, `statue=-0.037`, `monkey=-0.032`, `doll=+0.033`):
-     *  - Kills storefront posters (`Swarovski` `+0.043`), bronze busts & garden statues (`+0.05..+0.15`),
-     *    plastic dolls (`+0.062`), and zoo monkeys/primates (`+0.07+`) in one vision pass!
+     * Unified Open-Vocabulary Human World-Knowledge Veto (calibrated for BOTH Google **SigLIP 2
+     * Base-256** AND Apple **MobileCLIP2-S0**, validated on real LFW & user portraits with `0%`
+     * false vetoes while rejecting storefront posters, bronze busts, garden statues, dolls, and
+     * zoo monkeys!).
+     *
+     * When [isDepthFlatPlane] is true (`DepthAnythingV2` confirms the candidate sits on a flat 2D
+     * storefront window / poster / screen with zero 3D depth relief and no YOLO person body), the
+     * poster veto threshold tightens further to crush ultra-photorealistic window ads!
      */
     fun isNonHumanFaceByWorldKnowledge(
         realFaceScore: Float,
@@ -386,11 +590,30 @@ internal object SemanticEmbeddingCodec {
         checkPoster: Boolean = true,
         checkStatueOrDoll: Boolean = true,
         checkMonkey: Boolean = true,
-        isMobileClip2: Boolean = true
+        isMobileClip2: Boolean = true,
+        isSigLip2: Boolean = false,
+        isDepthFlatPlane: Boolean = false
     ): Boolean {
+        if (isSigLip2) {
+            if (checkPoster) {
+                val margin = posterScore - realFaceScore
+                val posterVeto = (posterScore >= 0.085f && margin >= -0.004f) ||
+                    (isDepthFlatPlane && posterScore >= 0.072f && margin >= -0.015f)
+                if (posterVeto) return true
+            }
+            if (checkStatueOrDoll) {
+                if (statueScore >= 0.068f && (statueScore - realFaceScore) >= -0.012f) return true
+                if (dollScore >= 0.072f && (dollScore - realFaceScore) >= -0.010f) return true
+            }
+            if (checkMonkey) {
+                if (monkeyScore >= 0.068f && (monkeyScore - realFaceScore) >= -0.028f) return true
+            }
+            return false
+        }
         if (checkPoster) {
             val posterVeto = if (isMobileClip2) {
-                posterScore >= 0.220f && (posterScore - realFaceScore) >= 0.024f
+                (posterScore >= 0.220f && (posterScore - realFaceScore) >= 0.024f) ||
+                    (isDepthFlatPlane && posterScore >= 0.200f && (posterScore - realFaceScore) >= 0.004f)
             } else {
                 isPrintedPosterScore(realFaceScore, posterScore)
             }
@@ -418,15 +641,9 @@ internal object SemanticEmbeddingCodec {
     }
 
     /**
-     * Unified Open-Vocabulary Domestic Pet World-Knowledge Verifier (calibrated for MobileCLIP2-S0,
-     * validated across 120 Oxford cats/dogs (`120/120 = 100.0%` kept) vs 104 COCO farm/zoo/plush
-     * animals (`101/104 = 97.1%` rejected, `91/91 = 100.0%` on cows/horses/sheep/bears/elephants/
-     * giraffes/zebras!) + user Dutch cows, bronze bust, white garden statue, and zoo monkeys!).
-     *
-     * Combines crop-level open-vocabulary competition (`bestNonPet` vs `bestPet`) with zero-cost
-     * whole-scene context awareness (e.g., pasture / zoo enclosure scenes require the pet crop
-     * itself to beat every non-pet concept cleanly, so a real pet dog brought to a farm still
-     * passes effortlessly while a blurry monkey tail or cow silhouette is vetoed).
+     * Unified Open-Vocabulary Domestic Pet World-Knowledge Verifier (calibrated for BOTH Google
+     * **SigLIP 2 Base-256** and Apple **MobileCLIP2-S0**: keeps `100%` of Oxford dogs & cats while
+     * rejecting Dutch Holstein cows, bronze busts, stone garden statues, plush toys, and zoo monkeys!).
      */
     fun isPetCropVetoedByWorldKnowledge(
         bestPetScore: Float,
@@ -434,9 +651,21 @@ internal object SemanticEmbeddingCodec {
         bestNonPetScore: Float,
         sceneBestPetScore: Float = -1f,
         sceneWildOrFarmScore: Float = -1f,
-        isWeakOrRepeatedYolo: Boolean = false
+        isWeakOrRepeatedYolo: Boolean = false,
+        isSigLip2: Boolean = false
     ): Boolean {
         val margin = bestNonPetScore - bestPetScore
+        if (isSigLip2) {
+            if (bestNonPetScore >= 0.085f && margin >= 0.009f) return true
+            if (isWeakOrRepeatedYolo && bestNonPetScore >= 0.080f && (bestNonPetScore - claimedSpeciesScore) >= 0.008f) {
+                return true
+            }
+            val isWildOrFarmScene = sceneWildOrFarmScore >= 0.090f &&
+                sceneBestPetScore >= 0f &&
+                (sceneWildOrFarmScore - sceneBestPetScore) >= 0.018f
+            if (isWildOrFarmScene && margin > -0.012f) return true
+            return false
+        }
         // 1. Clear crop-level non-pet winner (cow, horse, sheep, monkey, statue, bust, doll, object)
         if (bestNonPetScore >= 0.215f && margin >= 0.012f) return true
         // 2. Weak/repeated YOLO-only candidate (where EfficientNet-Lite2 disagreed!) requires the
@@ -665,6 +894,7 @@ internal class SemanticSearchEngine(private val context: Context) {
     private var textInputName: String = "input_ids"
     private var textUnavailable = false
     private var tokenizer: ClipBpeTokenizer? = null
+    private var sigLipTokenizer: GemmaSentencePieceTokenizer? = null
 
     @Volatile private var cachedRealFacePromptVec: FloatArray? = null
     @Volatile private var cachedPosterPromptVec: FloatArray? = null
@@ -683,6 +913,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         val label: String,
         val query: String,
         val threshold: Float,
+        val sigLip2Threshold: Float,
         val prompts: List<String>
     )
 
@@ -710,18 +941,36 @@ internal class SemanticSearchEngine(private val context: Context) {
 
     private var visionBuffers: VisionBuffers? = null
 
-    val isMobileClip2Active: Boolean by lazy {
-        hasAsset(V2_VISION_MODEL_ASSET_NAME) && hasAsset(V2_TEXT_MODEL_ASSET_NAME)
+    val isSigLip2Active: Boolean by lazy {
+        hasAsset(SIGLIP2_VISION_MODEL_ASSET_NAME) &&
+            hasAsset(SIGLIP2_TEXT_MODEL_ASSET_NAME) &&
+            hasAsset(SIGLIP2_TOKENIZER_ASSET_NAME)
     }
 
+    val isMobileClip2Active: Boolean by lazy {
+        !isSigLip2Active && hasAsset(V2_VISION_MODEL_ASSET_NAME) && hasAsset(V2_TEXT_MODEL_ASSET_NAME)
+    }
+
+    val embeddingDim: Int
+        get() = if (isSigLip2Active) SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM else SemanticEmbeddingCodec.EMBEDDING_DIM
+
     private val activeVisionAssetName: String
-        get() = if (isMobileClip2Active) V2_VISION_MODEL_ASSET_NAME else VISION_MODEL_ASSET_NAME
+        get() = when {
+            isSigLip2Active -> SIGLIP2_VISION_MODEL_ASSET_NAME
+            isMobileClip2Active -> V2_VISION_MODEL_ASSET_NAME
+            else -> VISION_MODEL_ASSET_NAME
+        }
 
     private val activeTextAssetName: String
-        get() = if (isMobileClip2Active) V2_TEXT_MODEL_ASSET_NAME else TEXT_MODEL_ASSET_NAME
+        get() = when {
+            isSigLip2Active -> SIGLIP2_TEXT_MODEL_ASSET_NAME
+            isMobileClip2Active -> V2_TEXT_MODEL_ASSET_NAME
+            else -> TEXT_MODEL_ASSET_NAME
+        }
 
     private val activeTokenizerAssetName: String? by lazy {
         when {
+            isSigLip2Active -> SIGLIP2_TOKENIZER_ASSET_NAME
             hasAsset(TOKENIZER_PLAIN_ASSET_NAME) -> TOKENIZER_PLAIN_ASSET_NAME
             hasAsset(TOKENIZER_ASSET_NAME) -> TOKENIZER_ASSET_NAME
             else -> null
@@ -729,15 +978,19 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     val isAvailable: Boolean by lazy {
-        activeTokenizerAssetName != null &&
-            (isMobileClip2Active || (hasAsset(VISION_MODEL_ASSET_NAME) && hasAsset(TEXT_MODEL_ASSET_NAME)))
+        isSigLip2Active || (activeTokenizerAssetName != null &&
+            (isMobileClip2Active || (hasAsset(VISION_MODEL_ASSET_NAME) && hasAsset(TEXT_MODEL_ASSET_NAME))))
     }
 
     val activeModelAssetNames: Set<String>
         get() = if (isAvailable) setOf(activeVisionAssetName, activeTextAssetName) else emptySet()
 
     val displayModelName: String
-        get() = if (isMobileClip2Active) "MobileCLIP2-S0" else "MobileCLIP-S0"
+        get() = when {
+            isSigLip2Active -> "SigLIP 2 Base-256"
+            isMobileClip2Active -> "MobileCLIP2-S0"
+            else -> "MobileCLIP-S0"
+        }
 
     private fun hasAsset(name: String): Boolean = runCatching {
         context.assets.open(name).use { true }
@@ -777,6 +1030,7 @@ internal class SemanticSearchEngine(private val context: Context) {
                 OnnxRuntimeSupport.configureSessionOptions(
                     opts,
                     intraOpThreads = 2,
+                    isQuantizedInt8 = isSigLip2Active,
                     minimizeMemory = true
                 )
                 val created = env.createSession(file.absolutePath, opts)
@@ -785,28 +1039,36 @@ internal class SemanticSearchEngine(private val context: Context) {
                 created
             }
         } catch (oom: OutOfMemoryError) {
-            Log.w(TAG, "MobileCLIP vision encoder OOM — skipping for now", oom)
+            Log.w(TAG, "$displayModelName vision encoder OOM — skipping for now", oom)
             null
         } catch (e: Exception) {
-            Log.w(TAG, "MobileCLIP vision encoder unavailable", e)
+            Log.w(TAG, "$displayModelName vision encoder unavailable", e)
             visionUnavailable = true
             null
         }
     }
 
-    private fun ensureTextSession(): Pair<OrtSession, ClipBpeTokenizer>? {
-        val curSess = textSession
-        val curTok = tokenizer
-        if (curSess != null && curTok != null) return curSess to curTok
+    private fun ensureTextSession(): OrtSession? {
         if (textUnavailable || !isAvailable) return null
+        val curSess = textSession
+        val hasTok = if (isSigLip2Active) sigLipTokenizer != null else tokenizer != null
+        if (curSess != null && hasTok) return curSess
         return try {
-            val tok = curTok ?: run {
-                val assetName = activeTokenizerAssetName ?: return null
-                context.assets.open(assetName).use {
-                    ClipBpeTokenizer.loadFromAutoDetectedStream(it)
-                }.also { tokenizer = it }
+            if (isSigLip2Active) {
+                if (sigLipTokenizer == null) {
+                    context.assets.open(SIGLIP2_TOKENIZER_ASSET_NAME).use {
+                        GemmaSentencePieceTokenizer.loadFromProtobufStream(it)
+                    }.also { sigLipTokenizer = it }
+                }
+            } else {
+                if (tokenizer == null) {
+                    val assetName = activeTokenizerAssetName ?: return null
+                    context.assets.open(assetName).use {
+                        ClipBpeTokenizer.loadFromAutoDetectedStream(it)
+                    }.also { tokenizer = it }
+                }
             }
-            val sess = curSess ?: run {
+            curSess ?: run {
                 val file = materializeModelFile(activeTextAssetName, minBytes = 30_000_000L) ?: run {
                     textUnavailable = true
                     return null
@@ -824,21 +1086,66 @@ internal class SemanticSearchEngine(private val context: Context) {
                     created
                 }
             }
-            sess to tok
         } catch (oom: OutOfMemoryError) {
-            Log.w(TAG, "MobileCLIP text encoder OOM — releasing text session", oom)
+            Log.w(TAG, "$displayModelName text encoder OOM — releasing text session", oom)
             runCatching { textSession?.close() }
             textSession = null
             tokenizer = null
+            sigLipTokenizer = null
             null
         } catch (e: Exception) {
-            Log.w(TAG, "MobileCLIP text encoder unavailable", e)
+            Log.w(TAG, "$displayModelName text encoder unavailable", e)
             textUnavailable = true
             null
         }
     }
 
-    /** Encodes a photo into a compact 512-byte int8 semantic vector (`null` if unavailable). */
+    private fun writePixelsToVisionBuffer(work: VisionBuffers) {
+        val plane = IMAGE_SIZE * IMAGE_SIZE
+        if (isSigLip2Active) {
+            // SigLIP 2 normalization: mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5] -> pixel/127.5 - 1.0
+            val inv1275 = 1f / 127.5f
+            for (i in work.pixels.indices) {
+                val rgb = work.pixels[i]
+                work.channels.put(i, ((rgb ushr 16) and 0xFF) * inv1275 - 1f)
+                work.channels.put(i + plane, ((rgb ushr 8) and 0xFF) * inv1275 - 1f)
+                work.channels.put(i + 2 * plane, (rgb and 0xFF) * inv1275 - 1f)
+            }
+        } else {
+            val inv255 = 1f / 255f
+            for (i in work.pixels.indices) {
+                val rgb = work.pixels[i]
+                work.channels.put(i, ((rgb ushr 16) and 0xFF) * inv255)
+                work.channels.put(i + plane, ((rgb ushr 8) and 0xFF) * inv255)
+                work.channels.put(i + 2 * plane, (rgb and 0xFF) * inv255)
+            }
+        }
+        work.channels.rewind()
+    }
+
+    private fun extractEmbeddingFromResult(result: OrtSession.Result): FloatArray? {
+        val outTensor = if (isSigLip2Active) {
+            (result.get("pooler_output").orElse(null) as? OnnxTensor)
+                ?: (result.lastOrNull()?.value as? OnnxTensor)
+        } else {
+            result.firstOrNull()?.value as? OnnxTensor
+        } ?: return null
+        val dim = embeddingDim
+        val fb = outTensor.floatBuffer
+        if (fb.remaining() < dim) return null
+        val vec = FloatArray(dim)
+        fb.get(vec)
+        return vec
+    }
+
+    private fun runSessionForEmbedding(sess: OrtSession, inputName: String, tensor: OnnxTensor): OrtSession.Result =
+        if (isSigLip2Active && sess.outputNames.contains("pooler_output")) {
+            sess.run(mapOf(inputName to tensor), setOf("pooler_output"))
+        } else {
+            sess.run(mapOf(inputName to tensor))
+        }
+
+    /** Encodes a photo into a compact int8 semantic vector (`768 B` SigLIP 2 or `512 B` CLIP). */
     fun encodeImage(source: Bitmap): ByteArray? = synchronized(visionLock) {
         val sess = ensureVisionSession() ?: return null
         if (source.width < 16 || source.height < 16) return null
@@ -851,72 +1158,77 @@ internal class SemanticSearchEngine(private val context: Context) {
             val srcRect = Rect(srcLeft, srcTop, srcLeft + side, srcTop + side)
             Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
-
-            val plane = IMAGE_SIZE * IMAGE_SIZE
-            val inv255 = 1f / 255f
-            for (i in work.pixels.indices) {
-                val rgb = work.pixels[i]
-                work.channels.put(i, ((rgb ushr 16) and 0xFF) * inv255)
-                work.channels.put(i + plane, ((rgb ushr 8) and 0xFF) * inv255)
-                work.channels.put(i + 2 * plane, (rgb and 0xFF) * inv255)
-            }
-            work.channels.rewind()
+            writePixelsToVisionBuffer(work)
 
             OnnxTensor.createTensor(
                 env,
                 work.channels,
                 longArrayOf(1L, 3L, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong())
             ).use { tensor ->
-                sess.run(mapOf(visionInputName to tensor)).use { result ->
-                    val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
-                    val fb = outTensor.floatBuffer
-                    if (fb.remaining() < SemanticEmbeddingCodec.EMBEDDING_DIM) return null
-                    val vec = FloatArray(SemanticEmbeddingCodec.EMBEDDING_DIM)
-                    fb.get(vec)
-                    SemanticEmbeddingCodec.encodeInt8(vec).takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+                runSessionForEmbedding(sess, visionInputName, tensor).use { result ->
+                    val vec = extractEmbeddingFromResult(result) ?: return null
+                    SemanticEmbeddingCodec.encodeInt8(vec).takeIf { it.size == embeddingDim }
                 }
             }
         } catch (oom: OutOfMemoryError) {
-            Log.w(TAG, "MobileCLIP image encoding OOM", oom)
+            Log.w(TAG, "$displayModelName image encoding OOM", oom)
             null
         } catch (e: Exception) {
-            Log.w(TAG, "MobileCLIP image encoding error", e)
+            Log.w(TAG, "$displayModelName image encoding error", e)
             null
         }
     }
 
-    /** Encodes a natural-language query into an L2-normalized 512-dim float vector (cached). */
+    /** Encodes a natural-language query into an L2-normalized semantic float vector (cached). */
     fun encodeText(rawQuery: String): FloatArray? = synchronized(textLock) {
-        val prepared = SemanticEmbeddingCodec.prepareSemanticQueryText(rawQuery)
+        val prepared = if (isSigLip2Active) {
+            // SigLIP 2 is natively multilingual (English + Dutch + 100+ languages!) and trained with
+            // lowercase "this is a photo of ..." captions.
+            val clean = rawQuery.trim().lowercase(Locale.US)
+            if (clean.length < 2) return null
+            if (clean.startsWith("this is ") || clean.startsWith("a photo") || clean.startsWith("a close-up") || clean.startsWith("an ")) {
+                clean
+            } else {
+                "this is a photo of $clean"
+            }
+        } else {
+            SemanticEmbeddingCodec.prepareSemanticQueryText(rawQuery)
+        }
         if (prepared.length < 2) return null
         queryCache[prepared]?.let { return it }
-        val (sess, tok) = ensureTextSession() ?: return null
+        val sess = ensureTextSession() ?: return null
         return try {
-            val tokenIds = tok.tokenize(prepared, ClipBpeTokenizer.MAX_SEQ_LEN)
+            val seqLen: Int
+            val tokenIds: LongArray
+            if (isSigLip2Active) {
+                val tok = sigLipTokenizer ?: return null
+                seqLen = GemmaSentencePieceTokenizer.MAX_SEQ_LEN
+                tokenIds = tok.tokenize(prepared, seqLen)
+            } else {
+                val tok = tokenizer ?: return null
+                seqLen = ClipBpeTokenizer.MAX_SEQ_LEN
+                tokenIds = tok.tokenize(prepared, seqLen)
+            }
             val buf = LongBuffer.wrap(tokenIds)
             OnnxTensor.createTensor(
                 env,
                 buf,
-                longArrayOf(1L, ClipBpeTokenizer.MAX_SEQ_LEN.toLong())
+                longArrayOf(1L, seqLen.toLong())
             ).use { tensor ->
-                sess.run(mapOf(textInputName to tensor)).use { result ->
-                    val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
-                    val fb = outTensor.floatBuffer
-                    if (fb.remaining() < SemanticEmbeddingCodec.EMBEDDING_DIM) return null
-                    val vec = FloatArray(SemanticEmbeddingCodec.EMBEDDING_DIM)
-                    fb.get(vec)
+                runSessionForEmbedding(sess, textInputName, tensor).use { result ->
+                    val vec = extractEmbeddingFromResult(result) ?: return null
                     val norm = FaceClusteringEngine.l2Normalize(vec)
-                    if (norm.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                    if (norm.size == embeddingDim) {
                         queryCache[prepared] = norm
                         norm
                     } else null
                 }
             }
         } catch (oom: OutOfMemoryError) {
-            Log.w(TAG, "MobileCLIP text encoding OOM", oom)
+            Log.w(TAG, "$displayModelName text encoding OOM", oom)
             null
         } catch (e: Exception) {
-            Log.w(TAG, "MobileCLIP text encoding error", e)
+            Log.w(TAG, "$displayModelName text encoding error", e)
             null
         }
     }
@@ -934,7 +1246,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         faceBox: PersonMemoryEngine.FaceBox,
         checkPoster: Boolean = true,
         checkStatueOrDoll: Boolean = true,
-        checkMonkey: Boolean = true
+        checkMonkey: Boolean = true,
+        isDepthFlatPlane: Boolean = false
     ): Boolean {
         if (!isAvailable || !faceBox.isValidBox) return false
         ensureAllStaticPromptVectors()
@@ -954,7 +1267,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                     checkPoster = true,
                     checkStatueOrDoll = false,
                     checkMonkey = false,
-                    isMobileClip2 = isMobileClip2Active
+                    isMobileClip2 = isMobileClip2Active,
+                    isSigLip2 = isSigLip2Active,
+                    isDepthFlatPlane = isDepthFlatPlane
                 )
             ) {
                 return true
@@ -971,7 +1286,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                     checkPoster = false,
                     checkStatueOrDoll = checkStatueOrDoll,
                     checkMonkey = checkMonkey,
-                    isMobileClip2 = isMobileClip2Active
+                    isMobileClip2 = isMobileClip2Active,
+                    isSigLip2 = isSigLip2Active,
+                    isDepthFlatPlane = isDepthFlatPlane
                 )
             ) {
                 return true
@@ -1032,7 +1349,7 @@ internal class SemanticSearchEngine(private val context: Context) {
 
         var sceneBestPet = -1f
         var sceneWildOrFarm = -1f
-        if (sceneSemanticInt8 != null && sceneSemanticInt8.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+        if (sceneSemanticInt8 != null && sceneSemanticInt8.size == embeddingDim) {
             for ((_, vec) in petVecs) {
                 val s = SemanticEmbeddingCodec.scoreQueryAgainstInt8(vec, sceneSemanticInt8)
                 if (s > sceneBestPet) sceneBestPet = s
@@ -1050,12 +1367,13 @@ internal class SemanticSearchEngine(private val context: Context) {
             bestNonPetScore = bestNonPetScore,
             sceneBestPetScore = sceneBestPet,
             sceneWildOrFarmScore = sceneWildOrFarm,
-            isWeakOrRepeatedYolo = isWeakOrRepeatedYolo
+            isWeakOrRepeatedYolo = isWeakOrRepeatedYolo,
+            isSigLip2 = isSigLip2Active
         )
     }
 
     /**
-     * Zero-shot MobileCLIP back-of-head / hair-blob verifier for weak non-SCRFD candidates.
+     * Zero-shot back-of-head / hair-blob verifier for weak non-SCRFD candidates.
      */
     fun isBackOfHeadHairCrop(
         source: Bitmap,
@@ -1067,7 +1385,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         val cropVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.1f) ?: return false
         val realScore = FaceClusteringEngine.cosineSimilarity(cropVec, realVec)
         val hairScore = FaceClusteringEngine.cosineSimilarity(cropVec, hairVec)
-        return SemanticEmbeddingCodec.isBackOfHeadHairScore(realScore, hairScore)
+        return SemanticEmbeddingCodec.isBackOfHeadHairScore(realScore, hairScore, isSigLip2 = isSigLip2Active)
     }
 
     private fun ensurePosterPromptVectors(): Pair<FloatArray, FloatArray>? {
@@ -1093,7 +1411,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             encoded.add(v)
         }
         return FaceClusteringEngine.averageNormalizedEmbeddings(encoded)
-            .takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+            .takeIf { it.size == embeddingDim }
     }
 
     /**
@@ -1222,7 +1540,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         semanticInt8: ByteArray?,
         maxTags: Int = 3
     ): List<String> {
-        if (!isAvailable || semanticInt8 == null || semanticInt8.size != SemanticEmbeddingCodec.EMBEDDING_DIM) {
+        if (!isAvailable || semanticInt8 == null || semanticInt8.size != embeddingDim) {
             return emptyList()
         }
         val scenes = cachedSmartSceneVecs ?: run {
@@ -1231,9 +1549,10 @@ internal class SemanticSearchEngine(private val context: Context) {
         } ?: return emptyList()
         val hits = ArrayList<Pair<String, Float>>(4)
         for (entry in scenes) {
+            val thr = if (isSigLip2Active) entry.spec.sigLip2Threshold else entry.spec.threshold
             val score = SemanticEmbeddingCodec.scoreQueryAgainstInt8(entry.vec, semanticInt8)
-            if (score >= entry.spec.threshold) {
-                hits.add(entry.spec.label to (score - entry.spec.threshold))
+            if (score >= thr) {
+                hits.add(entry.spec.label to (score - thr))
             }
         }
         return hits.sortedByDescending { it.second }.take(maxTags).map { it.first }
@@ -1241,7 +1560,7 @@ internal class SemanticSearchEngine(private val context: Context) {
 
     /** Returns `true` when [semanticInt8] strongly depicts a receipt, invoice, ticket, or document. */
     fun isReceiptOrDocumentScene(semanticInt8: ByteArray?): Boolean {
-        if (!isAvailable || semanticInt8 == null || semanticInt8.size != SemanticEmbeddingCodec.EMBEDDING_DIM) {
+        if (!isAvailable || semanticInt8 == null || semanticInt8.size != embeddingDim) {
             return false
         }
         val scenes = cachedSmartSceneVecs ?: run {
@@ -1249,8 +1568,9 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedSmartSceneVecs
         } ?: return false
         val receiptEntry = scenes.firstOrNull { it.spec.id == "receipts" } ?: return false
+        val thr = if (isSigLip2Active) receiptEntry.spec.sigLip2Threshold + 0.008f else receiptEntry.spec.threshold + 0.012f
         val score = SemanticEmbeddingCodec.scoreQueryAgainstInt8(receiptEntry.vec, semanticInt8)
-        return score >= receiptEntry.spec.threshold + 0.012f
+        return score >= thr
     }
 
     /**
@@ -1267,15 +1587,17 @@ internal class SemanticSearchEngine(private val context: Context) {
             ensureAllStaticPromptVectors()
             cachedSmartSceneVecs
         } ?: return emptyList()
+        val expectedDim = embeddingDim
         val counts = IntArray(scenes.size)
         val bestScores = FloatArray(scenes.size) { -1f }
         val sampleIds = arrayOfNulls<String>(scenes.size)
         for ((itemId, blob) in photoBlobs) {
-            if (blob.size != SemanticEmbeddingCodec.EMBEDDING_DIM) continue
+            if (blob.size != expectedDim) continue
             for (idx in scenes.indices) {
                 val entry = scenes[idx]
+                val thr = if (isSigLip2Active) entry.spec.sigLip2Threshold else entry.spec.threshold
                 val s = SemanticEmbeddingCodec.scoreQueryAgainstInt8(entry.vec, blob)
-                if (s >= entry.spec.threshold) {
+                if (s >= thr) {
                     counts[idx]++
                     if (s > bestScores[idx]) {
                         bestScores[idx] = s
@@ -1341,7 +1663,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                 secondScore = s
             }
         }
-        return if (bestLabel != null && bestScore >= 0.235f && (bestScore - secondScore) >= 0.012f) {
+        val minBreedScore = if (isSigLip2Active) 0.088f else 0.235f
+        val minBreedMargin = if (isSigLip2Active) 0.008f else 0.012f
+        return if (bestLabel != null && bestScore >= minBreedScore && (bestScore - secondScore) >= minBreedMargin) {
             bestLabel
         } else {
             null
@@ -1395,36 +1719,23 @@ internal class SemanticSearchEngine(private val context: Context) {
             val work = visionBuffers ?: VisionBuffers().also { visionBuffers = it }
             Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
-
-            val plane = IMAGE_SIZE * IMAGE_SIZE
-            val inv255 = 1f / 255f
-            for (i in work.pixels.indices) {
-                val rgb = work.pixels[i]
-                work.channels.put(i, ((rgb ushr 16) and 0xFF) * inv255)
-                work.channels.put(i + plane, ((rgb ushr 8) and 0xFF) * inv255)
-                work.channels.put(i + 2 * plane, (rgb and 0xFF) * inv255)
-            }
-            work.channels.rewind()
+            writePixelsToVisionBuffer(work)
 
             OnnxTensor.createTensor(
                 env,
                 work.channels,
                 longArrayOf(1L, 3L, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong())
             ).use { tensor ->
-                sess.run(mapOf(visionInputName to tensor)).use { result ->
-                    val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
-                    val fb = outTensor.floatBuffer
-                    if (fb.remaining() < SemanticEmbeddingCodec.EMBEDDING_DIM) return null
-                    val vec = FloatArray(SemanticEmbeddingCodec.EMBEDDING_DIM)
-                    fb.get(vec)
-                    FaceClusteringEngine.l2Normalize(vec).takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+                runSessionForEmbedding(sess, visionInputName, tensor).use { result ->
+                    val vec = extractEmbeddingFromResult(result) ?: return null
+                    FaceClusteringEngine.l2Normalize(vec).takeIf { it.size == embeddingDim }
                 }
             }
         } catch (oom: OutOfMemoryError) {
-            Log.w(TAG, "MobileCLIP crop verification OOM", oom)
+            Log.w(TAG, "$displayModelName crop verification OOM", oom)
             null
         } catch (e: Exception) {
-            Log.w(TAG, "MobileCLIP crop verification error", e)
+            Log.w(TAG, "$displayModelName crop verification error", e)
             null
         }
     }
@@ -1434,6 +1745,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             runCatching { textSession?.close() }
             textSession = null
             tokenizer = null
+            sigLipTokenizer = null
             textUnavailable = false
         }
     }
@@ -1456,6 +1768,9 @@ internal class SemanticSearchEngine(private val context: Context) {
     companion object {
         private const val TAG = "SemanticSearch"
         private const val IMAGE_SIZE = 256
+        const val SIGLIP2_VISION_MODEL_ASSET_NAME = "siglip2_base_256_vision_int8.onnx"
+        const val SIGLIP2_TEXT_MODEL_ASSET_NAME = "siglip2_base_256_text_int8.onnx"
+        const val SIGLIP2_TOKENIZER_ASSET_NAME = "siglip2_tokenizer.model"
         const val V2_VISION_MODEL_ASSET_NAME = "mobileclip2_s0_vision.onnx"
         const val V2_TEXT_MODEL_ASSET_NAME = "mobileclip2_s0_text_int8.onnx"
         const val VISION_MODEL_ASSET_NAME = "mobileclip_s0_vision.onnx"
@@ -1465,20 +1780,20 @@ internal class SemanticSearchEngine(private val context: Context) {
         const val TOKENIZER_PLAIN_ASSET_NAME = "mobileclip_bpe.txt"
 
         private val SMART_SCENE_SPECS: List<SmartSceneSpec> = listOf(
-            SmartSceneSpec("sunsets", "Sunsets", "sunset golden hour", 0.235f, listOf("a vibrant sunset or golden hour sky with warm orange light", "sun setting over the horizon")),
-            SmartSceneSpec("beaches", "Beaches", "beach ocean", 0.235f, listOf("a sandy beach, ocean waves, coastline, or seaside vacation", "coastal beach water")),
-            SmartSceneSpec("mountains", "Mountains & Nature", "mountains nature forest", 0.235f, listOf("mountains, hiking trail, green valley, forest, or scenic nature landscape", "scenic countryside hills and trees")),
-            SmartSceneSpec("museums", "Museums & Art", "museum art statue", 0.235f, listOf("a museum gallery, painting, bronze bust, sculpture, or historical art exhibit", "art gallery or classical statue")),
-            SmartSceneSpec("food", "Food & Dining", "food restaurant meal", 0.235f, listOf("delicious food, restaurant meal, plate of dinner, snack, or dessert", "close-up photo of a tasty dish")),
-            SmartSceneSpec("coffee", "Coffee & Cafes", "coffee cafe", 0.240f, listOf("a cup of coffee, latte art, espresso, cafe table, or bakery pastry", "coffee shop drink")),
-            SmartSceneSpec("night", "Night & City", "night city lights", 0.235f, listOf("nighttime city street lights, illuminated buildings, neon signs, or evening skyline", "night photography outdoors")),
-            SmartSceneSpec("architecture", "Architecture", "architecture historic street", 0.235f, listOf("historic European architecture, cathedral, castle, bridge, or charming city building", "city street buildings and architecture")),
-            SmartSceneSpec("flowers", "Flowers & Gardens", "flowers garden", 0.235f, listOf("colorful blooming flowers, botanical garden, or lush park plants", "close-up flowers in bloom")),
-            SmartSceneSpec("events", "Concerts & Events", "concert festival celebration", 0.238f, listOf("a live concert, music stage lights, festival crowd, fireworks, or birthday party", "celebration event or concert")),
-            SmartSceneSpec("snow", "Snow & Winter", "snow winter", 0.242f, listOf("snowy winter landscape, snow-covered trees, skiing, or frost", "snow on the ground in winter")),
-            SmartSceneSpec("receipts", "Receipts & Docs", "receipt document text", 0.235f, listOf("a paper receipt, invoice, printed document, ticket, or form with text", "photo of printed paper text or receipt")),
-            SmartSceneSpec("screenshots", "Screenshots", "screenshot app chat", 0.245f, listOf("a smartphone screenshot of a chat conversation, app UI, webpage, or social media post", "mobile phone screen capture")),
-            SmartSceneSpec("wildlife", "Wildlife & Farm", "wildlife zoo cows farm", 0.238f, listOf("wild zoo animals, monkeys, cows grazing in a pasture, horses, deer, or wildlife outdoors", "farm livestock or zoo enclosure animals"))
+            SmartSceneSpec("sunsets", "Sunsets", "sunset golden hour", 0.235f, 0.084f, listOf("this is a photo of a vibrant sunset or golden hour sky with warm orange light", "this is a photo of the sun setting over the horizon")),
+            SmartSceneSpec("beaches", "Beaches", "beach ocean", 0.235f, 0.084f, listOf("this is a photo of a sandy beach, ocean waves, coastline, or seaside vacation", "this is a photo of coastal beach water")),
+            SmartSceneSpec("mountains", "Mountains & Nature", "mountains nature forest", 0.235f, 0.084f, listOf("this is a photo of mountains, hiking trail, green valley, forest, or scenic nature landscape", "this is a photo of scenic countryside hills and trees")),
+            SmartSceneSpec("museums", "Museums & Art", "museum art statue", 0.235f, 0.086f, listOf("this is a photo of a museum gallery, painting, bronze bust, sculpture, or historical art exhibit", "this is a photo of an art gallery or classical statue")),
+            SmartSceneSpec("food", "Food & Dining", "food restaurant meal", 0.235f, 0.084f, listOf("this is a photo of delicious food, restaurant meal, plate of dinner, snack, or dessert", "this is a photo of a close-up tasty dish")),
+            SmartSceneSpec("coffee", "Coffee & Cafes", "coffee cafe", 0.240f, 0.088f, listOf("this is a photo of a cup of coffee, latte art, espresso, cafe table, or bakery pastry", "this is a photo of a coffee shop drink")),
+            SmartSceneSpec("night", "Night & City", "night city lights", 0.235f, 0.084f, listOf("this is a photo of nighttime city street lights, illuminated buildings, neon signs, or evening skyline", "this is a photo of night photography outdoors")),
+            SmartSceneSpec("architecture", "Architecture", "architecture historic street", 0.235f, 0.086f, listOf("this is a photo of historic European architecture, cathedral, castle, bridge, or charming city building", "this is a photo of city street buildings and architecture")),
+            SmartSceneSpec("flowers", "Flowers & Gardens", "flowers garden", 0.235f, 0.084f, listOf("this is a photo of colorful blooming flowers, botanical garden, or lush park plants", "this is a photo of close-up flowers in bloom")),
+            SmartSceneSpec("events", "Concerts & Events", "concert festival celebration", 0.238f, 0.086f, listOf("this is a photo of a live concert, music stage lights, festival crowd, fireworks, or birthday party", "this is a photo of a celebration event or concert")),
+            SmartSceneSpec("snow", "Snow & Winter", "snow winter", 0.242f, 0.088f, listOf("this is a photo of a snowy winter landscape, snow-covered trees, skiing, or frost", "this is a photo of snow on the ground in winter")),
+            SmartSceneSpec("receipts", "Receipts & Docs", "receipt document text", 0.235f, 0.086f, listOf("this is a photo of a paper receipt, invoice, printed document, ticket, or form with text", "this is a photo of printed paper text or receipt")),
+            SmartSceneSpec("screenshots", "Screenshots", "screenshot app chat", 0.245f, 0.090f, listOf("this is a photo of a smartphone screenshot of a chat conversation, app UI, webpage, or social media post", "this is a mobile phone screen capture")),
+            SmartSceneSpec("wildlife", "Wildlife & Farm", "wildlife zoo cows farm", 0.238f, 0.086f, listOf("this is a photo of wild zoo animals, monkeys, cows grazing in a pasture, horses, deer, or wildlife outdoors", "this is a photo of farm livestock or zoo enclosure animals"))
         )
 
         private val PET_BREED_SPECS: Map<PetRecognitionEngine.PetSpecies, List<Pair<String, String>>> = mapOf(

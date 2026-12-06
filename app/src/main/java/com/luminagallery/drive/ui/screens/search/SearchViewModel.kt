@@ -394,7 +394,7 @@ class SearchViewModel(
 
         val visibleSemanticBlobs = HashMap<String, ByteArray>()
         for ((itemId, entry) in enrich.smartIndexByItem) {
-            if (itemId in visibleIds && entry.semanticEmbeddingBlob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+            if (itemId in visibleIds && SemanticEmbeddingCodec.isValidEmbeddingDim(entry.semanticEmbeddingBlob.size)) {
                 visibleSemanticBlobs[itemId] = entry.semanticEmbeddingBlob
             }
         }
@@ -416,7 +416,7 @@ class SearchViewModel(
 
         val filtered = if (params.similarAnchorId != null) {
             val anchorBlob = enrich.smartIndexByItem[params.similarAnchorId]?.semanticEmbeddingBlob
-                ?.takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+                ?.takeIf { SemanticEmbeddingCodec.isValidEmbeddingDim(it.size) }
                 ?: similarBlobPair?.takeIf { it.first == params.similarAnchorId }?.second
             if (anchorBlob != null && visibleSemanticBlobs.isNotEmpty()) {
                 val allowedBlobs = HashMap<String, ByteArray>(structuralCandidates.size)
@@ -515,7 +515,7 @@ class SearchViewModel(
                         val blobsById = HashMap<String, ByteArray>(scopedCandidates.size)
                         for (item in scopedCandidates) {
                             val blob = enrich.smartIndexByItem[item.id]?.semanticEmbeddingBlob
-                            if (blob != null && blob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                            if (blob != null && blob.size == queryVec.size) {
                                 blobsById[item.id] = blob
                             }
                         }
@@ -1055,7 +1055,7 @@ class SearchViewModel(
             isComputingSimilarFlow.value = true
             try {
                 val cached = smartRecognitionManager.getCachedSmartIndexMap()[itemId]?.semanticEmbeddingBlob
-                if (cached != null && cached.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                if (cached != null && SemanticEmbeddingCodec.isValidEmbeddingDim(cached.size)) {
                     similarAnchorBlobFlow.value = itemId to cached
                     return@launch
                 }

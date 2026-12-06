@@ -29,11 +29,14 @@ object PetRecognitionEngine {
     const val PET_SPATIAL_SLOTS: Int = 64
     const val PET_VISUAL_SLOTS: Int = 256
     const val PET_DINOV2_VISUAL_SLOTS: Int = 384
+    const val PET_DINOV2_BASE_VISUAL_SLOTS: Int = 768
     const val PET_EMBEDDING_DIM: Int = PET_BREED_SLOTS + PET_COAT_SLOTS + PET_SPATIAL_SLOTS // 224 (legacy)
     /** 224 legacy slots + 256 background-free masked MobileNetV3-Small visual slots = 480 dims. */
     const val PET_DEEP_EMBEDDING_DIM: Int = PET_EMBEDDING_DIM + PET_VISUAL_SLOTS // 480
     /** 224 legacy slots + 384 full DINOv2-Small-INT8 CLS visual slots = 608 dims (99.84% DogFaceNet AUC!). */
     const val PET_DINOV2_EMBEDDING_DIM: Int = PET_EMBEDDING_DIM + PET_DINOV2_VISUAL_SLOTS // 608
+    /** 224 legacy slots + 768 full DINOv2-Base-INT8 CLS visual slots = 992 dims (flagship pet Re-ID!). */
+    const val PET_DINOV2_BASE_EMBEDDING_DIM: Int = PET_EMBEDDING_DIM + PET_DINOV2_BASE_VISUAL_SLOTS // 992
 
     /** Cosine similarity thresholds for legacy 224-dim pet embeddings. */
     const val PET_SINGLETON_MATCH_THRESHOLD: Float = 0.79f
@@ -73,6 +76,20 @@ object PetRecognitionEngine {
     const val PET_DINOV2_BIRD_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.66f
     const val PET_DINOV2_BIRD_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.52f
 
+    /** Cosine similarity thresholds for 992-dim DINOv2-Base-INT8 + zero-centered coat pet embeddings (calibrated above same-breed Oxford cat p95 = 0.825). */
+    const val PET_DINOV2_BASE_SINGLETON_MATCH_THRESHOLD: Float = 0.775f
+    const val PET_DINOV2_BASE_CLUSTER_MATCH_THRESHOLD: Float = 0.735f
+    const val PET_DINOV2_BASE_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.805f
+    const val PET_DINOV2_BASE_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.665f
+    const val PET_DINOV2_BASE_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.845f
+    const val PET_DINOV2_BASE_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.815f
+    const val PET_DINOV2_BASE_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.880f
+    const val PET_DINOV2_BASE_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.745f
+    const val PET_DINOV2_BASE_BIRD_SINGLETON_MATCH_THRESHOLD: Float = 0.655f
+    const val PET_DINOV2_BASE_BIRD_CLUSTER_MATCH_THRESHOLD: Float = 0.615f
+    const val PET_DINOV2_BASE_BIRD_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.685f
+    const val PET_DINOV2_BASE_BIRD_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.545f
+
     /** Ambiguity & context-boost guards for multi-pet households (prevents two similar pets from mixing). */
     const val PET_AMBIGUITY_MARGIN: Float = 0.055f
     const val PET_AMBIGUITY_BYPASS_RAW_SIM: Float = 0.87f
@@ -87,12 +104,21 @@ object PetRecognitionEngine {
     /** Tighter cap for cats so two household cats sharing the same owner/home never merge! */
     const val MAX_CAT_CONTEXT_BONUS: Float = 0.025f
 
+    fun isDinoBasePetEmbedding(dim: Int): Boolean = dim >= PET_DINOV2_BASE_EMBEDDING_DIM
     fun isDinoPetEmbedding(dim: Int): Boolean = dim >= PET_DINOV2_EMBEDDING_DIM
     fun isDeepPetEmbedding(dim: Int): Boolean = dim >= PET_DEEP_EMBEDDING_DIM
     fun isValidPetEmbeddingDim(dim: Int): Boolean =
-        dim == PET_EMBEDDING_DIM || dim == PET_DEEP_EMBEDDING_DIM || dim == PET_DINOV2_EMBEDDING_DIM
+        dim == PET_EMBEDDING_DIM ||
+            dim == PET_DEEP_EMBEDDING_DIM ||
+            dim == PET_DINOV2_EMBEDDING_DIM ||
+            dim == PET_DINOV2_BASE_EMBEDDING_DIM
 
     fun singletonThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
+        isDinoBasePetEmbedding(dim) -> when (species) {
+            PetSpecies.CAT -> PET_DINOV2_BASE_CAT_SINGLETON_MATCH_THRESHOLD
+            PetSpecies.BIRD -> PET_DINOV2_BASE_BIRD_SINGLETON_MATCH_THRESHOLD
+            else -> PET_DINOV2_BASE_SINGLETON_MATCH_THRESHOLD
+        }
         isDinoPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD
             PetSpecies.BIRD -> PET_DINOV2_BIRD_SINGLETON_MATCH_THRESHOLD
@@ -107,6 +133,11 @@ object PetRecognitionEngine {
     }
 
     fun clusterThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
+        isDinoBasePetEmbedding(dim) -> when (species) {
+            PetSpecies.CAT -> PET_DINOV2_BASE_CAT_CLUSTER_MATCH_THRESHOLD
+            PetSpecies.BIRD -> PET_DINOV2_BASE_BIRD_CLUSTER_MATCH_THRESHOLD
+            else -> PET_DINOV2_BASE_CLUSTER_MATCH_THRESHOLD
+        }
         isDinoPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD
             PetSpecies.BIRD -> PET_DINOV2_BIRD_CLUSTER_MATCH_THRESHOLD
@@ -121,6 +152,11 @@ object PetRecognitionEngine {
     }
 
     fun autoConsolidateThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
+        isDinoBasePetEmbedding(dim) -> when (species) {
+            PetSpecies.CAT -> PET_DINOV2_BASE_CAT_AUTO_CONSOLIDATE_THRESHOLD
+            PetSpecies.BIRD -> PET_DINOV2_BASE_BIRD_AUTO_CONSOLIDATE_THRESHOLD
+            else -> PET_DINOV2_BASE_AUTO_CONSOLIDATE_THRESHOLD
+        }
         isDinoPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD
             PetSpecies.BIRD -> PET_DINOV2_BIRD_AUTO_CONSOLIDATE_THRESHOLD
@@ -135,6 +171,11 @@ object PetRecognitionEngine {
     }
 
     fun suggestMergeMinThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
+        isDinoBasePetEmbedding(dim) -> when (species) {
+            PetSpecies.CAT -> PET_DINOV2_BASE_CAT_SUGGEST_MERGE_MIN_THRESHOLD
+            PetSpecies.BIRD -> PET_DINOV2_BASE_BIRD_SUGGEST_MERGE_MIN_THRESHOLD
+            else -> PET_DINOV2_BASE_SUGGEST_MERGE_MIN_THRESHOLD
+        }
         isDinoPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_CAT_SUGGEST_MERGE_MIN_THRESHOLD
             PetSpecies.BIRD -> PET_DINOV2_BIRD_SUGGEST_MERGE_MIN_THRESHOLD
@@ -1533,15 +1574,26 @@ object PetRecognitionEngine {
         spatialDescriptor: FloatArray,
         visualEmbedding: FloatArray?
     ): FloatArray {
-        val isDino = visualEmbedding != null &&
-            visualEmbedding.size == PET_DINOV2_VISUAL_SLOTS &&
+        val isDinoBase = visualEmbedding != null &&
+            visualEmbedding.size == PET_DINOV2_BASE_VISUAL_SLOTS &&
             visualEmbedding.any { it != 0f }
+        val isDino = isDinoBase || (visualEmbedding != null &&
+            visualEmbedding.size == PET_DINOV2_VISUAL_SLOTS &&
+            visualEmbedding.any { it != 0f })
         val isMv3 = !isDino && visualEmbedding != null &&
             visualEmbedding.size == PET_VISUAL_SLOTS &&
             visualEmbedding.any { it != 0f }
         val hasVisual = isDino || isMv3
-        val visualSlots = if (isDino) PET_DINOV2_VISUAL_SLOTS else PET_VISUAL_SLOTS
-        val outDim = if (isDino) PET_DINOV2_EMBEDDING_DIM else PET_DEEP_EMBEDDING_DIM
+        val visualSlots = when {
+            isDinoBase -> PET_DINOV2_BASE_VISUAL_SLOTS
+            isDino -> PET_DINOV2_VISUAL_SLOTS
+            else -> PET_VISUAL_SLOTS
+        }
+        val outDim = when {
+            isDinoBase -> PET_DINOV2_BASE_EMBEDDING_DIM
+            isDino -> PET_DINOV2_EMBEDDING_DIM
+            else -> PET_DEEP_EMBEDDING_DIM
+        }
 
         val breedRaw = FloatArray(PET_BREED_SLOTS)
         when (species) {
@@ -1752,6 +1804,11 @@ object PetRecognitionEngine {
             clusterThresholdFor(embedding.size, species)
         }
         val minAllowed = when {
+            isDinoBasePetEmbedding(embedding.size) -> when (species) {
+                PetSpecies.CAT -> 0.76f
+                PetSpecies.BIRD -> 0.58f
+                else -> 0.70f
+            }
             isDinoPetEmbedding(embedding.size) -> when (species) {
                 PetSpecies.CAT -> 0.73f
                 PetSpecies.BIRD -> 0.55f

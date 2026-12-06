@@ -6929,4 +6929,152 @@ class SmartRecognitionTest {
         assertTrue(com.luminagallery.drive.data.repository.DriveMapper.isRawFile("DSC01234.ARW", "image/x-sony-arw"))
         assertFalse(com.luminagallery.drive.data.repository.DriveMapper.isRawFile("DSCF4786.JPG", "image/jpeg"))
     }
+
+    @Test
+    fun v220Upgrade_sigLip2TokenizerAnd768DimCodecAndWorldKnowledgeCalibration() {
+        // 1. Pure-Kotlin Gemma SentencePiece BPE tokenizer merges highest-score pairs and appends EOS=1 / PAD=0
+        val tok = com.luminagallery.drive.data.repository.ai.GemmaSentencePieceTokenizer(
+            pieceToId = mapOf("a" to 10, "\u2581" to 11, "d" to 12, "o" to 13, "g" to 14, "\u2581d" to 20, "\u2581do" to 21, "\u2581dog" to 22),
+            pieceToScore = mapOf("\u2581d" to -10f, "\u2581do" to -5f, "\u2581dog" to -1f),
+            byteIds = IntArray(256) { 217 + it }
+        )
+        val ids = tok.tokenize("A dog", maxLength = 8)
+        assertEquals(8, ids.size)
+        assertEquals(10L, ids[0]) // 'a'
+        assertEquals(22L, ids[1]) // '▁dog'
+        assertEquals(1L, ids[2])  // EOS
+        assertEquals(0L, ids[3])  // PAD
+
+        // 2. 768-dim SigLIP 2 int8 codec round-trip + cosine fidelity + calibrated rankMatches / rankSimilarPhotos
+        val vecA = FloatArray(768) { i -> if (i % 3 == 0) 1f else if (i % 3 == 1) -0.5f else 0.2f }
+        val normA = FaceClusteringEngine.l2Normalize(vecA)
+        val blobA = com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.encodeInt8(normA)
+        assertEquals(768, blobA.size)
+        assertTrue(com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.scoreQueryAgainstInt8(normA, blobA) > 0.995f)
+
+        val vecUnrelated = FloatArray(768) { i -> if (i % 2 == 0) 0.5f else -0.5f }
+        val blobUnrelated = com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.encodeInt8(vecUnrelated)
+        val rankedSim = com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.rankSimilarPhotos(
+            anchorBlob = blobA,
+            photoBlobs = mapOf("same" to blobA, "other" to blobUnrelated),
+            excludeItemId = null
+        )
+        assertEquals(listOf("same"), rankedSim.keys.toList())
+
+        // 3. SigLIP 2 calibrated Human & Pet World-Knowledge thresholds match empirical LFW/Oxford/User scores
+        assertTrue(
+            "Bronze bust (statue=+0.100, real=+0.082) must be rejected on SigLIP 2",
+            com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.082f, posterScore = 0.055f, statueScore = 0.100f, dollScore = 0.073f, monkeyScore = 0.025f,
+                isSigLip2 = true
+            )
+        )
+        assertTrue(
+            "Swarovski poster on flat depth plane must be rejected on SigLIP 2",
+            com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.094f, posterScore = 0.095f, statueScore = 0.080f, dollScore = 0.069f, monkeyScore = 0.024f,
+                isSigLip2 = true, isDepthFlatPlane = true
+            )
+        )
+        assertFalse(
+            "Real human face (real=+0.094, poster=+0.059, statue=+0.036) must NEVER be vetoed on SigLIP 2",
+            com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.094f, posterScore = 0.059f, statueScore = 0.036f, dollScore = 0.055f, monkeyScore = 0.028f,
+                isSigLip2 = true, isDepthFlatPlane = false
+            )
+        )
+        assertTrue(
+            "Dutch cows (nonPet=+0.100 vs dog=+0.069) must be rejected as non-pet on SigLIP 2",
+            com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.069f, claimedSpeciesScore = 0.069f, bestNonPetScore = 0.100f,
+                sceneBestPetScore = 0.040f, sceneWildOrFarmScore = 0.126f, isSigLip2 = true
+            )
+        )
+        assertFalse(
+            "Real domestic dog/cat (pet=+0.097 vs nonPet=+0.082) must be kept on SigLIP 2",
+            com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.097f, claimedSpeciesScore = 0.097f, bestNonPetScore = 0.082f, isSigLip2 = true
+            )
+        )
+    }
+
+    @Test
+    fun v220Upgrade_dinoV2Base992DimAndDepthFlatnessAndPixelMaskMath() {
+        // 1. DINOv2-Base 768-dim visual features produce 992-dim pet embeddings with stricter cat thresholds
+        val dinoBaseVec = FloatArray(PetRecognitionEngine.PET_DINOV2_BASE_VISUAL_SLOTS) { i -> if (i % 2 == 0) 1f else -0.5f }
+        val petEmb = PetRecognitionEngine.buildDeepPetEmbedding(
+            species = PetRecognitionEngine.PetSpecies.CAT,
+            probs = FloatArray(1000),
+            coatDescriptor = FloatArray(PetRecognitionEngine.PET_COAT_SLOTS) { 0.1f },
+            spatialDescriptor = FloatArray(PetRecognitionEngine.PET_SPATIAL_SLOTS) { 0.1f },
+            visualEmbedding = dinoBaseVec
+        )
+        assertEquals(PetRecognitionEngine.PET_DINOV2_BASE_EMBEDDING_DIM, petEmb.size)
+        assertTrue(PetRecognitionEngine.isValidPetEmbeddingDim(petEmb.size))
+        assertTrue(PetRecognitionEngine.isDinoBasePetEmbedding(petEmb.size))
+        assertEquals(
+            PetRecognitionEngine.PET_DINOV2_BASE_CAT_SINGLETON_MATCH_THRESHOLD,
+            PetRecognitionEngine.singletonThresholdFor(petEmb.size, PetRecognitionEngine.PetSpecies.CAT),
+            1e-4f
+        )
+
+        // 2. DepthAnythingV2 flat-plane check distinguishes flat shop window posters from 3D real heads
+        val w = 40; val h = 40
+        val flatMap = FloatArray(w * h) { 0.52f } // uniform flat glass window plane
+        val box = PersonMemoryEngine.FaceBox(0.35f, 0.35f, 0.65f, 0.65f)
+        val flatMetrics = com.luminagallery.drive.data.repository.ai.DepthSubjectScorer.measureFaceFlatness(flatMap, w, h, box)
+        assertNotNull(flatMetrics)
+        assertTrue("Flat window poster must flag as flat plane", flatMetrics!!.isLikelyFlatPrintedPlane)
+
+        val headMap = FloatArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            if (x in 14 until 26 && y in 14 until 26) 0.72f + (x - 20) * 0.012f else 0.20f
+        }
+        val headMetrics = com.luminagallery.drive.data.repository.ai.DepthSubjectScorer.measureFaceFlatness(headMap, w, h, box)
+        assertNotNull(headMetrics)
+        assertFalse("3D foreground human head must NEVER flag as flat poster", headMetrics!!.isLikelyFlatPrintedPlane)
+
+        // 3. SubjectMaskMath: Selfie Multiclass softmax isolates head + keeps center connected component + crisp 1-2px edge
+        val mw = 32; val mh = 32
+        val logits = FloatArray(mw * mh * 6)
+        for (y in 0 until mh) {
+            for (x in 0 until mw) {
+                val base = (y * mw + x) * 6
+                val inCenterHead = (x - 16) * (x - 16) + (y - 16) * (y - 16) <= 36
+                val inCornerStray = x < 4 && y < 4
+                logits[base + 0] = if (inCenterHead || inCornerStray) -2f else 3f // bg
+                logits[base + 3] = if (inCenterHead || inCornerStray) 4f else -2f // face_skin
+            }
+        }
+        val headAlpha = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.extractHeadAlphaFromSelfieLogits(
+            logits = logits,
+            width = mw,
+            height = mh,
+            targetFaceInCrop = PersonMemoryEngine.FaceBox(0.32f, 0.32f, 0.68f, 0.68f)
+        )
+        assertTrue("Center face pixel must stay solid foreground", headAlpha[16 * mw + 16] > 0.85f)
+        assertEquals("Disconnected corner stray hair/face island must be zeroed", 0f, headAlpha[0], 1e-4f)
+
+        val edge = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.computeSoftEdgeGradient(headAlpha, mw, mh)
+        assertEquals("Deep interior center must have 0 edge rim intensity", 0f, edge[16 * mw + 16], 1e-4f)
+        assertTrue("Boundary pixel must have crisp edge intensity", edge[16 * mw + 22] > 0.35f)
+
+        // 4. EdgeSAM mask selector prefers the tight pet mask over a full-frame background mask
+        val ms = 16
+        val masksFlat = FloatArray(2 * ms * ms)
+        // Mask 0: whole frame background
+        for (i in 0 until ms * ms) masksFlat[i] = 5f
+        // Mask 1: tight pet box (x=4..12, y=4..12)
+        for (y in 0 until ms) for (x in 0 until ms) {
+            masksFlat[ms * ms + y * ms + x] = if (x in 4 until 12 && y in 4 until 12) 4f else -4f
+        }
+        val bestMask = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.selectBestEdgeSamMaskIndex(
+            scores = floatArrayOf(0.95f, 0.90f),
+            masksFlat = masksFlat,
+            numMasks = 2,
+            maskSize = ms,
+            targetBox = PersonMemoryEngine.FaceBox(0.25f, 0.25f, 0.75f, 0.75f)
+        )
+        assertEquals("EdgeSAM must pick tight matching pet mask over whole-frame background mask", 1, bestMask)
+    }
 }

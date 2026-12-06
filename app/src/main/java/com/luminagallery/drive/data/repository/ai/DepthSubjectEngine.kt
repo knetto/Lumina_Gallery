@@ -106,6 +106,94 @@ internal object DepthSubjectScorer {
         return maxOf(faceDepth, minOf(torsoDepth, faceDepth + 0.12f)).coerceIn(0f, 1f)
     }
 
+    /**
+     * 3D flat-plane surface metrics for a candidate face box vs its surrounding ring:
+     * printed storefront window ads, wall posters, and flat displays lie flush or slightly recessed
+     * inside their surrounding surface (`depthJump <= 0.008`, `innerStdDev <= 0.012`), whereas real
+     * living 3D human heads stand out in depth relief (`depthJump >> 0.02`, `innerStdDev >> 0.02`).
+     */
+    data class DepthFlatnessMetrics(
+        val innerMedian: Float,
+        val ringMedian: Float,
+        val depthJump: Float,
+        val innerStdDev: Float
+    ) {
+        val isLikelyFlatPrintedPlane: Boolean
+            get() = innerMedian >= 0.20f && depthJump <= 0.008f && innerStdDev <= 0.012f
+    }
+
+    fun measureFaceFlatness(
+        depthMap: FloatArray,
+        mapWidth: Int,
+        mapHeight: Int,
+        box: PersonMemoryEngine.FaceBox
+    ): DepthFlatnessMetrics? {
+        if (mapWidth <= 0 || mapHeight <= 0 || depthMap.size < mapWidth * mapHeight || !box.isValidBox) {
+            return null
+        }
+        val x0 = (box.left * mapWidth).toInt().coerceIn(0, mapWidth - 1)
+        val y0 = (box.top * mapHeight).toInt().coerceIn(0, mapHeight - 1)
+        val x1 = (box.right * mapWidth).toInt().coerceIn(x0 + 1, mapWidth)
+        val y1 = (box.bottom * mapHeight).toInt().coerceIn(y0 + 1, mapHeight)
+        val bw = (x1 - x0).coerceAtLeast(1)
+        val bh = (y1 - y0).coerceAtLeast(1)
+
+        val innerList = FloatArray(bw * bh)
+        var innerCount = 0
+        var innerSum = 0.0
+        for (y in y0 until y1) {
+            val rowOff = y * mapWidth
+            for (x in x0 until x1) {
+                val v = depthMap[rowOff + x]
+                if (v.isFinite()) {
+                    innerList[innerCount++] = v
+                    innerSum += v.toDouble()
+                }
+            }
+        }
+        if (innerCount < 4) return null
+        val innerMean = innerSum / innerCount
+        var varSum = 0.0
+        for (i in 0 until innerCount) {
+            val d = innerList[i] - innerMean
+            varSum += d * d
+        }
+        val innerStd = kotlin.math.sqrt(varSum / innerCount).toFloat()
+        innerList.sort(0, innerCount)
+        val innerMed = innerList[innerCount / 2]
+
+        val rx0 = (x0 - bw).coerceAtLeast(0)
+        val ry0 = (y0 - bh).coerceAtLeast(0)
+        val rx1 = (x1 + bw).coerceAtMost(mapWidth)
+        val ry1 = (y1 + bh).coerceAtMost(mapHeight)
+        val ringArea = ((rx1 - rx0) * (ry1 - ry0) - bw * bh).coerceAtLeast(0)
+        if (ringArea < 4) return null
+        val stride = if (ringArea > 320) (ringArea / 320).coerceAtLeast(1) else 1
+        val ringVals = FloatArray((ringArea + stride - 1) / stride)
+        var ringCount = 0
+        var lin = 0
+        for (y in ry0 until ry1) {
+            val rowOff = y * mapWidth
+            for (x in rx0 until rx1) {
+                if (x in x0 until x1 && y in y0 until y1) continue
+                if (lin % stride == 0 && ringCount < ringVals.size) {
+                    val v = depthMap[rowOff + x]
+                    if (v.isFinite()) ringVals[ringCount++] = v
+                }
+                lin++
+            }
+        }
+        if (ringCount < 4) return null
+        ringVals.sort(0, ringCount)
+        val ringMed = ringVals[ringCount / 2]
+        return DepthFlatnessMetrics(
+            innerMedian = innerMed,
+            ringMedian = ringMed,
+            depthJump = innerMed - ringMed,
+            innerStdDev = innerStd
+        )
+    }
+
     private fun quantileInRect(
         map: FloatArray,
         mw: Int,
@@ -159,6 +247,9 @@ internal class DepthSubjectEngine(private val context: Context) {
     ) {
         fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
             DepthSubjectScorer.scoreFaceDepth(values, width, height, box)
+
+        fun measureFlatness(box: PersonMemoryEngine.FaceBox): DepthSubjectScorer.DepthFlatnessMetrics? =
+            DepthSubjectScorer.measureFaceFlatness(values, width, height, box)
     }
 
     private val env get() = OrtEnvironment.getEnvironment()

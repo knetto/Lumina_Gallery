@@ -34,22 +34,46 @@ $models = @(
         MinBytes = 20000000
     },
     @{
-        Name = 'pet_embedder_dinov2_small_int8.onnx'
-        Cache = Join-Path $cacheDir 'dinov2_small_int8.onnx'
-        Url = 'https://huggingface.co/onnx-community/dinov2-small-ONNX/resolve/main/onnx/model_int8.onnx'
+        Name = 'pet_embedder_dinov2_base_int8.onnx'
+        Cache = Join-Path $cacheDir 'dinov2_base_int8.onnx'
+        Url = 'https://huggingface.co/onnx-community/dinov2-base-ONNX/resolve/main/onnx/model_int8.onnx'
+        MinBytes = 82000000
+    },
+    @{
+        Name = 'siglip2_base_256_vision_int8.onnx'
+        Cache = Join-Path $cacheDir 'siglip2_base_256_vision_int8.onnx'
+        Url = 'https://huggingface.co/onnx-community/siglip2-base-patch16-256-ONNX/resolve/main/onnx/vision_model_int8.onnx'
+        MinBytes = 85000000
+    },
+    @{
+        Name = 'siglip2_base_256_text_int8.onnx'
+        Cache = Join-Path $cacheDir 'siglip2_base_256_text_int8.onnx'
+        Url = 'https://huggingface.co/onnx-community/siglip2-base-patch16-256-ONNX/resolve/main/onnx/text_model_int8.onnx'
+        MinBytes = 250000000
+    },
+    @{
+        Name = 'siglip2_tokenizer.model'
+        Cache = Join-Path $cacheDir 'siglip2_tokenizer.model'
+        Url = 'https://huggingface.co/onnx-community/siglip2-base-patch16-256-ONNX/resolve/main/tokenizer.model'
+        MinBytes = 3500000
+    },
+    @{
+        Name = 'edge_sam_3x_encoder.onnx'
+        Cache = Join-Path $cacheDir 'edge_sam_3x_encoder.onnx'
+        Url = 'https://huggingface.co/chongzhou/EdgeSAM/resolve/main/edge_sam_3x_encoder.onnx'
         MinBytes = 20000000
     },
     @{
-        Name = 'mobileclip2_s0_vision.onnx'
-        Cache = Join-Path $cacheDir 'mc2\mc2_s0_vis.onnx'
-        Url = 'https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/vision_model.onnx'
-        MinBytes = 40000000
+        Name = 'edge_sam_3x_decoder.onnx'
+        Cache = Join-Path $cacheDir 'edge_sam_3x_decoder.onnx'
+        Url = 'https://huggingface.co/chongzhou/EdgeSAM/resolve/main/edge_sam_3x_decoder.onnx'
+        MinBytes = 14000000
     },
     @{
-        Name = 'mobileclip2_s0_text_int8.onnx'
-        Cache = Join-Path $cacheDir 'mc2\mc2_s0_txt.onnx'
-        Url = 'https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/text_model_quantized.onnx'
-        MinBytes = 58000000
+        Name = 'selfie_multiclass_256x256.tflite'
+        Cache = Join-Path $cacheDir 'selfie_multiclass_256x256.tflite'
+        Url = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite'
+        MinBytes = 14000000
     }
 )
 

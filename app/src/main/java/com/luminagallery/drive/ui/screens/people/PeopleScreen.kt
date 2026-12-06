@@ -2701,12 +2701,12 @@ internal fun PersonFullPhotoPreviewDialog(
                                         androidx.compose.ui.geometry.Rect(ox, oy, ox + drawnW, oy + drawnH)
                                     }
                                     Canvas(modifier = Modifier.fillMaxSize()) {
-                                        val activeRimPx = 2.2.dp.toPx()
-                                        val inactiveRimPx = 1.7.dp.toPx()
-                                        val activeHaloPx = 7.0.dp.toPx()
-                                        val inactiveHaloPx = 4.5.dp.toPx()
-                                        val activeRimBlue = Color(0xFF82BCFF)
-                                        val inactiveRimGray = Color(0xFFDCE3ED)
+                                        val activeRimPx = 1.1.dp.toPx()
+                                        val inactiveRimPx = 0.85.dp.toPx()
+                                        val activeHaloPx = 2.4.dp.toPx()
+                                        val inactiveHaloPx = 1.6.dp.toPx()
+                                        val activeRimBlue = Color(0xFF9AD4FF)
+                                        val inactiveRimGray = Color(0xFFE6ECF4)
 
                                         for ((face, r, isActiveFace) in localizedFaces) {
                                             val faceRect = androidx.compose.ui.geometry.Rect(r.left, r.top, r.left + r.width, r.top + r.height)
@@ -2723,11 +2723,12 @@ internal fun PersonFullPhotoPreviewDialog(
                                                 maskPath = maskPath,
                                                 fillColor = if (isActiveFace) activePersonBlue else otherFaceGray,
                                                 rimColor = if (isActiveFace) activeRimBlue else inactiveRimGray,
-                                                fillAlpha = if (isActiveFace) 0.38f else 0.30f,
-                                                rimAlpha = if (isActiveFace) 0.96f else 0.78f,
-                                                haloAlpha = if (isActiveFace) 0.28f else 0.14f,
+                                                fillAlpha = if (isActiveFace) 0.34f else 0.22f,
+                                                rimAlpha = if (isActiveFace) 0.92f else 0.68f,
+                                                haloAlpha = if (isActiveFace) 0.20f else 0.10f,
                                                 rimWidthPx = if (isActiveFace) activeRimPx else inactiveRimPx,
-                                                haloWidthPx = if (isActiveFace) activeHaloPx else inactiveHaloPx
+                                                haloWidthPx = if (isActiveFace) activeHaloPx else inactiveHaloPx,
+                                                boundsRect = faceRect
                                             )
                                         }
                                     }

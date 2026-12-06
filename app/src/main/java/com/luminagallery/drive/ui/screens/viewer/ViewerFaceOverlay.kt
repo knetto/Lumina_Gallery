@@ -3,6 +3,7 @@ package com.luminagallery.drive.ui.screens.viewer
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -84,12 +85,18 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -98,6 +105,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
@@ -108,6 +116,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.InteractiveFaceCandidateMatch
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.SubjectPixelMask
 import com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult
 import com.luminagallery.drive.ui.components.OneUiMotion
 import java.io.File
@@ -669,8 +678,9 @@ internal object FaceOverlayGeometry {
 }
 
 /**
- * Draws a sleek, plain-color translucent face/subject mask (with soft luminous contour glow and
- * clean edge rim — zero dots or boxy brackets) shared across Viewer, People, and Person Detail.
+ * Draws an Apple/Samsung-style whisper-thin shimmery subject highlight — translucent iridescent
+ * diagonal sheen across the subject + delicate luminous hairline perimeter (ZERO chunky marker
+ * outlines or heavy opaque blue blobs!). Shared across Viewer, People, and Person Detail.
  */
 internal fun DrawScope.drawPlainFaceMask(
     maskPath: Path,
@@ -680,25 +690,216 @@ internal fun DrawScope.drawPlainFaceMask(
     rimAlpha: Float,
     haloAlpha: Float,
     rimWidthPx: Float,
-    haloWidthPx: Float
+    haloWidthPx: Float,
+    shimmerPhase: Float = 0.5f,
+    boundsRect: Rect? = null
 ) {
-    drawPath(
-        path = maskPath,
-        color = fillColor.copy(alpha = fillAlpha.coerceIn(0f, 1f))
-    )
-    if (haloAlpha > 0.005f && haloWidthPx > 0.5f) {
-        drawPath(
-            path = maskPath,
-            color = rimColor.copy(alpha = haloAlpha.coerceIn(0f, 1f)),
-            style = Stroke(width = haloWidthPx, join = StrokeJoin.Round, cap = StrokeCap.Round)
+    val softFillAlpha = (fillAlpha * 0.45f).coerceIn(0f, 0.22f)
+    val bounds = boundsRect ?: maskPath.getBounds()
+    val w = bounds.width.coerceAtLeast(1f)
+    val h = bounds.height.coerceAtLeast(1f)
+    val sweep = (shimmerPhase * 2.2f - 0.6f)
+    val startOff = Offset(bounds.left + (sweep - 0.55f) * w, bounds.top + (sweep - 0.55f) * h)
+    val endOff = Offset(bounds.left + (sweep + 0.55f) * w, bounds.top + (sweep + 0.55f) * h)
+
+    val pearlTint = Color(0xFFF5FAFF)
+    val iceTint = Color(0xFF8FD3FF)
+    val irisTint = Color(0xFFCBB8FF)
+    val isAccent = fillColor != Color(0xFFA8B0BC)
+
+    val fillBrush = if (isAccent) {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to fillColor.copy(alpha = softFillAlpha * 0.55f),
+                0.35f to iceTint.copy(alpha = softFillAlpha * 0.90f),
+                0.50f to pearlTint.copy(alpha = (softFillAlpha * 1.45f).coerceAtMost(0.28f)),
+                0.68f to irisTint.copy(alpha = softFillAlpha * 0.85f),
+                1.00f to fillColor.copy(alpha = softFillAlpha * 0.55f)
+            ),
+            start = startOff,
+            end = endOff
+        )
+    } else {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to Color.White.copy(alpha = softFillAlpha * 0.35f),
+                0.50f to Color.White.copy(alpha = softFillAlpha * 0.95f),
+                1.00f to Color.White.copy(alpha = softFillAlpha * 0.35f)
+            ),
+            start = startOff,
+            end = endOff
         )
     }
-    if (rimAlpha > 0.005f && rimWidthPx > 0.5f) {
+    drawPath(path = maskPath, brush = fillBrush)
+
+    val subtleHaloPx = haloWidthPx.coerceAtMost(2.8.dp.toPx())
+    val subtleHaloAlpha = (haloAlpha * 0.45f).coerceIn(0f, 0.16f)
+    if (subtleHaloAlpha > 0.005f && subtleHaloPx > 0.5f) {
         drawPath(
             path = maskPath,
-            color = rimColor.copy(alpha = rimAlpha.coerceIn(0f, 1f)),
-            style = Stroke(width = rimWidthPx, join = StrokeJoin.Round, cap = StrokeCap.Round)
+            color = (if (isAccent) iceTint else Color.White).copy(alpha = subtleHaloAlpha),
+            style = Stroke(width = subtleHaloPx, join = StrokeJoin.Round, cap = StrokeCap.Round)
         )
+    }
+
+    val crispRimPx = rimWidthPx.coerceAtMost(1.15.dp.toPx())
+    val crispRimAlpha = (rimAlpha * 0.85f).coerceIn(0f, 0.88f)
+    if (crispRimAlpha > 0.005f && crispRimPx > 0.3f) {
+        val rimBrush = if (isAccent) {
+            Brush.linearGradient(
+                colorStops = arrayOf(
+                    0.00f to rimColor.copy(alpha = crispRimAlpha * 0.45f),
+                    0.38f to iceTint.copy(alpha = crispRimAlpha * 0.88f),
+                    0.50f to Color.White.copy(alpha = crispRimAlpha),
+                    0.65f to irisTint.copy(alpha = crispRimAlpha * 0.82f),
+                    1.00f to rimColor.copy(alpha = crispRimAlpha * 0.45f)
+                ),
+                start = startOff,
+                end = endOff
+            )
+        } else {
+            Brush.linearGradient(
+                colorStops = arrayOf(
+                    0.00f to Color.White.copy(alpha = crispRimAlpha * 0.32f),
+                    0.50f to Color.White.copy(alpha = crispRimAlpha * 0.72f),
+                    1.00f to Color.White.copy(alpha = crispRimAlpha * 0.32f)
+                ),
+                start = startOff,
+                end = endOff
+            )
+        }
+        drawPath(
+            path = maskPath,
+            brush = rimBrush,
+            style = Stroke(width = crispRimPx, join = StrokeJoin.Round, cap = StrokeCap.Round)
+        )
+    }
+}
+
+/**
+ * Renders a pixel-exact (`EdgeSAM 3x` / `Selfie Multiclass`) subject matte with an animated
+ * iridescent pearl-ice shimmer sweep clipped 1:1 to every strand of hair, hat brim, ear, paw,
+ * and tail, plus a razor-thin (~1.5px) glowing luminous edge — ZERO thick outlines!
+ */
+internal fun DrawScope.drawShimmerPixelMask(
+    mask: SubjectPixelMask,
+    imageRect: Rect,
+    shimmerPhase: Float,
+    isAccent: Boolean,
+    isScanning: Boolean = false
+) {
+    if (mask.alphaBitmap.isRecycled || mask.edgeBitmap.isRecycled) return
+    val dstRect = FaceOverlayGeometry.mapNormalizedBoxToScreen(mask.cropBox, imageRect)
+    if (dstRect.width < 4f || dstRect.height < 4f) return
+
+    val dstOffset = IntOffset(dstRect.left.roundToInt(), dstRect.top.roundToInt())
+    val dstSize = IntSize(
+        dstRect.width.roundToInt().coerceAtLeast(1),
+        dstRect.height.roundToInt().coerceAtLeast(1)
+    )
+    val sweep = shimmerPhase * 2.2f - 0.6f
+    val startOff = Offset(
+        dstRect.left + (sweep - 0.55f) * dstRect.width,
+        dstRect.top + (sweep - 0.55f) * dstRect.height
+    )
+    val endOff = Offset(
+        dstRect.left + (sweep + 0.55f) * dstRect.width,
+        dstRect.top + (sweep + 0.55f) * dstRect.height
+    )
+
+    val pearl = Color(0xFFFFFFFF)
+    val ice = Color(0xFF92D6FF)
+    val iris = Color(0xFFD2BEFF)
+    val softSky = Color(0xFF5FA8FF)
+    val baseAlpha = when {
+        isScanning -> 0.14f + 0.10f * shimmerPhase
+        isAccent -> 0.11f
+        else -> 0.06f
+    }
+
+    val interiorBrush = if (isAccent) {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to softSky.copy(alpha = baseAlpha * 0.55f),
+                0.32f to ice.copy(alpha = baseAlpha * 1.15f),
+                0.50f to pearl.copy(alpha = (baseAlpha * 2.15f).coerceAtMost(0.30f)),
+                0.68f to iris.copy(alpha = baseAlpha * 1.10f),
+                1.00f to softSky.copy(alpha = baseAlpha * 0.55f)
+            ),
+            start = startOff,
+            end = endOff
+        )
+    } else {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to pearl.copy(alpha = baseAlpha * 0.45f),
+                0.50f to pearl.copy(alpha = baseAlpha * 1.55f),
+                1.00f to pearl.copy(alpha = baseAlpha * 0.45f)
+            ),
+            start = startOff,
+            end = endOff
+        )
+    }
+
+    val edgeAlpha = if (isAccent) 0.88f else 0.56f
+    val edgeBrush = if (isAccent) {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to softSky.copy(alpha = edgeAlpha * 0.42f),
+                0.34f to ice.copy(alpha = edgeAlpha * 0.86f),
+                0.50f to pearl.copy(alpha = edgeAlpha),
+                0.66f to iris.copy(alpha = edgeAlpha * 0.82f),
+                1.00f to softSky.copy(alpha = edgeAlpha * 0.42f)
+            ),
+            start = startOff,
+            end = endOff
+        )
+    } else {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to pearl.copy(alpha = edgeAlpha * 0.38f),
+                0.50f to pearl.copy(alpha = edgeAlpha * 0.90f),
+                1.00f to pearl.copy(alpha = edgeAlpha * 0.38f)
+            ),
+            start = startOff,
+            end = endOff
+        )
+    }
+
+    val layerPaint = Paint()
+    // Layer 1: Pixel-exact translucent iridescent shimmer interior
+    drawIntoCanvas { canvas ->
+        canvas.saveLayer(dstRect, layerPaint)
+        drawImage(
+            image = mask.alphaBitmap.asImageBitmap(),
+            dstOffset = dstOffset,
+            dstSize = dstSize,
+            filterQuality = FilterQuality.High
+        )
+        drawRect(
+            brush = interiorBrush,
+            topLeft = dstRect.topLeft,
+            size = dstRect.size,
+            blendMode = BlendMode.SrcIn
+        )
+        canvas.restore()
+    }
+    // Layer 2: Whisper-thin (~1.5px) glowing shimmering perimeter (no thick outline!)
+    drawIntoCanvas { canvas ->
+        canvas.saveLayer(dstRect, layerPaint)
+        drawImage(
+            image = mask.edgeBitmap.asImageBitmap(),
+            dstOffset = dstOffset,
+            dstSize = dstSize,
+            filterQuality = FilterQuality.High
+        )
+        drawRect(
+            brush = edgeBrush,
+            topLeft = dstRect.topLeft,
+            size = dstRect.size,
+            blendMode = BlendMode.SrcIn
+        )
+        canvas.restore()
     }
 }
 
@@ -747,6 +948,7 @@ internal fun ViewerFaceHighlightOverlay(
     activePersonIds: Set<String> = emptySet(),
     activeFaceId: String? = null,
     faceContoursByFaceId: Map<String, List<FaceClusteringEngine.Point2D>> = emptyMap(),
+    subjectPixelMasksByFaceId: Map<String, SubjectPixelMask> = emptyMap(),
     isAddBoxMode: Boolean = false,
     adjustingBox: PersonMemoryEngine.FaceBox? = null,
     onAdjustingBoxChanged: (PersonMemoryEngine.FaceBox) -> Unit = {},
@@ -783,6 +985,15 @@ internal fun ViewerFaceHighlightOverlay(
             repeatMode = RepeatMode.Reverse
         ),
         label = "facePulseAlpha"
+    )
+    val shimmerPhase by pulseTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "faceShimmerSweep"
     )
 
     val localizedFaces = remember(faces) { faces.filterNot { it.isFullFrameManualTag } }
@@ -931,7 +1142,7 @@ internal fun ViewerFaceHighlightOverlay(
                 }
             )
     ) {
-        // 1. Sleek Plain-Color Translucent Face & Animal Masks (Blue / Gray — zero dots or boxy frames)
+        // 1. Pixel-Exact Shimmery Subject & Head Highlights (EdgeSAM / Selfie Multiclass + whisper-thin shimmer fallback)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -941,12 +1152,12 @@ internal fun ViewerFaceHighlightOverlay(
                     scaleY = s
                 }
         ) {
-            val activeRimPx = 2.2.dp.toPx()
-            val inactiveRimPx = 1.7.dp.toPx()
-            val activeHaloPx = 7.0.dp.toPx()
-            val inactiveHaloPx = 4.5.dp.toPx()
-            val activeRimBlue = Color(0xFF82BCFF)
-            val inactiveRimGray = Color(0xFFDCE3ED)
+            val activeRimPx = 1.1.dp.toPx()
+            val inactiveRimPx = 0.85.dp.toPx()
+            val activeHaloPx = 2.6.dp.toPx()
+            val inactiveHaloPx = 1.8.dp.toPx()
+            val activeRimBlue = Color(0xFF9AD4FF)
+            val inactiveRimGray = Color(0xFFE6ECF4)
 
             for (item in orderedLocalizedFaces) {
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
@@ -955,32 +1166,41 @@ internal fun ViewerFaceHighlightOverlay(
                 val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
                     item.faceId == activeFaceId ||
                     isScanningThis
-                // Both humans AND animals highlight in crisp Blue when active, named, or the sole subject;
-                // other unselected/unnamed faces & animals highlight in clean Gray.
                 val useBlueMask = isActivePerson ||
                     (!hasActiveFocus && (item.isNamed || orderedLocalizedFaces.size == 1))
+
+                val pixelMask = subjectPixelMasksByFaceId[item.faceId]
+                if (pixelMask != null && !pixelMask.alphaBitmap.isRecycled && !pixelMask.edgeBitmap.isRecycled) {
+                    drawShimmerPixelMask(
+                        mask = pixelMask,
+                        imageRect = imageRect,
+                        shimmerPhase = shimmerPhase,
+                        isAccent = useBlueMask,
+                        isScanning = isScanningThis
+                    )
+                    continue
+                }
+
                 val fillColor = if (useBlueMask) activePersonBlue else inactiveFaceGray
                 val rimColor = if (useBlueMask) activeRimBlue else inactiveRimGray
                 val fillAlpha = when {
-                    isScanningThis -> 0.26f + 0.22f * pulsePhase
-                    isActivePerson -> 0.38f
-                    useBlueMask -> 0.34f
-                    hasActiveFocus -> 0.30f
-                    else -> 0.30f
+                    isScanningThis -> 0.24f + 0.16f * pulsePhase
+                    isActivePerson -> 0.34f
+                    useBlueMask -> 0.30f
+                    else -> 0.22f
                 }
                 val rimAlpha = when {
-                    isScanningThis -> 0.68f + 0.30f * pulsePhase
-                    isActivePerson -> 0.96f
-                    useBlueMask -> 0.90f
-                    hasActiveFocus -> 0.76f
-                    else -> 0.84f
+                    isScanningThis -> 0.72f + 0.24f * pulsePhase
+                    isActivePerson -> 0.94f
+                    useBlueMask -> 0.86f
+                    hasActiveFocus -> 0.62f
+                    else -> 0.72f
                 }
                 val haloAlpha = when {
-                    isScanningThis -> 0.32f * pulsePhase
-                    isActivePerson -> 0.28f
-                    useBlueMask -> 0.22f
-                    hasActiveFocus -> 0.14f
-                    else -> 0.16f
+                    isScanningThis -> 0.26f * pulsePhase
+                    isActivePerson -> 0.22f
+                    useBlueMask -> 0.18f
+                    else -> 0.10f
                 }
 
                 val contourPts = faceContoursByFaceId[item.faceId]?.let { normPts ->
@@ -999,7 +1219,9 @@ internal fun ViewerFaceHighlightOverlay(
                     rimAlpha = rimAlpha,
                     haloAlpha = haloAlpha,
                     rimWidthPx = if (isActivePerson || useBlueMask) activeRimPx else inactiveRimPx,
-                    haloWidthPx = if (isActivePerson || useBlueMask) activeHaloPx else inactiveHaloPx
+                    haloWidthPx = if (isActivePerson || useBlueMask) activeHaloPx else inactiveHaloPx,
+                    shimmerPhase = shimmerPhase,
+                    boundsRect = r
                 )
             }
 
@@ -1017,31 +1239,43 @@ internal fun ViewerFaceHighlightOverlay(
                     color = Color.White.copy(alpha = 0.92f),
                     radius = radius * 0.78f,
                     center = Offset(cx, cy),
-                    style = Stroke(width = 2.4.dp.toPx())
+                    style = Stroke(width = 1.6.dp.toPx())
                 )
             }
 
-            // Live glowing blue face / animal mask preview while Link Face sheet is open
+            // Live shimmery face / animal mask preview while Link Face sheet is open
             if (previewLockedBox != null && adjustingBox == null) {
                 val pr = FaceOverlayGeometry.mapNormalizedBoxToScreen(previewLockedBox, imageRect)
                 if (pr.width >= 4f && pr.height >= 4f) {
-                    val activeContourPts = (previewLockedContour ?: activeFaceId?.let { faceContoursByFaceId[it] })
-                        ?.let { FaceOverlayGeometry.mapNormalizedContourToScreen(it, imageRect) }
-                    val previewMaskPath = FaceOverlayGeometry.buildFaceMaskPath(
-                        faceRect = pr,
-                        contourScreenPoints = activeContourPts,
-                        isPet = previewLockedIsPet
-                    )
-                    drawPlainFaceMask(
-                        maskPath = previewMaskPath,
-                        fillColor = activePersonBlue,
-                        rimColor = activeRimBlue,
-                        fillAlpha = 0.36f,
-                        rimAlpha = 0.96f,
-                        haloAlpha = 0.28f,
-                        rimWidthPx = 2.2.dp.toPx(),
-                        haloWidthPx = 7.dp.toPx()
-                    )
+                    val activePixelMask = activeFaceId?.let { subjectPixelMasksByFaceId[it] }
+                    if (activePixelMask != null && !activePixelMask.alphaBitmap.isRecycled && !activePixelMask.edgeBitmap.isRecycled) {
+                        drawShimmerPixelMask(
+                            mask = activePixelMask,
+                            imageRect = imageRect,
+                            shimmerPhase = shimmerPhase,
+                            isAccent = true
+                        )
+                    } else {
+                        val activeContourPts = (previewLockedContour ?: activeFaceId?.let { faceContoursByFaceId[it] })
+                            ?.let { FaceOverlayGeometry.mapNormalizedContourToScreen(it, imageRect) }
+                        val previewMaskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                            faceRect = pr,
+                            contourScreenPoints = activeContourPts,
+                            isPet = previewLockedIsPet
+                        )
+                        drawPlainFaceMask(
+                            maskPath = previewMaskPath,
+                            fillColor = activePersonBlue,
+                            rimColor = activeRimBlue,
+                            fillAlpha = 0.34f,
+                            rimAlpha = 0.94f,
+                            haloAlpha = 0.22f,
+                            rimWidthPx = activeRimPx,
+                            haloWidthPx = activeHaloPx,
+                            shimmerPhase = shimmerPhase,
+                            boundsRect = pr
+                        )
+                    }
                 }
             }
 
