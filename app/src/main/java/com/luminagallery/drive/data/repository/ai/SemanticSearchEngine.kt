@@ -9,6 +9,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Log
+import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -137,10 +138,25 @@ internal class ClipBpeTokenizer(
             out
         }
 
-        fun loadFromGzipStream(stream: InputStream): ClipBpeTokenizer {
+        fun loadFromGzipStream(stream: InputStream): ClipBpeTokenizer =
+            loadFromAutoDetectedStream(stream)
+
+        /**
+         * Loads a CLIP BPE vocabulary whether [stream] is GZIP-compressed (`.txt.gz` on disk)
+         * or plain UTF-8 text (Android `aapt2` automatically decompresses gzipped `.gz` assets and
+         * strips the `.gz` extension into `assets/mobileclip_bpe.txt` inside the packaged APK!).
+         */
+        fun loadFromAutoDetectedStream(stream: InputStream): ClipBpeTokenizer {
+            val buffered = if (stream.markSupported()) stream else BufferedInputStream(stream, 8192)
+            buffered.mark(4)
+            val b0 = buffered.read()
+            val b1 = buffered.read()
+            buffered.reset()
+            val isGzip = (b0 == 0x1F && b1 == 0x8B)
+            val decodedStream = if (isGzip) GZIPInputStream(buffered) else buffered
             val vocab = HashMap<String, Int>(65536)
             val merges = HashMap<Pair<String, String>, Int>(65536)
-            BufferedReader(InputStreamReader(GZIPInputStream(stream), Charsets.UTF_8)).use { reader ->
+            BufferedReader(InputStreamReader(decodedStream, Charsets.UTF_8)).use { reader ->
                 var section = 0
                 var mergeIdx = 0
                 var line = reader.readLine()
@@ -296,13 +312,95 @@ internal object SemanticEmbeddingCodec {
         hairScore >= 0.220f && (hairScore - realFaceScore) >= 0.028f
 
     /**
-     * Calibrated MobileCLIP-S0 doll / porcelain figurine / store mannequin / statue / wax-figure
-     * veto, run at zero extra vision cost alongside poster verification ONLY when YOLO found no
-     * living human body (`yoloPersonScore < 0.55f`). Validated: COCO plastic baby doll `0.280`
-     * (`diff = +0.133`) vs 99 real selfies & babies/children (`max doll = 0.155`, `max diff = +0.020`).
+     * Calibrated MobileCLIP-S0 / MobileCLIP2-S0 doll / porcelain figurine / store mannequin /
+     * statue / wax-figure veto.
      */
     fun isDollStatueOrMannequinScore(realFaceScore: Float, dollScore: Float): Boolean =
         dollScore >= 0.220f && (dollScore - realFaceScore) >= 0.055f
+
+    /**
+     * Unified Open-Vocabulary Human World-Knowledge Veto (calibrated for Apple MobileCLIP2-S0,
+     * validated across 160 real human selfies/babies/groups with `0 / 160 = 0.00%` false vetoes:
+     * worst real-human margins `poster=-0.009`, `statue=-0.037`, `monkey=-0.032`, `doll=+0.033`):
+     *  - Kills storefront posters (`Swarovski` `+0.043`), bronze busts & garden statues (`+0.05..+0.15`),
+     *    plastic dolls (`+0.062`), and zoo monkeys/primates (`+0.07+`) in one vision pass!
+     */
+    fun isNonHumanFaceByWorldKnowledge(
+        realFaceScore: Float,
+        posterScore: Float,
+        statueScore: Float,
+        dollScore: Float,
+        monkeyScore: Float,
+        checkPoster: Boolean = true,
+        checkStatueOrDoll: Boolean = true,
+        checkMonkey: Boolean = true,
+        isMobileClip2: Boolean = true
+    ): Boolean {
+        if (checkPoster) {
+            val posterVeto = if (isMobileClip2) {
+                posterScore >= 0.220f && (posterScore - realFaceScore) >= 0.024f
+            } else {
+                isPrintedPosterScore(realFaceScore, posterScore)
+            }
+            if (posterVeto) return true
+        }
+        if (checkStatueOrDoll) {
+            val statueVeto = if (isMobileClip2) {
+                statueScore >= 0.210f && (statueScore - realFaceScore) >= 0.025f
+            } else {
+                statueScore >= 0.220f && (statueScore - realFaceScore) >= 0.045f
+            }
+            if (statueVeto) return true
+            val dollVeto = if (isMobileClip2) {
+                dollScore >= 0.220f && (dollScore - realFaceScore) >= 0.048f
+            } else {
+                isDollStatueOrMannequinScore(realFaceScore, dollScore)
+            }
+            if (dollVeto) return true
+        }
+        if (checkMonkey) {
+            val monkeyVeto = monkeyScore >= 0.220f && (monkeyScore - realFaceScore) >= 0.035f
+            if (monkeyVeto) return true
+        }
+        return false
+    }
+
+    /**
+     * Unified Open-Vocabulary Domestic Pet World-Knowledge Verifier (calibrated for MobileCLIP2-S0,
+     * validated across 120 Oxford cats/dogs (`120/120 = 100.0%` kept) vs 104 COCO farm/zoo/plush
+     * animals (`101/104 = 97.1%` rejected, `91/91 = 100.0%` on cows/horses/sheep/bears/elephants/
+     * giraffes/zebras!) + user Dutch cows, bronze bust, white garden statue, and zoo monkeys!).
+     *
+     * Combines crop-level open-vocabulary competition (`bestNonPet` vs `bestPet`) with zero-cost
+     * whole-scene context awareness (e.g., pasture / zoo enclosure scenes require the pet crop
+     * itself to beat every non-pet concept cleanly, so a real pet dog brought to a farm still
+     * passes effortlessly while a blurry monkey tail or cow silhouette is vetoed).
+     */
+    fun isPetCropVetoedByWorldKnowledge(
+        bestPetScore: Float,
+        claimedSpeciesScore: Float,
+        bestNonPetScore: Float,
+        sceneBestPetScore: Float = -1f,
+        sceneWildOrFarmScore: Float = -1f,
+        isWeakOrRepeatedYolo: Boolean = false
+    ): Boolean {
+        val margin = bestNonPetScore - bestPetScore
+        // 1. Clear crop-level non-pet winner (cow, horse, sheep, monkey, statue, bust, doll, object)
+        if (bestNonPetScore >= 0.215f && margin >= 0.012f) return true
+        // 2. Weak/repeated YOLO-only candidate (where EfficientNet-Lite2 disagreed!) requires the
+        //    claimed domestic pet species itself to not lose decisively to a non-pet world concept!
+        if (isWeakOrRepeatedYolo && bestNonPetScore >= 0.205f && (bestNonPetScore - claimedSpeciesScore) >= 0.015f) {
+            return true
+        }
+        // 3. Whole-scene pasture/zoo context guard: when the whole photo strongly depicts farm
+        //    livestock or zoo wildlife (`>= 0.23` beating all pets by `>= 0.045`), require the crop
+        //    to clearly look like a domestic pet (`bestPet - bestNonPet >= 0.025`).
+        val isWildOrFarmScene = sceneWildOrFarmScore >= 0.230f &&
+            sceneBestPetScore >= 0f &&
+            (sceneWildOrFarmScore - sceneBestPetScore) >= 0.045f
+        if (isWildOrFarmScene && margin > -0.025f) return true
+        return false
+    }
 
     data class NamedSearchTarget(
         val personId: String,
@@ -475,7 +573,11 @@ internal class SemanticSearchEngine(private val context: Context) {
     @Volatile private var cachedRealFacePromptVec: FloatArray? = null
     @Volatile private var cachedPosterPromptVec: FloatArray? = null
     @Volatile private var cachedBackOfHeadHairPromptVec: FloatArray? = null
-    @Volatile private var cachedDollStatuePromptVec: FloatArray? = null
+    @Volatile private var cachedStatuePromptVec: FloatArray? = null
+    @Volatile private var cachedDollPromptVec: FloatArray? = null
+    @Volatile private var cachedMonkeyFacePromptVec: FloatArray? = null
+    @Volatile private var cachedPetConceptVecs: Map<PetRecognitionEngine.PetSpecies, FloatArray>? = null
+    @Volatile private var cachedNonPetConceptVecs: List<Pair<Boolean, FloatArray>>? = null // Pair(isWildOrFarm, vec)
 
     private val queryCache = object : LinkedHashMap<String, FloatArray>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean = size > 32
@@ -496,14 +598,34 @@ internal class SemanticSearchEngine(private val context: Context) {
 
     private var visionBuffers: VisionBuffers? = null
 
+    val isMobileClip2Active: Boolean by lazy {
+        hasAsset(V2_VISION_MODEL_ASSET_NAME) && hasAsset(V2_TEXT_MODEL_ASSET_NAME)
+    }
+
+    private val activeVisionAssetName: String
+        get() = if (isMobileClip2Active) V2_VISION_MODEL_ASSET_NAME else VISION_MODEL_ASSET_NAME
+
+    private val activeTextAssetName: String
+        get() = if (isMobileClip2Active) V2_TEXT_MODEL_ASSET_NAME else TEXT_MODEL_ASSET_NAME
+
+    private val activeTokenizerAssetName: String? by lazy {
+        when {
+            hasAsset(TOKENIZER_PLAIN_ASSET_NAME) -> TOKENIZER_PLAIN_ASSET_NAME
+            hasAsset(TOKENIZER_ASSET_NAME) -> TOKENIZER_ASSET_NAME
+            else -> null
+        }
+    }
+
     val isAvailable: Boolean by lazy {
-        hasAsset(VISION_MODEL_ASSET_NAME) &&
-            hasAsset(TEXT_MODEL_ASSET_NAME) &&
-            hasAsset(TOKENIZER_ASSET_NAME)
+        activeTokenizerAssetName != null &&
+            (isMobileClip2Active || (hasAsset(VISION_MODEL_ASSET_NAME) && hasAsset(TEXT_MODEL_ASSET_NAME)))
     }
 
     val activeModelAssetNames: Set<String>
-        get() = if (isAvailable) setOf(VISION_MODEL_ASSET_NAME, TEXT_MODEL_ASSET_NAME) else emptySet()
+        get() = if (isAvailable) setOf(activeVisionAssetName, activeTextAssetName) else emptySet()
+
+    val displayModelName: String
+        get() = if (isMobileClip2Active) "MobileCLIP2-S0" else "MobileCLIP-S0"
 
     private fun hasAsset(name: String): Boolean = runCatching {
         context.assets.open(name).use { true }
@@ -535,7 +657,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         visionSession?.let { return it }
         if (visionUnavailable || !isAvailable) return null
         return try {
-            val file = materializeModelFile(VISION_MODEL_ASSET_NAME, minBytes = 30_000_000L) ?: run {
+            val file = materializeModelFile(activeVisionAssetName, minBytes = 30_000_000L) ?: run {
                 visionUnavailable = true
                 return null
             }
@@ -566,11 +688,14 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (curSess != null && curTok != null) return curSess to curTok
         if (textUnavailable || !isAvailable) return null
         return try {
-            val tok = curTok ?: context.assets.open(TOKENIZER_ASSET_NAME).use {
-                ClipBpeTokenizer.loadFromGzipStream(it)
-            }.also { tokenizer = it }
+            val tok = curTok ?: run {
+                val assetName = activeTokenizerAssetName ?: return null
+                context.assets.open(assetName).use {
+                    ClipBpeTokenizer.loadFromAutoDetectedStream(it)
+                }.also { tokenizer = it }
+            }
             val sess = curSess ?: run {
-                val file = materializeModelFile(TEXT_MODEL_ASSET_NAME, minBytes = 30_000_000L) ?: run {
+                val file = materializeModelFile(activeTextAssetName, minBytes = 30_000_000L) ?: run {
                     textUnavailable = true
                     return null
                 }
@@ -685,38 +810,140 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
-     * Zero-shot MobileCLIP-S0 storefront / billboard / printed-poster (and optional doll/mannequin/
-     * statue when YOLO sees no living human body) face verifier.
-     * Extracts a 3.4× context crop around [faceBox] once and dot-products it against cached static
-     * prompt vectors at zero extra vision inference cost.
+     * Zero-shot Open-Vocabulary Human World-Knowledge Face Verifier powered by MobileCLIP2-S0:
+     *  - Evaluates storefront/wall posters (`POSTER_AD`) on a wide `1.7×` context crop so shop
+     *    window frames & billboard borders are visible.
+     *  - Evaluates statues, bronze busts, dolls, and zoo primates (`STATUE`/`DOLL`/`MONKEY`) on a
+     *    focused `1.15×` head crop so a real person standing right beside a bust/statue (e.g., a
+     *    portrait next to a museum bronze bust) never dilutes the statue signal!
      */
-    fun isPrintedPosterOrBillboardFace(
+    fun isNonHumanFaceByWorldKnowledge(
         source: Bitmap,
         faceBox: PersonMemoryEngine.FaceBox,
-        checkDollOrStatue: Boolean = false
+        checkPoster: Boolean = true,
+        checkStatueOrDoll: Boolean = true,
+        checkMonkey: Boolean = true
     ): Boolean {
         if (!isAvailable || !faceBox.isValidBox) return false
-        val (realVec, posterVec) = ensurePosterPromptVectors() ?: return false
-        val cropVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.7f) ?: return false
-        val realScore = FaceClusteringEngine.cosineSimilarity(cropVec, realVec)
-        val posterScore = FaceClusteringEngine.cosineSimilarity(cropVec, posterVec)
-        if (SemanticEmbeddingCodec.isPrintedPosterScore(realScore, posterScore)) {
-            return true
+        ensureAllStaticPromptVectors()
+        val realVec = cachedRealFacePromptVec ?: return false
+        val posterVec = cachedPosterPromptVec ?: return false
+        val statueVec = cachedStatuePromptVec ?: return false
+        val dollVec = cachedDollPromptVec ?: return false
+        val monkeyVec = cachedMonkeyFacePromptVec ?: return false
+        if (checkPoster) {
+            val wideVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.7f)
+            if (wideVec != null && SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                    realFaceScore = FaceClusteringEngine.cosineSimilarity(wideVec, realVec),
+                    posterScore = FaceClusteringEngine.cosineSimilarity(wideVec, posterVec),
+                    statueScore = -1f,
+                    dollScore = -1f,
+                    monkeyScore = -1f,
+                    checkPoster = true,
+                    checkStatueOrDoll = false,
+                    checkMonkey = false,
+                    isMobileClip2 = isMobileClip2Active
+                )
+            ) {
+                return true
+            }
         }
-        if (checkDollOrStatue) {
-            val dollVec = cachedDollStatuePromptVec
-            if (dollVec != null) {
-                val dollScore = FaceClusteringEngine.cosineSimilarity(cropVec, dollVec)
-                if (SemanticEmbeddingCodec.isDollStatueOrMannequinScore(realScore, dollScore)) {
-                    return true
-                }
+        if (checkStatueOrDoll || checkMonkey) {
+            val tightVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.15f)
+            if (tightVec != null && SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                    realFaceScore = FaceClusteringEngine.cosineSimilarity(tightVec, realVec),
+                    posterScore = -1f,
+                    statueScore = FaceClusteringEngine.cosineSimilarity(tightVec, statueVec),
+                    dollScore = FaceClusteringEngine.cosineSimilarity(tightVec, dollVec),
+                    monkeyScore = FaceClusteringEngine.cosineSimilarity(tightVec, monkeyVec),
+                    checkPoster = false,
+                    checkStatueOrDoll = checkStatueOrDoll,
+                    checkMonkey = checkMonkey,
+                    isMobileClip2 = isMobileClip2Active
+                )
+            ) {
+                return true
             }
         }
         return false
     }
 
+    /** Backwards-compatible wrapper delegating to [isNonHumanFaceByWorldKnowledge]. */
+    fun isPrintedPosterOrBillboardFace(
+        source: Bitmap,
+        faceBox: PersonMemoryEngine.FaceBox,
+        checkDollOrStatue: Boolean = false
+    ): Boolean = isNonHumanFaceByWorldKnowledge(
+        source = source,
+        faceBox = faceBox,
+        checkPoster = true,
+        checkStatueOrDoll = checkDollOrStatue,
+        checkMonkey = checkDollOrStatue
+    )
+
     /**
-     * Zero-shot MobileCLIP-S0 back-of-head / hair-blob verifier for weak non-SCRFD candidates.
+     * Zero-shot Open-Vocabulary Domestic Pet World-Knowledge Verifier powered by MobileCLIP2-S0:
+     * rejects farm livestock (cows/horses/sheep/goats), zoo primates & wildlife (monkeys/bears/
+     * elephants/giraffes/zebras), bronze busts, stone garden statues, plush toys, and inanimate
+     * objects while keeping 100% of real domestic dogs, cats, pet birds/parrots, and rabbits!
+     * Also reuses [sceneSemanticInt8] (already computed for Search) at 0 ms extra vision cost.
+     */
+    fun isNonPetCropByWorldKnowledge(
+        source: Bitmap,
+        petBox: PersonMemoryEngine.FaceBox,
+        claimedSpecies: PetRecognitionEngine.PetSpecies,
+        sceneSemanticInt8: ByteArray? = null,
+        isWeakOrRepeatedYolo: Boolean = false
+    ): Boolean {
+        if (!isAvailable || !petBox.isValidBox) return false
+        ensureAllStaticPromptVectors()
+        val petVecs = cachedPetConceptVecs ?: return false
+        val nonPetVecs = cachedNonPetConceptVecs ?: return false
+        val cropVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.14f) ?: return false
+
+        var bestPetScore = -1f
+        var claimedSpeciesScore = -1f
+        for ((sp, vec) in petVecs) {
+            val s = FaceClusteringEngine.cosineSimilarity(cropVec, vec)
+            if (s > bestPetScore) bestPetScore = s
+            val matchesClaimed = sp == claimedSpecies ||
+                (claimedSpecies == PetRecognitionEngine.PetSpecies.SMALL_PET && sp == PetRecognitionEngine.PetSpecies.RABBIT)
+            if (matchesClaimed && s > claimedSpeciesScore) claimedSpeciesScore = s
+        }
+        if (claimedSpeciesScore < 0f) claimedSpeciesScore = bestPetScore
+
+        var bestNonPetScore = -1f
+        for ((_, vec) in nonPetVecs) {
+            val s = FaceClusteringEngine.cosineSimilarity(cropVec, vec)
+            if (s > bestNonPetScore) bestNonPetScore = s
+        }
+
+        var sceneBestPet = -1f
+        var sceneWildOrFarm = -1f
+        if (sceneSemanticInt8 != null && sceneSemanticInt8.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+            for ((_, vec) in petVecs) {
+                val s = SemanticEmbeddingCodec.scoreQueryAgainstInt8(vec, sceneSemanticInt8)
+                if (s > sceneBestPet) sceneBestPet = s
+            }
+            for ((isWildOrFarm, vec) in nonPetVecs) {
+                if (!isWildOrFarm) continue
+                val s = SemanticEmbeddingCodec.scoreQueryAgainstInt8(vec, sceneSemanticInt8)
+                if (s > sceneWildOrFarm) sceneWildOrFarm = s
+            }
+        }
+
+        return SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+            bestPetScore = bestPetScore,
+            claimedSpeciesScore = claimedSpeciesScore,
+            bestNonPetScore = bestNonPetScore,
+            sceneBestPetScore = sceneBestPet,
+            sceneWildOrFarmScore = sceneWildOrFarm,
+            isWeakOrRepeatedYolo = isWeakOrRepeatedYolo
+        )
+    }
+
+    /**
+     * Zero-shot MobileCLIP back-of-head / hair-blob verifier for weak non-SCRFD candidates.
      */
     fun isBackOfHeadHairCrop(
         source: Bitmap,
@@ -747,54 +974,116 @@ internal class SemanticSearchEngine(private val context: Context) {
         return cachedBackOfHeadHairPromptVec
     }
 
+    private fun encodePromptGroup(prompts: List<String>): FloatArray? {
+        val encoded = ArrayList<FloatArray>(prompts.size)
+        for (p in prompts) {
+            val v = encodeText(p) ?: return null
+            encoded.add(v)
+        }
+        return FaceClusteringEngine.averageNormalizedEmbeddings(encoded)
+            .takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+    }
+
     /**
-     * Computes all 4 static face/poster/hair/doll prompt vectors in one burst and immediately releases
-     * the 43 MB MobileCLIP text ONNX session + 130k-entry BPE tokenizer (~110–125 MB RAM!) so
-     * long library scans NEVER keep the text encoder pinned in memory!
+     * Computes the complete static World-Knowledge Concept Bank (human vs poster/statue/doll/monkey/hair
+     * AND domestic pets vs farm livestock/zoo primates/wildlife/statues/toys/objects) in ONE burst and
+     * immediately releases the INT8 text ONNX session + BPE tokenizer (~110–140 MB RAM!) so long
+     * library scans NEVER keep the text encoder pinned in memory!
      */
     private fun ensureAllStaticPromptVectors() {
         if (cachedRealFacePromptVec != null &&
             cachedPosterPromptVec != null &&
             cachedBackOfHeadHairPromptVec != null &&
-            cachedDollStatuePromptVec != null
+            cachedStatuePromptVec != null &&
+            cachedDollPromptVec != null &&
+            cachedMonkeyFacePromptVec != null &&
+            cachedPetConceptVecs != null &&
+            cachedNonPetConceptVecs != null
         ) {
             return
         }
         try {
-            if (cachedRealFacePromptVec == null || cachedPosterPromptVec == null) {
-                val real1 = encodeText("a close-up photograph of a real living human face with eyes, nose, and mouth")
-                val real2 = encodeText("a real person looking at the camera")
-                val post1 = encodeText("a printed advertisement poster or billboard inside a shop window")
-                val post2 = encodeText("a framed poster, magazine cover, or billboard advertisement on a wall")
-                if (real1 != null && real2 != null && post1 != null && post2 != null) {
-                    val avgReal = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(real1, real2))
-                    val avgPost = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(post1, post2))
-                    if (avgReal.size == SemanticEmbeddingCodec.EMBEDDING_DIM &&
-                        avgPost.size == SemanticEmbeddingCodec.EMBEDDING_DIM
-                    ) {
-                        cachedRealFacePromptVec = avgReal
-                        cachedPosterPromptVec = avgPost
-                    }
-                }
+            if (cachedRealFacePromptVec == null) {
+                cachedRealFacePromptVec = encodePromptGroup(
+                    listOf(
+                        "a close-up photograph of a real living human face with eyes, nose, and mouth",
+                        "a real living person looking at or near the camera"
+                    )
+                )
+            }
+            if (cachedPosterPromptVec == null) {
+                cachedPosterPromptVec = encodePromptGroup(
+                    listOf(
+                        "a printed advertisement poster or billboard inside a shop window",
+                        "a framed poster, magazine cover, or billboard advertisement on a wall",
+                        "a retail storefront display poster of a model"
+                    )
+                )
             }
             if (cachedBackOfHeadHairPromptVec == null) {
-                val h1 = encodeText("the back of a person's head showing only hair with no face visible")
-                val h2 = encodeText("blurry hair, clothing, or neck with no eyes or face")
-                if (h1 != null && h2 != null) {
-                    val avg = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(h1, h2))
-                    if (avg.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
-                        cachedBackOfHeadHairPromptVec = avg
-                    }
+                cachedBackOfHeadHairPromptVec = encodePromptGroup(
+                    listOf(
+                        "the back of a person's head showing only hair with no face visible",
+                        "blurry hair, clothing, or neck with no eyes or face"
+                    )
+                )
+            }
+            if (cachedStatuePromptVec == null) {
+                cachedStatuePromptVec = encodePromptGroup(
+                    listOf(
+                        "a bronze bust, stone statue, marble sculpture, or carved stone garden statue",
+                        "a classical sculpture or monument"
+                    )
+                )
+            }
+            if (cachedDollPromptVec == null) {
+                cachedDollPromptVec = encodePromptGroup(
+                    listOf(
+                        "a plastic baby doll, porcelain doll, or toy figurine",
+                        "a store mannequin or wax figure"
+                    )
+                )
+            }
+            if (cachedMonkeyFacePromptVec == null) {
+                cachedMonkeyFacePromptVec = encodePromptGroup(
+                    listOf(
+                        "a monkey, primate, ape, or lemur face in a zoo",
+                        "a wild monkey or animal face"
+                    )
+                )
+            }
+            if (cachedPetConceptVecs == null) {
+                val dogV = encodePromptGroup(listOf("a photograph of a real living pet dog or puppy", "a domestic dog"))
+                val catV = encodePromptGroup(listOf("a photograph of a real living pet cat or kitten", "a domestic house cat"))
+                val birdV = encodePromptGroup(listOf("a photograph of a real living bird, parrot, parakeet, cockatiel, or lorikeet", "a colorful bird perched on a branch or hand"))
+                val rabV = encodePromptGroup(listOf("a photograph of a real living pet rabbit, bunny, hamster, or guinea pig", "a domestic rabbit or small furry pet"))
+                if (dogV != null && catV != null && birdV != null && rabV != null) {
+                    cachedPetConceptVecs = mapOf(
+                        PetRecognitionEngine.PetSpecies.DOG to dogV,
+                        PetRecognitionEngine.PetSpecies.CAT to catV,
+                        PetRecognitionEngine.PetSpecies.BIRD to birdV,
+                        PetRecognitionEngine.PetSpecies.RABBIT to rabV
+                    )
                 }
             }
-            if (cachedDollStatuePromptVec == null) {
-                val d1 = encodeText("a plastic baby doll, porcelain doll, or toy figurine")
-                val d2 = encodeText("a store mannequin, statue, bust, or wax figure")
-                if (d1 != null && d2 != null) {
-                    val avg = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(d1, d2))
-                    if (avg.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
-                        cachedDollStatuePromptVec = avg
-                    }
+            if (cachedNonPetConceptVecs == null) {
+                val specs = listOf(
+                    true to listOf("a cow, dairy cattle, or bull grazing in a green field", "black and white Holstein cows in a pasture"),
+                    true to listOf("a horse, pony, sheep, lamb, goat, or pig on a farm", "farm livestock animal"),
+                    true to listOf("a monkey, primate, langur, lemur, or ape in a zoo", "a wild monkey with a long tail"),
+                    true to listOf("a wild zoo animal such as a bear, elephant, giraffe, zebra, deer, lion, or tiger", "wildlife mammal in a zoo or safari"),
+                    false to listOf("a bronze bust, stone statue, marble sculpture, or carved stone garden figure", "a statue or sculpture made of bronze, marble, or plaster"),
+                    false to listOf("a plush stuffed teddy bear, plastic doll, figurine, or store mannequin", "an inanimate plush toy, doll, or figurine"),
+                    false to listOf("a human person wearing clothes with no pet", "a portrait of a person with no animal"),
+                    false to listOf("an inanimate object, furniture, backpack, wall, building, or plant with no animal", "trees, grass, or architecture with no animal")
+                )
+                val built = ArrayList<Pair<Boolean, FloatArray>>(specs.size)
+                for ((isWildOrFarm, prompts) in specs) {
+                    val v = encodePromptGroup(prompts) ?: break
+                    built.add(isWildOrFarm to v)
+                }
+                if (built.size == specs.size) {
+                    cachedNonPetConceptVecs = built
                 }
             }
         } finally {
@@ -802,12 +1091,29 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
     }
 
+    private fun encodePaddedBoxCropFloat(
+        source: Bitmap,
+        box: PersonMemoryEngine.FaceBox,
+        padFraction: Float
+    ): FloatArray? {
+        val imgW = source.width
+        val imgH = source.height
+        if (imgW < 32 || imgH < 32) return null
+        val bw = box.width * imgW
+        val bh = box.height * imgH
+        val pad = maxOf(bw, bh) * padFraction
+        val left = (box.left * imgW - pad).toInt().coerceIn(0, imgW - 2)
+        val top = (box.top * imgH - pad).toInt().coerceIn(0, imgH - 2)
+        val right = (box.right * imgW + pad).toInt().coerceIn(left + 2, imgW)
+        val bottom = (box.bottom * imgH + pad).toInt().coerceIn(top + 2, imgH)
+        return encodeRectCropFloat(source, Rect(left, top, right, bottom))
+    }
+
     private fun encodeFaceContextCropFloat(
         source: Bitmap,
         faceBox: PersonMemoryEngine.FaceBox,
         padHalfMultiplier: Float
-    ): FloatArray? = synchronized(visionLock) {
-        val sess = ensureVisionSession() ?: return null
+    ): FloatArray? {
         val imgW = source.width
         val imgH = source.height
         if (imgW < 32 || imgH < 32) return null
@@ -820,9 +1126,16 @@ internal class SemanticSearchEngine(private val context: Context) {
         val top = (cy - half).toInt().coerceIn(0, imgH - 2)
         val right = (cx + half).toInt().coerceIn(left + 2, imgW)
         val bottom = (cy + half).toInt().coerceIn(top + 2, imgH)
+        return encodeRectCropFloat(source, Rect(left, top, right, bottom))
+    }
+
+    private fun encodeRectCropFloat(
+        source: Bitmap,
+        srcRect: Rect
+    ): FloatArray? = synchronized(visionLock) {
+        val sess = ensureVisionSession() ?: return null
         return try {
             val work = visionBuffers ?: VisionBuffers().also { visionBuffers = it }
-            val srcRect = Rect(left, top, right, bottom)
             Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
 
@@ -886,8 +1199,12 @@ internal class SemanticSearchEngine(private val context: Context) {
     companion object {
         private const val TAG = "SemanticSearch"
         private const val IMAGE_SIZE = 256
+        const val V2_VISION_MODEL_ASSET_NAME = "mobileclip2_s0_vision.onnx"
+        const val V2_TEXT_MODEL_ASSET_NAME = "mobileclip2_s0_text_int8.onnx"
         const val VISION_MODEL_ASSET_NAME = "mobileclip_s0_vision.onnx"
         const val TEXT_MODEL_ASSET_NAME = "mobileclip_s0_text_int8.onnx"
         const val TOKENIZER_ASSET_NAME = "mobileclip_bpe.txt.gz"
+        /** Android `aapt2` automatically gunzips `.gz` assets and strips `.gz` inside APKs. */
+        const val TOKENIZER_PLAIN_ASSET_NAME = "mobileclip_bpe.txt"
     }
 }

@@ -627,7 +627,7 @@ class SmartRecognitionManager(
             add("U2-Net-P")
             if (depthSubjectEngine.isAvailable) add("DepthV2-Small")
             add(if (semanticSegmentationEngine.activeModelAssetName == SemanticSegmentationEngine.FLAGSHIP_MODEL_ASSET_NAME) "YOLO11m-seg" else "YOLO11s-seg")
-            if (semanticSearchEngine.isAvailable) add("MobileCLIP-S0")
+            if (semanticSearchEngine.isAvailable) add(semanticSearchEngine.displayModelName)
         }
         fun dirSizeBytes(dir: File): Long {
             if (!dir.exists()) return 0L
@@ -831,6 +831,7 @@ class SmartRecognitionManager(
                         val st = inMemoryClusters[pid]
                         if (st != null && !st.entity.isPet && !st.resolvedAgeBand().isYouth) pid else null
                     }
+                    val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                     val processedPets = processDomesticPets(
                         bitmap = bitmap,
                         item = item,
@@ -844,7 +845,8 @@ class SmartRecognitionManager(
                         humanFaceBoxes = humanBoxes,
                         coOccurringAdultIds = ownerAdultIds,
                         photoCity = photoCity,
-                        sceneOverview = sceneOverview
+                        sceneOverview = sceneOverview,
+                        sceneSemanticInt8 = semanticBlob
                     )
                     newFaces.addAll(processedPets)
 
@@ -864,7 +866,6 @@ class SmartRecognitionManager(
                     }
 
                     val clustersToWrite = dirtyClusterIds.mapNotNull { inMemoryClusters[it]?.entity }
-                    val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                     val indexEntry = PhotoSmartIndexEntity(
                         itemId = item.id,
                         dateModifiedMs = item.createdTimeEpochMs,
@@ -1025,8 +1026,10 @@ class SmartRecognitionManager(
         }
     }
 
-    private fun currentModelFingerprint(): String =
-        "${faceEngine.activeModelAssetName}|${petVisualEngine.activeModelAssetName}"
+    private fun currentModelFingerprint(): String {
+        val vlmTag = if (semanticSearchEngine.isMobileClip2Active) "|mobileclip2_s0" else ""
+        return "${faceEngine.activeModelAssetName}|${petVisualEngine.activeModelAssetName}$vlmTag"
+    }
 
     private suspend fun ensureAiIndexVersionCurrent() {
         val savedVersion = metaPrefs.getInt(KEY_AI_INDEX_VERSION, 0)
@@ -2330,6 +2333,7 @@ class SmartRecognitionManager(
                                 val st = inMemoryClusters[pid]
                                 if (st != null && !st.entity.isPet && !st.resolvedAgeBand().isYouth) pid else null
                             }
+                            val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                             val processedPets = processDomesticPets(
                                 bitmap = bitmap,
                                 item = item,
@@ -2343,7 +2347,8 @@ class SmartRecognitionManager(
                                 humanFaceBoxes = humanBoxes,
                                 coOccurringAdultIds = ownerAdultIds,
                                 photoCity = cityByItemId[item.id],
-                                sceneOverview = sceneOverview
+                                sceneOverview = sceneOverview,
+                                sceneSemanticInt8 = semanticBlob
                             )
                             pendingFacesBatch.addAll(processedPets)
 
@@ -2367,7 +2372,6 @@ class SmartRecognitionManager(
                                 pendingFacesBatch.addAll(extraVideoDetections)
                             }
 
-                            val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                             pendingIndexBatch.add(
                                 PhotoSmartIndexEntity(
                                     itemId = item.id,
@@ -4362,10 +4366,12 @@ class SmartRecognitionManager(
             // In a group, two independent detectors can resolve a small face even
             // when it occupies less than the usual fraction of a panoramic image.
             val confirmedGroupCandidate = isGroupPhoto && cand.hasStrongNeuralDetector && cand.corroborated
-            val allowNeuralProfileGeometry = (cand.scrfdConfidence ?: 0f) >= 0.60f &&
-                maxOf(cand.width, cand.height) >= 48f &&
-                cand.width >= 40f && cand.height >= 44f &&
-                cand.width / imgW >= 0.060f
+            val allowNeuralProfileGeometry = FaceClusteringEngine.shouldAllowNeuralProfileGeometry(
+                scrfdConfidence = cand.scrfdConfidence,
+                faceWidthPx = cand.width,
+                faceHeightPx = cand.height,
+                imageWidthPx = imgW
+            )
             val frontalValid = FaceClusteringEngine.isHumanFaceGeometryValid(
                 bboxLeft = cand.left,
                 bboxTop = cand.top,
@@ -4680,19 +4686,21 @@ class SmartRecognitionManager(
                 ) {
                     continue
                 }
-                val shouldCheckPrintedPoster = !isUserExplicitAnchor && semanticSearchEngine.isAvailable && (
-                    (activeScene != null && yoloPersonScore < 0.65f) ||
-                        (!confirmedHumanGroupScene && (
-                            detectedBox.left < 0.08f ||
-                                detectedBox.right > 0.92f ||
-                                SmartObjectVocabulary.mayContainPrintedFaces(wholePhotoMlLabels)
-                            ))
+                val shouldCheckWorldKnowledgeFace = !isUserExplicitAnchor && semanticSearchEngine.isAvailable && (
+                    (activeScene != null && yoloPersonScore < 0.72f) ||
+                        detectedBox.left < 0.12f ||
+                        detectedBox.right > 0.88f ||
+                        aiSubjectSaliency in 0f..0.25f ||
+                        kotlin.math.abs(cand.eulerY) >= 48f ||
+                        SmartObjectVocabulary.mayContainPrintedFaces(wholePhotoMlLabels)
                     )
-                if (shouldCheckPrintedPoster &&
-                    semanticSearchEngine.isPrintedPosterOrBillboardFace(
+                if (shouldCheckWorldKnowledgeFace &&
+                    semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
                         source = bitmap,
                         faceBox = detectedBox,
-                        checkDollOrStatue = activeScene == null || yoloPersonScore < 0.55f
+                        checkPoster = true,
+                        checkStatueOrDoll = activeScene == null || yoloPersonScore < 0.65f || aiSubjectSaliency in 0f..0.25f,
+                        checkMonkey = activeScene == null || yoloPersonScore < 0.65f
                     )
                 ) {
                     continue
@@ -5398,7 +5406,8 @@ class SmartRecognitionManager(
         previousFramePersonIds: Set<String> = emptySet(),
         preservedBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
         stagedCrops: MutableSet<String>? = null,
-        sceneOverview: SemanticSegmentationEngine.SceneOverview? = null
+        sceneOverview: SemanticSegmentationEngine.SceneOverview? = null,
+        sceneSemanticInt8: ByteArray? = null
     ): List<DetectedFaceEntity> {
         val imgW = bitmap.width
         val imgH = bitmap.height
@@ -5526,19 +5535,31 @@ class SmartRecognitionManager(
                         repeatedInstance = repeatedScore != null)
                 } else null
                 if (det != null) {
-                    rawDetections.add(
-                        LocalizedPetCandidate(
-                            species = det.species,
-                            confidence = det.confidence,
-                            box = region.box,
-                            probs = subProbs,
-                            fromObjectDetector = region.fromObjectDetector,
-                            fromSemanticMask = region.fromSemanticMask,
-                            foregroundMask = semReg?.foregroundMask,
-                            maskWidth = semReg?.maskWidth ?: 0,
-                            maskHeight = semReg?.maskHeight ?: 0
+                    val isWeakOrRepeatedYolo = (cropDetection == null) ||
+                        (semReg != null && subAnalysis.animalMass < 0.15f)
+                    val vetoedByVlm = semanticSearchEngine.isAvailable &&
+                        semanticSearchEngine.isNonPetCropByWorldKnowledge(
+                            source = bitmap,
+                            petBox = region.box,
+                            claimedSpecies = det.species,
+                            sceneSemanticInt8 = sceneSemanticInt8,
+                            isWeakOrRepeatedYolo = isWeakOrRepeatedYolo
                         )
-                    )
+                    if (!vetoedByVlm) {
+                        rawDetections.add(
+                            LocalizedPetCandidate(
+                                species = det.species,
+                                confidence = det.confidence,
+                                box = region.box,
+                                probs = subProbs,
+                                fromObjectDetector = region.fromObjectDetector,
+                                fromSemanticMask = region.fromSemanticMask,
+                                foregroundMask = semReg?.foregroundMask,
+                                maskWidth = semReg?.maskWidth ?: 0,
+                                maskHeight = semReg?.maskHeight ?: 0
+                            )
+                        )
+                    }
                 } else if ((semReg != null && semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD) ||
                     (region.fromObjectDetector && subAnalysis.dominant == AnimalTaxonomy.Group.BIRD && subAnalysis.parrotShareOfBirds >= 0.65f)
                 ) {
@@ -5597,20 +5618,31 @@ class SmartRecognitionManager(
                 val shortSide = minOf(imgW, imgH)
                 val ox = (imgW - shortSide) / 2
                 val oy = (imgH - shortSide) / 2
-                rawDetections.add(
-                    LocalizedPetCandidate(
-                        species = wholeDet.species,
-                        confidence = wholeDet.confidence,
-                        box = PersonMemoryEngine.FaceBox(
-                            left = (ox.toFloat() / imgW).coerceIn(0f, 1f),
-                            top = (oy.toFloat() / imgH).coerceIn(0f, 1f),
-                            right = ((ox + shortSide).toFloat() / imgW).coerceIn(0f, 1f),
-                            bottom = ((oy + shortSide).toFloat() / imgH).coerceIn(0f, 1f)
-                        ),
-                        probs = wholeProbs,
-                        fromObjectDetector = false
-                    )
+                val wholeBox = PersonMemoryEngine.FaceBox(
+                    left = (ox.toFloat() / imgW).coerceIn(0f, 1f),
+                    top = (oy.toFloat() / imgH).coerceIn(0f, 1f),
+                    right = ((ox + shortSide).toFloat() / imgW).coerceIn(0f, 1f),
+                    bottom = ((oy + shortSide).toFloat() / imgH).coerceIn(0f, 1f)
                 )
+                val vetoedByVlm = semanticSearchEngine.isAvailable &&
+                    semanticSearchEngine.isNonPetCropByWorldKnowledge(
+                        source = bitmap,
+                        petBox = wholeBox,
+                        claimedSpecies = wholeDet.species,
+                        sceneSemanticInt8 = sceneSemanticInt8,
+                        isWeakOrRepeatedYolo = false
+                    )
+                if (!vetoedByVlm) {
+                    rawDetections.add(
+                        LocalizedPetCandidate(
+                            species = wholeDet.species,
+                            confidence = wholeDet.confidence,
+                            box = wholeBox,
+                            probs = wholeProbs,
+                            fromObjectDetector = false
+                        )
+                    )
+                }
             }
         }
 
@@ -10221,6 +10253,7 @@ class SmartRecognitionManager(
                     val state = inMemoryClusters[pid]
                     state != null && !state.entity.isPet && !state.resolvedAgeBand().isYouth
                 }
+                val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                 val processedPets = processDomesticPets(
                     bitmap = bitmap,
                     item = item,
@@ -10238,7 +10271,8 @@ class SmartRecognitionManager(
                     alreadyAssignedPersonIds = plan.personIds,
                     preservedBoxes = plan.petBoxes,
                     stagedCrops = cleanupPaths,
-                    sceneOverview = sceneOverview
+                    sceneOverview = sceneOverview,
+                    sceneSemanticInt8 = semanticBlob
                 )
                 freshFaces.addAll(processedPets)
 
@@ -10344,7 +10378,6 @@ class SmartRecognitionManager(
                     if (rescanBgMemories.isNotEmpty()) {
                         smartDao.upsertBackgroundFaceMemories(rescanBgMemories)
                     }
-                    val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
                     smartDao.upsertSmartIndex(
                         listOf(
                             PhotoSmartIndexEntity(
@@ -10732,7 +10765,8 @@ class SmartRecognitionManager(
                         allowPartialForegroundLandmarks = true,
                         allowLargeRoll = isLargeRoll,
                         imageHeightPx = imgHf,
-                        minRelSizeOverride = manualMinRel
+                        minRelSizeOverride = manualMinRel,
+                        allowNeuralProfileGeometry = (cand.scrfdConfidence ?: 0f) >= 0.52f
                     )
                     if (frontalOk) return true
                     return FaceClusteringEngine.isSideProfileRecoveryValid(

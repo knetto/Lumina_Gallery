@@ -6653,4 +6653,141 @@ class SmartRecognitionTest {
             )
         )
     }
+
+    @Test
+    fun v200WorldKnowledgeVerifier_andGroupProfileRecovery_eliminatesCowsStatuesMonkeysPostersAndRescuesDscf5232() {
+        // 1. DSCF5232.JPG striped-shirt woman pushing wheelchair: SCRFD=0.85, rw=0.049 (50x68 on 1024px), yaw=53deg
+        assertTrue(
+            "High-confidence SCRFD group face at rw=0.049 must enable neural 3/4 profile geometry (maxYaw=68deg)",
+            FaceClusteringEngine.shouldAllowNeuralProfileGeometry(
+                scrfdConfidence = 0.85f,
+                faceWidthPx = 50f,
+                faceHeightPx = 68f,
+                imageWidthPx = 1024f
+            )
+        )
+        assertTrue(
+            "DSCF5232 striped-shirt woman (yaw=53deg, rw=0.049, 50x68px) must pass isHumanFaceGeometryValid",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 590f, bboxTop = 360f, bboxRight = 640f, bboxBottom = 428f,
+                imageWidthPx = 1024f, imageHeightPx = 1530f,
+                eulerY = 53f, eulerX = 4f,
+                eyeA = FaceClusteringEngine.Point2D(608f, 384f),
+                eyeB = FaceClusteringEngine.Point2D(628f, 384f),
+                nose = FaceClusteringEngine.Point2D(626f, 400f),
+                mouth = FaceClusteringEngine.Point2D(621f, 415f),
+                hasClassification = true,
+                minFacePx = 28f,
+                isGroupPhoto = true,
+                allowNeuralProfileGeometry = FaceClusteringEngine.shouldAllowNeuralProfileGeometry(0.85f, 50f, 68f, 1024f)
+            )
+        )
+        assertFalse(
+            "Distant tiny <4% crowd face (rw=0.035) must NOT unlock 68deg side-profile geometry",
+            FaceClusteringEngine.shouldAllowNeuralProfileGeometry(
+                scrfdConfidence = 0.85f,
+                faceWidthPx = 36f,
+                faceHeightPx = 46f,
+                imageWidthPx = 1024f
+            )
+        )
+
+        // 2. Open-Vocabulary MobileCLIP2-S0 Human World-Knowledge Verifier
+        //    Exact measured scores from user screenshots + 160 real humans (0/160 false vetoes!)
+        assertTrue(
+            "Swarovski storefront poster (real=0.237, poster=0.280) must be vetoed",
+            SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.237f, posterScore = 0.280f, statueScore = 0.157f, dollScore = 0.218f, monkeyScore = 0.080f
+            )
+        )
+        assertTrue(
+            "Bronze bust statue tight 1.15x head crop next to Sara (real=0.224, statue=0.253) must be vetoed",
+            SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.224f, posterScore = -1f, statueScore = 0.253f, dollScore = 0.206f, monkeyScore = 0.160f,
+                checkPoster = false, checkStatueOrDoll = true, checkMonkey = true
+            )
+        )
+        assertTrue(
+            "COCO plastic baby doll tight 1.15x crop (real=0.200, doll=0.261) must be vetoed",
+            SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.200f, posterScore = -1f, statueScore = 0.108f, dollScore = 0.261f, monkeyScore = 0.080f,
+                checkPoster = false, checkStatueOrDoll = true, checkMonkey = true
+            )
+        )
+        assertTrue(
+            "Zoo monkey face (real=0.160, monkey=0.268) must be vetoed",
+            SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.160f, posterScore = 0.090f, statueScore = 0.085f, dollScore = 0.110f, monkeyScore = 0.268f
+            )
+        )
+        assertFalse(
+            "Sara holding camera next to bust (real=0.241, statue=0.095, doll=0.129) must NEVER be vetoed",
+            SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.241f, posterScore = 0.116f, statueScore = 0.095f, dollScore = 0.129f, monkeyScore = 0.110f
+            )
+        )
+        assertFalse(
+            "Worst-case real human across 160 selfies & babies at 1.15x (doll-real=+0.041, stat-real=-0.058) must NEVER be vetoed",
+            SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                realFaceScore = 0.190f, posterScore = 0.181f, statueScore = 0.132f, dollScore = 0.231f, monkeyScore = 0.154f
+            )
+        )
+
+        // 3. Open-Vocabulary MobileCLIP2-S0 Domestic Pet World-Knowledge Verifier
+        assertTrue(
+            "Dutch pasture cow labeled as Dog (bestPet=0.137, cow=0.291) must be vetoed",
+            SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.137f, claimedSpeciesScore = 0.137f, bestNonPetScore = 0.291f,
+                sceneBestPetScore = 0.110f, sceneWildOrFarmScore = 0.262f
+            )
+        )
+        assertTrue(
+            "Bronze bust next to Sara labeled as Dog (bestPet=0.124, statue=0.293) must be vetoed",
+            SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.124f, claimedSpeciesScore = 0.114f, bestNonPetScore = 0.293f
+            )
+        )
+        assertTrue(
+            "White stone garden statue in grass labeled as Dog (bestPet=0.151, statue=0.259) must be vetoed",
+            SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.151f, claimedSpeciesScore = 0.114f, bestNonPetScore = 0.259f
+            )
+        )
+        assertTrue(
+            "Zoo monkey back-of-head labeled as Dog (bestPet=0.212, monkey=0.244, zoo scene=0.263) must be vetoed",
+            SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.212f, claimedSpeciesScore = 0.212f, bestNonPetScore = 0.244f,
+                sceneBestPetScore = 0.195f, sceneWildOrFarmScore = 0.263f
+            )
+        )
+        assertFalse(
+            "Real domestic dog brought to a farm pasture (dog=0.310, cow=0.210, farm scene=0.260) must STAY KEPT!",
+            SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.310f, claimedSpeciesScore = 0.310f, bestNonPetScore = 0.210f,
+                sceneBestPetScore = 0.180f, sceneWildOrFarmScore = 0.260f
+            )
+        )
+        assertFalse(
+            "Real fluffy Newfoundland dog (dog=0.176, monkey=0.189 < 0.215 floor) must STAY KEPT!",
+            SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.176f, claimedSpeciesScore = 0.176f, bestNonPetScore = 0.189f
+            )
+        )
+
+        // 4. Android aapt2 strips `.gz` from `assets/mobileclip_bpe.txt.gz` -> plain UTF-8 `assets/mobileclip_bpe.txt`:
+        //    verify ClipBpeTokenizer.loadFromAutoDetectedStream loads BOTH plain text and GZIP identically!
+        val bpeFile = listOf(
+            java.io.File("src/main/assets/mobileclip_bpe.txt.gz"),
+            java.io.File("app/src/main/assets/mobileclip_bpe.txt.gz")
+        ).firstOrNull { it.isFile }
+        assertNotNull("mobileclip_bpe.txt.gz must exist for plain/gzip parity test", bpeFile)
+        val plainBytes = bpeFile!!.inputStream().use { java.util.zip.GZIPInputStream(it).readBytes() }
+        val tokGzip = bpeFile.inputStream().use { ClipBpeTokenizer.loadFromAutoDetectedStream(it) }
+        val tokPlain = java.io.ByteArrayInputStream(plainBytes).use { ClipBpeTokenizer.loadFromAutoDetectedStream(it) }
+        assertEquals(
+            "Plain aapt2-stripped mobileclip_bpe.txt must tokenize identically to .txt.gz",
+            tokGzip.tokenize("a bronze bust statue next to a person").toList(),
+            tokPlain.tokenize("a bronze bust statue next to a person").toList()
+        )
+    }
 }

@@ -692,6 +692,29 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Permits neural 3/4 & side-profile geometry (`maxYaw = 68°`, `minAspect = 0.44`) when
+     * SCRFD-10G confirms a real turned face:
+     *  - Standard mid/large faces (`scrfd >= 0.60`, `relW >= 0.060`, `w >= 40`, `h >= 44`, `maxDim >= 48`)
+     *  - High-confidence group/mid-ground faces (`scrfd >= 0.72`, `relW >= 0.042`, `w >= 30`, `h >= 34`,
+     *    `maxDim >= 38`), rescuing candid turned group members (e.g. `DSCF5232` striped-shirt woman at
+     *    `rw=0.049`, `yaw=53°`, `scrfd=0.85`) without admitting distant `<4%` crowd profiles!
+     */
+    fun shouldAllowNeuralProfileGeometry(
+        scrfdConfidence: Float?,
+        faceWidthPx: Float,
+        faceHeightPx: Float,
+        imageWidthPx: Float
+    ): Boolean {
+        val sc = scrfdConfidence ?: return false
+        if (sc < 0.60f || imageWidthPx <= 0f) return false
+        val relWidth = faceWidthPx / imageWidthPx
+        val maxDim = max(faceWidthPx, faceHeightPx)
+        val standardProfile = maxDim >= 48f && faceWidthPx >= 40f && faceHeightPx >= 44f && relWidth >= 0.060f
+        val strongGroupProfile = sc >= 0.72f && maxDim >= 38f && faceWidthPx >= 30f && faceHeightPx >= 34f && relWidth >= 0.042f
+        return standardProfile || strongGroupProfile
+    }
+
+    /**
      * Strict human facial anatomy & quality gate that eliminates parrots, pets, statues, plush toys,
      * distant crowd specks, and extreme side profiles BEFORE generating a face embedding.
      *

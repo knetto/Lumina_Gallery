@@ -40,16 +40,16 @@ $models = @(
         MinBytes = 20000000
     },
     @{
-        Name = 'mobileclip_s0_vision.onnx'
-        Cache = Join-Path $cacheDir 'mobileclip_s0\vision_model.onnx'
-        Url = 'https://huggingface.co/Xenova/mobileclip_s0/resolve/main/onnx/vision_model.onnx'
+        Name = 'mobileclip2_s0_vision.onnx'
+        Cache = Join-Path $cacheDir 'mc2\mc2_s0_vis.onnx'
+        Url = 'https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/vision_model.onnx'
         MinBytes = 40000000
     },
     @{
-        Name = 'mobileclip_s0_text_int8.onnx'
-        Cache = Join-Path $cacheDir 'mobileclip_s0\text_model_int8.onnx'
-        Url = 'https://huggingface.co/Xenova/mobileclip_s0/resolve/main/onnx/text_model_int8.onnx'
-        MinBytes = 38000000
+        Name = 'mobileclip2_s0_text_int8.onnx'
+        Cache = Join-Path $cacheDir 'mc2\mc2_s0_txt.onnx'
+        Url = 'https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/text_model_quantized.onnx'
+        MinBytes = 58000000
     }
 )
 
