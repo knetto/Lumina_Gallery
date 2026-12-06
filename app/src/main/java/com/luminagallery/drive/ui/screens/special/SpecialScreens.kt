@@ -88,9 +88,13 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.size.Precision
+import coil3.size.Scale
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.remote.DriveConstants
+import com.luminagallery.drive.data.repository.DriveThumbnailRequest
+import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.LocationScanProgress
 import com.luminagallery.drive.domain.model.GeoTaggedMediaItem
 import com.luminagallery.drive.domain.model.LocationPhotoGroup
@@ -1192,11 +1196,45 @@ fun LocationsScreen(
                                                                     .clip(RoundedCornerShape(18.dp))
                                                                     .background(MaterialTheme.colorScheme.surfaceContainer)
                                                             ) {
+                                                                val cover = group.coverItem
+                                                                val coverReq = remember(cover.id, cover.localContentUri, cover.thumbnailLink, highResAllowed) {
+                                                                    if (cover.isLocal && !cover.localContentUri.isNullOrBlank()) {
+                                                                        ImageRequest.Builder(context)
+                                                                            .data(
+                                                                                LocalThumbnailRequest(
+                                                                                    contentUri = cover.localContentUri,
+                                                                                    isVideo = cover.isVideo,
+                                                                                    expectedWidth = cover.effectiveWidth ?: 0,
+                                                                                    expectedHeight = cover.effectiveHeight ?: 0
+                                                                                )
+                                                                            )
+                                                                            .size(420)
+                                                                            .scale(Scale.FILL)
+                                                                            .precision(Precision.INEXACT)
+                                                                            .memoryCacheKey(DriveConstants.stableThumbMemoryKey(cover.id))
+                                                                            .build()
+                                                                    } else {
+                                                                        ImageRequest.Builder(context)
+                                                                            .data(
+                                                                                DriveThumbnailRequest(
+                                                                                    fileId = cover.id,
+                                                                                    thumbnailLink = cover.thumbnailLink,
+                                                                                    isUnmeteredWifi = highResAllowed,
+                                                                                    isVideo = cover.isVideo,
+                                                                                    sizeBytes = cover.sizeBytes,
+                                                                                    requestedMaxPx = 420
+                                                                                )
+                                                                            )
+                                                                            .size(420)
+                                                                            .scale(Scale.FILL)
+                                                                            .precision(Precision.INEXACT)
+                                                                            .memoryCacheKey(DriveConstants.stableThumbMemoryKey(cover.id))
+                                                                            .diskCacheKey(DriveConstants.stableThumbDiskKey(cover.id))
+                                                                            .build()
+                                                                    }
+                                                                }
                                                                 AsyncImage(
-                                                                    model = ImageRequest.Builder(context)
-                                                                        .data(group.coverItem.localContentUri)
-                                                                        .memoryCacheKey(DriveConstants.stableThumbMemoryKey(group.coverItem.id))
-                                                                        .build(),
+                                                                    model = coverReq,
                                                                     imageLoader = imageLoader,
                                                                     contentDescription = group.displayName,
                                                                     contentScale = ContentScale.Crop,

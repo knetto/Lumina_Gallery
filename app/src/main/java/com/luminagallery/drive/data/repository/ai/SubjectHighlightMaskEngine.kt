@@ -47,16 +47,17 @@ data class SubjectPixelMask(
 internal object SubjectMaskMath {
 
     /**
-     * Expands a detected human [faceBox] into a generous head-and-hair crop box (extra headroom for
-     * tall hair/hats/buns, modest chin margin to avoid pulling in the full torso).
+     * Expands a detected human [faceBox] into a balanced head-and-hair crop box (generous enough
+     * for full hair/hats/ears while staying tight enough to prevent dark ceilings or lower torso
+     * shadows from bleeding into the head matte).
      */
     fun computeHeadCropBox(faceBox: PersonMemoryEngine.FaceBox): PersonMemoryEngine.FaceBox {
         val bw = faceBox.width.coerceAtLeast(0.02f)
         val bh = faceBox.height.coerceAtLeast(0.02f)
-        val left = (faceBox.left - bw * 0.85f).coerceIn(0f, 1f)
-        val right = (faceBox.right + bw * 0.85f).coerceIn(left + 0.02f, 1f)
-        val top = (faceBox.top - bh * 1.15f).coerceIn(0f, 1f)
-        val bottom = (faceBox.bottom + bh * 0.55f).coerceIn(top + 0.02f, 1f)
+        val left = (faceBox.left - bw * 0.65f).coerceIn(0f, 1f)
+        val right = (faceBox.right + bw * 0.65f).coerceIn(left + 0.02f, 1f)
+        val top = (faceBox.top - bh * 0.68f).coerceIn(0f, 1f)
+        val bottom = (faceBox.bottom + bh * 0.38f).coerceIn(top + 0.02f, 1f)
         return PersonMemoryEngine.FaceBox(left = left, top = top, right = right, bottom = bottom)
     }
 
@@ -64,8 +65,9 @@ internal object SubjectMaskMath {
      * Converts raw `[size × size × 6]` MediaPipe Selfie Multiclass logits
      * (`0=bg, 1=hair, 2=body_skin, 3=face_skin, 4=clothes, 5=accessories`) into a clean `[0..1]`
      * head-only probability matte (`face_skin + hair + head accessories`) strictly isolated to
-     * [targetFaceInCrop] using Voronoi separation from [otherFacesInCrop] and center-anchored
-     * connected-component pruning so neighboring people's hair never bleeds in!
+     * [targetFaceInCrop] using Voronoi separation from [otherFacesInCrop], dark-shadow hair
+     * gating (preventing dim ceilings/backgrounds from forming spires above the head), and
+     * center-anchored connected-component pruning.
      */
     fun extractHeadAlphaFromSelfieLogits(
         logits: FloatArray,
@@ -80,9 +82,9 @@ internal object SubjectMaskMath {
         val alpha = FloatArray(total)
         val fcx = targetFaceInCrop.centerX
         val fcy = targetFaceInCrop.centerY
-        val fRx = (targetFaceInCrop.width * 1.35f).coerceAtLeast(0.14f)
-        val fRyUp = (targetFaceInCrop.height * 1.55f).coerceAtLeast(0.18f)
-        val fRyDown = (targetFaceInCrop.height * 0.90f).coerceAtLeast(0.12f)
+        val fRx = (targetFaceInCrop.width * 1.15f).coerceAtLeast(0.14f)
+        val fRyUp = (targetFaceInCrop.height * 1.02f).coerceAtLeast(0.15f)
+        val fRyDown = (targetFaceInCrop.height * 0.82f).coerceAtLeast(0.12f)
         val invW = 1f / width.coerceAtLeast(1)
         val invH = 1f / height.coerceAtLeast(1)
 
@@ -90,6 +92,7 @@ internal object SubjectMaskMath {
             val ny = (y + 0.5f) * invH
             val dy = ny - fcy
             val ry = if (dy < 0f) fRyUp else fRyDown
+            val aboveForehead = ny < targetFaceInCrop.top
             val rowOff = y * width
             for (x in 0 until width) {
                 val nx = (x + 0.5f) * invW
@@ -103,7 +106,7 @@ internal object SubjectMaskMath {
                     val v = logits[base + c]
                     if (v > maxL) maxL = v
                 }
-                val e0 = exp((logits[base] - maxL).toDouble()).toFloat()
+                val e0 = exp((logits[base] - maxL).toDouble()).toFloat()     // background
                 val e1 = exp((logits[base + 1] - maxL).toDouble()).toFloat() // hair
                 val e2 = exp((logits[base + 2] - maxL).toDouble()).toFloat() // body_skin
                 val e3 = exp((logits[base + 3] - maxL).toDouble()).toFloat() // face_skin
@@ -111,16 +114,27 @@ internal object SubjectMaskMath {
                 val e5 = exp((logits[base + 5] - maxL).toDouble()).toFloat() // accessories
                 val invSum = 1f / (e0 + e1 + e2 + e3 + e4 + e5).coerceAtLeast(1e-6f)
 
+                val pBg = e0 * invSum
                 val pHair = e1 * invSum
                 val pFace = e3 * invSum
                 val pAcc = e5 * invSum
 
-                // Soft elliptical head envelope (keeps face skin crisp, gently tapers distant hair/clothes)
+                // Tight, anatomically realistic elliptical head envelope (prevents ceiling/wall leaks)
                 val ellDist = hypot(dx / fRx, dy / ry)
                 val headWeight = when {
-                    ellDist <= 0.85f -> 1f
-                    ellDist >= 1.35f -> 0f
-                    else -> ((1.35f - ellDist) / 0.50f).coerceIn(0f, 1f)
+                    ellDist <= 0.78f -> 1f
+                    ellDist >= 1.12f -> 0f
+                    else -> AiCreativeMath.smoothstep(1.12f, 0.78f, ellDist)
+                }
+
+                // Dark-room hair leak guard: require stronger hair certainty above the forehead so
+                // dark walls/windows behind dark hair never balloon into a ghost spire above the head.
+                val gatedHair = if (aboveForehead) {
+                    val conf = AiCreativeMath.smoothstep(0.46f, 0.80f, pHair)
+                    val marginOverBg = if (pHair > pBg * 1.25f) 1f else AiCreativeMath.smoothstep(0.75f, 1.25f, pHair / pBg.coerceAtLeast(1e-3f))
+                    pHair * conf * marginOverBg
+                } else {
+                    pHair * AiCreativeMath.smoothstep(0.24f, 0.58f, pHair)
                 }
 
                 // Voronoi separation from any adjacent person's face in group photos
@@ -138,12 +152,12 @@ internal object SubjectMaskMath {
                 }
 
                 // Accessories (glasses/hats/earrings) belong to the head only when near the face/crown
-                val accWeight = if (ellDist <= 1.05f && ny <= targetFaceInCrop.bottom + targetFaceInCrop.height * 0.15f) {
+                val accWeight = if (ellDist <= 1.00f && ny <= targetFaceInCrop.bottom + targetFaceInCrop.height * 0.12f) {
                     1f
                 } else {
                     0f
                 }
-                val rawHead = (pFace + pHair * headWeight + pAcc * accWeight * headWeight).coerceIn(0f, 1f)
+                val rawHead = (pFace + gatedHair * headWeight + pAcc * accWeight * headWeight).coerceIn(0f, 1f)
                 alpha[idx] = (rawHead * voronoiWeight).coerceIn(0f, 1f)
             }
         }
@@ -301,9 +315,160 @@ internal object SubjectMaskMath {
     }
 
     /**
-     * Computes a whisper-thin, smooth anti-aliased edge intensity map (`[0..1]`) directly from a
-     * soft `[0..1]` alpha matte — producing a clean ~1.5px glowing rim for Apple/Samsung-style
-     * shimmery highlights with ZERO thick blocky outlines!
+     * Picks the best mask candidate (`0..numMasks-1`) from EdgeSAM 3x's multi-granularity
+     * point-prompt decoder output for a finger hold at normalized `([tapNormX], [tapNormY])`.
+     *
+     * EdgeSAM 3x returns 4 masks: `k = 0` (single-mask token) and `k = 1..3` (SAM's 3
+     * multi-granularity tokens: part, whole object, group/scene). This scorer:
+     *  1. Requires foreground coverage right at (or within 2px of) the held point.
+     *  2. Rejects whole-background masks and microscopic noise speckles.
+     *  3. Balances EdgeSAM's predicted IoU score with clean whole-object preference so holding a
+     *     person/pet lifts the whole person/pet while holding a distinct cup/car/bag lifts only
+     *     that exact object.
+     *  4. Returns `-1` if no candidate represents a valid foreground object at the tap point.
+     */
+    fun selectBestPointSamMaskIndex(
+        scores: FloatArray,
+        masksFlat: FloatArray,
+        numMasks: Int,
+        maskSize: Int,
+        tapNormX: Float,
+        tapNormY: Float,
+        hintBox: PersonMemoryEngine.FaceBox? = null
+    ): Int {
+        if (numMasks <= 0 || maskSize <= 0) return -1
+        val plane = maskSize * maskSize
+        if (masksFlat.size < numMasks * plane) return -1
+
+        val tapX = (tapNormX.coerceIn(0f, 1f) * (maskSize - 1)).roundToInt().coerceIn(0, maskSize - 1)
+        val tapY = (tapNormY.coerceIn(0f, 1f) * (maskSize - 1)).roundToInt().coerceIn(0, maskSize - 1)
+        val invSize = 1f / maskSize.toFloat()
+
+        var bestIdx = -1
+        var bestRank = Float.NEGATIVE_INFINITY
+
+        for (k in 0 until numMasks) {
+            val off = k * plane
+            val centerLogit = masksFlat[off + tapY * maskSize + tapX]
+            var patchMaxLogit = centerLogit
+            var patchFg = 0
+            var patchTotal = 0
+            val py0 = (tapY - 2).coerceAtLeast(0)
+            val py1 = (tapY + 2).coerceAtMost(maskSize - 1)
+            val px0 = (tapX - 2).coerceAtLeast(0)
+            val px1 = (tapX + 2).coerceAtMost(maskSize - 1)
+            for (y in py0..py1) {
+                val row = off + y * maskSize
+                for (x in px0..px1) {
+                    val v = masksFlat[row + x]
+                    if (v > patchMaxLogit) patchMaxLogit = v
+                    if (v > 0f) patchFg++
+                    patchTotal++
+                }
+            }
+            // Candidate must actually cover the tapped object
+            if (centerLogit < -0.5f && patchMaxLogit < 0.25f) continue
+
+            var minX = maskSize
+            var minY = maskSize
+            var maxX = -1
+            var maxY = -1
+            var fgCount = 0
+            var borderFg = 0
+            var borderTotal = 0
+            for (y in 0 until maskSize) {
+                val row = off + y * maskSize
+                val isBorderY = y <= 1 || y >= maskSize - 2
+                for (x in 0 until maskSize) {
+                    val isFg = masksFlat[row + x] > 0f
+                    if (isBorderY || x <= 1 || x >= maskSize - 2) {
+                        borderTotal++
+                        if (isFg) borderFg++
+                    }
+                    if (isFg) {
+                        fgCount++
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            val fgFrac = fgCount.toFloat() / plane.toFloat()
+            if (fgFrac < 0.0025f || fgFrac > 0.86f || maxX < minX || maxY < minY) continue
+
+            // Check how many of the 4 image corners are foreground (strong indicator of background/sky/wall)
+            val cPad = (maskSize / 32).coerceIn(2, 6)
+            val cornerCoords = arrayOf(
+                cPad to cPad,
+                (maskSize - 1 - cPad) to cPad,
+                cPad to (maskSize - 1 - cPad),
+                (maskSize - 1 - cPad) to (maskSize - 1 - cPad)
+            )
+            var cornersHit = 0
+            for ((cx, cy) in cornerCoords) {
+                if (masksFlat[off + cy * maskSize + cx] > 0f) cornersHit++
+            }
+            val borderFrac = if (borderTotal > 0) borderFg.toFloat() / borderTotal.toFloat() else 0f
+            val isLikelyBackground = (cornersHit >= 3 && borderFrac > 0.56f && fgFrac > 0.34f) ||
+                (cornersHit == 4 && fgFrac > 0.26f) ||
+                (fgFrac > 0.72f && borderFrac > 0.45f)
+
+            val predScore = (scores.getOrNull(k) ?: 0.5f).coerceIn(0f, 1.15f)
+            val patchFgFrac = if (patchTotal > 0) patchFg.toFloat() / patchTotal.toFloat() else 0f
+            val tapBonus = when {
+                centerLogit > 0.35f -> 0.06f
+                centerLogit > 0f -> 0.04f
+                patchFgFrac >= 0.25f -> 0.01f
+                else -> -0.09f
+            }
+            // Favor clean single-object granularity (whole object over tiny sub-parts when scores tie)
+            val granularityBonus = when {
+                isLikelyBackground -> -0.50f
+                fgFrac in 0.018f..0.55f -> 0.045f
+                fgFrac < 0.009f -> -0.04f
+                fgFrac > 0.68f -> -0.18f
+                else -> 0.01f
+            }
+            // SAM multimask tokens are k = 1..3; gently favor k = 2 (whole object) on close ties and
+            // keep k = 0 as slight fallback when multimask tokens are available.
+            val tokenAdjust = when {
+                numMasks >= 4 && k == 0 -> -0.045f
+                k == 2 && !isLikelyBackground && fgFrac in 0.025f..0.58f -> 0.035f
+                else -> 0f
+            }
+            // Optional gentle boost when the mask cleanly encompasses a known face/pet at the tap point
+            val hintBonus = if (hintBox != null && hintBox.isValidBox && !isLikelyBackground) {
+                val mBox = PersonMemoryEngine.FaceBox(
+                    left = (minX * invSize).coerceIn(0f, 1f),
+                    top = (minY * invSize).coerceIn(0f, 1f),
+                    right = ((maxX + 1) * invSize).coerceIn(0f, 1f),
+                    bottom = ((maxY + 1) * invSize).coerceIn(0f, 1f)
+                )
+                val iL = max(mBox.left, hintBox.left)
+                val iT = max(mBox.top, hintBox.top)
+                val iR = min(mBox.right, hintBox.right)
+                val iB = min(mBox.bottom, hintBox.bottom)
+                val inter = (iR - iL).coerceAtLeast(0f) * (iB - iT).coerceAtLeast(0f)
+                val coverage = (inter / hintBox.area.coerceAtLeast(1e-4f)).coerceIn(0f, 1f)
+                if (coverage >= 0.60f) coverage * 0.06f else -0.03f
+            } else {
+                0f
+            }
+
+            val rank = predScore + tapBonus + granularityBonus + tokenAdjust + hintBonus
+            if (rank > bestRank) {
+                bestRank = rank
+                bestIdx = k
+            }
+        }
+        return bestIdx
+    }
+
+    /**
+     * Computes a rotation-invariant, whisper-thin anti-aliased edge intensity map (`[0..1]`) via
+     * isotropic Sobel gradient magnitude directly from a smooth `[0..1]` alpha matte — eliminating
+     * blocky staircase pixels along diagonal curves (cat ears, backs, hair, cheeks)!
      */
     fun computeSoftEdgeGradient(alpha: FloatArray, width: Int, height: Int): FloatArray {
         val total = width * height
@@ -314,31 +479,150 @@ internal object SubjectMaskMath {
             val yUp = (y - 1).coerceAtLeast(0) * width
             val yDn = (y + 1).coerceAtMost(height - 1) * width
             for (x in 0 until width) {
-                val idx = row + x
                 val xLt = (x - 1).coerceAtLeast(0)
                 val xRt = (x + 1).coerceAtMost(width - 1)
-                val c = alpha[idx]
-                // Local 3x3 morphological gradient (max - min) isolates the exact 1-2px perimeter
-                var lo = c
-                var hi = c
-                val n1 = alpha[yUp + x]; if (n1 < lo) lo = n1; if (n1 > hi) hi = n1
-                val n2 = alpha[yDn + x]; if (n2 < lo) lo = n2; if (n2 > hi) hi = n2
-                val n3 = alpha[row + xLt]; if (n3 < lo) lo = n3; if (n3 > hi) hi = n3
-                val n4 = alpha[row + xRt]; if (n4 < lo) lo = n4; if (n4 > hi) hi = n4
-                val n5 = alpha[yUp + xLt]; if (n5 < lo) lo = n5; if (n5 > hi) hi = n5
-                val n6 = alpha[yUp + xRt]; if (n6 < lo) lo = n6; if (n6 > hi) hi = n6
-                val n7 = alpha[yDn + xLt]; if (n7 < lo) lo = n7; if (n7 > hi) hi = n7
-                val n8 = alpha[yDn + xRt]; if (n8 < lo) lo = n8; if (n8 > hi) hi = n8
-                val grad = (hi - lo).coerceIn(0f, 1f)
-                // Boost crisp transition band gently while keeping flat interior/exterior strictly 0
-                edge[idx] = if (grad > 0.08f) {
-                    ((grad - 0.08f) / 0.72f).coerceIn(0f, 1f)
+                val tl = alpha[yUp + xLt]
+                val tc = alpha[yUp + x]
+                val tr = alpha[yUp + xRt]
+                val ml = alpha[row + xLt]
+                val mr = alpha[row + xRt]
+                val bl = alpha[yDn + xLt]
+                val bc = alpha[yDn + x]
+                val br = alpha[yDn + xRt]
+                val gx = (tr + 2f * mr + br) - (tl + 2f * ml + bl)
+                val gy = (bl + 2f * bc + br) - (tl + 2f * tc + tr)
+                // Isotropic Sobel magnitude (max 4.0 on a crisp 0->1 step; smooth ~1.2-2.8 on anti-aliased rims)
+                val mag = (hypot(gx.toDouble(), gy.toDouble()).toFloat() / 2.65f).coerceIn(0f, 1f)
+                edge[row + x] = if (mag > 0.06f) {
+                    AiCreativeMath.smoothstep(0.06f, 0.78f, mag)
                 } else {
                     0f
                 }
             }
         }
         return edge
+    }
+
+    /**
+     * O(W*H) separable box-blur smoothing pass for float alpha mattes (2 passes approximate a silky
+     * Gaussian kernel that rounds off jagged low-res staircase edges into fluid organic curves).
+     */
+    fun smoothAlphaInPlace(
+        alpha: FloatArray,
+        width: Int,
+        height: Int,
+        radius: Int,
+        passes: Int = 2
+    ) {
+        val total = width * height
+        if (radius <= 0 || passes <= 0 || width < 3 || height < 3 || alpha.size < total) return
+        val temp = FloatArray(total)
+        val invSpan = 1f / (radius * 2 + 1).toFloat()
+        repeat(passes) {
+            for (y in 0 until height) {
+                val row = y * width
+                var sum = 0f
+                for (k in -radius..radius) {
+                    sum += alpha[row + k.coerceIn(0, width - 1)]
+                }
+                for (x in 0 until width) {
+                    temp[row + x] = (sum * invSpan).coerceIn(0f, 1f)
+                    val outIdx = (x - radius).coerceIn(0, width - 1)
+                    val inIdx = (x + radius + 1).coerceIn(0, width - 1)
+                    sum += alpha[row + inIdx] - alpha[row + outIdx]
+                }
+            }
+            for (x in 0 until width) {
+                var sum = 0f
+                for (k in -radius..radius) {
+                    sum += temp[k.coerceIn(0, height - 1) * width + x]
+                }
+                for (y in 0 until height) {
+                    alpha[y * width + x] = (sum * invSpan).coerceIn(0f, 1f)
+                    val outIdx = (y - radius).coerceIn(0, height - 1)
+                    val inIdx = (y + radius + 1).coerceIn(0, height - 1)
+                    sum += temp[inIdx * width + x] - temp[outIdx * width + x]
+                }
+            }
+        }
+    }
+
+    /**
+     * Smoothly dissolves interior crop borders (edges where [cropBox] does NOT touch the actual
+     * outer boundary of the photo) so long hair/shoulders extending past a head crop fade softly
+     * instead of ending on a hard flat horizontal or vertical cutoff shelf!
+     */
+    fun featherInteriorCropEdgesInPlace(
+        alpha: FloatArray,
+        width: Int,
+        height: Int,
+        cropBox: PersonMemoryEngine.FaceBox,
+        featherFrac: Float = 0.08f
+    ) {
+        if (width < 8 || height < 8 || alpha.size < width * height) return
+        val fadeL = if (cropBox.left > 0.015f) (width * featherFrac).roundToInt().coerceAtLeast(2) else 0
+        val fadeR = if (cropBox.right < 0.985f) (width * featherFrac).roundToInt().coerceAtLeast(2) else 0
+        val fadeT = if (cropBox.top > 0.015f) (height * featherFrac).roundToInt().coerceAtLeast(2) else 0
+        val fadeB = if (cropBox.bottom < 0.985f) (height * (featherFrac * 1.4f)).roundToInt().coerceAtLeast(3) else 0
+        if (fadeL == 0 && fadeR == 0 && fadeT == 0 && fadeB == 0) return
+
+        for (y in 0 until height) {
+            var wy = 1f
+            if (fadeT > 0 && y < fadeT) {
+                wy = min(wy, AiCreativeMath.smoothstep(0f, fadeT.toFloat(), y.toFloat()))
+            }
+            val distB = height - 1 - y
+            if (fadeB > 0 && distB < fadeB) {
+                wy = min(wy, AiCreativeMath.smoothstep(0f, fadeB.toFloat(), distB.toFloat()))
+            }
+            val row = y * width
+            for (x in 0 until width) {
+                var w = wy
+                if (fadeL > 0 && x < fadeL) {
+                    w = min(w, AiCreativeMath.smoothstep(0f, fadeL.toFloat(), x.toFloat()))
+                }
+                val distR = width - 1 - x
+                if (fadeR > 0 && distR < fadeR) {
+                    w = min(w, AiCreativeMath.smoothstep(0f, fadeR.toFloat(), distR.toFloat()))
+                }
+                if (w < 0.999f) {
+                    alpha[row + x] *= w
+                }
+            }
+        }
+    }
+
+    /**
+     * Upsamples a coarse neural matte (`srcW × srcH`) to crisp display resolution (`dstW × dstH`)
+     * using smooth bilinear sampling followed by organic curve rounding (`smoothAlphaInPlace` +
+     * gentle S-curve) so low-res 90px–256px neural grids never produce blocky pixel staircases!
+     */
+    fun upsampleAndSmoothAlpha(
+        srcAlpha: FloatArray,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int,
+        smoothRadius: Int = 3
+    ): FloatArray {
+        val out = FloatArray(dstW * dstH)
+        if (srcW < 2 || srcH < 2 || dstW < 2 || dstH < 2 || srcAlpha.size < srcW * srcH) return out
+        val invW = 1f / (dstW - 1).toFloat()
+        val invH = 1f / (dstH - 1).toFloat()
+        for (y in 0 until dstH) {
+            val v = y * invH
+            val row = y * dstW
+            for (x in 0 until dstW) {
+                out[row + x] = AiCreativeMath.bilinearSample(srcAlpha, srcW, srcH, x * invW, v)
+            }
+        }
+        if (smoothRadius > 0) {
+            smoothAlphaInPlace(out, dstW, dstH, radius = smoothRadius, passes = 2)
+        }
+        for (i in out.indices) {
+            out[i] = AiCreativeMath.smoothstep(0.24f, 0.76f, out[i])
+        }
+        return out
     }
 
     /** Converts a `[0..1]` float matte into a premultiplied white ARGB pixel array (`0xAARRGGBB`). */
@@ -582,18 +866,13 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             val fgFrac = fgPixels.toFloat() / (SELFIE_SIZE * SELFIE_SIZE).toFloat()
             if (fgFrac < 0.03f || fgFrac > 0.94f) return null
 
-            val edge = SubjectMaskMath.computeSoftEdgeGradient(alpha, SELFIE_SIZE, SELFIE_SIZE)
-            val alphaBmp = Bitmap.createBitmap(
-                SubjectMaskMath.alphaToWhiteArgbPixels(alpha),
-                SELFIE_SIZE,
-                SELFIE_SIZE,
-                Bitmap.Config.ARGB_8888
-            )
-            val edgeBmp = Bitmap.createBitmap(
-                SubjectMaskMath.alphaToWhiteArgbPixels(edge),
-                SELFIE_SIZE,
-                SELFIE_SIZE,
-                Bitmap.Config.ARGB_8888
+            val (alphaBmp, edgeBmp) = buildSmoothHighlightBitmaps(
+                source = source,
+                cropBox = actualCropBox,
+                rawAlpha = alpha,
+                rawW = SELFIE_SIZE,
+                rawH = SELFIE_SIZE,
+                featherInteriorCrop = true
             )
             SubjectPixelMask(
                 faceId = faceId,
@@ -639,11 +918,14 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             val numPts = 2 + negPoints.size
             val coordsArr = FloatArray(numPts * 2)
             val labelsArr = FloatArray(numPts)
-            coordsArr[0] = (targetBox.left * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
-            coordsArr[1] = (targetBox.top * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            // Tiny 2.5% breathing margin around YOLO pet boxes so ear tips, paws & tails never get clipped
+            val boxPadX = targetBox.width * 0.025f
+            val boxPadY = targetBox.height * 0.025f
+            coordsArr[0] = ((targetBox.left - boxPadX) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[1] = ((targetBox.top - boxPadY) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
             labelsArr[0] = 2f
-            coordsArr[2] = (targetBox.right * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
-            coordsArr[3] = (targetBox.bottom * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[2] = ((targetBox.right + boxPadX) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[3] = ((targetBox.bottom + boxPadY) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
             labelsArr[1] = 3f
             for ((i, hf) in negPoints.withIndex()) {
                 val base = (2 + i) * 2
@@ -687,6 +969,23 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                             )
                             val bestOff = bestIdx * plane
                             val fullAlpha = FloatArray(plane)
+                            for (i in 0 until plane) {
+                                val logit = allMasks[bestOff + i]
+                                val p = (1.0 / (1.0 + exp((-logit.coerceIn(-12f, 12f) * 1.35f).toDouble()))).toFloat()
+                                fullAlpha[i] = if (p < 0.06f) 0f else if (p > 0.95f) 1f else p
+                            }
+                            // Remove any detached stray islands outside the pet/subject
+                            val seedX = (targetBox.centerX * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
+                            val seedY = (targetBox.centerY * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
+                            SubjectMaskMath.keepCenterConnectedComponentInPlace(
+                                alpha = fullAlpha,
+                                width = SAM_MASK_SIZE,
+                                height = SAM_MASK_SIZE,
+                                seedX = seedX,
+                                seedY = seedY,
+                                searchRadius = max(10, (min(targetBox.width, targetBox.height) * SAM_MASK_SIZE * 0.35f).toInt())
+                            )
+
                             var minX = SAM_MASK_SIZE
                             var minY = SAM_MASK_SIZE
                             var maxX = -1
@@ -695,12 +994,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                             for (y in 0 until SAM_MASK_SIZE) {
                                 val row = y * SAM_MASK_SIZE
                                 for (x in 0 until SAM_MASK_SIZE) {
-                                    val logit = allMasks[bestOff + row + x]
-                                    // Crisp sigmoid around 0-logit boundary (soft 2px feathering, zero blocky artifacts)
-                                    val p = (1.0 / (1.0 + exp((-logit.coerceIn(-12f, 12f) * 1.35f).toDouble()))).toFloat()
-                                    val cleanP = if (p < 0.08f) 0f else if (p > 0.94f) 1f else p
-                                    fullAlpha[row + x] = cleanP
-                                    if (cleanP >= 0.45f) {
+                                    if (fullAlpha[row + x] >= 0.45f) {
                                         fgCount++
                                         if (x < minX) minX = x
                                         if (x > maxX) maxX = x
@@ -711,8 +1005,8 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                             }
                             if (fgCount < 16 || maxX < minX || maxY < minY) return null
 
-                            // Tightly crop the 256x256 matte (+4px padding for edge glow) so rendering stays ultra-light
-                            val pad = 4
+                            // Tightly crop the 256x256 matte (+6px padding so smooth rim glow never clips!)
+                            val pad = 6
                             val cX0 = (minX - pad).coerceAtLeast(0)
                             val cY0 = (minY - pad).coerceAtLeast(0)
                             val cX1 = (maxX + 1 + pad).coerceAtMost(SAM_MASK_SIZE)
@@ -724,28 +1018,24 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                                 val srcRow = (cY0 + y) * SAM_MASK_SIZE + cX0
                                 System.arraycopy(fullAlpha, srcRow, croppedAlpha, y * cw, cw)
                             }
-                            val edge = SubjectMaskMath.computeSoftEdgeGradient(croppedAlpha, cw, ch)
-                            val alphaBmp = Bitmap.createBitmap(
-                                SubjectMaskMath.alphaToWhiteArgbPixels(croppedAlpha),
-                                cw,
-                                ch,
-                                Bitmap.Config.ARGB_8888
-                            )
-                            val edgeBmp = Bitmap.createBitmap(
-                                SubjectMaskMath.alphaToWhiteArgbPixels(edge),
-                                cw,
-                                ch,
-                                Bitmap.Config.ARGB_8888
-                            )
                             val invM = 1f / SAM_MASK_SIZE.toFloat()
+                            val maskCropBox = PersonMemoryEngine.FaceBox(
+                                left = (cX0 * invM).coerceIn(0f, 1f),
+                                top = (cY0 * invM).coerceIn(0f, 1f),
+                                right = (cX1 * invM).coerceIn(0f, 1f),
+                                bottom = (cY1 * invM).coerceIn(0f, 1f)
+                            )
+                            val (alphaBmp, edgeBmp) = buildSmoothHighlightBitmaps(
+                                source = source,
+                                cropBox = maskCropBox,
+                                rawAlpha = croppedAlpha,
+                                rawW = cw,
+                                rawH = ch,
+                                featherInteriorCrop = false
+                            )
                             SubjectPixelMask(
                                 faceId = faceId,
-                                cropBox = PersonMemoryEngine.FaceBox(
-                                    left = (cX0 * invM).coerceIn(0f, 1f),
-                                    top = (cY0 * invM).coerceIn(0f, 1f),
-                                    right = (cX1 * invM).coerceIn(0f, 1f),
-                                    bottom = (cY1 * invM).coerceIn(0f, 1f)
-                                ),
+                                cropBox = maskCropBox,
                                 alphaBitmap = alphaBmp,
                                 edgeBitmap = edgeBmp,
                                 isPet = isPet
@@ -762,6 +1052,221 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             Log.w(TAG, "EdgeSAM decode error", e)
             null
         }
+    }
+
+    /**
+     * Raw `width × height` normalized `[0..1]` alpha matte extracted by EdgeSAM 3x for a user
+     * hold point, ready for high-resolution RGB edge refinement and sticker rendering.
+     */
+    data class PointAlphaMaskResult(
+        val alpha: FloatArray,
+        val width: Int,
+        val height: Int
+    )
+
+    /**
+     * Runs **EdgeSAM 3x** with a single positive foreground point prompt at normalized
+     * `([tapNormX], [tapNormY])` (+ SAM's standard `-1` padding token), returning a connected,
+     * debris-free `256×256` `[0..1]` alpha matte for the EXACT object the user is holding!
+     *
+     * Encodes the full photo ONCE per [photoKey] (~180 ms) and decodes subsequent holds on
+     * different objects in the same photo in ~30 ms.
+     */
+    fun extractPointSubjectAlphaMap(
+        source: Bitmap,
+        photoKey: String,
+        tapNormX: Float,
+        tapNormY: Float,
+        hintBox: PersonMemoryEngine.FaceBox? = null
+    ): PointAlphaMaskResult? = synchronized(samLock) {
+        if (source.width < 32 || source.height < 32) return null
+        val (enc, dec) = ensureSamSessions() ?: return null
+        return try {
+            val emb = ensurePhotoSamEmbeddingLocked(enc, source, photoKey) ?: return null
+            val embBuf = FloatBuffer.wrap(emb)
+
+            val nx = tapNormX.coerceIn(0f, 1f)
+            val ny = tapNormY.coerceIn(0f, 1f)
+            // Standard SAM point prompt with trailing (-1) padding point for highest mask confidence
+            val coordsArr = floatArrayOf(
+                (nx * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat()),
+                (ny * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat()),
+                0f,
+                0f
+            )
+            val labelsArr = floatArrayOf(1f, -1f)
+
+            OnnxTensor.createTensor(env, embBuf, longArrayOf(1L, 256L, 64L, 64L)).use { embTensor ->
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(coordsArr), longArrayOf(1L, 2L, 2L)).use { coordTensor ->
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(labelsArr), longArrayOf(1L, 2L)).use { labelTensor ->
+                        dec.run(
+                            mapOf(
+                                "image_embeddings" to embTensor,
+                                "point_coords" to coordTensor,
+                                "point_labels" to labelTensor
+                            )
+                        ).use { result ->
+                            val scoresTensor = (result.get("scores").orElse(null) as? OnnxTensor)
+                                ?: (result.firstOrNull()?.value as? OnnxTensor) ?: return null
+                            val masksTensor = (result.get("masks").orElse(null) as? OnnxTensor)
+                                ?: (result.lastOrNull()?.value as? OnnxTensor) ?: return null
+
+                            val scoresFb = scoresTensor.floatBuffer
+                            val numMasks = scoresFb.remaining().coerceIn(1, 4)
+                            val scores = FloatArray(numMasks)
+                            scoresFb.get(scores)
+
+                            val masksFb = masksTensor.floatBuffer
+                            val plane = SAM_MASK_SIZE * SAM_MASK_SIZE
+                            if (masksFb.remaining() < numMasks * plane) return null
+                            val allMasks = FloatArray(numMasks * plane)
+                            masksFb.get(allMasks)
+
+                            val bestIdx = SubjectMaskMath.selectBestPointSamMaskIndex(
+                                scores = scores,
+                                masksFlat = allMasks,
+                                numMasks = numMasks,
+                                maskSize = SAM_MASK_SIZE,
+                                tapNormX = nx,
+                                tapNormY = ny,
+                                hintBox = hintBox
+                            )
+                            if (bestIdx < 0) return null
+
+                            val bestOff = bestIdx * plane
+                            val fullAlpha = FloatArray(plane)
+                            for (i in 0 until plane) {
+                                val logit = allMasks[bestOff + i]
+                                val p = (1.0 / (1.0 + exp((-logit.coerceIn(-12f, 12f) * 1.40f).toDouble()))).toFloat()
+                                fullAlpha[i] = if (p < 0.05f) 0f else if (p > 0.96f) 1f else p
+                            }
+
+                            // Keep only the connected object under the user's finger (eliminates stray background islands)
+                            val seedX = (nx * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
+                            val seedY = (ny * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
+                            SubjectMaskMath.keepCenterConnectedComponentInPlace(
+                                alpha = fullAlpha,
+                                width = SAM_MASK_SIZE,
+                                height = SAM_MASK_SIZE,
+                                seedX = seedX,
+                                seedY = seedY,
+                                searchRadius = 10
+                            )
+
+                            var fgCount = 0
+                            for (v in fullAlpha) if (v >= 0.45f) fgCount++
+                            val fgFrac = fgCount.toFloat() / plane.toFloat()
+                            if (fgFrac < 0.002f || fgFrac > 0.88f) return null
+
+                            PointAlphaMaskResult(
+                                alpha = fullAlpha,
+                                width = SAM_MASK_SIZE,
+                                height = SAM_MASK_SIZE
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "EdgeSAM point decode OOM", oom)
+            closeEdgeSamLocked()
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "EdgeSAM point decode error", e)
+            null
+        }
+    }
+
+    /**
+     * Upsamples a coarse neural matte (`rawW × rawH`) to true isotropic screen-aspect display
+     * resolution (`<= 416px` long side), snaps soft contours onto the high-res RGB photo pixels,
+     * applies gentle Gaussian anti-aliasing to eliminate staircase pixels, and computes a smooth
+     * rotation-invariant Sobel rim glow!
+     */
+    private fun buildSmoothHighlightBitmaps(
+        source: Bitmap,
+        cropBox: PersonMemoryEngine.FaceBox,
+        rawAlpha: FloatArray,
+        rawW: Int,
+        rawH: Int,
+        featherInteriorCrop: Boolean
+    ): Pair<Bitmap, Bitmap> {
+        val imgW = source.width
+        val imgH = source.height
+        val srcL = (cropBox.left * imgW).roundToInt().coerceIn(0, imgW - 2)
+        val srcT = (cropBox.top * imgH).roundToInt().coerceIn(0, imgH - 2)
+        val srcR = (cropBox.right * imgW).roundToInt().coerceIn(srcL + 2, imgW)
+        val srcB = (cropBox.bottom * imgH).roundToInt().coerceIn(srcT + 2, imgH)
+        val srcW = (srcR - srcL).coerceAtLeast(2)
+        val srcH = (srcB - srcT).coerceAtLeast(2)
+
+        // Preserve exact physical aspect ratio at crisp display resolution (~416px long side)
+        val targetLong = 416f
+        val aspect = srcW.toFloat() / srcH.toFloat()
+        val dstW: Int
+        val dstH: Int
+        if (aspect >= 1f) {
+            dstW = targetLong.roundToInt()
+            dstH = (targetLong / aspect).roundToInt().coerceIn(48, targetLong.roundToInt())
+        } else {
+            dstH = targetLong.roundToInt()
+            dstW = (targetLong * aspect).roundToInt().coerceIn(48, targetLong.roundToInt())
+        }
+
+        val scaleRatio = max(dstW.toFloat() / rawW.coerceAtLeast(1), dstH.toFloat() / rawH.coerceAtLeast(1))
+        val preSmoothRadius = if (scaleRatio >= 2.2f) 3 else 2
+        val upAlpha = SubjectMaskMath.upsampleAndSmoothAlpha(
+            srcAlpha = rawAlpha,
+            srcW = rawW,
+            srcH = rawH,
+            dstW = dstW,
+            dstH = dstH,
+            smoothRadius = preSmoothRadius
+        )
+
+        // Snap the smooth upsampled contour accurately onto real photo RGB edges (< 4 ms)
+        val rgbCrop = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+        val refined = try {
+            Canvas(rgbCrop).drawBitmap(
+                source,
+                Rect(srcL, srcT, srcR, srcB),
+                Rect(0, 0, dstW, dstH),
+                Paint(Paint.FILTER_BITMAP_FLAG)
+            )
+            val rgbPx = IntArray(dstW * dstH)
+            rgbCrop.getPixels(rgbPx, 0, dstW, 0, 0, dstW, dstH)
+            AiCreativeMath.refineAlphaBoundaryWithRgb(
+                alpha = upAlpha,
+                rgbPixels = rgbPx,
+                width = dstW,
+                height = dstH,
+                radius = 2,
+                sigmaColor = 26f
+            )
+        } finally {
+            rgbCrop.recycle()
+        }
+
+        // Final gentle anti-aliasing polish so diagonal curves (ears, fur, cheeks) stay vector-smooth
+        SubjectMaskMath.smoothAlphaInPlace(refined, dstW, dstH, radius = 2, passes = 1)
+        if (featherInteriorCrop) {
+            SubjectMaskMath.featherInteriorCropEdgesInPlace(refined, dstW, dstH, cropBox, featherFrac = 0.08f)
+        }
+
+        val edge = SubjectMaskMath.computeSoftEdgeGradient(refined, dstW, dstH)
+        val alphaBmp = Bitmap.createBitmap(
+            SubjectMaskMath.alphaToWhiteArgbPixels(refined),
+            dstW,
+            dstH,
+            Bitmap.Config.ARGB_8888
+        )
+        val edgeBmp = Bitmap.createBitmap(
+            SubjectMaskMath.alphaToWhiteArgbPixels(edge),
+            dstW,
+            dstH,
+            Bitmap.Config.ARGB_8888
+        )
+        return alphaBmp to edgeBmp
     }
 
     private fun ensurePhotoSamEmbeddingLocked(

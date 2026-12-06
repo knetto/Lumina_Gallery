@@ -101,6 +101,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -247,6 +248,106 @@ internal object FaceOverlayGeometry {
             }
         }
         return best
+    }
+
+    /**
+     * Resolves which face(s) receive the hero **Samsung Blue shimmer + blue tag** highlight:
+     *  - If a specific face is focused/scanning (`activeFaceId` / `scanningFaceId`), highlight it.
+     *  - Else if viewing from a Person's album (`activePersonIds`), highlight that person's face(s).
+     *  - Else highlight the single most prominent foreground subject (preferring named subjects,
+     *    then largest centered visual prominence) so the main person stands out cleanly in blue
+     *    while secondary people stay subtle frosted white/dark glass.
+     */
+    fun resolveMainFaceIds(
+        faces: List<OverlayFaceItem>,
+        activePersonIds: Set<String> = emptySet(),
+        activeFaceId: String? = null,
+        scanningFaceId: String? = null
+    ): Set<String> {
+        val localized = faces.filterNot { it.isFullFrameManualTag }
+        if (localized.isEmpty()) return emptySet()
+
+        val explicit = buildSet {
+            if (activeFaceId != null) add(activeFaceId)
+            if (scanningFaceId != null) add(scanningFaceId)
+            if (activePersonIds.isNotEmpty()) {
+                for (f in localized) {
+                    if (f.personId != null && f.personId in activePersonIds) add(f.faceId)
+                }
+            }
+        }
+        if (explicit.isNotEmpty()) return explicit
+
+        if (localized.size == 1) return setOf(localized[0].faceId)
+
+        val named = localized.filter { it.isNamed }
+        val pool = if (named.isNotEmpty()) named else localized
+        val main = pool.maxByOrNull { item ->
+            val centerBias = 1f - kotlin.math.abs(item.normalizedBox.centerX - 0.5f) * 0.35f
+            item.normalizedBox.area * centerBias
+        }
+        return if (main != null) setOf(main.faceId) else emptySet()
+    }
+
+    data class TagConnector(
+        val faceAnchor: Offset,
+        val pillAnchor: Offset,
+        val controlPoint: Offset
+    )
+
+    /**
+     * Computes a crisp callout connector linking [faceRect] cleanly to its floating [pillRect] so
+     * users can instantly tell which name tag belongs to which face even in tight group photos.
+     */
+    fun computeTagConnector(
+        faceRect: Rect,
+        pillRect: Rect
+    ): TagConnector {
+        val fw = faceRect.width.coerceAtLeast(1f)
+        val fh = faceRect.height.coerceAtLeast(1f)
+        val pillCornerInset = (pillRect.height * 0.45f).coerceAtMost(pillRect.width * 0.35f)
+        val pillMinX = (pillRect.left + pillCornerInset).coerceAtMost(pillRect.center.x)
+        val pillMaxX = (pillRect.right - pillCornerInset).coerceAtLeast(pillRect.center.x)
+        val faceMinX = faceRect.left + fw * 0.24f
+        val faceMaxX = faceRect.right - fw * 0.24f
+
+        val isBelow = pillRect.top >= faceRect.bottom - fh * 0.15f
+        val isAbove = pillRect.bottom <= faceRect.top + fh * 0.15f
+
+        val faceAnchor: Offset
+        val pillAnchor: Offset
+        val controlPoint: Offset
+        when {
+            isBelow -> {
+                val fx = pillRect.center.x.coerceIn(faceMinX, faceMaxX)
+                faceAnchor = Offset(fx, faceRect.bottom)
+                val px = fx.coerceIn(pillMinX, pillMaxX)
+                pillAnchor = Offset(px, pillRect.top)
+                controlPoint = Offset(fx, (faceAnchor.y + pillAnchor.y) * 0.5f)
+            }
+            isAbove -> {
+                val fx = pillRect.center.x.coerceIn(faceMinX, faceMaxX)
+                faceAnchor = Offset(fx, faceRect.top)
+                val px = fx.coerceIn(pillMinX, pillMaxX)
+                pillAnchor = Offset(px, pillRect.bottom)
+                controlPoint = Offset(fx, (faceAnchor.y + pillAnchor.y) * 0.5f)
+            }
+            else -> {
+                val pillRightOfFace = pillRect.center.x >= faceRect.center.x
+                val fy = pillRect.center.y.coerceIn(faceRect.top + fh * 0.2f, faceRect.bottom - fh * 0.2f)
+                faceAnchor = Offset(if (pillRightOfFace) faceRect.right else faceRect.left, fy)
+                pillAnchor = Offset(
+                    if (pillRightOfFace) pillRect.left else pillRect.right,
+                    fy.coerceIn(pillRect.top + pillRect.height * 0.25f, pillRect.bottom - pillRect.height * 0.25f)
+                )
+                controlPoint = Offset((faceAnchor.x + pillAnchor.x) * 0.5f, fy)
+            }
+        }
+        return TagConnector(
+            faceAnchor = faceAnchor,
+            pillAnchor = pillAnchor,
+            controlPoint = controlPoint
+        )
     }
 
     data class PillLayoutRequest(
@@ -694,7 +795,11 @@ internal fun DrawScope.drawPlainFaceMask(
     shimmerPhase: Float = 0.5f,
     boundsRect: Rect? = null
 ) {
-    val softFillAlpha = (fillAlpha * 0.45f).coerceIn(0f, 0.22f)
+    val softFillAlpha = if (fillColor != Color(0xFFA8B0BC)) {
+        (fillAlpha * 0.68f).coerceIn(0f, 0.30f)
+    } else {
+        (fillAlpha * 0.40f).coerceIn(0f, 0.16f)
+    }
     val bounds = boundsRect ?: maskPath.getBounds()
     val w = bounds.width.coerceAtLeast(1f)
     val h = bounds.height.coerceAtLeast(1f)
@@ -702,19 +807,20 @@ internal fun DrawScope.drawPlainFaceMask(
     val startOff = Offset(bounds.left + (sweep - 0.55f) * w, bounds.top + (sweep - 0.55f) * h)
     val endOff = Offset(bounds.left + (sweep + 0.55f) * w, bounds.top + (sweep + 0.55f) * h)
 
-    val pearlTint = Color(0xFFF5FAFF)
-    val iceTint = Color(0xFF8FD3FF)
-    val irisTint = Color(0xFFCBB8FF)
+    val deepBlue = Color(0xFF2575FF)
+    val electricBlue = Color(0xFF4CA2FF)
+    val iceBlue = Color(0xFFA8DCFF)
+    val specWhite = Color(0xFFEAF6FF)
     val isAccent = fillColor != Color(0xFFA8B0BC)
 
     val fillBrush = if (isAccent) {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to fillColor.copy(alpha = softFillAlpha * 0.55f),
-                0.35f to iceTint.copy(alpha = softFillAlpha * 0.90f),
-                0.50f to pearlTint.copy(alpha = (softFillAlpha * 1.45f).coerceAtMost(0.28f)),
-                0.68f to irisTint.copy(alpha = softFillAlpha * 0.85f),
-                1.00f to fillColor.copy(alpha = softFillAlpha * 0.55f)
+                0.00f to deepBlue.copy(alpha = softFillAlpha * 0.72f),
+                0.32f to electricBlue.copy(alpha = softFillAlpha * 1.00f),
+                0.50f to iceBlue.copy(alpha = (softFillAlpha * 1.38f).coerceAtMost(0.36f)),
+                0.68f to electricBlue.copy(alpha = softFillAlpha * 1.00f),
+                1.00f to deepBlue.copy(alpha = softFillAlpha * 0.72f)
             ),
             start = startOff,
             end = endOff
@@ -722,9 +828,9 @@ internal fun DrawScope.drawPlainFaceMask(
     } else {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to Color.White.copy(alpha = softFillAlpha * 0.35f),
-                0.50f to Color.White.copy(alpha = softFillAlpha * 0.95f),
-                1.00f to Color.White.copy(alpha = softFillAlpha * 0.35f)
+                0.00f to Color.White.copy(alpha = softFillAlpha * 0.32f),
+                0.50f to Color.White.copy(alpha = softFillAlpha * 0.90f),
+                1.00f to Color.White.copy(alpha = softFillAlpha * 0.32f)
             ),
             start = startOff,
             end = endOff
@@ -732,27 +838,27 @@ internal fun DrawScope.drawPlainFaceMask(
     }
     drawPath(path = maskPath, brush = fillBrush)
 
-    val subtleHaloPx = haloWidthPx.coerceAtMost(2.8.dp.toPx())
-    val subtleHaloAlpha = (haloAlpha * 0.45f).coerceIn(0f, 0.16f)
+    val subtleHaloPx = haloWidthPx.coerceAtMost(3.2.dp.toPx())
+    val subtleHaloAlpha = (haloAlpha * 0.65f).coerceIn(0f, 0.24f)
     if (subtleHaloAlpha > 0.005f && subtleHaloPx > 0.5f) {
         drawPath(
             path = maskPath,
-            color = (if (isAccent) iceTint else Color.White).copy(alpha = subtleHaloAlpha),
+            color = (if (isAccent) electricBlue else Color.White).copy(alpha = subtleHaloAlpha),
             style = Stroke(width = subtleHaloPx, join = StrokeJoin.Round, cap = StrokeCap.Round)
         )
     }
 
-    val crispRimPx = rimWidthPx.coerceAtMost(1.15.dp.toPx())
-    val crispRimAlpha = (rimAlpha * 0.85f).coerceIn(0f, 0.88f)
+    val crispRimPx = rimWidthPx.coerceAtMost(1.35.dp.toPx())
+    val crispRimAlpha = (rimAlpha * 0.92f).coerceIn(0f, 0.96f)
     if (crispRimAlpha > 0.005f && crispRimPx > 0.3f) {
         val rimBrush = if (isAccent) {
             Brush.linearGradient(
                 colorStops = arrayOf(
-                    0.00f to rimColor.copy(alpha = crispRimAlpha * 0.45f),
-                    0.38f to iceTint.copy(alpha = crispRimAlpha * 0.88f),
-                    0.50f to Color.White.copy(alpha = crispRimAlpha),
-                    0.65f to irisTint.copy(alpha = crispRimAlpha * 0.82f),
-                    1.00f to rimColor.copy(alpha = crispRimAlpha * 0.45f)
+                    0.00f to deepBlue.copy(alpha = crispRimAlpha * 0.72f),
+                    0.34f to electricBlue.copy(alpha = crispRimAlpha * 0.94f),
+                    0.50f to specWhite.copy(alpha = crispRimAlpha),
+                    0.66f to iceBlue.copy(alpha = crispRimAlpha * 0.94f),
+                    1.00f to deepBlue.copy(alpha = crispRimAlpha * 0.72f)
                 ),
                 start = startOff,
                 end = endOff
@@ -760,9 +866,9 @@ internal fun DrawScope.drawPlainFaceMask(
         } else {
             Brush.linearGradient(
                 colorStops = arrayOf(
-                    0.00f to Color.White.copy(alpha = crispRimAlpha * 0.32f),
+                    0.00f to Color.White.copy(alpha = crispRimAlpha * 0.30f),
                     0.50f to Color.White.copy(alpha = crispRimAlpha * 0.72f),
-                    1.00f to Color.White.copy(alpha = crispRimAlpha * 0.32f)
+                    1.00f to Color.White.copy(alpha = crispRimAlpha * 0.30f)
                 ),
                 start = startOff,
                 end = endOff
@@ -778,8 +884,9 @@ internal fun DrawScope.drawPlainFaceMask(
 
 /**
  * Renders a pixel-exact (`EdgeSAM 3x` / `Selfie Multiclass`) subject matte with an animated
- * iridescent pearl-ice shimmer sweep clipped 1:1 to every strand of hair, hat brim, ear, paw,
- * and tail, plus a razor-thin (~1.5px) glowing luminous edge — ZERO thick outlines!
+ * shimmer sweep clipped 1:1 to every strand of hair, hat brim, ear, paw, and tail, plus a
+ * razor-thin (~1.5px) glowing luminous edge — vivid matching Samsung Blue shimmer for the main
+ * person (`isAccent = true`) and subtle frosted pearl shimmer for secondary subjects.
  */
 internal fun DrawScope.drawShimmerPixelMask(
     mask: SubjectPixelMask,
@@ -807,24 +914,25 @@ internal fun DrawScope.drawShimmerPixelMask(
         dstRect.top + (sweep + 0.55f) * dstRect.height
     )
 
+    val deepBlue = Color(0xFF2575FF)
+    val electricBlue = Color(0xFF4CA2FF)
+    val iceBlue = Color(0xFFA8DCFF)
+    val specWhite = Color(0xFFEAF6FF)
     val pearl = Color(0xFFFFFFFF)
-    val ice = Color(0xFF92D6FF)
-    val iris = Color(0xFFD2BEFF)
-    val softSky = Color(0xFF5FA8FF)
     val baseAlpha = when {
-        isScanning -> 0.14f + 0.10f * shimmerPhase
-        isAccent -> 0.11f
-        else -> 0.06f
+        isScanning -> 0.24f + 0.10f * shimmerPhase
+        isAccent -> 0.22f
+        else -> 0.065f
     }
 
     val interiorBrush = if (isAccent) {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to softSky.copy(alpha = baseAlpha * 0.55f),
-                0.32f to ice.copy(alpha = baseAlpha * 1.15f),
-                0.50f to pearl.copy(alpha = (baseAlpha * 2.15f).coerceAtMost(0.30f)),
-                0.68f to iris.copy(alpha = baseAlpha * 1.10f),
-                1.00f to softSky.copy(alpha = baseAlpha * 0.55f)
+                0.00f to deepBlue.copy(alpha = baseAlpha * 0.72f),
+                0.32f to electricBlue.copy(alpha = baseAlpha * 1.05f),
+                0.50f to iceBlue.copy(alpha = (baseAlpha * 1.55f).coerceAtMost(0.38f)),
+                0.68f to electricBlue.copy(alpha = baseAlpha * 1.05f),
+                1.00f to deepBlue.copy(alpha = baseAlpha * 0.72f)
             ),
             start = startOff,
             end = endOff
@@ -833,7 +941,7 @@ internal fun DrawScope.drawShimmerPixelMask(
         Brush.linearGradient(
             colorStops = arrayOf(
                 0.00f to pearl.copy(alpha = baseAlpha * 0.45f),
-                0.50f to pearl.copy(alpha = baseAlpha * 1.55f),
+                0.50f to pearl.copy(alpha = baseAlpha * 1.50f),
                 1.00f to pearl.copy(alpha = baseAlpha * 0.45f)
             ),
             start = startOff,
@@ -841,15 +949,15 @@ internal fun DrawScope.drawShimmerPixelMask(
         )
     }
 
-    val edgeAlpha = if (isAccent) 0.88f else 0.56f
+    val edgeAlpha = if (isAccent) 0.95f else 0.56f
     val edgeBrush = if (isAccent) {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to softSky.copy(alpha = edgeAlpha * 0.42f),
-                0.34f to ice.copy(alpha = edgeAlpha * 0.86f),
-                0.50f to pearl.copy(alpha = edgeAlpha),
-                0.66f to iris.copy(alpha = edgeAlpha * 0.82f),
-                1.00f to softSky.copy(alpha = edgeAlpha * 0.42f)
+                0.00f to deepBlue.copy(alpha = edgeAlpha * 0.72f),
+                0.34f to electricBlue.copy(alpha = edgeAlpha * 0.94f),
+                0.50f to specWhite.copy(alpha = edgeAlpha),
+                0.66f to iceBlue.copy(alpha = edgeAlpha * 0.94f),
+                1.00f to deepBlue.copy(alpha = edgeAlpha * 0.72f)
             ),
             start = startOff,
             end = endOff
@@ -857,9 +965,9 @@ internal fun DrawScope.drawShimmerPixelMask(
     } else {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to pearl.copy(alpha = edgeAlpha * 0.38f),
-                0.50f to pearl.copy(alpha = edgeAlpha * 0.90f),
-                1.00f to pearl.copy(alpha = edgeAlpha * 0.38f)
+                0.00f to pearl.copy(alpha = edgeAlpha * 0.36f),
+                0.50f to pearl.copy(alpha = edgeAlpha * 0.84f),
+                1.00f to pearl.copy(alpha = edgeAlpha * 0.36f)
             ),
             start = startOff,
             end = endOff
@@ -1000,22 +1108,87 @@ internal fun ViewerFaceHighlightOverlay(
     val manualTagFaces = remember(faces) { faces.filter { it.isFullFrameManualTag } }
     val touchPaddingPx = with(density) { 18.dp.toPx() }
     val handleRadiusPx = with(density) { 30.dp.toPx() }
-    val gapPx = with(density) { 8.dp.toPx() }
+    val gapPx = with(density) { 12.dp.toPx() }
     val topSafePx = with(density) { 88.dp.toPx() }
     val bottomSafePx = with(density) { 112.dp.toPx() }
     val estPillHeightPx = with(density) { 32.dp.toPx() }
-    val activePersonBlue = Color(0xFF3B8BFF)
+    val activePersonBlue = Color(0xFF2B7CFF)
     val inactiveFaceGray = Color(0xFFA8B0BC)
     val cyanHighlight = Color(0xFF56CCF2)
     val petAccent = Color(0xFFFFCA6B)
     val hasActiveFocus = activePersonIds.isNotEmpty() || activeFaceId != null || scanningFaceId != null
-    val orderedLocalizedFaces = remember(localizedFaces, activePersonIds, activeFaceId, scanningFaceId) {
-        localizedFaces.sortedBy { face ->
-            val isActive = (face.personId != null && face.personId in activePersonIds) ||
-                face.faceId == activeFaceId ||
-                face.faceId == scanningFaceId
-            if (isActive) 1 else 0
+    val mainFaceIds = remember(localizedFaces, activePersonIds, activeFaceId, scanningFaceId) {
+        FaceOverlayGeometry.resolveMainFaceIds(
+            faces = localizedFaces,
+            activePersonIds = activePersonIds,
+            activeFaceId = activeFaceId,
+            scanningFaceId = scanningFaceId
+        )
+    }
+    val orderedLocalizedFaces = remember(localizedFaces, mainFaceIds) {
+        localizedFaces.sortedBy { face -> if (face.faceId in mainFaceIds) 1 else 0 }
+    }
+    val measuredPillSizes = remember(faces) { androidx.compose.runtime.mutableStateMapOf<String, IntSize>() }
+
+    // Precompute collision-free tag anchors once so Canvas callout tethers & Floating Pills align 1:1
+    val pillVisualSpecs = remember(
+        orderedLocalizedFaces,
+        imageRect,
+        faceContoursByFaceId,
+        mainFaceIds,
+        scanningFaceId,
+        density
+    ) {
+        orderedLocalizedFaces.mapNotNull { item ->
+            val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+            if (r.width < 4f || r.height < 4f) return@mapNotNull null
+            val contourBoundsRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
+                val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
+                if (screenPts.isNotEmpty()) {
+                    Rect(
+                        left = screenPts.minOf { it.x },
+                        top = screenPts.minOf { it.y },
+                        right = screenPts.maxOf { it.x },
+                        bottom = screenPts.maxOf { it.y }
+                    )
+                } else null
+            }
+            val anchorRect = contourBoundsRect ?: r
+            val isScanningThis = scanningFaceId == item.faceId
+            val isMainSubject = item.faceId in mainFaceIds
+            val extraBadgePx = if (item.isPet && !item.cropPath.isNullOrBlank()) 14f else 0f
+            val estPillWidthPx = with(density) {
+                ((item.displayName.length.coerceIn(5, 16) * 8.2f + 48f + extraBadgePx).coerceAtMost(168f)).dp.toPx()
+            }
+            val priority = when {
+                isMainSubject -> 3
+                item.isNamed -> 2
+                item.isPet -> 1
+                else -> 0
+            }
+            Triple(
+                item,
+                Pair(isScanningThis, isMainSubject),
+                FaceOverlayGeometry.PillLayoutRequest(
+                    faceId = item.faceId,
+                    faceRect = anchorRect,
+                    pillWidthPx = estPillWidthPx,
+                    pillHeightPx = estPillHeightPx,
+                    priority = priority
+                )
+            )
         }
+    }
+    val pillAnchorsById = remember(pillVisualSpecs, viewportWidthPx, viewportHeightPx, gapPx, topSafePx, bottomSafePx) {
+        FaceOverlayGeometry.layoutNamePillAnchors(
+            requests = pillVisualSpecs.map { it.third },
+            viewportWidth = viewportWidthPx,
+            viewportHeight = viewportHeightPx,
+            gapPx = gapPx,
+            topSafePx = topSafePx,
+            bottomSafePx = bottomSafePx,
+            pillSpacingPx = with(density) { 8.dp.toPx() }
+        )
     }
 
     var latestAdjustBoxRef by remember { mutableStateOf(adjustingBox) }
@@ -1163,11 +1336,8 @@ internal fun ViewerFaceHighlightOverlay(
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
                 if (r.width < 4f || r.height < 4f) continue
                 val isScanningThis = scanningFaceId == item.faceId
-                val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
-                    item.faceId == activeFaceId ||
-                    isScanningThis
-                val useBlueMask = isActivePerson ||
-                    (!hasActiveFocus && (item.isNamed || orderedLocalizedFaces.size == 1))
+                val isMainSubject = item.faceId in mainFaceIds
+                val useBlueMask = isMainSubject
 
                 val pixelMask = subjectPixelMasksByFaceId[item.faceId]
                 if (pixelMask != null && !pixelMask.alphaBitmap.isRecycled && !pixelMask.edgeBitmap.isRecycled) {
@@ -1184,22 +1354,19 @@ internal fun ViewerFaceHighlightOverlay(
                 val fillColor = if (useBlueMask) activePersonBlue else inactiveFaceGray
                 val rimColor = if (useBlueMask) activeRimBlue else inactiveRimGray
                 val fillAlpha = when {
-                    isScanningThis -> 0.24f + 0.16f * pulsePhase
-                    isActivePerson -> 0.34f
-                    useBlueMask -> 0.30f
-                    else -> 0.22f
+                    isScanningThis -> 0.28f + 0.14f * pulsePhase
+                    isMainSubject -> 0.36f
+                    else -> 0.20f
                 }
                 val rimAlpha = when {
-                    isScanningThis -> 0.72f + 0.24f * pulsePhase
-                    isActivePerson -> 0.94f
-                    useBlueMask -> 0.86f
-                    hasActiveFocus -> 0.62f
-                    else -> 0.72f
+                    isScanningThis -> 0.78f + 0.20f * pulsePhase
+                    isMainSubject -> 0.96f
+                    hasActiveFocus -> 0.56f
+                    else -> 0.68f
                 }
                 val haloAlpha = when {
-                    isScanningThis -> 0.26f * pulsePhase
-                    isActivePerson -> 0.22f
-                    useBlueMask -> 0.18f
+                    isScanningThis -> 0.28f * pulsePhase
+                    isMainSubject -> 0.28f
                     else -> 0.10f
                 }
 
@@ -1218,11 +1385,81 @@ internal fun ViewerFaceHighlightOverlay(
                     fillAlpha = fillAlpha,
                     rimAlpha = rimAlpha,
                     haloAlpha = haloAlpha,
-                    rimWidthPx = if (isActivePerson || useBlueMask) activeRimPx else inactiveRimPx,
-                    haloWidthPx = if (isActivePerson || useBlueMask) activeHaloPx else inactiveHaloPx,
+                    rimWidthPx = if (useBlueMask) activeRimPx else inactiveRimPx,
+                    haloWidthPx = if (useBlueMask) activeHaloPx else inactiveHaloPx,
                     shimmerPhase = shimmerPhase,
                     boundsRect = r
                 )
+            }
+
+            // Crisp callout tethers + glowing anchor dots connecting every tag unambiguously to its face
+            if (!isBoxEditorActive) {
+                val casingW = 3.2.dp.toPx()
+                val stemW = 1.6.dp.toPx()
+                val dotOuterR = 4.2.dp.toPx()
+                val dotInnerR = 2.9.dp.toPx()
+                val dotRingW = 1.1.dp.toPx()
+                val pillBeadR = 2.0.dp.toPx()
+                for ((item, flags, req) in pillVisualSpecs) {
+                    val isMainSubject = flags.second
+                    val anchor = pillAnchorsById[item.faceId] ?: continue
+                    val measured = measuredPillSizes[item.faceId]
+                    val pillW = if (measured != null && measured.width > 0) measured.width.toFloat() else req.pillWidthPx
+                    val pillH = if (measured != null && measured.height > 0) measured.height.toFloat() else req.pillHeightPx
+                    val pillRect = Rect(anchor.x, anchor.y, anchor.x + pillW, anchor.y + pillH)
+                    val conn = FaceOverlayGeometry.computeTagConnector(
+                        faceRect = req.faceRect,
+                        pillRect = pillRect
+                    )
+                    val stemColor = when {
+                        isMainSubject -> Color(0xFF5FA8FF)
+                        item.isPet -> petAccent.copy(alpha = 0.88f)
+                        else -> Color.White.copy(alpha = 0.80f)
+                    }
+                    val tetherPath = Path().apply {
+                        moveTo(conn.faceAnchor.x, conn.faceAnchor.y)
+                        quadraticTo(
+                            conn.controlPoint.x,
+                            conn.controlPoint.y,
+                            conn.pillAnchor.x,
+                            conn.pillAnchor.y
+                        )
+                    }
+                    // Subtle dark shadow casing ensures 100% visibility over bright white backgrounds
+                    drawPath(
+                        path = tetherPath,
+                        color = Color.Black.copy(alpha = 0.44f),
+                        style = Stroke(width = casingW, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                    drawPath(
+                        path = tetherPath,
+                        color = stemColor,
+                        style = Stroke(width = stemW, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                    // Anchor pin dot right on the face rim
+                    drawCircle(
+                        color = Color.Black.copy(alpha = 0.40f),
+                        radius = dotOuterR,
+                        center = conn.faceAnchor
+                    )
+                    drawCircle(
+                        color = if (isMainSubject) activePersonBlue else if (item.isPet) petAccent else Color(0xFF20252E),
+                        radius = dotInnerR,
+                        center = conn.faceAnchor
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = if (isMainSubject) 0.96f else 0.86f),
+                        radius = dotInnerR,
+                        center = conn.faceAnchor,
+                        style = Stroke(width = dotRingW)
+                    )
+                    // Subtle fusion bead at pill edge
+                    drawCircle(
+                        color = stemColor,
+                        radius = pillBeadR,
+                        center = conn.pillAnchor
+                    )
+                }
             }
 
             // Animated pulsing reticle when user taps an undetected/missed face
@@ -1317,62 +1554,11 @@ internal fun ViewerFaceHighlightOverlay(
             }
         }
 
-        // 2. Floating Frosted Name Pills with collision-free layout (hidden while drawing/adjusting box)
+        // 2. Floating Frosted Name Pills with collision-free layout & measured anchor alignment
         if (!isBoxEditorActive) {
-            val pillVisualSpecs = orderedLocalizedFaces.mapNotNull { item ->
-                val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
-                if (r.width < 4f || r.height < 4f) return@mapNotNull null
-                val contourBoundsRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
-                    val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
-                    if (screenPts.isNotEmpty()) {
-                        Rect(
-                            left = screenPts.minOf { it.x },
-                            top = screenPts.minOf { it.y },
-                            right = screenPts.maxOf { it.x },
-                            bottom = screenPts.maxOf { it.y }
-                        )
-                    } else null
-                }
-                val anchorRect = contourBoundsRect ?: r
-                val isScanningThis = scanningFaceId == item.faceId
-                val isActivePerson = (item.personId != null && item.personId in activePersonIds) ||
-                    item.faceId == activeFaceId ||
-                    isScanningThis
-                val extraBadgePx = if (item.isPet && !item.cropPath.isNullOrBlank()) 14f else 0f
-                val estPillWidthPx = with(density) {
-                    ((item.displayName.length.coerceIn(5, 16) * 8.2f + 46f + extraBadgePx).coerceAtMost(168f)).dp.toPx()
-                }
-                val priority = when {
-                    isActivePerson -> 3
-                    item.isNamed -> 2
-                    item.isPet -> 1
-                    else -> 0
-                }
-                Triple(
-                    item,
-                    Pair(isScanningThis, isActivePerson),
-                    FaceOverlayGeometry.PillLayoutRequest(
-                        faceId = item.faceId,
-                        faceRect = anchorRect,
-                        pillWidthPx = estPillWidthPx,
-                        pillHeightPx = estPillHeightPx,
-                        priority = priority
-                    )
-                )
-            }
-            val pillAnchorsById = FaceOverlayGeometry.layoutNamePillAnchors(
-                requests = pillVisualSpecs.map { it.third },
-                viewportWidth = viewportWidthPx,
-                viewportHeight = viewportHeightPx,
-                gapPx = gapPx,
-                topSafePx = topSafePx,
-                bottomSafePx = bottomSafePx,
-                pillSpacingPx = with(density) { 6.dp.toPx() }
-            )
             for ((item, flags, req) in pillVisualSpecs) {
-                val (isScanningThis, isActivePerson) = flags
-                val useBluePill = isActivePerson ||
-                    (!hasActiveFocus && (item.isNamed || orderedLocalizedFaces.size == 1))
+                val (isScanningThis, isMainSubject) = flags
+                val useBluePill = isMainSubject
                 val anchor = pillAnchorsById[item.faceId] ?: FaceOverlayGeometry.computeNamePillAnchor(
                     faceRect = req.faceRect,
                     pillWidthPx = req.pillWidthPx,
@@ -1385,21 +1571,21 @@ internal fun ViewerFaceHighlightOverlay(
                 )
                 Surface(
                     shape = RoundedCornerShape(50),
+                    shadowElevation = if (useBluePill) 8.dp else 5.dp,
                     color = when {
-                        isActivePerson -> activePersonBlue.copy(alpha = 0.94f)
-                        useBluePill -> activePersonBlue.copy(alpha = 0.88f)
-                        hasActiveFocus -> Color(0xCC242830)
-                        else -> Color(0xD916181D)
+                        useBluePill -> activePersonBlue.copy(alpha = 0.94f)
+                        else -> Color(0xE014171E)
                     },
                     modifier = Modifier
                         .offset { IntOffset(anchor.x.roundToInt(), anchor.y.roundToInt()) }
+                        .onSizeChanged { measuredPillSizes[item.faceId] = it }
                         .widthIn(max = 168.dp)
                         .border(
-                            width = if (useBluePill) 1.1.dp else 0.8.dp,
+                            width = if (useBluePill) 1.2.dp else 0.85.dp,
                             color = when {
-                                useBluePill -> Color.White.copy(alpha = 0.62f)
-                                hasActiveFocus -> inactiveFaceGray.copy(alpha = 0.45f)
-                                else -> Color.White.copy(alpha = 0.34f)
+                                useBluePill -> Color(0xFFA8DCFF).copy(alpha = 0.82f)
+                                item.isPet -> petAccent.copy(alpha = 0.55f)
+                                else -> Color.White.copy(alpha = 0.30f)
                             },
                             shape = RoundedCornerShape(50)
                         )
@@ -1426,9 +1612,9 @@ internal fun ViewerFaceHighlightOverlay(
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
-                                    .size(18.dp)
+                                    .size(20.dp)
                                     .clip(CircleShape)
-                                    .border(0.9.dp, petAccent.copy(alpha = 0.85f), CircleShape)
+                                    .border(1.dp, if (useBluePill) Color.White.copy(alpha = 0.85f) else petAccent.copy(alpha = 0.85f), CircleShape)
                             )
                             Icon(
                                 imageVector = Icons.Rounded.Pets,
@@ -1440,11 +1626,7 @@ internal fun ViewerFaceHighlightOverlay(
                             Icon(
                                 imageVector = Icons.Rounded.Pets,
                                 contentDescription = null,
-                                tint = when {
-                                    useBluePill -> Color.White
-                                    hasActiveFocus -> inactiveFaceGray
-                                    else -> Color.White.copy(alpha = 0.88f)
-                                },
+                                tint = if (useBluePill) Color.White else petAccent,
                                 modifier = Modifier.size(14.dp)
                             )
                         } else if (!item.cropPath.isNullOrBlank()) {
@@ -1454,29 +1636,33 @@ internal fun ViewerFaceHighlightOverlay(
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
-                                    .size(18.dp)
+                                    .size(20.dp)
                                     .clip(CircleShape)
+                                    .border(
+                                        width = 0.9.dp,
+                                        color = if (useBluePill) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.35f),
+                                        shape = CircleShape
+                                    )
                             )
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.Person,
                                 contentDescription = null,
-                                tint = if (isActivePerson) Color.White else inactiveFaceGray,
+                                tint = if (useBluePill) Color.White else Color.White.copy(alpha = 0.78f),
                                 modifier = Modifier.size(14.dp)
                             )
                         }
                         Text(
                             text = if (isScanningThis) "Scanning…" else item.displayName,
                             color = when {
-                                isActivePerson -> Color.White
-                                hasActiveFocus -> Color(0xFFD5DAE2)
-                                item.isNamed -> Color.White
-                                else -> Color.White.copy(alpha = 0.86f)
+                                useBluePill -> Color.White
+                                item.isNamed -> Color.White.copy(alpha = 0.94f)
+                                else -> Color.White.copy(alpha = 0.78f)
                             },
                             fontSize = 12.sp,
                             fontWeight = when {
-                                isActivePerson -> FontWeight.Bold
-                                item.isNamed && !hasActiveFocus -> FontWeight.SemiBold
+                                useBluePill -> FontWeight.Bold
+                                item.isNamed -> FontWeight.SemiBold
                                 else -> FontWeight.Medium
                             },
                             maxLines = 1,
@@ -1877,7 +2063,7 @@ internal fun ViewerFaceHighlightOverlay(
                     modifier = Modifier.border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
                 ) {
                     Text(
-                        text = "Tap a highlighted face to relink · Tap any missed face or + Add to scan it",
+                        text = "Tap a face to relink · Tap anywhere to scan missed",
                         color = Color.White.copy(alpha = 0.88f),
                         fontSize = 11.5.sp,
                         maxLines = 1,

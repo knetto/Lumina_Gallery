@@ -7077,4 +7077,276 @@ class SmartRecognitionTest {
         )
         assertEquals("EdgeSAM must pick tight matching pet mask over whole-frame background mask", 1, bestMask)
     }
+
+    @Test
+    fun samsungLiftSubject_pointMaskSelectionEdgeRefinementCircularBorderAndPlacement() {
+        // 1. EdgeSAM point-prompt mask selector picks the held object & rejects whole-background masks
+        val ms = 32
+        val plane = ms * ms
+        val masks4 = FloatArray(4 * plane) { -4f }
+        // Mask 0: whole background (covers all 4 corners)
+        for (i in 0 until plane) masks4[i] = 4f
+        // Mask 1: distinct small mug at left (x=6..12, y=10..20)
+        for (y in 10..20) for (x in 6..12) masks4[1 * plane + y * ms + x] = 5f
+        // Mask 2: whole foreground object around (x=4..16, y=6..26)
+        for (y in 6..26) for (x in 4..16) masks4[2 * plane + y * ms + x] = 5f
+        // Mask 3: huge background wall touching 3+ corners
+        for (y in 0 until ms) for (x in 0 until ms) {
+            masks4[3 * plane + y * ms + x] = if (x < 28) 4f else -4f
+        }
+
+        // Case A: Decisive small object IoU (e.g. holding a distinct coffee mug -> m1 wins!)
+        val pickedMug = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.selectBestPointSamMaskIndex(
+            scores = floatArrayOf(0.82f, 0.98f, 0.72f, 0.85f),
+            masksFlat = masks4,
+            numMasks = 4,
+            maskSize = ms,
+            tapNormX = 9f / 31f,
+            tapNormY = 15f / 31f
+        )
+        assertEquals("Decisive small-object IoU must lift exact held object", 1, pickedMug)
+
+        // Case B: Close tie between sub-part (m1) and whole person/pet (m2) -> m2 wins!
+        val pickedWhole = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.selectBestPointSamMaskIndex(
+            scores = floatArrayOf(0.84f, 0.89f, 0.88f, 0.92f),
+            masksFlat = masks4,
+            numMasks = 4,
+            maskSize = ms,
+            tapNormX = 9f / 31f,
+            tapNormY = 15f / 31f
+        )
+        assertEquals("Close sub-part vs whole-object score must lift whole held subject, not wall or sub-part", 2, pickedWhole)
+
+        // Case C: Tapping completely outside all masks returns -1
+        val masksEmpty = FloatArray(4 * plane) { -6f }
+        assertEquals(
+            -1,
+            com.luminagallery.drive.data.repository.ai.SubjectMaskMath.selectBestPointSamMaskIndex(
+                scores = floatArrayOf(0.9f, 0.9f, 0.9f, 0.9f),
+                masksFlat = masksEmpty,
+                numMasks = 4,
+                maskSize = ms,
+                tapNormX = 0.5f,
+                tapNormY = 0.5f
+            )
+        )
+
+        // 2. Color-guided boundary refinement snaps a soft blurred mask onto a crisp high-res RGB edge
+        val rw = 24; val rh = 16
+        val rgb = IntArray(rw * rh)
+        val softAlpha = FloatArray(rw * rh)
+        for (y in 0 until rh) {
+            for (x in 0 until rw) {
+                val idx = y * rw + x
+                // Crisp RGB edge at x = 12 (bright red left foreground vs dark blue right background)
+                rgb[idx] = if (x < 12) (0xFF shl 24) or (230 shl 16) or (30 shl 8) or 30
+                else (0xFF shl 24) or (20 shl 16) or (35 shl 8) or 190
+                // Blurry low-res mask spanning x = 9..15
+                softAlpha[idx] = when {
+                    x <= 9 -> 1f
+                    x >= 15 -> 0f
+                    else -> (15 - x) / 6f
+                }
+            }
+        }
+        val refined = com.luminagallery.drive.data.repository.ai.AiCreativeMath.refineAlphaBoundaryWithRgb(
+            alpha = softAlpha,
+            rgbPixels = rgb,
+            width = rw,
+            height = rh,
+            radius = 3,
+            sigmaColor = 26f
+        )
+        assertTrue(
+            "Foreground RGB pixel right inside boundary must sharpen cleanly (> 0.85, got ${refined[8 * rw + 11]})",
+            refined[8 * rw + 11] > 0.85f
+        )
+        assertTrue(
+            "Background RGB pixel right outside boundary must drop cleanly (< 0.15, got ${refined[8 * rw + 12]})",
+            refined[8 * rw + 12] < 0.15f
+        )
+
+        // 3. Edge color decontamination removes dark background tint from semi-transparent rim pixels
+        val decRgb = IntArray(9 * 9) { (0xFF shl 24) or (10 shl 16) or (10 shl 8) or 10 }
+        val decAlpha = IntArray(9 * 9) { 0 }
+        for (y in 2..6) for (x in 2..6) {
+            decRgb[y * 9 + x] = (0xFF shl 24) or (240 shl 16) or (200 shl 8) or 180
+            decAlpha[y * 9 + x] = 255
+        }
+        // Rim pixel at (7, 4) contaminated by dark background
+        decAlpha[4 * 9 + 7] = 100
+        decRgb[4 * 9 + 7] = (0xFF shl 24) or (40 shl 16) or (40 shl 8) or 40
+        com.luminagallery.drive.data.repository.ai.AiCreativeMath.decontaminateEdgeRgbInPlace(decRgb, decAlpha, 9, 9)
+        val cleanedRed = (decRgb[4 * 9 + 7] ushr 16) and 0xFF
+        assertTrue("Decontaminated rim pixel must shift strongly toward foreground red (> 130, got $cleanedRed)", cleanedRed > 130)
+
+        // 4. Circular Euclidean sticker dilation produces rounded corners (not boxy square corners)
+        val cMask = IntArray(15 * 15) { 0 }
+        cMask[7 * 15 + 7] = 255
+        val circ = com.luminagallery.drive.data.repository.ai.AiCreativeMath.dilateAlphaCircular(cMask, 15, 15, radius = 4)
+        assertTrue("Cardinal point at exact radius=4 must be filled", circ[7 * 15 + 11] >= 120)
+        assertEquals("Diagonal corner at (11,11) dist=5.66 > 4.9 must remain 0 (rounded vinyl corner)", 0, circ[11 * 15 + 11])
+
+        // 5. Samsung Lift Overlay geometry: scale adapts to object size & floating pill stays inside safe bounds
+        val smallScale = com.luminagallery.drive.ui.screens.viewer.SubjectLiftOverlayGeometry.computeLiftScale(
+            PersonMemoryEngine.FaceBox(0.4f, 0.4f, 0.55f, 0.55f)
+        )
+        val largeScale = com.luminagallery.drive.ui.screens.viewer.SubjectLiftOverlayGeometry.computeLiftScale(
+            PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)
+        )
+        assertTrue("Small objects must pop slightly higher than full-frame portraits", smallScale > largeScale + 0.04f)
+
+        val pillAbove = com.luminagallery.drive.ui.screens.viewer.SubjectLiftOverlayGeometry.computeActionBarOffset(
+            cutoutRect = androidx.compose.ui.geometry.Rect(300f, 500f, 700f, 1100f),
+            pillWidthPx = 420f,
+            pillHeightPx = 110f,
+            viewportWidthPx = 1080f,
+            viewportHeightPx = 2200f,
+            topSafePx = 100f,
+            bottomSafePx = 2100f,
+            gapPx = 30f,
+            sideMarginPx = 24f
+        )
+        assertTrue("Pill must sit cleanly above subject when space allows", pillAbove.y < 500f && pillAbove.y >= 100f)
+
+        val pillBelow = com.luminagallery.drive.ui.screens.viewer.SubjectLiftOverlayGeometry.computeActionBarOffset(
+            cutoutRect = androidx.compose.ui.geometry.Rect(10f, 120f, 300f, 600f),
+            pillWidthPx = 420f,
+            pillHeightPx = 110f,
+            viewportWidthPx = 1080f,
+            viewportHeightPx = 2200f,
+            topSafePx = 100f,
+            bottomSafePx = 2100f,
+            gapPx = 30f,
+            sideMarginPx = 24f
+        )
+        assertTrue("Pill must flip below subject when top has no room", pillBelow.y >= 620f && pillBelow.x >= 24f)
+    }
+
+    @Test
+    fun faceOverlay_mainPersonBlueSelectionAndTagConnectors() {
+        val mainFace = com.luminagallery.drive.ui.screens.viewer.OverlayFaceItem(
+            faceId = "f1",
+            personId = "p1",
+            displayName = "Alex",
+            isNamed = true,
+            isPet = false,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.35f, 0.20f, 0.62f, 0.50f)
+        )
+        val sideFace = com.luminagallery.drive.ui.screens.viewer.OverlayFaceItem(
+            faceId = "f2",
+            personId = "p2",
+            displayName = "Sam",
+            isNamed = true,
+            isPet = false,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.08f, 0.28f, 0.24f, 0.48f)
+        )
+        val unnamedBg = com.luminagallery.drive.ui.screens.viewer.OverlayFaceItem(
+            faceId = "f3",
+            personId = null,
+            displayName = "Unnamed",
+            isNamed = false,
+            isPet = false,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.75f, 0.25f, 0.96f, 0.55f)
+        )
+        val allFaces = listOf(mainFace, sideFace, unnamedBg)
+
+        // 1. Timeline photo with multiple people: highlights strictly the single main named subject in blue
+        assertEquals(
+            setOf("f1"),
+            com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry.resolveMainFaceIds(allFaces)
+        )
+
+        // 2. Person album view: highlights strictly the active person in blue even if smaller
+        assertEquals(
+            setOf("f2"),
+            com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry.resolveMainFaceIds(
+                faces = allFaces,
+                activePersonIds = setOf("p2")
+            )
+        )
+
+        // 3. Tag connector below face attaches bottom-of-face to top-of-pill
+        val faceR = androidx.compose.ui.geometry.Rect(300f, 200f, 500f, 420f)
+        val pillBelowR = androidx.compose.ui.geometry.Rect(330f, 444f, 470f, 480f)
+        val connBelow = com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry.computeTagConnector(faceR, pillBelowR)
+        assertEquals(420f, connBelow.faceAnchor.y, 0.5f)
+        assertEquals(444f, connBelow.pillAnchor.y, 0.5f)
+        assertTrue(connBelow.faceAnchor.x in 340f..460f)
+        assertTrue(connBelow.pillAnchor.x in pillBelowR.left..pillBelowR.right)
+
+        // 4. Tag connector flipped above face (and nudged sideways) attaches top-of-face to bottom-of-pill cleanly
+        val pillAboveShiftedR = androidx.compose.ui.geometry.Rect(520f, 140f, 680f, 176f)
+        val connAbove = com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry.computeTagConnector(faceR, pillAboveShiftedR)
+        assertEquals(200f, connAbove.faceAnchor.y, 0.5f)
+        assertEquals(176f, connAbove.pillAnchor.y, 0.5f)
+        assertTrue(connAbove.faceAnchor.x in faceR.left..faceR.right)
+        assertTrue(connAbove.pillAnchor.x in pillAboveShiftedR.left..pillAboveShiftedR.right)
+
+        // 5. Dark-room hair-leak guard blocks uncertain dark ceiling pixels above forehead from creating spires
+        val hw = 32; val hh = 32
+        val dimLogits = FloatArray(hw * hh * 6)
+        for (y in 0 until hh) {
+            for (x in 0 until hw) {
+                val base = (y * hw + x) * 6
+                val inFace = x in 10..21 && y in 12..24
+                val inCeilingShadow = x in 12..19 && y in 0..8
+                when {
+                    inFace -> {
+                        dimLogits[base + 0] = -2f
+                        dimLogits[base + 3] = 4f // face_skin
+                    }
+                    inCeilingShadow -> {
+                        // Uncertain dim ceiling: slightly positive hair vs bg (classic SelfieSeg dark-room spire)
+                        dimLogits[base + 0] = 0.8f // bg
+                        dimLogits[base + 1] = 0.9f // ambiguous hair (~0.52 prob)
+                    }
+                    else -> {
+                        dimLogits[base + 0] = 3f
+                        dimLogits[base + 1] = -2f
+                    }
+                }
+            }
+        }
+        val cleanHead = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.extractHeadAlphaFromSelfieLogits(
+            logits = dimLogits,
+            width = hw,
+            height = hh,
+            targetFaceInCrop = PersonMemoryEngine.FaceBox(10f / 32f, 12f / 32f, 22f / 32f, 25f / 32f)
+        )
+        assertTrue("Center face must stay bright (> 0.85)", cleanHead[18 * hw + 16] > 0.85f)
+        assertTrue("Dim ceiling shadow spire above forehead must be suppressed (< 0.15)", cleanHead[2 * hw + 16] < 0.15f)
+
+        // 6. Interior crop-edge feathering dissolves flat horizontal shelves without clipping true photo edges
+        val solidCrop = FloatArray(32 * 32) { 1f }
+        com.luminagallery.drive.data.repository.ai.SubjectMaskMath.featherInteriorCropEdgesInPlace(
+            alpha = solidCrop,
+            width = 32,
+            height = 32,
+            cropBox = PersonMemoryEngine.FaceBox(0.0f, 0.2f, 0.6f, 0.7f)
+        )
+        assertEquals("Interior bottom edge must fade cleanly to 0", 0f, solidCrop[31 * 32 + 16], 1e-4f)
+        assertTrue("True outer left edge (left == 0f) must NOT be clipped", solidCrop[16 * 32 + 0] > 0.95f)
+
+        // 7. High-res upsample + isotropic Sobel edge produces silky anti-aliased rims (zero chunky 1-bit steps)
+        val tinyMask = FloatArray(16 * 16) { 0f }
+        for (y in 4..11) for (x in 4..11) tinyMask[y * 16 + x] = 1f
+        val up = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.upsampleAndSmoothAlpha(
+            srcAlpha = tinyMask,
+            srcW = 16,
+            srcH = 16,
+            dstW = 64,
+            dstH = 64,
+            smoothRadius = 2
+        )
+        val smoothEdge = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.computeSoftEdgeGradient(up, 64, 64)
+        assertEquals("Interior center of upsampled mask must have 0 edge", 0f, smoothEdge[32 * 64 + 32], 1e-4f)
+        assertTrue("Upsampled smooth contour must produce clean non-zero rim peak", smoothEdge.maxOrNull()!! > 0.55f)
+    }
 }

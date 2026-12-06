@@ -164,6 +164,8 @@ fun MediaGridItem(
         item.thumbnailLink,
         item.isVideo,
         item.sizeBytes,
+        item.effectiveWidth,
+        item.effectiveHeight,
         useRgb565,
         isUnmeteredWifi,
         isTrashed,
@@ -176,7 +178,9 @@ fun MediaGridItem(
                         contentUri = item.localContentUri,
                         isVideo = item.isVideo,
                         retryAttempt = retryAttempt,
-                        isTrashed = isTrashed
+                        isTrashed = isTrashed,
+                        expectedWidth = item.effectiveWidth ?: 0,
+                        expectedHeight = item.effectiveHeight ?: 0
                     )
                 )
                 .size(360)

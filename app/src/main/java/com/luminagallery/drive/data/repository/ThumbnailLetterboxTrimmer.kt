@@ -31,16 +31,18 @@ data class ContentCropBounds(
 object ThumbnailLetterboxTrimmer {
 
     private const val MIN_DIMENSION_PX = 24
-    private const val SAMPLE_POINTS = 16
-    private const val BLACK_CHANNEL_MAX = 14
-    private const val BLACK_CHROMA_SPREAD_MAX = 8
-    private const val BLACK_LINE_MAX_LUMA = 22
-    private const val MIN_BLACK_FRACTION = 0.94f
+    private const val SAMPLE_POINTS = 20
+    // Accommodates MPEG/Rec.709 limited-range video black (Y=16 -> RGB 16..22) & JPEG bar ringing
+    private const val BLACK_CHANNEL_MAX = 22
+    private const val BLACK_CHROMA_SPREAD_MAX = 10
+    private const val BLACK_LINE_MAX_LUMA = 30
+    private const val MIN_BLACK_FRACTION = 0.88f
     private const val MIN_SINGLE_SIDE_FRACTION = 0.045f
     private const val MIN_SYMMETRIC_SIDE_FRACTION = 0.02f
     private const val MIN_COMBINED_TRIM_FRACTION = 0.05f
-    private const val MIN_RETAINED_SYMMETRIC_FRACTION = 0.35f
-    private const val MIN_RETAINED_SINGLE_FRACTION = 0.50f
+    // Supports real 9:16 (31.6% retained) & 9:20 (25.3% retained) vertical videos/screenshots inside 16:9/4:3 thumbs!
+    private const val MIN_RETAINED_SYMMETRIC_FRACTION = 0.20f
+    private const val MIN_RETAINED_SINGLE_FRACTION = 0.45f
     private const val MIN_CONTENT_MEAN_LUMA = 16f
     private const val MIN_SINGLE_EDGE_STEP_LUMA = 20f
 
@@ -56,8 +58,8 @@ object ThumbnailLetterboxTrimmer {
     ): ContentCropBounds? {
         if (width < MIN_DIMENSION_PX || height < MIN_DIMENSION_PX) return null
 
-        val maxVertTrim = (height * 0.42f).toInt().coerceAtLeast(1)
-        val maxHorizTrim = (width * 0.42f).toInt().coerceAtLeast(1)
+        val maxVertTrim = (height * 0.44f).toInt().coerceAtLeast(1)
+        val maxHorizTrim = (width * 0.44f).toInt().coerceAtLeast(1)
 
         val xStart = (width * 0.08f).toInt().coerceIn(0, width - 1)
         val xEnd = (width * 0.92f).toInt().coerceIn(xStart, width - 1)
@@ -94,26 +96,30 @@ object ThumbnailLetterboxTrimmer {
             return blackCount.toFloat() / SAMPLE_POINTS >= MIN_BLACK_FRACTION
         }
 
-        // Fast exit: if none of the 4 outer edges are uniform black, skip immediately (< 0.02ms)
-        val topIsBlack = isBlackRow(0)
-        val bottomIsBlack = isBlackRow(height - 1)
-        val leftIsBlack = isBlackCol(0)
-        val rightIsBlack = isBlackCol(width - 1)
+        // Fast exit: check outer line (plus 1px edge-bleed tolerance for JPEG/scaler artifacts)
+        val topRow0 = isBlackRow(0)
+        val topIsBlack = topRow0 || (height >= 40 && isBlackRow(1) && isBlackRow(2))
+        val bottomRow0 = isBlackRow(height - 1)
+        val bottomIsBlack = bottomRow0 || (height >= 40 && isBlackRow(height - 2) && isBlackRow(height - 3))
+        val leftCol0 = isBlackCol(0)
+        val leftIsBlack = leftCol0 || (width >= 40 && isBlackCol(1) && isBlackCol(2))
+        val rightCol0 = isBlackCol(width - 1)
+        val rightIsBlack = rightCol0 || (width >= 40 && isBlackCol(width - 2) && isBlackCol(width - 3))
         if (!topIsBlack && !bottomIsBlack && !leftIsBlack && !rightIsBlack) return null
 
-        var rawTop = 0
+        var rawTop = if (topIsBlack && !topRow0) 1 else 0
         if (topIsBlack) {
             while (rawTop < maxVertTrim && isBlackRow(rawTop)) rawTop++
         }
-        var rawBottom = 0
+        var rawBottom = if (bottomIsBlack && !bottomRow0) 1 else 0
         if (bottomIsBlack) {
             while (rawBottom < maxVertTrim && isBlackRow(height - 1 - rawBottom)) rawBottom++
         }
-        var rawLeft = 0
+        var rawLeft = if (leftIsBlack && !leftCol0) 1 else 0
         if (leftIsBlack) {
             while (rawLeft < maxHorizTrim && isBlackCol(rawLeft)) rawLeft++
         }
-        var rawRight = 0
+        var rawRight = if (rightIsBlack && !rightCol0) 1 else 0
         if (rightIsBlack) {
             while (rawRight < maxHorizTrim && isBlackCol(width - 1 - rawRight)) rawRight++
         }

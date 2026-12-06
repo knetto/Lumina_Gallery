@@ -238,7 +238,6 @@ fun ViewerScreen(
     // Viewer Power Action States (Motion Photo, Wallpaper, Rename, Move/Copy, Trim, Overflow Menu)
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showWallpaperSheet by remember { mutableStateOf(false) }
-    var showSubjectCutoutItem by remember { mutableStateOf<MediaItem?>(null) }
     var showMoveCopySheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showTrimSheet by remember { mutableStateOf(false) }
@@ -473,8 +472,10 @@ fun ViewerScreen(
     var adjustingExistingFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
     var activeLiveText by remember(currentItem.id) { mutableStateOf<LiveTextResult?>(null) }
     var liveTextInitialWordIdx by remember(currentItem.id) { mutableStateOf<Int?>(null) }
+    var activeSubjectLift by remember(currentItem.id) { mutableStateOf<SubjectLiftRequest?>(null) }
     val isLiveTextActive = activeLiveText != null
-    val isOverlayActive = showFaceOverlay || isLiveTextActive
+    val isSubjectLiftActive = activeSubjectLift != null
+    val isOverlayActive = showFaceOverlay || isLiveTextActive || isSubjectLiftActive
 
     val overlayDetectedFaces by remember(currentItem.id, showFaceOverlay) {
         if (showFaceOverlay && !currentItem.isVideo && !currentItem.isRaw) {
@@ -629,6 +630,7 @@ fun ViewerScreen(
                             viewModel.showMessage("No text detected in this photo")
                         } else {
                             showFaceOverlay = false
+                            activeSubjectLift = null
                             activeTargetedFaceScan = null
                             isManualAddBoxMode = false
                             adjustingFaceBox = null
@@ -670,10 +672,11 @@ fun ViewerScreen(
     }
 
     val showFilmstrip = prefs.showViewerFilmstrip
-    // Hiding the controls during a drag must leave the media's layout and scale pivot in place.
+    // Hiding the controls during a drag or in-place Lift Subject must leave the photo's layout
+    // and scale pivot completely still so the lifted cutout stays pixel-locked under your finger!
     val bottomDockClearance by animateDpAsState(
         targetValue = when {
-            !chromeVisible || currentItem.isVideo || isOverlayActive -> 0.dp
+            !chromeVisible || currentItem.isVideo || showFaceOverlay || isLiveTextActive -> 0.dp
             showFilmstrip -> 118.dp
             else -> 60.dp
         },
@@ -828,52 +831,94 @@ fun ViewerScreen(
                                 isPlayingMotionPhoto = false
                                 val target = pageItem
                                 val rectAtPress = latestFittedRect
+                                val normAtPress = FaceOverlayGeometry.mapScreenTapToNormalized(pressOffset, rectAtPress)
                                 val textPadPx = with(density) { 26.dp.toPx() }
                                 val cutoutAvailable = appContainer.smartRecognitionManager.isSubjectCutoutAvailable
-                                coroutineScope.launch {
-                                    // 1. Check Live Text directly under the finger (0ms if cached)
-                                    val liveRes = appContainer.ocrIndexerManager
-                                        .extractLiveTextForViewer(target)
-                                        .getOrNull()
-                                    if (latestVisibleItem.id != target.id) return@launch
 
-                                    if (liveRes != null && liveRes.hasText) {
-                                        val hitWord = LiveTextGeometry.hitTestWord(
-                                            screenPoint = pressOffset,
-                                            words = liveRes.words,
-                                            imageRect = rectAtPress,
-                                            paddingPx = textPadPx
-                                        )
-                                        if (hitWord != null || (!cutoutAvailable && liveRes.words.size >= 4)) {
-                                            val initialIdx = hitWord ?: LiveTextGeometry.hitTestWord(
+                                // 1. Fast synchronous check if Live Text is already cached & user held directly on a text block
+                                val cachedLive = appContainer.ocrIndexerManager.getCachedLiveText(target)
+                                val cachedHitWord = if (cachedLive != null && cachedLive.hasText && cachedLive.words.size >= 4) {
+                                    LiveTextGeometry.hitTestWord(
+                                        screenPoint = pressOffset,
+                                        words = cachedLive.words,
+                                        imageRect = rectAtPress,
+                                        paddingPx = textPadPx
+                                    )
+                                } else {
+                                    null
+                                }
+                                if (cachedLive != null && cachedHitWord != null) {
+                                    showFaceOverlay = false
+                                    activeSubjectLift = null
+                                    activeTargetedFaceScan = null
+                                    isManualAddBoxMode = false
+                                    adjustingFaceBox = null
+                                    adjustingExistingFaceId = null
+                                    liveTextInitialWordIdx = cachedHitWord
+                                    activeLiveText = cachedLive
+                                } else if (cutoutAvailable) {
+                                    // 2. Samsung One UI-style hold: start in-place finger shine ripple & lift EXACTLY what's held at 0ms!
+                                    activeLiveText = null
+                                    liveTextInitialWordIdx = null
+                                    showFaceOverlay = false
+                                    val liftReq = SubjectLiftRequest(
+                                        item = target,
+                                        tapNormX = normAtPress?.x,
+                                        tapNormY = normAtPress?.y
+                                    )
+                                    activeSubjectLift = liftReq
+
+                                    // If Live Text wasn't cached yet, check concurrently so holding a word on a screenshot/document still selects text cleanly
+                                    if (cachedLive == null) {
+                                        coroutineScope.launch {
+                                            val liveRes = appContainer.ocrIndexerManager
+                                                .extractLiveTextForViewer(target)
+                                                .getOrNull()
+                                            if (latestVisibleItem.id != target.id) return@launch
+                                            if (activeSubjectLift?.requestId != liftReq.requestId) return@launch
+                                            if (liveRes != null && liveRes.hasText && liveRes.words.size >= 4) {
+                                                val hitWord = LiveTextGeometry.hitTestWord(
+                                                    screenPoint = pressOffset,
+                                                    words = liveRes.words,
+                                                    imageRect = rectAtPress,
+                                                    paddingPx = textPadPx
+                                                )
+                                                if (hitWord != null) {
+                                                    activeSubjectLift = null
+                                                    showFaceOverlay = false
+                                                    activeTargetedFaceScan = null
+                                                    isManualAddBoxMode = false
+                                                    adjustingFaceBox = null
+                                                    adjustingExistingFaceId = null
+                                                    liveTextInitialWordIdx = hitWord
+                                                    activeLiveText = liveRes
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Fallback if cutout model is unavailable: check Live Text then People & Pets overlay
+                                    coroutineScope.launch {
+                                        val liveRes = appContainer.ocrIndexerManager
+                                            .extractLiveTextForViewer(target)
+                                            .getOrNull()
+                                        if (latestVisibleItem.id != target.id) return@launch
+                                        if (liveRes != null && liveRes.hasText && liveRes.words.size >= 4) {
+                                            val hitWord = LiveTextGeometry.hitTestWord(
                                                 screenPoint = pressOffset,
                                                 words = liveRes.words,
                                                 imageRect = rectAtPress,
                                                 paddingPx = textPadPx * 2f
                                             )
                                             showFaceOverlay = false
-                                            showSubjectCutoutItem = null
-                                            activeTargetedFaceScan = null
-                                            isManualAddBoxMode = false
-                                            adjustingFaceBox = null
-                                            adjustingExistingFaceId = null
-                                            liveTextInitialWordIdx = initialIdx
+                                            activeSubjectLift = null
+                                            liveTextInitialWordIdx = hitWord
                                             activeLiveText = liveRes
-                                            return@launch
+                                        } else {
+                                            activeLiveText = null
+                                            liveTextInitialWordIdx = null
+                                            showFaceOverlay = true
                                         }
-                                    }
-
-                                    // 2. iOS / Samsung-style hold: lift subject directly as a transparent sticker cutout
-                                    if (cutoutAvailable) {
-                                        activeLiveText = null
-                                        liveTextInitialWordIdx = null
-                                        showFaceOverlay = false
-                                        showSubjectCutoutItem = target
-                                    } else {
-                                        // Fallback if cutout model is unavailable: open People & Pets overlay
-                                        activeLiveText = null
-                                        liveTextInitialWordIdx = null
-                                        showFaceOverlay = true
                                     }
                                 }
                             }
@@ -1112,6 +1157,26 @@ fun ViewerScreen(
                     )
                 }
             }
+
+            activeSubjectLift?.let { liftReq ->
+                if (!currentItem.isVideo && liftReq.item.id == currentItem.id) {
+                    ViewerSubjectLiftOverlay(
+                        request = liftReq,
+                        imageRect = fittedRect,
+                        viewportWidthPx = viewportWidth,
+                        viewportHeightPx = viewportHeight,
+                        onLiftAtNewPoint = { nx, ny ->
+                            activeSubjectLift = SubjectLiftRequest(
+                                item = currentItem,
+                                tapNormX = nx,
+                                tapNormY = ny
+                            )
+                        },
+                        onCompletedMessage = viewModel::showMessage,
+                        onDismiss = { activeSubjectLift = null }
+                    )
+                }
+            }
         }
 
         // Translucent Top Bar (vanishes cleanly on morph close so it never shrinks inside the photo!)
@@ -1205,7 +1270,7 @@ fun ViewerScreen(
                             isPlayingMotionPhoto = false
                             activeLiveText = null
                             liveTextInitialWordIdx = null
-                            showSubjectCutoutItem = null
+                            activeSubjectLift = null
                             showFaceOverlay = true
                         }
                     ) {
@@ -1369,7 +1434,14 @@ fun ViewerScreen(
                                     text = { Text("Lift subject (sticker)", color = Color.White) },
                                     onClick = {
                                         showOverflowMenu = false
-                                        showSubjectCutoutItem = currentItem
+                                        activeLiveText = null
+                                        liveTextInitialWordIdx = null
+                                        showFaceOverlay = false
+                                        activeSubjectLift = SubjectLiftRequest(
+                                            item = currentItem,
+                                            tapNormX = null,
+                                            tapNormY = null
+                                        )
                                     }
                                 )
                             }
@@ -1699,24 +1771,15 @@ fun ViewerScreen(
             onLiftSubject = {
                 val targetItem = uiState.activeExifOverride ?: currentItem
                 viewModel.closeExifSheet()
-                showSubjectCutoutItem = targetItem
+                activeLiveText = null
+                liveTextInitialWordIdx = null
+                showFaceOverlay = false
+                activeSubjectLift = SubjectLiftRequest(
+                    item = targetItem,
+                    tapNormX = null,
+                    tapNormY = null
+                )
             }
-        )
-    }
-
-    showSubjectCutoutItem?.let { cutoutTarget ->
-        SubjectCutoutStudioDialog(
-            item = cutoutTarget,
-            onCompletedMessage = viewModel::showMessage,
-            onSwitchToPeople = if (!cutoutTarget.isRaw && !cutoutTarget.isVideo) {
-                {
-                    showSubjectCutoutItem = null
-                    activeLiveText = null
-                    liveTextInitialWordIdx = null
-                    showFaceOverlay = true
-                }
-            } else null,
-            onDismiss = { showSubjectCutoutItem = null }
         )
     }
 

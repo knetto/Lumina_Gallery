@@ -49,7 +49,9 @@ data class LocalThumbnailRequest(
     val contentUri: String,
     val isVideo: Boolean = false,
     val retryAttempt: Int = 0,
-    val isTrashed: Boolean = false
+    val isTrashed: Boolean = false,
+    val expectedWidth: Int = 0,
+    val expectedHeight: Int = 0
 )
 
 class LocalMediaThumbnailKeyer : Keyer<LocalThumbnailRequest> {
@@ -86,9 +88,9 @@ class LocalMediaThumbnailFetcher(
         val uri = Uri.parse(data.contentUri)
         val targetSize = resolveTargetSize(options)
         val persistentDiskKey = if (data.isVideo) {
-            "local_vid_thumb_v2:${data.contentUri}"
+            "local_vid_thumb_v3:${data.contentUri}"
         } else {
-            "local_img_thumb_v2:${data.contentUri}"
+            "local_img_thumb_v3:${data.contentUri}"
         }
 
         // Step 0: Instant <1ms Coil DiskCache fast path for videos, trashed media, and any slow-path
@@ -249,14 +251,20 @@ class LocalMediaThumbnailFetcher(
             if (osBmp.isValidThumbnail()) {
                 val rawBmp = osBmp!!
                 val hasBlackBars = ThumbnailLetterboxTrimmer.detectBlackBars(rawBmp) != null
-                if (!hasBlackBars) {
+                val aspectMismatch = !data.isVideo && hasAspectRatioMismatch(
+                    thumbW = rawBmp.width,
+                    thumbH = rawBmp.height,
+                    expectedW = data.expectedWidth,
+                    expectedH = data.expectedHeight
+                )
+                if (!hasBlackBars && !aspectMismatch) {
                     return rawBmp to false
                 }
                 if (data.isVideo) {
                     val trimmed = ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(rawBmp)
                     return trimmed to (trimmed !== rawBmp)
                 }
-                // OS photo thumbnail came from a letterboxed EXIF preview or padded cache:
+                // OS photo thumbnail came from a letterboxed EXIF preview or aspect-padded cache:
                 // prefer decoding the real source image cleanly below.
                 val cleanDirect = decodeSemaphore.withPermit {
                     coroutineContext.ensureActive()
@@ -318,14 +326,20 @@ class LocalMediaThumbnailFetcher(
             if (osBmp.isValidThumbnail()) {
                 val rawBmp = osBmp!!
                 val hasBlackBars = ThumbnailLetterboxTrimmer.detectBlackBars(rawBmp) != null
-                if (!hasBlackBars) {
+                val aspectMismatch = !data.isVideo && hasAspectRatioMismatch(
+                    thumbW = rawBmp.width,
+                    thumbH = rawBmp.height,
+                    expectedW = data.expectedWidth,
+                    expectedH = data.expectedHeight
+                )
+                if (!hasBlackBars && !aspectMismatch) {
                     return rawBmp to false
                 }
                 if (data.isVideo) {
                     val trimmed = ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(rawBmp)
                     return trimmed to (trimmed !== rawBmp)
                 }
-                // OS MediaProvider returned a black-barred EXIF / padded square thumbnail:
+                // OS MediaProvider returned a black-barred EXIF / aspect-padded thumbnail:
                 // decode directly from the real image via ImageDecoder so the full un-barred
                 // image fills the grid tile cleanly, and cache it so future opens take < 1 ms!
                 val cleanDirect = decodeSemaphore.withPermit {
@@ -547,6 +561,28 @@ class LocalMediaThumbnailFetcher(
         private val decodeSemaphore = Semaphore(MAX_CONCURRENT_LOCAL_DECODES)
         // Separate semaphore for heavy MediaMetadataRetriever fallback so slow videos never starve fast thumbnails
         private val videoFallbackSemaphore = Semaphore(MAX_CONCURRENT_VIDEO_FALLBACK_DECODES)
+
+        /**
+         * Detects when Android's OS `MediaProvider.loadThumbnail()` returns an EXIF 4:3 or
+         * square-padded thumbnail whose aspect ratio disagrees materially with the real photo's
+         * dimensions (`> 11%` drift, orientation-invariant). That catches baked-in OEM/EXIF
+         * letterbox & pillarbox padding regardless of bar color or compression noise!
+         */
+        internal fun hasAspectRatioMismatch(
+            thumbW: Int,
+            thumbH: Int,
+            expectedW: Int,
+            expectedH: Int
+        ): Boolean {
+            if (thumbW <= 0 || thumbH <= 0 || expectedW <= 0 || expectedH <= 0) return false
+            val thumbLongOverShort = max(thumbW, thumbH).toFloat() / min(thumbW, thumbH).toFloat()
+            val expectedLongOverShort = max(expectedW, expectedH).toFloat() / min(expectedW, expectedH).toFloat()
+            val drift = max(
+                thumbLongOverShort / expectedLongOverShort,
+                expectedLongOverShort / thumbLongOverShort
+            )
+            return drift > 1.11f
+        }
 
         /**
          * Computes aspect-preserving target decode dimensions. In [fillCrop] mode (grid squares),

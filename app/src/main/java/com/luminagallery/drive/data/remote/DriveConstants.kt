@@ -117,7 +117,7 @@ object DriveConstants {
      * Single stable disk cache key per Drive file ID (independent of Wi-Fi/cellular switches
      * and expiring `thumbnailLink` URLs) so cached Drive covers load instantaneously offline.
      */
-    fun stableThumbDiskKey(fileId: String): String = "drive_thumb_v3_$fileId"
+    fun stableThumbDiskKey(fileId: String): String = "drive_thumb_v4_$fileId"
 
     fun thumbnailCacheKey(fileId: String, @Suppress("UNUSED_PARAMETER") isUnmeteredWifi: Boolean): String =
         stableThumbDiskKey(fileId)

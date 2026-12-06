@@ -315,6 +315,42 @@ class MediaLoadingReliabilityTest {
             if (y < 40 || y >= 160) transparent else skyBlue
         }
         assertNull("Transparent margins must not be treated as black bars", transparentPng)
+
+        // 7. Real 9:16 vertical phone video inside 16:9 Drive thumbnail (31.6% retained) with TV-range Y=16 black
+        val tvBlack = 0xFF101010.toInt() // RGB(16, 16, 16)
+        val verticalDriveVideo = ThumbnailLetterboxTrimmer.detectBlackBars(320, 180) { x, _ ->
+            if (x < 110 || x >= 210) tvBlack else skyBlue
+        }
+        assertTrue("Must trim real 9:16 vertical Drive video TV-black pillarbox bars", verticalDriveVideo != null)
+        assertTrue(verticalDriveVideo!!.left in 110..114)
+        assertTrue(verticalDriveVideo.right in 206..210)
+
+        // 8. Real 9:20 tall phone screenshot inside 16:9 thumbnail (25.3% retained) + 1px outer edge bleed
+        val tallScreenshot = ThumbnailLetterboxTrimmer.detectBlackBars(320, 180) { x, _ ->
+            when {
+                x == 0 || x == 319 -> 0xFF3A3A3A.toInt() // 1px scaler edge bleed
+                x < 120 || x >= 200 -> 0xFF121212.toInt()
+                else -> skyBlue
+            }
+        }
+        assertTrue("Must trim 9:20 vertical screenshot bars even with 1px outer bleed", tallScreenshot != null)
+        assertTrue(tallScreenshot!!.left in 120..124)
+        assertTrue(tallScreenshot.right in 196..200)
+    }
+
+    @Test
+    fun localThumbnailAspectMismatch_catchesOemPaddedOrExifLetterboxedThumbnails() {
+        // 16:9 photo whose OS loadThumbnail returned a 4:3 EXIF thumbnail -> mismatch!
+        assertTrue(LocalMediaThumbnailFetcher.hasAspectRatioMismatch(160, 120, 4000, 2250))
+        // 9:20 tall screenshot whose OS loadThumbnail returned a 1:1 square padded thumbnail -> mismatch!
+        assertTrue(LocalMediaThumbnailFetcher.hasAspectRatioMismatch(360, 360, 1080, 2400))
+        // 3:2 DSLR photo inside 4:3 EXIF thumbnail -> mismatch!
+        assertTrue(LocalMediaThumbnailFetcher.hasAspectRatioMismatch(160, 120, 6000, 4000))
+        // Clean matching 4:3 photo (both upright and rotated) -> no mismatch!
+        assertFalse(LocalMediaThumbnailFetcher.hasAspectRatioMismatch(360, 270, 4032, 3024))
+        assertFalse(LocalMediaThumbnailFetcher.hasAspectRatioMismatch(270, 360, 4032, 3024))
+        // Missing expected dimensions -> safely returns false
+        assertFalse(LocalMediaThumbnailFetcher.hasAspectRatioMismatch(360, 270, 0, 0))
     }
 
     @Test

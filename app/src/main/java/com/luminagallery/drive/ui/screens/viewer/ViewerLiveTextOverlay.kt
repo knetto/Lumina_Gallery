@@ -1313,26 +1313,24 @@ internal fun ViewerLiveTextOverlay(
             }
         }
 
-        // 3. Sleek Bottom Live-Preview & Action Dock (auto-retracts while dragging so bottom lines stay reachable!)
+        // 3. Compact Editor-Style Bottom Tool Tray (no bulky text popup blocking the photo!)
         AnimatedVisibility(
             visible = !isActivelyDragging && !showTextSheet,
-            enter = fadeIn(tween(140)) + slideInVertically(tween(170)) { it / 3 },
-            exit = fadeOut(tween(100)) + slideOutVertically(tween(120)) { it / 3 },
+            enter = fadeIn(tween(140)) + slideInVertically(tween(170)) { it / 2 },
+            exit = fadeOut(tween(100)) + slideOutVertically(tween(120)) { it / 2 },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = Color(0xEB12151D),
-                shadowElevation = 14.dp,
+                shape = RoundedCornerShape(28.dp),
+                color = Color(0xEC13161E),
+                shadowElevation = 12.dp,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 12.dp)
-                    .border(0.85.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(24.dp))
-                    .animateContentSize(tween(180))
-                    // Consume taps on the dock container so tapping padding never clears selection
+                    .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(28.dp))
+                    .animateContentSize(tween(160))
+                    // Consume taps on the tray background so tapping between icons never clears selection
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1341,187 +1339,29 @@ internal fun ViewerLiveTextOverlay(
             ) {
                 AnimatedContent(
                     targetState = selectionRange != null && selectedText.isNotBlank(),
-                    transitionSpec = { fadeIn(tween(130)) togetherWith fadeOut(tween(90)) },
-                    label = "liveTextDockState"
+                    transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(80)) },
+                    label = "liveTextToolTrayState"
                 ) { hasSelection ->
                     if (hasSelection) {
-                        Column(
+                        Row(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Header row: word/char count + Fine-select sheet + Clear button
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val sel = selectionRange
-                                val wordCount = if (sel != null) abs(sel.last - sel.first) + 1 else 0
-                                Text(
-                                    text = "Selected · $wordCount ${if (wordCount == 1) "word" else "words"} · ${selectedText.length} chars",
-                                    color = Color.White.copy(alpha = 0.68f),
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Fine-select",
-                                        color = lensBlueBright,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable { showTextSheet = true }
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .size(24.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White.copy(alpha = 0.10f))
-                                            .clickable { selectionRange = null },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "Clear selection",
-                                            tint = Color.White.copy(alpha = 0.85f),
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Crisp Live Preview of the EXACT text that will be copied!
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 92.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color.White.copy(alpha = 0.07f))
-                                    .border(0.6.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
-                                    .clickable { showTextSheet = true }
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(horizontal = 12.dp, vertical = 9.dp)
-                            ) {
-                                Text(
-                                    text = selectedText,
-                                    color = Color.White,
-                                    fontSize = 13.5.sp,
-                                    lineHeight = 19.sp,
-                                    fontWeight = FontWeight.Normal
-                                )
-                            }
-
-                            // Action Row: Copy (primary) · Select all / Copy all · Share · Smart entity action
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val copiedSel = justCopiedLabel == "sel"
-                                LiveTextDockPill(
-                                    icon = if (copiedSel) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                    label = if (copiedSel) "Copied" else "Copy",
-                                    primary = true,
-                                    onClick = { triggerCopy(selectedText, "sel") }
-                                )
-
-                                if (!allWordsSelected) {
-                                    LiveTextDockPill(
-                                        icon = Icons.Rounded.SelectAll,
-                                        label = "Select all",
-                                        onClick = {
-                                            if (liveText.words.isNotEmpty()) {
-                                                selectionRange = 0..liveText.words.lastIndex
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            }
-                                        }
-                                    )
-                                } else {
-                                    LiveTextDockPill(
-                                        icon = Icons.Rounded.Close,
-                                        label = "Deselect",
-                                        onClick = { selectionRange = null }
-                                    )
-                                }
-
-                                LiveTextDockPill(
-                                    icon = Icons.Rounded.Share,
-                                    label = "Share",
-                                    onClick = { onShareText(selectedText) }
-                                )
-
-                                when {
-                                    selectedUrl != null -> LiveTextDockPill(
-                                        icon = Icons.Rounded.OpenInBrowser,
-                                        label = "Open link",
-                                        onClick = { onOpenUrl(selectedUrl) }
-                                    )
-                                    selectedEmail != null && onOpenEmail != null -> LiveTextDockPill(
-                                        icon = Icons.Rounded.Email,
-                                        label = "Email",
-                                        onClick = { onOpenEmail(selectedEmail) }
-                                    )
-                                    selectedPhone != null && onDialPhone != null -> LiveTextDockPill(
-                                        icon = Icons.Rounded.Phone,
-                                        label = "Call",
-                                        onClick = { onDialPhone(selectedPhone) }
-                                    )
-                                    else -> LiveTextDockPill(
-                                        icon = Icons.Rounded.Search,
-                                        label = "Search",
-                                        onClick = { onSearchWeb(selectedText) }
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        // Clean idle bottom dock with instant 1-tap Copy all, Select all, and Text view
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(9.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = "Drag across text to select · Tap again for line or paragraph",
-                                color = Color.White.copy(alpha = 0.72f),
-                                fontSize = 11.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                            val copiedSel = justCopiedLabel == "sel"
+                            LiveTextTrayToolButton(
+                                icon = if (copiedSel) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                label = if (copiedSel) "Copied" else "Copy",
+                                primary = true,
+                                onClick = { triggerCopy(selectedText, "sel") }
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val copiedAll = justCopiedLabel == "all"
-                                LiveTextDockPill(
-                                    icon = if (copiedAll) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                    label = if (copiedAll) "Copied all" else "Copy all",
-                                    primary = true,
-                                    onClick = {
-                                        if (liveText.fullText.isNotBlank()) {
-                                            triggerCopy(liveText.fullText, "all")
-                                        }
-                                    }
-                                )
-                                LiveTextDockPill(
+
+                            if (!allWordsSelected) {
+                                LiveTextTrayToolButton(
                                     icon = Icons.Rounded.SelectAll,
-                                    label = "Select all",
+                                    label = "All",
                                     onClick = {
                                         if (liveText.words.isNotEmpty()) {
                                             selectionRange = 0..liveText.words.lastIndex
@@ -1529,12 +1369,83 @@ internal fun ViewerLiveTextOverlay(
                                         }
                                     }
                                 )
-                                LiveTextDockPill(
-                                    icon = Icons.AutoMirrored.Rounded.Subject,
-                                    label = "Text view",
-                                    onClick = { showTextSheet = true }
+                            } else {
+                                LiveTextTrayToolButton(
+                                    icon = Icons.Rounded.Close,
+                                    label = "Clear",
+                                    onClick = { selectionRange = null }
                                 )
                             }
+
+                            LiveTextTrayToolButton(
+                                icon = Icons.Rounded.Share,
+                                label = "Share",
+                                onClick = { onShareText(selectedText) }
+                            )
+
+                            when {
+                                selectedUrl != null -> LiveTextTrayToolButton(
+                                    icon = Icons.Rounded.OpenInBrowser,
+                                    label = "Open",
+                                    onClick = { onOpenUrl(selectedUrl) }
+                                )
+                                selectedEmail != null && onOpenEmail != null -> LiveTextTrayToolButton(
+                                    icon = Icons.Rounded.Email,
+                                    label = "Email",
+                                    onClick = { onOpenEmail(selectedEmail) }
+                                )
+                                selectedPhone != null && onDialPhone != null -> LiveTextTrayToolButton(
+                                    icon = Icons.Rounded.Phone,
+                                    label = "Call",
+                                    onClick = { onDialPhone(selectedPhone) }
+                                )
+                                else -> LiveTextTrayToolButton(
+                                    icon = Icons.Rounded.Search,
+                                    label = "Search",
+                                    onClick = { onSearchWeb(selectedText) }
+                                )
+                            }
+
+                            LiveTextTrayToolButton(
+                                icon = Icons.AutoMirrored.Rounded.Subject,
+                                label = "Text",
+                                onClick = { showTextSheet = true }
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val copiedAll = justCopiedLabel == "all"
+                            LiveTextTrayToolButton(
+                                icon = if (copiedAll) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                label = if (copiedAll) "Copied" else "Copy all",
+                                primary = true,
+                                onClick = {
+                                    if (liveText.fullText.isNotBlank()) {
+                                        triggerCopy(liveText.fullText, "all")
+                                    }
+                                }
+                            )
+                            LiveTextTrayToolButton(
+                                icon = Icons.Rounded.SelectAll,
+                                label = "Select all",
+                                onClick = {
+                                    if (liveText.words.isNotEmpty()) {
+                                        selectionRange = 0..liveText.words.lastIndex
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                            )
+                            LiveTextTrayToolButton(
+                                icon = Icons.AutoMirrored.Rounded.Subject,
+                                label = "Text view",
+                                onClick = { showTextSheet = true }
+                            )
                         }
                     }
                 }
@@ -1768,6 +1679,42 @@ private fun DrawScope.drawTeardropHandle(
         center = bulbCenter,
         style = Stroke(width = 1.4.dp.toPx())
     )
+}
+
+@Composable
+private fun LiveTextTrayToolButton(
+    icon: ImageVector,
+    label: String,
+    primary: Boolean = false,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = if (primary) Color(0xFF2B7CFF) else Color.Transparent,
+        modifier = Modifier
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = label,
+                color = if (primary) Color.White else Color.White.copy(alpha = 0.88f),
+                fontSize = 10.5.sp,
+                fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
 }
 
 @Composable
