@@ -15,6 +15,7 @@ import com.luminagallery.drive.domain.model.StoryDayBucket
 import com.luminagallery.drive.domain.model.StoryKind
 import com.luminagallery.drive.domain.model.StoryLook
 import com.luminagallery.drive.domain.model.StoryMagicEdit
+import com.luminagallery.drive.domain.model.StoryPersonInput
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -26,15 +27,16 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Pure-Kotlin Stories & Creative Curation Engine:
- * Transforms raw photos, dates, favorites, and GPS locations into:
- *  - Living Editorial Hero Stories (On This Day, Trips, Weekend Escapes, Day Spotlights, Favorites)
- *  - Visit-clustered Trip Stories (splitting repeat visits >3 days apart)
- *  - Ready-made Day & Trip Collages with diverse, non-burst photo picks & matched design templates
- *  - Curated Magic Edits pairing standout shots with tailored color grades & editorial frames
- *  - Seasonal, Monthly, Camera/RAW & Video chapters
+ * Pure-Kotlin Stories Curation Engine:
+ * Transforms raw photos, dates, favorites, GPS locations, and recognized People & Pets into:
+ *  - Clean Featured Memories (On This Day, Top Trips, Day Trips, People/Pets, Favorites)
+ *  - Visit-clustered Trips & Day Trips (splitting repeat visits >3 days apart + active day outings)
+ *  - People & Pets Spotlights (named/favorite people, pets, and shared "Together" moments)
+ *  - Clean, natural-color geometric Collages built from Trips, Day Trips, People, and Pets
  */
 object StoryCurator {
+
+    private const val NEUTRAL_ACCENT = 0xFF4E8BFFL
 
     private val MONTH_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM d", Locale.getDefault())
     private val SHORT_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
@@ -44,12 +46,20 @@ object StoryCurator {
     private val SCREENSHOT_HINTS = listOf("screenshot", "screen_shot", "screencap", "screenrecord")
     private val LOW_SIGNAL_HINTS = listOf("screenshot", "download", "sticker", "meme", "cache", "temp")
 
+    private val CLEAN_COLLAGE_LAYOUTS = listOf(
+        CollageLayoutMode.BENTO_EDITORIAL,
+        CollageLayoutMode.HERO_TOP,
+        CollageLayoutMode.AUTO_GRID,
+        CollageLayoutMode.SPOTLIGHT_SPLIT
+    )
+
     fun curateFeed(
         allMedia: List<MediaItem>,
         locations: List<LocationPhotoGroup>,
         favoriteStoryIds: Set<String>,
         favoriteItemIds: Set<String> = emptySet(),
         dayLocations: Map<String, String> = emptyMap(),
+        people: List<StoryPersonInput> = emptyList(),
         today: LocalDate = LocalDate.now(),
         zone: ZoneId = ZoneId.systemDefault()
     ): StoriesFeedData {
@@ -58,22 +68,20 @@ object StoryCurator {
         val allPhotos = allMedia.filter { !it.isVideo && it.createdTimeEpochMs > 0L }
         val nonScreenshotPhotos = allPhotos.filterNot { isLikelyScreenshot(it) }
         val curatedPhotos = nonScreenshotPhotos.ifEmpty { allPhotos }
+        val curatedById = curatedPhotos.associateBy { it.id }
 
         // Map each itemId -> resolved city name from location groups for smart titling
         val cityByItemId = HashMap<String, String>(locations.sumOf { it.items.size }.coerceAtLeast(16))
-        val countryByItemId = HashMap<String, String>()
         for (loc in locations) {
             val cleanCity = loc.displayName.trim()
             if (cleanCity.isNotBlank() && !cleanCity.contains("°")) {
                 for (item in loc.items) {
                     cityByItemId[item.id] = cleanCity
-                    if (loc.country.isNotBlank()) countryByItemId[item.id] = loc.country.trim()
                 }
             }
         }
 
         val stories = mutableListOf<GalleryStory>()
-        val premadeCollages = mutableListOf<PremadeCollage>()
         val magicEdits = mutableListOf<StoryMagicEdit>()
 
         // Group curated photos by LocalDate (descending)
@@ -94,178 +102,7 @@ object StoryCurator {
         }
 
         // =========================================================================
-        // 1. FEATURED HERO STORIES
-        // =========================================================================
-
-        // 1A. "On This Day" Flashbacks (±3 days in prior years)
-        val onThisDayByYear = byDate.entries
-            .filter { (date, _) ->
-                val yearsAgo = today.year - date.year
-                if (yearsAgo < 1) return@filter false
-                val anniversary = runCatching { date.withYear(today.year) }.getOrNull() ?: return@filter false
-                abs(ChronoUnit.DAYS.between(today, anniversary)) <= 3L
-            }
-            .groupBy { it.key.year }
-            .entries
-            .sortedByDescending { it.key }
-
-        onThisDayByYear.take(2).forEach { (year, dayEntries) ->
-            val items = dayEntries.flatMap { it.value }.sortedByDescending { it.createdTimeEpochMs }.take(36)
-            if (items.size >= 2) {
-                val yearsAgo = today.year - year
-                val city = resolveCityForItems(items)
-                val anchorDate = dayEntries.first().key
-                val cover = pickHeroCover(items, favoriteItemIds)
-                val storyId = "onthisday_${year}_${anchorDate.monthValue}_${anchorDate.dayOfMonth}"
-                val title = if (city != null) {
-                    "$city · ${if (yearsAgo == 1) "1 year ago" else "$yearsAgo years ago"}"
-                } else {
-                    if (yearsAgo == 1) "One year ago today" else "$yearsAgo years ago"
-                }
-                stories += GalleryStory(
-                    id = storyId,
-                    title = title,
-                    subtitle = "${MONTH_DAY_FMT.format(anchorDate)}, $year",
-                    dateRangeLabel = "${MONTH_DAY_FMT.format(anchorDate)}, $year",
-                    daySpanLabel = "${items.size} memories",
-                    category = StoryCategory.FEATURED,
-                    coverItem = cover,
-                    items = items,
-                    isNew = true,
-                    isFavorited = storyId in favoriteStoryIds,
-                    kind = StoryKind.ON_THIS_DAY,
-                    defaultLook = StoryLook.GOLDEN,
-                    locationLabel = city,
-                    badgeLabel = "ON THIS DAY",
-                    accentColorArgb = 0xFFFFA94DL,
-                    previewItems = selectDiversePhotos(items, 4, favoriteItemIds)
-                )
-            }
-        }
-
-        // 1B. Multi-day / Weekend / Active Day Hero Clusters
-        val activeDates = byDate.entries.filter { it.value.size >= 4 }
-            .ifEmpty { byDate.entries.filter { it.value.size >= 2 } }
-            .ifEmpty { byDate.entries.take(1) }
-
-        val clusters = mutableListOf<List<Pair<LocalDate, List<MediaItem>>>>()
-        for ((date, dayItems) in activeDates) {
-            val current = clusters.lastOrNull()
-            if (current != null && ChronoUnit.DAYS.between(date, current.last().first) <= 2L) {
-                clusters[clusters.lastIndex] = current + (date to dayItems)
-            } else {
-                clusters.add(listOf(date to dayItems))
-            }
-        }
-
-        clusters.take(4).forEachIndexed { idx, cluster ->
-            val clusterItems = cluster.flatMap { it.second }.sortedByDescending { it.createdTimeEpochMs }.take(45)
-            val newestDate = cluster.first().first
-            val oldestDate = cluster.last().first
-            val daySpan = (ChronoUnit.DAYS.between(oldestDate, newestDate) + 1).toInt().coerceAtLeast(1)
-            val city = resolveCityForItems(clusterItems)
-            val isWeekend = cluster.any { (d, _) -> d.dayOfWeek == DayOfWeek.SATURDAY || d.dayOfWeek == DayOfWeek.SUNDAY }
-            val cover = pickHeroCover(clusterItems, favoriteItemIds)
-            val storyId = "journal_$newestDate"
-            val dominantHour = dominantPhotoHour(clusterItems, zone)
-
-            val (title, badge, kind, look, accent) = when {
-                city != null && daySpan >= 2 -> StoryMeta(
-                    title = if (isWeekend && daySpan <= 3) "$city Weekend" else "Days in $city",
-                    badge = "TRIP STORY",
-                    kind = StoryKind.TRIP_RECAP,
-                    look = StoryLook.VIVID,
-                    accent = 0xFF38BDF8L
-                )
-                city != null -> StoryMeta(
-                    title = "A Day in $city",
-                    badge = "DAY RECAP",
-                    kind = StoryKind.DAY_SPOTLIGHT,
-                    look = if (dominantHour in 16..20) StoryLook.GOLDEN else StoryLook.NATURAL,
-                    accent = 0xFF5CE1E6L
-                )
-                isWeekend && daySpan in 2..3 -> StoryMeta(
-                    title = "Weekend Highlights",
-                    badge = "WEEKEND",
-                    kind = StoryKind.WEEKEND_ESCAPE,
-                    look = StoryLook.GOLDEN,
-                    accent = 0xFFFF8F6BL
-                )
-                dominantHour in 17..20 -> StoryMeta(
-                    title = "Golden ${dayOfWeekName(newestDate)}",
-                    badge = "GOLDEN HOUR",
-                    kind = StoryKind.DAY_SPOTLIGHT,
-                    look = StoryLook.GOLDEN,
-                    accent = 0xFFFFA94DL
-                )
-                dominantHour >= 21 || dominantHour <= 4 -> StoryMeta(
-                    title = "After Dark · ${SHORT_DATE_FMT.format(newestDate)}",
-                    badge = "NIGHT OUT",
-                    kind = StoryKind.DAY_SPOTLIGHT,
-                    look = StoryLook.CINEMA,
-                    accent = 0xFF818CF8L
-                )
-                else -> StoryMeta(
-                    title = "${seasonName(newestDate.month)} Moments · ${SHORT_DATE_FMT.format(newestDate)}",
-                    badge = "HIGHLIGHT",
-                    kind = StoryKind.DAY_SPOTLIGHT,
-                    look = StoryLook.NATURAL,
-                    accent = 0xFF4E8BFFL
-                )
-            }
-
-            val dateRange = if (daySpan > 1) {
-                "${SHORT_DATE_FMT.format(oldestDate)} – ${SHORT_DATE_FMT.format(newestDate)}, ${newestDate.year}"
-            } else {
-                "${MONTH_DAY_FMT.format(newestDate)}, ${newestDate.year}"
-            }
-
-            stories += GalleryStory(
-                id = storyId,
-                title = title,
-                subtitle = if (city != null) "$dateRange · ${clusterItems.size} photos" else dateRange,
-                dateRangeLabel = dateRange,
-                daySpanLabel = if (daySpan > 1) "$daySpan days" else "${clusterItems.size} moments",
-                category = StoryCategory.FEATURED,
-                coverItem = cover,
-                items = clusterItems,
-                isNew = idx == 0,
-                isFavorited = storyId in favoriteStoryIds,
-                kind = kind,
-                defaultLook = look,
-                locationLabel = city,
-                badgeLabel = badge,
-                accentColorArgb = accent,
-                previewItems = selectDiversePhotos(clusterItems, 4, favoriteItemIds)
-            )
-        }
-
-        // 1C. Favorites Showcase Featured Story (if user has 3+ favorite photos)
-        val favoritePhotos = curatedPhotos.filter { it.id in favoriteItemIds }
-        if (favoritePhotos.size >= 3) {
-            val favItems = favoritePhotos.take(40)
-            val favId = "featured_favorites_best"
-            stories += GalleryStory(
-                id = favId,
-                title = "Your Best Shots",
-                subtitle = "${favoritePhotos.size} handpicked favorites",
-                dateRangeLabel = favItems.first().monthYearLabel,
-                daySpanLabel = "${favItems.size} favorites",
-                category = StoryCategory.FEATURED,
-                coverItem = favItems.first(),
-                items = favItems,
-                isNew = false,
-                isFavorited = favId in favoriteStoryIds,
-                kind = StoryKind.FAVORITES,
-                defaultLook = StoryLook.VIVID,
-                badgeLabel = "FAVORITES",
-                accentColorArgb = 0xFFFF5C77L,
-                previewItems = selectDiversePhotos(favItems, 4, favoriteItemIds)
-            )
-        }
-
-        // =========================================================================
-        // 2. VISIT-CLUSTERED TRIPS (splitting repeat visits > 3 days apart!)
+        // 1. VISIT-CLUSTERED TRIPS (splitting repeat visits > 3 days apart)
         // =========================================================================
         val tripVisits = mutableListOf<TripVisit>()
         for (loc in locations) {
@@ -298,8 +135,16 @@ object StoryCurator {
         }
 
         val sortedTrips = tripVisits.sortedByDescending { it.newestDate }.take(14)
-        sortedTrips.forEachIndexed { idx, visit ->
+        val tripCoveredDates = HashSet<LocalDate>()
+        val tripStories = mutableListOf<GalleryStory>()
+
+        sortedTrips.forEach { visit ->
             val daySpan = (ChronoUnit.DAYS.between(visit.oldestDate, visit.newestDate) + 1).toInt().coerceAtLeast(1)
+            var d = visit.oldestDate
+            while (!d.isAfter(visit.newestDate)) {
+                tripCoveredDates.add(d)
+                d = d.plusDays(1)
+            }
             val dateRange = if (daySpan > 1) {
                 "${SHORT_DATE_FMT.format(visit.oldestDate)} – ${SHORT_DATE_FMT.format(visit.newestDate)}, ${visit.newestDate.year}"
             } else {
@@ -307,119 +152,42 @@ object StoryCurator {
             }
             val storyId = "trip_${visit.location.locationKey}_${visit.newestDate}"
             val cover = pickHeroCover(visit.items, favoriteItemIds)
-            val tripAccent = TRIP_ACCENTS[idx % TRIP_ACCENTS.size]
-            stories += GalleryStory(
+            val isDayTrip = daySpan == 1
+            val tripStory = GalleryStory(
                 id = storyId,
                 title = visit.location.displayName,
-                subtitle = visit.location.country.ifBlank { visit.location.subtitle },
+                subtitle = if (visit.location.country.isNotBlank()) {
+                    "${visit.location.country} · $dateRange"
+                } else {
+                    dateRange
+                },
                 dateRangeLabel = dateRange,
-                daySpanLabel = if (daySpan > 1) "$daySpan days · ${visit.items.size}" else "${visit.items.size} shots",
+                daySpanLabel = if (isDayTrip) {
+                    "Day trip · ${visit.items.size} photos"
+                } else {
+                    "$daySpan days · ${visit.items.size} photos"
+                },
                 category = StoryCategory.TRIP,
                 coverItem = cover,
                 items = visit.items,
-                isNew = idx < 2,
+                isNew = false,
                 isFavorited = storyId in favoriteStoryIds,
-                kind = StoryKind.TRIP_RECAP,
-                defaultLook = if (idx % 2 == 0) StoryLook.VIVID else StoryLook.GOLDEN,
+                kind = if (isDayTrip) StoryKind.DAY_TRIP else StoryKind.TRIP_RECAP,
+                defaultLook = StoryLook.NATURAL,
                 locationLabel = visit.location.displayName,
-                badgeLabel = visit.location.country.uppercase(Locale.US).takeIf { it.isNotBlank() },
-                accentColorArgb = tripAccent,
+                badgeLabel = if (isDayTrip) "Day trip" else "Trip",
+                accentColorArgb = NEUTRAL_ACCENT,
                 previewItems = selectDiversePhotos(visit.items, 4, favoriteItemIds)
             )
+            tripStories += tripStory
         }
 
         // =========================================================================
-        // 3. PREMADE COLLAGES (Days, Trips, Favorites & Monthly Mosaics!)
+        // 2. DAY TRIPS & RECENT DAY HIGHLIGHTS (for days not already covered by GPS trips)
         // =========================================================================
-        val collageTemplates = listOf(
-            CollageRecipe(
-                layout = CollageLayoutMode.BENTO_EDITORIAL,
-                aspect = CollageAspectRatio.PORTRAIT_4_5,
-                backdrop = CollageBackdropPreset.OBSIDIAN,
-                look = StoryLook.NATURAL,
-                font = CollageCaptionFont.EDITORIAL_SERIF,
-                targetPhotos = 4,
-                accent = 0xFF4E8BFFL
-            ),
-            CollageRecipe(
-                layout = CollageLayoutMode.POLAROID_STACK,
-                aspect = CollageAspectRatio.SQUARE,
-                backdrop = CollageBackdropPreset.WARM_PAPER,
-                look = StoryLook.FILM_35MM,
-                font = CollageCaptionFont.EDITORIAL_SERIF,
-                targetPhotos = 3,
-                accent = 0xFFE8A87CL
-            ),
-            CollageRecipe(
-                layout = CollageLayoutMode.FILM_STRIP,
-                aspect = CollageAspectRatio.CLASSIC_3_4,
-                backdrop = CollageBackdropPreset.CHARCOAL,
-                look = StoryLook.GOLDEN,
-                font = CollageCaptionFont.FILM_MONO,
-                targetPhotos = 3,
-                accent = 0xFFFFA94DL
-            ),
-            CollageRecipe(
-                layout = CollageLayoutMode.POSTCARD_HERO,
-                aspect = CollageAspectRatio.PORTRAIT_4_5,
-                backdrop = CollageBackdropPreset.CRISP_WHITE,
-                look = StoryLook.VIVID,
-                font = CollageCaptionFont.EDITORIAL_SERIF,
-                targetPhotos = 4,
-                accent = 0xFF38BDF8L
-            ),
-            CollageRecipe(
-                layout = CollageLayoutMode.SPOTLIGHT_SPLIT,
-                aspect = CollageAspectRatio.PORTRAIT_4_5,
-                backdrop = CollageBackdropPreset.AURORA,
-                look = StoryLook.CINEMA,
-                font = CollageCaptionFont.MODERN_SANS,
-                targetPhotos = 5,
-                accent = 0xFFA78BFAL
-            ),
-            CollageRecipe(
-                layout = CollageLayoutMode.HERO_TOP,
-                aspect = CollageAspectRatio.CLASSIC_3_4,
-                backdrop = CollageBackdropPreset.SUNSET,
-                look = StoryLook.GOLDEN,
-                font = CollageCaptionFont.EDITORIAL_SERIF,
-                targetPhotos = 4,
-                accent = 0xFFFF7A6BL
-            )
-        )
-
-        var recipeIdx = 0
-
-        // 3A. Premade Trip Postcard Collages (top 4 trips)
-        sortedTrips.take(4).forEach { visit ->
-            val tripPhotos = visit.items.filterNot { it.isVideo }
-            if (tripPhotos.size >= 2) {
-                val recipe = collageTemplates[recipeIdx % collageTemplates.size]
-                recipeIdx++
-                val picked = selectDiversePhotos(tripPhotos, recipe.targetPhotos.coerceAtMost(tripPhotos.size), favoriteItemIds)
-                if (picked.size >= 2) {
-                    val dateStamp = "${visit.location.displayName.uppercase(Locale.US)} · ${SHORT_DATE_FMT.format(visit.newestDate).uppercase(Locale.US)}"
-                    premadeCollages += PremadeCollage(
-                        id = "collage_trip_${visit.location.locationKey}_${visit.newestDate}",
-                        title = "${visit.location.displayName} Postcard",
-                        subtitle = "${picked.size} frames · ${SHORT_DATE_FMT.format(visit.newestDate)}",
-                        stampLabel = dateStamp,
-                        kind = PremadeCollageKind.TRIP_POSTCARD,
-                        items = picked,
-                        layoutName = recipe.layout.name,
-                        aspectRatio = recipe.aspect,
-                        backdrop = recipe.backdrop,
-                        look = recipe.look,
-                        showCaptionStamp = true,
-                        captionFont = recipe.font,
-                        accentColorArgb = recipe.accent
-                    )
-                }
-            }
-        }
-
-        // 3B. Premade Day Collages (top 6 recent photo days with ≥2 photos)
         val dayBuckets = mutableListOf<StoryDayBucket>()
+        val dayTripStories = mutableListOf<GalleryStory>()
+
         byDate.entries.forEach { (date, dayItems) ->
             if (dayItems.size >= 2) {
                 val city = resolveCityForItems(dayItems)
@@ -433,224 +201,555 @@ object StoryCurator {
                         items = dayItems.take(30)
                     )
                 }
-                if (premadeCollages.count { it.kind == PremadeCollageKind.DAY_RECAP } < 6) {
-                    val recipe = collageTemplates[recipeIdx % collageTemplates.size]
-                    recipeIdx++
-                    val picked = selectDiversePhotos(dayItems, recipe.targetPhotos.coerceAtMost(dayItems.size), favoriteItemIds)
-                    if (picked.size >= 2) {
-                        val stamp = buildString {
-                            append(SHORT_DATE_FMT.format(date).uppercase(Locale.US))
-                            if (!city.isNullOrBlank()) {
-                                append(" · ")
-                                append(city.uppercase(Locale.US))
-                            }
-                        }
-                        premadeCollages += PremadeCollage(
-                            id = "collage_day_$date",
-                            title = city?.let { "$it · ${SHORT_DATE_FMT.format(date)}" } ?: dayLabel,
-                            subtitle = "${picked.size} moments from your day",
-                            stampLabel = stamp,
-                            kind = PremadeCollageKind.DAY_RECAP,
-                            items = picked,
-                            layoutName = recipe.layout.name,
-                            aspectRatio = recipe.aspect,
-                            backdrop = recipe.backdrop,
-                            look = recipe.look,
-                            showCaptionStamp = true,
-                            captionFont = recipe.font,
-                            accentColorArgb = recipe.accent
-                        )
+                if (date !in tripCoveredDates && dayTripStories.size < 10 &&
+                    (dayItems.size >= 4 || (tripStories.isEmpty() && dayItems.size >= 2))
+                ) {
+                    val storyId = "daytrip_$date"
+                    val cover = pickHeroCover(dayItems, favoriteItemIds)
+                    val dateLabel = "${MONTH_DAY_FMT.format(date)}, ${date.year}"
+                    val title = if (!city.isNullOrBlank()) {
+                        "Day in $city"
+                    } else {
+                        dayLabel
                     }
+                    dayTripStories += GalleryStory(
+                        id = storyId,
+                        title = title,
+                        subtitle = "$dateLabel · ${dayItems.size} photos",
+                        dateRangeLabel = dateLabel,
+                        daySpanLabel = "${dayItems.size} photos",
+                        category = StoryCategory.DAY_TRIP,
+                        coverItem = cover,
+                        items = dayItems.sortedByDescending { it.createdTimeEpochMs }.take(40),
+                        isNew = false,
+                        isFavorited = storyId in favoriteStoryIds,
+                        kind = if (!city.isNullOrBlank()) StoryKind.DAY_TRIP else StoryKind.DAY_SPOTLIGHT,
+                        defaultLook = StoryLook.NATURAL,
+                        locationLabel = city,
+                        badgeLabel = "Day trip",
+                        accentColorArgb = NEUTRAL_ACCENT,
+                        previewItems = selectDiversePhotos(dayItems, 4, favoriteItemIds)
+                    )
                 }
             }
         }
 
-        // 3C. Favorites Collage if user has 3+ favorite photos
+        // =========================================================================
+        // 3. PEOPLE & PETS SPOTLIGHTS (plus "Together" Duo Memories)
+        // =========================================================================
+        val resolvedPeople = people.mapNotNull { person ->
+            val items = person.photoIds.mapNotNull { curatedById[it] }
+                .sortedByDescending { it.createdTimeEpochMs }
+            if (items.size < 2) return@mapNotNull null
+            ResolvedPersonPool(person = person, items = items)
+        }
+
+        val humanPools = resolvedPeople
+            .filter { !it.person.isPet }
+            .sortedWith(
+                compareByDescending<ResolvedPersonPool> { it.person.isFavorite }
+                    .thenByDescending { it.person.name.isNotBlank() }
+                    .thenByDescending { it.items.size }
+            )
+        val hasNamedHumans = humanPools.any { it.person.name.isNotBlank() }
+        val selectedHumans = if (hasNamedHumans) {
+            val named = humanPools.filter { it.person.name.isNotBlank() }.take(10)
+            if (named.size >= 4) {
+                named
+            } else {
+                named + humanPools.filter { it.person.name.isBlank() && it.items.size >= 4 }.take(4 - named.size)
+            }
+        } else {
+            humanPools.filter { it.items.size >= 3 }.ifEmpty { humanPools }.take(8)
+        }
+
+        val personStories = mutableListOf<GalleryStory>()
+        selectedHumans.forEach { pool ->
+            val p = pool.person
+            val storyId = "person_${p.personId}"
+            val cover = p.coverPhotoId?.let { curatedById[it] } ?: pickHeroCover(pool.items, favoriteItemIds)
+            val displayTitle = p.name.trim().ifBlank { "Spotlight" }
+            val newestDate = Instant.ofEpochMilli(pool.items.first().createdTimeEpochMs).atZone(zone).toLocalDate()
+            val oldestDate = Instant.ofEpochMilli(pool.items.last().createdTimeEpochMs).atZone(zone).toLocalDate()
+            val spanLabel = if (oldestDate.year != newestDate.year) {
+                "${oldestDate.year} – ${newestDate.year}"
+            } else {
+                "${newestDate.year}"
+            }
+            val storyItems = selectDiversePhotos(pool.items, 40, favoriteItemIds)
+            personStories += GalleryStory(
+                id = storyId,
+                title = displayTitle,
+                subtitle = "${pool.items.size} photos · $spanLabel",
+                dateRangeLabel = spanLabel,
+                daySpanLabel = "${pool.items.size} photos",
+                category = StoryCategory.PERSON,
+                coverItem = cover,
+                items = storyItems,
+                isNew = false,
+                isFavorited = storyId in favoriteStoryIds,
+                kind = StoryKind.PERSON_SPOTLIGHT,
+                defaultLook = StoryLook.NATURAL,
+                badgeLabel = "Person",
+                accentColorArgb = NEUTRAL_ACCENT,
+                previewItems = selectDiversePhotos(pool.items, 4, favoriteItemIds),
+                personId = p.personId,
+                avatarCropPath = p.avatarCropPath
+            )
+        }
+
+        // Pet Spotlights
+        val petPools = resolvedPeople
+            .filter { it.person.isPet }
+            .sortedWith(
+                compareByDescending<ResolvedPersonPool> { it.person.isFavorite }
+                    .thenByDescending { it.person.name.isNotBlank() }
+                    .thenByDescending { it.items.size }
+            )
+            .take(8)
+
+        val petStories = mutableListOf<GalleryStory>()
+        petPools.forEach { pool ->
+            val p = pool.person
+            val storyId = "pet_${p.personId}"
+            val cover = p.coverPhotoId?.let { curatedById[it] } ?: pickHeroCover(pool.items, favoriteItemIds)
+            val species = p.speciesLabel?.takeIf { it.isNotBlank() }
+            val displayTitle = p.name.trim().ifBlank { species ?: "Pet" }
+            val subtitle = if (p.name.isNotBlank() && species != null && !p.name.equals(species, ignoreCase = true)) {
+                "$species · ${pool.items.size} photos"
+            } else {
+                "${pool.items.size} photos"
+            }
+            val storyItems = selectDiversePhotos(pool.items, 40, favoriteItemIds)
+            petStories += GalleryStory(
+                id = storyId,
+                title = displayTitle,
+                subtitle = subtitle,
+                dateRangeLabel = species ?: "Pet",
+                daySpanLabel = "${pool.items.size} photos",
+                category = StoryCategory.PET,
+                coverItem = cover,
+                items = storyItems,
+                isNew = false,
+                isFavorited = storyId in favoriteStoryIds,
+                kind = StoryKind.PET_SPOTLIGHT,
+                defaultLook = StoryLook.NATURAL,
+                badgeLabel = species ?: "Pet",
+                accentColorArgb = NEUTRAL_ACCENT,
+                previewItems = selectDiversePhotos(pool.items, 4, favoriteItemIds),
+                personId = p.personId,
+                avatarCropPath = p.avatarCropPath
+            )
+        }
+
+        // "Together" Duo Stories (named people / named pets who appear together in >= 3 photos)
+        val namedPools = (selectedHumans + petPools).filter { it.person.name.isNotBlank() }.take(8)
+        val duoCandidates = mutableListOf<Pair<Pair<ResolvedPersonPool, ResolvedPersonPool>, List<MediaItem>>>()
+        for (i in 0 until namedPools.size) {
+            val a = namedPools[i]
+            val aIds = a.items.mapTo(HashSet()) { it.id }
+            for (j in i + 1 until namedPools.size) {
+                val b = namedPools[j]
+                val shared = b.items.filter { it.id in aIds }
+                if (shared.size >= 3) {
+                    duoCandidates += (a to b) to shared
+                }
+            }
+        }
+        duoCandidates
+            .sortedByDescending { it.second.size }
+            .take(3)
+            .forEach { (pair, sharedItems) ->
+                val (a, b) = pair
+                val idPair = listOf(a.person.personId, b.person.personId).sorted().joinToString("_")
+                val storyId = "together_$idPair"
+                val cover = pickHeroCover(sharedItems, favoriteItemIds)
+                personStories += GalleryStory(
+                    id = storyId,
+                    title = "${a.person.name.trim()} & ${b.person.name.trim()}",
+                    subtitle = "${sharedItems.size} photos together",
+                    dateRangeLabel = "Together",
+                    daySpanLabel = "${sharedItems.size} photos",
+                    category = StoryCategory.PERSON,
+                    coverItem = cover,
+                    items = selectDiversePhotos(sharedItems, 36, favoriteItemIds),
+                    isNew = false,
+                    isFavorited = storyId in favoriteStoryIds,
+                    kind = StoryKind.TOGETHER,
+                    defaultLook = StoryLook.NATURAL,
+                    badgeLabel = "Together",
+                    accentColorArgb = NEUTRAL_ACCENT,
+                    previewItems = selectDiversePhotos(sharedItems, 4, favoriteItemIds)
+                )
+            }
+
+        // =========================================================================
+        // 4. FEATURED HERO STORIES (clean, concise top highlights)
+        // =========================================================================
+        val featuredStories = mutableListOf<GalleryStory>()
+
+        // 4A. "On This Day" Flashbacks (±3 days in prior years)
+        val onThisDayByYear = byDate.entries
+            .filter { (date, _) ->
+                val yearsAgo = today.year - date.year
+                if (yearsAgo < 1) return@filter false
+                val anniversary = runCatching { date.withYear(today.year) }.getOrNull() ?: return@filter false
+                abs(ChronoUnit.DAYS.between(today, anniversary)) <= 3L
+            }
+            .groupBy { it.key.year }
+            .entries
+            .sortedByDescending { it.key }
+
+        onThisDayByYear.take(2).forEach { (year, dayEntries) ->
+            val items = dayEntries.flatMap { it.value }.sortedByDescending { it.createdTimeEpochMs }.take(36)
+            if (items.size >= 2) {
+                val yearsAgo = today.year - year
+                val city = resolveCityForItems(items)
+                val anchorDate = dayEntries.first().key
+                val cover = pickHeroCover(items, favoriteItemIds)
+                val storyId = "onthisday_${year}_${anchorDate.monthValue}_${anchorDate.dayOfMonth}"
+                val title = if (city != null) {
+                    "$city · ${if (yearsAgo == 1) "1 year ago" else "$yearsAgo years ago"}"
+                } else {
+                    if (yearsAgo == 1) "1 year ago" else "$yearsAgo years ago"
+                }
+                featuredStories += GalleryStory(
+                    id = storyId,
+                    title = title,
+                    subtitle = "${MONTH_DAY_FMT.format(anchorDate)}, $year",
+                    dateRangeLabel = "${MONTH_DAY_FMT.format(anchorDate)}, $year",
+                    daySpanLabel = "${items.size} photos",
+                    category = StoryCategory.FEATURED,
+                    coverItem = cover,
+                    items = items,
+                    isNew = false,
+                    isFavorited = storyId in favoriteStoryIds,
+                    kind = StoryKind.ON_THIS_DAY,
+                    defaultLook = StoryLook.NATURAL,
+                    locationLabel = city,
+                    badgeLabel = "On this day",
+                    accentColorArgb = NEUTRAL_ACCENT,
+                    previewItems = selectDiversePhotos(items, 4, favoriteItemIds)
+                )
+            }
+        }
+
+        // 4B. Recent Multi-day / Weekend / Active Day Hero Clusters
+        val activeDates = byDate.entries.filter { it.value.size >= 4 }
+            .ifEmpty { byDate.entries.filter { it.value.size >= 2 } }
+            .ifEmpty { byDate.entries.take(1) }
+
+        val clusters = mutableListOf<List<Pair<LocalDate, List<MediaItem>>>>()
+        for ((date, dayItems) in activeDates) {
+            val current = clusters.lastOrNull()
+            if (current != null && ChronoUnit.DAYS.between(date, current.last().first) <= 2L) {
+                clusters[clusters.lastIndex] = current + (date to dayItems)
+            } else {
+                clusters.add(listOf(date to dayItems))
+            }
+        }
+
+        clusters.take(3).forEach { cluster ->
+            val clusterItems = cluster.flatMap { it.second }.sortedByDescending { it.createdTimeEpochMs }.take(45)
+            val newestDate = cluster.first().first
+            val oldestDate = cluster.last().first
+            val daySpan = (ChronoUnit.DAYS.between(oldestDate, newestDate) + 1).toInt().coerceAtLeast(1)
+            val city = resolveCityForItems(clusterItems)
+            val isWeekend = cluster.any { (d, _) -> d.dayOfWeek == DayOfWeek.SATURDAY || d.dayOfWeek == DayOfWeek.SUNDAY }
+            val cover = pickHeroCover(clusterItems, favoriteItemIds)
+            val storyId = "journal_$newestDate"
+
+            val dateRange = if (daySpan > 1) {
+                "${SHORT_DATE_FMT.format(oldestDate)} – ${SHORT_DATE_FMT.format(newestDate)}, ${newestDate.year}"
+            } else {
+                "${MONTH_DAY_FMT.format(newestDate)}, ${newestDate.year}"
+            }
+
+            val (title, badge, kind) = when {
+                city != null && daySpan >= 2 -> Triple(
+                    if (isWeekend && daySpan <= 3) "$city Weekend" else city,
+                    "Trip",
+                    StoryKind.TRIP_RECAP
+                )
+                city != null -> Triple(
+                    "Day in $city",
+                    "Day trip",
+                    StoryKind.DAY_TRIP
+                )
+                isWeekend && daySpan in 2..3 -> Triple(
+                    "Weekend",
+                    "Weekend",
+                    StoryKind.WEEKEND_ESCAPE
+                )
+                else -> Triple(
+                    WEEKDAY_SHORT_FMT.format(newestDate),
+                    "Day",
+                    StoryKind.DAY_SPOTLIGHT
+                )
+            }
+
+            featuredStories += GalleryStory(
+                id = storyId,
+                title = title,
+                subtitle = "$dateRange · ${clusterItems.size} photos",
+                dateRangeLabel = dateRange,
+                daySpanLabel = if (daySpan > 1) "$daySpan days" else "${clusterItems.size} photos",
+                category = StoryCategory.FEATURED,
+                coverItem = cover,
+                items = clusterItems,
+                isNew = false,
+                isFavorited = storyId in favoriteStoryIds,
+                kind = kind,
+                defaultLook = StoryLook.NATURAL,
+                locationLabel = city,
+                badgeLabel = badge,
+                accentColorArgb = NEUTRAL_ACCENT,
+                previewItems = selectDiversePhotos(clusterItems, 4, favoriteItemIds)
+            )
+        }
+
+        // 4C. Top Named Person or Pet Highlight in Hero Carousel (when present)
+        val topSpotlight = (personStories.firstOrNull { it.kind == StoryKind.TOGETHER }
+            ?: personStories.firstOrNull { it.title != "Spotlight" }
+            ?: petStories.firstOrNull())
+        if (topSpotlight != null && featuredStories.size < 5) {
+            featuredStories += topSpotlight.copy(
+                id = "featured_${topSpotlight.id}",
+                category = StoryCategory.FEATURED,
+                isFavorited = "featured_${topSpotlight.id}" in favoriteStoryIds || topSpotlight.isFavorited
+            )
+        }
+
+        // 4D. Favorites Showcase Featured Story (if user has 3+ favorite photos)
+        val favoritePhotos = curatedPhotos.filter { it.id in favoriteItemIds }
+        if (favoritePhotos.size >= 3) {
+            val favItems = favoritePhotos.take(40)
+            val favId = "featured_favorites_best"
+            featuredStories += GalleryStory(
+                id = favId,
+                title = "Favorites",
+                subtitle = "${favoritePhotos.size} favorite photos",
+                dateRangeLabel = favItems.first().monthYearLabel,
+                daySpanLabel = "${favItems.size} photos",
+                category = StoryCategory.FEATURED,
+                coverItem = favItems.first(),
+                items = favItems,
+                isNew = false,
+                isFavorited = favId in favoriteStoryIds,
+                kind = StoryKind.FAVORITES,
+                defaultLook = StoryLook.NATURAL,
+                badgeLabel = "Favorites",
+                accentColorArgb = NEUTRAL_ACCENT,
+                previewItems = selectDiversePhotos(favItems, 4, favoriteItemIds)
+            )
+        }
+
+        // Assemble stories list
+        stories += featuredStories
+        stories += tripStories
+        stories += dayTripStories
+        stories += personStories
+        stories += petStories
+
+        // =========================================================================
+        // 5. CLEAN PREMADE COLLAGES (Trips, People, Pets, Day Trips & Favorites)
+        // =========================================================================
+        val tripCollages = mutableListOf<PremadeCollage>()
+        val personCollages = mutableListOf<PremadeCollage>()
+        val petCollages = mutableListOf<PremadeCollage>()
+        val dayCollages = mutableListOf<PremadeCollage>()
+        var layoutCursor = 0
+
+        fun nextCleanLayout(): CollageLayoutMode =
+            CLEAN_COLLAGE_LAYOUTS[(layoutCursor++) % CLEAN_COLLAGE_LAYOUTS.size]
+
+        // 5A. Trip Collages
+        sortedTrips.take(4).forEach { visit ->
+            val tripPhotos = visit.items.filterNot { it.isVideo }
+            if (tripPhotos.size >= 2) {
+                val picked = selectDiversePhotos(tripPhotos, minOf(4, tripPhotos.size), favoriteItemIds)
+                if (picked.size >= 2) {
+                    val dateStamp = "${visit.location.displayName} · ${SHORT_DATE_FMT.format(visit.newestDate)}"
+                    tripCollages += PremadeCollage(
+                        id = "collage_trip_${visit.location.locationKey}_${visit.newestDate}",
+                        title = visit.location.displayName,
+                        subtitle = "Trip · ${picked.size} photos",
+                        stampLabel = dateStamp,
+                        kind = PremadeCollageKind.TRIP_POSTCARD,
+                        items = picked,
+                        layoutName = nextCleanLayout().name,
+                        aspectRatio = CollageAspectRatio.PORTRAIT_4_5,
+                        backdrop = CollageBackdropPreset.OBSIDIAN,
+                        look = StoryLook.NATURAL,
+                        showCaptionStamp = false,
+                        captionFont = CollageCaptionFont.MODERN_SANS,
+                        accentColorArgb = NEUTRAL_ACCENT
+                    )
+                }
+            }
+        }
+
+        // 5B. Person Collages
+        personStories.filter { it.kind != StoryKind.TOGETHER }.take(4).forEach { ps ->
+            val photos = ps.items.filterNot { it.isVideo }
+            if (photos.size >= 2) {
+                val picked = selectDiversePhotos(photos, minOf(4, photos.size), favoriteItemIds)
+                if (picked.size >= 2) {
+                    personCollages += PremadeCollage(
+                        id = "collage_${ps.id}",
+                        title = ps.title,
+                        subtitle = "Person · ${picked.size} photos",
+                        stampLabel = ps.title,
+                        kind = PremadeCollageKind.PERSON_COLLAGE,
+                        items = picked,
+                        layoutName = nextCleanLayout().name,
+                        aspectRatio = CollageAspectRatio.PORTRAIT_4_5,
+                        backdrop = CollageBackdropPreset.OBSIDIAN,
+                        look = StoryLook.NATURAL,
+                        showCaptionStamp = false,
+                        captionFont = CollageCaptionFont.MODERN_SANS,
+                        accentColorArgb = NEUTRAL_ACCENT
+                    )
+                }
+            }
+        }
+
+        // 5C. Pet Collages
+        petStories.take(3).forEach { pet ->
+            val photos = pet.items.filterNot { it.isVideo }
+            if (photos.size >= 2) {
+                val picked = selectDiversePhotos(photos, minOf(4, photos.size), favoriteItemIds)
+                if (picked.size >= 2) {
+                    petCollages += PremadeCollage(
+                        id = "collage_${pet.id}",
+                        title = pet.title,
+                        subtitle = "Pet · ${picked.size} photos",
+                        stampLabel = pet.title,
+                        kind = PremadeCollageKind.PET_COLLAGE,
+                        items = picked,
+                        layoutName = nextCleanLayout().name,
+                        aspectRatio = CollageAspectRatio.PORTRAIT_4_5,
+                        backdrop = CollageBackdropPreset.OBSIDIAN,
+                        look = StoryLook.NATURAL,
+                        showCaptionStamp = false,
+                        captionFont = CollageCaptionFont.MODERN_SANS,
+                        accentColorArgb = NEUTRAL_ACCENT
+                    )
+                }
+            }
+        }
+
+        // 5D. Day Trip / Day Collages
+        byDate.entries.forEach { (date, dayItems) ->
+            if (dayCollages.size >= 4) return@forEach
+            if (dayItems.size >= 2) {
+                val city = resolveCityForItems(dayItems)
+                val dayLabel = WEEKDAY_SHORT_FMT.format(date)
+                val picked = selectDiversePhotos(dayItems, minOf(4, dayItems.size), favoriteItemIds)
+                if (picked.size >= 2) {
+                    val title = city?.let { "Day in $it" } ?: dayLabel
+                    val stamp = if (!city.isNullOrBlank()) "$city · ${SHORT_DATE_FMT.format(date)}" else dayLabel
+                    dayCollages += PremadeCollage(
+                        id = "collage_day_$date",
+                        title = title,
+                        subtitle = "Day · ${picked.size} photos",
+                        stampLabel = stamp,
+                        kind = PremadeCollageKind.DAY_RECAP,
+                        items = picked,
+                        layoutName = nextCleanLayout().name,
+                        aspectRatio = CollageAspectRatio.PORTRAIT_4_5,
+                        backdrop = CollageBackdropPreset.OBSIDIAN,
+                        look = StoryLook.NATURAL,
+                        showCaptionStamp = false,
+                        captionFont = CollageCaptionFont.MODERN_SANS,
+                        accentColorArgb = NEUTRAL_ACCENT
+                    )
+                }
+            }
+        }
+
+        // Interleave collages thoughtfully across Trips, People, Pets, and Days
+        val premadeCollages = mutableListOf<PremadeCollage>()
+        val queues = listOf(tripCollages, personCollages, petCollages, dayCollages)
+        val maxQueueSize = queues.maxOfOrNull { it.size } ?: 0
+        for (idx in 0 until maxQueueSize) {
+            for (q in queues) {
+                q.getOrNull(idx)?.let { premadeCollages += it }
+            }
+        }
+
+        // 5E. Favorites Collage if user has 3+ favorite photos
         if (favoritePhotos.size >= 3) {
             val favPicked = selectDiversePhotos(favoritePhotos, 4.coerceAtMost(favoritePhotos.size), favoriteItemIds)
             if (favPicked.size >= 2) {
                 premadeCollages += PremadeCollage(
                     id = "collage_favorites_mix",
-                    title = "Favorites Board",
-                    subtitle = "${favPicked.size} of your top picks",
-                    stampLabel = "FAVORITES · ${today.year}",
+                    title = "Favorites",
+                    subtitle = "${favPicked.size} favorite photos",
+                    stampLabel = "Favorites · ${today.year}",
                     kind = PremadeCollageKind.FAVORITES_GRID,
                     items = favPicked,
-                    layoutName = CollageLayoutMode.POLAROID_STACK.name,
-                    aspectRatio = CollageAspectRatio.SQUARE,
-                    backdrop = CollageBackdropPreset.BLUSH,
-                    look = StoryLook.VIVID,
-                    showCaptionStamp = true,
-                    captionFont = CollageCaptionFont.EDITORIAL_SERIF,
-                    accentColorArgb = 0xFFFF5C77L
-                )
-            }
-        }
-
-        // 3D. Monthly Mosaic Collages (top 2 rich months)
-        val byMonth = curatedPhotos.groupBy { it.monthYearLabel }
-        byMonth.entries.filter { it.value.size >= 4 }.take(2).forEachIndexed { idx, (monthLabel, mItems) ->
-            val picked = selectDiversePhotos(mItems, 6.coerceAtMost(mItems.size), favoriteItemIds)
-            if (picked.size >= 4) {
-                premadeCollages += PremadeCollage(
-                    id = "collage_month_$monthLabel",
-                    title = "$monthLabel in ${picked.size} Frames",
-                    subtitle = "Monthly highlight grid",
-                    stampLabel = monthLabel.uppercase(Locale.US),
-                    kind = PremadeCollageKind.MONTH_MOSAIC,
-                    items = picked,
-                    layoutName = if (idx == 0) CollageLayoutMode.BENTO_EDITORIAL.name else CollageLayoutMode.AUTO_GRID.name,
+                    layoutName = CollageLayoutMode.BENTO_EDITORIAL.name,
                     aspectRatio = CollageAspectRatio.PORTRAIT_4_5,
-                    backdrop = if (idx == 0) CollageBackdropPreset.OBSIDIAN else CollageBackdropPreset.WARM_PAPER,
-                    look = if (idx == 0) StoryLook.NATURAL else StoryLook.FILM_35MM,
-                    showCaptionStamp = true,
-                    captionFont = CollageCaptionFont.EDITORIAL_SERIF,
-                    accentColorArgb = 0xFF5CE1E6L
+                    backdrop = CollageBackdropPreset.OBSIDIAN,
+                    look = StoryLook.NATURAL,
+                    showCaptionStamp = false,
+                    captionFont = CollageCaptionFont.MODERN_SANS,
+                    accentColorArgb = NEUTRAL_ACCENT
                 )
             }
         }
 
         // =========================================================================
-        // 4. MAGIC EDITS (Auto-Styled Edits of Recent Days & Trips!)
+        // 6. SECONDARY METADATA (Magic edits & archive reels kept for studio/tests)
         // =========================================================================
         val usedEditPhotoIds = HashSet<String>()
-
-        fun addMagicEditCandidate(
-            item: MediaItem,
-            city: String?,
-            slotIdx: Int
-        ) {
+        fun addMagicEditCandidate(item: MediaItem, city: String?, slotIdx: Int) {
             if (!usedEditPhotoIds.add(item.id)) return
             val zdt = Instant.ofEpochMilli(item.createdTimeEpochMs).atZone(zone)
-            val hour = zdt.hour
             val dateStamp = STAMP_DATE_FMT.format(zdt.toLocalDate()).uppercase(Locale.US)
             val stampText = if (!city.isNullOrBlank()) "${city.uppercase(Locale.US)} · $dateStamp" else dateStamp
-
-            val (look, frame, badge, titlePrefix) = when {
-                slotIdx % 6 == 0 && (hour in 16..20 || hour in 6..8) ->
-                    EditRecipe(StoryLook.GOLDEN, MagicEditFrame.FILM_35MM, "GOLDEN HOUR", "Sunlit 35mm")
-                slotIdx % 6 == 1 && !city.isNullOrBlank() ->
-                    EditRecipe(StoryLook.VIVID, MagicEditFrame.POLAROID, "POSTCARD", "$city Polaroid")
-                slotIdx % 6 == 2 && (hour >= 20 || hour <= 5) ->
-                    EditRecipe(StoryLook.CINEMA, MagicEditFrame.CINEMA_WIDE, "CINEMA", "Midnight Frame")
-                slotIdx % 6 == 3 ->
-                    EditRecipe(StoryLook.NOIR, MagicEditFrame.GALLERY_MAT, "GALLERY PRINT", "Noir Print")
-                slotIdx % 6 == 4 ->
-                    EditRecipe(StoryLook.FILM_35MM, MagicEditFrame.FILM_35MM, "35MM FILM", "Analog Roll")
-                slotIdx % 6 == 5 ->
-                    EditRecipe(StoryLook.DREAMY, MagicEditFrame.POLAROID, "INSTANT", "Soft Instant")
-                else -> when (slotIdx % 4) {
-                    0 -> EditRecipe(StoryLook.GOLDEN, MagicEditFrame.POLAROID, "WARM GLOW", "Golden Print")
-                    1 -> EditRecipe(StoryLook.CINEMA, MagicEditFrame.CINEMA_WIDE, "CINEMATIC", "Widescreen Cut")
-                    2 -> EditRecipe(StoryLook.VIVID, MagicEditFrame.NONE, "VIVID POP", "Vibrant Edit")
-                    else -> EditRecipe(StoryLook.MOODY_COOL, MagicEditFrame.GALLERY_MAT, "NORDIC", "Gallery Edit")
-                }
-            }
-
-            val editTitle = if (!city.isNullOrBlank() && !titlePrefix.contains(city, ignoreCase = true)) {
-                "$titlePrefix · $city"
-            } else {
-                titlePrefix
+            val look = when (slotIdx % 4) {
+                0 -> StoryLook.GOLDEN
+                1 -> StoryLook.VIVID
+                2 -> StoryLook.FILM_35MM
+                else -> StoryLook.CINEMA
             }
             magicEdits += StoryMagicEdit(
                 id = "edit_${item.id}_${look.name}",
-                title = editTitle,
+                title = city ?: look.label,
                 subtitle = "${look.label} · ${SHORT_DATE_FMT.format(zdt.toLocalDate())}",
-                badge = badge,
+                badge = look.label.uppercase(Locale.US),
                 item = item,
                 look = look,
-                frame = frame,
-                intensity = 0.88f,
+                frame = MagicEditFrame.NONE,
+                intensity = 0.85f,
                 showDateStamp = true,
                 stampText = stampText,
-                accentColorArgb = look.accentArgb
+                accentColorArgb = NEUTRAL_ACCENT
             )
         }
 
-        // Seed edits from trips first, then standout day shots & favorites
         var editSlot = 0
-        for (visit in sortedTrips.take(4)) {
+        for (visit in sortedTrips.take(3)) {
             val pick = pickHeroCover(visit.items.filterNot { it.isVideo }, favoriteItemIds)
-            if (!pick.isVideo) {
-                addMagicEditCandidate(pick, visit.location.displayName, editSlot++)
-            }
+            if (!pick.isVideo) addMagicEditCandidate(pick, visit.location.displayName, editSlot++)
         }
-        for (fav in favoritePhotos.take(4)) {
-            if (magicEdits.size >= 10) break
+        for (fav in favoritePhotos.take(3)) {
+            if (magicEdits.size >= 6) break
             addMagicEditCandidate(fav, cityByItemId[fav.id], editSlot++)
         }
         for ((_, dayItems) in byDate.entries) {
-            if (magicEdits.size >= 10) break
-            val best = pickHeroCover(dayItems, favoriteItemIds)
-            addMagicEditCandidate(best, resolveCityForItems(dayItems), editSlot++)
+            if (magicEdits.size >= 6) break
+            addMagicEditCandidate(pickHeroCover(dayItems, favoriteItemIds), resolveCityForItems(dayItems), editSlot++)
         }
 
-        // =========================================================================
-        // 5. OTHER CHAPTERS (Monthly, Seasonal, Camera/RAW, Video Reel)
-        // =========================================================================
-        byMonth.entries.take(10).forEachIndexed { idx, (monthLabel, monthItems) ->
-            if (monthItems.size >= 3) {
-                val storyId = "month_$monthLabel"
-                val cover = pickHeroCover(monthItems, favoriteItemIds)
-                stories += GalleryStory(
-                    id = storyId,
-                    title = monthLabel,
-                    subtitle = "${monthItems.size} moments",
-                    dateRangeLabel = monthLabel,
-                    daySpanLabel = "${monthItems.size} photos",
-                    category = StoryCategory.OTHER,
-                    coverItem = cover,
-                    items = monthItems.take(50),
-                    isNew = idx == 0,
-                    isFavorited = storyId in favoriteStoryIds,
-                    kind = StoryKind.MONTHLY_CHAPTER,
-                    defaultLook = StoryLook.NATURAL,
-                    badgeLabel = "MONTH",
-                    accentColorArgb = 0xFF4E8BFFL,
-                    previewItems = selectDiversePhotos(monthItems, 3, favoriteItemIds)
-                )
-            }
-        }
-
-        // Seasonal chapters (group by Season + Year if rich enough)
-        val bySeason = curatedPhotos.groupBy { item ->
-            val d = Instant.ofEpochMilli(item.createdTimeEpochMs).atZone(zone).toLocalDate()
-            "${seasonName(d.month)} ${d.year}"
-        }
-        bySeason.entries.filter { it.value.size >= 8 }.take(4).forEach { (seasonTitle, sItems) ->
-            val storyId = "season_${seasonTitle.lowercase(Locale.US).replace(' ', '_')}"
-            val seasonAccent = when {
-                seasonTitle.startsWith("Spring") -> 0xFF4ADE80L
-                seasonTitle.startsWith("Summer") -> 0xFFFBBF24L
-                seasonTitle.startsWith("Autumn") -> 0xFFFB923CL
-                else -> 0xFF60A5FAL
-            }
-            stories += GalleryStory(
-                id = storyId,
-                title = seasonTitle,
-                subtitle = "${sItems.size} seasonal moments",
-                dateRangeLabel = seasonTitle,
-                daySpanLabel = "${sItems.size} photos",
-                category = StoryCategory.OTHER,
-                coverItem = pickHeroCover(sItems, favoriteItemIds),
-                items = selectDiversePhotos(sItems, 40, favoriteItemIds),
-                isNew = false,
-                isFavorited = storyId in favoriteStoryIds,
-                kind = StoryKind.SEASON_CHAPTER,
-                defaultLook = if (seasonTitle.startsWith("Autumn")) StoryLook.GOLDEN else StoryLook.VIVID,
-                badgeLabel = "SEASON",
-                accentColorArgb = seasonAccent,
-                previewItems = selectDiversePhotos(sItems, 3, favoriteItemIds)
-            )
-        }
-
-        // Video Reel Story
         val videos = allMedia.filter { it.isVideo }
         if (videos.size >= 2) {
             val storyId = "story_video_highlights"
             stories += GalleryStory(
                 id = storyId,
-                title = "Video Reels",
+                title = "Videos",
                 subtitle = "${videos.size} clips",
                 dateRangeLabel = videos.first().monthYearLabel,
                 daySpanLabel = "${videos.size} videos",
@@ -660,33 +759,10 @@ object StoryCurator {
                 isNew = false,
                 isFavorited = storyId in favoriteStoryIds,
                 kind = StoryKind.VIDEO_REEL,
-                defaultLook = StoryLook.CINEMA,
-                badgeLabel = "VIDEO REEL",
-                accentColorArgb = 0xFFC084FCL,
+                defaultLook = StoryLook.NATURAL,
+                badgeLabel = "Videos",
+                accentColorArgb = NEUTRAL_ACCENT,
                 previewItems = videos.take(3)
-            )
-        }
-
-        // RAW / Camera Craft Showcase
-        val rawPhotos = curatedPhotos.filter { it.isRaw }
-        if (rawPhotos.size >= 3) {
-            val storyId = "story_raw_craft"
-            stories += GalleryStory(
-                id = storyId,
-                title = "RAW Negatives",
-                subtitle = "${rawPhotos.size} pro shots",
-                dateRangeLabel = rawPhotos.first().monthYearLabel,
-                daySpanLabel = "${rawPhotos.size} RAW",
-                category = StoryCategory.OTHER,
-                coverItem = rawPhotos.first(),
-                items = rawPhotos.take(30),
-                isNew = false,
-                isFavorited = storyId in favoriteStoryIds,
-                kind = StoryKind.CAMERA_CRAFT,
-                defaultLook = StoryLook.FILM_35MM,
-                badgeLabel = "RAW PRO",
-                accentColorArgb = 0xFFE8A87CL,
-                previewItems = selectDiversePhotos(rawPhotos, 3, favoriteItemIds)
             )
         }
 
@@ -701,9 +777,6 @@ object StoryCurator {
     /**
      * Picks up to [maxCount] visually & temporally diverse photos from [items] so collages and
      * multi-photo covers show varied moments rather than identical burst shots seconds apart.
-     *
-     * Collapses tight burst sequences (< 8s apart) into single representative moments (preferring
-     * favorited shots) before stratifying evenly across the full timeline.
      */
     fun selectDiversePhotos(
         items: List<MediaItem>,
@@ -715,7 +788,6 @@ object StoryCurator {
 
         val chrono = items.sortedBy { it.createdTimeEpochMs }
 
-        // Group tight bursts (< 8 seconds between consecutive shots) into distinct moments
         val momentClusters = mutableListOf<MutableList<MediaItem>>()
         for (item in chrono) {
             val current = momentClusters.lastOrNull()
@@ -726,7 +798,6 @@ object StoryCurator {
             }
         }
 
-        // Pick the best representative from each moment cluster (favorite first, else middle frame)
         val representatives = momentClusters.map { cluster ->
             cluster.firstOrNull { it.id in favoriteIds } ?: cluster[cluster.size / 2]
         }
@@ -734,7 +805,6 @@ object StoryCurator {
         val chosen = ArrayList<MediaItem>(maxCount)
         val chosenIds = HashSet<String>(maxCount * 2)
 
-        // Pass 1: Include up to 2 favorited distinct-moment representatives
         for (rep in representatives) {
             if (chosen.size >= minOf(2, maxCount)) break
             if (rep.id in favoriteIds && chosenIds.add(rep.id)) {
@@ -742,7 +812,6 @@ object StoryCurator {
             }
         }
 
-        // Pass 2: Evenly stratify across distinct moment representatives
         val remainingReps = representatives.filter { it.id !in chosenIds }
         val neededFromReps = (maxCount - chosen.size).coerceAtLeast(0)
         if (neededFromReps > 0 && remainingReps.isNotEmpty()) {
@@ -762,7 +831,6 @@ object StoryCurator {
             }
         }
 
-        // Pass 3: Backfill any remaining slots from leftover shots (only if fewer moments than maxCount)
         if (chosen.size < maxCount) {
             for (item in chrono) {
                 if (chosen.size >= maxCount) break
@@ -793,29 +861,6 @@ object StoryCurator {
         return LOW_SIGNAL_HINTS.any { path.contains(it) }
     }
 
-    private fun dominantPhotoHour(items: List<MediaItem>, zone: ZoneId): Int {
-        if (items.isEmpty()) return 12
-        val hours = items.map { Instant.ofEpochMilli(it.createdTimeEpochMs).atZone(zone).hour }
-        return hours.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: 12
-    }
-
-    private fun seasonName(month: Month): String = when (month) {
-        Month.MARCH, Month.APRIL, Month.MAY -> "Spring"
-        Month.JUNE, Month.JULY, Month.AUGUST -> "Summer"
-        Month.SEPTEMBER, Month.OCTOBER, Month.NOVEMBER -> "Autumn"
-        Month.DECEMBER, Month.JANUARY, Month.FEBRUARY -> "Winter"
-    }
-
-    private fun dayOfWeekName(date: LocalDate): String = when (date.dayOfWeek) {
-        DayOfWeek.MONDAY -> "Monday"
-        DayOfWeek.TUESDAY -> "Tuesday"
-        DayOfWeek.WEDNESDAY -> "Wednesday"
-        DayOfWeek.THURSDAY -> "Thursday"
-        DayOfWeek.FRIDAY -> "Friday"
-        DayOfWeek.SATURDAY -> "Saturday"
-        DayOfWeek.SUNDAY -> "Sunday"
-    }
-
     private data class TripVisit(
         val location: LocationPhotoGroup,
         val items: List<MediaItem>,
@@ -823,37 +868,8 @@ object StoryCurator {
         val oldestDate: LocalDate
     )
 
-    private data class StoryMeta(
-        val title: String,
-        val badge: String,
-        val kind: StoryKind,
-        val look: StoryLook,
-        val accent: Long
-    )
-
-    private data class CollageRecipe(
-        val layout: CollageLayoutMode,
-        val aspect: CollageAspectRatio,
-        val backdrop: CollageBackdropPreset,
-        val look: StoryLook,
-        val font: CollageCaptionFont,
-        val targetPhotos: Int,
-        val accent: Long
-    )
-
-    private data class EditRecipe(
-        val look: StoryLook,
-        val frame: MagicEditFrame,
-        val badge: String,
-        val titlePrefix: String
-    )
-
-    private val TRIP_ACCENTS = longArrayOf(
-        0xFF38BDF8L,
-        0xFFFF9F43L,
-        0xFF5CE1E6L,
-        0xFFFF6B8BL,
-        0xFFA78BFAL,
-        0xFF4ADE80L
+    private data class ResolvedPersonPool(
+        val person: StoryPersonInput,
+        val items: List<MediaItem>
     )
 }

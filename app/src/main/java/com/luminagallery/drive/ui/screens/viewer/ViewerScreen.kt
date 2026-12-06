@@ -76,6 +76,7 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MotionPhotosOn
@@ -827,30 +828,10 @@ fun ViewerScreen(
                                 isPlayingMotionPhoto = false
                                 val target = pageItem
                                 val rectAtPress = latestFittedRect
-                                val facePadPx = with(density) { 14.dp.toPx() }
                                 val textPadPx = with(density) { 26.dp.toPx() }
+                                val cutoutAvailable = appContainer.smartRecognitionManager.isSubjectCutoutAvailable
                                 coroutineScope.launch {
-                                    // 1. If the user held directly on a known face or pet box -> open Face Overlay immediately!
-                                    val knownFaces = appContainer.smartRecognitionManager
-                                        .getActiveFacesForPhotos(listOf(target.id))
-                                    val byId = allPersonsForOverlay.associateBy { it.personId }
-                                    val knownItems = buildOverlayFaceItems(knownFaces, byId)
-                                        .filterNot { it.isFullFrameManualTag }
-                                    val hitFace = FaceOverlayGeometry.hitTestFaceBox(
-                                        tap = pressOffset,
-                                        items = knownItems,
-                                        imageRect = rectAtPress,
-                                        touchPaddingPx = facePadPx
-                                    )
-                                    if (hitFace != null) {
-                                        if (latestVisibleItem.id == target.id) {
-                                            activeLiveText = null
-                                            showFaceOverlay = true
-                                        }
-                                        return@launch
-                                    }
-
-                                    // 2. Otherwise check Live Text under the user's finger (0ms if cached, ~100ms on first hold)
+                                    // 1. Check Live Text directly under the finger (0ms if cached)
                                     val liveRes = appContainer.ocrIndexerManager
                                         .extractLiveTextForViewer(target)
                                         .getOrNull()
@@ -863,9 +844,7 @@ fun ViewerScreen(
                                             imageRect = rectAtPress,
                                             paddingPx = textPadPx
                                         )
-                                        // Open Google Lens / Samsung Live Text directly when holding on text
-                                        // (or holding anywhere on a text-only photo/screenshot with zero faces!)
-                                        if (hitWord != null || (knownItems.isEmpty() && liveRes.words.size >= 4)) {
+                                        if (hitWord != null || (!cutoutAvailable && liveRes.words.size >= 4)) {
                                             val initialIdx = hitWord ?: LiveTextGeometry.hitTestWord(
                                                 screenPoint = pressOffset,
                                                 words = liveRes.words,
@@ -873,6 +852,7 @@ fun ViewerScreen(
                                                 paddingPx = textPadPx * 2f
                                             )
                                             showFaceOverlay = false
+                                            showSubjectCutoutItem = null
                                             activeTargetedFaceScan = null
                                             isManualAddBoxMode = false
                                             adjustingFaceBox = null
@@ -883,9 +863,18 @@ fun ViewerScreen(
                                         }
                                     }
 
-                                    // 3. No text under finger -> open interactive Face & Pet Highlight Overlay
-                                    activeLiveText = null
-                                    showFaceOverlay = true
+                                    // 2. iOS / Samsung-style hold: lift subject directly as a transparent sticker cutout
+                                    if (cutoutAvailable) {
+                                        activeLiveText = null
+                                        liveTextInitialWordIdx = null
+                                        showFaceOverlay = false
+                                        showSubjectCutoutItem = target
+                                    } else {
+                                        // Fallback if cutout model is unavailable: open People & Pets overlay
+                                        activeLiveText = null
+                                        liveTextInitialWordIdx = null
+                                        showFaceOverlay = true
+                                    }
                                 }
                             }
                         },
@@ -1206,6 +1195,26 @@ fun ViewerScreen(
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
+                    }
+                }
+
+                if (!currentItem.isVideo && !currentItem.isRaw && !isApplyingQuickAction) {
+                    IconButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            isPlayingMotionPhoto = false
+                            activeLiveText = null
+                            liveTextInitialWordIdx = null
+                            showSubjectCutoutItem = null
+                            showFaceOverlay = true
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Face,
+                            contentDescription = "People & pets in photo",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
                 }
 
@@ -1699,6 +1708,14 @@ fun ViewerScreen(
         SubjectCutoutStudioDialog(
             item = cutoutTarget,
             onCompletedMessage = viewModel::showMessage,
+            onSwitchToPeople = if (!cutoutTarget.isRaw && !cutoutTarget.isVideo) {
+                {
+                    showSubjectCutoutItem = null
+                    activeLiveText = null
+                    liveTextInitialWordIdx = null
+                    showFaceOverlay = true
+                }
+            } else null,
             onDismiss = { showSubjectCutoutItem = null }
         )
     }

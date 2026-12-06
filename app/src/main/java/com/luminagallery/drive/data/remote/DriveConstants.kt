@@ -26,8 +26,8 @@ object DriveConstants {
     const val CHANGES_LIST_FIELDS: String =
         "nextPageToken,newStartPageToken,changes(fileId,removed,file($FILE_FIELDS_BODY))"
 
-    private val THUMB_SIZE_REGEX = Regex("=s\\d+(-[a-zA-Z0-9]+)?$")
-    private val THUMB_WH_REGEX = Regex("=w\\d+-h\\d+(-[a-zA-Z0-9]+)?$")
+    private val THUMB_SIZE_REGEX = Regex("=s\\d+(-[a-zA-Z0-9]+)*$")
+    private val THUMB_WH_REGEX = Regex("=w\\d+-h\\d+(-[a-zA-Z0-9]+)*$")
     private val DRIVE_FOLDER_URL_REGEX = Regex("/folders/([A-Za-z0-9_-]{10,128})")
     private val DRIVE_OPEN_ID_REGEX = Regex("[?&]id=([A-Za-z0-9_-]{10,128})")
     private val RAW_ID_REGEX = Regex("^[A-Za-z0-9_-]{10,128}$")
@@ -117,7 +117,7 @@ object DriveConstants {
      * Single stable disk cache key per Drive file ID (independent of Wi-Fi/cellular switches
      * and expiring `thumbnailLink` URLs) so cached Drive covers load instantaneously offline.
      */
-    fun stableThumbDiskKey(fileId: String): String = "drive_thumb_v2_$fileId"
+    fun stableThumbDiskKey(fileId: String): String = "drive_thumb_v3_$fileId"
 
     fun thumbnailCacheKey(fileId: String, @Suppress("UNUSED_PARAMETER") isUnmeteredWifi: Boolean): String =
         stableThumbDiskKey(fileId)

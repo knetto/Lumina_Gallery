@@ -13,6 +13,7 @@ import com.luminagallery.drive.domain.model.PremadeCollageKind
 import com.luminagallery.drive.domain.model.StoryCategory
 import com.luminagallery.drive.domain.model.StoryKind
 import com.luminagallery.drive.domain.model.StoryLook
+import com.luminagallery.drive.domain.model.StoryPersonInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -247,5 +248,77 @@ class StoriesCurationAndStudioTest {
             assertEquals(20, vals.size)
             assertTrue("Non-finite color matrix in $look", vals.all { it.isFinite() })
         }
+    }
+
+    @Test
+    fun storyCurator_buildsCleanPeoplePetsTogetherDayTripsAndCleanCollages() {
+        val today = LocalDate.of(2026, 11, 23)
+        val dayOuting = (1..5).map { i ->
+            makePhoto("outing_$i", LocalDate.of(2026, 11, 21), hour = 10 + i)
+        }
+        val petPhotos = (1..4).map { i ->
+            makePhoto("milo_$i", LocalDate.of(2026, 11, 18), hour = 9 + i)
+        }
+        val allPhotos = (dayOuting + petPhotos).sortedByDescending { it.createdTimeEpochMs }
+
+        val emma = StoryPersonInput(
+            personId = "p_emma",
+            name = "Emma",
+            isPet = false,
+            isFavorite = true,
+            coverPhotoId = "outing_1",
+            avatarCropPath = "/tmp/emma.jpg",
+            photoIds = setOf("outing_1", "outing_2", "outing_3", "milo_1")
+        )
+        val milo = StoryPersonInput(
+            personId = "p_milo",
+            name = "Milo",
+            isPet = true,
+            speciesLabel = "Cat",
+            isFavorite = true,
+            coverPhotoId = "milo_1",
+            avatarCropPath = "/tmp/milo.jpg",
+            photoIds = setOf("milo_1", "milo_2", "milo_3", "milo_4", "outing_1", "outing_2")
+        )
+
+        val feed = StoryCurator.curateFeed(
+            allMedia = allPhotos,
+            locations = emptyList(),
+            favoriteStoryIds = emptySet(),
+            people = listOf(emma, milo),
+            today = today,
+            zone = utc
+        )
+
+        // Day trip, Person, Pet, and Together stories all generated cleanly
+        assertTrue(feed.stories.any { it.category == StoryCategory.DAY_TRIP })
+        val personStory = feed.stories.firstOrNull { it.category == StoryCategory.PERSON && it.kind == StoryKind.PERSON_SPOTLIGHT }
+        assertTrue("Expected Person spotlight story for Emma", personStory != null && personStory.title == "Emma")
+        assertEquals("p_emma", personStory?.personId)
+
+        val petStory = feed.stories.firstOrNull { it.category == StoryCategory.PET && it.kind == StoryKind.PET_SPOTLIGHT }
+        assertTrue("Expected Pet spotlight story for Milo", petStory != null && petStory.title == "Milo")
+        assertTrue("Pet subtitle should mention Cat", petStory?.subtitle?.contains("Cat") == true)
+
+        assertTrue(
+            "Expected Together duo story when Emma & Milo share >= 3 photos",
+            feed.stories.any { it.kind == StoryKind.TOGETHER && it.title.contains("Emma") && it.title.contains("Milo") }
+        )
+
+        // Collages cover people, pets, and days in clean natural colors (no gimmicky filters or tilted Polaroids)
+        assertTrue(feed.premadeCollages.any { it.kind == PremadeCollageKind.PERSON_COLLAGE })
+        assertTrue(feed.premadeCollages.any { it.kind == PremadeCollageKind.PET_COLLAGE })
+        assertTrue(feed.premadeCollages.any { it.kind == PremadeCollageKind.DAY_RECAP })
+        assertTrue(
+            "All premade collages should use natural photo colors without sudden filters",
+            feed.premadeCollages.all { it.look == StoryLook.NATURAL }
+        )
+        assertFalse(
+            "Premade collages should not use tilted Polaroid stacks or film strips",
+            feed.premadeCollages.any {
+                it.layoutName == CollageLayoutMode.POLAROID_STACK.name ||
+                    it.layoutName == CollageLayoutMode.FILM_STRIP.name
+            }
+        )
     }
 }

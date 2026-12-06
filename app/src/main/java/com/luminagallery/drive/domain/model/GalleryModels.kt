@@ -108,8 +108,12 @@ enum class SpecialGalleryFilter(val title: String) {
 enum class StoryKind(val chipLabel: String) {
     ON_THIS_DAY("On this day"),
     TRIP_RECAP("Trip"),
+    DAY_TRIP("Day trip"),
     WEEKEND_ESCAPE("Weekend"),
-    DAY_SPOTLIGHT("Day story"),
+    DAY_SPOTLIGHT("Day"),
+    PERSON_SPOTLIGHT("Person"),
+    PET_SPOTLIGHT("Pet"),
+    TOGETHER("Together"),
     FAVORITES("Favorites"),
     MONTHLY_CHAPTER("Month"),
     SEASON_CHAPTER("Season"),
@@ -234,11 +238,25 @@ enum class CollageCaptionFont(val label: String) {
 }
 
 enum class PremadeCollageKind(val label: String) {
-    DAY_RECAP("Day Collage"),
-    TRIP_POSTCARD("Trip Postcard"),
-    FAVORITES_GRID("Top Shots"),
-    MONTH_MOSAIC("Month Mosaic")
+    DAY_RECAP("Day"),
+    TRIP_POSTCARD("Trip"),
+    PERSON_COLLAGE("Person"),
+    PET_COLLAGE("Pet"),
+    FAVORITES_GRID("Favorites"),
+    MONTH_MOSAIC("Month")
 }
+
+@Immutable
+data class StoryPersonInput(
+    val personId: String,
+    val name: String,
+    val isPet: Boolean,
+    val speciesLabel: String? = null,
+    val isFavorite: Boolean = false,
+    val coverPhotoId: String? = null,
+    val avatarCropPath: String? = null,
+    val photoIds: Set<String>
+)
 
 @Immutable
 data class GalleryStory(
@@ -257,12 +275,17 @@ data class GalleryStory(
     val locationLabel: String? = null,
     val badgeLabel: String? = null,
     val accentColorArgb: Long = 0xFF4E8BFFL,
-    val previewItems: List<MediaItem> = emptyList()
+    val previewItems: List<MediaItem> = emptyList(),
+    val personId: String? = null,
+    val avatarCropPath: String? = null
 )
 
 enum class StoryCategory {
     FEATURED,
     TRIP,
+    DAY_TRIP,
+    PERSON,
+    PET,
     OTHER
 }
 

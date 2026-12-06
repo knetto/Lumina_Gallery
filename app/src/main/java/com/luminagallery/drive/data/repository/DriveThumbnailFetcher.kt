@@ -1,5 +1,7 @@
 package com.luminagallery.drive.data.repository
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.compose.runtime.Immutable
 import androidx.room.withTransaction
 import coil3.ImageLoader
@@ -256,10 +258,11 @@ class DriveThumbnailFetcher(
     }
 
     private fun persistAndReturn(
-        bytes: ByteArray,
+        rawBytes: ByteArray,
         mimeType: String?,
         diskKey: String
     ): SourceFetchResult {
+        val (bytes, finalMime) = stripBlackBarsIfPresent(rawBytes, mimeType)
         val diskCache = imageLoader.diskCache
         if (diskCache != null && options.diskCachePolicy.writeEnabled) {
             val editor = runCatching { diskCache.openEditor(diskKey) }.getOrNull()
@@ -277,7 +280,7 @@ class DriveThumbnailFetcher(
                                 diskCacheKey = diskKey,
                                 closeable = snapshot
                             ),
-                            mimeType = mimeType,
+                            mimeType = finalMime,
                             dataSource = DataSource.NETWORK
                         )
                     }
@@ -293,9 +296,55 @@ class DriveThumbnailFetcher(
                 source = buffer,
                 fileSystem = options.fileSystem
             ),
-            mimeType = mimeType,
+            mimeType = finalMime,
             dataSource = DataSource.NETWORK
         )
+    }
+
+    /**
+     * Strips baked-in black letterbox/pillarbox bars from Google Drive thumbnails (common on
+     * vertical Drive videos, RAW EXIF previews, and padded Drive renders) while preserving the
+     * original bytes untouched when the thumbnail is already edge-to-edge clean.
+     */
+    private fun stripBlackBarsIfPresent(
+        bytes: ByteArray,
+        mimeType: String?
+    ): Pair<ByteArray, String?> {
+        if (bytes.size > 1_500_000) return bytes to mimeType
+        val decoded = runCatching {
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }.getOrNull() ?: return bytes to mimeType
+
+        return try {
+            val trimmed = ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(decoded, recycleSourceOnCrop = true)
+            if (trimmed === decoded) {
+                // No black bars detected — keep untouched original compressed bytes!
+                bytes to mimeType
+            } else {
+                try {
+                    val baos = java.io.ByteArrayOutputStream(bytes.size)
+                    val keepAlpha = trimmed.hasAlpha() &&
+                        (mimeType?.contains("png", ignoreCase = true) == true ||
+                            mimeType?.contains("webp", ignoreCase = true) == true)
+                    val encodedMime = if (keepAlpha) {
+                        trimmed.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                        "image/png"
+                    } else {
+                        trimmed.compress(Bitmap.CompressFormat.JPEG, 88, baos)
+                        "image/jpeg"
+                    }
+                    val out = baos.toByteArray()
+                    if (out.size >= MIN_VALID_IMAGE_BYTES) out to encodedMime else bytes to mimeType
+                } finally {
+                    if (!trimmed.isRecycled) trimmed.recycle()
+                }
+            }
+        } finally {
+            if (!decoded.isRecycled) decoded.recycle()
+        }
     }
 
     private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->

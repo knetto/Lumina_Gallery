@@ -60,6 +60,7 @@ import coil3.request.ImageRequest
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import coil3.size.Precision
+import coil3.size.Scale
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.remote.DriveConstants
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
@@ -477,8 +478,9 @@ private fun CollageTile(
             ImageRequest.Builder(context)
                 .data(LocalThumbnailRequest(uri, preview.isVideo, retryAttempt = retryAttempt))
                 .size(256)
+                .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(false)
                 .apply {
                     if (retryAttempt == 0) {
                         memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
@@ -500,8 +502,9 @@ private fun CollageTile(
                     )
                 )
                 .size(256)
+                .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(false)
                 .apply {
                     if (retryAttempt == 0) {
                         memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))

@@ -17,6 +17,7 @@ import com.luminagallery.drive.data.repository.AlbumOrganizationRepository
 import com.luminagallery.drive.data.repository.CloudProfileSyncManager
 import com.luminagallery.drive.data.repository.GalleryExtrasRepository
 import com.luminagallery.drive.data.repository.GalleryRepository
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.domain.model.AlbumGridItem
 import com.luminagallery.drive.domain.model.AlbumSortMode
 import com.luminagallery.drive.domain.model.AlbumsTabFilter
@@ -28,6 +29,7 @@ import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.NetworkState
 import com.luminagallery.drive.domain.model.ServiceAccountState
 import com.luminagallery.drive.domain.model.StoriesFeedData
+import com.luminagallery.drive.domain.model.StoryPersonInput
 import com.luminagallery.drive.domain.model.SyncStatus
 import com.luminagallery.drive.domain.usecase.ExportMediaUseCase
 import com.luminagallery.drive.domain.usecase.ManageRootsUseCase
@@ -154,6 +156,7 @@ class HomeViewModel(
     private val localMediaRepository: LocalMediaRepository,
     private val organizationRepository: AlbumOrganizationRepository,
     private val extrasRepository: GalleryExtrasRepository,
+    private val smartRecognitionManager: SmartRecognitionManager,
     private val preferencesManager: PreferencesManager,
     private val cloudProfileSyncManager: CloudProfileSyncManager,
     private val ocrIndexerManager: com.luminagallery.drive.data.repository.OcrIndexerManager,
@@ -223,18 +226,45 @@ class HomeViewModel(
         if (!active) {
             flowOf(Triple(StoriesFeedData(), emptyList<MediaItem>(), false))
         } else {
-            combine(
+            val allVisibleMediaFlow = combine(
                 localMediaRepository.observeAllLocalMedia(),
                 repository.searchMedia("", null, null, null),
+                extrasRepository.excludedAlbumIdsFlow
+            ) { localPics, drivePics, excludedIds ->
+                val blockedIds = repository.expandBlockedFolderIds(excludedIds)
+                val merged = GalleryRepository.mergeSortedMediaDesc(localPics, drivePics, blockedIds)
+                merged to blockedIds
+            }.flowOn(Dispatchers.Default)
+
+            val visiblePersonInputsFlow = smartRecognitionManager.observeVisiblePersons(
+                visibleItemIdsFlow = allVisibleMediaFlow.map { (items, _) ->
+                    items.mapNotNullTo(HashSet(items.size)) { if (it.isRaw) null else it.id }
+                },
+                includeHidden = false
+            ).map { summaries ->
+                summaries.map { s ->
+                    StoryPersonInput(
+                        personId = s.personId,
+                        name = s.name,
+                        isPet = s.isPet,
+                        speciesLabel = s.petSpeciesLabel,
+                        isFavorite = s.isFavorite,
+                        coverPhotoId = s.coverPhotoId,
+                        avatarCropPath = s.coverCropPath,
+                        photoIds = s.photoIds
+                    )
+                }
+            }.flowOn(Dispatchers.Default)
+
+            combine(
+                allVisibleMediaFlow,
                 combine(locationsFlow, dayLocationsFlow) { locs, dayLocs -> locs to dayLocs },
                 combine(
                     extrasRepository.favoriteStoryIdsFlow,
                     extrasRepository.favoriteItemIdsFlow
                 ) { favStories, favItems -> favStories to favItems },
-                extrasRepository.excludedAlbumIdsFlow
-            ) { localPics, drivePics, (locations, dayLocs), (favStoryIds, favItemIds), excludedIds ->
-                val blockedIds = repository.expandBlockedFolderIds(excludedIds)
-                val allVisibleSorted = GalleryRepository.mergeSortedMediaDesc(localPics, drivePics, blockedIds)
+                visiblePersonInputsFlow
+            ) { (allVisibleSorted, blockedIds), (locations, dayLocs), (favStoryIds, favItemIds), peopleInputs ->
                 val visibleLocationGroups = if (blockedIds.isEmpty()) {
                     locations
                 } else {
@@ -248,7 +278,8 @@ class HomeViewModel(
                     locations = visibleLocationGroups,
                     favoriteStoryIds = favStoryIds,
                     favoriteItemIds = favItemIds,
-                    dayLocations = dayLocs
+                    dayLocations = dayLocs,
+                    people = peopleInputs
                 )
                 Triple(feed, allVisibleSorted, true)
             }.flowOn(Dispatchers.Default)
@@ -1154,6 +1185,7 @@ class HomeViewModel(
             localMediaRepository = container.localMediaRepository,
             organizationRepository = container.albumOrganizationRepository,
             extrasRepository = container.galleryExtrasRepository,
+            smartRecognitionManager = container.smartRecognitionManager,
             preferencesManager = container.preferencesManager,
             cloudProfileSyncManager = container.cloudProfileSyncManager,
             ocrIndexerManager = container.ocrIndexerManager,

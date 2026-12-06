@@ -88,6 +88,7 @@ import coil3.request.ImageRequest
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import coil3.size.Precision
+import coil3.size.Scale
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.remote.DriveConstants
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
@@ -1712,12 +1713,15 @@ fun prefetchAlbumThumbnails(
     val count = items.size.coerceAtMost(maxItems)
     for (i in 0 until count) {
         val item = items[i]
+        val mime = item.mimeType.lowercase()
+        val useRgb565 = item.isVideo || (!mime.contains("png") && !mime.contains("webp") && !mime.contains("gif"))
         val request = if (item.isLocal && !item.localContentUri.isNullOrBlank()) {
             ImageRequest.Builder(context)
                 .data(LocalThumbnailRequest(item.localContentUri, item.isVideo, isTrashed = isTrashed))
                 .size(360)
+                .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(useRgb565)
                 .memoryCacheKey(DriveConstants.stableThumbMemoryKey(item.id))
                 .crossfade(false)
                 .build()
@@ -1734,8 +1738,9 @@ fun prefetchAlbumThumbnails(
                     )
                 )
                 .size(360)
+                .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(useRgb565)
                 .memoryCacheKey(DriveConstants.stableThumbMemoryKey(item.id))
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(item.id))
                 .crossfade(false)

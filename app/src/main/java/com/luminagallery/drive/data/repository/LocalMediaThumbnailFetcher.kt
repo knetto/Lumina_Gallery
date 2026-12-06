@@ -25,6 +25,7 @@ import coil3.fetch.SourceFetchResult
 import coil3.key.Keyer
 import coil3.request.Options
 import coil3.size.Dimension
+import coil3.size.Scale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -36,6 +37,7 @@ import java.io.File
 import java.io.IOException
 import kotlin.coroutines.coroutineContext
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -84,9 +86,9 @@ class LocalMediaThumbnailFetcher(
         val uri = Uri.parse(data.contentUri)
         val targetSize = resolveTargetSize(options)
         val persistentDiskKey = if (data.isVideo) {
-            "local_vid_thumb:${data.contentUri}"
+            "local_vid_thumb_v2:${data.contentUri}"
         } else {
-            "local_img_thumb:${data.contentUri}"
+            "local_img_thumb_v2:${data.contentUri}"
         }
 
         // Step 0: Instant <1ms Coil DiskCache fast path for videos, trashed media, and any slow-path
@@ -103,9 +105,9 @@ class LocalMediaThumbnailFetcher(
                 throw IOException("Local file no longer exists: ${file.name}")
             }
 
-            val decoded = decodeLocalFileThumbnail(file, targetSize, skipOsCache = data.retryAttempt > 0)
+            val (decoded, wasCorrected) = decodeLocalFileThumbnail(file, targetSize, skipOsCache = data.retryAttempt > 0)
             if (decoded.isValidThumbnail()) {
-                if ((data.isVideo || data.isTrashed) && options.diskCachePolicy.writeEnabled) {
+                if ((data.isVideo || data.isTrashed || wasCorrected) && options.diskCachePolicy.writeEnabled) {
                     persistThumbToDisk(decoded!!, persistentDiskKey)
                 }
                 return ImageFetchResult(
@@ -180,7 +182,7 @@ class LocalMediaThumbnailFetcher(
                 diskCacheKey = diskKey,
                 closeable = snapshot
             ),
-            mimeType = "image/jpeg",
+            mimeType = null,
             dataSource = DataSource.DISK
         )
     }
@@ -192,7 +194,12 @@ class LocalMediaThumbnailFetcher(
         try {
             options.fileSystem.write(editor.data) {
                 val baos = java.io.ByteArrayOutputStream(16_384)
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                val keepAlpha = bitmap.hasAlpha() && bitmap.config != Bitmap.Config.RGB_565
+                if (keepAlpha) {
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                } else {
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+                }
                 val bytes = baos.toByteArray()
                 if (bytes.size >= MIN_VALID_THUMB_BYTES) {
                     write(bytes)
@@ -213,7 +220,7 @@ class LocalMediaThumbnailFetcher(
         file: File,
         targetSize: Size,
         skipOsCache: Boolean
-    ): Bitmap? {
+    ): Pair<Bitmap?, Boolean> {
         if (!skipOsCache && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val osBmp = decodeSemaphore.withPermit {
                 coroutineContext.ensureActive()
@@ -239,11 +246,32 @@ class LocalMediaThumbnailFetcher(
                     handle?.dispose()
                 }
             }
-            if (osBmp.isValidThumbnail()) return osBmp
+            if (osBmp.isValidThumbnail()) {
+                val rawBmp = osBmp!!
+                val hasBlackBars = ThumbnailLetterboxTrimmer.detectBlackBars(rawBmp) != null
+                if (!hasBlackBars) {
+                    return rawBmp to false
+                }
+                if (data.isVideo) {
+                    val trimmed = ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(rawBmp)
+                    return trimmed to (trimmed !== rawBmp)
+                }
+                // OS photo thumbnail came from a letterboxed EXIF preview or padded cache:
+                // prefer decoding the real source image cleanly below.
+                val cleanDirect = decodeSemaphore.withPermit {
+                    coroutineContext.ensureActive()
+                    decodeImageFromFile(file, targetSize)
+                }
+                if (cleanDirect.isValidThumbnail()) {
+                    rawBmp.recycle()
+                    return ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(cleanDirect!!) to true
+                }
+                return ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(rawBmp) to true
+            }
         }
 
         coroutineContext.ensureActive()
-        return if (data.isVideo) {
+        val fallback = if (data.isVideo) {
             videoFallbackSemaphore.withPermit {
                 coroutineContext.ensureActive()
                 decodeVideoFrameFromFile(file, targetSize)
@@ -254,6 +282,7 @@ class LocalMediaThumbnailFetcher(
                 decodeImageFromFile(file, targetSize)
             }
         }
+        return fallback?.let { ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(it) } to true
     }
 
     private suspend fun decodeContentUriThumbnail(
@@ -286,7 +315,29 @@ class LocalMediaThumbnailFetcher(
                     handle?.dispose()
                 }
             }
-            if (osBmp.isValidThumbnail()) return osBmp to false
+            if (osBmp.isValidThumbnail()) {
+                val rawBmp = osBmp!!
+                val hasBlackBars = ThumbnailLetterboxTrimmer.detectBlackBars(rawBmp) != null
+                if (!hasBlackBars) {
+                    return rawBmp to false
+                }
+                if (data.isVideo) {
+                    val trimmed = ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(rawBmp)
+                    return trimmed to (trimmed !== rawBmp)
+                }
+                // OS MediaProvider returned a black-barred EXIF / padded square thumbnail:
+                // decode directly from the real image via ImageDecoder so the full un-barred
+                // image fills the grid tile cleanly, and cache it so future opens take < 1 ms!
+                val cleanDirect = decodeSemaphore.withPermit {
+                    coroutineContext.ensureActive()
+                    decodeImageFromUri(uri, targetSize)
+                }
+                if (cleanDirect.isValidThumbnail()) {
+                    rawBmp.recycle()
+                    return ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(cleanDirect!!) to true
+                }
+                return ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(rawBmp) to true
+            }
         }
 
         coroutineContext.ensureActive()
@@ -303,11 +354,12 @@ class LocalMediaThumbnailFetcher(
                 decodeImageFromUri(uri, targetSize)
             }
         }
-        return fallback to true
+        return fallback?.let { ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(it) } to true
     }
 
     private fun decodeImageFromUri(uri: Uri, targetSize: Size): Bitmap? {
-        val maxSide = max(targetSize.width, targetSize.height)
+        val targetSide = max(targetSize.width, targetSize.height)
+        val fillCrop = options.scale == Scale.FILL
 
         // Stage 2A: Native Android 9+ ImageDecoder (handles JPEG, HEIC, WebP, AVIF, PNG, DNG + auto-EXIF)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -317,15 +369,14 @@ class LocalMediaThumbnailFetcher(
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.memorySizePolicy = ImageDecoder.MEMORY_POLICY_LOW_RAM
                     decoder.isMutableRequired = false
-                    val srcW = info.size.width
-                    val srcH = info.size.height
-                    val largest = max(srcW, srcH)
-                    if (largest > maxSide && srcW > 0 && srcH > 0) {
-                        val scale = maxSide.toFloat() / largest.toFloat()
-                        decoder.setTargetSize(
-                            (srcW * scale).roundToInt().coerceAtLeast(1),
-                            (srcH * scale).roundToInt().coerceAtLeast(1)
-                        )
+                    val (dstW, dstH) = computeDecodeDimensions(
+                        srcW = info.size.width,
+                        srcH = info.size.height,
+                        targetSide = targetSide,
+                        fillCrop = fillCrop
+                    )
+                    if (dstW > 0 && dstH > 0) {
+                        decoder.setTargetSize(dstW, dstH)
                     }
                 }
             }.getOrNull()
@@ -340,10 +391,12 @@ class LocalMediaThumbnailFetcher(
             }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
 
-            val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxSide)
+            val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, targetSide)
+            val mime = bounds.outMimeType?.lowercase().orEmpty()
+            val supportsAlpha = mime.contains("png") || mime.contains("webp") || mime.contains("gif")
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
+                inPreferredConfig = if (supportsAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
             }
             val rawBmp = context.contentResolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, decodeOpts)
@@ -359,7 +412,8 @@ class LocalMediaThumbnailFetcher(
     }
 
     private fun decodeImageFromFile(file: File, targetSize: Size): Bitmap? {
-        val maxSide = max(targetSize.width, targetSize.height)
+        val targetSide = max(targetSize.width, targetSize.height)
+        val fillCrop = options.scale == Scale.FILL
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val decoded = runCatching {
@@ -368,15 +422,14 @@ class LocalMediaThumbnailFetcher(
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.memorySizePolicy = ImageDecoder.MEMORY_POLICY_LOW_RAM
                     decoder.isMutableRequired = false
-                    val srcW = info.size.width
-                    val srcH = info.size.height
-                    val largest = max(srcW, srcH)
-                    if (largest > maxSide && srcW > 0 && srcH > 0) {
-                        val scale = maxSide.toFloat() / largest.toFloat()
-                        decoder.setTargetSize(
-                            (srcW * scale).roundToInt().coerceAtLeast(1),
-                            (srcH * scale).roundToInt().coerceAtLeast(1)
-                        )
+                    val (dstW, dstH) = computeDecodeDimensions(
+                        srcW = info.size.width,
+                        srcH = info.size.height,
+                        targetSide = targetSide,
+                        fillCrop = fillCrop
+                    )
+                    if (dstW > 0 && dstH > 0) {
+                        decoder.setTargetSize(dstW, dstH)
                     }
                 }
             }.getOrNull()
@@ -388,9 +441,11 @@ class LocalMediaThumbnailFetcher(
             BitmapFactory.decodeFile(file.absolutePath, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
 
+            val mime = bounds.outMimeType?.lowercase().orEmpty()
+            val supportsAlpha = mime.contains("png") || mime.contains("webp") || mime.contains("gif")
             val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxSide)
-                inPreferredConfig = Bitmap.Config.RGB_565
+                inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, targetSide)
+                inPreferredConfig = if (supportsAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
             }
             val rawBmp = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
                 ?: return@runCatching null
@@ -482,6 +537,7 @@ class LocalMediaThumbnailFetcher(
         private const val MIN_THUMB_PX = 160
         private const val DEFAULT_THUMB_PX = 384
         private const val MAX_THUMB_PX = 512
+        private const val MAX_FILL_LONG_SIDE_PX = 1080
         private const val MIN_VALID_THUMB_BYTES = 128L
         private const val MAX_CONCURRENT_LOCAL_DECODES = 10
         private const val MAX_CONCURRENT_VIDEO_FALLBACK_DECODES = 3
@@ -491,6 +547,37 @@ class LocalMediaThumbnailFetcher(
         private val decodeSemaphore = Semaphore(MAX_CONCURRENT_LOCAL_DECODES)
         // Separate semaphore for heavy MediaMetadataRetriever fallback so slow videos never starve fast thumbnails
         private val videoFallbackSemaphore = Semaphore(MAX_CONCURRENT_VIDEO_FALLBACK_DECODES)
+
+        /**
+         * Computes aspect-preserving target decode dimensions. In [fillCrop] mode (grid squares),
+         * targets the shorter side >= [targetSide] (capped by [MAX_FILL_LONG_SIDE_PX]) so tall
+         * portraits and wide landscapes remain razor-sharp when center-cropped to 1:1.
+         */
+        internal fun computeDecodeDimensions(
+            srcW: Int,
+            srcH: Int,
+            targetSide: Int,
+            fillCrop: Boolean
+        ): Pair<Int, Int> {
+            if (srcW <= 0 || srcH <= 0 || targetSide <= 0) return 0 to 0
+            val largest = max(srcW, srcH)
+            val smallest = min(srcW, srcH)
+            if (!fillCrop) {
+                if (largest <= targetSide) return 0 to 0
+                val scale = targetSide.toFloat() / largest.toFloat()
+                return (srcW * scale).roundToInt().coerceAtLeast(1) to
+                    (srcH * scale).roundToInt().coerceAtLeast(1)
+            }
+            val fillScale = if (smallest > targetSide) targetSide.toFloat() / smallest.toFloat() else 1f
+            val capScale = if (largest * fillScale > MAX_FILL_LONG_SIDE_PX) {
+                MAX_FILL_LONG_SIDE_PX.toFloat() / largest.toFloat()
+            } else {
+                fillScale
+            }
+            if (capScale >= 0.99f) return 0 to 0
+            return (srcW * capScale).roundToInt().coerceAtLeast(1) to
+                (srcH * capScale).roundToInt().coerceAtLeast(1)
+        }
 
         internal fun computeInSampleSize(srcWidth: Int, srcHeight: Int, targetMaxSide: Int): Int {
             val largest = max(srcWidth, srcHeight)

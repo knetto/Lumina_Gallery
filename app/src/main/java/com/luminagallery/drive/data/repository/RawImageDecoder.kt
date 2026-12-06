@@ -72,7 +72,8 @@ class RawImageDecoder(
             val thumbBytes = exif.thumbnailBytes ?: return@runCatching null
             val rawBmp = BitmapFactory.decodeByteArray(thumbBytes, 0, thumbBytes.size)
                 ?: return@runCatching null
-            applyExifOrientation(rawBmp, exif.rotationDegrees)
+            val oriented = applyExifOrientation(rawBmp, exif.rotationDegrees)
+            ThumbnailLetterboxTrimmer.trimBlackBarsIfNeeded(oriented)
         }.getOrNull()
 
         if (embeddedBitmap != null) {

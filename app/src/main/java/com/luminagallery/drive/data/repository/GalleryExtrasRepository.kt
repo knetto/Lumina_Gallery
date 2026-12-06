@@ -24,6 +24,7 @@ import com.luminagallery.drive.domain.model.LocationPhotoGroup
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.StoriesFeedData
 import com.luminagallery.drive.domain.model.StoryCategory
+import com.luminagallery.drive.domain.model.StoryPersonInput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -699,25 +700,26 @@ class GalleryExtrasRepository(
         }
 
     /**
-     * Generates the full Stories & Creative Studio feed:
-     *  - Living Hero Stories (On This Day, Trips, Weekend Escapes, Day Spotlights, Favorites)
-     *  - Visit-clustered Trip Recaps
-     *  - Ready-made Day & Trip Collages with diverse non-burst photo picks
-     *  - Auto-styled Magic Edits for recent days & trips
-     *  - Monthly, Seasonal, Video & RAW chapters
+     * Generates the curated Stories feed:
+     *  - Featured Memories (On This Day, Top Trips, Day Trips, People/Pets, Favorites)
+     *  - Trips & Day Trips
+     *  - People & Pets Spotlights (+ Together moments)
+     *  - Clean Collages built from Trips, Day Trips, People, and Pets
      */
     fun generateStoriesFeed(
         allMedia: List<MediaItem>,
         locations: List<LocationPhotoGroup>,
         favoriteStoryIds: Set<String>,
         favoriteItemIds: Set<String> = latestFavoriteItemIds,
-        dayLocations: Map<String, String> = locationProgressFlow.value.dayLocations
+        dayLocations: Map<String, String> = locationProgressFlow.value.dayLocations,
+        people: List<StoryPersonInput> = emptyList()
     ): StoriesFeedData = StoryCurator.curateFeed(
         allMedia = allMedia,
         locations = locations,
         favoriteStoryIds = favoriteStoryIds,
         favoriteItemIds = favoriteItemIds,
-        dayLocations = dayLocations
+        dayLocations = dayLocations,
+        people = people
     )
 
     fun generateStories(

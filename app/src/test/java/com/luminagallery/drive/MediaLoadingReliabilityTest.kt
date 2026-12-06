@@ -10,6 +10,7 @@ import com.luminagallery.drive.data.repository.DriveThumbnailKeyer
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
 import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.LocalMediaThumbnailFetcher
+import com.luminagallery.drive.data.repository.ThumbnailLetterboxTrimmer
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
@@ -263,5 +264,81 @@ class MediaLoadingReliabilityTest {
             isTrashed = true
         )
         assertTrue(trashReq.isTrashed)
+    }
+
+    @Test
+    fun thumbnailLetterboxTrimmer_cropsBakedInBlackBarsWithoutTouchingCleanOrNightPhotos() {
+        val black = 0xFF000000.toInt()
+        val skyBlue = 0xFF4A90D9.toInt()
+        val transparent = 0x00000000
+
+        // 1. Symmetric top/bottom letterbox (e.g. 4:3 EXIF thumbnail of a 16:9 photo)
+        val letterbox = ThumbnailLetterboxTrimmer.detectBlackBars(160, 120) { _, y ->
+            if (y < 20 || y >= 100) black else skyBlue
+        }
+        assertTrue("Must detect top/bottom letterbox bars", letterbox != null)
+        assertTrue("Top bar must be trimmed", letterbox!!.top in 20..24)
+        assertTrue("Bottom bar must be trimmed", letterbox.bottom in 96..100)
+        assertEquals(0, letterbox.left)
+        assertEquals(160, letterbox.right)
+
+        // 2. Symmetric left/right pillarbox (e.g. Google Drive 16:9 thumbnail of a vertical 9:16 video)
+        val pillarbox = ThumbnailLetterboxTrimmer.detectBlackBars(320, 180) { x, _ ->
+            if (x < 96 || x >= 224) black else skyBlue
+        }
+        assertTrue("Must detect left/right pillarbox bars", pillarbox != null)
+        assertTrue("Left bar must be trimmed", pillarbox!!.left in 96..100)
+        assertTrue("Right bar must be trimmed", pillarbox.right in 220..224)
+        assertEquals(0, pillarbox.top)
+        assertEquals(180, pillarbox.bottom)
+
+        // 3. Clean edge-to-edge photo must never be touched
+        val clean = ThumbnailLetterboxTrimmer.detectBlackBars(200, 200) { _, _ -> skyBlue }
+        assertNull("Clean photo must return null (no crop)", clean)
+
+        // 4. Completely dark/black photo must never be over-cropped
+        val allDark = ThumbnailLetterboxTrimmer.detectBlackBars(200, 200) { _, _ -> black }
+        assertNull("All-black frame must return null", allDark)
+
+        // 5. Night sky with stars on top edge must NOT be mistaken for a solid black letterbox bar
+        val nightSky = ThumbnailLetterboxTrimmer.detectBlackBars(200, 200) { x, y ->
+            when {
+                y < 40 && x % 17 == 0 -> 0xFFDDDDDD.toInt() // starlight
+                y < 40 -> 0xFF080A14.toInt()
+                else -> 0xFF334455.toInt()
+            }
+        }
+        assertNull("Starry night sky must not be trimmed as letterbox", nightSky)
+
+        // 6. Transparent PNG margins must NOT be misclassified as opaque black bars
+        val transparentPng = ThumbnailLetterboxTrimmer.detectBlackBars(200, 200) { _, y ->
+            if (y < 40 || y >= 160) transparent else skyBlue
+        }
+        assertNull("Transparent margins must not be treated as black bars", transparentPng)
+    }
+
+    @Test
+    fun localThumbnailDecodeDimensions_fillsSquareGridTilesCrisplyAndCapsPanoramas() {
+        // 16:9 4K photo in fillCrop mode -> shorter side stays 360px (640x360), NOT shrunk to 360x202!
+        val (w169, h169) = LocalMediaThumbnailFetcher.computeDecodeDimensions(3840, 2160, 360, fillCrop = true)
+        assertEquals(640, w169)
+        assertEquals(360, h169)
+
+        // 9:16 portrait screenshot in fillCrop mode -> width stays 360px (360x640)
+        val (w916, h916) = LocalMediaThumbnailFetcher.computeDecodeDimensions(1080, 1920, 360, fillCrop = true)
+        assertEquals(360, w916)
+        assertEquals(640, h916)
+
+        // Extreme 6:1 panorama is safely capped at 1080px long side so memory stays bounded
+        val (wPano, hPano) = LocalMediaThumbnailFetcher.computeDecodeDimensions(6000, 1000, 360, fillCrop = true)
+        assertEquals(1080, wPano)
+        assertEquals(180, hPano)
+
+        // Multi-flag Drive thumbnail URL resizing
+        val multiFlag = DriveConstants.resizeThumbnailLink(
+            "https://lh3.googleusercontent.com/d/abc123=w220-h165-p-k-no",
+            "=s360"
+        )
+        assertEquals("https://lh3.googleusercontent.com/d/abc123=s360", multiFlag)
     }
 }

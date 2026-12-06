@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -88,6 +89,7 @@ import java.io.FileOutputStream
 internal fun SubjectCutoutStudioDialog(
     item: MediaItem,
     onCompletedMessage: (String) -> Unit,
+    onSwitchToPeople: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -203,12 +205,31 @@ internal fun SubjectCutoutStudioDialog(
                         )
                     }
                     else -> {
-                        Text(
-                            text = failedMessage ?: "Unable to lift subject from this photo.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color.White.copy(alpha = 0.78f),
-                            textAlign = TextAlign.Center
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Text(
+                                text = failedMessage ?: "Unable to lift subject from this photo.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.78f),
+                                textAlign = TextAlign.Center
+                            )
+                            if (onSwitchToPeople != null) {
+                                FilledTonalButton(
+                                    onClick = onSwitchToPeople,
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Face,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("People & pets", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -257,7 +278,22 @@ internal fun SubjectCutoutStudioDialog(
                         )
                     }
                 }
-                Spacer(Modifier.size(48.dp))
+                if (onSwitchToPeople != null) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.45f)
+                    ) {
+                        IconButton(onClick = onSwitchToPeople) {
+                            Icon(
+                                imageVector = Icons.Rounded.Face,
+                                contentDescription = "People & pets in photo",
+                                tint = Color.White
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.size(48.dp))
+                }
             }
 
             // Bottom floating control deck

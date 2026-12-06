@@ -84,6 +84,8 @@ import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import coil3.size.Precision
+import coil3.size.Scale
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.remote.DriveConstants
 import com.luminagallery.drive.data.repository.CollageLayoutMath
@@ -134,13 +136,17 @@ internal fun StoryPhotoImage(
         requestedMaxPx
     ) {
         if (item.isLocal && !item.localContentUri.isNullOrBlank()) {
-            val data: Any = if (item.isVideo) {
-                LocalThumbnailRequest(item.localContentUri, isVideo = true)
+            val useThumbFetcher = item.isVideo || requestedMaxPx <= 520
+            val data: Any = if (useThumbFetcher) {
+                LocalThumbnailRequest(item.localContentUri, isVideo = item.isVideo)
             } else {
                 item.localContentUri
             }
             ImageRequest.Builder(context)
                 .data(data)
+                .size(requestedMaxPx.coerceAtLeast(180))
+                .scale(Scale.FILL)
+                .precision(Precision.INEXACT)
                 .crossfade(180)
                 .build()
         } else {
@@ -155,6 +161,9 @@ internal fun StoryPhotoImage(
                         requestedMaxPx = requestedMaxPx
                     )
                 )
+                .size(requestedMaxPx.coerceAtLeast(180))
+                .scale(Scale.FILL)
+                .precision(Precision.INEXACT)
                 .memoryCacheKey(DriveConstants.stableThumbMemoryKey(item.id))
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(item.id))
                 .crossfade(160)

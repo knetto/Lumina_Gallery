@@ -228,7 +228,6 @@ fun HomeScreen(
     var showMoveSelectedSheet by remember { mutableStateOf(false) }
     var showMoveCopyPicturesSheet by remember { mutableStateOf(false) }
     var renameCollectionTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var activeStoryAccent by remember { mutableStateOf(Color(0xFF4E8BFF)) }
     var openCollageStudioSignal by remember { mutableIntStateOf(0) }
 
     BackHandler(enabled = uiState.isPictureSelectionMode || uiState.isAlbumSelectionMode) {
@@ -507,18 +506,6 @@ fun HomeScreen(
     val isDriveConnected = uiState.serviceAccountState is ServiceAccountState.Configured
     val isInAnySelectionMode = uiState.isPictureSelectionMode || uiState.isAlbumSelectionMode
 
-    // Dynamic editorial aurora wash when on Stories tab (smoothly shifts to match the active Hero Story!)
-    val storiesAmbientAlpha by animateFloatAsState(
-        targetValue = if (uiState.selectedTab == MainTab.STORIES) 1f else 0f,
-        animationSpec = tween(durationMillis = 360, easing = OneUiTabEasing),
-        label = "storiesGlow"
-    )
-    val animatedStoryAccent by animateColorAsState(
-        targetValue = activeStoryAccent,
-        animationSpec = tween(durationMillis = 520, easing = OneUiTabEasing),
-        label = "storiesAccent"
-    )
-
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = {
@@ -544,25 +531,6 @@ fun HomeScreen(
                 .fillMaxSize()
                 .padding(bottom = innerPadding.calculateBottomPadding())
         ) {
-            if (storiesAmbientAlpha > 0.01f) {
-                val isDarkBg = MaterialTheme.colorScheme.background.luminance() < 0.5f
-                val washColor = if (isDarkBg) {
-                    animatedStoryAccent.copy(alpha = 0.28f * storiesAmbientAlpha)
-                } else {
-                    animatedStoryAccent.copy(alpha = 0.20f * storiesAmbientAlpha)
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(310.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(washColor, Color.Transparent)
-                            )
-                        )
-                )
-            }
-
             Column(modifier = Modifier.fillMaxSize()) {
                 // Clean Samsung One UI Minimalist Top Header (zero clutter subtitles!)
                 SamsungTopHeaderBar(
@@ -1004,10 +972,10 @@ fun HomeScreen(
                                     isUnmeteredWifi = uiState.highResThumbnailsAllowed,
                                     onToggleFavoriteStory = viewModel::toggleFavoriteStory,
                                     onOpenLocations = onOpenLocations,
+                                    onOpenPeople = onOpenPeople,
                                     onOpenPhotoViewer = onOpenStoryMediaItem,
                                     onOpenPhotoEditor = onOpenPhotoEditor,
                                     onShowMessage = viewModel::showMessage,
-                                    onActiveHeroAccentChanged = { activeStoryAccent = it },
                                     openCollageStudioSignal = openCollageStudioSignal,
                                     modifier = Modifier.fillMaxSize()
                                 )

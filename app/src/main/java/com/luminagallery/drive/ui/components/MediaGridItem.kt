@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -58,6 +59,7 @@ import coil3.request.ImageRequest
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import coil3.size.Precision
+import coil3.size.Scale
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.remote.DriveConstants
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
@@ -147,6 +149,14 @@ fun MediaGridItem(
         }
     }
 
+    val useRgb565 = remember(item.mimeType, item.isVideo) {
+        if (item.isVideo) true
+        else {
+            val mime = item.mimeType.lowercase()
+            !mime.contains("png") && !mime.contains("webp") && !mime.contains("gif")
+        }
+    }
+
     val imageRequest = remember(
         item.isLocal,
         item.localContentUri,
@@ -154,6 +164,7 @@ fun MediaGridItem(
         item.thumbnailLink,
         item.isVideo,
         item.sizeBytes,
+        useRgb565,
         isUnmeteredWifi,
         isTrashed,
         retryAttempt
@@ -169,8 +180,9 @@ fun MediaGridItem(
                     )
                 )
                 .size(360)
+                .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(useRgb565)
                 .apply {
                     if (retryAttempt == 0) {
                         memoryCacheKey(DriveConstants.stableThumbMemoryKey(item.id))
@@ -192,8 +204,9 @@ fun MediaGridItem(
                     )
                 )
                 .size(360)
+                .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(useRgb565)
                 .apply {
                     if (retryAttempt == 0) {
                         memoryCacheKey(DriveConstants.stableThumbMemoryKey(item.id))
@@ -299,7 +312,9 @@ fun MediaGridItem(
                 .padding(insetPadding)
                 .clip(RoundedCornerShape(cornerRadius))
         } else {
-            Modifier.fillMaxSize()
+            Modifier
+                .fillMaxSize()
+                .clipToBounds()
         }
 
         // Note: Intentionally avoid Modifier.sharedElement() here because it hides the grid tile
