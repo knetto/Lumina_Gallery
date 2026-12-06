@@ -142,7 +142,8 @@ data class ViewerRoute(
 
 @Serializable
 data class SearchRoute(
-    val initialQuery: String = ""
+    val initialQuery: String = "",
+    val similarToItemId: String? = null
 )
 
 @Serializable
@@ -1051,10 +1052,11 @@ fun LuminaNavGraph(
                 composable<SearchRoute> { backStackEntry ->
                     val route = backStackEntry.toRoute<SearchRoute>()
                     val searchViewModel: SearchViewModel = viewModel(
-                        key = "search_${route.initialQuery}",
+                        key = "search_${route.initialQuery}_${route.similarToItemId.orEmpty()}",
                         factory = SearchViewModel.Factory(
                             container = container,
-                            initialQuery = route.initialQuery
+                            initialQuery = route.initialQuery,
+                            initialSimilarToItemId = route.similarToItemId
                         )
                     )
                     val lastViewedItemId by backStackEntry.lastViewedItemIdState()
@@ -1214,6 +1216,9 @@ fun LuminaNavGraph(
                             },
                             onSearchTag = { tag ->
                                 navController.navigate(SearchRoute(initialQuery = tag))
+                            },
+                            onFindSimilar = { itemId ->
+                                navController.navigate(SearchRoute(similarToItemId = itemId))
                             },
                             onDismiss = { safePopBackStack() }
                         )

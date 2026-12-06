@@ -6790,4 +6790,71 @@ class SmartRecognitionTest {
             tokPlain.tokenize("a bronze bust statue next to a person").toList()
         )
     }
+
+    @Test
+    fun v210Expansion_findSimilarExclusionSearchCreativeMathAndBilingualQueries() {
+        // 1. Visual "Find Similar Photos" int8 cosine ranking
+        val anchorFloat = FloatArray(SemanticEmbeddingCodec.EMBEDDING_DIM) { idx -> if (idx % 4 == 0) 1f else 0f }
+        val nearFloat = FloatArray(SemanticEmbeddingCodec.EMBEDDING_DIM) { idx -> if (idx % 4 == 0) 0.96f else if (idx % 4 == 1) 0.15f else 0f }
+        val farFloat = FloatArray(SemanticEmbeddingCodec.EMBEDDING_DIM) { idx -> if (idx % 4 == 2) 1f else 0f }
+        val anchorBlob = SemanticEmbeddingCodec.encodeInt8(anchorFloat)
+        val nearBlob = SemanticEmbeddingCodec.encodeInt8(nearFloat)
+        val farBlob = SemanticEmbeddingCodec.encodeInt8(farFloat)
+
+        val ranked = SemanticEmbeddingCodec.rankSimilarPhotos(
+            anchorBlob = anchorBlob,
+            photoBlobs = mapOf("anchor" to anchorBlob, "near" to nearBlob, "far" to farBlob),
+            excludeItemId = "anchor",
+            minScore = 0.65f
+        )
+        assertEquals("Similar photos must exclude anchor and keep only visually close match", listOf("near"), ranked.keys.toList())
+        assertTrue("Near visual match cosine must be > 0.90, got ${ranked["near"]}", (ranked["near"] ?: 0f) > 0.90f)
+
+        // 2. Natural-language exclusions + bilingual Dutch/English queries
+        val known = listOf(
+            SemanticEmbeddingCodec.NamedSearchTarget("p_sara", "Sara"),
+            SemanticEmbeddingCodec.NamedSearchTarget("p_bob", "Bob")
+        )
+        val noPeople = SemanticEmbeddingCodec.parsePersonAndSceneQuery("sunset without people", known)
+        assertTrue("sunset without people must set excludePeople=true", noPeople.excludePeople)
+        assertEquals("sunset", noPeople.remainingSceneQuery)
+
+        val dutchNoPeople = SemanticEmbeddingCodec.parsePersonAndSceneQuery("zonsondergang zonder mensen 2025", known)
+        assertTrue("zonsondergang zonder mensen must set excludePeople=true", dutchNoPeople.excludePeople)
+        assertEquals(2025, dutchNoPeople.yearFilter)
+        assertEquals("sunset", SemanticEmbeddingCodec.prepareSemanticQueryText(dutchNoPeople.remainingSceneQuery))
+
+        val withoutBob = SemanticEmbeddingCodec.parsePersonAndSceneQuery("Sara vacation without Bob", known)
+        assertEquals(listOf("p_sara"), withoutBob.matchedPersonIds)
+        assertEquals(listOf("p_bob"), withoutBob.excludedPersonIds)
+        assertEquals("vacation", withoutBob.remainingSceneQuery)
+        assertEquals("statue cows garden", SemanticEmbeddingCodec.prepareSemanticQueryText("standbeeld koeien tuin"))
+
+        // 3. AI Creative Studio math (U2-Net-P Subject Cutout & Depth Anything V2 Bokeh / Color Pop)
+        assertEquals(0, com.luminagallery.drive.data.repository.ai.AiCreativeMath.computeCutoutAlpha(0.10f))
+        assertEquals(255, com.luminagallery.drive.data.repository.ai.AiCreativeMath.computeCutoutAlpha(0.85f))
+        assertEquals(
+            "In-focus plane must have 0.0 blur weight",
+            0f,
+            com.luminagallery.drive.data.repository.ai.AiCreativeMath.computeOutOfFocusWeight(pixelDepth = 0.72f, focusDepth = 0.70f),
+            1e-4f
+        )
+        assertTrue(
+            "Distant background depth must get strong bokeh weight (> 0.85)",
+            com.luminagallery.drive.data.repository.ai.AiCreativeMath.computeOutOfFocusWeight(pixelDepth = 0.12f, focusDepth = 0.75f) > 0.85f
+        )
+        // Die-cut white sticker dilation expands a 1x1 center pixel by radius=2 into a 5x5 square
+        val mask = IntArray(9 * 9)
+        mask[4 * 9 + 4] = 255
+        val dilated = com.luminagallery.drive.data.repository.ai.AiCreativeMath.dilateAlphaMask(mask, 9, 9, radius = 2)
+        assertEquals(255, dilated[2 * 9 + 2])
+        assertEquals(255, dilated[6 * 9 + 6])
+        assertEquals(0, dilated[1 * 9 + 4])
+        val bounds = com.luminagallery.drive.data.repository.ai.AiCreativeMath.computeNonTransparentBounds(
+            alpha = dilated, width = 9, height = 9, minAlpha = 24, paddingPx = 1
+        )
+        assertNotNull(bounds)
+        assertEquals(1, bounds!!.left)
+        assertEquals(8, bounds.right)
+    }
 }

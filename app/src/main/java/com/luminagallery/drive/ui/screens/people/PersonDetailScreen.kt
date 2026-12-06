@@ -466,8 +466,21 @@ fun PersonDetailScreen(
                                             else ->
                                                 if (uiState.photos.size == 1) "1 photo" else "${uiState.photos.size} photos"
                                         }
+                                        var detectedPetBreed by remember(person.personId, person.coverCropPath) {
+                                            mutableStateOf<String?>(null)
+                                        }
+                                        LaunchedEffect(person.personId, person.coverCropPath, person.entityKind) {
+                                            if (person.isPet) {
+                                                detectedPetBreed = container.smartRecognitionManager.detectPetBreedLabel(
+                                                    personId = person.personId,
+                                                    cropPath = person.coverCropPath,
+                                                    entityKind = person.entityKind
+                                                )
+                                            }
+                                        }
                                         val originSummary = buildList {
-                                            person.petSpeciesLabel?.takeIf { person.isNamed }?.let { add(it) }
+                                            val petLabel = detectedPetBreed ?: person.petSpeciesLabel?.takeIf { person.isNamed }
+                                            petLabel?.let { add(it) }
                                             add(originBase)
                                             person.yearSpanLabel?.let { add(it) }
                                         }.joinToString(" · ")
@@ -813,7 +826,7 @@ fun PersonDetailScreen(
                                                                 modifier = Modifier.size(15.dp)
                                                             )
                                                         },
-                                                        label = { Text("Cameos (${uiState.cameosCount})") }
+                                                        label = { Text("In background (${uiState.cameosCount})") }
                                                     )
                                                 }
                                             }

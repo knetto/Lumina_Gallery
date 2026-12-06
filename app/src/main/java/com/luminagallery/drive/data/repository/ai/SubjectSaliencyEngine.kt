@@ -189,6 +189,13 @@ internal class SubjectSaliencyEngine(private val context: Context) {
     private var inputName: String = "input.1"
     private var unavailable = false
 
+    val isAvailable: Boolean
+        get() = !unavailable && (session != null || hasAsset(MODEL_ASSET_NAME))
+
+    private fun hasAsset(name: String): Boolean = runCatching {
+        context.assets.open(name).use { true }
+    }.getOrDefault(false)
+
     private val modelsDir: File by lazy {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
     }

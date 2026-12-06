@@ -27,6 +27,7 @@ import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartObjectChip
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SmartSceneCategoryChip
 import com.luminagallery.drive.data.repository.sync.SmartScanScheduler
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.MediaType
@@ -78,6 +79,9 @@ data class SearchUiState(
     val selectedPeople: List<PersonSummary> = emptyList(),
     val companionPeople: List<PersonSummary> = emptyList(),
     val suggestedObjects: List<SmartObjectChip> = emptyList(),
+    val smartScenes: List<SmartSceneCategoryChip> = emptyList(),
+    val similarAnchorItem: MediaItem? = null,
+    val isComputingSimilar: Boolean = false,
     val onlyWithText: Boolean = false,
     val ocrProgress: OcrIndexProgress = OcrIndexProgress(),
     val smartProgress: SmartIndexProgress = SmartIndexProgress(),
@@ -101,7 +105,7 @@ data class SearchUiState(
             (if (datePreset != DateFilterPreset.ANY) 1 else 0) +
             (if (onlyWithText) 1 else 0)
     val hasActiveSearch: Boolean
-        get() = query.isNotBlank() || selectedPeople.isNotEmpty() || hasActiveFilters
+        get() = query.isNotBlank() || selectedPeople.isNotEmpty() || similarAnchorItem != null || hasActiveFilters
 }
 
 private data class SearchQueryParams(
@@ -110,7 +114,8 @@ private data class SearchQueryParams(
     val fromEpochMs: Long?,
     val toEpochMs: Long?,
     val onlyWithText: Boolean = false,
-    val selectedPersonIds: Set<String> = emptySet()
+    val selectedPersonIds: Set<String> = emptySet(),
+    val similarAnchorId: String? = null
 )
 
 class SearchViewModel(
@@ -123,18 +128,25 @@ class SearchViewModel(
     private val preferencesManager: PreferencesManager,
     private val exportMediaUseCase: ExportMediaUseCase,
     private val networkMonitor: NetworkMonitor,
-    initialQuery: String = ""
+    initialQuery: String = "",
+    initialSimilarToItemId: String? = null
 ) : ViewModel() {
 
     private val queryFlow = MutableStateFlow(initialQuery)
     private val mediaTypeFlow = MutableStateFlow<MediaType?>(null)
     private val onlyWithTextFlow = MutableStateFlow(false)
     private val selectedPersonIdsFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val similarAnchorIdFlow = MutableStateFlow(initialSimilarToItemId?.takeIf { it.isNotBlank() })
+    private val similarAnchorBlobFlow = MutableStateFlow<Pair<String, ByteArray>?>(null)
+    private val isComputingSimilarFlow = MutableStateFlow(false)
     private val datePresetFlow = MutableStateFlow(DateFilterPreset.ANY)
     private val customRangeFlow = MutableStateFlow(CustomRangeState())
     private val localCameraVersionFlow = MutableStateFlow(0)
 
     init {
+        if (!initialSimilarToItemId.isNullOrBlank()) {
+            resolveSimilarAnchorEmbedding(initialSimilarToItemId)
+        }
         viewModelScope.launch(Dispatchers.IO) {
             // Defer background scanning briefly so opening Search renders at 120fps on Frame 0
             delay(650L)
@@ -180,10 +192,12 @@ class SearchViewModel(
         mediaTypeFlow,
         datePresetFlow,
         customRangeFlow,
-        combine(onlyWithTextFlow, selectedPersonIdsFlow) { onlyText, personIds -> onlyText to personIds }
-    ) { query, type, preset, custom, (onlyText, personIds) ->
+        combine(onlyWithTextFlow, selectedPersonIdsFlow, similarAnchorIdFlow) { onlyText, personIds, simId ->
+            Triple(onlyText, personIds, simId)
+        }
+    ) { query, type, preset, custom, (onlyText, personIds, simId) ->
         val (from, to) = resolveDateRange(preset, custom.localFromMs, custom.localToMs)
-        SearchQueryParams(query, type, from, to, onlyText, personIds)
+        SearchQueryParams(query, type, from, to, onlyText, personIds, simId)
     }
 
     // Combined offline index excluding locked & hidden albums (and Drive descendants)
@@ -232,8 +246,9 @@ class SearchViewModel(
         filterParamsFlow,
         allSearchableMediaFlow,
         enrichmentFlow,
-        localCameraVersionFlow
-    ) { params, allMedia, enrich, _ ->
+        localCameraVersionFlow,
+        combine(similarAnchorBlobFlow, isComputingSimilarFlow) { blob, busy -> blob to busy }
+    ) { params, allMedia, enrich, _, (similarBlobPair, isComputingSimilar) ->
         val visibleIds = allMedia.mapTo(HashSet(allMedia.size)) { it.id }
 
         // Build privacy-filtered People summaries & photo -> person names map from ONLY visible (unlocked) photos
@@ -372,11 +387,52 @@ class SearchViewModel(
             true
         }
 
+        val visibleSemanticBlobs = HashMap<String, ByteArray>()
+        for ((itemId, entry) in enrich.smartIndexByItem) {
+            if (itemId in visibleIds && entry.semanticEmbeddingBlob.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                visibleSemanticBlobs[itemId] = entry.semanticEmbeddingBlob
+            }
+        }
         val hasSemanticEmbeddings = smartRecognitionManager.isSemanticSearchAvailable &&
-            enrich.smartIndexByItem.values.any { it.semanticEmbeddingBlob.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+            visibleSemanticBlobs.isNotEmpty()
+        val smartScenes = if (hasSemanticEmbeddings && params.query.isBlank() && params.similarAnchorId == null) {
+            smartRecognitionManager.computeSmartSceneCategories(
+                photoBlobs = visibleSemanticBlobs,
+                minCount = 2,
+                maxCategories = 8
+            )
+        } else {
+            emptyList()
+        }
+        val similarAnchorItem = params.similarAnchorId?.let { anchorId ->
+            allMedia.firstOrNull { it.id == anchorId }
+        }
         var semanticMatchCount = 0
 
-        val filtered = if (tokens.isEmpty()) {
+        val filtered = if (params.similarAnchorId != null) {
+            val anchorBlob = enrich.smartIndexByItem[params.similarAnchorId]?.semanticEmbeddingBlob
+                ?.takeIf { it.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+                ?: similarBlobPair?.takeIf { it.first == params.similarAnchorId }?.second
+            if (anchorBlob != null && visibleSemanticBlobs.isNotEmpty()) {
+                val allowedBlobs = HashMap<String, ByteArray>(structuralCandidates.size)
+                val itemById = HashMap<String, MediaItem>(structuralCandidates.size)
+                for (item in structuralCandidates) {
+                    itemById[item.id] = item
+                    visibleSemanticBlobs[item.id]?.let { allowedBlobs[item.id] = it }
+                }
+                val ranked = SemanticEmbeddingCodec.rankSimilarPhotos(
+                    anchorBlob = anchorBlob,
+                    photoBlobs = allowedBlobs,
+                    excludeItemId = params.similarAnchorId,
+                    minScore = 0.66f,
+                    maxResults = 90
+                )
+                semanticMatchCount = ranked.size
+                ranked.keys.mapNotNull { itemById[it] }
+            } else {
+                emptyList()
+            }
+        } else if (tokens.isEmpty()) {
             structuralCandidates
         } else {
             val rawQuery = params.query.trim()
@@ -385,7 +441,10 @@ class SearchViewModel(
                 if (cleanName.length >= 2) SemanticEmbeddingCodec.NamedSearchTarget(p.personId, cleanName) else null
             }
             val parsed = SemanticEmbeddingCodec.parsePersonAndSceneQuery(rawQuery, namedTargets)
-            val hasParsedScope = parsed.matchedPersonIds.isNotEmpty() || parsed.yearFilter != null
+            val hasParsedScope = parsed.matchedPersonIds.isNotEmpty() ||
+                parsed.excludedPersonIds.isNotEmpty() ||
+                parsed.excludePeople ||
+                parsed.yearFilter != null
 
             val scopedCandidates = if (hasParsedScope) {
                 val parsedPersonPhotoIds: Set<String>? = if (parsed.matchedPersonIds.isNotEmpty()) {
@@ -396,9 +455,21 @@ class SearchViewModel(
                     }
                     acc.orEmpty()
                 } else null
+                val excludedPersonPhotoIds: Set<String> = if (parsed.excludedPersonIds.isNotEmpty()) {
+                    val acc = HashSet<String>()
+                    for (pid in parsed.excludedPersonIds) {
+                        visiblePeople.firstOrNull { it.personId == pid }?.photoIds?.let(acc::addAll)
+                    }
+                    acc
+                } else emptySet()
                 val cal = if (parsed.yearFilter != null) java.util.Calendar.getInstance() else null
                 structuralCandidates.filter { item ->
                     if (parsedPersonPhotoIds != null && item.id !in parsedPersonPhotoIds) return@filter false
+                    if (excludedPersonPhotoIds.isNotEmpty() && item.id in excludedPersonPhotoIds) return@filter false
+                    if (parsed.excludePeople) {
+                        val fc = enrich.smartIndexByItem[item.id]?.faceCount ?: 0
+                        if (fc > 0) return@filter false
+                    }
                     if (parsed.yearFilter != null && cal != null) {
                         if (item.createdTimeEpochMs <= 0L) return@filter false
                         cal.timeInMillis = item.createdTimeEpochMs
@@ -485,6 +556,9 @@ class SearchViewModel(
             selectedPeople = selectedPeopleList,
             companionPeople = companionPeople,
             suggestedObjects = topObjects,
+            smartScenes = smartScenes,
+            similarAnchorItem = similarAnchorItem,
+            isComputingSimilar = isComputingSimilar,
             ocrProgress = enrich.ocrProgress,
             smartProgress = enrich.smartProgress,
             isSemanticSearchReady = hasSemanticEmbeddings,
@@ -543,6 +617,9 @@ class SearchViewModel(
             selectedPeople = computed.selectedPeople,
             companionPeople = computed.companionPeople,
             suggestedObjects = computed.suggestedObjects,
+            smartScenes = computed.smartScenes,
+            similarAnchorItem = computed.similarAnchorItem,
+            isComputingSimilar = computed.isComputingSimilar,
             onlyWithText = controls.onlyWithText,
             ocrProgress = computed.ocrProgress,
             smartProgress = computed.smartProgress,
@@ -755,6 +832,11 @@ class SearchViewModel(
     }
 
     fun onQueryChanged(value: String) {
+        if (value.isNotBlank() && similarAnchorIdFlow.value != null) {
+            similarAnchorIdFlow.value = null
+            similarAnchorBlobFlow.value = null
+            isComputingSimilarFlow.value = false
+        }
         queryFlow.value = value
     }
 
@@ -944,6 +1026,41 @@ class SearchViewModel(
         val smartProgress: SmartIndexProgress
     )
 
+    fun setSimilarToItem(itemId: String?) {
+        val clean = itemId?.takeIf { it.isNotBlank() }
+        similarAnchorIdFlow.value = clean
+        if (clean != null) {
+            queryFlow.value = ""
+            resolveSimilarAnchorEmbedding(clean)
+        } else {
+            similarAnchorBlobFlow.value = null
+            isComputingSimilarFlow.value = false
+        }
+    }
+
+    private fun resolveSimilarAnchorEmbedding(itemId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            isComputingSimilarFlow.value = true
+            try {
+                val cached = smartRecognitionManager.getCachedSmartIndexMap()[itemId]?.semanticEmbeddingBlob
+                if (cached != null && cached.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+                    similarAnchorBlobFlow.value = itemId to cached
+                    return@launch
+                }
+                val item = localMediaRepository.getCachedAllMedia().firstOrNull { it.id == itemId }
+                    ?: repository.getCachedAllMedia().firstOrNull { it.id == itemId }
+                if (item != null) {
+                    val computed = smartRecognitionManager.ensureSemanticEmbeddingForItem(item)
+                    if (computed != null) {
+                        similarAnchorBlobFlow.value = itemId to computed
+                    }
+                }
+            } finally {
+                isComputingSimilarFlow.value = false
+            }
+        }
+    }
+
     private data class SearchComputedResult(
         val results: List<MediaItem>,
         val recentSearches: List<String>,
@@ -953,6 +1070,9 @@ class SearchViewModel(
         val selectedPeople: List<PersonSummary>,
         val companionPeople: List<PersonSummary>,
         val suggestedObjects: List<SmartObjectChip>,
+        val smartScenes: List<SmartSceneCategoryChip> = emptyList(),
+        val similarAnchorItem: MediaItem? = null,
+        val isComputingSimilar: Boolean = false,
         val ocrProgress: OcrIndexProgress,
         val smartProgress: SmartIndexProgress,
         val isSemanticSearchReady: Boolean = false,
@@ -982,7 +1102,8 @@ class SearchViewModel(
 
     class Factory(
         private val container: AppContainer,
-        private val initialQuery: String = ""
+        private val initialQuery: String = "",
+        private val initialSimilarToItemId: String? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T = SearchViewModel(
@@ -995,7 +1116,8 @@ class SearchViewModel(
             preferencesManager = container.preferencesManager,
             exportMediaUseCase = container.exportMediaUseCase,
             networkMonitor = container.networkMonitor,
-            initialQuery = initialQuery
+            initialQuery = initialQuery,
+            initialSimilarToItemId = initialSimilarToItemId
         ) as T
     }
 }

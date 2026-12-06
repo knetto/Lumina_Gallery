@@ -222,7 +222,6 @@ fun PeopleScreen(
     var showCombineDialog by remember { mutableStateOf(false) }
     var combineSingleSourcePerson by remember { mutableStateOf<PersonSummary?>(null) }
     var showRebuildConfirmDialog by remember { mutableStateOf(false) }
-    var showTeachAiSheet by remember { mutableStateOf(false) }
     var renameTargetPerson by remember { mutableStateOf<PersonSummary?>(null) }
     var showHideSingleUnnamedDialog by remember { mutableStateOf<List<String>?>(null) }
     var fullPhotoPreview by remember { mutableStateOf<PersonPhotoPreviewRequest?>(null) }
@@ -274,10 +273,8 @@ fun PeopleScreen(
             var offset = 0
             if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0) offset += 1
             if (showCategoryChips) offset += 1
-            val hasTopReviewCard = !uiState.showHiddenSection && !uiState.isSelectionMode && (
-                (uiState.teachAiQueue.isNotEmpty() && !uiState.teachAiDismissed) ||
-                    uiState.mergeSuggestions.isNotEmpty()
-                )
+            val hasTopReviewCard = !uiState.showHiddenSection && !uiState.isSelectionMode &&
+                uiState.mergeSuggestions.isNotEmpty()
             if (hasTopReviewCard) offset += 1
             val recurring = if (uiState.showHiddenSection) {
                 activeList
@@ -676,23 +673,9 @@ fun PeopleScreen(
                     }
                 }
 
-                // Unified "Teach AI · Quick Review" card (aggregates high-impact merges, borderline
-                // named matches, stray outliers & suspicious non-face detections into 1 clean stack!)
-                val showTeachCard = !uiState.showHiddenSection && !uiState.isSelectionMode &&
-                    uiState.teachAiQueue.isNotEmpty() && !uiState.teachAiDismissed
+                // Clean merge suggestion card (core Combine workflow — no extra Teach AI clutter)
                 val topSuggestion = uiState.mergeSuggestions.firstOrNull()
-                if (showTeachCard) {
-                    item(key = "teach_ai_review_card", span = { GridItemSpan(maxLineSpan) }) {
-                        TeachAiQuickReviewBannerCard(
-                            items = uiState.teachAiQueue,
-                            onStartReview = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showTeachAiSheet = true
-                            },
-                            onDismiss = viewModel::dismissTeachAiBanner
-                        )
-                    }
-                } else if (!uiState.showHiddenSection && !uiState.isSelectionMode && topSuggestion != null) {
+                if (!uiState.showHiddenSection && !uiState.isSelectionMode && topSuggestion != null) {
                     item(key = "merge_suggestion_card", span = { GridItemSpan(maxLineSpan) }) {
                         MergeSuggestionCard(
                             suggestion = topSuggestion,
@@ -1037,26 +1020,6 @@ fun PeopleScreen(
     }
 
     // Drag-to-Combine confirmation dialog (dropping one person circle onto another)
-    if (showTeachAiSheet) {
-        if (uiState.teachAiQueue.isEmpty()) {
-            LaunchedEffect(Unit) { showTeachAiSheet = false }
-        } else {
-            TeachAiReviewSheet(
-                items = uiState.teachAiQueue,
-                isUnmeteredWifi = uiState.isUnmeteredWifi,
-                onPositive = { item ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    viewModel.handleTeachAiPositive(item)
-                },
-                onNegative = { item ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    viewModel.handleTeachAiNegative(item)
-                },
-                onDismiss = { showTeachAiSheet = false }
-            )
-        }
-    }
-
     pendingDragCombinePair?.let { (dragged, target) ->
         val (primary, secondary) = remember(dragged.personId, target.personId) {
             PeopleViewModel.resolveCombineOrder(dragged = dragged, target = target)

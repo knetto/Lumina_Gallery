@@ -210,6 +210,7 @@ fun ViewerScreen(
     onOpenEditor: (itemId: String, sourceUri: String, displayName: String, isLocal: Boolean) -> Unit = { _, _, _, _ -> },
     onOpenPerson: ((personId: String) -> Unit)? = null,
     onSearchTag: ((tag: String) -> Unit)? = null,
+    onFindSimilar: ((itemId: String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -236,6 +237,7 @@ fun ViewerScreen(
     // Viewer Power Action States (Motion Photo, Wallpaper, Rename, Move/Copy, Trim, Overflow Menu)
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showWallpaperSheet by remember { mutableStateOf(false) }
+    var showSubjectCutoutItem by remember { mutableStateOf<MediaItem?>(null) }
     var showMoveCopySheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showTrimSheet by remember { mutableStateOf(false) }
@@ -1307,6 +1309,24 @@ fun ViewerScreen(
                                     }
                                 }
                             )
+                            if (onFindSimilar != null && appContainer.smartRecognitionManager.isSemanticSearchAvailable) {
+                                DropdownMenuItem(
+                                    text = { Text("Find similar photos", color = Color.White) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onFindSimilar(currentItem.id)
+                                    }
+                                )
+                            }
+                            if (!currentItem.isRaw && appContainer.smartRecognitionManager.isSubjectCutoutAvailable) {
+                                DropdownMenuItem(
+                                    text = { Text("Lift subject (sticker)", color = Color.White) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showSubjectCutoutItem = currentItem
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Set as wallpaper", color = Color.White) },
                                 onClick = {
@@ -1622,7 +1642,27 @@ fun ViewerScreen(
                     viewModel.closeExifSheet()
                     searchFn(tag)
                 }
+            },
+            onFindSimilar = onFindSimilar?.let { simFn ->
+                {
+                    val targetId = (uiState.activeExifOverride ?: currentItem).id
+                    viewModel.closeExifSheet()
+                    simFn(targetId)
+                }
+            },
+            onLiftSubject = {
+                val targetItem = uiState.activeExifOverride ?: currentItem
+                viewModel.closeExifSheet()
+                showSubjectCutoutItem = targetItem
             }
+        )
+    }
+
+    showSubjectCutoutItem?.let { cutoutTarget ->
+        SubjectCutoutStudioDialog(
+            item = cutoutTarget,
+            onCompletedMessage = viewModel::showMessage,
+            onDismiss = { showSubjectCutoutItem = null }
         )
     }
 
@@ -1679,18 +1719,6 @@ fun ViewerScreen(
                 coroutineScope.launch {
                     appContainer.smartRecognitionManager.excludeSingleFaceDetection(faceIdToRemove)
                     viewModel.showMessage("Removed face detection")
-                }
-            },
-            onIgnoreSimilar = { faceIdToIgnore ->
-                activeTargetedFaceScan = null
-                coroutineScope.launch {
-                    val removedTotal = appContainer.smartRecognitionManager.teachNotAFaceAndIgnoreSimilar(faceIdToIgnore)
-                    val msg = if (removedTotal > 1) {
-                        "Ignored · removed $removedTotal similar non-face detections (undo in Settings)"
-                    } else {
-                        "Ignored similar non-faces across your library (undo in Settings)"
-                    }
-                    viewModel.showMessage(msg)
                 }
             },
             onDismiss = { activeTargetedFaceScan = null }

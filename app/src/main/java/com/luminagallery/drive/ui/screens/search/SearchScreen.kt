@@ -39,13 +39,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Label
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DateRangePicker
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -404,13 +407,65 @@ fun SearchScreen(
                     }
                 }
 
-                // Active filter / selected person pills (ONLY shown when something is actively filtered)
-                val showActivePills = !showFilterDrawer && (uiState.selectedPeople.isNotEmpty() || uiState.hasActiveFilters)
+                // Active filter / selected person / similar photo pills (ONLY shown when actively filtered)
+                val showActivePills = !showFilterDrawer && (
+                    uiState.selectedPeople.isNotEmpty() ||
+                        uiState.similarAnchorItem != null ||
+                        uiState.hasActiveFilters
+                    )
                 if (showActivePills) {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        uiState.similarAnchorItem?.let { anchor ->
+                            item(key = "active_similar") {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.primaryContainer
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)
+                                    ) {
+                                        if (uiState.isComputingSimilar) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ImageSearch,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = if (uiState.isComputingSimilar) {
+                                                "Finding similar photos…"
+                                            } else {
+                                                "Similar to ${anchor.name.substringBeforeLast('.')}"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Clear similar filter",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier
+                                                .size(15.dp)
+                                                .clickable { viewModel.setSimilarToItem(null) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         items(uiState.selectedPeople, key = { "active_person_${it.personId}" }) { activePerson ->
                             val originTracker = LocalAlbumTransitionOrigin.current
                             val navScopeId = LocalNavScopeId.current
@@ -544,6 +599,7 @@ fun SearchScreen(
             if (!uiState.hasActiveSearch) {
                 // MODE A: Calm, spacious Discovery Hub (no overwhelming chip walls or raw 10k photo dump)
                 val hasDiscoveryContent = uiState.suggestedPeople.isNotEmpty() ||
+                    uiState.smartScenes.isNotEmpty() ||
                     uiState.recentSearches.isNotEmpty() ||
                     uiState.suggestedObjects.isNotEmpty() ||
                     uiState.suggestedCities.isNotEmpty() ||
@@ -760,6 +816,68 @@ fun SearchScreen(
                                                             .size(14.dp)
                                                             .clickable { viewModel.removeRecentSearch(recent) }
                                                     )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2.5 Gemini-style Open-Vocabulary Smart Scenes (powered by MobileCLIP2-S0)
+                        if (uiState.smartScenes.isNotEmpty()) {
+                            item(key = "disc_smart_scenes") {
+                                SearchDiscoveryCard(title = "Smart scenes") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        for (rowItems in uiState.smartScenes.take(8).chunked(2)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                for (scene in rowItems) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(14.dp),
+                                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .clip(RoundedCornerShape(14.dp))
+                                                            .clickable {
+                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                viewModel.onQueryChanged(scene.query)
+                                                                viewModel.commitSearchHistory(scene.label)
+                                                            }
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.AutoAwesome,
+                                                                contentDescription = null,
+                                                                tint = MaterialTheme.colorScheme.primary,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                            Text(
+                                                                text = scene.label,
+                                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                                color = MaterialTheme.colorScheme.onSurface,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f)
+                                                            )
+                                                            Text(
+                                                                text = "${scene.photoCount}",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                if (rowItems.size == 1) {
+                                                    Spacer(modifier = Modifier.weight(1f))
                                                 }
                                             }
                                         }

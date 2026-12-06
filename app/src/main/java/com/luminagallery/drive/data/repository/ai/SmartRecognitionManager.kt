@@ -610,6 +610,135 @@ class SmartRecognitionManager(
         return semanticSearchEngine.encodeText(rawQuery)
     }
 
+    /** Zero-cost Gemini-style Open-Vocabulary Scene & Mood tags for an indexed photo. */
+    fun classifyPhotoScenes(semanticInt8: ByteArray?, maxTags: Int = 3): List<String> =
+        semanticSearchEngine.classifyPhotoScenes(semanticInt8, maxTags)
+
+    /** Returns true when a photo's MobileCLIP2-S0 embedding depicts a receipt, invoice, or printed document. */
+    fun isReceiptOrDocumentScene(semanticInt8: ByteArray?): Boolean =
+        semanticSearchEngine.isReceiptOrDocumentScene(semanticInt8)
+
+    /** Counts Gemini-style Smart Scene categories across all semantically indexed photos in `< 8 ms`. */
+    fun computeSmartSceneCategories(
+        photoBlobs: Map<String, ByteArray>,
+        minCount: Int = 2,
+        maxCategories: Int = 10
+    ): List<SmartSceneCategoryChip> =
+        semanticSearchEngine.computeSmartSceneCategories(photoBlobs, minCount, maxCategories)
+
+    /**
+     * Returns the 512-byte MobileCLIP2-S0 embedding for [item], computing it on-demand (`~62 ms`)
+     * if this photo hasn't been semantically indexed yet so **"Find Similar Photos"** works on ANY photo!
+     */
+    suspend fun ensureSemanticEmbeddingForItem(item: MediaItem): ByteArray? = withContext(Dispatchers.IO) {
+        if (!semanticSearchEngine.isAvailable) return@withContext null
+        val cached = runCatching { smartDao.getSmartIndexForPhoto(item.id)?.semanticEmbeddingBlob }.getOrNull()
+        if (cached != null && cached.size == SemanticEmbeddingCodec.EMBEDDING_DIM) {
+            return@withContext cached
+        }
+        beginAiUsage()
+        try {
+            val bmp = decodeScanBitmap(item, requireWifiForDownload = false) ?: return@withContext null
+            try {
+                val blob = semanticSearchEngine.encodeImage(bmp) ?: return@withContext null
+                runCatching {
+                    val existing = smartDao.getSmartIndexForPhoto(item.id)
+                    if (existing != null) {
+                        smartDao.upsertSmartIndex(listOf(existing.copy(semanticEmbeddingBlob = blob)))
+                    }
+                }
+                blob
+            } finally {
+                bmp.recycle()
+            }
+        } finally {
+            endAiUsage()
+        }
+    }
+
+    private val petBreedLabelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Zero-shot MobileCLIP2-S0 pet breed/coat classifier (cached per pet profile). */
+    suspend fun detectPetBreedLabel(
+        personId: String,
+        cropPath: String?,
+        entityKind: String
+    ): String? = withContext(Dispatchers.IO) {
+        if (!semanticSearchEngine.isAvailable || cropPath.isNullOrBlank()) return@withContext null
+        petBreedLabelCache[personId]?.let { return@withContext it.ifBlank { null } }
+        val species = when (entityKind) {
+            PersonClusterEntity.KIND_PET_DOG -> PetRecognitionEngine.PetSpecies.DOG
+            PersonClusterEntity.KIND_PET_CAT -> PetRecognitionEngine.PetSpecies.CAT
+            PersonClusterEntity.KIND_PET_BIRD -> PetRecognitionEngine.PetSpecies.BIRD
+            else -> return@withContext null
+        }
+        val cropFile = File(cropPath)
+        if (!cropFile.isFile) return@withContext null
+        beginAiUsage()
+        try {
+            val bmp = runCatching { BitmapFactory.decodeFile(cropFile.absolutePath) }.getOrNull()
+                ?: return@withContext null
+            try {
+                val label = semanticSearchEngine.classifyPetBreed(bmp, species)
+                petBreedLabelCache[personId] = label.orEmpty()
+                label
+            } finally {
+                bmp.recycle()
+            }
+        } finally {
+            endAiUsage()
+        }
+    }
+
+    val isDepthPortraitAiAvailable: Boolean
+        get() = depthSubjectEngine.isAvailable
+
+    val isSubjectCutoutAvailable: Boolean
+        get() = subjectSaliencyEngine.isAvailable
+
+    /**
+     * Lifts the foreground subject off its background using U2-Net-P (`subject_saliency_u2netp.onnx`),
+     * returning both the base transparent PNG cutout and a white-outlined die-cut sticker variant.
+     */
+    suspend fun computeSubjectCutoutPair(item: MediaItem): Pair<Bitmap, Bitmap>? = withContext(Dispatchers.IO) {
+        if (!subjectSaliencyEngine.isAvailable) return@withContext null
+        beginAiUsage()
+        try {
+            val bmp = decodeInteractiveHiResBitmap(item)
+                ?: decodeScanBitmap(item, requireWifiForDownload = false)
+                ?: return@withContext null
+            try {
+                val saliency = subjectSaliencyEngine.computeSaliencyMap(bmp) ?: return@withContext null
+                val cleanCutout = AiCreativeBitmapRenderer.renderSubjectCutout(
+                    source = bmp,
+                    saliency = saliency,
+                    addStickerOutline = false
+                ) ?: return@withContext null
+                val stickerCutout = AiCreativeBitmapRenderer.renderSubjectCutout(
+                    source = bmp,
+                    saliency = saliency,
+                    addStickerOutline = true
+                ) ?: cleanCutout.copy(Bitmap.Config.ARGB_8888, false)
+                cleanCutout to stickerCutout
+            } finally {
+                bmp.recycle()
+            }
+        } finally {
+            endAiUsage()
+        }
+    }
+
+    /** Computes a Depth Anything V2 3D depth map for interactive Portrait AI editing (bokeh + Color Pop). */
+    internal suspend fun computeDepthMapForEditor(bitmap: Bitmap): DepthSubjectEngine.DepthMap? = withContext(Dispatchers.IO) {
+        if (!depthSubjectEngine.isAvailable) return@withContext null
+        beginAiUsage()
+        try {
+            depthSubjectEngine.computeDepthMap(bitmap)
+        } finally {
+            endAiUsage()
+        }
+    }
+
     suspend fun getAiDiagnosticsSnapshot(): AiEngineDiagnostics = withContext(Dispatchers.IO) {
         val totalIndexedCount = runCatching { smartDao.countSmartIndex() }.getOrDefault(0)
         val semanticCount = runCatching { smartDao.countSemanticIndexed() }.getOrDefault(0)

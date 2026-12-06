@@ -339,7 +339,8 @@ enum class CleanOutCategory(val title: String, val description: String) {
     LARGE_FILES("Large videos & files", "Files larger than 50 MB taking up space"),
     DUPLICATES("Duplicate files", "Exact copies found across your storage"),
     BURST_SIMILAR("Similar burst shots", "Rapid shots taken within 2 seconds"),
-    OLD_SCREENSHOTS("Old screenshots", "Screenshots older than 30 days")
+    OLD_SCREENSHOTS("Old screenshots", "Screenshots older than 30 days"),
+    RECEIPTS_AND_DOCS("Receipts & documents", "Receipts, invoices & printed docs older than 14 days")
 }
 
 @Immutable

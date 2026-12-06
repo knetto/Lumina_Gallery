@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Camera
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.FilterCenterFocus
@@ -54,6 +55,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Grain
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.People
@@ -134,7 +136,9 @@ fun ExifMetadataBottomSheet(
     onDismiss: () -> Unit,
     onCopiedMessage: (String) -> Unit = {},
     onOpenPerson: ((personId: String) -> Unit)? = null,
-    onSearchTag: ((tag: String) -> Unit)? = null
+    onSearchTag: ((tag: String) -> Unit)? = null,
+    onFindSimilar: (() -> Unit)? = null,
+    onLiftSubject: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val container = LocalAppContainer.current
@@ -415,6 +419,84 @@ fun ExifMetadataBottomSheet(
                 }
             }
 
+            // 1.5 Smart AI Quick Actions (Find Similar Photos + Lift Subject / Sticker)
+            val showFindSimilar = onFindSimilar != null && container.smartRecognitionManager.isSemanticSearchAvailable && !item.isVideo
+            val showLiftSubject = onLiftSubject != null && container.smartRecognitionManager.isSubjectCutoutAvailable && !item.isVideo && !item.isRaw
+            if (showFindSimilar || showLiftSubject) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (showFindSimilar) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onFindSimilar?.invoke()
+                                }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ImageSearch,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Find similar",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    if (showLiftSubject) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = cardColor,
+                            modifier = Modifier
+                                .weight(1f)
+                                .border(0.7.dp, hairlineBorder, RoundedCornerShape(18.dp))
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onLiftSubject?.invoke()
+                                }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCut,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Lift subject",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2. Hero Camera & Shooting Settings Card (immediately visible on swipe-up)
             CameraSettingsCard(
                 item = item,
@@ -569,12 +651,27 @@ fun ExifMetadataBottomSheet(
                     if (person.isHidden) null else Triple(person, face.faceId, face.cropPath ?: person.coverCropPath)
                 }.distinctBy { it.first.personId }
             }
-            val detectedLabels = remember(smartIndex, onDemandLabels) {
+            val aiSceneTags = remember(smartIndex?.semanticEmbeddingBlob) {
+                container.smartRecognitionManager.classifyPhotoScenes(
+                    semanticInt8 = smartIndex?.semanticEmbeddingBlob,
+                    maxTags = 3
+                )
+            }
+            val detectedLabels = remember(smartIndex, onDemandLabels, aiSceneTags) {
                 val indexed = smartIndex?.labelsCsv.orEmpty()
                     .split(",")
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
-                if (indexed.isNotEmpty()) indexed else onDemandLabels
+                val base = if (indexed.isNotEmpty()) indexed else onDemandLabels
+                val merged = ArrayList<String>(aiSceneTags.size + base.size)
+                val seen = HashSet<String>()
+                for (scene in aiSceneTags) {
+                    if (seen.add(scene.lowercase(Locale.US))) merged.add(scene)
+                }
+                for (lbl in base) {
+                    if (seen.add(lbl.lowercase(Locale.US))) merged.add(lbl)
+                }
+                merged
             }
             Surface(
                 shape = RoundedCornerShape(24.dp),

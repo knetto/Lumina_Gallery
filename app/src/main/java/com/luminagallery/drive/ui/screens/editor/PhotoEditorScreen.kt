@@ -137,6 +137,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.exifinterface.media.ExifInterface
+import com.luminagallery.drive.data.repository.ai.AiCreativeBitmapRenderer
+import com.luminagallery.drive.data.repository.ai.DepthSubjectEngine
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
@@ -158,6 +160,7 @@ import android.graphics.ColorMatrix as AndroidColorMatrix
 private enum class EditorTab(val label: String, val icon: ImageVector) {
     ADJUST("Adjust", Icons.Rounded.Tune),
     FILTERS("Filters", Icons.Rounded.AutoAwesome),
+    PORTRAIT("Depth", Icons.Rounded.BlurOn),
     CROP("Crop", Icons.Rounded.Crop),
     MARKUP("Markup", Icons.Rounded.Draw)
 }
@@ -203,7 +206,11 @@ private data class EditorSnapshot(
     val warmth: Float = 0f,
     val fade: Float = 0f,
     val strokes: List<MarkupStroke> = emptyList(),
-    val texts: List<MarkupTextOverlay> = emptyList()
+    val texts: List<MarkupTextOverlay> = emptyList(),
+    val portraitBlur: Float = 0f,
+    val portraitColorPop: Float = 0f,
+    val portraitFocusX: Float = 0.5f,
+    val portraitFocusY: Float = 0.45f
 )
 
 /**
@@ -363,6 +370,16 @@ fun PhotoEditorScreen(
     var markupTexts by remember { mutableStateOf<List<MarkupTextOverlay>>(emptyList()) }
     var showAddTextDialog by remember { mutableStateOf(false) }
 
+    // Depth Portrait AI state (Depth Anything V2 Tap-to-Refocus Bokeh + Color Pop)
+    var portraitDepthMap by remember { mutableStateOf<DepthSubjectEngine.DepthMap?>(null) }
+    var isComputingDepth by remember { mutableStateOf(false) }
+    var portraitBlur by remember { mutableFloatStateOf(0f) }
+    var portraitColorPop by remember { mutableFloatStateOf(0f) }
+    var portraitFocusX by remember { mutableFloatStateOf(0.5f) }
+    var portraitFocusY by remember { mutableFloatStateOf(0.45f) }
+    var activePortraitSlider by remember { mutableIntStateOf(0) } // 0 = Bokeh Blur, 1 = Color Pop
+    var portraitPreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+
     // Undo / Redo history stack (up to 30 snapshots)
     var undoStack by remember { mutableStateOf<List<EditorSnapshot>>(emptyList()) }
     var redoStack by remember { mutableStateOf<List<EditorSnapshot>>(emptyList()) }
@@ -386,7 +403,11 @@ fun PhotoEditorScreen(
         warmth = warmth,
         fade = fade,
         strokes = markupStrokes,
-        texts = markupTexts
+        texts = markupTexts,
+        portraitBlur = portraitBlur,
+        portraitColorPop = portraitColorPop,
+        portraitFocusX = portraitFocusX,
+        portraitFocusY = portraitFocusY
     )
 
     fun restoreSnapshot(snap: EditorSnapshot) {
@@ -409,6 +430,10 @@ fun PhotoEditorScreen(
         fade = snap.fade
         markupStrokes = snap.strokes
         markupTexts = snap.texts
+        portraitBlur = snap.portraitBlur
+        portraitColorPop = snap.portraitColorPop
+        portraitFocusX = snap.portraitFocusX
+        portraitFocusY = snap.portraitFocusY
     }
 
     fun pushUndoCheckpoint() {
@@ -441,7 +466,8 @@ fun PhotoEditorScreen(
         activeFilter != PhotoFilterPreset.ORIGINAL ||
         abs(exposure) > 0.01f || abs(brightness) > 0.01f || abs(contrast) > 0.01f ||
         abs(saturation) > 0.01f || abs(warmth) > 0.01f || abs(fade) > 0.01f ||
-        markupStrokes.isNotEmpty() || markupTexts.isNotEmpty()
+        markupStrokes.isNotEmpty() || markupTexts.isNotEmpty() ||
+        portraitBlur > 0.01f || portraitColorPop > 0.01f
 
     fun requestClose() {
         if (isSaving) return
@@ -677,6 +703,10 @@ fun PhotoEditorScreen(
         fade = 0f
         markupStrokes = emptyList()
         markupTexts = emptyList()
+        portraitBlur = 0f
+        portraitColorPop = 0f
+        portraitFocusX = 0.5f
+        portraitFocusY = 0.45f
     }
 
     fun valueForTool(tool: AdjustTool): Float = when (tool) {
@@ -714,6 +744,11 @@ fun PhotoEditorScreen(
         val finalCropTop = cropTop
         val finalCropRight = cropRight
         val finalCropBottom = cropBottom
+        val finalPortraitBlur = portraitBlur
+        val finalPortraitColorPop = portraitColorPop
+        val finalFocusX = portraitFocusX
+        val finalFocusY = portraitFocusY
+        val cachedDepthForExport = portraitDepthMap
         val fallbackPreviewBmp = transformedBitmap
 
         scope.launch {
@@ -746,11 +781,29 @@ fun PhotoEditorScreen(
                         }
                     } else null
 
-                    val bmp = hiResTransformed ?: fallbackPreviewBmp
+                    val baseBmp = hiResTransformed ?: fallbackPreviewBmp
                         ?: throw IOException("Unable to decode image for export")
-                    val shouldRecycleSource = hiResTransformed != null
+                    val portraitAppliedBmp = if (finalPortraitBlur > 0.01f || finalPortraitColorPop > 0.01f) {
+                        val depth = cachedDepthForExport
+                            ?: container.smartRecognitionManager.computeDepthMapForEditor(baseBmp)
+                        if (depth != null) {
+                            AiCreativeBitmapRenderer.renderDepthPortraitEffect(
+                                source = baseBmp,
+                                depth = depth,
+                                focusNormX = finalFocusX,
+                                focusNormY = finalFocusY,
+                                blurStrength = finalPortraitBlur,
+                                colorPopStrength = finalPortraitColorPop
+                            )
+                        } else null
+                    } else null
+                    val bmp = portraitAppliedBmp ?: baseBmp
+                    val shouldRecycleSource = (portraitAppliedBmp != null) || (hiResTransformed != null)
 
                     try {
+                        if (portraitAppliedBmp != null && hiResTransformed != null) {
+                            hiResTransformed.recycle()
+                        }
                         // 1. Render full transformed image with tone filter + free-angle straighten + markup
                         val fullCanvasBmp = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
                         val fullCanvas = Canvas(fullCanvasBmp)
@@ -1073,7 +1126,60 @@ fun PhotoEditorScreen(
                         CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
                     }
                     else -> {
-                        val activeBmp = if (isComparingOriginal) (sourceBitmap ?: transformedBitmap) else transformedBitmap
+                        // Lazily compute Depth Anything V2 map when opening Depth Portrait AI tab
+                        LaunchedEffect(activeTab, transformedBitmap) {
+                            val base = transformedBitmap ?: return@LaunchedEffect
+                            if (activeTab == EditorTab.PORTRAIT || portraitBlur > 0.01f || portraitColorPop > 0.01f) {
+                                isComputingDepth = true
+                                val computed = container.smartRecognitionManager.computeDepthMapForEditor(base)
+                                portraitDepthMap = computed
+                                isComputingDepth = false
+                            }
+                        }
+
+                        // Render smooth live Depth Bokeh + Color Pop preview on background thread
+                        LaunchedEffect(transformedBitmap, portraitDepthMap, portraitBlur, portraitColorPop, portraitFocusX, portraitFocusY) {
+                            val base = transformedBitmap
+                            val depth = portraitDepthMap
+                            if (base == null || depth == null || (portraitBlur <= 0.01f && portraitColorPop <= 0.01f)) {
+                                portraitPreviewBitmap = null
+                                return@LaunchedEffect
+                            }
+                            val rendered = withContext(Dispatchers.Default) {
+                                // Fast <= 1080px interactive preview so slider & tap-to-refocus feel snappy
+                                val maxPrev = 1080
+                                val scale = if (maxOf(base.width, base.height) > maxPrev) {
+                                    maxPrev.toFloat() / maxOf(base.width, base.height).toFloat()
+                                } else 1f
+                                val work = if (scale < 0.99f) {
+                                    Bitmap.createScaledBitmap(
+                                        base,
+                                        (base.width * scale).roundToInt().coerceAtLeast(32),
+                                        (base.height * scale).roundToInt().coerceAtLeast(32),
+                                        true
+                                    )
+                                } else base
+                                try {
+                                    AiCreativeBitmapRenderer.renderDepthPortraitEffect(
+                                        source = work,
+                                        depth = depth,
+                                        focusNormX = portraitFocusX,
+                                        focusNormY = portraitFocusY,
+                                        blurStrength = portraitBlur,
+                                        colorPopStrength = portraitColorPop
+                                    )
+                                } finally {
+                                    if (work !== base) work.recycle()
+                                }
+                            }
+                            portraitPreviewBitmap = rendered
+                        }
+
+                        val activeBmp = when {
+                            isComparingOriginal -> sourceBitmap ?: transformedBitmap
+                            portraitPreviewBitmap != null -> portraitPreviewBitmap!!
+                            else -> transformedBitmap
+                        }
                         val imgRect = remember(viewportSize, activeBmp.width, activeBmp.height) {
                             computeFittedRect(viewportSize, activeBmp.width, activeBmp.height)
                         }
@@ -1111,6 +1217,48 @@ fun PhotoEditorScreen(
                                                 scaleX = liveFillScale
                                                 scaleY = liveFillScale
                                             }
+                                    )
+                                }
+                            }
+
+                            // Interactive Tap-to-Refocus overlay for Depth Portrait AI
+                            if (!isComparingOriginal && activeTab == EditorTab.PORTRAIT && imgRect.width > 10f && imgRect.height > 10f) {
+                                ComposeCanvas(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(imgRect) {
+                                            detectTapGestures { tap ->
+                                                if (tap.x in imgRect.left..imgRect.right && tap.y in imgRect.top..imgRect.bottom) {
+                                                    pushUndoCheckpoint()
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    portraitFocusX = ((tap.x - imgRect.left) / imgRect.width).coerceIn(0.02f, 0.98f)
+                                                    portraitFocusY = ((tap.y - imgRect.top) / imgRect.height).coerceIn(0.02f, 0.98f)
+                                                    if (portraitBlur < 0.05f && portraitColorPop < 0.05f) {
+                                                        portraitBlur = 0.55f
+                                                    }
+                                                }
+                                            }
+                                        }
+                                ) {
+                                    val fx = imgRect.left + portraitFocusX * imgRect.width
+                                    val fy = imgRect.top + portraitFocusY * imgRect.height
+                                    val ringR = 26.dp.toPx()
+                                    drawCircle(
+                                        color = Color.Black.copy(alpha = 0.35f),
+                                        radius = ringR + 2.dp.toPx(),
+                                        center = Offset(fx, fy),
+                                        style = Stroke(width = 2.5.dp.toPx())
+                                    )
+                                    drawCircle(
+                                        color = accentColor,
+                                        radius = ringR,
+                                        center = Offset(fx, fy),
+                                        style = Stroke(width = 2.dp.toPx())
+                                    )
+                                    drawCircle(
+                                        color = accentColor,
+                                        radius = 3.dp.toPx(),
+                                        center = Offset(fx, fy)
                                     )
                                 }
                             }
@@ -1709,6 +1857,112 @@ fun PhotoEditorScreen(
                             }
                         }
 
+                        EditorTab.PORTRAIT -> {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (!container.smartRecognitionManager.isDepthPortraitAiAvailable) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(104.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Depth Anything V2 model not bundled in this build",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.White.copy(alpha = 0.6f)
+                                        )
+                                    }
+                                } else if (isComputingDepth && portraitDepthMap == null) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(104.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = accentColor,
+                                            strokeWidth = 2.5.dp,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = "Mapping 3D scene depth…",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = Color.White.copy(alpha = 0.8f)
+                                        )
+                                    }
+                                } else {
+                                    ProRulerSlider(
+                                        label = if (activePortraitSlider == 0) "Portrait bokeh blur" else "Color Pop background",
+                                        value = if (activePortraitSlider == 0) portraitBlur else portraitColorPop,
+                                        minValue = 0f,
+                                        maxValue = 1f,
+                                        accentColor = accentColor,
+                                        onDragStart = ::pushUndoCheckpoint,
+                                        onValueChange = { v ->
+                                            if (activePortraitSlider == 0) portraitBlur = v else portraitColorPop = v
+                                        },
+                                        onDoubleTapReset = {
+                                            pushUndoCheckpoint()
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            if (activePortraitSlider == 0) portraitBlur = 0f else portraitColorPop = 0f
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp)
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        listOf(0 to "Bokeh Blur", 1 to "Color Pop").forEach { (idx, label) ->
+                                            val sel = activePortraitSlider == idx
+                                            val activeVal = if (idx == 0) portraitBlur else portraitColorPop
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = if (sel) accentColor.copy(alpha = 0.22f) else Color(0xFF202028),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(50))
+                                                    .border(
+                                                        width = if (sel) 1.dp else 0.5.dp,
+                                                        color = if (sel) accentColor else Color.White.copy(alpha = 0.12f),
+                                                        shape = RoundedCornerShape(50)
+                                                    )
+                                                    .clickable {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        activePortraitSlider = idx
+                                                        if (activeVal < 0.04f) {
+                                                            pushUndoCheckpoint()
+                                                            if (idx == 0) portraitBlur = 0.55f else portraitColorPop = 0.90f
+                                                        }
+                                                    }
+                                            ) {
+                                                Text(
+                                                    text = if (activeVal > 0.02f) "$label ${(activeVal * 100).roundToInt()}%" else label,
+                                                    color = if (sel) Color.White else Color.White.copy(alpha = 0.72f),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = "Tap anywhere on the photo to change focus depth",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.52f),
+                                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                                    )
+                                }
+                            }
+                        }
+
                         EditorTab.CROP -> {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1902,20 +2156,20 @@ fun PhotoEditorScreen(
                     }
                 }
 
-                // 4. Clean Floating Studio Mode Switcher Pill (Adjust | Filters | Crop)
+                // 4. Clean Floating Studio Mode Switcher Pill (Adjust | Filters | Depth | Crop | Markup)
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = Color(0xFF16161C),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 22.dp)
+                        .padding(horizontal = 12.dp)
                         .border(0.7.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(50))
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         EditorTab.entries.forEach { tab ->
                             val selected = activeTab == tab
@@ -1933,7 +2187,7 @@ fun PhotoEditorScreen(
                                     }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(vertical = 9.dp),
+                                    modifier = Modifier.padding(vertical = 9.dp, horizontal = 2.dp),
                                     horizontalArrangement = Arrangement.Center,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -1941,14 +2195,16 @@ fun PhotoEditorScreen(
                                         imageVector = tab.icon,
                                         contentDescription = null,
                                         tint = if (selected) accentColor else Color.White.copy(alpha = 0.62f),
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(14.dp)
                                     )
-                                    Spacer(Modifier.width(6.dp))
+                                    Spacer(Modifier.width(3.dp))
                                     Text(
                                         text = tab.label,
                                         color = if (selected) Color.White else Color.White.copy(alpha = 0.62f),
-                                        fontSize = 12.5.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }

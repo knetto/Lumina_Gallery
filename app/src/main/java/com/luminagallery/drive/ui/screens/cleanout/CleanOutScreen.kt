@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Screenshot
 import androidx.compose.material.icons.rounded.Storage
@@ -213,12 +214,40 @@ class CleanOutViewModel(
             } else {
                 emptyMap()
             }
-            val groups = localMediaRepository.scanCleanOutSuggestions(
+            val baseGroups = localMediaRepository.scanCleanOutSuggestions(
                 items = allLocal,
                 ignoredIds = ignoredIds,
                 faceQualitiesByItemId = faceQualitiesByItemId,
                 semanticEmbeddingsByItemId = semanticEmbeddingsByItemId
             )
+            // AI-powered "Receipts & documents" clutter detector using MobileCLIP2-S0 embeddings
+            // (protects favorites, recent <14d items, videos, and any photo with faces/pets!)
+            val receiptGroup = if (smartRecognitionManager != null && smartRecognitionManager.isSemanticSearchAvailable) {
+                val favoriteIds = extrasRepository.latestFavoriteItemIds
+                val smartMap = smartRecognitionManager.getCachedSmartIndexMap()
+                val cutoffMs = System.currentTimeMillis() - 14L * 24L * 60L * 60L * 1000L
+                val receiptItems = allLocal.filter { item ->
+                    item.isLocal &&
+                        !item.isVideo &&
+                        !item.isRaw &&
+                        item.id !in ignoredIds &&
+                        item.id !in favoriteIds &&
+                        item.createdTimeEpochMs in 1L until cutoffMs &&
+                        smartMap[item.id]?.let { entry ->
+                            entry.faceCount == 0 &&
+                                smartRecognitionManager.isReceiptOrDocumentScene(entry.semanticEmbeddingBlob)
+                        } == true
+                }.sortedByDescending { it.createdTimeEpochMs }
+                if (receiptItems.isNotEmpty()) {
+                    CleanOutGroup(
+                        category = CleanOutCategory.RECEIPTS_AND_DOCS,
+                        items = receiptItems,
+                        reclaimableBytes = receiptItems.sumOf { it.sizeBytes },
+                        preselectedIds = receiptItems.mapTo(HashSet()) { it.id }
+                    )
+                } else null
+            } else null
+            val groups = if (receiptGroup != null) baseGroups + receiptGroup else baseGroups
             val cacheBytes = coilCacheManager.refreshDiskUsage()
             _uiState.update {
                 it.copy(
@@ -645,6 +674,7 @@ private fun CleanOutCategoryCard(
         CleanOutCategory.DUPLICATES -> Icons.Rounded.ContentCopy
         CleanOutCategory.BURST_SIMILAR -> Icons.Rounded.BurstMode
         CleanOutCategory.OLD_SCREENSHOTS -> Icons.Rounded.Screenshot
+        CleanOutCategory.RECEIPTS_AND_DOCS -> Icons.Rounded.Description
     }
 
     Surface(
