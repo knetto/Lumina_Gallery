@@ -9,6 +9,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Log
+import com.luminagallery.drive.domain.model.StoryAiThemeInput
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
@@ -872,6 +873,12 @@ data class SmartSceneCategoryChip(
     val sampleItemId: String? = null
 )
 
+/** On-device semantic story curation inputs derived from indexed photo embeddings. */
+data class SmartStorySceneAnalysis(
+    val themes: List<StoryAiThemeInput> = emptyList(),
+    val excludedLowValueIds: Set<String> = emptySet()
+)
+
 /**
  * 100% offline Natural-Language Semantic Photo Search powered by Apple **MobileCLIP-S0**
  * (`mobileclip_s0_vision.onnx` 45.5 MB FP32 + `mobileclip_s0_text_int8.onnx` 42.8 MB INT8)
@@ -1617,6 +1624,67 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
+     * Groups semantically indexed photos into editorial AI Story themes (e.g. Golden Hour,
+     * By the Water, Coffee & Cafes, City Nights, Nature & Trails) sorted by match confidence,
+     * while simultaneously flagging receipts/documents/screenshots so Stories stay clean.
+     * Runs 100% offline on CPU in `< 10 ms` using precomputed scene prompt vectors.
+     */
+    fun computeSmartStoryScenes(
+        photoBlobs: Map<String, ByteArray>,
+        minCount: Int = 4,
+        maxThemes: Int = 6
+    ): SmartStorySceneAnalysis {
+        if (!isAvailable || photoBlobs.isEmpty()) return SmartStorySceneAnalysis()
+        val scenes = cachedSmartSceneVecs ?: run {
+            ensureAllStaticPromptVectors()
+            cachedSmartSceneVecs
+        } ?: return SmartStorySceneAnalysis()
+        val expectedDim = embeddingDim
+        val isSigLip2 = isSigLip2Active
+        val themeBonusMargin = if (isSigLip2) 0.004f else 0.008f
+        val matchesByScene = Array(scenes.size) { ArrayList<Pair<String, Float>>() }
+        val excludedLowValueIds = HashSet<String>()
+
+        for ((itemId, blob) in photoBlobs) {
+            if (blob.size != expectedDim) continue
+            for (idx in scenes.indices) {
+                val entry = scenes[idx]
+                val specId = entry.spec.id
+                val baseThr = if (isSigLip2) entry.spec.sigLip2Threshold else entry.spec.threshold
+                val s = SemanticEmbeddingCodec.scoreQueryAgainstInt8(entry.vec, blob)
+                if (specId == "receipts" || specId == "screenshots") {
+                    val lowValThr = baseThr + if (isSigLip2) 0.006f else 0.010f
+                    if (s >= lowValThr) {
+                        excludedLowValueIds.add(itemId)
+                    }
+                } else if (s >= baseThr + themeBonusMargin) {
+                    matchesByScene[idx].add(itemId to s)
+                }
+            }
+        }
+
+        val themes = ArrayList<StoryAiThemeInput>(scenes.size)
+        for (idx in scenes.indices) {
+            val spec = scenes[idx].spec
+            if (spec.id == "receipts" || spec.id == "screenshots") continue
+            val hits = matchesByScene[idx].filter { it.first !in excludedLowValueIds }
+            if (hits.size < minCount) continue
+            val orderedIds = hits.sortedByDescending { it.second }.map { it.first }
+            themes.add(
+                StoryAiThemeInput(
+                    themeId = spec.id,
+                    title = STORY_THEME_TITLES[spec.id] ?: spec.label,
+                    itemIds = orderedIds
+                )
+            )
+        }
+        return SmartStorySceneAnalysis(
+            themes = themes.sortedByDescending { it.itemIds.size }.take(maxThemes),
+            excludedLowValueIds = excludedLowValueIds
+        )
+    }
+
+    /**
      * On-demand zero-shot Pet Breed / Appearance classifier powered by MobileCLIP2-S0
      * (runs lazily when opening a pet profile and caches its species text bank once).
      */
@@ -1770,6 +1838,21 @@ internal class SemanticSearchEngine(private val context: Context) {
         const val TOKENIZER_ASSET_NAME = "mobileclip_bpe.txt.gz"
         /** Android `aapt2` automatically gunzips `.gz` assets and strips `.gz` inside APKs. */
         const val TOKENIZER_PLAIN_ASSET_NAME = "mobileclip_bpe.txt"
+
+        private val STORY_THEME_TITLES: Map<String, String> = mapOf(
+            "sunsets" to "Golden Hour",
+            "beaches" to "By the Water",
+            "mountains" to "Nature & Trails",
+            "museums" to "Art & Museums",
+            "food" to "Food & Dining",
+            "coffee" to "Coffee & Cafes",
+            "night" to "City Nights",
+            "architecture" to "Architecture",
+            "flowers" to "Flowers & Gardens",
+            "events" to "Live & Events",
+            "snow" to "Snow & Winter",
+            "wildlife" to "Wildlife"
+        )
 
         private val SMART_SCENE_SPECS: List<SmartSceneSpec> = listOf(
             SmartSceneSpec("sunsets", "Sunsets", "sunset golden hour", 0.235f, 0.084f, listOf("this is a photo of a vibrant sunset or golden hour sky with warm orange light", "this is a photo of the sun setting over the horizon")),

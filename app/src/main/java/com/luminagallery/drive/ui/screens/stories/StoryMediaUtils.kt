@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -50,9 +51,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,6 +86,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.size.Precision
@@ -100,6 +105,8 @@ import com.luminagallery.drive.domain.model.GalleryStory
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.StoryDayBucket
 import com.luminagallery.drive.domain.model.StoryLook
+import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -122,62 +129,135 @@ internal fun StoryPhotoImage(
     modifier: Modifier = Modifier,
     colorFilter: ColorFilter? = null,
     requestedMaxPx: Int = 520,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    fallbackItems: List<MediaItem> = emptyList(),
+    showPlaceholderBackground: Boolean = true
 ) {
     val context = LocalContext.current
     val imageLoader = LocalGalleryImageLoader.current
-    val request = remember(
-        item.id,
-        item.isLocal,
-        item.isVideo,
-        item.localContentUri,
-        item.thumbnailLink,
-        isUnmeteredWifi,
-        requestedMaxPx
-    ) {
-        if (item.isLocal && !item.localContentUri.isNullOrBlank()) {
-            val useThumbFetcher = item.isVideo || requestedMaxPx <= 520
-            val data: Any = if (useThumbFetcher) {
-                LocalThumbnailRequest(item.localContentUri, isVideo = item.isVideo)
-            } else {
-                item.localContentUri
+    val candidates = remember(item.id, item.localContentUri, fallbackItems) {
+        val raw = buildList(fallbackItems.size + 1) {
+            add(item)
+            for (fb in fallbackItems) {
+                if (fb.id != item.id && !fb.isRaw) add(fb)
             }
-            ImageRequest.Builder(context)
-                .data(data)
-                .size(requestedMaxPx.coerceAtLeast(180))
-                .scale(Scale.FILL)
-                .precision(Precision.INEXACT)
-                .crossfade(180)
-                .build()
-        } else {
-            ImageRequest.Builder(context)
-                .data(
-                    DriveThumbnailRequest(
-                        fileId = item.id,
-                        thumbnailLink = item.thumbnailLink,
-                        isUnmeteredWifi = isUnmeteredWifi,
-                        isVideo = item.isVideo,
-                        sizeBytes = item.sizeBytes,
-                        requestedMaxPx = requestedMaxPx
-                    )
-                )
-                .size(requestedMaxPx.coerceAtLeast(180))
-                .scale(Scale.FILL)
-                .precision(Precision.INEXACT)
-                .memoryCacheKey(DriveConstants.stableThumbMemoryKey(item.id))
-                .diskCacheKey(DriveConstants.stableThumbDiskKey(item.id))
-                .crossfade(160)
-                .build()
+        }.distinctBy { it.id }
+        val loadable = raw.filter { !it.isLocal || !it.localContentUri.isNullOrBlank() }
+        (loadable.ifEmpty { raw }).take(8)
+    }
+
+    var fallbackIdx by remember(item.id) { mutableIntStateOf(0) }
+    var retryAttempt by remember(item.id) { mutableIntStateOf(0) }
+    var loadFailed by remember(item.id) { mutableStateOf(false) }
+    var isLoaded by remember(item.id) { mutableStateOf(false) }
+
+    val activeItem = candidates.getOrElse(fallbackIdx.coerceIn(0, candidates.lastIndex)) { item }
+
+    LaunchedEffect(activeItem.id, retryAttempt, fallbackIdx, loadFailed) {
+        if (!loadFailed) return@LaunchedEffect
+        when {
+            retryAttempt == 0 -> {
+                delay(240L)
+                loadFailed = false
+                retryAttempt = 1
+            }
+            fallbackIdx + 1 < candidates.size -> {
+                loadFailed = false
+                retryAttempt = 0
+                fallbackIdx += 1
+            }
+            retryAttempt == 1 -> {
+                delay(850L)
+                loadFailed = false
+                retryAttempt = 2
+            }
         }
+    }
+
+    val request = remember(
+        activeItem.id,
+        activeItem.isLocal,
+        activeItem.isVideo,
+        activeItem.localContentUri,
+        activeItem.thumbnailLink,
+        activeItem.effectiveWidth,
+        activeItem.effectiveHeight,
+        isUnmeteredWifi,
+        requestedMaxPx,
+        retryAttempt
+    ) {
+        val targetPx = requestedMaxPx.coerceAtLeast(180)
+        when {
+            activeItem.isLocal && !activeItem.localContentUri.isNullOrBlank() -> {
+                ImageRequest.Builder(context)
+                    .data(
+                        LocalThumbnailRequest(
+                            contentUri = activeItem.localContentUri,
+                            isVideo = activeItem.isVideo,
+                            retryAttempt = retryAttempt,
+                            expectedWidth = activeItem.effectiveWidth ?: 0,
+                            expectedHeight = activeItem.effectiveHeight ?: 0
+                        )
+                    )
+                    .size(targetPx)
+                    .scale(Scale.FILL)
+                    .precision(Precision.INEXACT)
+                    .placeholderMemoryCacheKey(DriveConstants.stableThumbMemoryKey(activeItem.id))
+                    .crossfade(if (retryAttempt == 0 && fallbackIdx == 0) 180 else 120)
+                    .build()
+            }
+            !activeItem.isLocal -> {
+                ImageRequest.Builder(context)
+                    .data(
+                        DriveThumbnailRequest(
+                            fileId = activeItem.id,
+                            thumbnailLink = activeItem.thumbnailLink,
+                            isUnmeteredWifi = isUnmeteredWifi,
+                            isVideo = activeItem.isVideo,
+                            sizeBytes = activeItem.sizeBytes,
+                            requestedMaxPx = targetPx,
+                            retryAttempt = retryAttempt
+                        )
+                    )
+                    .size(targetPx)
+                    .scale(Scale.FILL)
+                    .precision(Precision.INEXACT)
+                    .apply {
+                        if (retryAttempt == 0) {
+                            memoryCacheKey(DriveConstants.stableThumbMemoryKey(activeItem.id))
+                            diskCacheKey(DriveConstants.stableThumbDiskKey(activeItem.id))
+                        } else {
+                            placeholderMemoryCacheKey(DriveConstants.stableThumbMemoryKey(activeItem.id))
+                            diskCachePolicy(CachePolicy.WRITE_ONLY)
+                        }
+                    }
+                    .crossfade(160)
+                    .build()
+            }
+            else -> null
+        }
+    }
+
+    val placeholderModifier = if (showPlaceholderBackground && !isLoaded) {
+        modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh)
+    } else {
+        modifier
     }
 
     AsyncImage(
         model = request,
         imageLoader = imageLoader,
-        contentDescription = item.name,
+        contentDescription = activeItem.name,
         contentScale = contentScale,
         colorFilter = colorFilter,
-        modifier = modifier
+        onSuccess = {
+            loadFailed = false
+            isLoaded = true
+        },
+        onError = {
+            loadFailed = true
+        },
+        modifier = placeholderModifier
     )
 }
 
@@ -226,7 +306,7 @@ internal fun CollageLiveCanvas(
     requestedMaxPx: Int = 520,
     modifier: Modifier = Modifier
 ) {
-    val safeItems = remember(items) { items.take(9) }
+    val safeItems = remember(items) { items.distinctBy { it.id }.take(9) }
     val colorFilter = rememberStoryColorFilter(look, lookIntensity)
     val startColor by animateColorAsState(
         targetValue = Color(backdrop.startArgb),
@@ -314,98 +394,127 @@ internal fun CollageLiveCanvas(
             }
         }
 
-        // Photo Cells
-        cells.forEachIndexed { idx, cell ->
-            val photo = safeItems.getOrNull(idx) ?: return@forEachIndexed
-            val targetL = cell.left
-            val targetT = cell.top
-            val targetW = (cell.right - cell.left).coerceAtLeast(4f)
-            val targetH = (cell.bottom - cell.top).coerceAtLeast(4f)
+        // Photo Cells — keyed by photo.id so Shuffle Order, Tap-to-Swap, and Surprise Me
+        // all smoothly glide, resize, and rotate every photo across the canvas with spring physics.
+        safeItems.forEachIndexed { idx, photo ->
+            val cell = cells.getOrNull(idx) ?: return@forEachIndexed
+            key(photo.id) {
+                val targetL = cell.left
+                val targetT = cell.top
+                val targetW = (cell.right - cell.left).coerceAtLeast(4f)
+                val targetH = (cell.bottom - cell.top).coerceAtLeast(4f)
 
-            val animL = if (animateLayout) {
-                animateFloatAsState(targetL, spring(dampingRatio = 0.82f, stiffness = 420f), label = "cL$idx").value
-            } else targetL
-            val animT = if (animateLayout) {
-                animateFloatAsState(targetT, spring(dampingRatio = 0.82f, stiffness = 420f), label = "cT$idx").value
-            } else targetT
-            val animW = if (animateLayout) {
-                animateFloatAsState(targetW, spring(dampingRatio = 0.82f, stiffness = 420f), label = "cW$idx").value
-            } else targetW
-            val animH = if (animateLayout) {
-                animateFloatAsState(targetH, spring(dampingRatio = 0.82f, stiffness = 420f), label = "cH$idx").value
-            } else targetH
-            val animRot = if (animateLayout) {
-                animateFloatAsState(cell.rotationDeg, spring(dampingRatio = 0.75f, stiffness = 360f), label = "cR$idx").value
-            } else cell.rotationDeg
+                val animL = if (animateLayout) {
+                    animateFloatAsState(targetL, spring(dampingRatio = 0.78f, stiffness = 340f), label = "cL").value
+                } else targetL
+                val animT = if (animateLayout) {
+                    animateFloatAsState(targetT, spring(dampingRatio = 0.78f, stiffness = 340f), label = "cT").value
+                } else targetT
+                val animW = if (animateLayout) {
+                    animateFloatAsState(targetW, spring(dampingRatio = 0.78f, stiffness = 340f), label = "cW").value
+                } else targetW
+                val animH = if (animateLayout) {
+                    animateFloatAsState(targetH, spring(dampingRatio = 0.78f, stiffness = 340f), label = "cH").value
+                } else targetH
+                val animRot = if (animateLayout) {
+                    animateFloatAsState(cell.rotationDeg, spring(dampingRatio = 0.74f, stiffness = 320f), label = "cR").value
+                } else cell.rotationDeg
 
-            val isSelectedSwap = selectedSwapIndex == idx
-            val swapScale by animateFloatAsState(
-                targetValue = if (isSelectedSwap) 0.94f else 1f,
-                animationSpec = spring(dampingRatio = 0.65f, stiffness = 540f),
-                label = "swapScale$idx"
-            )
-
-            val cellWDp = with(density) { animW.toDp() }
-            val cellHDp = with(density) { animH.toDp() }
-            val cornerDp = with(density) { cornerPx.toDp() }
-            val accentColor = MaterialTheme.colorScheme.primary
-
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(animL.roundToInt(), animT.roundToInt()) }
-                    .size(cellWDp, cellHDp)
-                    .zIndex(if (isSelectedSwap) 20f else cell.zIndex)
-                    .graphicsLayer {
-                        rotationZ = animRot
-                        scaleX = swapScale
-                        scaleY = swapScale
+                // Subtle physical lift-and-settle pop whenever this photo moves to a new slot
+                val hopScale = remember { Animatable(1f) }
+                var lastSlotIdx by remember { mutableIntStateOf(idx) }
+                LaunchedEffect(idx, animateLayout) {
+                    if (animateLayout && lastSlotIdx != idx) {
+                        hopScale.snapTo(1f)
+                        hopScale.animateTo(1.045f, tween(85))
+                        hopScale.animateTo(1f, spring(dampingRatio = 0.62f, stiffness = 420f))
                     }
-                    .then(
-                        if (onTileClick != null) {
-                            Modifier.clickable { onTileClick(idx) }
-                        } else Modifier
-                    )
-            ) {
-                if (cell.isPolaroidCard) {
-                    val borderDp = with(density) { (min(animW, animH) * 0.055f).coerceIn(2.5f, 10f).toDp() }
-                    val bottomChinDp = borderDp * 2.65f
-                    val cardShape = RoundedCornerShape((cornerDp * 0.4f).coerceIn(2.dp, 8.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .shadow(elevation = if (animateLayout) 7.dp else 3.dp, shape = cardShape)
-                            .clip(cardShape)
-                            .background(Color(0xFFFCFAF5))
-                            .then(
-                                if (isSelectedSwap) Modifier.border(2.5.dp, accentColor, cardShape) else Modifier
-                            )
-                            .padding(start = borderDp, end = borderDp, top = borderDp, bottom = bottomChinDp)
-                    ) {
-                        StoryPhotoImage(
-                            item = photo,
-                            isUnmeteredWifi = isUnmeteredWifi,
-                            colorFilter = colorFilter,
-                            requestedMaxPx = requestedMaxPx,
-                            modifier = Modifier.fillMaxSize()
+                    lastSlotIdx = idx
+                }
+
+                val isSelectedSwap = selectedSwapIndex == idx
+                val swapScale by animateFloatAsState(
+                    targetValue = if (isSelectedSwap) 0.94f else 1f,
+                    animationSpec = spring(dampingRatio = 0.65f, stiffness = 540f),
+                    label = "swapScale"
+                )
+                val inFlight = animateLayout && (abs(animL - targetL) > 2f || abs(animT - targetT) > 2f)
+                val combinedScale = swapScale * hopScale.value
+
+                val cellWDp = with(density) { animW.toDp() }
+                val cellHDp = with(density) { animH.toDp() }
+                val cornerDp = with(density) { cornerPx.toDp() }
+                val accentColor = MaterialTheme.colorScheme.primary
+
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(animL.roundToInt(), animT.roundToInt()) }
+                        .size(cellWDp, cellHDp)
+                        .zIndex(
+                            when {
+                                isSelectedSwap -> 20f
+                                inFlight -> cell.zIndex + 6f + (idx * 0.05f)
+                                else -> cell.zIndex
+                            }
                         )
-                    }
-                } else {
-                    val shape = RoundedCornerShape(cornerDp)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(shape)
-                            .then(
-                                if (isSelectedSwap) Modifier.border(2.5.dp, accentColor, shape) else Modifier
-                            )
-                    ) {
-                        StoryPhotoImage(
-                            item = photo,
-                            isUnmeteredWifi = isUnmeteredWifi,
-                            colorFilter = colorFilter,
-                            requestedMaxPx = requestedMaxPx,
-                            modifier = Modifier.fillMaxSize()
+                        .graphicsLayer {
+                            rotationZ = animRot
+                            scaleX = combinedScale
+                            scaleY = combinedScale
+                        }
+                        .then(
+                            if (onTileClick != null) {
+                                Modifier.clickable { onTileClick(idx) }
+                            } else Modifier
                         )
+                ) {
+                    if (cell.isPolaroidCard) {
+                        val borderDp = with(density) { (min(animW, animH) * 0.055f).coerceIn(2.5f, 10f).toDp() }
+                        val bottomChinDp = borderDp * 2.65f
+                        val cardShape = RoundedCornerShape((cornerDp * 0.4f).coerceIn(2.dp, 8.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .shadow(
+                                    elevation = if (inFlight) 12.dp else if (animateLayout) 7.dp else 3.dp,
+                                    shape = cardShape
+                                )
+                                .clip(cardShape)
+                                .background(Color(0xFFFCFAF5))
+                                .then(
+                                    if (isSelectedSwap) Modifier.border(2.5.dp, accentColor, cardShape) else Modifier
+                                )
+                                .padding(start = borderDp, end = borderDp, top = borderDp, bottom = bottomChinDp)
+                        ) {
+                            StoryPhotoImage(
+                                item = photo,
+                                isUnmeteredWifi = isUnmeteredWifi,
+                                colorFilter = colorFilter,
+                                requestedMaxPx = requestedMaxPx,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    } else {
+                        val shape = RoundedCornerShape(cornerDp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(
+                                    if (inFlight) Modifier.shadow(elevation = 8.dp, shape = shape) else Modifier
+                                )
+                                .clip(shape)
+                                .then(
+                                    if (isSelectedSwap) Modifier.border(2.5.dp, accentColor, shape) else Modifier
+                                )
+                        ) {
+                            StoryPhotoImage(
+                                item = photo,
+                                isUnmeteredWifi = isUnmeteredWifi,
+                                colorFilter = colorFilter,
+                                requestedMaxPx = requestedMaxPx,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }

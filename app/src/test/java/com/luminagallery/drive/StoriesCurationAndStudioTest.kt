@@ -4,16 +4,19 @@ import com.luminagallery.drive.data.repository.CollageLayoutMath
 import com.luminagallery.drive.data.repository.CollageLayoutMode
 import com.luminagallery.drive.data.repository.StoryColorMatrixMath
 import com.luminagallery.drive.data.repository.StoryCurator
+import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.domain.model.CollageAspectRatio
 import com.luminagallery.drive.domain.model.ExifMetadata
 import com.luminagallery.drive.domain.model.LocationPhotoGroup
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.MediaType
 import com.luminagallery.drive.domain.model.PremadeCollageKind
+import com.luminagallery.drive.domain.model.StoryAiThemeInput
 import com.luminagallery.drive.domain.model.StoryCategory
 import com.luminagallery.drive.domain.model.StoryKind
 import com.luminagallery.drive.domain.model.StoryLook
 import com.luminagallery.drive.domain.model.StoryPersonInput
+import com.luminagallery.drive.ui.screens.stories.shuffleCollageItemsDifferent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -21,6 +24,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 import java.time.ZoneOffset
+import kotlin.random.Random
 
 class StoriesCurationAndStudioTest {
 
@@ -320,5 +324,195 @@ class StoriesCurationAndStudioTest {
                     it.layoutName == CollageLayoutMode.FILM_STRIP.name
             }
         )
+    }
+
+    @Test
+    fun storyCurator_showsRealPersonNamesAndNeverBackfillsSpotlightCards() {
+        val today = LocalDate.of(2026, 11, 23)
+        val photos = (1..8).map { i ->
+            makePhoto("p_$i", LocalDate.of(2026, 11, 20), hour = 9 + i)
+        }
+        val named = StoryPersonInput(
+            personId = "person_corne",
+            name = "Corné",
+            isPet = false,
+            isFavorite = false,
+            photoIds = setOf("p_1", "p_2", "p_3", "p_4")
+        )
+        val unnamedHeavy = StoryPersonInput(
+            personId = "person_unnamed_1",
+            name = "",
+            isPet = false,
+            isFavorite = true,
+            photoIds = setOf("p_1", "p_2", "p_3", "p_4", "p_5", "p_6", "p_7")
+        )
+
+        val feedWithNamed = StoryCurator.curateFeed(
+            allMedia = photos,
+            locations = emptyList(),
+            favoriteStoryIds = emptySet(),
+            people = listOf(unnamedHeavy, named),
+            today = today,
+            zone = utc
+        )
+        val peopleStories = feedWithNamed.stories.filter { it.category == StoryCategory.PERSON }
+        assertEquals("Only named humans should appear when user has named people", 1, peopleStories.size)
+        assertEquals("Corné", peopleStories.first().title)
+        assertFalse("Must never emit generic Spotlight title", peopleStories.any { it.title == "Spotlight" })
+
+        val feedWithoutNamed = StoryCurator.curateFeed(
+            allMedia = photos,
+            locations = emptyList(),
+            favoriteStoryIds = emptySet(),
+            people = listOf(unnamedHeavy),
+            today = today,
+            zone = utc
+        )
+        val fallbackPeople = feedWithoutNamed.stories.filter { it.category == StoryCategory.PERSON }
+        assertEquals(1, fallbackPeople.size)
+        assertNotEquals("Unnamed fallback must never say Spotlight", "Spotlight", fallbackPeople.first().title)
+        assertEquals("Person 1", fallbackPeople.first().title)
+    }
+
+    @Test
+    fun storyCurator_filtersOutRawAndUnreadableLocalItemsFromStoriesAndTrips() {
+        val today = LocalDate.of(2026, 11, 23)
+        val good = (1..4).map { i ->
+            makePhoto("good_$i", LocalDate.of(2026, 11, 20), hour = 10 + i)
+        }
+        val rawItem = makePhoto("raw_1", LocalDate.of(2026, 11, 20), hour = 16).copy(
+            name = "IMG_001.DNG",
+            mimeType = "image/x-adobe-dng",
+            mediaType = MediaType.RAW
+        )
+        val missingUri = makePhoto("broken_uri", LocalDate.of(2026, 11, 20), hour = 17).copy(
+            localContentUri = null
+        )
+        val zeroStub = makePhoto("broken_zero", LocalDate.of(2026, 11, 20), hour = 18).copy(
+            sizeBytes = 0L,
+            width = null,
+            height = null
+        )
+        val tripLoc = LocationPhotoGroup(
+            locationKey = "nl|amsterdam",
+            displayName = "Amsterdam",
+            country = "Netherlands",
+            subtitle = "Netherlands",
+            latitude = 52.37,
+            longitude = 4.89,
+            coverItem = rawItem,
+            items = listOf(rawItem, missingUri, zeroStub) + good
+        )
+
+        val feed = StoryCurator.curateFeed(
+            allMedia = listOf(rawItem, missingUri, zeroStub) + good,
+            locations = listOf(tripLoc),
+            favoriteStoryIds = emptySet(),
+            today = today,
+            zone = utc
+        )
+        val allStoryIds = feed.stories.flatMap { it.items }.map { it.id }.toSet()
+        assertFalse("RAW files must not appear in curated photo stories", "raw_1" in allStoryIds)
+        assertFalse("Local items without content URI must not appear", "broken_uri" in allStoryIds)
+        assertFalse("0-byte broken stubs without dimensions must not appear", "broken_zero" in allStoryIds)
+        assertTrue("Valid trip photos must remain", feed.stories.any { it.title == "Amsterdam" })
+    }
+
+    @Test
+    fun storyCurator_aiDeduplicationVisualEchoesThemesAndVibeCollages() {
+        val today = LocalDate.of(2026, 11, 23)
+
+        // Realistic high-dim semantic vectors: shared visual mood axis (dim 0) + unique photo detail (dim k)
+        // Pairwise cosine between any two echo/vibe shots = 0.90^2 = 0.81 (similar vibe, NOT near-duplicates!)
+        fun vibeBlob(detailDim: Int, dim: Int = SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM): ByteArray {
+            val vec = FloatArray(dim)
+            vec[0] = 0.90f
+            vec[detailDim] = 0.436f
+            return SemanticEmbeddingCodec.encodeInt8(vec)
+        }
+
+        fun orthogonalBlob(axisDim: Int, dim: Int = SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM): ByteArray {
+            val vec = FloatArray(dim)
+            vec[axisDim] = 1f
+            return SemanticEmbeddingCodec.encodeInt8(vec)
+        }
+
+        // 4 visually similar photos across 4 distinct weeks (cosine ~0.81 with each other, not near-duplicates!)
+        val echo1 = makePhoto("echo_1", LocalDate.of(2026, 8, 2), hour = 19)
+        val echo2 = makePhoto("echo_2", LocalDate.of(2026, 9, 5), hour = 19)
+        val echo3 = makePhoto("echo_3", LocalDate.of(2026, 10, 12), hour = 18)
+        val echo4 = makePhoto("echo_4", LocalDate.of(2026, 11, 18), hour = 18)
+
+        // 5th sunset theme photo
+        val sunsetExtra = makePhoto("sun_5", LocalDate.of(2026, 11, 21), hour = 17)
+        // Near-duplicate retake taken 3 minutes later (outside 8s burst window, cosine ~0.999 with echo_4!)
+        val retakeDup = makePhoto("echo_4_dup", LocalDate.of(2026, 11, 18), hour = 18, minute = 3)
+        // Orthogonal distinct photos
+        val other1 = makePhoto("other_1", LocalDate.of(2026, 11, 19), hour = 12)
+        val other2 = makePhoto("other_2", LocalDate.of(2026, 11, 20), hour = 12)
+
+        val dupVec = FloatArray(SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM).apply {
+            this[0] = 0.90f
+            this[4] = 0.435f
+            this[50] = 0.01f
+        }
+        val embeddings = mapOf(
+            "echo_1" to vibeBlob(1),
+            "echo_2" to vibeBlob(2),
+            "echo_3" to vibeBlob(3),
+            "echo_4" to vibeBlob(4),
+            "echo_4_dup" to SemanticEmbeddingCodec.encodeInt8(dupVec),
+            "sun_5" to vibeBlob(5),
+            "other_1" to orthogonalBlob(20),
+            "other_2" to orthogonalBlob(21)
+        )
+
+        // 1. Semantic deduplication skips echo_4_dup in favor of distinct photos
+        val diverse = StoryCurator.selectDiversePhotos(
+            items = listOf(echo4, retakeDup, other1, other2),
+            maxCount = 3,
+            semanticEmbeddings = embeddings
+        )
+        val diverseIds = diverse.map { it.id }.toSet()
+        assertEquals(3, diverseIds.size)
+        assertTrue("Distinct photos should be kept over near-duplicate retake", "other_1" in diverseIds && "other_2" in diverseIds)
+        assertFalse("Near-duplicate retake should be skipped when distinct shots exist", "echo_4" in diverseIds && "echo_4_dup" in diverseIds)
+
+        // 2. Full AI feed produces Visual Echoes ("Through Time"), AI Theme ("Golden Hour"), and Visual Vibe collage
+        val feed = StoryCurator.curateFeed(
+            allMedia = listOf(echo1, echo2, echo3, echo4, retakeDup, sunsetExtra, other1, other2),
+            locations = emptyList(),
+            favoriteStoryIds = emptySet(),
+            aiThemes = listOf(
+                StoryAiThemeInput(
+                    themeId = "sunsets",
+                    title = "Golden Hour",
+                    itemIds = listOf("echo_1", "echo_2", "echo_3", "echo_4", "sun_5")
+                )
+            ),
+            semanticEmbeddings = embeddings,
+            today = today,
+            zone = utc
+        )
+        val aiStories = feed.stories.filter { it.category == StoryCategory.AI_HIGHLIGHT }
+        assertTrue("Expected cross-day Visual Echoes story", aiStories.any { it.kind == StoryKind.VISUAL_ECHOES })
+        assertTrue("Expected AI Scene Theme story (Golden Hour)", aiStories.any { it.kind == StoryKind.AI_SCENE_THEME && it.title == "Golden Hour" })
+        assertTrue(
+            "Expected AI visually matched collage in natural colors",
+            feed.premadeCollages.any { it.kind == PremadeCollageKind.VISUAL_VIBE && it.look == StoryLook.NATURAL && it.items.size == 4 }
+        )
+    }
+
+    @Test
+    fun shuffleCollageItemsDifferent_alwaysChangesOrderForTwoOrMoreItems() {
+        assertEquals(listOf("a"), shuffleCollageItemsDifferent(listOf("a")))
+        assertEquals(listOf("b", "a"), shuffleCollageItemsDifferent(listOf("a", "b")))
+        val four = listOf("a", "b", "c", "d")
+        val rng = Random(42)
+        repeat(20) {
+            val shuffled = shuffleCollageItemsDifferent(four, rng)
+            assertEquals(four.toSet(), shuffled.toSet())
+            assertNotEquals("Shuffle must always produce a new visible order", four, shuffled)
+        }
     }
 }

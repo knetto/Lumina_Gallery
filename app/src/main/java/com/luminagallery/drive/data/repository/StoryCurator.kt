@@ -1,5 +1,6 @@
 package com.luminagallery.drive.data.repository
 
+import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.domain.model.CollageAspectRatio
 import com.luminagallery.drive.domain.model.CollageBackdropPreset
 import com.luminagallery.drive.domain.model.CollageCaptionFont
@@ -10,6 +11,7 @@ import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.PremadeCollage
 import com.luminagallery.drive.domain.model.PremadeCollageKind
 import com.luminagallery.drive.domain.model.StoriesFeedData
+import com.luminagallery.drive.domain.model.StoryAiThemeInput
 import com.luminagallery.drive.domain.model.StoryCategory
 import com.luminagallery.drive.domain.model.StoryDayBucket
 import com.luminagallery.drive.domain.model.StoryKind
@@ -25,6 +27,7 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.min
 
 /**
  * Pure-Kotlin Stories Curation Engine:
@@ -44,6 +47,10 @@ object StoryCurator {
     private val STAMP_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US)
 
     private val SCREENSHOT_HINTS = listOf("screenshot", "screen_shot", "screencap", "screenrecord")
+    private val LOW_SIGNAL_STORY_HINTS = listOf(
+        "screenshot", "screen_shot", "screencap", "screenrecord",
+        "sticker", "cache", "temp", ".thumbnails", "thumbnails", "emoji"
+    )
     private val LOW_SIGNAL_HINTS = listOf("screenshot", "download", "sticker", "meme", "cache", "temp")
 
     private val CLEAN_COLLAGE_LAYOUTS = listOf(
@@ -60,14 +67,19 @@ object StoryCurator {
         favoriteItemIds: Set<String> = emptySet(),
         dayLocations: Map<String, String> = emptyMap(),
         people: List<StoryPersonInput> = emptyList(),
+        aiThemes: List<StoryAiThemeInput> = emptyList(),
+        semanticEmbeddings: Map<String, ByteArray> = emptyMap(),
+        excludedLowValueItemIds: Set<String> = emptySet(),
         today: LocalDate = LocalDate.now(),
         zone: ZoneId = ZoneId.systemDefault()
     ): StoriesFeedData {
         if (allMedia.isEmpty()) return StoriesFeedData()
 
-        val allPhotos = allMedia.filter { !it.isVideo && it.createdTimeEpochMs > 0L }
-        val nonScreenshotPhotos = allPhotos.filterNot { isLikelyScreenshot(it) }
-        val curatedPhotos = nonScreenshotPhotos.ifEmpty { allPhotos }
+        val allPhotos = allMedia.filter { isDisplayableStoryPhoto(it) }
+        val nonLowSignalPhotos = allPhotos.filterNot {
+            isLikelyScreenshot(it) || isLowSignalForStory(it) || it.id in excludedLowValueItemIds
+        }
+        val curatedPhotos = nonLowSignalPhotos.ifEmpty { allPhotos }
         val curatedById = curatedPhotos.associateBy { it.id }
 
         // Map each itemId -> resolved city name from location groups for smart titling
@@ -108,9 +120,15 @@ object StoryCurator {
         for (loc in locations) {
             if (loc.items.size < 2) continue
             val sortedLocItems = loc.items
-                .filter { it.createdTimeEpochMs > 0L }
+                .filter {
+                    isDisplayableStoryPhoto(it) &&
+                        !isLikelyScreenshot(it) &&
+                        !isLowSignalForStory(it) &&
+                        it.id !in excludedLowValueItemIds
+                }
+                .ifEmpty { loc.items.filter { isDisplayableStoryPhoto(it) } }
                 .sortedByDescending { it.createdTimeEpochMs }
-            if (sortedLocItems.isEmpty()) continue
+            if (sortedLocItems.size < 2) continue
 
             var start = 0
             for (end in 1..sortedLocItems.size) {
@@ -177,7 +195,7 @@ object StoryCurator {
                 locationLabel = visit.location.displayName,
                 badgeLabel = if (isDayTrip) "Day trip" else "Trip",
                 accentColorArgb = NEUTRAL_ACCENT,
-                previewItems = selectDiversePhotos(visit.items, 4, favoriteItemIds)
+                previewItems = selectDiversePhotos(visit.items, 4, favoriteItemIds, semanticEmbeddings)
             )
             tripStories += tripStory
         }
@@ -228,7 +246,7 @@ object StoryCurator {
                         locationLabel = city,
                         badgeLabel = "Day trip",
                         accentColorArgb = NEUTRAL_ACCENT,
-                        previewItems = selectDiversePhotos(dayItems, 4, favoriteItemIds)
+                        previewItems = selectDiversePhotos(dayItems, 4, favoriteItemIds, semanticEmbeddings)
                     )
                 }
             }
@@ -247,28 +265,29 @@ object StoryCurator {
         val humanPools = resolvedPeople
             .filter { !it.person.isPet }
             .sortedWith(
-                compareByDescending<ResolvedPersonPool> { it.person.isFavorite }
-                    .thenByDescending { it.person.name.isNotBlank() }
+                compareByDescending<ResolvedPersonPool> { it.person.name.isNotBlank() }
+                    .thenByDescending { it.person.isFavorite }
                     .thenByDescending { it.items.size }
             )
         val hasNamedHumans = humanPools.any { it.person.name.isNotBlank() }
+        // Show named people with their real names; never backfill generic "Spotlight" cards
+        // when the user already has named people.
         val selectedHumans = if (hasNamedHumans) {
-            val named = humanPools.filter { it.person.name.isNotBlank() }.take(10)
-            if (named.size >= 4) {
-                named
-            } else {
-                named + humanPools.filter { it.person.name.isBlank() && it.items.size >= 4 }.take(4 - named.size)
-            }
+            humanPools.filter { it.person.name.isNotBlank() }.take(12)
         } else {
-            humanPools.filter { it.items.size >= 3 }.ifEmpty { humanPools }.take(8)
+            humanPools.filter { it.items.size >= 3 }.ifEmpty { humanPools }.take(6)
         }
 
+        val namedPersonStoryIds = HashSet<String>()
         val personStories = mutableListOf<GalleryStory>()
-        selectedHumans.forEach { pool ->
+        selectedHumans.forEachIndexed { idx, pool ->
             val p = pool.person
             val storyId = "person_${p.personId}"
             val cover = p.coverPhotoId?.let { curatedById[it] } ?: pickHeroCover(pool.items, favoriteItemIds)
-            val displayTitle = p.name.trim().ifBlank { "Spotlight" }
+            val trimmedName = p.name.trim()
+            val isNamed = trimmedName.isNotBlank()
+            if (isNamed) namedPersonStoryIds.add(storyId)
+            val displayTitle = if (isNamed) trimmedName else "Person ${idx + 1}"
             val newestDate = Instant.ofEpochMilli(pool.items.first().createdTimeEpochMs).atZone(zone).toLocalDate()
             val oldestDate = Instant.ofEpochMilli(pool.items.last().createdTimeEpochMs).atZone(zone).toLocalDate()
             val spanLabel = if (oldestDate.year != newestDate.year) {
@@ -276,7 +295,7 @@ object StoryCurator {
             } else {
                 "${newestDate.year}"
             }
-            val storyItems = selectDiversePhotos(pool.items, 40, favoriteItemIds)
+            val storyItems = selectDiversePhotos(pool.items, 40, favoriteItemIds, semanticEmbeddings)
             personStories += GalleryStory(
                 id = storyId,
                 title = displayTitle,
@@ -292,7 +311,7 @@ object StoryCurator {
                 defaultLook = StoryLook.NATURAL,
                 badgeLabel = "Person",
                 accentColorArgb = NEUTRAL_ACCENT,
-                previewItems = selectDiversePhotos(pool.items, 4, favoriteItemIds),
+                previewItems = selectDiversePhotos(pool.items, 4, favoriteItemIds, semanticEmbeddings),
                 personId = p.personId,
                 avatarCropPath = p.avatarCropPath
             )
@@ -302,8 +321,8 @@ object StoryCurator {
         val petPools = resolvedPeople
             .filter { it.person.isPet }
             .sortedWith(
-                compareByDescending<ResolvedPersonPool> { it.person.isFavorite }
-                    .thenByDescending { it.person.name.isNotBlank() }
+                compareByDescending<ResolvedPersonPool> { it.person.name.isNotBlank() }
+                    .thenByDescending { it.person.isFavorite }
                     .thenByDescending { it.items.size }
             )
             .take(8)
@@ -320,7 +339,7 @@ object StoryCurator {
             } else {
                 "${pool.items.size} photos"
             }
-            val storyItems = selectDiversePhotos(pool.items, 40, favoriteItemIds)
+            val storyItems = selectDiversePhotos(pool.items, 40, favoriteItemIds, semanticEmbeddings)
             petStories += GalleryStory(
                 id = storyId,
                 title = displayTitle,
@@ -336,7 +355,7 @@ object StoryCurator {
                 defaultLook = StoryLook.NATURAL,
                 badgeLabel = species ?: "Pet",
                 accentColorArgb = NEUTRAL_ACCENT,
-                previewItems = selectDiversePhotos(pool.items, 4, favoriteItemIds),
+                previewItems = selectDiversePhotos(pool.items, 4, favoriteItemIds, semanticEmbeddings),
                 personId = p.personId,
                 avatarCropPath = p.avatarCropPath
             )
@@ -372,16 +391,89 @@ object StoryCurator {
                     daySpanLabel = "${sharedItems.size} photos",
                     category = StoryCategory.PERSON,
                     coverItem = cover,
-                    items = selectDiversePhotos(sharedItems, 36, favoriteItemIds),
+                    items = selectDiversePhotos(sharedItems, 36, favoriteItemIds, semanticEmbeddings),
                     isNew = false,
                     isFavorited = storyId in favoriteStoryIds,
                     kind = StoryKind.TOGETHER,
                     defaultLook = StoryLook.NATURAL,
                     badgeLabel = "Together",
                     accentColorArgb = NEUTRAL_ACCENT,
-                    previewItems = selectDiversePhotos(sharedItems, 4, favoriteItemIds)
+                    previewItems = selectDiversePhotos(sharedItems, 4, favoriteItemIds, semanticEmbeddings)
                 )
             }
+
+        // =========================================================================
+        // 3B. ON-DEVICE AI SMART HIGHLIGHTS (Visual Echoes & Curated Scene Themes)
+        // =========================================================================
+        val aiHighlightStories = mutableListOf<GalleryStory>()
+        val themeItemSets = LinkedHashMap<String, Set<String>>()
+        for (theme in aiThemes) {
+            val validIds = theme.itemIds.filterTo(HashSet()) { it in curatedById }
+            if (validIds.size >= 3) {
+                themeItemSets[theme.title] = validIds
+            }
+        }
+
+        // Cross-day Visual Echoes ("Through Time" / "Similar Moments" across different days)
+        val visualEchoStories = buildVisualEchoStories(
+            curatedPhotos = curatedPhotos,
+            semanticEmbeddings = semanticEmbeddings,
+            favoriteStoryIds = favoriteStoryIds,
+            favoriteItemIds = favoriteItemIds,
+            themeItemSets = themeItemSets,
+            resolveCity = ::resolveCityForItems,
+            zone = zone
+        )
+        aiHighlightStories += visualEchoStories
+
+        // Editorial AI Scene Themes (Golden Hour, By the Water, Coffee & Cafes, City Nights, ...)
+        val acceptedThemePhotoSets = mutableListOf<Set<String>>()
+        for (theme in aiThemes) {
+            if (aiHighlightStories.size >= 7) break
+            val rankedPhotos = theme.itemIds.mapNotNull { curatedById[it] }
+            if (rankedPhotos.size < 4) continue
+            val rankedIdSet = rankedPhotos.mapTo(HashSet(rankedPhotos.size)) { it.id }
+            val redundant = acceptedThemePhotoSets.any { existing ->
+                val overlap = rankedIdSet.count { it in existing }
+                overlap.toFloat() / min(rankedIdSet.size, existing.size).coerceAtLeast(1) > 0.70f
+            }
+            if (redundant) continue
+            acceptedThemePhotoSets += rankedIdSet
+
+            val storyId = "ai_theme_${theme.themeId}"
+            val diverseItems = selectDiversePhotos(rankedPhotos, 36, favoriteItemIds, semanticEmbeddings)
+            if (diverseItems.size < 3) continue
+            // Ranked list is ordered by AI match confidence — prefer a top-ranked favorite or crisp top match as cover
+            val topConfident = rankedPhotos.take(6)
+            val cover = topConfident.firstOrNull { it.id in favoriteItemIds && !isLowSignalPath(it) }
+                ?: topConfident.firstOrNull { !isLowSignalPath(it) }
+                ?: topConfident.first()
+
+            val newestDate = Instant.ofEpochMilli(diverseItems.maxOf { it.createdTimeEpochMs }).atZone(zone).toLocalDate()
+            val oldestDate = Instant.ofEpochMilli(diverseItems.minOf { it.createdTimeEpochMs }).atZone(zone).toLocalDate()
+            val spanLabel = if (oldestDate.year != newestDate.year) {
+                "${oldestDate.year} – ${newestDate.year}"
+            } else {
+                "${newestDate.year}"
+            }
+            aiHighlightStories += GalleryStory(
+                id = storyId,
+                title = theme.title,
+                subtitle = "${rankedPhotos.size} photos · $spanLabel",
+                dateRangeLabel = spanLabel,
+                daySpanLabel = "${rankedPhotos.size} photos",
+                category = StoryCategory.AI_HIGHLIGHT,
+                coverItem = cover,
+                items = diverseItems,
+                isNew = false,
+                isFavorited = storyId in favoriteStoryIds,
+                kind = StoryKind.AI_SCENE_THEME,
+                defaultLook = StoryLook.NATURAL,
+                badgeLabel = "Highlight",
+                accentColorArgb = NEUTRAL_ACCENT,
+                previewItems = selectDiversePhotos(rankedPhotos, 4, favoriteItemIds, semanticEmbeddings)
+            )
+        }
 
         // =========================================================================
         // 4. FEATURED HERO STORIES (clean, concise top highlights)
@@ -510,13 +602,24 @@ object StoryCurator {
 
         // 4C. Top Named Person or Pet Highlight in Hero Carousel (when present)
         val topSpotlight = (personStories.firstOrNull { it.kind == StoryKind.TOGETHER }
-            ?: personStories.firstOrNull { it.title != "Spotlight" }
+            ?: personStories.firstOrNull { it.id in namedPersonStoryIds }
             ?: petStories.firstOrNull())
         if (topSpotlight != null && featuredStories.size < 5) {
             featuredStories += topSpotlight.copy(
                 id = "featured_${topSpotlight.id}",
                 category = StoryCategory.FEATURED,
                 isFavorited = "featured_${topSpotlight.id}" in favoriteStoryIds || topSpotlight.isFavorited
+            )
+        }
+
+        // 4C-AI. Promote strongest AI Highlight (Visual Echoes or Scene Theme) into Featured Carousel
+        val topAiHighlight = aiHighlightStories.firstOrNull { it.kind == StoryKind.VISUAL_ECHOES }
+            ?: aiHighlightStories.firstOrNull { it.items.size >= 4 }
+        if (topAiHighlight != null && featuredStories.size < 6) {
+            featuredStories += topAiHighlight.copy(
+                id = "featured_${topAiHighlight.id}",
+                category = StoryCategory.FEATURED,
+                isFavorited = "featured_${topAiHighlight.id}" in favoriteStoryIds || topAiHighlight.isFavorited
             )
         }
 
@@ -550,11 +653,13 @@ object StoryCurator {
         stories += dayTripStories
         stories += personStories
         stories += petStories
+        stories += aiHighlightStories
 
         // =========================================================================
-        // 5. CLEAN PREMADE COLLAGES (Trips, People, Pets, Day Trips & Favorites)
+        // 5. CLEAN PREMADE COLLAGES (Trips, AI Visual Match, People, Pets, Days & Favorites)
         // =========================================================================
         val tripCollages = mutableListOf<PremadeCollage>()
+        val aiVibeCollages = mutableListOf<PremadeCollage>()
         val personCollages = mutableListOf<PremadeCollage>()
         val petCollages = mutableListOf<PremadeCollage>()
         val dayCollages = mutableListOf<PremadeCollage>()
@@ -567,7 +672,7 @@ object StoryCurator {
         sortedTrips.take(4).forEach { visit ->
             val tripPhotos = visit.items.filterNot { it.isVideo }
             if (tripPhotos.size >= 2) {
-                val picked = selectDiversePhotos(tripPhotos, minOf(4, tripPhotos.size), favoriteItemIds)
+                val picked = selectDiversePhotos(tripPhotos, minOf(4, tripPhotos.size), favoriteItemIds, semanticEmbeddings)
                 if (picked.size >= 2) {
                     val dateStamp = "${visit.location.displayName} · ${SHORT_DATE_FMT.format(visit.newestDate)}"
                     tripCollages += PremadeCollage(
@@ -589,11 +694,20 @@ object StoryCurator {
             }
         }
 
-        // 5B. Person Collages
-        personStories.filter { it.kind != StoryKind.TOGETHER }.take(4).forEach { ps ->
+        // 5A-AI. Visually Cohesive AI Collages (photos sharing a harmonious color, mood & subject)
+        aiVibeCollages += buildVisualVibeCollages(
+            curatedPhotos = curatedPhotos,
+            semanticEmbeddings = semanticEmbeddings,
+            themeItemSets = themeItemSets,
+            resolveCity = ::resolveCityForItems,
+            nextLayout = ::nextCleanLayout
+        )
+
+        // 5B. Person Collages (named people only so unnamed placeholders never clutter collages)
+        personStories.filter { it.kind != StoryKind.TOGETHER && it.id in namedPersonStoryIds }.take(4).forEach { ps ->
             val photos = ps.items.filterNot { it.isVideo }
             if (photos.size >= 2) {
-                val picked = selectDiversePhotos(photos, minOf(4, photos.size), favoriteItemIds)
+                val picked = selectDiversePhotos(photos, minOf(4, photos.size), favoriteItemIds, semanticEmbeddings)
                 if (picked.size >= 2) {
                     personCollages += PremadeCollage(
                         id = "collage_${ps.id}",
@@ -618,7 +732,7 @@ object StoryCurator {
         petStories.take(3).forEach { pet ->
             val photos = pet.items.filterNot { it.isVideo }
             if (photos.size >= 2) {
-                val picked = selectDiversePhotos(photos, minOf(4, photos.size), favoriteItemIds)
+                val picked = selectDiversePhotos(photos, minOf(4, photos.size), favoriteItemIds, semanticEmbeddings)
                 if (picked.size >= 2) {
                     petCollages += PremadeCollage(
                         id = "collage_${pet.id}",
@@ -645,7 +759,7 @@ object StoryCurator {
             if (dayItems.size >= 2) {
                 val city = resolveCityForItems(dayItems)
                 val dayLabel = WEEKDAY_SHORT_FMT.format(date)
-                val picked = selectDiversePhotos(dayItems, minOf(4, dayItems.size), favoriteItemIds)
+                val picked = selectDiversePhotos(dayItems, minOf(4, dayItems.size), favoriteItemIds, semanticEmbeddings)
                 if (picked.size >= 2) {
                     val title = city?.let { "Day in $it" } ?: dayLabel
                     val stamp = if (!city.isNullOrBlank()) "$city · ${SHORT_DATE_FMT.format(date)}" else dayLabel
@@ -668,9 +782,9 @@ object StoryCurator {
             }
         }
 
-        // Interleave collages thoughtfully across Trips, People, Pets, and Days
+        // Interleave collages thoughtfully across Trips, AI Visual Match, People, Pets, and Days
         val premadeCollages = mutableListOf<PremadeCollage>()
-        val queues = listOf(tripCollages, personCollages, petCollages, dayCollages)
+        val queues = listOf(tripCollages, aiVibeCollages, personCollages, petCollages, dayCollages)
         val maxQueueSize = queues.maxOfOrNull { it.size } ?: 0
         for (idx in 0 until maxQueueSize) {
             for (q in queues) {
@@ -776,12 +890,15 @@ object StoryCurator {
 
     /**
      * Picks up to [maxCount] visually & temporally diverse photos from [items] so collages and
-     * multi-photo covers show varied moments rather than identical burst shots seconds apart.
+     * multi-photo covers show varied moments rather than identical burst shots or retakes.
+     * When [semanticEmbeddings] are available, skips visually near-identical retakes even when
+     * captured minutes apart.
      */
     fun selectDiversePhotos(
         items: List<MediaItem>,
         maxCount: Int,
-        favoriteIds: Set<String> = emptySet()
+        favoriteIds: Set<String> = emptySet(),
+        semanticEmbeddings: Map<String, ByteArray> = emptyMap()
     ): List<MediaItem> {
         if (items.size <= maxCount) return items
         if (maxCount <= 0) return emptyList()
@@ -804,42 +921,370 @@ object StoryCurator {
 
         val chosen = ArrayList<MediaItem>(maxCount)
         val chosenIds = HashSet<String>(maxCount * 2)
+        val chosenEmbeddings = ArrayList<ByteArray>(maxCount)
 
+        fun isVisuallyNearDuplicate(itemId: String): Boolean {
+            if (semanticEmbeddings.isEmpty() || chosenEmbeddings.isEmpty()) return false
+            val emb = semanticEmbeddings[itemId] ?: return false
+            if (!SemanticEmbeddingCodec.isValidEmbeddingDim(emb.size)) return false
+            val dupThreshold = if (SemanticEmbeddingCodec.isSigLip2Dim(emb.size)) 0.91f else 0.88f
+            for (existing in chosenEmbeddings) {
+                if (existing.size != emb.size) continue
+                if (SemanticEmbeddingCodec.cosineSimilarityInt8(existing, emb) >= dupThreshold) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        fun tryAdd(item: MediaItem, allowNearDuplicate: Boolean): Boolean {
+            if (item.id in chosenIds) return false
+            if (!allowNearDuplicate && isVisuallyNearDuplicate(item.id)) return false
+            chosenIds.add(item.id)
+            chosen += item
+            semanticEmbeddings[item.id]
+                ?.takeIf { SemanticEmbeddingCodec.isValidEmbeddingDim(it.size) }
+                ?.let { chosenEmbeddings += it }
+            return true
+        }
+
+        // Pass 1: Prioritize up to 2 favorite photos (visually distinct)
         for (rep in representatives) {
             if (chosen.size >= minOf(2, maxCount)) break
-            if (rep.id in favoriteIds && chosenIds.add(rep.id)) {
-                chosen += rep
+            if (rep.id in favoriteIds) {
+                tryAdd(rep, allowNearDuplicate = false)
             }
         }
 
+        // Pass 2: Spread evenly across the timeline while skipping visual near-duplicates
         val remainingReps = representatives.filter { it.id !in chosenIds }
         val neededFromReps = (maxCount - chosen.size).coerceAtLeast(0)
         if (neededFromReps > 0 && remainingReps.isNotEmpty()) {
             if (remainingReps.size <= neededFromReps) {
-                remainingReps.forEach { rep ->
-                    if (chosenIds.add(rep.id)) chosen += rep
-                }
+                remainingReps.forEach { rep -> tryAdd(rep, allowNearDuplicate = false) }
             } else {
                 val step = remainingReps.size.toFloat() / neededFromReps.toFloat()
                 for (slot in 0 until neededFromReps) {
-                    val idx = (slot * step + step * 0.5f).toInt().coerceIn(0, remainingReps.lastIndex)
-                    val rep = remainingReps[idx]
-                    if (chosenIds.add(rep.id)) {
-                        chosen += rep
+                    val targetIdx = (slot * step + step * 0.5f).toInt().coerceIn(0, remainingReps.lastIndex)
+                    // Prefer the anchor slot, or its nearest visually distinct neighbor within the window
+                    val maxRadius = (step.toInt() + 1).coerceAtMost(remainingReps.size)
+                    var added = false
+                    for (r in 0..maxRadius) {
+                        val right = targetIdx + r
+                        if (right in remainingReps.indices && tryAdd(remainingReps[right], allowNearDuplicate = false)) {
+                            added = true
+                            break
+                        }
+                        val left = targetIdx - r
+                        if (r > 0 && left in remainingReps.indices && tryAdd(remainingReps[left], allowNearDuplicate = false)) {
+                            added = true
+                            break
+                        }
+                    }
+                    if (!added) {
+                        tryAdd(remainingReps[targetIdx], allowNearDuplicate = false)
                     }
                 }
             }
         }
 
+        // Pass 3: Pick any remaining visually distinct photos from the full pool
         if (chosen.size < maxCount) {
             for (item in chrono) {
                 if (chosen.size >= maxCount) break
-                if (chosenIds.add(item.id)) {
-                    chosen += item
-                }
+                tryAdd(item, allowNearDuplicate = false)
+            }
+        }
+
+        // Pass 4: Only backfill near-duplicates if fewer than maxCount distinct shots exist
+        if (chosen.size < maxCount) {
+            for (item in chrono) {
+                if (chosen.size >= maxCount) break
+                tryAdd(item, allowNearDuplicate = true)
             }
         }
         return chosen.sortedByDescending { it.createdTimeEpochMs }
+    }
+
+    /**
+     * Discovers up to 2 cross-day **Visual Echoes** stories using on-device semantic embeddings:
+     * groups visually similar moments captured across distinct days (>= 2 days apart) — e.g.
+     * recurring sunset views, favorite cafés, pet poses, or scenic walks through time.
+     */
+    private fun buildVisualEchoStories(
+        curatedPhotos: List<MediaItem>,
+        semanticEmbeddings: Map<String, ByteArray>,
+        favoriteStoryIds: Set<String>,
+        favoriteItemIds: Set<String>,
+        themeItemSets: Map<String, Set<String>>,
+        resolveCity: (List<MediaItem>) -> String?,
+        zone: ZoneId
+    ): List<GalleryStory> {
+        val pool = sampleIndexedPhotos(curatedPhotos, semanticEmbeddings, maxPool = 420)
+        if (pool.size < 4) return emptyList()
+
+        val dim = pool.first().embedding.size
+        val isSigLip2 = SemanticEmbeddingCodec.isSigLip2Dim(dim)
+        val minEchoSim = if (isSigLip2) 0.80f else 0.76f
+        val maxExactDupSim = if (isSigLip2) 0.965f else 0.955f
+        val dates = Array(pool.size) { idx ->
+            Instant.ofEpochMilli(pool[idx].item.createdTimeEpochMs).atZone(zone).toLocalDate()
+        }
+
+        data class EchoCandidate(
+            val items: List<MediaItem>,
+            val daySpan: Long,
+            val score: Float
+        )
+
+        val candidates = ArrayList<EchoCandidate>(24)
+        for (i in pool.indices) {
+            val anchor = pool[i]
+            val anchorDate = dates[i]
+            // Keep at most the strongest match per distinct day (>= 2 days away from anchor & each other)
+            val bestPerDay = LinkedHashMap<LocalDate, Pair<MediaItem, Float>>()
+            for (j in pool.indices) {
+                if (i == j) continue
+                val dayDelta = abs(ChronoUnit.DAYS.between(anchorDate, dates[j]))
+                if (dayDelta < 2L) continue
+                val sim = SemanticEmbeddingCodec.cosineSimilarityInt8(anchor.embedding, pool[j].embedding)
+                if (sim < minEchoSim || sim > maxExactDupSim) continue
+                val existing = bestPerDay[dates[j]]
+                if (existing == null || sim > existing.second) {
+                    bestPerDay[dates[j]] = pool[j].item to sim
+                }
+            }
+            if (bestPerDay.size < 2) continue
+
+            // Filter chosen days so no two chosen echo frames fall on adjacent days (< 2 days apart)
+            val pickedPeers = mutableListOf<Pair<LocalDate, Pair<MediaItem, Float>>>()
+            for ((date, entry) in bestPerDay.entries.sortedByDescending { it.value.second }) {
+                if (pickedPeers.size >= 11) break
+                val tooClose = pickedPeers.any { abs(ChronoUnit.DAYS.between(it.first, date)) < 2L }
+                if (!tooClose) pickedPeers += date to entry
+            }
+            if (pickedPeers.size < 2) continue
+
+            val clusterItems = (listOf(anchor.item) + pickedPeers.map { it.second.first })
+                .sortedByDescending { it.createdTimeEpochMs }
+            val newest = Instant.ofEpochMilli(clusterItems.first().createdTimeEpochMs).atZone(zone).toLocalDate()
+            val oldest = Instant.ofEpochMilli(clusterItems.last().createdTimeEpochMs).atZone(zone).toLocalDate()
+            val daySpan = abs(ChronoUnit.DAYS.between(oldest, newest))
+            val avgSim = pickedPeers.sumOf { it.second.second.toDouble() }.toFloat() / pickedPeers.size
+            val rankScore = avgSim * (1f + 0.14f * min(clusterItems.size, 8))
+            candidates += EchoCandidate(clusterItems, daySpan, rankScore)
+        }
+
+        if (candidates.isEmpty()) return emptyList()
+        val results = mutableListOf<GalleryStory>()
+        val usedPhotoIds = HashSet<String>()
+        val usedTitles = HashSet<String>()
+
+        for (cand in candidates.sortedByDescending { it.score }) {
+            if (results.size >= 2) break
+            val overlap = cand.items.count { it.id in usedPhotoIds }
+            if (overlap.toFloat() / cand.items.size > 0.25f) continue
+
+            val itemIds = cand.items.mapTo(HashSet(cand.items.size)) { it.id }
+            val matchedTheme = themeItemSets.entries
+                .map { (title, ids) -> title to itemIds.count { it in ids } }
+                .filter { it.second >= (cand.items.size + 1) / 2 }
+                .maxByOrNull { it.second }
+                ?.first
+            val matchedCity = resolveCity(cand.items)
+
+            val rawTitle = when {
+                cand.daySpan >= 21L && matchedTheme != null -> "$matchedTheme · Through Time"
+                cand.daySpan >= 21L && matchedCity != null -> "$matchedCity · Through Time"
+                cand.daySpan >= 21L -> "Through Time"
+                matchedTheme != null -> "Similar · $matchedTheme"
+                matchedCity != null -> "$matchedCity · Similar Views"
+                else -> "Similar Moments"
+            }
+            val title = if (usedTitles.add(rawTitle)) {
+                rawTitle
+            } else if (usedTitles.add("Similar Moments")) {
+                "Similar Moments"
+            } else {
+                "Visual Echoes"
+            }
+
+            val newest = Instant.ofEpochMilli(cand.items.first().createdTimeEpochMs).atZone(zone).toLocalDate()
+            val oldest = Instant.ofEpochMilli(cand.items.last().createdTimeEpochMs).atZone(zone).toLocalDate()
+            val dateRange = if (oldest.year != newest.year) {
+                "${oldest.year} – ${newest.year}"
+            } else {
+                "${SHORT_DATE_FMT.format(oldest)} – ${SHORT_DATE_FMT.format(newest)}"
+            }
+
+            val storyId = "ai_echo_${cand.items.first().id}"
+            val cover = pickHeroCover(cand.items, favoriteItemIds)
+            results += GalleryStory(
+                id = storyId,
+                title = title,
+                subtitle = "${cand.items.size} similar moments · $dateRange",
+                dateRangeLabel = dateRange,
+                daySpanLabel = "${cand.items.size} similar moments",
+                category = StoryCategory.AI_HIGHLIGHT,
+                coverItem = cover,
+                items = cand.items,
+                isNew = false,
+                isFavorited = storyId in favoriteStoryIds,
+                kind = StoryKind.VISUAL_ECHOES,
+                defaultLook = StoryLook.NATURAL,
+                locationLabel = matchedCity,
+                badgeLabel = "Similar",
+                accentColorArgb = NEUTRAL_ACCENT,
+                previewItems = cand.items.take(4)
+            )
+            usedPhotoIds.addAll(itemIds)
+        }
+        return results
+    }
+
+    /**
+     * Curates up to 2 visually harmonious 4-photo collages where photos share an editorial
+     * visual vibe (lighting, palette, or subject) without being near-duplicate retakes.
+     */
+    private fun buildVisualVibeCollages(
+        curatedPhotos: List<MediaItem>,
+        semanticEmbeddings: Map<String, ByteArray>,
+        themeItemSets: Map<String, Set<String>>,
+        resolveCity: (List<MediaItem>) -> String?,
+        nextLayout: () -> CollageLayoutMode
+    ): List<PremadeCollage> {
+        val pool = sampleIndexedPhotos(curatedPhotos, semanticEmbeddings, maxPool = 360)
+        if (pool.size < 4) return emptyList()
+
+        val dim = pool.first().embedding.size
+        val isSigLip2 = SemanticEmbeddingCodec.isSigLip2Dim(dim)
+        val minVibeSim = if (isSigLip2) 0.72f else 0.66f
+        val maxVibeSim = if (isSigLip2) 0.90f else 0.87f
+        val peerFloor = minVibeSim - 0.06f
+
+        data class VibeSet(val items: List<MediaItem>, val cohesion: Float)
+        val candidates = ArrayList<VibeSet>(16)
+
+        for (i in pool.indices) {
+            val anchor = pool[i]
+            val matches = ArrayList<Pair<IndexedPhoto, Float>>()
+            for (j in pool.indices) {
+                if (i == j) continue
+                val sim = SemanticEmbeddingCodec.cosineSimilarityInt8(anchor.embedding, pool[j].embedding)
+                if (sim in minVibeSim..maxVibeSim) {
+                    matches.add(pool[j] to sim)
+                }
+            }
+            if (matches.size < 3) continue
+            matches.sortByDescending { it.second }
+
+            val picked = ArrayList<IndexedPhoto>(4)
+            picked += anchor
+            var simSum = 0f
+            for ((cand, anchorSim) in matches) {
+                if (picked.size >= 4) break
+                var ok = true
+                for (existing in picked) {
+                    if (existing.item.id == anchor.item.id) continue
+                    val pairSim = SemanticEmbeddingCodec.cosineSimilarityInt8(existing.embedding, cand.embedding)
+                    if (pairSim > maxVibeSim || pairSim < peerFloor) {
+                        ok = false
+                        break
+                    }
+                }
+                if (ok) {
+                    picked += cand
+                    simSum += anchorSim
+                }
+            }
+            if (picked.size == 4) {
+                candidates += VibeSet(
+                    items = picked.map { it.item }.sortedByDescending { it.createdTimeEpochMs },
+                    cohesion = simSum / 3f
+                )
+            }
+        }
+
+        if (candidates.isEmpty()) return emptyList()
+        val collages = mutableListOf<PremadeCollage>()
+        val usedIds = HashSet<String>()
+        val usedTitles = HashSet<String>()
+
+        for (set in candidates.sortedByDescending { it.cohesion }) {
+            if (collages.size >= 2) break
+            if (set.items.any { it.id in usedIds }) continue
+            val ids = set.items.mapTo(HashSet(4)) { it.id }
+            val matchedTheme = themeItemSets.entries
+                .map { (title, tIds) -> title to ids.count { it in tIds } }
+                .filter { it.second >= 2 }
+                .maxByOrNull { it.second }
+                ?.first
+            val matchedCity = resolveCity(set.items)
+            val baseTitle = matchedTheme ?: matchedCity?.let { "$it Vibes" } ?: "Visual Match"
+            val title = if (usedTitles.add(baseTitle)) baseTitle else "Visual Match"
+
+            collages += PremadeCollage(
+                id = "collage_vibe_${set.items.first().id}",
+                title = title,
+                subtitle = "Similar vibe · ${set.items.size} photos",
+                stampLabel = title,
+                kind = PremadeCollageKind.VISUAL_VIBE,
+                items = set.items,
+                layoutName = nextLayout().name,
+                aspectRatio = CollageAspectRatio.PORTRAIT_4_5,
+                backdrop = CollageBackdropPreset.OBSIDIAN,
+                look = StoryLook.NATURAL,
+                showCaptionStamp = false,
+                captionFont = CollageCaptionFont.MODERN_SANS,
+                accentColorArgb = NEUTRAL_ACCENT
+            )
+            usedIds.addAll(ids)
+        }
+        return collages
+    }
+
+    private data class IndexedPhoto(val item: MediaItem, val embedding: ByteArray)
+
+    private fun sampleIndexedPhotos(
+        curatedPhotos: List<MediaItem>,
+        semanticEmbeddings: Map<String, ByteArray>,
+        maxPool: Int
+    ): List<IndexedPhoto> {
+        if (semanticEmbeddings.isEmpty() || curatedPhotos.size < 4) return emptyList()
+        val byDimCount512 = curatedPhotos.count { semanticEmbeddings[it.id]?.size == SemanticEmbeddingCodec.EMBEDDING_DIM }
+        val byDimCount768 = curatedPhotos.count { semanticEmbeddings[it.id]?.size == SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM }
+        val targetDim = when {
+            byDimCount768 >= byDimCount512 && byDimCount768 >= 4 -> SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM
+            byDimCount512 >= 4 -> SemanticEmbeddingCodec.EMBEDDING_DIM
+            else -> return emptyList()
+        }
+        val indexed = ArrayList<IndexedPhoto>(min(curatedPhotos.size, maxPool))
+        for (item in curatedPhotos) {
+            val emb = semanticEmbeddings[item.id] ?: continue
+            if (emb.size == targetDim) indexed += IndexedPhoto(item, emb)
+        }
+        if (indexed.size <= maxPool) return indexed
+        val sampled = ArrayList<IndexedPhoto>(maxPool)
+        val step = indexed.size.toFloat() / maxPool.toFloat()
+        for (k in 0 until maxPool) {
+            sampled += indexed[(k * step).toInt().coerceIn(0, indexed.lastIndex)]
+        }
+        return sampled
+    }
+
+    internal fun isDisplayableStoryPhoto(item: MediaItem): Boolean {
+        if (item.isVideo || item.isRaw || item.createdTimeEpochMs <= 0L) return false
+        if (item.isLocal) {
+            if (item.localContentUri.isNullOrBlank()) return false
+            val hasKnownDims = (item.width ?: 0) > 0 && (item.height ?: 0) > 0
+            if (item.sizeBytes <= 0L && !hasKnownDims) return false
+        }
+        return true
+    }
+
+    private fun isLowSignalForStory(item: MediaItem): Boolean {
+        val path = "${item.relativePath.orEmpty()} ${item.storagePath.orEmpty()} ${item.name}".lowercase(Locale.US)
+        return LOW_SIGNAL_STORY_HINTS.any { path.contains(it) }
     }
 
     /** Picks the strongest cover photo (prefers favorited, non-screenshot, camera shots). */

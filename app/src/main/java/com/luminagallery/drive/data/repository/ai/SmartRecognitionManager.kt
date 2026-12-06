@@ -665,6 +665,14 @@ class SmartRecognitionManager(
     ): List<SmartSceneCategoryChip> =
         semanticSearchEngine.computeSmartSceneCategories(photoBlobs, minCount, maxCategories)
 
+    /** Groups semantically indexed photos into editorial AI Story themes & flags low-value screenshots/receipts. */
+    fun computeSmartStoryScenes(
+        photoBlobs: Map<String, ByteArray>,
+        minCount: Int = 4,
+        maxThemes: Int = 6
+    ): SmartStorySceneAnalysis =
+        semanticSearchEngine.computeSmartStoryScenes(photoBlobs, minCount, maxThemes)
+
     /**
      * Returns the 512-byte MobileCLIP2-S0 embedding for [item], computing it on-demand (`~62 ms`)
      * if this photo hasn't been semantically indexed yet so **"Find Similar Photos"** works on ANY photo!
@@ -736,18 +744,17 @@ class SmartRecognitionManager(
         get() = subjectHighlightMaskEngine.isEdgeSamAvailable || subjectSaliencyEngine.isAvailable
 
     /**
-     * Samsung One UI / iOS-style interactive Lift Subject at an optional normalized tap point
-     * `([tapNormX], [tapNormY])`:
-     *  - When the user presses & holds directly on ANY object in a photo and **EdgeSAM 3x** is
-     *    available, runs point-prompted segmentation at that exact finger coordinate (lifting the
-     *    exact person, pet, cup, car, bag, or object being held — NOT just the generic foreground!).
-     *    Encodes the photo once per item ID (~180 ms) and decodes subsequent holds in ~30 ms.
-     *  - Falls back cleanly to **U2-Net-P** saliency (with tap-anchored connected-component
-     *    isolation when a tap point lands on foreground) if EdgeSAM is unavailable or invoked
-     *    without a tap point (e.g. from the `⋮` overflow menu or Details sheet).
-     *  - Applies high-res RGB color-guided boundary refinement, edge color decontamination, and
-     *    smooth circular die-cut sticker border rendering, returning pixel-aligned bitmaps mapped
-     *    1:1 onto the live photo's normalized [LiftedSubjectCutout.cropBox].
+     * Samsung One UI / iOS-style interactive Lift Subject powered by our **5-Model Onboard AI Ensemble**:
+     *  1. **YOLO11-seg / YOLOv8-seg (80 COCO classes):** grounds the exact whole object under the
+     *     user's finger (person, pet, cup, bottle, bag, car, food, laptop...) + neighbor boxes.
+     *  2. **Two-Stage Grounded + Zoomed High-Res EdgeSAM 3x:** segments the grounded object globally,
+     *     then crops & re-segments zoomed-in at full `256×256` neural resolution (3×–5× finer detail!).
+     *  3. **MediaPipe Selfie Multiclass 256×256:** enriches human cutouts with strand-level hair,
+     *     ear, glasses, and collar precision inside the boundary corridor.
+     *  4. **U2-Net-P 320×320:** enriches soft fur, feathers, and wispy hair transparency whenever
+     *     it agrees strongly (`IoU >= 0.68`) on the lifted object.
+     *  5. **Depth Anything V2 Small (cached per photo):** vetoes dark-on-dark / white-on-white
+     *     distant wall leaks and feeds 3D depth into our two-scale `O(W*H)` Color-Guided Filter!
      */
     suspend fun liftSubjectAtPoint(
         item: MediaItem,
@@ -765,48 +772,151 @@ class SmartRecognitionManager(
                 val nx = tapNormX?.coerceIn(0f, 1f)
                 val ny = tapNormY?.coerceIn(0f, 1f)
 
-                // Lightweight DB lookup (< 2 ms): if the hold lands inside a known face/pet box,
-                // pass it as a soft scale hint so holding a dog's ear or person's eye lifts cleanly.
-                val tapHintBox: PersonMemoryEngine.FaceBox? = if (hasTap && nx != null && ny != null) {
-                    runCatching {
-                        smartDao.getFacesForPhotos(listOf(item.id))
-                            .asSequence()
-                            .filterNot { it.isExcludedByUser }
-                            .map {
-                                PersonMemoryEngine.FaceBox(
-                                    left = it.bboxLeft,
-                                    top = it.bboxTop,
-                                    right = it.bboxRight,
-                                    bottom = it.bboxBottom
-                                )
-                            }
-                            .filter { box ->
-                                box.isValidBox && box.area < 0.90f &&
-                                    nx in (box.left - 0.02f)..(box.right + 0.02f) &&
-                                    ny in (box.top - 0.02f)..(box.bottom + 0.02f)
-                            }
-                            .minByOrNull { it.area }
-                    }.getOrNull()
+                // Cached 3D monocular depth (runs once per photo, 0 ms on subsequent lifts on same photo!)
+                val depthMap = if (depthSubjectEngine.isAvailable) {
+                    runCatching { depthSubjectEngine.computeDepthMapCached(bmp, item.id) }.getOrNull()
                 } else {
                     null
                 }
 
-                // 1. Tap-guided EdgeSAM 3x: cuts out the EXACT object under the user's finger!
+                // Grounded 80-class instance detection right under the user's finger (~35 ms)
+                val tapObject = if (hasTap && nx != null && ny != null) {
+                    runCatching { semanticSegmentationEngine.detectTargetObjectAtPoint(bmp, nx, ny) }.getOrNull()
+                } else {
+                    null
+                }
+
+                // Lightweight DB lookup (< 2 ms): if hold lands on a known face/pet, pass as soft scale hint
+                val tapDbHit: Pair<PersonMemoryEngine.FaceBox, Boolean>? = if (hasTap && nx != null && ny != null) {
+                    runCatching {
+                        val faces = smartDao.getFacesForPhotos(listOf(item.id))
+                            .filterNot { it.isExcludedByUser }
+                        val hitFace = faces
+                            .map { f ->
+                                f to PersonMemoryEngine.FaceBox(
+                                    left = f.bboxLeft,
+                                    top = f.bboxTop,
+                                    right = f.bboxRight,
+                                    bottom = f.bboxBottom
+                                )
+                            }
+                            .filter { (_, box) ->
+                                box.isValidBox && box.area < 0.90f &&
+                                    nx in (box.left - 0.02f)..(box.right + 0.02f) &&
+                                    ny in (box.top - 0.02f)..(box.bottom + 0.02f)
+                            }
+                            .minByOrNull { it.second.area }
+                        if (hitFace != null) {
+                            val person = hitFace.first.personId?.let { smartDao.getPersonById(it) }
+                            hitFace.second to (person?.isPet != true)
+                        } else {
+                            null
+                        }
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                val tapHintBox = tapDbHit?.first
+                val isHumanTarget = (tapObject?.isPerson == true) || (tapObject == null && tapDbHit?.second == true)
+
+                // 1. Two-Stage Grounded + Zoomed High-Res EdgeSAM 3x (+ Selfie Multiclass + U2-Net-P fusion!)
                 if (hasTap && nx != null && ny != null && subjectHighlightMaskEngine.isEdgeSamAvailable) {
                     val pointMask = subjectHighlightMaskEngine.extractPointSubjectAlphaMap(
                         source = bmp,
                         photoKey = item.id,
                         tapNormX = nx,
                         tapNormY = ny,
-                        hintBox = tapHintBox
+                        hintBox = tapHintBox,
+                        guidedBox = tapObject?.box,
+                        neighborBoxes = tapObject?.neighborBoxes.orEmpty()
                     )
                     if (pointMask != null) {
+                        val fusedAlpha = pointMask.alpha.copyOf()
+                        val mw = pointMask.width
+                        val mh = pointMask.height
+                        val mBox = pointMask.maskCropBox
+
+                        // Ensemble A: MediaPipe Selfie Multiclass hair, ear, glasses & collar refinement (humans)
+                        if (isHumanTarget && subjectHighlightMaskEngine.isSelfieMulticlassAvailable) {
+                            val selfieAlpha = subjectHighlightMaskEngine.extractFullPersonAlphaInCrop(bmp, mBox)
+                            if (selfieAlpha != null && selfieAlpha.size == mw * mh) {
+                                AiCreativeMath.fuseSecondaryAiMaskInBoundary(
+                                    primaryAlpha = fusedAlpha,
+                                    secondaryAlpha = selfieAlpha,
+                                    width = mw,
+                                    height = mh,
+                                    blendWeight = 0.48f,
+                                    minIoU = 0.55f,
+                                    boundaryRadius = 7
+                                )
+                            }
+                        }
+
+                        // Ensemble B: U2-Net-P continuous soft fur/hair matting on zoomed crop when IoU agrees
+                        if (subjectSaliencyEngine.isAvailable) {
+                            val cL = (mBox.left * bmp.width).toInt().coerceIn(0, bmp.width - 2)
+                            val cT = (mBox.top * bmp.height).toInt().coerceIn(0, bmp.height - 2)
+                            val cR = (mBox.right * bmp.width).toInt().coerceIn(cL + 2, bmp.width)
+                            val cB = (mBox.bottom * bmp.height).toInt().coerceIn(cT + 2, bmp.height)
+                            val isFullFrame = cL == 0 && cT == 0 && cR == bmp.width && cB == bmp.height
+                            val u2Bmp = if (isFullFrame) bmp else Bitmap.createBitmap(bmp, cL, cT, cR - cL, cB - cT)
+                            try {
+                                val sal = subjectSaliencyEngine.computeSaliencyMap(u2Bmp)
+                                if (sal != null && !sal.hasNoForegroundSubject) {
+                                    val u2Resampled = FloatArray(mw * mh)
+                                    val invMw = 1f / (mw - 1).coerceAtLeast(1).toFloat()
+                                    val invMh = 1f / (mh - 1).coerceAtLeast(1).toFloat()
+                                    for (y in 0 until mh) {
+                                        val v = y * invMh
+                                        val row = y * mw
+                                        for (x in 0 until mw) {
+                                            val sv = AiCreativeMath.bilinearSample(
+                                                map = sal.values,
+                                                mw = sal.width,
+                                                mh = sal.height,
+                                                u = x * invMw,
+                                                v = v
+                                            )
+                                            u2Resampled[row + x] = AiCreativeMath.smoothstep(0.20f, 0.62f, sv)
+                                        }
+                                    }
+                                    val zW = (mBox.right - mBox.left).coerceAtLeast(1e-4f)
+                                    val zH = (mBox.bottom - mBox.top).coerceAtLeast(1e-4f)
+                                    val tSeedX = (((nx - mBox.left) / zW).coerceIn(0f, 1f) * (mw - 1)).toInt()
+                                    val tSeedY = (((ny - mBox.top) / zH).coerceIn(0f, 1f) * (mh - 1)).toInt()
+                                    SubjectMaskMath.keepCenterConnectedComponentInPlace(
+                                        alpha = u2Resampled,
+                                        width = mw,
+                                        height = mh,
+                                        seedX = tSeedX,
+                                        seedY = tSeedY,
+                                        searchRadius = 14
+                                    )
+                                    AiCreativeMath.fuseSecondaryAiMaskInBoundary(
+                                        primaryAlpha = fusedAlpha,
+                                        secondaryAlpha = u2Resampled,
+                                        width = mw,
+                                        height = mh,
+                                        blendWeight = 0.36f,
+                                        minIoU = 0.68f,
+                                        boundaryRadius = 7
+                                    )
+                                }
+                            } finally {
+                                if (u2Bmp !== bmp) u2Bmp.recycle()
+                            }
+                        }
+
                         val rendered = AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
                             source = bmp,
-                            alphaMap = pointMask.alpha,
-                            maskWidth = pointMask.width,
-                            maskHeight = pointMask.height,
-                            usedPointSegmentation = true
+                            alphaMap = fusedAlpha,
+                            maskWidth = mw,
+                            maskHeight = mh,
+                            usedPointSegmentation = true,
+                            maskCropBox = mBox,
+                            depthMap = depthMap,
+                            seedNormX = nx,
+                            seedNormY = ny
                         )
                         if (rendered != null) return@withContext rendered
                     }
@@ -819,7 +929,7 @@ class SmartRecognitionManager(
                         val sw = saliency.width
                         val sh = saliency.height
                         val salAlpha = FloatArray(sw * sh) { i ->
-                            AiCreativeMath.smoothstep(0.24f, 0.58f, saliency.values[i])
+                            AiCreativeMath.smoothstep(0.22f, 0.60f, saliency.values[i])
                         }
                         // If user held a specific foreground object, isolate only its connected component
                         if (hasTap && nx != null && ny != null) {
@@ -853,7 +963,10 @@ class SmartRecognitionManager(
                             alphaMap = salAlpha,
                             maskWidth = sw,
                             maskHeight = sh,
-                            usedPointSegmentation = false
+                            usedPointSegmentation = false,
+                            depthMap = depthMap,
+                            seedNormX = nx,
+                            seedNormY = ny
                         )
                         if (rendered != null) return@withContext rendered
                     }
@@ -873,7 +986,11 @@ class SmartRecognitionManager(
                             alphaMap = centerMask.alpha,
                             maskWidth = centerMask.width,
                             maskHeight = centerMask.height,
-                            usedPointSegmentation = true
+                            usedPointSegmentation = true,
+                            maskCropBox = centerMask.maskCropBox,
+                            depthMap = depthMap,
+                            seedNormX = 0.5f,
+                            seedNormY = 0.5f
                         )
                     }
                 }

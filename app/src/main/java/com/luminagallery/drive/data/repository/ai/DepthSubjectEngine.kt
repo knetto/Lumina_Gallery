@@ -285,6 +285,8 @@ internal class DepthSubjectEngine(private val context: Context) {
     }
 
     private var inputBuffers: InputBuffers? = null
+    private var cachedDepthPhotoKey: String? = null
+    private var cachedDepthMap: DepthMap? = null
 
     private fun materializeModelFile(): File? =
         AiModelStorage.resolveModelFile(context, MODEL_ASSET_NAME, minBytes = 10_000_000L)
@@ -316,6 +318,17 @@ internal class DepthSubjectEngine(private val context: Context) {
             Log.w("DepthSubject", "Depth Anything V2 Small unavailable, falling back to U2-Net-P", e)
             unavailable = true
             null
+        }
+    }
+
+    @Synchronized
+    fun computeDepthMapCached(source: Bitmap, photoKey: String): DepthMap? {
+        if (cachedDepthPhotoKey == photoKey && cachedDepthMap != null) {
+            return cachedDepthMap
+        }
+        return computeDepthMap(source)?.also {
+            cachedDepthPhotoKey = photoKey
+            cachedDepthMap = it
         }
     }
 
@@ -373,6 +386,8 @@ internal class DepthSubjectEngine(private val context: Context) {
         unavailable = false
         inputBuffers?.bitmap?.recycle()
         inputBuffers = null
+        cachedDepthPhotoKey = null
+        cachedDepthMap = null
     }
 
     companion object {

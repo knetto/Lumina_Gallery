@@ -7349,4 +7349,130 @@ class SmartRecognitionTest {
         assertEquals("Interior center of upsampled mask must have 0 edge", 0f, smoothEdge[32 * 64 + 32], 1e-4f)
         assertTrue("Upsampled smooth contour must produce clean non-zero rim peak", smoothEdge.maxOrNull()!! > 0.55f)
     }
+
+    @Test
+    fun liftSubject_multiAiGuidedMattingDepthGuardAndSmoothVinylStickerOutline() {
+        val w = 64
+        val h = 64
+
+        // 1. Two-scale O(W*H) Color-Guided Filter snaps a misaligned coarse neural mask accurately onto the true RGB edge!
+        val rgb = IntArray(w * h)
+        val coarseAlpha = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val trueFg = x in 18..45 && y in 16..47
+                rgb[y * w + x] = if (trueFg) {
+                    (0xFF shl 24) or (235 shl 16) or (110 shl 8) or 80
+                } else {
+                    (0xFF shl 24) or (24 shl 16) or (34 shl 8) or 48
+                }
+                // Coarse mask intentionally shifted 3px too wide on the right edge (x <= 48)
+                coarseAlpha[y * w + x] = if (x in 18..48 && y in 16..47) 1f else 0f
+            }
+        }
+        val guided = com.luminagallery.drive.data.repository.ai.AiCreativeMath.refineCutoutAlphaGuided(
+            alpha = coarseAlpha,
+            rgbPixels = rgb,
+            width = w,
+            height = h,
+            upscaleFactor = 3f
+        )
+        assertTrue("True foreground interior must remain opaque (> 0.90, got ${guided[32 * w + 44]})", guided[32 * w + 44] > 0.90f)
+        assertTrue("Over-spilled background outside true RGB edge must snap back (< 0.25, got ${guided[32 * w + 47]})", guided[32 * w + 47] < 0.25f)
+
+        // 2. Depth Anything V2 boundary guard suppresses far-background leak pixels while preserving close foreground
+        val dAlpha = FloatArray(w * h)
+        val depth = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val inCore = x in 16..44 && y in 16..48
+                val inLeak = x in 45..49 && y in 20..44
+                dAlpha[idx] = when {
+                    inCore -> 1f
+                    inLeak -> 0.55f // uncertain dark-on-dark leak
+                    else -> 0f
+                }
+                depth[idx] = if (inCore) 0.85f else 0.15f // distant wall behind foreground
+            }
+        }
+        val guarded = com.luminagallery.drive.data.repository.ai.AiCreativeMath.applyDepthBoundaryGuardInPlace(dAlpha, depth, w, h)
+        assertTrue("Depth boundary guard should engage on clear 3D foreground-background separation", guarded)
+        assertTrue("Far-background leak pixel must be strongly suppressed (< 0.15, got ${dAlpha[32 * w + 47]})", dAlpha[32 * w + 47] < 0.15f)
+        assertEquals("Solid foreground core must stay untouched", 1f, dAlpha[32 * w + 30], 1e-4f)
+
+        // 3. Multi-AI ensemble fusion blends high-IoU detail cleanly and strictly rejects mismatched secondary masks
+        val primary = FloatArray(32 * 32) { i ->
+            val x = i % 32; val y = i / 32
+            if (x in 8..23 && y in 8..23) 1f else 0f
+        }
+        val agreeingSecondary = FloatArray(32 * 32) { i ->
+            val x = i % 32; val y = i / 32
+            when {
+                x in 8..23 && y in 8..23 -> 1f
+                x == 24 && y in 10..21 -> 0.8f // wispy hair fringe right outside primary edge
+                else -> 0f
+            }
+        }
+        val mismatchedSecondary = FloatArray(32 * 32) { i ->
+            val x = i % 32; val y = i / 32
+            if (x in 0..5 && y in 0..5) 1f else 0f
+        }
+        val rejected = com.luminagallery.drive.data.repository.ai.AiCreativeMath.fuseSecondaryAiMaskInBoundary(
+            primaryAlpha = primary.copyOf(),
+            secondaryAlpha = mismatchedSecondary,
+            width = 32,
+            height = 32,
+            minIoU = 0.55f
+        )
+        assertFalse("Low-IoU mismatched secondary mask must never corrupt primary cutout", rejected)
+
+        val fusedPrimary = primary.copyOf()
+        val accepted = com.luminagallery.drive.data.repository.ai.AiCreativeMath.fuseSecondaryAiMaskInBoundary(
+            primaryAlpha = fusedPrimary,
+            secondaryAlpha = agreeingSecondary,
+            width = 32,
+            height = 32,
+            blendWeight = 0.5f,
+            minIoU = 0.55f
+        )
+        assertTrue("Agreeing secondary mask should fuse cleanly in boundary corridor", accepted)
+        assertTrue("Wispy hair fringe pixel should be enriched (> 0.25, got ${fusedPrimary[16 * 32 + 24]})", fusedPrimary[16 * 32 + 24] > 0.25f)
+
+        // 4. Tiny enclosed pinhole inside subject gets filled while exterior background stays transparent
+        val holed = FloatArray(32 * 32) { i ->
+            val x = i % 32; val y = i / 32
+            if (x in 6..25 && y in 6..25) 1f else 0f
+        }
+        holed[16 * 32 + 16] = 0f
+        holed[16 * 32 + 17] = 0f
+        com.luminagallery.drive.data.repository.ai.AiCreativeMath.fillSmallInteriorHolesInPlace(holed, 32, 32, maxHoleFraction = 0.01f)
+        assertEquals("Enclosed pinhole inside subject must be filled", 1f, holed[16 * 32 + 16], 1e-4f)
+        assertEquals("Exterior background corner must stay 0", 0f, holed[0], 1e-4f)
+
+        // 5. Vector-smooth die-cut vinyl sticker outline smooths jagged 1px teeth & produces anti-aliased rounded border
+        val sw = 48
+        val sh = 48
+        val jaggedSubject = IntArray(sw * sh) { 0 }
+        for (y in 14..33) {
+            for (x in 14..33) jaggedSubject[y * sw + x] = 255
+        }
+        // Add a thin 1px noisy spike sticking 3px out from the right edge
+        jaggedSubject[24 * sw + 34] = 180
+        jaggedSubject[24 * sw + 35] = 165
+        jaggedSubject[24 * sw + 36] = 150
+        val smoothBorder = com.luminagallery.drive.data.repository.ai.AiCreativeMath.buildSmoothStickerBorderMask(
+            alphaInt = jaggedSubject,
+            width = sw,
+            height = sh,
+            outlineRadius = 6
+        )
+        assertEquals("Solid subject center must remain opaque", 255, smoothBorder[24 * sw + 24])
+        assertEquals("Vinyl border outside solid edge at dist=4 must be filled", 255, smoothBorder[24 * sw + 37])
+        // Outer rounded corner far diagonally outside radius must remain smoothly transparent
+        assertEquals("Far diagonal corner must stay cleanly rounded (0)", 0, smoothBorder[7 * sw + 7])
+        // Verify smooth anti-aliased transition pixels exist along the outer sticker perimeter (not hard 0/255 aliasing!)
+        val aaPixels = smoothBorder.count { it in 10..245 }
+        assertTrue("Die-cut sticker outline must have smooth anti-aliased perimeter pixels (found $aaPixels)", aaPixels >= 20)
+    }
 }

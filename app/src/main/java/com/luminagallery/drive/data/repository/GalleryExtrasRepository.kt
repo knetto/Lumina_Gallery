@@ -23,6 +23,7 @@ import com.luminagallery.drive.domain.model.GeoTaggedMediaItem
 import com.luminagallery.drive.domain.model.LocationPhotoGroup
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.StoriesFeedData
+import com.luminagallery.drive.domain.model.StoryAiThemeInput
 import com.luminagallery.drive.domain.model.StoryCategory
 import com.luminagallery.drive.domain.model.StoryPersonInput
 import kotlinx.coroutines.CoroutineScope
@@ -712,14 +713,20 @@ class GalleryExtrasRepository(
         favoriteStoryIds: Set<String>,
         favoriteItemIds: Set<String> = latestFavoriteItemIds,
         dayLocations: Map<String, String> = locationProgressFlow.value.dayLocations,
-        people: List<StoryPersonInput> = emptyList()
+        people: List<StoryPersonInput> = emptyList(),
+        aiThemes: List<StoryAiThemeInput> = emptyList(),
+        semanticEmbeddings: Map<String, ByteArray> = emptyMap(),
+        excludedLowValueItemIds: Set<String> = emptySet()
     ): StoriesFeedData = StoryCurator.curateFeed(
         allMedia = allMedia,
         locations = locations,
         favoriteStoryIds = favoriteStoryIds,
         favoriteItemIds = favoriteItemIds,
         dayLocations = dayLocations,
-        people = people
+        people = people,
+        aiThemes = aiThemes,
+        semanticEmbeddings = semanticEmbeddings,
+        excludedLowValueItemIds = excludedLowValueItemIds
     )
 
     fun generateStories(

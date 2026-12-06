@@ -93,9 +93,11 @@ class LocalMediaThumbnailFetcher(
             "local_img_thumb_v3:${data.contentUri}"
         }
 
-        // Step 0: Instant <1ms Coil DiskCache fast path for videos, trashed media, and any slow-path
-        // photo thumbnail already persisted on disk — avoids MediaProvider IPC stalls completely!
-        if (data.retryAttempt == 0 && options.diskCachePolicy.readEnabled) {
+        // Step 0: Instant <1ms Coil DiskCache fast path for grid/card thumbnails (<= 512px) already
+        // persisted on disk — avoids MediaProvider IPC stalls completely while allowing larger
+        // hero / slideshow requests (720–1080px) to decode crisp full-resolution frames.
+        val isGridThumbTier = max(targetSize.width, targetSize.height) <= 512
+        if (data.retryAttempt == 0 && isGridThumbTier && options.diskCachePolicy.readEnabled) {
             readValidThumbDiskSnapshot(persistentDiskKey)?.let { return it }
         }
 
@@ -107,9 +109,10 @@ class LocalMediaThumbnailFetcher(
                 throw IOException("Local file no longer exists: ${file.name}")
             }
 
-            val (decoded, wasCorrected) = decodeLocalFileThumbnail(file, targetSize, skipOsCache = data.retryAttempt > 0)
+            val skipOs = data.retryAttempt > 0 || (!data.isVideo && !isGridThumbTier)
+            val (decoded, wasCorrected) = decodeLocalFileThumbnail(file, targetSize, skipOsCache = skipOs)
             if (decoded.isValidThumbnail()) {
-                if ((data.isVideo || data.isTrashed || wasCorrected) && options.diskCachePolicy.writeEnabled) {
+                if (isGridThumbTier && (data.isVideo || data.isTrashed || wasCorrected) && options.diskCachePolicy.writeEnabled) {
                     persistThumbToDisk(decoded!!, persistentDiskKey)
                 }
                 return ImageFetchResult(
@@ -133,15 +136,16 @@ class LocalMediaThumbnailFetcher(
         }
 
         // Standard content:// MediaStore thumbnails
+        val skipOs = data.retryAttempt > 0 || data.isTrashed || (!data.isVideo && !isGridThumbTier)
         val (decodedBitmap, usedFallbackDecode) = decodeContentUriThumbnail(
             uri = uri,
             targetSize = targetSize,
-            skipOsCache = data.retryAttempt > 0 || data.isTrashed
+            skipOsCache = skipOs
         )
         if (decodedBitmap.isValidThumbnail()) {
             // Persist videos, trashed items, and slow-path fallback decodes (HEIC/RAW/OS cache miss)
             // to Coil DiskCache so reopening Trash, Favorites, Videos, or Albums paints in <1ms!
-            if ((data.isVideo || data.isTrashed || usedFallbackDecode) && options.diskCachePolicy.writeEnabled) {
+            if (isGridThumbTier && (data.isVideo || data.isTrashed || usedFallbackDecode) && options.diskCachePolicy.writeEnabled) {
                 persistThumbToDisk(decodedBitmap!!, persistentDiskKey)
             }
             return ImageFetchResult(
@@ -550,7 +554,7 @@ class LocalMediaThumbnailFetcher(
     internal companion object {
         private const val MIN_THUMB_PX = 160
         private const val DEFAULT_THUMB_PX = 384
-        private const val MAX_THUMB_PX = 512
+        private const val MAX_THUMB_PX = 1080
         private const val MAX_FILL_LONG_SIDE_PX = 1080
         private const val MIN_VALID_THUMB_BYTES = 128L
         private const val MAX_CONCURRENT_LOCAL_DECODES = 10

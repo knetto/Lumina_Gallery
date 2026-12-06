@@ -891,6 +891,78 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
     }
 
     /**
+     * Generates a full-person `[0..1]` matte (`hair + face + body + clothes + accessories = 1 - pBg`)
+     * inside [cropBox] via **MediaPipe Selfie Multiclass 256×256** (~35 ms) to enrich Lift Subject
+     * cutouts with strand-level hair, ear, and collar precision!
+     */
+    fun extractFullPersonAlphaInCrop(
+        source: Bitmap,
+        cropBox: PersonMemoryEngine.FaceBox
+    ): FloatArray? = synchronized(selfieLock) {
+        if (!cropBox.isValidBox || source.width < 32 || source.height < 32) return null
+        val interp = ensureSelfieInterpreter() ?: return null
+        return try {
+            val imgW = source.width
+            val imgH = source.height
+            val cL = (cropBox.left * imgW).toInt().coerceIn(0, imgW - 2)
+            val cT = (cropBox.top * imgH).toInt().coerceIn(0, imgH - 2)
+            val cR = (cropBox.right * imgW).toInt().coerceIn(cL + 2, imgW)
+            val cB = (cropBox.bottom * imgH).toInt().coerceIn(cT + 2, imgH)
+
+            val workBmp = selfieBitmap ?: Bitmap.createBitmap(SELFIE_SIZE, SELFIE_SIZE, Bitmap.Config.ARGB_8888)
+                .also { selfieBitmap = it }
+            Canvas(workBmp).drawBitmap(
+                source,
+                Rect(cL, cT, cR, cB),
+                Rect(0, 0, SELFIE_SIZE, SELFIE_SIZE),
+                Paint(Paint.FILTER_BITMAP_FLAG)
+            )
+            val px = selfiePixels ?: IntArray(SELFIE_SIZE * SELFIE_SIZE).also { selfiePixels = it }
+            workBmp.getPixels(px, 0, SELFIE_SIZE, 0, 0, SELFIE_SIZE, SELFIE_SIZE)
+
+            val inBuf = selfieInputBuf ?: ByteBuffer.allocateDirect(SELFIE_SIZE * SELFIE_SIZE * 3 * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder()).also { selfieInputBuf = it }
+            inBuf.rewind()
+            val inv255 = 1f / 255f
+            for (rgb in px) {
+                inBuf.putFloat(((rgb ushr 16) and 0xFF) * inv255)
+                inBuf.putFloat(((rgb ushr 8) and 0xFF) * inv255)
+                inBuf.putFloat((rgb and 0xFF) * inv255)
+            }
+            inBuf.rewind()
+
+            val outArr = selfieOutputBuf ?: Array(1) {
+                Array(SELFIE_SIZE) { Array(SELFIE_SIZE) { FloatArray(6) } }
+            }.also { selfieOutputBuf = it }
+            interp.run(inBuf, outArr)
+
+            val alpha = FloatArray(SELFIE_SIZE * SELFIE_SIZE)
+            val grid = outArr[0]
+            var dst = 0
+            for (y in 0 until SELFIE_SIZE) {
+                val row = grid[y]
+                for (x in 0 until SELFIE_SIZE) {
+                    val ch = row[x]
+                    var maxL = ch[0]
+                    for (c in 1 until 6) if (ch[c] > maxL) maxL = ch[c]
+                    val e0 = exp((ch[0] - maxL).toDouble()).toFloat() // background
+                    var sum = e0
+                    for (c in 1 until 6) sum += exp((ch[c] - maxL).toDouble()).toFloat()
+                    val pBg = e0 / sum.coerceAtLeast(1e-6f)
+                    alpha[dst++] = (1f - pBg).coerceIn(0f, 1f)
+                }
+            }
+            alpha
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "Selfie Multiclass full-person OOM", oom)
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Selfie Multiclass full-person error", e)
+            null
+        }
+    }
+
+    /**
      * Generates a pixel-exact pet/animal matte via **EdgeSAM 3x** (encodes the full photo ONCE per
      * [photoKey] and decodes each pet box in ~30 ms with fur-, ear-, paw-, and tail-level precision!).
      */
@@ -1056,117 +1128,143 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
 
     /**
      * Raw `width × height` normalized `[0..1]` alpha matte extracted by EdgeSAM 3x for a user
-     * hold point, ready for high-resolution RGB edge refinement and sticker rendering.
+     * hold point, mapped directly to [maskCropBox] (either full-frame `[0..1]` or a zoomed-in
+     * high-resolution crop around the lifted object for 3×–5× finer detail!).
      */
     data class PointAlphaMaskResult(
         val alpha: FloatArray,
         val width: Int,
-        val height: Int
+        val height: Int,
+        val maskCropBox: PersonMemoryEngine.FaceBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f)
     )
 
     /**
-     * Runs **EdgeSAM 3x** with a single positive foreground point prompt at normalized
-     * `([tapNormX], [tapNormY])` (+ SAM's standard `-1` padding token), returning a connected,
-     * debris-free `256×256` `[0..1]` alpha matte for the EXACT object the user is holding!
-     *
-     * Encodes the full photo ONCE per [photoKey] (~180 ms) and decodes subsequent holds on
-     * different objects in the same photo in ~30 ms.
+     * Two-Stage **Grounded + High-Res Zoomed EdgeSAM 3x** Lift Subject extractor:
+     *  - **Stage 1 (Global Grounded Pass):** If YOLOv8n-seg detected an 80-class instance under
+     *    the user's finger ([guidedBox]), prompts EdgeSAM with `[box TL, box BR, positive tap,
+     *    neighbor negative points]` so holding a person's shirt/face lifts the WHOLE person while
+     *    holding a cup or pet lifts only that exact object. Otherwise runs EdgeSAM point-prompt
+     *    at `([tapNormX], [tapNormY])` using the cached full-photo embedding (~30 ms).
+     *  - **Stage 2 (High-Res Zoomed Re-Segmentation):** Whenever the detected object spans `< 65%`
+     *    of the frame width or height, crops a tight padded window around the object from the
+     *    full-resolution photo and re-runs EdgeSAM 3x directly on that zoom crop with box + core
+     *    positive points + outer background negative points — dedicating all `256×256` neural
+     *    pixels exclusively to that single object (3×–5× sharper ears, fingers, hair & handles!).
      */
     fun extractPointSubjectAlphaMap(
         source: Bitmap,
         photoKey: String,
         tapNormX: Float,
         tapNormY: Float,
-        hintBox: PersonMemoryEngine.FaceBox? = null
+        hintBox: PersonMemoryEngine.FaceBox? = null,
+        guidedBox: PersonMemoryEngine.FaceBox? = null,
+        neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
     ): PointAlphaMaskResult? = synchronized(samLock) {
         if (source.width < 32 || source.height < 32) return null
         val (enc, dec) = ensureSamSessions() ?: return null
         return try {
             val emb = ensurePhotoSamEmbeddingLocked(enc, source, photoKey) ?: return null
-            val embBuf = FloatBuffer.wrap(emb)
-
             val nx = tapNormX.coerceIn(0f, 1f)
             val ny = tapNormY.coerceIn(0f, 1f)
-            // Standard SAM point prompt with trailing (-1) padding point for highest mask confidence
-            val coordsArr = floatArrayOf(
-                (nx * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat()),
-                (ny * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat()),
-                0f,
-                0f
+
+            // Stage 1: Global Grounded (box+point+negatives) OR open-vocabulary point prompt
+            val pass1Alpha: FloatArray = run {
+                val grounded = if (guidedBox != null && guidedBox.isValidBox) {
+                    decodeSamMaskLocked(
+                        dec = dec,
+                        emb = emb,
+                        boxPrompt = guidedBox,
+                        positivePoints = listOf(nx to ny),
+                        negativePoints = neighborBoxes.take(3).mapNotNull { nb ->
+                            val cx = nb.centerX
+                            val cy = nb.centerY
+                            if (hypot(cx - nx, cy - ny) >= 0.05f) cx to cy else null
+                        },
+                        tapNormX = nx,
+                        tapNormY = ny,
+                        hintBox = guidedBox
+                    )
+                } else {
+                    null
+                }
+                grounded ?: decodeSamMaskLocked(
+                    dec = dec,
+                    emb = emb,
+                    boxPrompt = null,
+                    positivePoints = listOf(nx to ny),
+                    negativePoints = emptyList(),
+                    tapNormX = nx,
+                    tapNormY = ny,
+                    hintBox = hintBox
+                )
+            } ?: return null
+
+            // Isolate connected component under user's finger
+            val seedX = (nx * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
+            val seedY = (ny * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
+            SubjectMaskMath.keepCenterConnectedComponentInPlace(
+                alpha = pass1Alpha,
+                width = SAM_MASK_SIZE,
+                height = SAM_MASK_SIZE,
+                seedX = seedX,
+                seedY = seedY,
+                searchRadius = 12
             )
-            val labelsArr = floatArrayOf(1f, -1f)
 
-            OnnxTensor.createTensor(env, embBuf, longArrayOf(1L, 256L, 64L, 64L)).use { embTensor ->
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(coordsArr), longArrayOf(1L, 2L, 2L)).use { coordTensor ->
-                    OnnxTensor.createTensor(env, FloatBuffer.wrap(labelsArr), longArrayOf(1L, 2L)).use { labelTensor ->
-                        dec.run(
-                            mapOf(
-                                "image_embeddings" to embTensor,
-                                "point_coords" to coordTensor,
-                                "point_labels" to labelTensor
-                            )
-                        ).use { result ->
-                            val scoresTensor = (result.get("scores").orElse(null) as? OnnxTensor)
-                                ?: (result.firstOrNull()?.value as? OnnxTensor) ?: return null
-                            val masksTensor = (result.get("masks").orElse(null) as? OnnxTensor)
-                                ?: (result.lastOrNull()?.value as? OnnxTensor) ?: return null
-
-                            val scoresFb = scoresTensor.floatBuffer
-                            val numMasks = scoresFb.remaining().coerceIn(1, 4)
-                            val scores = FloatArray(numMasks)
-                            scoresFb.get(scores)
-
-                            val masksFb = masksTensor.floatBuffer
-                            val plane = SAM_MASK_SIZE * SAM_MASK_SIZE
-                            if (masksFb.remaining() < numMasks * plane) return null
-                            val allMasks = FloatArray(numMasks * plane)
-                            masksFb.get(allMasks)
-
-                            val bestIdx = SubjectMaskMath.selectBestPointSamMaskIndex(
-                                scores = scores,
-                                masksFlat = allMasks,
-                                numMasks = numMasks,
-                                maskSize = SAM_MASK_SIZE,
-                                tapNormX = nx,
-                                tapNormY = ny,
-                                hintBox = hintBox
-                            )
-                            if (bestIdx < 0) return null
-
-                            val bestOff = bestIdx * plane
-                            val fullAlpha = FloatArray(plane)
-                            for (i in 0 until plane) {
-                                val logit = allMasks[bestOff + i]
-                                val p = (1.0 / (1.0 + exp((-logit.coerceIn(-12f, 12f) * 1.40f).toDouble()))).toFloat()
-                                fullAlpha[i] = if (p < 0.05f) 0f else if (p > 0.96f) 1f else p
-                            }
-
-                            // Keep only the connected object under the user's finger (eliminates stray background islands)
-                            val seedX = (nx * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
-                            val seedY = (ny * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
-                            SubjectMaskMath.keepCenterConnectedComponentInPlace(
-                                alpha = fullAlpha,
-                                width = SAM_MASK_SIZE,
-                                height = SAM_MASK_SIZE,
-                                seedX = seedX,
-                                seedY = seedY,
-                                searchRadius = 10
-                            )
-
-                            var fgCount = 0
-                            for (v in fullAlpha) if (v >= 0.45f) fgCount++
-                            val fgFrac = fgCount.toFloat() / plane.toFloat()
-                            if (fgFrac < 0.002f || fgFrac > 0.88f) return null
-
-                            PointAlphaMaskResult(
-                                alpha = fullAlpha,
-                                width = SAM_MASK_SIZE,
-                                height = SAM_MASK_SIZE
-                            )
-                        }
+            // Measure tight object bounding box in Pass 1
+            var minX = SAM_MASK_SIZE
+            var minY = SAM_MASK_SIZE
+            var maxX = -1
+            var maxY = -1
+            var fgCount = 0
+            for (y in 0 until SAM_MASK_SIZE) {
+                val row = y * SAM_MASK_SIZE
+                for (x in 0 until SAM_MASK_SIZE) {
+                    if (pass1Alpha[row + x] >= 0.45f) {
+                        fgCount++
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
                     }
                 }
             }
+            val plane = SAM_MASK_SIZE * SAM_MASK_SIZE
+            val fgFrac = fgCount.toFloat() / plane.toFloat()
+            if (fgCount < 16 || fgFrac < 0.002f || fgFrac > 0.88f || maxX < minX || maxY < minY) {
+                return null
+            }
+
+            val invM = 1f / SAM_MASK_SIZE.toFloat()
+            val objBox = PersonMemoryEngine.FaceBox(
+                left = (minX * invM).coerceIn(0f, 1f),
+                top = (minY * invM).coerceIn(0f, 1f),
+                right = ((maxX + 1) * invM).coerceIn(0f, 1f),
+                bottom = ((maxY + 1) * invM).coerceIn(0f, 1f)
+            )
+
+            // Stage 2: High-Res Zoomed-Crop EdgeSAM Re-Segmentation when the object occupies < 65%
+            // of the frame on either axis (delivers 3x–5x sharper native neural resolution!)
+            if ((objBox.width < 0.65f || objBox.height < 0.65f) && objBox.width >= 0.04f && objBox.height >= 0.04f) {
+                val zoomed = runZoomedHighResSamPassLocked(
+                    enc = enc,
+                    dec = dec,
+                    source = source,
+                    pass1Alpha = pass1Alpha,
+                    objBox = objBox,
+                    tapNormX = nx,
+                    tapNormY = ny,
+                    neighborBoxes = neighborBoxes
+                )
+                if (zoomed != null) return zoomed
+            }
+
+            PointAlphaMaskResult(
+                alpha = pass1Alpha,
+                width = SAM_MASK_SIZE,
+                height = SAM_MASK_SIZE,
+                maskCropBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f)
+            )
         } catch (oom: OutOfMemoryError) {
             Log.w(TAG, "EdgeSAM point decode OOM", oom)
             closeEdgeSamLocked()
@@ -1174,6 +1272,306 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "EdgeSAM point decode error", e)
             null
+        }
+    }
+
+    private fun runZoomedHighResSamPassLocked(
+        enc: OrtSession,
+        dec: OrtSession,
+        source: Bitmap,
+        pass1Alpha: FloatArray,
+        objBox: PersonMemoryEngine.FaceBox,
+        tapNormX: Float,
+        tapNormY: Float,
+        neighborBoxes: List<PersonMemoryEngine.FaceBox>
+    ): PointAlphaMaskResult? {
+        val imgW = source.width
+        val imgH = source.height
+        val padX = max(objBox.width * 0.24f, 0.06f)
+        val padY = max(objBox.height * 0.24f, 0.06f)
+        val cL = ((objBox.left - padX).coerceIn(0f, 1f) * imgW).toInt().coerceIn(0, imgW - 2)
+        val cT = ((objBox.top - padY).coerceIn(0f, 1f) * imgH).toInt().coerceIn(0, imgH - 2)
+        val cR = ((objBox.right + padX).coerceIn(0f, 1f) * imgW).toInt().coerceIn(cL + 2, imgW)
+        val cB = ((objBox.bottom + padY).coerceIn(0f, 1f) * imgH).toInt().coerceIn(cT + 2, imgH)
+        val cropPxW = cR - cL
+        val cropPxH = cB - cT
+        // Skip zoom pass if the crop already covers almost the entire photo (no meaningful resolution gain)
+        if (cropPxW < 48 || cropPxH < 48 || (cropPxW >= imgW * 0.86f && cropPxH >= imgH * 0.86f)) {
+            return null
+        }
+
+        val zoomBox = PersonMemoryEngine.FaceBox(
+            left = cL.toFloat() / imgW.toFloat(),
+            top = cT.toFloat() / imgH.toFloat(),
+            right = cR.toFloat() / imgW.toFloat(),
+            bottom = cB.toFloat() / imgH.toFloat()
+        )
+        val zW = (zoomBox.right - zoomBox.left).coerceAtLeast(1e-4f)
+        val zH = (zoomBox.bottom - zoomBox.top).coerceAtLeast(1e-4f)
+        fun toZoomX(x: Float): Float = ((x - zoomBox.left) / zW).coerceIn(0f, 1f)
+        fun toZoomY(y: Float): Float = ((y - zoomBox.top) / zH).coerceIn(0f, 1f)
+
+        val zoomEmb = encodeCropSamEmbeddingLocked(enc, source, Rect(cL, cT, cR, cB)) ?: return null
+
+        val objInZoom = PersonMemoryEngine.FaceBox(
+            left = toZoomX(objBox.left),
+            top = toZoomY(objBox.top),
+            right = toZoomX(objBox.right),
+            bottom = toZoomY(objBox.bottom)
+        )
+        val tapZx = toZoomX(tapNormX)
+        val tapZy = toZoomY(tapNormY)
+
+        // Sample up to 2 strong interior core points from Pass 1 (upper & lower halves) + tap point
+        val posPts = ArrayList<Pair<Float, Float>>(3)
+        posPts.add(tapZx to tapZy)
+        val coreCandidates = arrayOf(
+            (objBox.left + objBox.width * 0.50f) to (objBox.top + objBox.height * 0.30f),
+            (objBox.left + objBox.width * 0.50f) to (objBox.top + objBox.height * 0.70f),
+            (objBox.left + objBox.width * 0.32f) to (objBox.top + objBox.height * 0.50f),
+            (objBox.left + objBox.width * 0.68f) to (objBox.top + objBox.height * 0.50f)
+        )
+        for ((gx, gy) in coreCandidates) {
+            if (posPts.size >= 3) break
+            val p1 = AiCreativeMath.bilinearSample(pass1Alpha, SAM_MASK_SIZE, SAM_MASK_SIZE, gx, gy)
+            if (p1 >= 0.85f) {
+                val zx = toZoomX(gx)
+                val zy = toZoomY(gy)
+                if (posPts.all { hypot(it.first - zx, it.second - zy) >= 0.10f }) {
+                    posPts.add(zx to zy)
+                }
+            }
+        }
+
+        // Sample clean background negative points in the zoom margin ring + any neighboring instance
+        val negPts = ArrayList<Pair<Float, Float>>(5)
+        for (nb in neighborBoxes) {
+            if (negPts.size >= 2) break
+            val cx = nb.centerX
+            val cy = nb.centerY
+            if (cx in zoomBox.left..zoomBox.right && cy in zoomBox.top..zoomBox.bottom) {
+                val p1 = AiCreativeMath.bilinearSample(pass1Alpha, SAM_MASK_SIZE, SAM_MASK_SIZE, cx, cy)
+                if (p1 < 0.15f) {
+                    negPts.add(toZoomX(cx) to toZoomY(cy))
+                }
+            }
+        }
+        val ringProbes = arrayOf(
+            0.05f to 0.05f,
+            0.95f to 0.05f,
+            0.05f to 0.95f,
+            0.95f to 0.95f,
+            0.50f to 0.04f,
+            0.04f to 0.50f,
+            0.96f to 0.50f
+        )
+        for ((rx, ry) in ringProbes) {
+            if (negPts.size >= 4) break
+            val gx = zoomBox.left + rx * zW
+            val gy = zoomBox.top + ry * zH
+            val p1 = AiCreativeMath.bilinearSample(pass1Alpha, SAM_MASK_SIZE, SAM_MASK_SIZE, gx, gy)
+            if (p1 < 0.04f) {
+                negPts.add(rx to ry)
+            }
+        }
+
+        val zoomedAlpha = decodeSamMaskLocked(
+            dec = dec,
+            emb = zoomEmb,
+            boxPrompt = objInZoom,
+            positivePoints = posPts,
+            negativePoints = negPts,
+            tapNormX = tapZx,
+            tapNormY = tapZy,
+            hintBox = objInZoom
+        ) ?: return null
+
+        val zSeedX = (tapZx * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
+        val zSeedY = (tapZy * (SAM_MASK_SIZE - 1)).roundToInt().coerceIn(0, SAM_MASK_SIZE - 1)
+        SubjectMaskMath.keepCenterConnectedComponentInPlace(
+            alpha = zoomedAlpha,
+            width = SAM_MASK_SIZE,
+            height = SAM_MASK_SIZE,
+            seedX = zSeedX,
+            seedY = zSeedY,
+            searchRadius = 14
+        )
+
+        // Verify zoomed mask agrees substantially with Pass 1 (IoU >= 0.42) so it can never flip to background
+        var inter = 0
+        var union = 0
+        val step = 2
+        val invM = 1f / (SAM_MASK_SIZE - 1).toFloat()
+        for (y in 0 until SAM_MASK_SIZE step step) {
+            val gy = zoomBox.top + (y * invM) * zH
+            val row = y * SAM_MASK_SIZE
+            for (x in 0 until SAM_MASK_SIZE step step) {
+                val gx = zoomBox.left + (x * invM) * zW
+                val aZoom = zoomedAlpha[row + x] >= 0.45f
+                val aP1 = AiCreativeMath.bilinearSample(pass1Alpha, SAM_MASK_SIZE, SAM_MASK_SIZE, gx, gy) >= 0.45f
+                if (aZoom && aP1) inter++
+                if (aZoom || aP1) union++
+            }
+        }
+        val iou = if (union > 0) inter.toFloat() / union.toFloat() else 0f
+        if (iou < 0.42f) return null
+
+        return PointAlphaMaskResult(
+            alpha = zoomedAlpha,
+            width = SAM_MASK_SIZE,
+            height = SAM_MASK_SIZE,
+            maskCropBox = zoomBox
+        )
+    }
+
+    private fun decodeSamMaskLocked(
+        dec: OrtSession,
+        emb: FloatArray,
+        boxPrompt: PersonMemoryEngine.FaceBox?,
+        positivePoints: List<Pair<Float, Float>>,
+        negativePoints: List<Pair<Float, Float>>,
+        tapNormX: Float,
+        tapNormY: Float,
+        hintBox: PersonMemoryEngine.FaceBox?
+    ): FloatArray? {
+        val validBox = boxPrompt?.takeIf { it.isValidBox }
+        val padNeeded = validBox == null && negativePoints.isEmpty() && positivePoints.size == 1
+        val numPts = (if (validBox != null) 2 else 0) + positivePoints.size + negativePoints.size + (if (padNeeded) 1 else 0)
+        if (numPts <= 0) return null
+
+        val coordsArr = FloatArray(numPts * 2)
+        val labelsArr = FloatArray(numPts)
+        var p = 0
+        if (validBox != null) {
+            val bPadX = validBox.width * 0.025f
+            val bPadY = validBox.height * 0.025f
+            coordsArr[p * 2] = ((validBox.left - bPadX) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[p * 2 + 1] = ((validBox.top - bPadY) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            labelsArr[p++] = 2f
+            coordsArr[p * 2] = ((validBox.right + bPadX) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[p * 2 + 1] = ((validBox.bottom + bPadY) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            labelsArr[p++] = 3f
+        }
+        for ((px, py) in positivePoints) {
+            coordsArr[p * 2] = (px.coerceIn(0f, 1f) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[p * 2 + 1] = (py.coerceIn(0f, 1f) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            labelsArr[p++] = 1f
+        }
+        for ((nxPt, nyPt) in negativePoints) {
+            coordsArr[p * 2] = (nxPt.coerceIn(0f, 1f) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[p * 2 + 1] = (nyPt.coerceIn(0f, 1f) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            labelsArr[p++] = 0f
+        }
+        if (padNeeded) {
+            coordsArr[p * 2] = 0f
+            coordsArr[p * 2 + 1] = 0f
+            labelsArr[p++] = -1f
+        }
+
+        return OnnxTensor.createTensor(env, FloatBuffer.wrap(emb), longArrayOf(1L, 256L, 64L, 64L)).use { embTensor ->
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(coordsArr), longArrayOf(1L, numPts.toLong(), 2L)).use { coordTensor ->
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(labelsArr), longArrayOf(1L, numPts.toLong())).use { labelTensor ->
+                    dec.run(
+                        mapOf(
+                            "image_embeddings" to embTensor,
+                            "point_coords" to coordTensor,
+                            "point_labels" to labelTensor
+                        )
+                    ).use { result ->
+                        val scoresTensor = (result.get("scores").orElse(null) as? OnnxTensor)
+                            ?: (result.firstOrNull()?.value as? OnnxTensor) ?: return null
+                        val masksTensor = (result.get("masks").orElse(null) as? OnnxTensor)
+                            ?: (result.lastOrNull()?.value as? OnnxTensor) ?: return null
+
+                        val scoresFb = scoresTensor.floatBuffer
+                        val numMasks = scoresFb.remaining().coerceIn(1, 4)
+                        val scores = FloatArray(numMasks)
+                        scoresFb.get(scores)
+
+                        val masksFb = masksTensor.floatBuffer
+                        val plane = SAM_MASK_SIZE * SAM_MASK_SIZE
+                        if (masksFb.remaining() < numMasks * plane) return null
+                        val allMasks = FloatArray(numMasks * plane)
+                        masksFb.get(allMasks)
+
+                        val bestIdx = if (validBox != null) {
+                            SubjectMaskMath.selectBestEdgeSamMaskIndex(
+                                scores = scores,
+                                masksFlat = allMasks,
+                                numMasks = numMasks,
+                                maskSize = SAM_MASK_SIZE,
+                                targetBox = validBox
+                            )
+                        } else {
+                            SubjectMaskMath.selectBestPointSamMaskIndex(
+                                scores = scores,
+                                masksFlat = allMasks,
+                                numMasks = numMasks,
+                                maskSize = SAM_MASK_SIZE,
+                                tapNormX = tapNormX,
+                                tapNormY = tapNormY,
+                                hintBox = hintBox
+                            )
+                        }
+                        if (bestIdx < 0) return null
+
+                        val bestOff = bestIdx * plane
+                        val alpha = FloatArray(plane)
+                        for (i in 0 until plane) {
+                            val logit = allMasks[bestOff + i]
+                            val prob = (1.0 / (1.0 + exp((-logit.coerceIn(-12f, 12f) * 1.25f).toDouble()))).toFloat()
+                            alpha[i] = if (prob < 0.04f) 0f else if (prob > 0.97f) 1f else prob
+                        }
+                        alpha
+                    }
+                }
+            }
+        }
+    }
+
+    /** Encodes an arbitrary crop rect into a fresh EdgeSAM embedding without clobbering the full-photo cache. */
+    private fun encodeCropSamEmbeddingLocked(
+        enc: OrtSession,
+        source: Bitmap,
+        srcRect: Rect
+    ): FloatArray? {
+        val workBmp = samImageBitmap ?: Bitmap.createBitmap(SAM_INPUT_SIZE, SAM_INPUT_SIZE, Bitmap.Config.ARGB_8888)
+            .also { samImageBitmap = it }
+        Canvas(workBmp).drawBitmap(
+            source,
+            srcRect,
+            Rect(0, 0, SAM_INPUT_SIZE, SAM_INPUT_SIZE),
+            Paint(Paint.FILTER_BITMAP_FLAG)
+        )
+        val px = samPixels ?: IntArray(SAM_INPUT_SIZE * SAM_INPUT_SIZE).also { samPixels = it }
+        workBmp.getPixels(px, 0, SAM_INPUT_SIZE, 0, 0, SAM_INPUT_SIZE, SAM_INPUT_SIZE)
+
+        val plane = SAM_INPUT_SIZE * SAM_INPUT_SIZE
+        val buf = samChannels ?: ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().also { samChannels = it }
+        val inv255 = 1f / 255f
+        for (i in 0 until plane) {
+            val rgb = px[i]
+            buf.put(i, ((rgb ushr 16) and 0xFF) * inv255)
+            buf.put(i + plane, ((rgb ushr 8) and 0xFF) * inv255)
+            buf.put(i + 2 * plane, (rgb and 0xFF) * inv255)
+        }
+        buf.rewind()
+
+        return OnnxTensor.createTensor(
+            env,
+            buf,
+            longArrayOf(1L, 3L, SAM_INPUT_SIZE.toLong(), SAM_INPUT_SIZE.toLong())
+        ).use { tensor ->
+            enc.run(mapOf("image" to tensor)).use { result ->
+                val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
+                val fb = outTensor.floatBuffer
+                val expected = 256 * 64 * 64
+                if (fb.remaining() < expected) return null
+                val emb = FloatArray(expected)
+                fb.get(emb)
+                emb
+            }
         }
     }
 

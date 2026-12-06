@@ -164,7 +164,7 @@ fun StoriesTabContent(
 
     val stories = feed.stories
     val featured = remember(stories) {
-        stories.filter { it.category == StoryCategory.FEATURED }.take(5)
+        stories.filter { it.category == StoryCategory.FEATURED }.take(6)
     }
     val tripsOnly = remember(stories) {
         stories.filter { it.category == StoryCategory.TRIP }
@@ -180,10 +180,14 @@ fun StoriesTabContent(
     val petStories = remember(stories) {
         stories.filter { it.category == StoryCategory.PET }
     }
+    val aiHighlightStories = remember(stories) {
+        stories.filter { it.category == StoryCategory.AI_HIGHLIGHT }
+    }
     val hasAnyContent = featured.isNotEmpty() ||
         tripsAndDayTrips.isNotEmpty() ||
         peopleStories.isNotEmpty() ||
         petStories.isNotEmpty() ||
+        aiHighlightStories.isNotEmpty() ||
         feed.premadeCollages.isNotEmpty()
 
     // Allow parent header button to open Collage Studio directly
@@ -524,7 +528,43 @@ fun StoriesTabContent(
                 }
             }
 
-            // 5. COLLAGES (clean edge-to-edge photo grids from trips, day trips, people & pets)
+            // 5. SMART HIGHLIGHTS (on-device AI visual echoes & curated visual themes)
+            if (aiHighlightStories.isNotEmpty()) {
+                item(key = "ai_highlights_section") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CleanSectionHeader(title = "Smart highlights")
+
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(
+                                items = aiHighlightStories,
+                                key = { it.id }
+                            ) { story ->
+                                CleanMemoryPortraitCard(
+                                    story = story,
+                                    width = 160.dp,
+                                    height = 204.dp,
+                                    subtitle = story.daySpanLabel ?: story.dateRangeLabel,
+                                    showAvatarBadge = false,
+                                    isUnmeteredWifi = isUnmeteredWifi,
+                                    isSourceHidden = activeStory?.id == story.id,
+                                    onBoundsChanged = { rect ->
+                                        cardOrigins[story.id] = StoryCardOrigin(rect, 18.dp)
+                                    },
+                                    hostView = hostView,
+                                    locBuf = locBuf,
+                                    onClick = { launchStory(story) },
+                                    onToggleFavorite = { onToggleFavoriteStory(story) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. COLLAGES (clean edge-to-edge photo grids from trips, AI visual match, people & pets)
             if (feed.premadeCollages.isNotEmpty()) {
                 item(key = "collages_section") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -668,6 +708,7 @@ private fun CleanFeaturedMemoryCard(
             item = story.coverItem,
             isUnmeteredWifi = isUnmeteredWifi,
             requestedMaxPx = 920,
+            fallbackItems = story.items,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -790,6 +831,7 @@ private fun CleanMemoryPortraitCard(
             item = story.coverItem,
             isUnmeteredWifi = isUnmeteredWifi,
             requestedMaxPx = 480,
+            fallbackItems = story.items,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -880,7 +922,7 @@ private fun CleanCollageCard(
 ) {
     val layout = remember(collage.layoutName) { resolveCollageLayout(collage.layoutName) }
     val photos = remember(collage.items) { collage.items.take(4) }
-    val dividerColor = MaterialTheme.colorScheme.background
+    val dividerColor = MaterialTheme.colorScheme.surfaceContainerLowest
     val gap = 2.dp
 
     Column(

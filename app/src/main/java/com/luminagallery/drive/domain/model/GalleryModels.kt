@@ -119,6 +119,8 @@ enum class StoryKind(val chipLabel: String) {
     SEASON_CHAPTER("Season"),
     VIDEO_REEL("Videos"),
     CAMERA_CRAFT("Camera"),
+    AI_SCENE_THEME("Highlight"),
+    VISUAL_ECHOES("Similar"),
     CUSTOM("Custom")
 }
 
@@ -243,8 +245,16 @@ enum class PremadeCollageKind(val label: String) {
     PERSON_COLLAGE("Person"),
     PET_COLLAGE("Pet"),
     FAVORITES_GRID("Favorites"),
-    MONTH_MOSAIC("Month")
+    MONTH_MOSAIC("Month"),
+    VISUAL_VIBE("Visual match")
 }
+
+@Immutable
+data class StoryAiThemeInput(
+    val themeId: String,
+    val title: String,
+    val itemIds: List<String>
+)
 
 @Immutable
 data class StoryPersonInput(
@@ -286,6 +296,7 @@ enum class StoryCategory {
     DAY_TRIP,
     PERSON,
     PET,
+    AI_HIGHLIGHT,
     OTHER
 }
 

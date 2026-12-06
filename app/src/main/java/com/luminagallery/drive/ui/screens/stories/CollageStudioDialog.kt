@@ -96,6 +96,34 @@ import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.oneUiClickable
 import kotlinx.coroutines.launch
 
+import kotlin.random.Random
+
+/**
+ * Shuffles [items] while guaranteeing a visibly different order whenever `items.size >= 2`.
+ * Prefers a full derangement (no item staying in its previous slot) so every collage tile
+ * smoothly glides across the canvas on each tap of "Shuffle order".
+ */
+internal fun <T> shuffleCollageItemsDifferent(
+    items: List<T>,
+    random: Random = Random.Default
+): List<T> {
+    if (items.size < 2) return items
+    if (items.size == 2) return listOf(items[1], items[0])
+    var bestFallback: List<T>? = null
+    repeat(16) {
+        val candidate = items.shuffled(random)
+        var fixedPoints = 0
+        for (i in items.indices) {
+            if (candidate[i] == items[i]) fixedPoints++
+        }
+        if (fixedPoints == 0) return candidate
+        if (fixedPoints < items.size && bestFallback == null) {
+            bestFallback = candidate
+        }
+    }
+    return bestFallback ?: (items.drop(1) + items.first())
+}
+
 internal data class CollageStudioRequest(
     val initialItems: List<MediaItem>,
     val initialLayout: CollageLayoutMode = CollageLayoutMode.BENTO_EDITORIAL,
@@ -153,7 +181,9 @@ internal fun CollageStudioDialog(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    var items by remember(request) { mutableStateOf(request.initialItems.filterNot { it.isVideo }.take(9)) }
+    var items by remember(request) {
+        mutableStateOf(request.initialItems.filterNot { it.isVideo }.distinctBy { it.id }.take(9))
+    }
     var layout by remember(request) { mutableStateOf(request.initialLayout) }
     var aspect by remember(request) { mutableStateOf(request.initialAspect) }
     var backdrop by remember(request) { mutableStateOf(request.initialBackdrop) }
@@ -224,11 +254,18 @@ internal fun CollageStudioDialog(
         }
     }
 
+    fun shuffleOrder() {
+        if (items.size < 2) return
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        swapIndex = null
+        items = shuffleCollageItemsDifferent(items)
+    }
+
     fun surpriseRemix() {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         swapIndex = null
         if (items.size >= 2) {
-            items = items.shuffled()
+            items = shuffleCollageItemsDifferent(items)
         }
         val creativeLayouts = listOf(
             CollageLayoutMode.BENTO_EDITORIAL,
@@ -476,10 +513,7 @@ internal fun CollageStudioDialog(
                                 StudioFloatingPill(
                                     icon = Icons.Rounded.Shuffle,
                                     label = "Shuffle order",
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        items = items.shuffled()
-                                    }
+                                    onClick = ::shuffleOrder
                                 )
                                 StudioFloatingPill(
                                     icon = Icons.Rounded.Casino,
@@ -900,10 +934,10 @@ internal fun CollageStudioDialog(
             maxSelection = 9,
             isUnmeteredWifi = isUnmeteredWifi,
             onConfirm = { picked, suggestedTitle ->
-                items = picked
+                items = picked.distinctBy { it.id }.take(9)
                 if (!suggestedTitle.isNullOrBlank()) {
                     captionTitle = suggestedTitle
-                    captionSubtitle = "${picked.size} MOMENTS"
+                    captionSubtitle = "${items.size} MOMENTS"
                 }
                 swapIndex = null
                 showPhotoPicker = false

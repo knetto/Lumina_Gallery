@@ -17,7 +17,9 @@ import com.luminagallery.drive.data.repository.AlbumOrganizationRepository
 import com.luminagallery.drive.data.repository.CloudProfileSyncManager
 import com.luminagallery.drive.data.repository.GalleryExtrasRepository
 import com.luminagallery.drive.data.repository.GalleryRepository
+import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SmartStorySceneAnalysis
 import com.luminagallery.drive.domain.model.AlbumGridItem
 import com.luminagallery.drive.domain.model.AlbumSortMode
 import com.luminagallery.drive.domain.model.AlbumsTabFilter
@@ -256,6 +258,32 @@ class HomeViewModel(
                 }
             }.flowOn(Dispatchers.Default)
 
+            val aiStoryContextFlow = smartRecognitionManager.smartIndexMapFlow
+                .map { indexMap ->
+                    if (indexMap.isEmpty()) {
+                        emptyMap<String, ByteArray>() to SmartStorySceneAnalysis()
+                    } else {
+                        val semanticBlobs = HashMap<String, ByteArray>(indexMap.size)
+                        for ((itemId, entry) in indexMap) {
+                            val blob = entry.semanticEmbeddingBlob
+                            if (SemanticEmbeddingCodec.isValidEmbeddingDim(blob.size)) {
+                                semanticBlobs[itemId] = blob
+                            }
+                        }
+                        val analysis = if (semanticBlobs.size >= 4) {
+                            smartRecognitionManager.computeSmartStoryScenes(
+                                photoBlobs = semanticBlobs,
+                                minCount = 4,
+                                maxThemes = 6
+                            )
+                        } else {
+                            SmartStorySceneAnalysis()
+                        }
+                        semanticBlobs to analysis
+                    }
+                }
+                .flowOn(Dispatchers.Default)
+
             combine(
                 allVisibleMediaFlow,
                 combine(locationsFlow, dayLocationsFlow) { locs, dayLocs -> locs to dayLocs },
@@ -263,8 +291,9 @@ class HomeViewModel(
                     extrasRepository.favoriteStoryIdsFlow,
                     extrasRepository.favoriteItemIdsFlow
                 ) { favStories, favItems -> favStories to favItems },
-                visiblePersonInputsFlow
-            ) { (allVisibleSorted, blockedIds), (locations, dayLocs), (favStoryIds, favItemIds), peopleInputs ->
+                visiblePersonInputsFlow,
+                aiStoryContextFlow
+            ) { (allVisibleSorted, blockedIds), (locations, dayLocs), (favStoryIds, favItemIds), peopleInputs, (semanticBlobs, sceneAnalysis) ->
                 val visibleLocationGroups = if (blockedIds.isEmpty()) {
                     locations
                 } else {
@@ -279,7 +308,10 @@ class HomeViewModel(
                     favoriteStoryIds = favStoryIds,
                     favoriteItemIds = favItemIds,
                     dayLocations = dayLocs,
-                    people = peopleInputs
+                    people = peopleInputs,
+                    aiThemes = sceneAnalysis.themes,
+                    semanticEmbeddings = semanticBlobs,
+                    excludedLowValueItemIds = sceneAnalysis.excludedLowValueIds
                 )
                 Triple(feed, allVisibleSorted, true)
             }.flowOn(Dispatchers.Default)

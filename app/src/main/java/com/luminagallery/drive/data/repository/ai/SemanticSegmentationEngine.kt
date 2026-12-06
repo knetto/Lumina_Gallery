@@ -78,6 +78,20 @@ class SemanticSegmentationEngine(private val context: Context) {
         val cocoClassId: Int? = null
     )
 
+    /**
+     * Any of the 80 COCO object instances detected by YOLOv8n-seg whose pixel instance mask
+     * covers the user's Lift Subject long-press coordinate, plus adjacent/overlapping neighbor
+     * instances so Grounded-EdgeSAM can place negative prompts cleanly!
+     */
+    data class DetectedTapObject(
+        val box: PersonMemoryEngine.FaceBox,
+        val cocoClassId: Int,
+        val score: Float,
+        val isPerson: Boolean,
+        val isAnimal: Boolean,
+        val neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+    )
+
     private data class TensorSpec(
         val index: Int,
         val dataType: DataType,
@@ -815,6 +829,191 @@ class SemanticSegmentationEngine(private val context: Context) {
             maskHeight = mH,
             cocoClassId = animal.classId
         )
+    }
+
+    /**
+     * Grounded 80-class YOLOv8n-seg lookup for Samsung/iOS-style Lift Subject:
+     * scans ALL 80 COCO classes (person, pets, cups, bottles, bowls, cars, bags, laptops, chairs,
+     * food, plants, etc.) and checks each candidate's actual `160×160` pixel instance mask right
+     * at `([tapNormX], [tapNormY])`!
+     *
+     * Returns the most specific (smallest mask-covering) high-confidence object under the user's
+     * finger plus nearby neighbor boxes so Grounded-EdgeSAM lifts the EXACT whole object (e.g. a
+     * held cup instead of the person, or the whole person instead of just their shirt!).
+     */
+    fun detectTargetObjectAtPoint(
+        bitmap: Bitmap,
+        tapNormX: Float,
+        tapNormY: Float,
+        minScore: Float = 0.28f
+    ): DetectedTapObject? {
+        if (bitmap.width < 16 || bitmap.height < 16) return null
+        if (!ensureInitialized()) return null
+        synchronized(inferenceLock) {
+            val snap = runInferenceLocked(
+                bitmap = bitmap,
+                minAnimalScore = 0.24f,
+                minPersonScore = 0.26f,
+                minTeddyScore = 0.26f
+            ) ?: return null
+            val bSpec = boxesSpec ?: return null
+            val sSpec = scoresSpec ?: return null
+            val mSpec = maskCoefsSpec ?: return null
+            val boxesBuf = reusableOutputBuffers[bSpec.index] ?: return null
+            val scoresBuf = reusableOutputBuffers[sSpec.index] ?: return null
+            val maskCoefsBuf = reusableOutputBuffers[mSpec.index] ?: return null
+
+            val nx = tapNormX.coerceIn(0f, 1f)
+            val ny = tapNormY.coerceIn(0f, 1f)
+            val inW = snap.inputSize
+            val inH = snap.inputSize
+            val invDrawW = 1f / snap.drawW.toFloat().coerceAtLeast(1f)
+            val invDrawH = 1f / snap.drawH.toFloat().coerceAtLeast(1f)
+            val numAnchors = sSpec.shape[2]
+            val numClasses = sSpec.shape[1].coerceAtMost(COCO_CLASS_COUNT)
+            val isInt8Scores = sSpec.dataType == DataType.INT8
+            val rawFloor = if (isInt8Scores) {
+                kotlin.math.floor(minScore / sSpec.scale + sSpec.zeroPoint).toInt()
+            } else Int.MIN_VALUE
+
+            val rawAll = ArrayList<RawInstance>(24)
+            for (a in 0 until numAnchors) {
+                var bestCls = -1
+                var bestSc = minScore
+                for (cls in 0 until numClasses) {
+                    val off = cls * numAnchors + a
+                    if (isInt8Scores && scoresBuf.get(off).toInt() < rawFloor) continue
+                    val sc = readDequantized(scoresBuf, sSpec, off)
+                    if (sc >= bestSc) {
+                        bestSc = sc
+                        bestCls = cls
+                    }
+                }
+                if (bestCls < 0) continue
+
+                var cx = readDequantized(boxesBuf, bSpec, a)
+                var cy = readDequantized(boxesBuf, bSpec, numAnchors + a)
+                var bw = readDequantized(boxesBuf, bSpec, 2 * numAnchors + a)
+                var bh = readDequantized(boxesBuf, bSpec, 3 * numAnchors + a)
+                if (max(max(cx, bw), max(cy, bh)) > 2f) {
+                    cx /= inW.toFloat()
+                    bw /= inW.toFloat()
+                    cy /= inH.toFloat()
+                    bh /= inH.toFloat()
+                }
+                if (bw < 0.02f || bh < 0.02f) continue
+                val lb = PersonMemoryEngine.FaceBox(
+                    left = (cx - bw * 0.5f).coerceIn(0f, 1f),
+                    top = (cy - bh * 0.5f).coerceIn(0f, 1f),
+                    right = (cx + bw * 0.5f).coerceIn(0f, 1f),
+                    bottom = (cy + bh * 0.5f).coerceIn(0f, 1f)
+                )
+                if (!lb.isValidBox) continue
+                val origBox = PersonMemoryEngine.FaceBox(
+                    left = ((lb.left * inW - snap.padX) * invDrawW).coerceIn(0f, 1f),
+                    top = ((lb.top * inH - snap.padY) * invDrawH).coerceIn(0f, 1f),
+                    right = ((lb.right * inW - snap.padX) * invDrawW).coerceIn(0f, 1f),
+                    bottom = ((lb.bottom * inH - snap.padY) * invDrawH).coerceIn(0f, 1f)
+                )
+                if (!origBox.isValidBox || origBox.width < 0.025f || origBox.height < 0.025f) continue
+                val coefs = FloatArray(MASK_PROTO_CHANNELS) { c ->
+                    readDequantized(maskCoefsBuf, mSpec, c * numAnchors + a)
+                }
+                rawAll.add(RawInstance(a, bestCls, bestSc, lb, origBox, coefs))
+            }
+
+            if (rawAll.isEmpty()) return null
+            // Per-class NMS so a cup held in front of a person BOTH survive!
+            val keptAll = ArrayList<RawInstance>(20)
+            for (group in rawAll.groupBy { it.classId }.values) {
+                keptAll.addAll(nmsInstances(group, iouThreshold = 0.50f, maxKeep = 8))
+            }
+
+            // Evaluate actual 160x160 pixel mask right at (nx, ny) for every box containing the tap
+            val pW = snap.protoW
+            val pH = snap.protoH
+            val pC = snap.protoChannels
+            val pSpec = snap.protosSpec
+            val pBuf = snap.protosBuf
+            val isInt8Proto = pSpec.dataType == DataType.INT8
+            val protoScale = pSpec.scale
+            val protoZp = pSpec.zeroPoint
+            val invIn = 1f / inW.toFloat().coerceAtLeast(1f)
+            val tapProtoX = (((snap.padX + nx * snap.drawW) * invIn) * pW - 0.5f).roundToInt().coerceIn(0, pW - 1)
+            val tapProtoY = (((snap.padY + ny * snap.drawH) * invIn) * pH - 0.5f).roundToInt().coerceIn(0, pH - 1)
+
+            fun tapMaskProb(inst: RawInstance): Float {
+                var bestP = 0f
+                val y0 = (tapProtoY - 1).coerceAtLeast(0)
+                val y1 = (tapProtoY + 1).coerceAtMost(pH - 1)
+                val x0 = (tapProtoX - 1).coerceAtLeast(0)
+                val x1 = (tapProtoX + 1).coerceAtMost(pW - 1)
+                for (py in y0..y1) {
+                    for (px in x0..x1) {
+                        val baseOff = (py * pW + px) * pC
+                        var dot = 0f
+                        if (isInt8Proto) {
+                            for (c in 0 until pC) {
+                                dot += ((pBuf.get(baseOff + c).toInt() - protoZp) * protoScale) * inst.maskCoefs[c]
+                            }
+                        } else {
+                            for (c in 0 until pC) {
+                                dot += readDequantized(pBuf, pSpec, baseOff + c) * inst.maskCoefs[c]
+                            }
+                        }
+                        val p = sigmoid(dot)
+                        if (p > bestP) bestP = p
+                    }
+                }
+                return bestP
+            }
+
+            // Pick the most specific (smallest foreground) high-confidence instance whose mask hits the tap
+            val covering = keptAll.mapNotNull { inst ->
+                val b = inst.origBox
+                if (nx !in (b.left - 0.015f)..(b.right + 0.015f) || ny !in (b.top - 0.015f)..(b.bottom + 0.015f)) {
+                    return@mapNotNull null
+                }
+                if (b.area > 0.90f) return@mapNotNull null
+                val maskP = tapMaskProb(inst)
+                if (maskP < 0.34f) return@mapNotNull null
+                // Slight penalty for giant background furniture (bed=59, dining table=60, couch=57) when
+                // a distinct person/pet/object sits right on top of them
+                val bgFurniturePenalty = if (inst.classId in setOf(57, 59, 60) && b.area > 0.32f) 0.28f else 0f
+                val specificity = (1f - b.area.coerceIn(0f, 0.9f)) * 0.45f +
+                    inst.score * 0.35f +
+                    maskP * 0.25f -
+                    bgFurniturePenalty
+                inst to specificity
+            }
+            val winner = covering.maxByOrNull { it.second }?.first ?: return null
+
+            // Collect nearby distinct neighbor boxes (other people/pets/objects) for negative prompt separation
+            val pad = 0.08f
+            val neighbors = keptAll
+                .asSequence()
+                .filter { other ->
+                    other !== winner &&
+                        PersonMemoryEngine.computeIoU(other.origBox, winner.origBox) < 0.52f &&
+                        other.origBox.right >= winner.origBox.left - pad &&
+                        other.origBox.left <= winner.origBox.right + pad &&
+                        other.origBox.bottom >= winner.origBox.top - pad &&
+                        other.origBox.top <= winner.origBox.bottom + pad
+                }
+                .sortedByDescending { it.score }
+                .map { it.origBox }
+                .take(4)
+                .toList()
+
+            return DetectedTapObject(
+                box = winner.origBox,
+                cocoClassId = winner.classId,
+                score = winner.score,
+                isPerson = winner.classId == COCO_CLASS_PERSON,
+                isAnimal = winner.classId in COCO_ANIMAL_CLASSES,
+                neighborBoxes = neighbors
+            )
+        }
     }
 
     /**
