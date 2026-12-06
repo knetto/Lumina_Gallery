@@ -24,6 +24,8 @@ import com.luminagallery.drive.data.repository.OcrIndexProgress
 import com.luminagallery.drive.data.repository.OcrIndexerManager
 import com.luminagallery.drive.data.repository.OfflineMediaManager
 import com.luminagallery.drive.data.repository.ai.AiEngineDiagnostics
+import com.luminagallery.drive.data.repository.ai.AiModelPackManager
+import com.luminagallery.drive.data.repository.ai.AiModelPackState
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
@@ -91,12 +93,14 @@ class SettingsViewModel(
     private val appUpdateManager: AppUpdateManager,
     private val cloudProfileSyncManager: CloudProfileSyncManager,
     private val smartRecognitionManager: SmartRecognitionManager,
+    private val aiModelPackManager: AiModelPackManager,
     private val ocrIndexerManager: OcrIndexerManager,
     private val syncUseCase: SyncGalleryUseCase,
     private val networkMonitor: NetworkMonitor
 ) : ViewModel() {
 
     val updateState: StateFlow<AppUpdateState> = appUpdateManager.state
+    val aiModelPackState: StateFlow<AiModelPackState> = aiModelPackManager.state
 
     private val isClearingCacheFlow = MutableStateFlow(false)
     private val isOptimizingPeopleFlow = MutableStateFlow(false)
@@ -235,8 +239,24 @@ class SettingsViewModel(
         refreshDiskUsage()
         viewModelScope.launch {
             smartRecognitionManager.refreshProgressSnapshot()
+            aiModelPackManager.refreshLocalStatusOnly()
             refreshAiDiagnostics()
         }
+        viewModelScope.launch {
+            aiModelPackManager.state.collect { packState ->
+                if (packState is AiModelPackState.Ready) {
+                    refreshAiDiagnostics()
+                }
+            }
+        }
+    }
+
+    fun downloadAiModelPack() {
+        aiModelPackManager.startManualDownload()
+    }
+
+    fun cancelAiModelPackDownload() {
+        aiModelPackManager.cancelDownload()
     }
 
     fun refreshAiDiagnostics() {
@@ -799,6 +819,7 @@ class SettingsViewModel(
             appUpdateManager = container.appUpdateManager,
             cloudProfileSyncManager = container.cloudProfileSyncManager,
             smartRecognitionManager = container.smartRecognitionManager,
+            aiModelPackManager = container.aiModelPackManager,
             ocrIndexerManager = container.ocrIndexerManager,
             syncUseCase = container.syncGalleryUseCase,
             networkMonitor = container.networkMonitor

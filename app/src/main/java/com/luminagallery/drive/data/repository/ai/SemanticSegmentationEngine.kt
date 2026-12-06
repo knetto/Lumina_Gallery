@@ -116,6 +116,7 @@ class SemanticSegmentationEngine(private val context: Context) {
     private val inferenceLock = Any()
     private var interpreter: Interpreter? = null
     private var initAttempted: Boolean = false
+    private var loadedModelName: String? = null
 
     private var inputWidth: Int = DEFAULT_INPUT_SIZE
     private var inputHeight: Int = DEFAULT_INPUT_SIZE
@@ -145,10 +146,28 @@ class SemanticSegmentationEngine(private val context: Context) {
     val activeModelAssetName: String
         get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
 
-    private fun hasAsset(assetName: String): Boolean = runCatching {
-        context.assets.open(assetName).close()
-        true
-    }.getOrDefault(false)
+    private fun hasAsset(assetName: String): Boolean =
+        AiModelStorage.hasModel(context, assetName, minBytes = 5_000_000L)
+
+    fun onModelPackUpdated() {
+        synchronized(inferenceLock) {
+            val desired = activeModelAssetName
+            if (interpreter != null && loadedModelName != desired) {
+                runCatching { interpreter?.close() }
+                interpreter = null
+                loadedModelName = null
+                boxesSpec = null
+                scoresSpec = null
+                maskCoefsSpec = null
+                protosSpec = null
+                reusableOutputBuffers.clear()
+                cachedSnapshot = null
+            }
+            if (interpreter == null) {
+                initAttempted = false
+            }
+        }
+    }
 
     private fun ensureInitialized(): Boolean {
         if (interpreter != null) return true
@@ -157,7 +176,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             if (initAttempted) return false
             initAttempted = true
             runCatching {
-                val modelBuffer = CANDIDATE_MODEL_ASSETS.firstNotNullOfOrNull { loadModelBuffer(it) }
+                val chosenName = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: return@runCatching
+                val modelBuffer = loadModelBuffer(chosenName)
                     ?: return@runCatching
                 val opts = Interpreter.Options().apply {
                     setNumThreads(2)
@@ -200,6 +220,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 }
                 if (boxesSpec != null && scoresSpec != null && maskCoefsSpec != null && protosSpec != null) {
                     interpreter = created
+                    loadedModelName = chosenName
                 } else {
                     created.close()
                 }
@@ -208,21 +229,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         }
     }
 
-    private fun loadModelBuffer(assetName: String): ByteBuffer? = runCatching {
-        context.assets.openFd(assetName).use { afd ->
-            FileInputStream(afd.fileDescriptor).use { fis ->
-                fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.length) as MappedByteBuffer
-            }
-        }
-    }.getOrNull() ?: runCatching {
-        context.assets.open(assetName).use { input ->
-            val bytes = input.readBytes()
-            ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).apply {
-                put(bytes)
-                rewind()
-            }
-        }
-    }.getOrNull()
+    private fun loadModelBuffer(assetName: String): ByteBuffer? =
+        AiModelStorage.loadMappedByteBuffer(context, assetName, minBytes = 5_000_000L)
 
     private fun readDequantized(buf: ByteBuffer, spec: TensorSpec, elemIndex: Int): Float = when (spec.dataType) {
         DataType.INT8 -> (buf.get(elemIndex).toInt() - spec.zeroPoint) * spec.scale

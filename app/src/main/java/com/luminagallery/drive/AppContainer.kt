@@ -26,6 +26,7 @@ import com.luminagallery.drive.data.repository.MotionPhotoDetector
 import com.luminagallery.drive.data.repository.OcrIndexerManager
 import com.luminagallery.drive.data.repository.OfflineMediaManager
 import com.luminagallery.drive.data.repository.VideoTrimmer
+import com.luminagallery.drive.data.repository.ai.AiModelPackManager
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.sync.DriveSyncScheduler
 import com.luminagallery.drive.domain.usecase.ExportMediaUseCase
@@ -148,6 +149,14 @@ class AppContainer(context: Context) {
         okHttpClient = okHttpClient,
         driveApi = driveApiService,
         networkMonitor = networkMonitor
+    )
+
+    val aiModelPackManager: AiModelPackManager = AiModelPackManager(
+        context = appContext,
+        networkMonitor = networkMonitor,
+        onModelsUpdated = {
+            smartRecognitionManager.onFlagshipModelPackUpdated()
+        }
     )
 
     init {

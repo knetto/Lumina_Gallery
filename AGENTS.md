@@ -4,12 +4,14 @@
 
 The installed app on the user's phone checks **GitHub Releases (`/repos/knetto/Lumina_Gallery/releases/latest`, asset `Lumina-Gallery.apk`, up to 2 GB)** FIRST via `AppUpdateManager` (verifying exact `SHA-256` + signing certificate), with automatic fallback to legacy `apk/Lumina-Gallery.apk` on `origin/main` (`< 100 MB` Git cap).
 
-- **Standard / Flagship AI Releases (> 100 MB, up to 2 GB — Recommended once the phone runs the GitHub Releases updater):**
+- **Standard Smart-Delta Releases (Slim ~88 MB APK + ~6–8 MB `.lpatch` Delta Patches — Recommended):**
+  Flagship AI models live permanently on-device in `noBackupFilesDir/models/` (synced once from GitHub Release `ai-models-v2` via `.\tools\publish-ai-model-pack.ps1`, `--latest=false`).
   Use `.\tools\publish-github-release.ps1 -Tag "v..." -Title "..." -Notes "..."` (requires `gh` CLI authenticated via `gh auth login`). It automatically:
-  1. Stages heavyweight models (`SCRFD-10G`, `ArcFace w600k_r50`, `DINOv2-Small-INT8`) into gitignored `app/src/main/flagship_assets/` via `.\tools\fetch-flagship-models.ps1`.
-  2. Runs `testDebugUnitTest` and builds `assembleRelease -Plumina.flagshipModels=true`.
-  3. Verifies `aapt2 dump badging` (`com.luminagallery.drive`) and `apksigner verify --print-certs`.
-  4. Publishes `Lumina-Gallery.apk` + `SHA256:<hex>` as the latest GitHub Release.
+  1. Runs `testDebugUnitTest` and builds the slim minified release APK (`assembleRelease -Plumina.flagshipModels=false`).
+  2. Verifies `aapt2 dump badging` (`com.luminagallery.drive`) and `apksigner verify --print-certs`.
+  3. Generates & self-verifies bit-exact `LMNDLT01` smart delta patches (`Lumina-Gallery-delta-<sha12>.lpatch`, ~6–8 MB) against up to the last 4 published releases cached in `build/release-history/` via `tools/ApkDeltaBuilder.java --verify`.
+  4. Publishes `Lumina-Gallery.apk` + verified `.lpatch` deltas + `SHA256:` / `DELTA:` metadata as the latest GitHub Release, and caches the published APK in `build/release-history/` for future delta patches.
+  - Pass `-IncludeFlagshipModels` only if you intentionally want a single monolithic offline APK bundling `app/src/main/flagship_assets/`.
 
 - **Legacy / Bridge Releases (`< 100 MB` in `apk/Lumina-Gallery.apk` on `origin/main`):**
   Whenever committing a `< 100 MB` update to `apk/Lumina-Gallery.apk` (unless explicitly skipped, or docs/config-only), ALWAYS perform these steps in order:

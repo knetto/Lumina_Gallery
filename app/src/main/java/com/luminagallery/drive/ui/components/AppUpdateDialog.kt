@@ -261,7 +261,7 @@ fun AppUpdateDialogHost(
 
                                         Spacer(Modifier.height(8.dp))
 
-                                        // Clean metadata pill strip: #commit · size · date (wraps cleanly at large font scales)
+                                        // Clean metadata pill strip: tag · smart delta size · savings · date
                                         FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -271,10 +271,23 @@ fun AppUpdateDialogHost(
                                                 accent = true,
                                                 monospace = true
                                             )
-                                            MetaPill(
-                                                text = FormatUtils.formatFileSize(s.update.apkSizeBytes),
-                                                accent = false
-                                            )
+                                            if (s.update.isSmartDeltaUpdate) {
+                                                MetaPill(
+                                                    text = "Smart · ${FormatUtils.formatFileSize(s.update.effectiveDownloadBytes)}",
+                                                    accent = true
+                                                )
+                                                if (s.update.savedBytes >= 1024L * 1024L) {
+                                                    MetaPill(
+                                                        text = "Saves ${FormatUtils.formatFileSize(s.update.savedBytes)}",
+                                                        accent = false
+                                                    )
+                                                }
+                                            } else {
+                                                MetaPill(
+                                                    text = FormatUtils.formatFileSize(s.update.apkSizeBytes),
+                                                    accent = false
+                                                )
+                                            }
                                             MetaPill(
                                                 text = s.update.commitDateLabel.substringBefore(" · "),
                                                 accent = false
@@ -307,7 +320,11 @@ fun AppUpdateDialogHost(
                                             )
                                             Spacer(Modifier.width(8.dp))
                                             Text(
-                                                text = "Update now",
+                                                text = if (s.update.effectiveDownloadBytes > 0L) {
+                                                    "Update now · ${FormatUtils.formatFileSize(s.update.effectiveDownloadBytes)}"
+                                                } else {
+                                                    "Update now"
+                                                },
                                                 style = MaterialTheme.typography.labelLarge.copy(
                                                     fontSize = 15.5.sp,
                                                     fontWeight = FontWeight.SemiBold
@@ -378,7 +395,9 @@ fun AppUpdateDialogHost(
                                         Spacer(Modifier.height(14.dp))
 
                                         Text(
-                                            text = "Downloading update…",
+                                            text = s.phaseLabel.ifBlank {
+                                                if (s.update.isSmartDeltaUpdate) "Downloading smart update…" else "Downloading update…"
+                                            },
                                             style = MaterialTheme.typography.titleLarge.copy(
                                                 fontSize = 20.sp,
                                                 fontWeight = FontWeight.Bold,
@@ -457,7 +476,11 @@ fun AppUpdateDialogHost(
                                                     modifier = Modifier.size(16.dp)
                                                 )
                                                 Text(
-                                                    text = "APK signature & checksum verified before install",
+                                                    text = if (s.update.isSmartDeltaUpdate) {
+                                                        "Smart delta patch · SHA-256 & signature verified"
+                                                    } else {
+                                                        "APK signature & checksum verified before install"
+                                                    },
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )

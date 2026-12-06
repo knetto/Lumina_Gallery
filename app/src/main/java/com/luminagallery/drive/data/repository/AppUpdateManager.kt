@@ -48,6 +48,15 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 @Immutable
+data class GitHubDeltaPatch(
+    val baseApkSha256: String,
+    val patchSha256: String,
+    val patchSizeBytes: Long,
+    val assetName: String,
+    val downloadUrl: String
+)
+
+@Immutable
 data class GitHubAppUpdate(
     val commitSha: String,
     val shortSha: String,
@@ -58,10 +67,27 @@ data class GitHubAppUpdate(
     val apkSizeBytes: Long,
     val downloadUrl: String,
     val apkSha256: String = "",
-    val releaseTag: String = ""
+    val releaseTag: String = "",
+    val availableDeltas: List<GitHubDeltaPatch> = emptyList(),
+    val matchedDelta: GitHubDeltaPatch? = null
 ) {
     val isGitHubRelease: Boolean
         get() = releaseTag.isNotBlank()
+
+    val isSmartDeltaUpdate: Boolean
+        get() = matchedDelta != null &&
+            matchedDelta.patchSizeBytes > 0L &&
+            (apkSizeBytes <= 0L || matchedDelta.patchSizeBytes < apkSizeBytes)
+
+    val effectiveDownloadBytes: Long
+        get() = matchedDelta?.patchSizeBytes?.takeIf { it > 0L } ?: apkSizeBytes
+
+    val savedBytes: Long
+        get() = if (isSmartDeltaUpdate && apkSizeBytes > 0L) {
+            (apkSizeBytes - (matchedDelta?.patchSizeBytes ?: apkSizeBytes)).coerceAtLeast(0L)
+        } else {
+            0L
+        }
 }
 
 @Immutable
@@ -76,7 +102,8 @@ sealed interface AppUpdateState {
     data class Downloading(
         val update: GitHubAppUpdate,
         val downloadedBytes: Long,
-        val totalBytes: Long
+        val totalBytes: Long,
+        val phaseLabel: String = ""
     ) : AppUpdateState {
         val progress: Float
             get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
@@ -159,6 +186,7 @@ class AppUpdateManager(
         if (current is AppUpdateState.Downloading) {
             val token = sanitizeFileToken(current.update.shortSha)
             runCatching { File(updatesDir, "Lumina-Gallery-$token.apk.part").delete() }
+            runCatching { File(updatesDir, "Lumina-Gallery-$token.lpatch.part").delete() }
             _state.value = AppUpdateState.Available(update = current.update, showPopup = true)
         }
     }
@@ -211,7 +239,19 @@ class AppUpdateManager(
                     _state.value = upToDate
                     return@withContext upToDate
                 }
-                return@withContext resolveUpdateAvailability(releaseUpdate, manual)
+                val matchedDelta = if (localSha256 != null) {
+                    releaseUpdate.availableDeltas.firstOrNull { delta ->
+                        delta.baseApkSha256.equals(localSha256, ignoreCase = true)
+                    }
+                } else {
+                    null
+                }
+                val resolvedRelease = if (matchedDelta != null) {
+                    releaseUpdate.copy(matchedDelta = matchedDelta)
+                } else {
+                    releaseUpdate
+                }
+                return@withContext resolveUpdateAvailability(resolvedRelease, manual)
             }
 
             // Fallback: legacy Git-tracked apk/Lumina-Gallery.apk (< 100 MB) on main branch
@@ -386,6 +426,7 @@ class AppUpdateManager(
         val finalName = "Lumina-Gallery-$token.apk"
         val finalFile = File(updatesDir, finalName)
         val partFile = File(updatesDir, "$finalName.part")
+        val deltaPartFile = File(updatesDir, "Lumina-Gallery-$token.lpatch.part")
 
         if (finalFile.exists() && verifyDownloadedApkIntegrity(finalFile, update)) {
             handleReadyApk(activityContext, update, finalFile)
@@ -395,64 +436,85 @@ class AppUpdateManager(
         _state.value = AppUpdateState.Downloading(
             update = update,
             downloadedBytes = 0L,
-            totalBytes = update.apkSizeBytes
+            totalBytes = update.effectiveDownloadBytes,
+            phaseLabel = if (update.isSmartDeltaUpdate) "Downloading smart update…" else "Downloading update…"
         )
 
         val downloadResult = runCatching {
             pruneCachedApks(keepFileName = finalName)
             if (partFile.exists()) partFile.delete()
+            if (deltaPartFile.exists()) deltaPartFile.delete()
 
             val requiredBytes = update.apkSizeBytes.coerceAtLeast(0L) + 64L * 1024L * 1024L
             val freeBytes = updatesDir.usableSpace
             if (update.apkSizeBytes > 0L && freeBytes in 1L until requiredBytes) {
                 val needMb = (requiredBytes / (1024L * 1024L)).coerceAtLeast(1L)
-                throw IOException("Not enough free storage to download update (need ~${needMb} MB free)")
+                throw IOException("Not enough free storage to install update (need ~${needMb} MB free)")
             }
 
-            val req = Request.Builder()
-                .url(update.downloadUrl)
-                .header("User-Agent", USER_AGENT)
-                .build()
-
-            val call = httpClient.newCall(req)
-            activeDownloadCall = call
-            try {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IOException("Download failed (HTTP ${resp.code})")
-                    }
-                    val body = resp.body ?: throw IOException("Empty APK response")
-                    val totalBytes = body.contentLength().takeIf { it > 0L } ?: update.apkSizeBytes
-                    var downloaded = 0L
-                    var lastEmitTime = 0L
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(partFile).use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (isActive) {
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                output.write(buffer, 0, read)
-                                downloaded += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitTime >= 80L || downloaded == totalBytes) {
-                                    lastEmitTime = now
-                                    _state.value = AppUpdateState.Downloading(
-                                        update = update,
-                                        downloadedBytes = downloaded,
-                                        totalBytes = totalBytes
-                                    )
-                                }
-                            }
-                            if (!isActive) throw CancellationException("Update download cancelled")
+            // Fast path: download ONLY the tiny smart delta patch (~6-8 MB) & reconstruct signed APK locally!
+            // If delta fails for any non-cancellation reason, transparently fall back to the full slim APK.
+            var reconstructedViaDelta = false
+            val delta = update.matchedDelta
+            val installedApkPath = context.applicationInfo.sourceDir
+            if (update.isSmartDeltaUpdate && delta != null && !installedApkPath.isNullOrBlank()) {
+                val installedApkFile = File(installedApkPath)
+                if (installedApkFile.isFile && installedApkFile.canRead()) {
+                    val deltaAttempt = runCatching {
+                        streamDownloadToFile(
+                            url = delta.downloadUrl,
+                            destFile = deltaPartFile,
+                            expectedSizeBytes = delta.patchSizeBytes,
+                            update = update,
+                            phaseLabel = "Downloading smart update…"
+                        )
+                        val actualPatchSha = computeSha256(deltaPartFile)
+                        if (actualPatchSha == null || !actualPatchSha.equals(delta.patchSha256, ignoreCase = true)) {
+                            throw IOException("Smart delta checksum mismatch")
                         }
+                        _state.value = AppUpdateState.Downloading(
+                            update = update,
+                            downloadedBytes = 0L,
+                            totalBytes = update.apkSizeBytes.coerceAtLeast(1L),
+                            phaseLabel = "Applying smart patch…"
+                        )
+                        ApkDeltaPatcher.applyPatch(
+                            baseApk = installedApkFile,
+                            patchFile = deltaPartFile,
+                            targetOutApk = partFile,
+                            expectedTargetSha256 = update.apkSha256.ifBlank { null },
+                            onProgress = { written, total ->
+                                _state.value = AppUpdateState.Downloading(
+                                    update = update,
+                                    downloadedBytes = written,
+                                    totalBytes = total,
+                                    phaseLabel = "Applying smart patch…"
+                                )
+                            }
+                        )
                     }
+                    runCatching { deltaPartFile.delete() }
+                    deltaAttempt.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        runCatching { partFile.delete() }
+                    }
+                    reconstructedViaDelta = deltaAttempt.isSuccess
                 }
-            } finally {
-                if (activeDownloadCall === call) activeDownloadCall = null
             }
 
-            // 1. Verify downloaded APK matches cryptographic hash (SHA-256 for GitHub Releases, Git blob SHA-1 for legacy)
+            // Full APK fallback (initial transition, skipped many versions, or delta mismatch)
+            if (!reconstructedViaDelta) {
+                val fallbackUpdate = if (update.matchedDelta != null) update.copy(matchedDelta = null) else update
+                streamDownloadToFile(
+                    url = fallbackUpdate.downloadUrl,
+                    destFile = partFile,
+                    expectedSizeBytes = fallbackUpdate.apkSizeBytes,
+                    update = fallbackUpdate,
+                    phaseLabel = "Downloading update…"
+                )
+            }
+
+            // 1. Verify final APK matches cryptographic hash (SHA-256 for GitHub Releases, Git blob SHA-1 for legacy)
             if (!verifyDownloadedApkIntegrity(partFile, update)) {
                 partFile.delete()
                 throw IOException("Downloaded APK integrity check failed — please retry")
@@ -474,6 +536,7 @@ class AppUpdateManager(
         }
         downloadResult.onFailure { err ->
             runCatching { partFile.delete() }
+            runCatching { deltaPartFile.delete() }
             if (err is CancellationException) {
                 if (_state.value is AppUpdateState.Downloading) {
                     _state.value = AppUpdateState.Available(update = update, showPopup = true)
@@ -485,6 +548,58 @@ class AppUpdateManager(
                 update = update,
                 showPopup = true
             )
+        }
+    }
+
+    private suspend fun streamDownloadToFile(
+        url: String,
+        destFile: File,
+        expectedSizeBytes: Long,
+        update: GitHubAppUpdate,
+        phaseLabel: String
+    ) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .build()
+
+        val call = httpClient.newCall(req)
+        activeDownloadCall = call
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("Download failed (HTTP ${resp.code})")
+                }
+                val body = resp.body ?: throw IOException("Empty download response")
+                val totalBytes = body.contentLength().takeIf { it > 0L } ?: expectedSizeBytes
+                var downloaded = 0L
+                var lastEmitTime = 0L
+
+                body.byteStream().use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (isActive) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmitTime >= 80L || downloaded == totalBytes) {
+                                lastEmitTime = now
+                                _state.value = AppUpdateState.Downloading(
+                                    update = update,
+                                    downloadedBytes = downloaded,
+                                    totalBytes = totalBytes,
+                                    phaseLabel = phaseLabel
+                                )
+                            }
+                        }
+                        if (!isActive) throw CancellationException("Update download cancelled")
+                    }
+                }
+            }
+        } finally {
+            if (activeDownloadCall === call) activeDownloadCall = null
         }
     }
 
@@ -720,6 +835,7 @@ class AppUpdateManager(
 
         private val releaseJsonParser = Json { ignoreUnknownKeys = true }
         private val SHA256_HEX_REGEX = Regex("""(?i)\b(?:sha256[:\s=]+)([0-9a-f]{64})\b""")
+        private val DELTA_LINE_REGEX = Regex("""(?i)^DELTA:([0-9a-f]{64}):([0-9a-f]{64}):([A-Za-z0-9._\-]+\.lpatch)$""")
         private val PURE_SHA256_REGEX = Regex("""(?i)^[0-9a-f]{64}$""")
 
         internal fun sanitizeFileToken(raw: String): String =
@@ -743,6 +859,7 @@ class AppUpdateManager(
                 .filterNot { line ->
                     val trimmed = line.trim()
                     trimmed.startsWith("SHA256:", ignoreCase = true) ||
+                        trimmed.startsWith("DELTA:", ignoreCase = true) ||
                         trimmed.startsWith("<!--") && trimmed.endsWith("-->")
                 }
                 .joinToString("\n")
@@ -771,14 +888,16 @@ class AppUpdateManager(
 
             val assets = (root["assets"] as? JsonArray) ?: return null
             var chosenAsset: JsonObject? = null
+            val assetsByName = HashMap<String, JsonObject>(assets.size * 2)
             for (el in assets) {
                 val obj = el as? JsonObject ?: continue
                 val name = obj.str("name")
+                if (name.isNotBlank()) {
+                    assetsByName[name.lowercase(Locale.US)] = obj
+                }
                 if (name.equals(RELEASE_APK_ASSET_NAME, ignoreCase = true)) {
                     chosenAsset = obj
-                    break
-                }
-                if (chosenAsset == null && name.endsWith(".apk", ignoreCase = true)) {
+                } else if (chosenAsset == null && name.endsWith(".apk", ignoreCase = true)) {
                     chosenAsset = obj
                 }
             }
@@ -796,6 +915,28 @@ class AppUpdateManager(
             val epochMs = parseIsoEpochMs(publishedIso)
             val displayTag = tagName.take(18)
 
+            val deltas = ArrayList<GitHubDeltaPatch>(4)
+            for (line in rawBody.lineSequence()) {
+                val m = DELTA_LINE_REGEX.matchEntire(line.trim()) ?: continue
+                val baseSha = m.groupValues[1].lowercase(Locale.US)
+                val patchSha = m.groupValues[2].lowercase(Locale.US)
+                val assetName = m.groupValues[3]
+                val deltaAsset = assetsByName[assetName.lowercase(Locale.US)] ?: continue
+                val deltaUrl = deltaAsset.str("browser_download_url")
+                val deltaSize = deltaAsset.lng("size")
+                if (deltaUrl.isNotBlank() && deltaSize > 0L) {
+                    deltas.add(
+                        GitHubDeltaPatch(
+                            baseApkSha256 = baseSha,
+                            patchSha256 = patchSha,
+                            patchSizeBytes = deltaSize,
+                            assetName = assetName,
+                            downloadUrl = deltaUrl
+                        )
+                    )
+                }
+            }
+
             return GitHubAppUpdate(
                 commitSha = tagName,
                 shortSha = displayTag,
@@ -806,7 +947,8 @@ class AppUpdateManager(
                 apkSizeBytes = sizeBytes,
                 downloadUrl = downloadUrl,
                 apkSha256 = sha256,
-                releaseTag = tagName
+                releaseTag = tagName,
+                availableDeltas = deltas
             )
         }
 

@@ -158,14 +158,27 @@ internal class ScrfdFaceDetector(private val context: Context) {
     private var inputName: String = "input.1"
     private var outputNames: List<String> = emptyList()
     private var unavailable = false
+    private var loadedModelName: String? = null
 
     val activeModelAssetName: String
         get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
 
-    private fun hasAsset(assetName: String): Boolean = runCatching {
-        context.assets.open(assetName).close()
-        true
-    }.getOrDefault(false)
+    private fun hasAsset(assetName: String): Boolean =
+        AiModelStorage.hasModel(context, assetName, minBytes = 1_000_000L)
+
+    fun onModelPackUpdated() {
+        synchronized(this) {
+            val desired = activeModelAssetName
+            if (session != null && loadedModelName != desired) {
+                runCatching { session?.close() }
+                session = null
+                loadedModelName = null
+            }
+            if (session == null) {
+                unavailable = false
+            }
+        }
+    }
 
     private val modelsDir: File by lazy {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
@@ -189,27 +202,8 @@ internal class ScrfdFaceDetector(private val context: Context) {
         return null
     }
 
-    private fun materializeAssetFile(assetName: String): File? = runCatching {
-        val target = File(modelsDir, assetName)
-        val expectedSize = runCatching {
-            context.assets.openFd(assetName).use { it.length }
-        }.getOrDefault(-1L)
-        if (target.isFile && target.length() > 1_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
-            return@runCatching target
-        }
-        val tmp = File(modelsDir, "$assetName.tmp")
-        context.assets.open(assetName).use { input ->
-            FileOutputStream(tmp).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
-            }
-        }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-        target.takeIf { it.isFile && it.length() > 1_000_000L }
-    }.getOrNull()
+    private fun materializeAssetFile(assetName: String): File? =
+        AiModelStorage.resolveModelFile(context, assetName, minBytes = 1_000_000L)
 
     private fun ensureSession(): OrtSession? {
         session?.let { return it }
@@ -228,6 +222,7 @@ internal class ScrfdFaceDetector(private val context: Context) {
                 val created = env.createSession(file.absolutePath, opts)
                 inputName = created.inputNames.firstOrNull() ?: "input.1"
                 outputNames = created.outputNames.toList()
+                loadedModelName = file.name
                 session = created
                 created
             }

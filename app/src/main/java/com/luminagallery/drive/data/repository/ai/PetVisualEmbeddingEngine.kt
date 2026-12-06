@@ -43,6 +43,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     private var rawFeatureDim: Int = 1024
     private var outputRank: Int = 2
     private var initAttempted: Boolean = false
+    private var loadedDinoModelName: String? = null
     private var reusablePixels: IntArray? = null
     private var reusableInputBuffer: ByteBuffer? = null
     private var reusableOut2d: Array<FloatArray>? = null
@@ -50,10 +51,24 @@ class PetVisualEmbeddingEngine(private val context: Context) {
 
     val activeModelAssetName: String
         get() = when {
-            runCatching { context.assets.open(DINOV2_BASE_ASSET_NAME).close(); true }.getOrDefault(false) -> DINOV2_BASE_ASSET_NAME
-            runCatching { context.assets.open(DINOV2_ASSET_NAME).close(); true }.getOrDefault(false) -> DINOV2_ASSET_NAME
+            AiModelStorage.hasModel(context, DINOV2_BASE_ASSET_NAME, minBytes = 5_000_000L) -> DINOV2_BASE_ASSET_NAME
+            AiModelStorage.hasModel(context, DINOV2_ASSET_NAME, minBytes = 5_000_000L) -> DINOV2_ASSET_NAME
             else -> MODEL_ASSET_NAME
         }
+
+    fun onModelPackUpdated() {
+        synchronized(inferenceLock) {
+            val desired = activeModelAssetName
+            if (dinoSession != null && loadedDinoModelName != desired) {
+                runCatching { dinoSession?.close() }
+                dinoSession = null
+                loadedDinoModelName = null
+            }
+            if (dinoSession == null) {
+                dinoInitAttempted = false
+            }
+        }
+    }
 
     val isDinoBaseActive: Boolean
         get() = activeModelAssetName == DINOV2_BASE_ASSET_NAME
@@ -65,29 +80,11 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
     }
 
-    private fun materializeDinoModel(): File? = runCatching {
+    private fun materializeDinoModel(): File? {
         val assetName = activeModelAssetName
-        if (assetName != DINOV2_BASE_ASSET_NAME && assetName != DINOV2_ASSET_NAME) return@runCatching null
-        val target = File(modelsDir, assetName)
-        val expectedSize = runCatching {
-            context.assets.openFd(assetName).use { it.length }
-        }.getOrDefault(-1L)
-        if (target.isFile && target.length() > 5_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
-            return@runCatching target
-        }
-        val tmp = File(modelsDir, "$assetName.tmp")
-        context.assets.open(assetName).use { input ->
-            FileOutputStream(tmp).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
-            }
-        }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-        target.takeIf { it.isFile && it.length() > 5_000_000L }
-    }.getOrNull()
+        if (assetName != DINOV2_BASE_ASSET_NAME && assetName != DINOV2_ASSET_NAME) return null
+        return AiModelStorage.resolveModelFile(context, assetName, minBytes = 5_000_000L)
+    }
 
     private fun ensureDinoSession(): OrtSession? {
         if (dinoSession != null) return dinoSession
@@ -106,6 +103,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 val created = env.createSession(file.absolutePath, opts)
                 dinoInputName = created.inputNames.firstOrNull() ?: "pixel_values"
                 dinoSession = created
+                loadedDinoModelName = file.name
             }
         }
         return dinoSession

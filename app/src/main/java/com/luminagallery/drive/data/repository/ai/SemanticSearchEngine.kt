@@ -941,15 +941,13 @@ internal class SemanticSearchEngine(private val context: Context) {
 
     private var visionBuffers: VisionBuffers? = null
 
-    val isSigLip2Active: Boolean by lazy {
-        hasAsset(SIGLIP2_VISION_MODEL_ASSET_NAME) &&
+    val isSigLip2Active: Boolean
+        get() = hasAsset(SIGLIP2_VISION_MODEL_ASSET_NAME) &&
             hasAsset(SIGLIP2_TEXT_MODEL_ASSET_NAME) &&
             hasAsset(SIGLIP2_TOKENIZER_ASSET_NAME)
-    }
 
-    val isMobileClip2Active: Boolean by lazy {
-        !isSigLip2Active && hasAsset(V2_VISION_MODEL_ASSET_NAME) && hasAsset(V2_TEXT_MODEL_ASSET_NAME)
-    }
+    val isMobileClip2Active: Boolean
+        get() = !isSigLip2Active && hasAsset(V2_VISION_MODEL_ASSET_NAME) && hasAsset(V2_TEXT_MODEL_ASSET_NAME)
 
     val embeddingDim: Int
         get() = if (isSigLip2Active) SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM else SemanticEmbeddingCodec.EMBEDDING_DIM
@@ -968,22 +966,28 @@ internal class SemanticSearchEngine(private val context: Context) {
             else -> TEXT_MODEL_ASSET_NAME
         }
 
-    private val activeTokenizerAssetName: String? by lazy {
-        when {
+    private val activeTokenizerAssetName: String?
+        get() = when {
             isSigLip2Active -> SIGLIP2_TOKENIZER_ASSET_NAME
             hasAsset(TOKENIZER_PLAIN_ASSET_NAME) -> TOKENIZER_PLAIN_ASSET_NAME
             hasAsset(TOKENIZER_ASSET_NAME) -> TOKENIZER_ASSET_NAME
             else -> null
         }
-    }
 
-    val isAvailable: Boolean by lazy {
-        isSigLip2Active || (activeTokenizerAssetName != null &&
+    val isAvailable: Boolean
+        get() = isSigLip2Active || (activeTokenizerAssetName != null &&
             (isMobileClip2Active || (hasAsset(VISION_MODEL_ASSET_NAME) && hasAsset(TEXT_MODEL_ASSET_NAME))))
-    }
 
     val activeModelAssetNames: Set<String>
-        get() = if (isAvailable) setOf(activeVisionAssetName, activeTextAssetName) else emptySet()
+        get() = if (isAvailable) {
+            buildSet {
+                add(activeVisionAssetName)
+                add(activeTextAssetName)
+                if (isSigLip2Active) add(SIGLIP2_TOKENIZER_ASSET_NAME)
+            }
+        } else {
+            emptySet()
+        }
 
     val displayModelName: String
         get() = when {
@@ -992,31 +996,19 @@ internal class SemanticSearchEngine(private val context: Context) {
             else -> "MobileCLIP-S0"
         }
 
-    private fun hasAsset(name: String): Boolean = runCatching {
-        context.assets.open(name).use { true }
-    }.getOrDefault(false)
+    fun onModelPackUpdated() {
+        synchronized(this) {
+            if (visionSession == null) visionUnavailable = false
+            if (textSession == null) textUnavailable = false
+            queryCache.clear()
+        }
+    }
 
-    private fun materializeModelFile(assetName: String, minBytes: Long): File? = runCatching {
-        val target = File(modelsDir, assetName)
-        val expectedSize = runCatching {
-            context.assets.openFd(assetName).use { it.length }
-        }.getOrDefault(-1L)
-        if (target.isFile && target.length() >= minBytes && (expectedSize <= 0L || target.length() == expectedSize)) {
-            return@runCatching target
-        }
-        val tmp = File(modelsDir, "$assetName.tmp")
-        context.assets.open(assetName).use { input ->
-            FileOutputStream(tmp).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
-            }
-        }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-        target.takeIf { it.isFile && it.length() >= minBytes }
-    }.getOrNull()
+    private fun hasAsset(name: String): Boolean =
+        AiModelStorage.hasModel(context, name, minBytes = 1024L)
+
+    private fun materializeModelFile(assetName: String, minBytes: Long): File? =
+        AiModelStorage.resolveModelFile(context, assetName, minBytes = minBytes)
 
     private fun ensureVisionSession(): OrtSession? {
         visionSession?.let { return it }
@@ -1056,16 +1048,16 @@ internal class SemanticSearchEngine(private val context: Context) {
         return try {
             if (isSigLip2Active) {
                 if (sigLipTokenizer == null) {
-                    context.assets.open(SIGLIP2_TOKENIZER_ASSET_NAME).use {
+                    AiModelStorage.openModelStream(context, SIGLIP2_TOKENIZER_ASSET_NAME, minBytes = 1_000_000L)?.use {
                         GemmaSentencePieceTokenizer.loadFromProtobufStream(it)
-                    }.also { sigLipTokenizer = it }
+                    }?.also { sigLipTokenizer = it } ?: return null
                 }
             } else {
                 if (tokenizer == null) {
                     val assetName = activeTokenizerAssetName ?: return null
-                    context.assets.open(assetName).use {
+                    AiModelStorage.openModelStream(context, assetName, minBytes = 1024L)?.use {
                         ClipBpeTokenizer.loadFromAutoDetectedStream(it)
-                    }.also { tokenizer = it }
+                    }?.also { tokenizer = it } ?: return null
                 }
             }
             curSess ?: run {

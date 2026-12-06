@@ -90,6 +90,7 @@ import com.luminagallery.drive.R
 import com.luminagallery.drive.data.remote.auth.GoogleAuthHelper
 import com.luminagallery.drive.data.repository.AppUpdateState
 import com.luminagallery.drive.data.repository.InstalledGalleryApp
+import com.luminagallery.drive.data.repository.ai.AiModelPackState
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.domain.model.AlbumSortMode
 import com.luminagallery.drive.domain.model.CredentialSource
@@ -129,6 +130,7 @@ fun SettingsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val aiModelPackState by viewModel.aiModelPackState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val appContainer = LocalAppContainer.current
@@ -526,6 +528,95 @@ fun SettingsScreen(
                             enabled = true,
                             onClick = viewModel::refreshAiDiagnostics
                         )
+                    }
+
+                    // Persistent Decoupled Flagship AI Model Pack (stored once across app updates!)
+                    run {
+                        OneUiDivider()
+                        when (val pack = aiModelPackState) {
+                            is AiModelPackState.Checking -> {
+                                OneUiActionRow(
+                                    title = "Flagship AI model pack",
+                                    subtitle = "Checking installed on-device AI models…",
+                                    enabled = false,
+                                    onClick = {}
+                                )
+                            }
+                            is AiModelPackState.Ready -> {
+                                OneUiActionRow(
+                                    title = "Flagship AI model pack",
+                                    subtitle = "All ${pack.installedCount} flagship models ready (${FormatUtils.formatFileSize(pack.totalBytes)}) · kept permanently across app updates",
+                                    subtitleAccent = true,
+                                    enabled = true,
+                                    onClick = viewModel::refreshAiDiagnostics
+                                )
+                            }
+                            is AiModelPackState.NeedsDownload -> {
+                                val wifiHint = if (pack.waitingForWifi) " · waiting for Wi-Fi" else ""
+                                OneUiActionRow(
+                                    title = "Flagship AI model pack",
+                                    subtitle = "${pack.installedCount}/${pack.totalCount} ready · ${FormatUtils.formatFileSize(pack.missingBytes)} missing$wifiHint",
+                                    subtitleAccent = true,
+                                    trailingContent = {
+                                        TextButton(onClick = viewModel::downloadAiModelPack) {
+                                            Text("Download", fontWeight = FontWeight.SemiBold)
+                                        }
+                                    },
+                                    onClick = viewModel::downloadAiModelPack
+                                )
+                            }
+                            is AiModelPackState.Downloading -> {
+                                val pct = (pack.progress * 100f).toInt().coerceIn(0, 100)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Syncing Flagship AI pack (${pack.completedCount}/${pack.totalCount})",
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "${pack.currentModelName} · ${FormatUtils.formatFileSize(pack.downloadedBytes)} / ${FormatUtils.formatFileSize(pack.totalBytes)} ($pct%)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        TextButton(onClick = viewModel::cancelAiModelPackDownload) {
+                                            Text("Cancel", fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { pack.progress },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                    )
+                                }
+                            }
+                            is AiModelPackState.Error -> {
+                                OneUiActionRow(
+                                    title = "Flagship AI model pack",
+                                    subtitle = "${pack.message} (${pack.installedCount}/${pack.totalCount} ready)",
+                                    trailingContent = {
+                                        TextButton(onClick = viewModel::downloadAiModelPack) {
+                                            Text("Retry", fontWeight = FontWeight.SemiBold)
+                                        }
+                                    },
+                                    onClick = viewModel::downloadAiModelPack
+                                )
+                            }
+                        }
                     }
 
                     uiState.lastCrashReport?.let { crashText ->
@@ -965,9 +1056,16 @@ fun SettingsScreen(
                         is AppUpdateState.Checking -> "Checking GitHub Releases for updates…"
                         is AppUpdateState.Available -> {
                             val badge = if (u.update.isGitHubRelease) u.update.shortSha else "#${u.update.shortSha}"
-                            "Update $badge available · tap to install"
+                            if (u.update.isSmartDeltaUpdate) {
+                                "Smart update $badge (${FormatUtils.formatFileSize(u.update.effectiveDownloadBytes)}) · tap to install"
+                            } else {
+                                "Update $badge (${FormatUtils.formatFileSize(u.update.apkSizeBytes)}) · tap to install"
+                            }
                         }
-                        is AppUpdateState.Downloading -> "Downloading update… ${(u.progress * 100f).toInt()}%"
+                        is AppUpdateState.Downloading -> {
+                            val label = u.phaseLabel.ifBlank { "Downloading update…" }
+                            "$label ${(u.progress * 100f).toInt()}%"
+                        }
                         is AppUpdateState.ReadyToInstall -> {
                             val badge = if (u.update.isGitHubRelease) u.update.shortSha else "#${u.update.shortSha}"
                             "Update $badge ready · tap to install"

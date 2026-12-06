@@ -605,8 +605,23 @@ class SmartRecognitionManager(
     }
 
     /**
+     * Hot-activates newly downloaded persistent Flagship AI Model Pack files across all engines
+     * immediately without requiring an app restart.
+     */
+    fun onFlagshipModelPackUpdated() {
+        faceEngine.onModelPackUpdated()
+        scrfdDetector.onModelPackUpdated()
+        petVisualEngine.onModelPackUpdated()
+        depthSubjectEngine.onModelPackUpdated()
+        semanticSegmentationEngine.onModelPackUpdated()
+        semanticSearchEngine.onModelPackUpdated()
+        subjectHighlightMaskEngine.onModelPackUpdated()
+        pruneUnusedCachedModelFiles()
+    }
+
+    /**
      * Removes superseded compact ONNX models (e.g. `w600k_mbf.onnx` / `face_detection_scrfd_2.5g.onnx`
-     * once flagship `w600k_r50.onnx` / `face_detection_scrfd_10g.onnx` are active) and any interrupted
+     * once flagship `glintr100.onnx` / `face_detection_scrfd_10g.onnx` are active) and any interrupted
      * `*.tmp` extraction files from `noBackupFilesDir/models/` to keep flash storage lean.
      */
     private fun pruneUnusedCachedModelFiles() {
@@ -615,6 +630,7 @@ class SmartRecognitionManager(
             add(faceEngine.activeModelAssetName)
             add(scrfdDetector.activeModelAssetName)
             add(petVisualEngine.activeModelAssetName)
+            add(semanticSegmentationEngine.activeModelAssetName)
             add(SubjectSaliencyEngine.MODEL_ASSET_NAME)
             if (depthSubjectEngine.isAvailable) add(DepthSubjectEngine.MODEL_ASSET_NAME)
             addAll(subjectHighlightMaskEngine.activeModelAssetNames)
@@ -13355,7 +13371,10 @@ class SmartRecognitionManager(
             if (!modelsDir.isDirectory) return emptyList()
             val files = modelsDir.listFiles() ?: return emptyList()
             val supersededNames = HashSet<String>(4)
-            if (FaceEmbeddingEngine.FLAGSHIP_MODEL_ASSET_NAME in activeModelNames) {
+            if (FaceEmbeddingEngine.FLAGSHIP_R100_MODEL_ASSET_NAME in activeModelNames) {
+                supersededNames.add(FaceEmbeddingEngine.MODEL_ASSET_NAME)
+                supersededNames.add(FaceEmbeddingEngine.FLAGSHIP_MODEL_ASSET_NAME)
+            } else if (FaceEmbeddingEngine.FLAGSHIP_MODEL_ASSET_NAME in activeModelNames) {
                 supersededNames.add(FaceEmbeddingEngine.MODEL_ASSET_NAME)
             }
             if (ScrfdFaceDetector.FLAGSHIP_MODEL_ASSET_NAME in activeModelNames) {

@@ -94,6 +94,8 @@ class MainActivity : FragmentActivity() {
                             // Wait 2 seconds after launch so cold start stays instant, then silently check GitHub
                             delay(2_000L)
                             appContainer.appUpdateManager.checkForUpdate(manual = false)
+                            // Sync any missing/upgraded persistent Flagship AI models in background (reuses existing models!)
+                            appContainer.aiModelPackManager.checkAndSyncIfAppropriate()
                         }
                     }
 

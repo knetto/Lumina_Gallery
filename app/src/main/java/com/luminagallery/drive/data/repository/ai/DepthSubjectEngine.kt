@@ -260,10 +260,16 @@ internal class DepthSubjectEngine(private val context: Context) {
     val isAvailable: Boolean
         get() = !unavailable && (session != null || hasAsset(MODEL_ASSET_NAME))
 
-    private fun hasAsset(assetName: String): Boolean = runCatching {
-        context.assets.open(assetName).close()
-        true
-    }.getOrDefault(false)
+    private fun hasAsset(assetName: String): Boolean =
+        AiModelStorage.hasModel(context, assetName, minBytes = 10_000_000L)
+
+    fun onModelPackUpdated() {
+        synchronized(this) {
+            if (session == null) {
+                unavailable = false
+            }
+        }
+    }
 
     private val modelsDir: File by lazy {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
@@ -280,27 +286,8 @@ internal class DepthSubjectEngine(private val context: Context) {
 
     private var inputBuffers: InputBuffers? = null
 
-    private fun materializeModelFile(): File? = runCatching {
-        val target = File(modelsDir, MODEL_ASSET_NAME)
-        val expectedSize = runCatching {
-            context.assets.openFd(MODEL_ASSET_NAME).use { it.length }
-        }.getOrDefault(-1L)
-        if (target.isFile && target.length() > 10_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
-            return@runCatching target
-        }
-        val tmp = File(modelsDir, "$MODEL_ASSET_NAME.tmp")
-        context.assets.open(MODEL_ASSET_NAME).use { input ->
-            FileOutputStream(tmp).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
-            }
-        }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-        target.takeIf { it.isFile && it.length() > 10_000_000L }
-    }.getOrNull()
+    private fun materializeModelFile(): File? =
+        AiModelStorage.resolveModelFile(context, MODEL_ASSET_NAME, minBytes = 10_000_000L)
 
     private fun ensureSession(): OrtSession? {
         session?.let { return it }

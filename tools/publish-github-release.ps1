@@ -1,11 +1,13 @@
 <#
 .SYNOPSIS
-    Builds, verifies, and publishes Lumina Gallery's release APK (up to 2 GB) to GitHub Releases.
+    Builds, verifies, generates smart binary delta patches (.lpatch), and publishes Lumina Gallery
+    to GitHub Releases.
 .DESCRIPTION
-    Supports large on-device AI models (SCRFD-10G, ArcFace ResNet50, DINOv2-Small, U2-Net-P, YOLO11-seg)
-    that exceed GitHub's 100 MB Git file limit. Embeds the exact SHA-256 digest in the release notes
-    (alongside GitHub Releases' native asset digest) so AppUpdateManager on phones verifies integrity
-    and never loops.
+    By default builds the slim APK (~88-90 MB) whose heavyweight Flagship AI models live permanently
+    in the decoupled `ai-models-v2` pack on-device (`noBackupFilesDir/models/`). Automatically
+    generates & self-verifies bit-exact `LMNDLT01` delta patches (~6-8 MB) against up to the last
+    4 published releases cached in `build/release-history/` so phones only download changed code
+    and UI bytes!
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -17,6 +19,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Notes,
 
+    [switch]$IncludeFlagshipModels,
     [switch]$SkipTests,
     [switch]$BuildOnly,
     [switch]$UseExistingApk
@@ -27,6 +30,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
 $env:JAVA_HOME = 'C:\Users\corne\.jdks\jdk-21.0.13.1+2'
+$javaExe = Join-Path $env:JAVA_HOME 'bin\java.exe'
 $gradleArgs = @(
     '-Dorg.gradle.jvmargs=-Xmx2304m',
     '-Dkotlin.daemon.jvmargs=-Xmx1024m',
@@ -41,15 +45,19 @@ if (-not $UseExistingApk) {
         if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE" }
     }
 
-    Write-Host '==> Ensuring flagship AI models (SCRFD-10G, ArcFace ResNet50, DINOv2-Small) are staged...' -ForegroundColor Cyan
-    & (Join-Path $PSScriptRoot 'fetch-flagship-models.ps1')
+    $flagshipFlag = if ($IncludeFlagshipModels) { 'true' } else { 'false' }
+    if ($IncludeFlagshipModels) {
+        Write-Host '==> Staging monolithic flagship AI models into APK...' -ForegroundColor Cyan
+        & (Join-Path $PSScriptRoot 'fetch-flagship-models.ps1')
+    } else {
+        Write-Host '==> Building slim release APK (flagship AI models stay decoupled in ai-models-v2)...' -ForegroundColor Cyan
+    }
 
-    Write-Host '==> Building minified flagship release APK (assembleRelease -Plumina.flagshipModels=true)...' -ForegroundColor Cyan
     $kotlincReleaseCache = Join-Path $repoRoot 'app\build\intermediates\built_in_kotlinc\release'
     if (Test-Path $kotlincReleaseCache) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $kotlincReleaseCache
     }
-    & .\gradlew.bat assembleRelease '-Plumina.flagshipModels=true' '-Pkotlin.incremental=false' @gradleArgs
+    & .\gradlew.bat assembleRelease "-Plumina.flagshipModels=$flagshipFlag" '-Pkotlin.incremental=false' @gradleArgs
     if ($LASTEXITCODE -ne 0) { throw "assembleRelease failed with exit code $LASTEXITCODE" }
 } else {
     Write-Host '==> -UseExistingApk specified; verifying already-built release APK...' -ForegroundColor Cyan
@@ -91,13 +99,59 @@ Write-Host "==> APK SHA-256: $sha256" -ForegroundColor Green
 
 $stagingDir = Join-Path $repoRoot 'build\release-upload'
 New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+# Clean stale delta files from previous runs
+Get-ChildItem -Path $stagingDir -Filter '*.lpatch' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
 $namedApk = Join-Path $stagingDir 'Lumina-Gallery.apk'
 Copy-Item -Force $apkPath $namedApk
-Write-Host "==> Staged Flagship APK: $namedApk ($sizeMb MB)" -ForegroundColor Green
+Write-Host "==> Staged APK: $namedApk ($sizeMb MB)" -ForegroundColor Green
+
+# Build & self-verify bit-exact smart delta patches (.lpatch) from up to the last 4 cached release APKs
+$historyDir = Join-Path $repoRoot 'build\release-history'
+New-Item -ItemType Directory -Force -Path $historyDir | Out-Null
+$deltaBuilder = Join-Path $PSScriptRoot 'ApkDeltaBuilder.java'
+$deltaAssets = @()
+$deltaLines = @()
+
+$prevApks = Get-ChildItem -Path $historyDir -Filter '*.apk' -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTimeUtc -Descending |
+    Select-Object -First 4
+
+foreach ($prev in $prevApks) {
+    $prevSha = (Get-FileHash -Path $prev.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($prevSha -eq $sha256) { continue }
+
+    $baseShort = $prevSha.Substring(0, 12)
+    $patchName = "Lumina-Gallery-delta-$baseShort.lpatch"
+    $patchPath = Join-Path $stagingDir $patchName
+    Write-Host "==> Building & verifying smart delta from $($prev.Name) -> $patchName..." -ForegroundColor Cyan
+    $out = & $javaExe $deltaBuilder $prev.FullName $namedApk $patchPath --verify
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "    [WARN] Delta build failed for $($prev.Name); skipping." -ForegroundColor Yellow
+        Remove-Item -Force -ErrorAction SilentlyContinue $patchPath
+        continue
+    }
+    $kv = @{}
+    foreach ($line in $out) {
+        if ($line -match '^([A-Z0-9_]+)=(.+)$') { $kv[$matches[1]] = $matches[2] }
+    }
+    $patchSize = [int64]$kv['PATCH_SIZE']
+    $patchSha = $kv['PATCH_SHA256']
+    $patchMb = [math]::Round($patchSize / 1MB, 2)
+    $savedMb = [math]::Round(($sizeBytes - $patchSize) / 1MB, 2)
+    if ($patchSize -gt 0 -and $patchSize -lt [int64]($sizeBytes * 0.85)) {
+        Write-Host "    [OK] Verified delta: $patchName ($patchMb MB, saves $savedMb MB!)" -ForegroundColor Green
+        $deltaAssets += $patchPath
+        $deltaLines += "DELTA:${prevSha}:${patchSha}:${patchName}"
+    } else {
+        Write-Host "    [SKIP] Delta ($patchMb MB) not significantly smaller than full APK ($sizeMb MB)." -ForegroundColor Yellow
+        Remove-Item -Force -ErrorAction SilentlyContinue $patchPath
+    }
+}
 
 if ($BuildOnly) {
     Write-Host '==> -BuildOnly specified; skipping GitHub Release upload.' -ForegroundColor Yellow
-    Write-Host "    Upload $namedApk to GitHub Releases and include 'SHA256:$sha256' in the release notes." -ForegroundColor Yellow
+    Write-Host "    Staged APK: $namedApk ($sizeMb MB), Deltas: $($deltaAssets.Count)" -ForegroundColor Yellow
     exit 0
 }
 
@@ -105,16 +159,32 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     throw "GitHub CLI ('gh') is not installed. Install via: winget install --id GitHub.cli ; then run: gh auth login"
 }
 
-$fullNotes = "$Notes`n`nSHA256:$sha256"
+$metaBlock = @("SHA256:$sha256") + $deltaLines
+$fullNotes = "$Notes`n`n" + ($metaBlock -join "`n")
 $notesFile = Join-Path $stagingDir 'release-notes.tmp.md'
 Set-Content -Path $notesFile -Value $fullNotes -Encoding UTF8
 
 try {
-    Write-Host "==> Publishing GitHub Release '$Tag' (Lumina-Gallery.apk, $sizeMb MB)..." -ForegroundColor Cyan
-    & gh release create $Tag $namedApk --title $Title --notes-file $notesFile --latest
+    $uploadFiles = @($namedApk) + $deltaAssets
+    Write-Host "==> Publishing GitHub Release '$Tag' (APK $sizeMb MB + $($deltaAssets.Count) smart delta(s))..." -ForegroundColor Cyan
+    & gh release create $Tag @uploadFiles --title $Title --notes-file $notesFile --latest
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
-    Write-Host "==> Published GitHub Release '$Tag' successfully!" -ForegroundColor Green
+
+    # Cache this published APK in build/release-history/ so future releases auto-build tiny ~6-8 MB deltas from it!
+    $safeTag = ($Tag -replace '[^A-Za-z0-9._-]', '_')
+    $histFile = Join-Path $historyDir "${safeTag}__$($sha256.Substring(0, 12)).apk"
+    Copy-Item -Force $apkPath $histFile
+    # Retain only the 5 newest history APKs locally
+    Get-ChildItem -Path $historyDir -Filter '*.apk' -File |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -Skip 5 |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+
+    Write-Host "==> Published GitHub Release '$Tag' successfully! Cached base APK for future delta patches." -ForegroundColor Green
 } finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $notesFile
     Remove-Item -Force -ErrorAction SilentlyContinue $namedApk
+    foreach ($d in $deltaAssets) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $d
+    }
 }

@@ -43,6 +43,7 @@ class FaceEmbeddingEngine(private val context: Context) {
     private var outputDim: Int = DEFAULT_EMBEDDING_DIM
     private var supportsDynamicBatch: Boolean = false
     private var initAttempted: Boolean = false
+    private var loadedModelName: String? = null
     private var reusablePixels: IntArray? = null
     private var reusableNchw1: FloatArray? = null
     private var reusableNchw2: FloatArray? = null
@@ -64,10 +65,22 @@ class FaceEmbeddingEngine(private val context: Context) {
         val isFlagshipR100: Boolean = false
     )
 
-    private fun hasAsset(assetName: String): Boolean = runCatching {
-        context.assets.open(assetName).close()
-        true
-    }.getOrDefault(false)
+    private fun hasAsset(assetName: String): Boolean =
+        AiModelStorage.hasModel(context, assetName, minBytes = 1_000_000L)
+
+    fun onModelPackUpdated() {
+        synchronized(inferenceLock) {
+            val targetName = activeModelAssetName
+            if (ortSession != null && loadedModelName != targetName) {
+                runCatching { ortSession?.close() }
+                ortSession = null
+                loadedModelName = null
+            }
+            if (ortSession == null) {
+                initAttempted = false
+            }
+        }
+    }
 
     val faceCropsDir: File by lazy {
         File(context.noBackupFilesDir, "face_crops").apply { mkdirs() }
@@ -119,6 +132,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                 }
                 ortEnv = env
                 ortSession = session
+                loadedModelName = modelFile.name
             }.onFailure { err ->
                 if (err is OutOfMemoryError) {
                     // Allow retrying once transient memory pressure clears
@@ -129,27 +143,8 @@ class FaceEmbeddingEngine(private val context: Context) {
         }
     }
 
-    private fun materializeModelFile(assetName: String): File? = runCatching {
-        val target = File(modelsDir, assetName)
-        val expectedSize = runCatching {
-            context.assets.openFd(assetName).use { it.length }
-        }.getOrDefault(-1L)
-        if (target.isFile && target.length() > 1_000_000L && (expectedSize <= 0L || target.length() == expectedSize)) {
-            return@runCatching target
-        }
-        val tmp = File(modelsDir, "$assetName.tmp")
-        context.assets.open(assetName).use { input ->
-            FileOutputStream(tmp).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
-            }
-        }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-        target.takeIf { it.isFile && it.length() > 1_000_000L }
-    }.getOrNull()
+    private fun materializeModelFile(assetName: String): File? =
+        AiModelStorage.resolveModelFile(context, assetName, minBytes = 1_000_000L)
 
     /**
      * Unified face detection representation in full scan-bitmap coordinates, shared cleanly

@@ -391,63 +391,38 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
     }
 
-    val isSelfieMulticlassAvailable: Boolean by lazy {
-        hasAsset(SELFIE_MODEL_ASSET_NAME)
-    }
+    val isSelfieMulticlassAvailable: Boolean
+        get() = hasAsset(SELFIE_MODEL_ASSET_NAME)
 
-    val isEdgeSamAvailable: Boolean by lazy {
-        hasAsset(EDGESAM_ENCODER_ASSET_NAME) && hasAsset(EDGESAM_DECODER_ASSET_NAME)
-    }
+    val isEdgeSamAvailable: Boolean
+        get() = hasAsset(EDGESAM_ENCODER_ASSET_NAME) && hasAsset(EDGESAM_DECODER_ASSET_NAME)
 
     val activeModelAssetNames: Set<String>
         get() = buildSet {
+            if (isSelfieMulticlassAvailable) add(SELFIE_MODEL_ASSET_NAME)
             if (isEdgeSamAvailable) {
                 add(EDGESAM_ENCODER_ASSET_NAME)
                 add(EDGESAM_DECODER_ASSET_NAME)
             }
         }
 
-    private fun hasAsset(name: String): Boolean = runCatching {
-        context.assets.open(name).use { true }
-    }.getOrDefault(false)
-
-    private fun materializeOnnxAsset(assetName: String, minBytes: Long): File? = runCatching {
-        val target = File(modelsDir, assetName)
-        val expectedSize = runCatching {
-            context.assets.openFd(assetName).use { it.length }
-        }.getOrDefault(-1L)
-        if (target.isFile && target.length() >= minBytes && (expectedSize <= 0L || target.length() == expectedSize)) {
-            return@runCatching target
+    fun onModelPackUpdated() {
+        synchronized(selfieLock) {
+            if (selfieInterpreter == null) selfieUnavailable = false
         }
-        val tmp = File(modelsDir, "$assetName.tmp")
-        context.assets.open(assetName).use { input ->
-            FileOutputStream(tmp).use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
-            }
+        synchronized(samLock) {
+            if (samEncoder == null || samDecoder == null) samUnavailable = false
         }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-        target.takeIf { it.isFile && it.length() >= minBytes }
-    }.getOrNull()
-
-    private fun loadTfliteMappedBuffer(assetName: String): ByteBuffer? = runCatching {
-        context.assets.openFd(assetName).use { afd ->
-            FileInputStream(afd.fileDescriptor).use { fis ->
-                fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.length) as MappedByteBuffer
-            }
-        }
-    }.getOrElse {
-        runCatching {
-            val bytes = context.assets.open(assetName).use { it.readBytes() }
-            ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).apply {
-                put(bytes)
-                rewind()
-            }
-        }.getOrNull()
     }
+
+    private fun hasAsset(name: String): Boolean =
+        AiModelStorage.hasModel(context, name, minBytes = 1_000_000L)
+
+    private fun materializeOnnxAsset(assetName: String, minBytes: Long): File? =
+        AiModelStorage.resolveModelFile(context, assetName, minBytes = minBytes)
+
+    private fun loadTfliteMappedBuffer(assetName: String): ByteBuffer? =
+        AiModelStorage.loadMappedByteBuffer(context, assetName, minBytes = 1_000_000L)
 
     private fun ensureSelfieInterpreter(): Interpreter? {
         selfieInterpreter?.let { return it }
