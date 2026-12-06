@@ -436,7 +436,7 @@ fun ExifMetadataBottomSheet(
                                 .clip(RoundedCornerShape(18.dp))
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onFindSimilar?.invoke()
+                                    onFindSimilar()
                                 }
                         ) {
                             Row(
@@ -470,7 +470,7 @@ fun ExifMetadataBottomSheet(
                                 .clip(RoundedCornerShape(18.dp))
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onLiftSubject?.invoke()
+                                    onLiftSubject()
                                 }
                         ) {
                             Row(
@@ -642,7 +642,8 @@ fun ExifMetadataBottomSheet(
                 }
             }
 
-            // 4. Recognized People & Animal / Object / Scene Tags Card
+            // 4. Recognized People & Animal / Object / Scene Tags Card (RAW camera files excluded from People & Pets)
+            if (!item.isRaw) {
             val photoPersons = remember(detectedFaces, allPersons) {
                 val byId = allPersons.associateBy { it.personId }
                 detectedFaces.mapNotNull { face ->
@@ -904,6 +905,7 @@ fun ExifMetadataBottomSheet(
                     )
                 }
             }
+            } // end if (!item.isRaw)
 
             // 5. Storage Location Card with Full Path & One-Tap Copy
             val cleanFolderPath = remember(driveFolderPath) {

@@ -120,7 +120,7 @@ class ViewerViewModel(
             }
             intersected.mapNotNull { id ->
                 val item = localById[id] ?: driveById[id]
-                if (item != null && item.parentId !in excluded) item else null
+                if (item != null && !item.isRaw && item.parentId !in excluded) item else null
             }.sortedByDescending { it.createdTimeEpochMs }
         }.flowOn(Dispatchers.Default)
 
@@ -418,7 +418,7 @@ class ViewerViewModel(
                 val driveById = repository.getCachedMediaById()
                 intersected.mapNotNull { id ->
                     val item = localById[id] ?: driveById[id]
-                    if (item != null && item.parentId !in excluded) item else null
+                    if (item != null && !item.isRaw && item.parentId !in excluded) item else null
                 }.sortedByDescending { it.createdTimeEpochMs }
             }
             !launchContext.locationKey.isNullOrBlank() -> {

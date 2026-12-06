@@ -95,6 +95,58 @@ sealed interface TeachAiReviewItemUi {
     ) : TeachAiReviewItemUi
 }
 
+/**
+ * Pure-Kotlin queue stabilizer for interactive People & Pets review prompts
+ * (`MergeSuggestionCard`, `PossibleMatchesReviewSheet`, `UncertainFacesReviewSheet`):
+ *  - Filters out any already-handled (accepted/dismissed) item or any item touching an in-flight
+ *    database mutation so a tapped pair/face NEVER flashes back while Room commits.
+ *  - Pins [pinnedKey] at index 0 and preserves previously shown order for remaining items,
+ *    appending newly discovered items ONLY at the back so background AI scans NEVER swap the card
+ *    out from under the user's finger milliseconds before they tap Yes / Combine.
+ */
+internal object PeopleReviewQueueStabilizer {
+    fun <T> stabilizeQueue(
+        fresh: List<T>,
+        previousOrderKeys: List<String>,
+        pinnedKey: String?,
+        handledKeys: Set<String>,
+        keyOf: (T) -> String,
+        isBlocked: (T) -> Boolean = { false }
+    ): List<T> {
+        if (fresh.isEmpty()) return emptyList()
+        val freshByKey = LinkedHashMap<String, T>(fresh.size * 2)
+        for (item in fresh) {
+            val k = keyOf(item)
+            if (k in handledKeys || isBlocked(item)) continue
+            freshByKey.putIfAbsent(k, item)
+        }
+        if (freshByKey.isEmpty()) return emptyList()
+
+        val out = ArrayList<T>(freshByKey.size)
+        val emitted = HashSet<String>(freshByKey.size * 2)
+        if (pinnedKey != null && pinnedKey in freshByKey) {
+            freshByKey[pinnedKey]?.let {
+                out.add(it)
+                emitted.add(pinnedKey)
+            }
+        }
+        for (prevKey in previousOrderKeys) {
+            if (prevKey !in emitted && prevKey in freshByKey) {
+                freshByKey[prevKey]?.let {
+                    out.add(it)
+                    emitted.add(prevKey)
+                }
+            }
+        }
+        for ((k, item) in freshByKey) {
+            if (emitted.add(k)) {
+                out.add(item)
+            }
+        }
+        return out
+    }
+}
+
 @Immutable
 data class PeopleUiState(
     val visiblePersons: List<PersonSummary> = emptyList(),
@@ -132,6 +184,10 @@ class PeopleViewModel(
     private val teachAiDismissedFlow = MutableStateFlow(false)
     private val teachAiRefreshTick = MutableStateFlow(0)
     private val isOptimizingClustersFlow = MutableStateFlow(false)
+    private val handledMergePairKeysFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val inFlightMergePersonIdsFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val pinnedMergePairKeyFlow = MutableStateFlow<String?>(null)
+    @Volatile private var lastMergeOrderKeys: List<String> = emptyList()
 
     private val visibleMediaByIdFlow: StateFlow<Map<String, MediaItem>> = combine(
         localMediaRepository.observeAllLocalMedia(),
@@ -140,8 +196,8 @@ class PeopleViewModel(
     ) { local, drive, excluded ->
         val blocked = repository.expandBlockedFolderIds(excluded)
         val map = HashMap<String, MediaItem>(local.size + drive.size)
-        for (item in local) if (item.parentId !in blocked) map[item.id] = item
-        for (item in drive) if (item.parentId !in blocked) map[item.id] = item
+        for (item in local) if (!item.isRaw && item.parentId !in blocked) map[item.id] = item
+        for (item in drive) if (!item.isRaw && item.parentId !in blocked) map[item.id] = item
         map
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
@@ -156,7 +212,7 @@ class PeopleViewModel(
         includeHidden = true
     )
 
-    private val mergeSuggestionsFlow = combine(
+    private val rawMergeSuggestionsFlow = combine(
         allPersonsWithHiddenFlow,
         smartRecognitionManager.allPersonsFlow,
         smartRecognitionManager.allActiveLightFacesFlow,
@@ -216,6 +272,29 @@ class PeopleViewModel(
         }
     }.flowOn(Dispatchers.Default).onStart { emit(emptyList()) }
 
+    private val mergeSuggestionsFlow = combine(
+        rawMergeSuggestionsFlow,
+        handledMergePairKeysFlow,
+        inFlightMergePersonIdsFlow,
+        pinnedMergePairKeyFlow
+    ) { fresh, handledKeys, inFlightIds, pinnedKey ->
+        val stabilized = PeopleReviewQueueStabilizer.stabilizeQueue(
+            fresh = fresh,
+            previousOrderKeys = lastMergeOrderKeys,
+            pinnedKey = pinnedKey,
+            handledKeys = handledKeys,
+            keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
+            isBlocked = { it.target.personId in inFlightIds || it.source.personId in inFlightIds }
+        )
+        val keys = stabilized.map { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) }
+        lastMergeOrderKeys = keys
+        val headKey = keys.firstOrNull()
+        if (headKey != null && pinnedMergePairKeyFlow.value != headKey) {
+            pinnedMergePairKeyFlow.value = headKey
+        }
+        stabilized
+    }.flowOn(Dispatchers.Default).onStart { emit(emptyList()) }
+
     val uiState: StateFlow<PeopleUiState> = combine(
         combine(allPersonsWithHiddenFlow, mergeSuggestionsFlow) { persons, suggs -> persons to suggs },
         combine(
@@ -261,8 +340,8 @@ class PeopleViewModel(
         val local = localMediaRepository.getCachedAllMedia()
         val drive = repository.getCachedAllMedia()
         val visibleIds = HashSet<String>(local.size + drive.size)
-        for (item in local) if (item.parentId !in blocked) visibleIds.add(item.id)
-        for (item in drive) if (item.parentId !in blocked) visibleIds.add(item.id)
+        for (item in local) if (!item.isRaw && item.parentId !in blocked) visibleIds.add(item.id)
+        for (item in drive) if (!item.isRaw && item.parentId !in blocked) visibleIds.add(item.id)
         val allPersons = smartRecognitionManager.computeVisiblePersonsSync(
             visibleIds = visibleIds,
             includeHidden = true
@@ -500,21 +579,45 @@ class PeopleViewModel(
     }
 
     fun acceptMergeSuggestion(suggestion: PersonMergeSuggestionUi) {
+        val targetId = suggestion.target.personId
+        val sourceId = suggestion.source.personId
+        val pairKey = FaceClusteringEngine.canonicalPairKey(targetId, sourceId)
+        if (pairKey in handledMergePairKeysFlow.value) return
+        if (targetId in inFlightMergePersonIdsFlow.value || sourceId in inFlightMergePersonIdsFlow.value) return
+
+        // Optimistically lock & remove this pair immediately on the calling thread so it can NEVER
+        // be double-tapped or flash back while Room + active learning commit asynchronously!
+        handledMergePairKeysFlow.update { it + pairKey }
+        inFlightMergePersonIdsFlow.update { it + targetId + sourceId }
+        if (pinnedMergePairKeyFlow.value == pairKey) {
+            pinnedMergePairKeyFlow.value = null
+        }
+
         viewModelScope.launch {
-            smartRecognitionManager.mergePersons(
-                targetPersonId = suggestion.target.personId,
-                sourcePersonIds = listOf(suggestion.source.personId)
-            )
-            val label = suggestion.target.name.ifBlank { suggestion.source.name }.ifBlank { "1 person" }
-            snackbarFlow.value = "Combined into $label"
+            try {
+                smartRecognitionManager.mergePersons(
+                    targetPersonId = targetId,
+                    sourcePersonIds = listOf(sourceId)
+                )
+                val label = suggestion.target.name.ifBlank { suggestion.source.name }.ifBlank { "1 person" }
+                snackbarFlow.value = "Combined into $label"
+            } finally {
+                inFlightMergePersonIdsFlow.update { it - targetId - sourceId }
+            }
         }
     }
 
     fun dismissMergeSuggestion(suggestion: PersonMergeSuggestionUi) {
-        smartRecognitionManager.dismissMergeSuggestion(
-            suggestion.target.personId,
-            suggestion.source.personId
-        )
+        val targetId = suggestion.target.personId
+        val sourceId = suggestion.source.personId
+        val pairKey = FaceClusteringEngine.canonicalPairKey(targetId, sourceId)
+        if (pairKey in handledMergePairKeysFlow.value) return
+
+        handledMergePairKeysFlow.update { it + pairKey }
+        if (pinnedMergePairKeyFlow.value == pairKey) {
+            pinnedMergePairKeyFlow.value = null
+        }
+        smartRecognitionManager.dismissMergeSuggestion(targetId, sourceId)
     }
 
     fun toggleShowHidden() {
@@ -864,9 +967,11 @@ class PersonDetailViewModel(
     private val snackbarFlow = MutableStateFlow<String?>(null)
     private val mergedAwayFlow = MutableStateFlow(false)
     private val possibleMatchesFlow = MutableStateFlow<List<PossibleFaceMatchUi>>(emptyList())
+    private val handledPossibleFaceIdsFlow = MutableStateFlow<Set<String>>(emptySet())
     private val possibleMatchesDismissedFlow = MutableStateFlow(false)
     private val possibleMatchesRefreshTick = MutableStateFlow(0)
     private val uncertainFacesFlow = MutableStateFlow<List<UncertainFaceMatchUi>>(emptyList())
+    private val handledUncertainFaceIdsFlow = MutableStateFlow<Set<String>>(emptySet())
     private val uncertainFacesDismissedFlow = MutableStateFlow(false)
     private val uncertainRefreshTick = MutableStateFlow(0)
     private val isFindingMorePhotosFlow = MutableStateFlow(false)
@@ -879,10 +984,10 @@ class PersonDetailViewModel(
         val blocked = repository.expandBlockedFolderIds(excluded)
         val byId = HashMap<String, MediaItem>(local.size + drive.size)
         for (item in local) {
-            if (item.parentId !in blocked) byId[item.id] = item
+            if (!item.isRaw && item.parentId !in blocked) byId[item.id] = item
         }
         for (item in drive) {
-            if (item.parentId !in blocked) byId[item.id] = item
+            if (!item.isRaw && item.parentId !in blocked) byId[item.id] = item
         }
         byId
     }.flowOn(Dispatchers.Default).stateIn(
@@ -1290,7 +1395,7 @@ class PersonDetailViewModel(
                             maxResults = 20
                         )
                     }.getOrDefault(emptyList())
-                    possibleMatchesFlow.value = raw.mapNotNull { m ->
+                    val freshUi = raw.mapNotNull { m ->
                         val item = mediaById[m.itemId] ?: return@mapNotNull null
                         PossibleFaceMatchUi(
                             faceId = m.faceId,
@@ -1301,6 +1406,15 @@ class PersonDetailViewModel(
                             bboxTop = m.bboxTop,
                             bboxRight = m.bboxRight,
                             bboxBottom = m.bboxBottom
+                        )
+                    }
+                    possibleMatchesFlow.update { current ->
+                        PeopleReviewQueueStabilizer.stabilizeQueue(
+                            fresh = freshUi,
+                            previousOrderKeys = current.map { it.faceId },
+                            pinnedKey = current.firstOrNull()?.faceId,
+                            handledKeys = handledPossibleFaceIdsFlow.value,
+                            keyOf = { it.faceId }
                         )
                     }
                 }
@@ -1334,7 +1448,7 @@ class PersonDetailViewModel(
                             maxResults = 20
                         )
                     }.getOrDefault(emptyList())
-                    uncertainFacesFlow.value = raw.mapNotNull { m ->
+                    val freshUncertain = raw.mapNotNull { m ->
                         val item = mediaById[m.itemId] ?: return@mapNotNull null
                         UncertainFaceMatchUi(
                             faceId = m.faceId,
@@ -1345,6 +1459,15 @@ class PersonDetailViewModel(
                             bboxTop = m.bboxTop,
                             bboxRight = m.bboxRight,
                             bboxBottom = m.bboxBottom
+                        )
+                    }
+                    uncertainFacesFlow.update { current ->
+                        PeopleReviewQueueStabilizer.stabilizeQueue(
+                            fresh = freshUncertain,
+                            previousOrderKeys = current.map { it.faceId },
+                            pinnedKey = current.firstOrNull()?.faceId,
+                            handledKeys = handledUncertainFaceIdsFlow.value,
+                            keyOf = { it.faceId }
                         )
                     }
                 }
@@ -1413,8 +1536,8 @@ class PersonDetailViewModel(
         val localById = localMediaRepository.getCachedMediaById()
         val driveById = repository.getCachedMediaById()
         val visibleIds = HashSet<String>(localById.size + driveById.size)
-        for ((id, item) in localById) if (item.parentId !in blocked) visibleIds.add(id)
-        for ((id, item) in driveById) if (item.parentId !in blocked) visibleIds.add(id)
+        for ((id, item) in localById) if (!item.isRaw && item.parentId !in blocked) visibleIds.add(id)
+        for ((id, item) in driveById) if (!item.isRaw && item.parentId !in blocked) visibleIds.add(id)
         val allPersons = smartRecognitionManager.computeVisiblePersonsSync(visibleIds, includeHidden = true)
         val current = allPersons.firstOrNull { it.personId == personId }
         val others = allPersons.filter { it.personId != personId && !it.isHidden }
@@ -1427,7 +1550,7 @@ class PersonDetailViewModel(
         val photos = if (current != null) {
             current.photoIds.mapNotNull { id ->
                 val item = localById[id] ?: driveById[id]
-                if (item != null && item.parentId !in blocked) item else null
+                if (item != null && !item.isRaw && item.parentId !in blocked) item else null
             }.sortedByDescending { it.createdTimeEpochMs }
         } else emptyList()
         val faces = smartRecognitionManager.getCachedLightFacesForPerson(personId, visibleIds)
@@ -1522,23 +1645,26 @@ class PersonDetailViewModel(
     }
 
     fun confirmUncertainFace(match: UncertainFaceMatchUi) {
+        if (match.faceId in handledUncertainFaceIdsFlow.value) return
+        handledUncertainFaceIdsFlow.update { it + match.faceId }
         val label = uiState.value.person?.displayTitle ?: "person"
         uncertainFacesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
         viewModelScope.launch {
             smartRecognitionManager.confirmUncertainFaceForPerson(personId, match.faceId)
-            uncertainRefreshTick.update { it + 1 }
+            if (uncertainFacesFlow.value.isEmpty()) uncertainRefreshTick.update { it + 1 }
             snackbarFlow.value = "Confirmed in $label"
         }
     }
 
     fun rejectUncertainFace(match: UncertainFaceMatchUi) {
+        if (match.faceId in handledUncertainFaceIdsFlow.value) return
+        handledUncertainFaceIdsFlow.update { it + match.faceId }
         val label = uiState.value.person?.displayTitle ?: "this person"
         uncertainFacesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
         viewModelScope.launch {
             smartRecognitionManager.excludeSingleFaceDetection(match.faceId)
-            uncertainRefreshTick.update { it + 1 }
-            possibleMatchesRefreshTick.update { it + 1 }
-            snackbarFlow.value = "Removed from $label · AI look-alike filter updated"
+            if (uncertainFacesFlow.value.isEmpty()) uncertainRefreshTick.update { it + 1 }
+            snackbarFlow.value = "Removed from $label"
         }
     }
 
@@ -1606,22 +1732,26 @@ class PersonDetailViewModel(
     }
 
     fun confirmPossibleMatch(match: PossibleFaceMatchUi) {
+        if (match.faceId in handledPossibleFaceIdsFlow.value) return
+        handledPossibleFaceIdsFlow.update { it + match.faceId }
         val label = uiState.value.person?.displayTitle ?: "person"
         possibleMatchesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
         viewModelScope.launch {
             smartRecognitionManager.confirmPossibleMatchForPerson(personId, match.faceId)
-            possibleMatchesRefreshTick.update { it + 1 }
-            snackbarFlow.value = "Added to $label · AI learning updated"
+            if (possibleMatchesFlow.value.isEmpty()) possibleMatchesRefreshTick.update { it + 1 }
+            snackbarFlow.value = "Added to $label"
         }
     }
 
     fun rejectPossibleMatch(match: PossibleFaceMatchUi) {
+        if (match.faceId in handledPossibleFaceIdsFlow.value) return
+        handledPossibleFaceIdsFlow.update { it + match.faceId }
         val label = uiState.value.person?.displayTitle ?: "this person"
         possibleMatchesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
         viewModelScope.launch {
             smartRecognitionManager.rejectPossibleMatchForPerson(personId, match.faceId)
-            possibleMatchesRefreshTick.update { it + 1 }
-            snackbarFlow.value = "Marked not $label · look-alike repelled"
+            if (possibleMatchesFlow.value.isEmpty()) possibleMatchesRefreshTick.update { it + 1 }
+            snackbarFlow.value = "Marked not $label"
         }
     }
 

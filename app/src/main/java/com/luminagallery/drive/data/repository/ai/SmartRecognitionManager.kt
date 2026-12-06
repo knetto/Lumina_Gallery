@@ -8477,6 +8477,7 @@ class SmartRecognitionManager(
                     }
                 }
             }
+            clusterMutationEpoch.incrementAndGet()
         }
 
     /**
@@ -9724,6 +9725,7 @@ class SmartRecognitionManager(
         newName: String? = null,
         entityKind: String = PersonClusterEntity.KIND_HUMAN
     ): String? = withContext(Dispatchers.IO) {
+        if (item.isRaw) return@withContext null
         val now = System.currentTimeMillis()
         val cleanName = newName?.trim().orEmpty()
         var resolvedPersonId: String? = null
@@ -11465,6 +11467,8 @@ class SmartRecognitionManager(
         newName: String = "",
         newEntityKind: String = scanResult.entityKind
     ): String? = withContext(Dispatchers.IO) {
+        // Never allow RAW camera files (.RAF, .DNG, .ARW, .CR2, .CR3, .NEF, etc.) in People & Pets
+        if (item.isRaw) return@withContext null
         // Never allow linking an empty/undetected direct tap; only explicit "+ Add" manual squares
         // (isManualBoxSelection), AI detections (foundByDetector), or existing boxes may link!
         if (!scanResult.canLink) {
@@ -11778,24 +11782,30 @@ class SmartRecognitionManager(
 
     /**
      * Immediately purges any cached faces, avatar crop JPEGs, and object labels belonging to
-     * locked or hidden folders so private vault albums leave zero trace in the AI index.
+     * locked/hidden folders OR RAW camera files (`.RAF`, `.DNG`, `.ARW`, `.CR2`, `.NEF`, etc.)
+     * so private vault albums and RAW files leave zero trace in People & Pets.
      */
     suspend fun purgeBlockedItemsFromCache(precomputedBlockedIds: Set<String>? = null) =
         withContext(Dispatchers.IO) {
             val blocked = precomputedBlockedIds ?: computeBlockedFolderIdsFromDb()
-            if (blocked.isEmpty()) return@withContext
 
             val blockedItemIds = HashSet<String>()
-            // 1. Blocked Drive media items
+            // 1. Blocked or RAW Drive media items
             for (entity in driveItemDao.getAllNonTrashedMediaSync()) {
-                if (entity.parentId in blocked) {
+                if (entity.parentId in blocked ||
+                    entity.mediaType == com.luminagallery.drive.domain.model.MediaType.RAW.name ||
+                    DriveMapper.isRawFile(entity.name, entity.mimeType)
+                ) {
                     blockedItemIds.add(entity.id)
                 }
             }
-            // 2. Blocked local media items
+            // 2. Blocked or RAW local media items
             if (localMediaRepository.hasMediaPermission()) {
                 for (local in localMediaRepository.getCachedAllMedia()) {
-                    if (local.parentId in blocked || HiddenLockedFolderManager.isHiddenFileUri(local.localContentUri)) {
+                    if (local.parentId in blocked ||
+                        local.isRaw ||
+                        HiddenLockedFolderManager.isHiddenFileUri(local.localContentUri)
+                    ) {
                         blockedItemIds.add(local.id)
                     }
                 }
@@ -11804,8 +11814,10 @@ class SmartRecognitionManager(
 
             val affectedPersonIds = HashSet<String>()
             val now = System.currentTimeMillis()
+            var removedAny = false
             for (chunk in blockedItemIds.chunked(400)) {
                 val faces = smartDao.getFacesForPhotos(chunk)
+                if (faces.isNotEmpty()) removedAny = true
                 for (f in faces) {
                     faceEngine.deleteCropFile(f.cropPath)
                     f.personId?.let { affectedPersonIds.add(it) }
@@ -11824,6 +11836,9 @@ class SmartRecognitionManager(
                         recalculateClusterAfterRemoval(pid)
                     }
                 }
+            }
+            if (removedAny || affectedPersonIds.isNotEmpty()) {
+                clusterMutationEpoch.incrementAndGet()
             }
         }
 
@@ -11862,7 +11877,7 @@ class SmartRecognitionManager(
 
     private suspend fun eligibleDriveItems(blocked: Set<String>): List<MediaItem> =
         DriveMapper.mapEntitiesToMediaItems(driveItemDao.getAllNonTrashedMediaSync()).filter { item ->
-            item.parentId !in blocked && (
+            !item.isRaw && item.parentId !in blocked && (
                 !item.thumbnailLink.isNullOrBlank() || canScanDriveOriginal(item) ||
                     (!item.isVideo && offlineMediaManager.getOfflineFilePath(item.id) != null)
                 )

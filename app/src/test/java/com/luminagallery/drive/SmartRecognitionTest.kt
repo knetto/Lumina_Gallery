@@ -6857,4 +6857,54 @@ class SmartRecognitionTest {
         assertEquals(1, bounds!!.left)
         assertEquals(8, bounds.right)
     }
+
+    @Test
+    fun v211Fixes_reviewQueueStabilityPreventsJumpingAndResurrection_andRawExcluded() {
+        // 1. Pinned head pair MUST NOT jump when background scan discovers a higher-scoring pair!
+        val stabilized = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.stabilizeQueue(
+            fresh = listOf("pair_new_high", "pair_pinned", "pair_third"),
+            previousOrderKeys = listOf("pair_pinned", "pair_third"),
+            pinnedKey = "pair_pinned",
+            handledKeys = emptySet(),
+            keyOf = { it }
+        )
+        assertEquals(
+            "Currently displayed pair must stay pinned at index 0; new pairs append at the back",
+            listOf("pair_pinned", "pair_third", "pair_new_high"),
+            stabilized
+        )
+
+        // 2. Handled pair MUST NEVER reappear even if a stale in-flight Room emission re-sends it!
+        val afterTapYes = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.stabilizeQueue(
+            fresh = listOf("pair_pinned", "pair_third", "pair_new_high"),
+            previousOrderKeys = listOf("pair_pinned", "pair_third"),
+            pinnedKey = null,
+            handledKeys = setOf("pair_pinned"),
+            keyOf = { it }
+        )
+        assertEquals(
+            "Handled pair must stay removed permanently and advance cleanly to next item",
+            listOf("pair_third", "pair_new_high"),
+            afterTapYes
+        )
+
+        // 3. Any pair touching an in-flight merging cluster MUST be suppressed until merge commits!
+        data class PairStub(val a: String, val b: String)
+        val inFlight = setOf("p_sara", "p_src1")
+        val filtered = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.stabilizeQueue(
+            fresh = listOf(PairStub("p_sara", "p_src2"), PairStub("p_cinthy", "p_src3")),
+            previousOrderKeys = emptyList(),
+            pinnedKey = null,
+            handledKeys = setOf("p_sara|p_src1"),
+            keyOf = { "${it.a}|${it.b}" },
+            isBlocked = { it.a in inFlight || it.b in inFlight }
+        )
+        assertEquals(listOf(PairStub("p_cinthy", "p_src3")), filtered)
+
+        // 4. RAW camera extensions (.RAF, .DNG, .ARW, .CR3, .NEF) must be detected as RAW media
+        assertTrue(com.luminagallery.drive.data.repository.DriveMapper.isRawFile("DSCF4786.RAF", "image/x-fuji-raf"))
+        assertTrue(com.luminagallery.drive.data.repository.DriveMapper.isRawFile("IMG_001.DNG", "image/x-adobe-dng"))
+        assertTrue(com.luminagallery.drive.data.repository.DriveMapper.isRawFile("DSC01234.ARW", "image/x-sony-arw"))
+        assertFalse(com.luminagallery.drive.data.repository.DriveMapper.isRawFile("DSCF4786.JPG", "image/jpeg"))
+    }
 }

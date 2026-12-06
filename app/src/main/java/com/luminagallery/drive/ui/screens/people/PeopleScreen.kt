@@ -1942,6 +1942,24 @@ private fun MergeSuggestionCard(
     onCombine: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val pairKey = FaceClusteringEngine.canonicalPairKey(suggestion.target.personId, suggestion.source.personId)
+    var firstSeenPairKey by remember { mutableStateOf<String?>(null) }
+    val shownAtUptimeMs = remember(pairKey) {
+        if (firstSeenPairKey == null) {
+            firstSeenPairKey = pairKey
+            0L // Very first suggestion shown is immediately clickable
+        } else {
+            android.os.SystemClock.uptimeMillis()
+        }
+    }
+    var tappedPairKey by remember(pairKey) { mutableStateOf<String?>(null) }
+    fun guardTap(action: () -> Unit) {
+        if (tappedPairKey == pairKey) return
+        if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < 420L) return
+        tappedPairKey = pairKey
+        action()
+    }
+
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -2105,14 +2123,14 @@ private fun MergeSuggestionCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 FilledTonalButton(
-                    onClick = onDismiss,
+                    onClick = { guardTap(onDismiss) },
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("Not the same", fontSize = 13.sp)
                 }
                 Button(
-                    onClick = onCombine,
+                    onClick = { guardTap(onCombine) },
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f)
                 ) {

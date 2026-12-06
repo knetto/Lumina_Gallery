@@ -234,15 +234,19 @@ object DriveMapper {
         isPinned = true
     )
 
-    private fun isRawFile(name: String, mimeType: String): Boolean {
+    internal fun isRawFile(name: String, mimeType: String): Boolean {
         val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
         if (ext in RAW_EXTENSIONS) return true
         val lowerMime = mimeType.lowercase(Locale.US)
         return lowerMime.contains("dng") ||
             lowerMime.contains("raw") ||
+            lowerMime.contains("raf") ||
             lowerMime.contains("cr2") ||
+            lowerMime.contains("cr3") ||
             lowerMime.contains("nef") ||
-            lowerMime.contains("arw")
+            lowerMime.contains("arw") ||
+            lowerMime.contains("orf") ||
+            lowerMime.contains("rw2")
     }
 
     private fun parseIsoTimestamp(iso: String?): Long? {

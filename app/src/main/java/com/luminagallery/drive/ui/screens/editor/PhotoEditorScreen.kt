@@ -1175,9 +1175,10 @@ fun PhotoEditorScreen(
                             portraitPreviewBitmap = rendered
                         }
 
+                        val previewBmp = portraitPreviewBitmap
                         val activeBmp = when {
                             isComparingOriginal -> sourceBitmap ?: transformedBitmap
-                            portraitPreviewBitmap != null -> portraitPreviewBitmap!!
+                            previewBmp != null && !previewBmp.isRecycled -> previewBmp
                             else -> transformedBitmap
                         }
                         val imgRect = remember(viewportSize, activeBmp.width, activeBmp.height) {

@@ -2596,6 +2596,22 @@ private fun PossibleMatchesReviewSheet(
     val imageLoader = LocalGalleryImageLoader.current
     val active = matches.firstOrNull() ?: return
     val displayName = person.displayTitle
+    var firstFaceId by remember { mutableStateOf<String?>(null) }
+    val activeShownAtMs = remember(active.faceId) {
+        if (firstFaceId == null) {
+            firstFaceId = active.faceId
+            0L
+        } else {
+            android.os.SystemClock.uptimeMillis()
+        }
+    }
+    var tappedFaceId by remember(active.faceId) { mutableStateOf<String?>(null) }
+    fun guardMatchTap(action: () -> Unit) {
+        if (tappedFaceId == active.faceId) return
+        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < 420L) return
+        tappedFaceId = active.faceId
+        action()
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2718,7 +2734,7 @@ private fun PossibleMatchesReviewSheet(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable { onReject(active) }
+                        .clickable { guardMatchTap { onReject(active) } }
                 ) {
                     Row(
                         modifier = Modifier
@@ -2743,7 +2759,7 @@ private fun PossibleMatchesReviewSheet(
                     }
                 }
                 Button(
-                    onClick = { onConfirm(active) },
+                    onClick = { guardMatchTap { onConfirm(active) } },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.weight(1f)
                 ) {
@@ -2978,6 +2994,22 @@ private fun UncertainFacesReviewSheet(
     val imageLoader = LocalGalleryImageLoader.current
     val active = matches.firstOrNull() ?: return
     val displayName = person.displayTitle
+    var firstFaceId by remember { mutableStateOf<String?>(null) }
+    val activeShownAtMs = remember(active.faceId) {
+        if (firstFaceId == null) {
+            firstFaceId = active.faceId
+            0L
+        } else {
+            android.os.SystemClock.uptimeMillis()
+        }
+    }
+    var tappedFaceId by remember(active.faceId) { mutableStateOf<String?>(null) }
+    fun guardMatchTap(action: () -> Unit) {
+        if (tappedFaceId == active.faceId) return
+        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < 420L) return
+        tappedFaceId = active.faceId
+        action()
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -3099,7 +3131,7 @@ private fun UncertainFacesReviewSheet(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable { onRemove(active) }
+                        .clickable { guardMatchTap { onRemove(active) } }
                 ) {
                     Row(
                         modifier = Modifier
@@ -3124,7 +3156,7 @@ private fun UncertainFacesReviewSheet(
                     }
                 }
                 Button(
-                    onClick = { onKeep(active) },
+                    onClick = { guardMatchTap { onKeep(active) } },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.weight(1f)
                 ) {

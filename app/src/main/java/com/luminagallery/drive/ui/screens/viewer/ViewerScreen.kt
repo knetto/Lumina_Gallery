@@ -476,7 +476,7 @@ fun ViewerScreen(
     val isOverlayActive = showFaceOverlay || isLiveTextActive
 
     val overlayDetectedFaces by remember(currentItem.id, showFaceOverlay) {
-        if (showFaceOverlay && !currentItem.isVideo) {
+        if (showFaceOverlay && !currentItem.isVideo && !currentItem.isRaw) {
             appContainer.smartRecognitionManager.observeFacesForPhoto(currentItem.id)
         } else {
             flowOf(emptyList())

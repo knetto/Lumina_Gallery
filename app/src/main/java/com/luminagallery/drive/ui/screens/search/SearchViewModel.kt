@@ -250,14 +250,17 @@ class SearchViewModel(
         combine(similarAnchorBlobFlow, isComputingSimilarFlow) { blob, busy -> blob to busy }
     ) { params, allMedia, enrich, _, (similarBlobPair, isComputingSimilar) ->
         val visibleIds = allMedia.mapTo(HashSet(allMedia.size)) { it.id }
+        val nonRawVisibleIds = allMedia.asSequence()
+            .filterNot { it.isRaw }
+            .mapTo(HashSet(allMedia.size)) { it.id }
 
-        // Build privacy-filtered People summaries & photo -> person names map from ONLY visible (unlocked) photos
+        // Build privacy-filtered People summaries & photo -> person names map from ONLY visible non-RAW photos
         val facesByPerson = HashMap<String, MutableList<LightFaceRow>>()
         val personNamesByPhoto = HashMap<String, MutableList<String>>()
         val personById = enrich.persons.associateBy { it.personId }
 
         for (face in enrich.faces) {
-            if (face.itemId !in visibleIds) continue
+            if (face.itemId !in nonRawVisibleIds) continue
             val pid = face.personId ?: continue
             val person = personById[pid] ?: continue
             if (person.isHidden) continue
@@ -651,8 +654,11 @@ class SearchViewModel(
         val drive = repository.getCachedAllMedia()
         val allVisible = GalleryRepository.mergeSortedMediaDesc(local, drive, blockedIds)
         val visibleIds = allVisible.mapTo(HashSet(allVisible.size)) { it.id }
+        val nonRawVisibleIds = allVisible.asSequence()
+            .filterNot { it.isRaw }
+            .mapTo(HashSet(allVisible.size)) { it.id }
 
-        val visiblePeople = smartRecognitionManager.computeVisiblePersonsSync(visibleIds, includeHidden = false)
+        val visiblePeople = smartRecognitionManager.computeVisiblePersonsSync(nonRawVisibleIds, includeHidden = false)
         val searchStripPeople = visiblePeople
             .filter { it.isNamed || it.isFavorite || it.photoCount >= 2 }
             .ifEmpty { visiblePeople }
