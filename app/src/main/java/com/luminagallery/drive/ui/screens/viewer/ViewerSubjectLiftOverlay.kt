@@ -109,6 +109,47 @@ internal data class SubjectLiftRequest(
 internal object SubjectLiftOverlayGeometry {
 
     /**
+     * Resolves the authoritative on-screen `ContentScale.Fit` image rect for a lifted cutout.
+     *
+     * When a cloud/Drive portrait photo's full-resolution JPEG is still streaming while the user
+     * holds a subject, metadata (`effectiveWidth / effectiveHeight`) can temporarily disagree with
+     * the actual EXIF-oriented bitmap decoded by [LiftedSubjectCutout]. Computing the fitted rect
+     * directly from [sourceAspectRatio] inside `[viewportWidthPx x viewportHeightPx]` guarantees
+     * the cutout NEVER squashes vertically or shifts off its true pixel position!
+     */
+    fun computeAlignedImageRect(
+        imageRect: Rect,
+        sourceAspectRatio: Float,
+        viewportWidthPx: Float,
+        viewportHeightPx: Float
+    ): Rect {
+        if (!sourceAspectRatio.isFinite() || sourceAspectRatio <= 0.05f ||
+            viewportWidthPx <= 1f || viewportHeightPx <= 1f
+        ) {
+            return imageRect
+        }
+        val currentAspect = if (imageRect.height > 1f) imageRect.width / imageRect.height else 0f
+        if (currentAspect > 0.05f &&
+            kotlin.math.abs(currentAspect - sourceAspectRatio) / sourceAspectRatio <= 0.03f
+        ) {
+            return imageRect
+        }
+        val areaAspect = viewportWidthPx / viewportHeightPx
+        val fittedW: Float
+        val fittedH: Float
+        if (sourceAspectRatio > areaAspect) {
+            fittedW = viewportWidthPx
+            fittedH = viewportWidthPx / sourceAspectRatio
+        } else {
+            fittedH = viewportHeightPx
+            fittedW = viewportHeightPx * sourceAspectRatio
+        }
+        val left = (viewportWidthPx - fittedW) * 0.5f
+        val top = (viewportHeightPx - fittedH) * 0.5f
+        return Rect(left, top, left + fittedW, top + fittedH)
+    }
+
+    /**
      * Computes a refined lift pop scale tailored to the subject's screen proportion:
      * smaller objects (mug, pet, shoe) lift higher (`~1.095x`), while large close-up portraits
      * lift gently (`~1.032x`) so edges never clip awkwardly out of frame.
@@ -306,8 +347,18 @@ internal fun ViewerSubjectLiftOverlay(
     val alphaMaskImg = remember(activeCutout) { activeCutout?.alphaMaskBitmap?.asImageBitmap() }
     val edgeGlowImg = remember(activeCutout) { activeCutout?.edgeGlowBitmap?.asImageBitmap() }
 
-    val baseCutoutRect = remember(activeCutout, imageRect) {
-        activeCutout?.let { FaceOverlayGeometry.mapNormalizedBoxToScreen(it.cropBox, imageRect) }
+    val effectiveImageRect = remember(activeCutout, imageRect, viewportWidthPx, viewportHeightPx) {
+        val srcAspect = activeCutout?.sourceAspectRatio ?: 0f
+        SubjectLiftOverlayGeometry.computeAlignedImageRect(
+            imageRect = imageRect,
+            sourceAspectRatio = srcAspect,
+            viewportWidthPx = viewportWidthPx,
+            viewportHeightPx = viewportHeightPx
+        )
+    }
+
+    val baseCutoutRect = remember(activeCutout, effectiveImageRect) {
+        activeCutout?.let { FaceOverlayGeometry.mapNormalizedBoxToScreen(it.cropBox, effectiveImageRect) }
     }
 
     val statusTopPx = WindowInsets.statusBars.getTop(density).toFloat()
@@ -321,21 +372,21 @@ internal fun ViewerSubjectLiftOverlay(
     val rippleMinPx = with(density) { 16.dp.toPx() }
     val rippleMaxPx = with(density) { 94.dp.toPx() }
 
-    val anchorScreen = remember(request.tapNormX, request.tapNormY, imageRect) {
+    val anchorScreen = remember(request.tapNormX, request.tapNormY, effectiveImageRect) {
         if (request.tapNormX != null && request.tapNormY != null) {
             Offset(
-                x = imageRect.left + request.tapNormX.coerceIn(0f, 1f) * imageRect.width,
-                y = imageRect.top + request.tapNormY.coerceIn(0f, 1f) * imageRect.height
+                x = effectiveImageRect.left + request.tapNormX.coerceIn(0f, 1f) * effectiveImageRect.width,
+                y = effectiveImageRect.top + request.tapNormY.coerceIn(0f, 1f) * effectiveImageRect.height
             )
         } else {
-            imageRect.center
+            effectiveImageRect.center
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(request.requestId, imageRect, activeCutout, baseCutoutRect, isDismissing) {
+            .pointerInput(request.requestId, effectiveImageRect, activeCutout, baseCutoutRect, isDismissing) {
                 detectTapGestures(
                     onTap = { tapOffset ->
                         if (isDismissing) return@detectTapGestures
@@ -347,18 +398,20 @@ internal fun ViewerSubjectLiftOverlay(
                             curRect.width > 1f && curRect.height > 1f
                         ) {
                             val bmp = if (useStickerOutline) curCutout.stickerBitmap else curCutout.cleanBitmap
-                            val px = (((tapOffset.x - curRect.left) / curRect.width) * (bmp.width - 1))
-                                .roundToInt().coerceIn(0, bmp.width - 1)
-                            val py = (((tapOffset.y - curRect.top) / curRect.height) * (bmp.height - 1))
-                                .roundToInt().coerceIn(0, bmp.height - 1)
-                            val alpha = (bmp.getPixel(px, py) ushr 24) and 0xFF
-                            if (alpha >= 48) return@detectTapGestures
+                            if (!bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+                                val px = (((tapOffset.x - curRect.left) / curRect.width) * (bmp.width - 1))
+                                    .roundToInt().coerceIn(0, bmp.width - 1)
+                                val py = (((tapOffset.y - curRect.top) / curRect.height) * (bmp.height - 1))
+                                    .roundToInt().coerceIn(0, bmp.height - 1)
+                                val alpha = (bmp.getPixel(px, py) ushr 24) and 0xFF
+                                if (alpha >= 48) return@detectTapGestures
+                            }
                         }
                         dismissAnimated()
                     },
                     onLongPress = { pressOffset ->
                         if (!isDismissing) {
-                            val norm = FaceOverlayGeometry.mapScreenTapToNormalized(pressOffset, imageRect)
+                            val norm = FaceOverlayGeometry.mapScreenTapToNormalized(pressOffset, effectiveImageRect)
                             if (norm != null) {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 onLiftAtNewPoint(norm.x, norm.y)
@@ -376,7 +429,12 @@ internal fun ViewerSubjectLiftOverlay(
                 drawRect(color = Color.Black.copy(alpha = scrim))
             }
 
-            if (activeCutout == null || baseCutoutRect == null || cleanImg == null || alphaMaskImg == null || edgeGlowImg == null) {
+            val hasLiveBitmaps = activeCutout != null &&
+                !activeCutout.cleanBitmap.isRecycled &&
+                !activeCutout.stickerBitmap.isRecycled &&
+                !activeCutout.alphaMaskBitmap.isRecycled &&
+                !activeCutout.edgeGlowBitmap.isRecycled
+            if (!hasLiveBitmaps || baseCutoutRect == null || cleanImg == null || alphaMaskImg == null || edgeGlowImg == null) {
                 // Phase 1: Samsung luminous finger shine ripple while EdgeSAM analyzes the held object
                 val p = scanRipplePhase
                 val outerR = rippleMinPx + (rippleMaxPx - rippleMinPx) * p

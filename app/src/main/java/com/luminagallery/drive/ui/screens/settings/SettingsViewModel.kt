@@ -277,12 +277,12 @@ class SettingsViewModel(
     fun startFullSmartScan() {
         val wasPaused = smartRecognitionManager.isScanPausedByUser
         smartRecognitionManager.resumeLibraryScan()
-        val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
+        val onWifi = networkMonitor.isOnUnmeteredWifi()
         SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
         snackbarFlow.value = when {
-            wasPaused && onWifi -> "Resumed library scan on Wi-Fi · safe to lock screen"
+            wasPaused && onWifi -> "Resumed library scan on Wi-Fi · continues overnight while charging"
             wasPaused -> "Resumed local library scan · connect to Wi-Fi for Drive"
-            onWifi -> "Scanning people, pets & objects on Wi-Fi · safe to lock screen"
+            onWifi -> "Scanning people, pets & objects on Wi-Fi · keeps going overnight while charging"
             else -> "Scanning local photos in background · connect to Wi-Fi for Drive"
         }
     }
@@ -380,7 +380,7 @@ class SettingsViewModel(
                 smartRecognitionManager.resetAllIndexData(preserveNames = true)
             }
             smartRecognitionManager.resumeLibraryScan()
-            val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
+            val onWifi = networkMonitor.isOnUnmeteredWifi()
             SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
         }
     }

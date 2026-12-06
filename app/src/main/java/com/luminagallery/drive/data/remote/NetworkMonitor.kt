@@ -45,9 +45,23 @@ class NetworkMonitor(context: Context) {
         }
     }
 
-    fun isOnUnmeteredWifi(): Boolean = computeCurrentState().isUnmeteredWifi
+    fun isOnUnmeteredWifi(): Boolean = refreshNow().isUnmeteredWifi
 
-    fun isOnline(): Boolean = computeCurrentState().isOnline
+    fun isOnline(): Boolean = refreshNow().isOnline
+
+    /** Synchronously refreshes & returns the current network state (useful during screen-off Wi-Fi/VPN blips). */
+    fun refreshNow(): NetworkState {
+        val fresh = computeCurrentState()
+        _networkState.value = fresh
+        return fresh
+    }
+
+    /** Returns `true` when an active VPN tunnel wraps the default network (important for WorkManager constraints). */
+    fun isVpnActive(): Boolean {
+        val activeNetwork = connectivityManager.activeNetwork ?: return false
+        val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
 
     private fun computeCurrentState(): NetworkState {
         val activeNetwork = connectivityManager.activeNetwork ?: return NetworkState(
@@ -65,9 +79,35 @@ class NetworkMonitor(context: Context) {
         val isWifiOrEthernet = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
 
+        // When a VPN tunnel is active on Android, the active VPN NetworkCapabilities sometimes omits
+        // TRANSPORT_WIFI or NET_CAPABILITY_NOT_METERED even while connected to home Wi-Fi. Inspect
+        // underlying non-VPN networks so overnight Wi-Fi + VPN scans never falsely abort!
+        val vpnOverUnmeteredWifi = if (hasInternet && !isWifiOrEthernet &&
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        ) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                connectivityManager.allNetworks.any { net ->
+                    if (net == activeNetwork) return@any false
+                    val caps = connectivityManager.getNetworkCapabilities(net) ?: return@any false
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                }
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
         return NetworkState(
             isOnline = hasInternet,
-            isUnmeteredWifi = hasInternet && (isNotMetered || isWifiOrEthernet && !connectivityManager.isActiveNetworkMetered)
+            isUnmeteredWifi = hasInternet && (
+                isNotMetered ||
+                    (isWifiOrEthernet && !connectivityManager.isActiveNetworkMetered) ||
+                    vpnOverUnmeteredWifi
+                )
         )
     }
 }

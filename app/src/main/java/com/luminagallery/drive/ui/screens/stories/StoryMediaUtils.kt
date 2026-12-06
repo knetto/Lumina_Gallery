@@ -98,6 +98,7 @@ import com.luminagallery.drive.data.repository.CollageLayoutMode
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.StoryColorMatrixMath
+import com.luminagallery.drive.data.repository.StoryCurator
 import com.luminagallery.drive.domain.model.CollageAspectRatio
 import com.luminagallery.drive.domain.model.CollageBackdropPreset
 import com.luminagallery.drive.domain.model.CollageCaptionFont
@@ -139,10 +140,11 @@ internal fun StoryPhotoImage(
         val raw = buildList(fallbackItems.size + 1) {
             add(item)
             for (fb in fallbackItems) {
-                if (fb.id != item.id && !fb.isRaw) add(fb)
+                if (fb.id != item.id && StoryCurator.isDisplayableStoryPhoto(fb)) add(fb)
             }
         }.distinctBy { it.id }
-        val loadable = raw.filter { !it.isLocal || !it.localContentUri.isNullOrBlank() }
+        val displayable = raw.filter { StoryCurator.isDisplayableStoryPhoto(it) }
+        val loadable = (displayable.ifEmpty { raw }).filter { !it.isLocal || !it.localContentUri.isNullOrBlank() }
         (loadable.ifEmpty { raw }).take(8)
     }
 

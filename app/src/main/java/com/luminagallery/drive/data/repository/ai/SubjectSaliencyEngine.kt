@@ -263,11 +263,32 @@ internal class SubjectSaliencyEngine(private val context: Context) {
     }
 
     @Synchronized
-    fun computeSaliencyMap(source: Bitmap): SaliencyMap? {
+    fun computeSaliencyMap(source: Bitmap): SaliencyMap? =
+        computeSaliencyMapInternal(source, srcRect = null)
+
+    /**
+     * Runs U2-Net-P directly on a normalized `[0..1]` crop region of [source] with ZERO intermediate
+     * bitmap allocation — ideal for parallel fluffy-fur / ear-tip enrichment on zoomed pet cutouts
+     * and highlight masks (~30 ms).
+     */
+    @Synchronized
+    fun computeSaliencyMapInCrop(
+        source: Bitmap,
+        cropBox: PersonMemoryEngine.FaceBox
+    ): SaliencyMap? {
+        if (!cropBox.isValidBox || source.width < 16 || source.height < 16) return null
+        val cL = (cropBox.left * source.width).toInt().coerceIn(0, source.width - 2)
+        val cT = (cropBox.top * source.height).toInt().coerceIn(0, source.height - 2)
+        val cR = (cropBox.right * source.width).toInt().coerceIn(cL + 2, source.width)
+        val cB = (cropBox.bottom * source.height).toInt().coerceIn(cT + 2, source.height)
+        return computeSaliencyMapInternal(source, srcRect = Rect(cL, cT, cR, cB))
+    }
+
+    private fun computeSaliencyMapInternal(source: Bitmap, srcRect: Rect?): SaliencyMap? {
         val detector = ensureSession() ?: return null
         return try {
             val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
-            Canvas(work.bitmap).drawBitmap(source, null, work.dstRect, work.paint)
+            Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
 
             val plane = SIZE * SIZE

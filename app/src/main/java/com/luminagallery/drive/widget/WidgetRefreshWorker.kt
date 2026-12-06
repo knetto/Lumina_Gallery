@@ -14,6 +14,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.luminagallery.drive.data.repository.sync.SmartScanScheduler
 import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 
@@ -99,6 +100,7 @@ class LuminaWidgetRecoveryReceiver : BroadcastReceiver() {
             val appContext = context.applicationContext
             WidgetRefreshScheduler.syncSchedule(appContext)
             WidgetRefreshScheduler.enqueueImmediateRecovery(appContext)
+            SmartScanScheduler.restoreOvernightScanIfPending(appContext)
         }
     }
 }

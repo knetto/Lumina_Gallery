@@ -1835,7 +1835,11 @@ class LocalMediaRepository(
             return digest.digest().joinToString("") { "%02x".format(it) }
         }
 
-        private val RAW_EXTS = setOf("dng", "cr2", "cr3", "nef", "nrw", "arw", "orf", "rw2", "raf", "pef", "srw", "raw")
+        private val RAW_EXTS = setOf(
+            "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2",
+            "orf", "rw2", "raf", "pef", "srw", "x3f", "raw", "iiq",
+            "fif", "rwl", "3fr", "gpr"
+        )
         private val ISO_6709_REGEX = Regex("""([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)""")
         private val MONTH_YEAR_FMT = DateTimeFormatter.ofPattern("MMM yyyy", Locale.getDefault())
         private val DATE_ONLY_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.getDefault())

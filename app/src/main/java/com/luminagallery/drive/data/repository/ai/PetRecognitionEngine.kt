@@ -203,12 +203,14 @@ object PetRecognitionEngine {
     private const val PARROT_INDEX_START = 87
     private const val PARROT_INDEX_END = 90 // African grey, macaw, sulphur-crested cockatoo, lorikeet
 
-    /** Explicit wildlife / zoo ML Kit cues that veto pet grouping (protects wildlife photographers). */
+    /** Explicit wildlife / zoo / farm-livestock ML Kit cues that veto pet grouping (protects wildlife & farm photos). */
     private val WILDLIFE_VETO_MLKIT_LABELS: Set<String> = setOf(
         "lion", "tiger", "leopard", "cheetah", "jaguar", "cougar", "puma", "panther", "lynx",
         "wildcat", "big cat", "wolf", "fox", "coyote", "hyena", "jackal", "dingo",
         "monkey", "primate", "ape", "gorilla", "chimpanzee", "orangutan", "baboon", "macaque", "lemur",
         "bear", "panda", "elephant", "giraffe", "zebra", "rhino", "rhinoceros", "hippo", "hippopotamus",
+        "cow", "cattle", "bull", "ox", "calf", "dairy cow", "livestock", "bovine", "herd", "pasture",
+        "horse", "pony", "foal", "equine", "sheep", "lamb", "goat", "pig", "swine", "hog", "farm animal",
         "deer", "elk", "moose", "antelope", "gazelle", "bison", "buffalo", "camel", "kangaroo", "koala",
         "squirrel", "chipmunk", "beaver", "porcupine", "raccoon", "otter", "badger", "hedgehog",
         "wildlife", "zoo", "safari", "fauna", "wild animal", "bird of prey", "raptor",
@@ -530,8 +532,17 @@ object PetRecognitionEngine {
             return null
         }
 
-        // Universal wild-species vetoes
+        // Universal wild-species & farm-livestock vetoes (cows, oxen, bison, sheep, horses, zoo wildlife)
+        if (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_HORSE ||
+            semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_SHEEP ||
+            semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_COW ||
+            semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_ELEPHANT ||
+            semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_BEAR ||
+            semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_ZEBRA ||
+            semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_GIRAFFE
+        ) return null
         if (analysis.primateMass >= 0.05f) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.HOOFED) >= 0.05f) return null
         if (analysis.massOf(AnimalTaxonomy.Group.BEAR) >= 0.05f) return null
         if (analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) >= 0.05f) return null
         if (analysis.massOf(AnimalTaxonomy.Group.ZEBRA) >= 0.05f) return null
@@ -547,14 +558,15 @@ object PetRecognitionEngine {
         val semIsBird = semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD && semanticScore >= 0.22f
         if (isLocalizedCrop && repeatedInstance && semanticScore >= 0.65f &&
             analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) < 0.08f &&
-            analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) < 0.08f && birdMass < 0.12f) {
+            analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) < 0.08f &&
+            analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.04f && birdMass < 0.12f) {
             if (semIsCat && dogMass < 0.50f) return PetDetection(PetSpecies.CAT, semanticScore)
             if (semIsDog && catMass < 0.50f) return PetDetection(PetSpecies.DOG, semanticScore)
         }
 
         // High-confidence YOLO11s-seg dark/rear-facing/curled household pet rescue:
         // When YOLO11s-seg is confident (>= 0.62) this localized instance is a COCO cat or dog,
-        // wildlife/toy/human vetoes are completely clean, and EfficientNet or ML Kit corroborates
+        // wildlife/livestock/toy/human vetoes are completely clean, and EfficientNet or ML Kit corroborates
         // domestic cat/dog presence (even weakly on dark silhouettes or rear-facing pets), accept it!
         if (isLocalizedCrop &&
             (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
@@ -562,6 +574,7 @@ object PetRecognitionEngine {
             semanticScore >= 0.62f &&
             analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) < 0.06f &&
             analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) < 0.06f &&
+            analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.04f &&
             birdMass < 0.08f &&
             analysis.humanCueMass < 0.30f &&
             lowerMl.none { (lbl, conf) ->

@@ -8,9 +8,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -27,18 +29,24 @@ import com.luminagallery.drive.data.remote.NetworkMonitor
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.text.NumberFormat
+import java.util.concurrent.TimeUnit
 
 /**
- * Foreground-service WorkManager worker that scans People & Objects across the user's local
- * and Google Drive libraries even when the user switches apps or locks the phone screen.
+ * Foreground-service WorkManager worker that scans People, Pets & Objects across local and
+ * Google Drive libraries reliably overnight while charging on Wi-Fi — even with the screen off!
  *
- * Key guarantees for 30,000+ photo libraries:
- *  - Only scans NEW or modified items (already-indexed IDs in Room are skipped in milliseconds).
- *  - Persists checkpoints every 20 items so pausing, losing Wi-Fi, or rebooting never loses work.
- *  - When started on Wi-Fi, stays constrained to `NetworkType.UNMETERED` so it continues while
- *    locked on Wi-Fi, pauses automatically if Wi-Fi drops, and resumes cleanly when Wi-Fi returns.
- *  - Shows a silent live progress notification with a 1-tap Pause action.
+ * Key overnight-reliability guarantees for 30,000+ photo libraries:
+ *  - Holds BOTH `PARTIAL_WAKE_LOCK` and `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY` /
+ *    `WIFI_MODE_FULL_HIGH_PERF`) while scanning so Android/HyperOS keeps CPU + Wi-Fi alive.
+ *  - Separates OS/JobScheduler preemption (`SYSTEM_INTERRUPTED`) from user Pause (`PAUSED_BY_USER`)
+ *    so OS timeouts NEVER falsely mark the scan "done".
+ *  - Self-chains fresh continuation slices (resetting `runAttemptCount` cleanly) on OS timeouts,
+ *    thermal cooldowns, or transient OOMs — and maintains a charging+Wi-Fi overnight watchdog so
+ *    even after a hard process kill or reboot, scanning resumes from the exact Room checkpoint!
+ *  - Works behind active VPN tunnels on Wi-Fi without stalling on WorkManager's `UNMETERED` bug.
  */
 class SmartLibraryScanWorker(
     appContext: Context,
@@ -51,27 +59,47 @@ class SmartLibraryScanWorker(
     private var lastNotificationUpdateMs: Long = 0L
 
     override suspend fun doWork(): Result {
+        val isWatchdog = inputData.getBoolean(KEY_IS_OVERNIGHT_WATCHDOG, false)
+        val requireWifi = inputData.getBoolean(KEY_REQUIRE_WIFI, false)
+
         if (smartRecognitionManager.isScanPausedByUser) {
-            cancelNotification(applicationContext)
+            SmartScanScheduler.cancelActiveScan(applicationContext)
             return Result.success()
         }
-        val requireWifi = inputData.getBoolean(KEY_REQUIRE_WIFI, false)
-        if (requireWifi && !networkMonitor.networkState.value.isUnmeteredWifi) {
-            return Result.retry()
+        if (isWatchdog && !smartRecognitionManager.isFullLibraryScanPending) {
+            return Result.success()
+        }
+
+        val liveNet = networkMonitor.refreshNow()
+        val isChargingNow = smartRecognitionManager.isDeviceCharging()
+        if (requireWifi && !liveNet.isUnmeteredWifi) {
+            // Re-arm overnight watchdog so as soon as Wi-Fi + charger are present it resumes!
+            if (smartRecognitionManager.isFullLibraryScanPending) {
+                SmartScanScheduler.scheduleOvernightChargingWatchdog(
+                    context = applicationContext,
+                    wifiOnly = true,
+                    initialDelayMinutes = 15L
+                )
+            }
+            return if (isWatchdog) Result.success() else Result.retry()
         }
 
         ensureNotificationChannel()
 
-        // Promote to a dataSync Foreground Service so Android / HyperOS keeps scanning while locked
+        // Promote to a dataSync Foreground Service when allowed so Android / HyperOS keeps scanning
+        // while locked. When invoked from background overnight (screen off), Android 12+ may refuse
+        // FGS start if battery optimization is enabled — catch gracefully and keep scanning inside
+        // the charging JobScheduler window!
         runCatching {
             setForeground(
                 buildForegroundInfo(
                     indexed = 0,
                     total = 0,
-                    statusText = if (requireWifi) {
-                        "Scanning on Wi-Fi in background…"
-                    } else {
-                        "Scanning local photos in background…"
+                    statusText = when {
+                        isChargingNow && liveNet.isUnmeteredWifi ->
+                            "Scanning overnight on Wi-Fi & charger…"
+                        requireWifi -> "Scanning on Wi-Fi in background…"
+                        else -> "Scanning local photos in background…"
                     },
                     indeterminate = true
                 )
@@ -89,7 +117,23 @@ class SmartLibraryScanWorker(
             }
         }.getOrNull()
 
+        val wifiManager = applicationContext.applicationContext
+            .getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wifiLock = runCatching {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiManager?.createWifiLock(mode, "LuminaGallery:SmartLibraryWifiScan")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+
         var lastWakeLockRenewMs = System.currentTimeMillis()
+        var lastOutcome: SmartRecognitionManager.ScanRunOutcome? = null
 
         return try {
             val outcome = smartRecognitionManager.syncSmartIndex(
@@ -113,37 +157,119 @@ class SmartLibraryScanWorker(
                 },
                 userInitiatedResume = false
             )
-
-            val pausedByUser = smartRecognitionManager.isScanPausedByUser
-            if (pausedByUser) {
-                cancelNotification(applicationContext)
-            }
-            resultForFullScan(outcome, runAttemptCount, isPausedByUser = pausedByUser)
+            lastOutcome = outcome
+            handleCompletedSlice(
+                outcome = outcome,
+                requireWifi = requireWifi,
+                isWatchdog = isWatchdog
+            )
         } catch (ce: CancellationException) {
-            if (smartRecognitionManager.isScanPausedByUser) {
-                cancelNotification(applicationContext)
+            withContext(NonCancellable) {
+                val pausedByUser = smartRecognitionManager.isScanPausedByUser
+                if (pausedByUser) {
+                    cancelNotification(applicationContext)
+                } else if (smartRecognitionManager.isFullLibraryScanPending) {
+                    // Android JobScheduler / HyperOS stopped us while the screen was off — arm an
+                    // immediate continuation slice + charging watchdog so overnight scan NEVER stalls!
+                    SmartScanScheduler.scheduleContinuationSlice(
+                        context = applicationContext,
+                        wifiOnly = requireWifi,
+                        initialDelaySeconds = 10L
+                    )
+                    SmartScanScheduler.scheduleOvernightChargingWatchdog(
+                        context = applicationContext,
+                        wifiOnly = requireWifi,
+                        initialDelayMinutes = 12L
+                    )
+                }
             }
             throw ce
         } catch (oom: OutOfMemoryError) {
             runCatching { smartRecognitionManager.onSystemMemoryPressure(critical = true) }
-            val pausedByUser = smartRecognitionManager.isScanPausedByUser
-            if (pausedByUser) cancelNotification(applicationContext)
-            resultForFullScan(
-                SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
-                runAttemptCount,
-                isPausedByUser = pausedByUser
+            handleCompletedSlice(
+                outcome = SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
+                requireWifi = requireWifi,
+                isWatchdog = isWatchdog
             )
         } catch (_: Exception) {
-            val pausedByUser = smartRecognitionManager.isScanPausedByUser
-            if (pausedByUser) cancelNotification(applicationContext)
-            resultForFullScan(
-                SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
-                runAttemptCount,
-                isPausedByUser = pausedByUser
+            handleCompletedSlice(
+                outcome = SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
+                requireWifi = requireWifi,
+                isWatchdog = isWatchdog
             )
         } finally {
             runCatching {
+                if (wifiLock?.isHeld == true) wifiLock.release()
+            }
+            runCatching {
                 if (wakeLock?.isHeld == true) wakeLock.release()
+            }
+            // If completed all or user paused, always clear the ongoing notification cleanly
+            if (lastOutcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL ||
+                smartRecognitionManager.isScanPausedByUser
+            ) {
+                cancelNotification(applicationContext)
+            }
+        }
+    }
+
+    private fun handleCompletedSlice(
+        outcome: SmartRecognitionManager.ScanRunOutcome,
+        requireWifi: Boolean,
+        isWatchdog: Boolean
+    ): Result {
+        val pausedByUser = smartRecognitionManager.isScanPausedByUser
+        val pendingFullScan = smartRecognitionManager.isFullLibraryScanPending
+        val isCharging = smartRecognitionManager.isDeviceCharging()
+        val isOnWifi = networkMonitor.refreshNow().isUnmeteredWifi
+
+        val plan = planOvernightContinuation(
+            outcome = outcome,
+            isPausedByUser = pausedByUser,
+            isFullScanPending = pendingFullScan,
+            isCharging = isCharging,
+            isOnWifi = isOnWifi,
+            requireWifi = requireWifi
+        )
+
+        when (plan.action) {
+            OvernightContinuationAction.CLEAR_AND_STOP -> {
+                smartRecognitionManager.setFullLibraryScanPending(pending = false)
+                SmartScanScheduler.cancelOvernightWatchdog(applicationContext)
+                cancelNotification(applicationContext)
+                return Result.success()
+            }
+            OvernightContinuationAction.CONTINUE_FRESH_SLICE -> {
+                // Schedule a brand-new continuation slice (resets runAttemptCount to 0 so overnight
+                // scans NEVER give up after 4 thermal/OS slices!) + keep charging watchdog armed.
+                if (isWatchdog && outcome == SmartRecognitionManager.ScanRunOutcome.ALREADY_BUSY) {
+                    // Main worker is already actively running — just keep the watchdog armed!
+                    SmartScanScheduler.scheduleOvernightChargingWatchdog(
+                        context = applicationContext,
+                        wifiOnly = requireWifi,
+                        initialDelayMinutes = 15L
+                    )
+                    return Result.success()
+                }
+                SmartScanScheduler.scheduleContinuationSlice(
+                    context = applicationContext,
+                    wifiOnly = requireWifi,
+                    initialDelaySeconds = plan.delaySeconds
+                )
+                SmartScanScheduler.scheduleOvernightChargingWatchdog(
+                    context = applicationContext,
+                    wifiOnly = requireWifi,
+                    initialDelayMinutes = 15L
+                )
+                return Result.success()
+            }
+            OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI -> {
+                SmartScanScheduler.scheduleOvernightChargingWatchdog(
+                    context = applicationContext,
+                    wifiOnly = requireWifi,
+                    initialDelayMinutes = 15L
+                )
+                return if (isWatchdog) Result.success() else resultForFullScan(outcome, runAttemptCount, isPausedByUser = false)
             }
         }
     }
@@ -154,8 +280,15 @@ class SmartLibraryScanWorker(
     ) {
         val total = progress.totalEligiblePhotos.coerceAtLeast(progress.totalInRun)
         val indexed = progress.totalIndexedPhotos.coerceIn(0, total.coerceAtLeast(1))
+        val charging = smartRecognitionManager.isDeviceCharging()
+        val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
         val text = if (total > 0) {
-            val suffix = if (requireWifi) " · Wi-Fi" else ""
+            val suffix = when {
+                charging && onWifi -> " · Charging & Wi-Fi"
+                requireWifi || onWifi -> " · Wi-Fi"
+                charging -> " · Charging"
+                else -> ""
+            }
             "${numberFormat.format(indexed)} / ${numberFormat.format(total)} scanned$suffix"
         } else {
             progress.statusText ?: "Scanning photos & videos…"
@@ -261,7 +394,62 @@ class SmartLibraryScanWorker(
         manager.createNotificationChannel(channel)
     }
 
+    internal enum class OvernightContinuationAction {
+        CLEAR_AND_STOP,
+        CONTINUE_FRESH_SLICE,
+        WAIT_FOR_CHARGING_OR_WIFI
+    }
+
+    internal data class OvernightContinuationPlan(
+        val action: OvernightContinuationAction,
+        val delaySeconds: Long = 0L
+    )
+
     companion object {
+        /**
+         * Pure-Kotlin overnight continuation policy (100% JVM unit-testable):
+         *  - Never stops early on OS/JobScheduler preemption (`SYSTEM_INTERRUPTED`) or thermal cooldown
+         *    (`PARTIAL_BATCH`) while a full library scan is pending — chains a fresh continuation slice
+         *    with a sensible cooldown delay AND keeps the charging+Wi-Fi watchdog armed all night!
+         *  - Stops cleanly ONLY when `COMPLETED_ALL` or the user explicitly paused (`PAUSED_BY_USER`).
+         */
+        internal fun planOvernightContinuation(
+            outcome: SmartRecognitionManager.ScanRunOutcome,
+            isPausedByUser: Boolean,
+            isFullScanPending: Boolean,
+            isCharging: Boolean,
+            isOnWifi: Boolean,
+            requireWifi: Boolean
+        ): OvernightContinuationPlan {
+            if (isPausedByUser || outcome == SmartRecognitionManager.ScanRunOutcome.PAUSED_BY_USER ||
+                outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL
+            ) {
+                return OvernightContinuationPlan(OvernightContinuationAction.CLEAR_AND_STOP, 0L)
+            }
+            if (!isFullScanPending) {
+                return OvernightContinuationPlan(OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI, 0L)
+            }
+            return when (outcome) {
+                SmartRecognitionManager.ScanRunOutcome.SYSTEM_INTERRUPTED ->
+                    if (!requireWifi || isOnWifi || isCharging) {
+                        OvernightContinuationPlan(OvernightContinuationAction.CONTINUE_FRESH_SLICE, delaySeconds = 5L)
+                    } else {
+                        OvernightContinuationPlan(OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI, delaySeconds = 0L)
+                    }
+                SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH ->
+                    // Thermal severe cooldown or recoverable OOM: cool down briefly, then continue fresh!
+                    OvernightContinuationPlan(
+                        action = OvernightContinuationAction.CONTINUE_FRESH_SLICE,
+                        delaySeconds = if (isCharging) 90L else 120L
+                    )
+                SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI ->
+                    OvernightContinuationPlan(OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI, delaySeconds = 0L)
+                SmartRecognitionManager.ScanRunOutcome.MODEL_DOWNLOADING,
+                SmartRecognitionManager.ScanRunOutcome.ALREADY_BUSY ->
+                    OvernightContinuationPlan(OvernightContinuationAction.CONTINUE_FRESH_SLICE, delaySeconds = 45L)
+            }
+        }
+
         internal fun resultForFullScan(
             outcome: SmartRecognitionManager.ScanRunOutcome,
             attempt: Int,
@@ -273,6 +461,7 @@ class SmartLibraryScanWorker(
                 SmartRecognitionManager.ScanRunOutcome.PAUSED_BY_USER -> Result.success()
                 SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH ->
                     if (attempt < 4) Result.retry() else Result.failure()
+                SmartRecognitionManager.ScanRunOutcome.SYSTEM_INTERRUPTED,
                 SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI,
                 SmartRecognitionManager.ScanRunOutcome.MODEL_DOWNLOADING,
                 SmartRecognitionManager.ScanRunOutcome.ALREADY_BUSY -> Result.retry()
@@ -288,7 +477,9 @@ class SmartLibraryScanWorker(
         }
 
         const val UNIQUE_WORK_NAME = "lumina_smart_ai_library_scan"
+        const val OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME = "lumina_smart_ai_overnight_charging_watchdog"
         const val KEY_REQUIRE_WIFI = "require_wifi"
+        const val KEY_IS_OVERNIGHT_WATCHDOG = "is_overnight_watchdog"
         private const val CHANNEL_ID = "lumina_ai_library_scan"
         private const val NOTIFICATION_ID = 4108
         private const val PAUSE_ACTION_REQUEST_CODE = 4109
@@ -324,37 +515,185 @@ class SmartScanActionReceiver : BroadcastReceiver() {
 object SmartScanScheduler {
 
     /**
-     * Enqueues a background/locked-screen full library scan via WorkManager Foreground Service.
-     *  - When [wifiOnly] is true (user clicked Scan while connected to Wi-Fi), keeps running in
-     *    the background & while locked on Wi-Fi, pauses if Wi-Fi drops, and automatically resumes
-     *    from the exact next unscanned photo when Wi-Fi reconnects.
-     *  - Already-scanned photos are permanently persisted in Room and skipped in milliseconds.
+     * Enqueues a background/locked-screen full library scan via WorkManager Foreground Service
+     * AND arms the charging + Wi-Fi overnight watchdog so plugging the phone in for the night
+     * keeps scanning continuously with the screen off until 100% of the library is complete!
+     *  - Does NOT require `batteryNotLow` so plugging in a low-battery phone for the night starts
+     *    scanning right away.
+     *  - Uses `NetworkType.CONNECTED` when an active VPN tunnel is detected (while the worker
+     *    verifies real underlying unmetered Wi-Fi via [NetworkMonitor]), avoiding Android's
+     *    WorkManager + VPN `UNMETERED` stall bug.
      */
     fun startBackgroundLibraryScan(context: Context, wifiOnly: Boolean) {
-        val constraintsBuilder = Constraints.Builder()
-            .setRequiresBatteryNotLow(true)
-        if (wifiOnly) {
-            constraintsBuilder.setRequiredNetworkType(NetworkType.UNMETERED)
+        val appContext = context.applicationContext
+        SmartRecognitionManager.persistFullLibraryScanPending(
+            context = appContext,
+            pending = true,
+            wifiOnly = wifiOnly
+        )
+        (appContext as? LuminaApplication)?.let { app ->
+            runCatching { app.container.smartRecognitionManager.setFullLibraryScanPending(true, wifiOnly) }
         }
+
+        val networkType = resolveWorkNetworkType(appContext, wifiOnly)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(networkType)
+            .build()
         val input = Data.Builder()
             .putBoolean(SmartLibraryScanWorker.KEY_REQUIRE_WIFI, wifiOnly)
+            .putBoolean(SmartLibraryScanWorker.KEY_IS_OVERNIGHT_WATCHDOG, false)
             .build()
         val request = OneTimeWorkRequestBuilder<SmartLibraryScanWorker>()
-            .setConstraints(constraintsBuilder.build())
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 30L, TimeUnit.SECONDS)
             .setInputData(input)
             .build()
 
-        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+        WorkManager.getInstance(appContext).enqueueUniqueWork(
             SmartLibraryScanWorker.UNIQUE_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            request
+        )
+        scheduleOvernightChargingWatchdog(
+            context = appContext,
+            wifiOnly = wifiOnly,
+            initialDelayMinutes = 12L
+        )
+    }
+
+    /**
+     * Chains a fresh continuation slice (with `runAttemptCount = 0`) after an OS/JobScheduler
+     * stop or thermal cooldown so overnight scans continue seamlessly for hours without hitting
+     * retry limits.
+     */
+    internal fun scheduleContinuationSlice(
+        context: Context,
+        wifiOnly: Boolean,
+        initialDelaySeconds: Long
+    ) {
+        val appContext = context.applicationContext
+        if (SmartRecognitionManager.isUserScanPaused(appContext) ||
+            !SmartRecognitionManager.isFullLibraryScanPending(appContext)
+        ) {
+            return
+        }
+        val networkType = resolveWorkNetworkType(appContext, wifiOnly)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(networkType)
+            .build()
+        val input = Data.Builder()
+            .putBoolean(SmartLibraryScanWorker.KEY_REQUIRE_WIFI, wifiOnly)
+            .putBoolean(SmartLibraryScanWorker.KEY_IS_OVERNIGHT_WATCHDOG, false)
+            .build()
+        val request = OneTimeWorkRequestBuilder<SmartLibraryScanWorker>()
+            .setConstraints(constraints)
+            .setInitialDelay(initialDelaySeconds.coerceAtLeast(0L), TimeUnit.SECONDS)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 30L, TimeUnit.SECONDS)
+            .setInputData(input)
+            .build()
+
+        WorkManager.getInstance(appContext).enqueueUniqueWork(
+            SmartLibraryScanWorker.UNIQUE_WORK_NAME,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            request
+        )
+    }
+
+    /**
+     * Charging + Wi-Fi overnight safety-net worker: wakes up on Android's native charging/idle
+     * JobScheduler window even if HyperOS or Doze killed the app process while the screen was off!
+     */
+    internal fun scheduleOvernightChargingWatchdog(
+        context: Context,
+        wifiOnly: Boolean,
+        initialDelayMinutes: Long = 15L
+    ) {
+        val appContext = context.applicationContext
+        if (SmartRecognitionManager.isUserScanPaused(appContext) ||
+            !SmartRecognitionManager.isFullLibraryScanPending(appContext)
+        ) {
+            return
+        }
+        val constraints = Constraints.Builder()
+            .setRequiresCharging(true)
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val input = Data.Builder()
+            .putBoolean(SmartLibraryScanWorker.KEY_REQUIRE_WIFI, wifiOnly)
+            .putBoolean(SmartLibraryScanWorker.KEY_IS_OVERNIGHT_WATCHDOG, true)
+            .build()
+        val request = OneTimeWorkRequestBuilder<SmartLibraryScanWorker>()
+            .setConstraints(constraints)
+            .setInitialDelay(initialDelayMinutes.coerceAtLeast(1L), TimeUnit.MINUTES)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 5L, TimeUnit.MINUTES)
+            .setInputData(input)
+            .build()
+
+        WorkManager.getInstance(appContext).enqueueUniqueWork(
+            SmartLibraryScanWorker.OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME,
             ExistingWorkPolicy.REPLACE,
             request
         )
     }
 
+    /**
+     * Self-healing hook invoked on cold start, reboot (`BOOT_COMPLETED`), app update
+     * (`MY_PACKAGE_REPLACED`), and periodic `MediaIndexWorker` windows: if the user previously
+     * started a full library scan that hasn't finished yet and hasn't been paused, automatically
+     * re-arms the charging + Wi-Fi overnight scan!
+     */
+    fun restoreOvernightScanIfPending(context: Context) {
+        val appContext = context.applicationContext
+        if (!SmartRecognitionManager.isFullLibraryScanPending(appContext) ||
+            SmartRecognitionManager.isUserScanPaused(appContext)
+        ) {
+            return
+        }
+        val wifiOnly = SmartRecognitionManager.isFullLibraryScanWifiOnly(appContext)
+        scheduleOvernightChargingWatchdog(
+            context = appContext,
+            wifiOnly = wifiOnly,
+            initialDelayMinutes = 1L
+        )
+        val app = appContext as? LuminaApplication
+        if (app != null) {
+            val isCharging = runCatching { app.container.smartRecognitionManager.isDeviceCharging() }.getOrDefault(false)
+            val isOnWifi = runCatching { app.container.networkMonitor.isOnUnmeteredWifi() }.getOrDefault(false)
+            if (isCharging && (!wifiOnly || isOnWifi)) {
+                scheduleContinuationSlice(
+                    context = appContext,
+                    wifiOnly = wifiOnly,
+                    initialDelaySeconds = 5L
+                )
+            }
+        }
+    }
+
+    internal fun cancelOvernightWatchdog(context: Context) {
+        WorkManager.getInstance(context.applicationContext)
+            .cancelUniqueWork(SmartLibraryScanWorker.OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME)
+    }
+
     fun cancelActiveScan(context: Context) {
         val appContext = context.applicationContext
-        WorkManager.getInstance(appContext)
-            .cancelUniqueWork(SmartLibraryScanWorker.UNIQUE_WORK_NAME)
+        SmartRecognitionManager.persistFullLibraryScanPending(appContext, pending = false)
+        (appContext as? LuminaApplication)?.let { app ->
+            runCatching { app.container.smartRecognitionManager.setFullLibraryScanPending(false) }
+        }
+        val wm = WorkManager.getInstance(appContext)
+        wm.cancelUniqueWork(SmartLibraryScanWorker.UNIQUE_WORK_NAME)
+        wm.cancelUniqueWork(SmartLibraryScanWorker.OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME)
         SmartLibraryScanWorker.cancelNotification(appContext)
+    }
+
+    private fun resolveWorkNetworkType(context: Context, wifiOnly: Boolean): NetworkType {
+        if (!wifiOnly) return NetworkType.NOT_REQUIRED
+        val vpnActive = (context.applicationContext as? LuminaApplication)?.let { app ->
+            runCatching { app.container.networkMonitor.isVpnActive() }.getOrDefault(false)
+        } ?: false
+        // When a VPN tunnel is active, Android's WorkManager NetworkType.UNMETERED often misreports
+        // Wi-Fi as metered and stalls jobs overnight; use CONNECTED here and let NetworkMonitor
+        // enforce true underlying unmetered Wi-Fi inside the worker!
+        return if (vpnActive) NetworkType.CONNECTED else NetworkType.UNMETERED
     }
 }

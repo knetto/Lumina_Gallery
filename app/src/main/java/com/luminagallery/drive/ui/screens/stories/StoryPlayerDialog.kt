@@ -91,6 +91,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import com.luminagallery.drive.data.repository.StoryCurator
 import com.luminagallery.drive.domain.model.GalleryStory
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.StoryLook
@@ -293,7 +294,9 @@ fun StorySlideshowDialog(
     onStyleItem: ((MediaItem, StoryLook) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    val slides = remember(story.id, story.items) { story.items }
+    val slides = remember(story.id, story.items) {
+        story.items.filter { StoryCurator.isDisplayableStoryPhoto(it) }.ifEmpty { story.items }
+    }
     if (slides.isEmpty()) {
         LaunchedEffect(story.id) { onDismiss() }
         return
@@ -715,6 +718,9 @@ fun StorySlideshowDialog(
                             isUnmeteredWifi = isUnmeteredWifi,
                             colorFilter = liveColorFilter,
                             requestedMaxPx = 1080,
+                            fallbackItems = remember(slides, activeSlide.id) {
+                                slides.filterNot { it.id == activeSlide.id }.take(4)
+                            },
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {

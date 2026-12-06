@@ -7474,5 +7474,281 @@ class SmartRecognitionTest {
         // Verify smooth anti-aliased transition pixels exist along the outer sticker perimeter (not hard 0/255 aliasing!)
         val aaPixels = smoothBorder.count { it in 10..245 }
         assertTrue("Die-cut sticker outline must have smooth anti-aliased perimeter pixels (found $aaPixels)", aaPixels >= 20)
+
+        // 6. Hollow-eye regression lock + Fast Guided Filter subsampled high-res path (> 384px):
+        // A dark black eye/pupil inside a face against a dark black background (even with a neural dip to 0.30
+        // right on the eye!) MUST stay 100% solid opaque (NEVER hollowed out!) while outer background stays 0!
+        val fw = 420
+        val fh = 420
+        val faceRgb = IntArray(fw * fh) { (0xFF shl 24) or (12 shl 16) or (12 shl 8) or 14 } // dark background
+        val faceMask = FloatArray(fw * fh) { 0f }
+        for (y in 80..340) {
+            for (x in 100..320) {
+                val idx = y * fw + x
+                val inDarkEye = x in 160..195 && y in 165..195 // large dark eye matching background RGB!
+                faceRgb[idx] = if (inDarkEye) {
+                    (0xFF shl 24) or (12 shl 16) or (12 shl 8) or 14 // exact same black as background!
+                } else {
+                    (0xFF shl 24) or (225 shl 16) or (185 shl 8) or 160 // skin tone
+                }
+                // Simulate neural matte dipping to 0.30 inside the dark eye AND spilling 4px outside right edge
+                faceMask[idx] = if (inDarkEye) 0.30f else 1f
+            }
+        }
+        // Intentional 4px coarse over-spill outside right face edge
+        for (y in 80..340) {
+            for (x in 321..324) faceMask[y * fw + x] = 1f
+        }
+        val eyeSafeMatte = com.luminagallery.drive.data.repository.ai.AiCreativeMath.refineCutoutAlphaGuided(
+            alpha = faceMask,
+            rgbPixels = faceRgb,
+            width = fw,
+            height = fh,
+            upscaleFactor = 3f
+        )
+        assertTrue(
+            "Dark eye inside face MUST stay 100% solid opaque (never hollow! got ${eyeSafeMatte[180 * fw + 178]})",
+            eyeSafeMatte[180 * fw + 178] >= 0.99f
+        )
+        assertTrue(
+            "Over-spilled background outside face edge must still snap cleanly to transparent (< 0.20, got ${eyeSafeMatte[200 * fw + 324]})",
+            eyeSafeMatte[200 * fw + 324] < 0.20f
+        )
+        assertEquals("Exterior dark background must stay 0", 0f, eyeSafeMatte[20 * fw + 20], 1e-4f)
+    }
+
+    @Test
+    fun cowAndLivestockHardVeto_rejectsHoofedAndPastureHerdCowsWhileKeepingDogs() {
+        // 1. Even modest ImageNet HOOFED mass (ox/cow idx 345) must veto YOLO dog misclassification & repeated rescue!
+        val cowProbs = FloatArray(1000)
+        cowProbs[207] = 0.55f // golden retriever / dog breed confusion
+        cowProbs[345] = 0.08f // ImageNet ox / cow (Group.HOOFED)
+        val cowAnalysis = AnimalTaxonomy.analyze(cowProbs)
+        assertNull(
+            "Cow with HOOFED mass must NEVER pass detectDomesticPet even with high YOLO dog score",
+            PetRecognitionEngine.detectDomesticPet(
+                probs = cowProbs,
+                analysis = cowAnalysis,
+                isLocalizedCrop = true,
+                semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_DOG,
+                semanticScore = 0.88f,
+                repeatedInstance = true
+            )
+        )
+
+        // 2. Direct COCO_CLASS_COW / HORSE / SHEEP must be rejected immediately
+        val cleanDogProbs = FloatArray(1000).apply { this[207] = 0.85f }
+        val cleanDogAnalysis = AnimalTaxonomy.analyze(cleanDogProbs)
+        assertNull(
+            "COCO_CLASS_COW must always be vetoed",
+            PetRecognitionEngine.detectDomesticPet(
+                probs = cleanDogProbs,
+                analysis = cleanDogAnalysis,
+                isLocalizedCrop = true,
+                semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_COW,
+                semanticScore = 0.80f
+            )
+        )
+        assertNull(
+            "ML Kit 'Cow' / 'Pasture' label must veto domestic pet",
+            PetRecognitionEngine.detectDomesticPet(
+                probs = cleanDogProbs,
+                analysis = cleanDogAnalysis,
+                mlKitLabels = listOf("Cow" to 0.62f, "Pasture" to 0.74f),
+                isLocalizedCrop = true
+            )
+        )
+        // Genuine domestic dog with zero livestock cues still passes cleanly
+        val validDog = PetRecognitionEngine.detectDomesticPet(
+            probs = cleanDogProbs,
+            analysis = cleanDogAnalysis,
+            mlKitLabels = listOf("Dog" to 0.85f),
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_DOG,
+            semanticScore = 0.82f
+        )
+        assertEquals(PetRecognitionEngine.PetSpecies.DOG, validDog?.species)
+
+        // 3. World-knowledge herd/pasture co-occurrence guard: tiny distant cow in a pasture with neighboring
+        //    YOLO-detected cows (hasLivestockOrZooInScene = true) is vetoed even if crop-level dog slightly leads;
+        //    meanwhile a clear close-up household dog in a normal scene is NOT vetoed!
+        assertTrue(
+            "Small distant cow in a herd of YOLO cows must be vetoed by SigLIP 2 herd guard",
+            SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.115f,
+                claimedSpeciesScore = 0.115f,
+                bestNonPetScore = 0.095f,
+                isSigLip2 = true,
+                hasLivestockOrZooInScene = true,
+                petAreaFraction = 0.032f
+            )
+        )
+        assertFalse(
+            "Clear domestic dog with no livestock in scene must NOT be vetoed",
+            SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
+                bestPetScore = 0.155f,
+                claimedSpeciesScore = 0.155f,
+                bestNonPetScore = 0.075f,
+                isSigLip2 = true,
+                hasLivestockOrZooInScene = false,
+                petAreaFraction = 0.24f
+            )
+        )
+    }
+
+    @Test
+    fun fuseHeadSelfieAndSam_killsDarkRoomGhostSpireAndRecoversTiltedHatWithoutTorsoLeak() {
+        val w = 64
+        val h = 64
+        val total = w * h
+        val faceBox = PersonMemoryEngine.FaceBox(0.32f, 0.38f, 0.68f, 0.72f)
+        val selfieHead = FloatArray(total)
+        val faceProb = FloatArray(total)
+        val torsoProb = FloatArray(total)
+        val samAlpha = FloatArray(total)
+
+        for (y in 0 until h) {
+            val ny = (y + 0.5f) / h
+            for (x in 0 until w) {
+                val nx = (x + 0.5f) / w
+                val idx = y * w + x
+                val inFace = nx in 0.34f..0.66f && ny in 0.40f..0.70f
+                val inGhostCeilingSpire = nx in 0.38f..0.62f && ny in 0.06f..0.34f
+                val inTiltedHat = nx in 0.18f..0.36f && ny in 0.24f..0.42f
+                val inLowerTorso = nx in 0.25f..0.75f && ny in 0.82f..0.96f
+
+                if (inFace) {
+                    selfieHead[idx] = 0.98f
+                    faceProb[idx] = 0.96f
+                    samAlpha[idx] = 0.96f
+                } else if (inGhostCeilingSpire) {
+                    // Dark-room bug: SelfieSeg hallucinates dark ceiling as hair, EdgeSAM knows it's background!
+                    selfieHead[idx] = 0.85f
+                    samAlpha[idx] = 0.02f
+                } else if (inTiltedHat) {
+                    // Tilted head / hat clipped by SelfieSeg but confidently segmented by EdgeSAM!
+                    selfieHead[idx] = 0.05f
+                    samAlpha[idx] = 0.94f
+                } else if (inLowerTorso) {
+                    // Sweater below chin: EdgeSAM leaks downward, SelfieSeg knows it's clothes/torso!
+                    torsoProb[idx] = 0.92f
+                    samAlpha[idx] = 0.90f
+                }
+            }
+        }
+
+        val fused = com.luminagallery.drive.data.repository.ai.SubjectMaskMath.fuseHeadSelfieAndSam(
+            selfieHead = selfieHead,
+            faceProb = faceProb,
+            torsoProb = torsoProb,
+            samAlpha = samAlpha,
+            width = w,
+            height = h,
+            targetFaceInCrop = faceBox
+        )
+
+        val faceIdx = (0.55f * h).toInt() * w + (0.50f * w).toInt()
+        val ghostSpireIdx = (0.15f * h).toInt() * w + (0.50f * w).toInt()
+        val tiltedHatIdx = (0.34f * h).toInt() * w + (0.28f * w).toInt()
+        val torsoIdx = (0.90f * h).toInt() * w + (0.50f * w).toInt()
+
+        assertTrue("Face core must remain rock-solid opaque (got ${fused[faceIdx]})", fused[faceIdx] >= 0.95f)
+        assertTrue("Dark-room ceiling ghost spire must be crushed (< 0.10, got ${fused[ghostSpireIdx]})", fused[ghostSpireIdx] < 0.10f)
+        assertTrue("Tilted head/hat connected to face must be recovered (>= 0.65, got ${fused[tiltedHatIdx]})", fused[tiltedHatIdx] >= 0.65f)
+        assertTrue("Lower torso/sweater below chin must stay excluded (< 0.15, got ${fused[torsoIdx]})", fused[torsoIdx] < 0.15f)
+    }
+
+    @Test
+    fun subjectLiftOverlayGeometry_computeAlignedImageRect_preventsPortraitSquash() {
+        // Stale landscape metadata rect (1.50 aspect) while Drive portrait photo (0.667 aspect) is loading
+        val staleLandscapeRect = androidx.compose.ui.geometry.Rect(0f, 840f, 1080f, 1560f)
+        val aligned = com.luminagallery.drive.ui.screens.viewer.SubjectLiftOverlayGeometry.computeAlignedImageRect(
+            imageRect = staleLandscapeRect,
+            sourceAspectRatio = 2f / 3f,
+            viewportWidthPx = 1080f,
+            viewportHeightPx = 2400f
+        )
+        assertEquals(0f, aligned.left, 0.5f)
+        assertEquals(1080f, aligned.right, 0.5f)
+        assertEquals(390f, aligned.top, 0.5f)
+        assertEquals(2010f, aligned.bottom, 0.5f)
+        assertEquals(1620f, aligned.height, 0.5f)
+    }
+
+    @Test
+    fun overnightChargingWifiScan_continuesAcrossOsInterruptionsAndThermalCooldowns() {
+        // 1. OS/JobScheduler interruption (screen off timeout!) MUST retry, NEVER falsely succeed like user pause!
+        assertEquals(
+            androidx.work.ListenableWorker.Result.retry(),
+            SmartLibraryScanWorker.resultForFullScan(
+                outcome = SmartRecognitionManager.ScanRunOutcome.SYSTEM_INTERRUPTED,
+                attempt = 10,
+                isPausedByUser = false
+            )
+        )
+        val osStopPlan = SmartLibraryScanWorker.planOvernightContinuation(
+            outcome = SmartRecognitionManager.ScanRunOutcome.SYSTEM_INTERRUPTED,
+            isPausedByUser = false,
+            isFullScanPending = true,
+            isCharging = true,
+            isOnWifi = true,
+            requireWifi = true
+        )
+        assertEquals(
+            SmartLibraryScanWorker.OvernightContinuationAction.CONTINUE_FRESH_SLICE,
+            osStopPlan.action
+        )
+        assertTrue("OS slice continuation should resume quickly (<= 15s)", osStopPlan.delaySeconds in 1L..15L)
+
+        // 2. Thermal cooldown / OOM partial batch while charging overnight MUST schedule fresh cooldown slice
+        //    instead of giving up permanently after 4 attempts!
+        val thermalPlan = SmartLibraryScanWorker.planOvernightContinuation(
+            outcome = SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
+            isPausedByUser = false,
+            isFullScanPending = true,
+            isCharging = true,
+            isOnWifi = true,
+            requireWifi = true
+        )
+        assertEquals(
+            SmartLibraryScanWorker.OvernightContinuationAction.CONTINUE_FRESH_SLICE,
+            thermalPlan.action
+        )
+        assertTrue("Thermal cooldown should wait >= 60s before resuming fresh", thermalPlan.delaySeconds >= 60L)
+
+        // 3. Explicit user Pause OR Completed All MUST clear and stop immediately (never re-queue!)
+        val userPausePlan = SmartLibraryScanWorker.planOvernightContinuation(
+            outcome = SmartRecognitionManager.ScanRunOutcome.SYSTEM_INTERRUPTED,
+            isPausedByUser = true,
+            isFullScanPending = true,
+            isCharging = true,
+            isOnWifi = true,
+            requireWifi = true
+        )
+        assertEquals(SmartLibraryScanWorker.OvernightContinuationAction.CLEAR_AND_STOP, userPausePlan.action)
+
+        val donePlan = SmartLibraryScanWorker.planOvernightContinuation(
+            outcome = SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL,
+            isPausedByUser = false,
+            isFullScanPending = true,
+            isCharging = true,
+            isOnWifi = true,
+            requireWifi = true
+        )
+        assertEquals(SmartLibraryScanWorker.OvernightContinuationAction.CLEAR_AND_STOP, donePlan.action)
+
+        // 4. Wi-Fi drop while charging waits cleanly for Wi-Fi watchdog without failing
+        val wifiWaitPlan = SmartLibraryScanWorker.planOvernightContinuation(
+            outcome = SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI,
+            isPausedByUser = false,
+            isFullScanPending = true,
+            isCharging = true,
+            isOnWifi = false,
+            requireWifi = true
+        )
+        assertEquals(
+            SmartLibraryScanWorker.OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI,
+            wifiWaitPlan.action
+        )
     }
 }

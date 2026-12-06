@@ -810,12 +810,12 @@ class SearchViewModel(
     fun scanEntireLibrary() {
         val wasPaused = smartRecognitionManager.isScanPausedByUser
         smartRecognitionManager.resumeLibraryScan()
-        val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
+        val onWifi = networkMonitor.isOnUnmeteredWifi()
         SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
         snackbarFlow.value = when {
-            wasPaused && onWifi -> "Resumed library scan on Wi-Fi · safe to lock screen"
+            wasPaused && onWifi -> "Resumed library scan on Wi-Fi · continues overnight while charging"
             wasPaused -> "Resumed local library scan · connect to Wi-Fi for Drive"
-            onWifi -> "Scanning in background on Wi-Fi · safe to lock screen"
+            onWifi -> "Scanning library on Wi-Fi · keeps going overnight while charging"
             else -> "Scanning local photos in background · connect to Wi-Fi for Drive"
         }
     }

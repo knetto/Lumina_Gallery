@@ -515,4 +515,54 @@ class StoriesCurationAndStudioTest {
             assertNotEquals("Shuffle must always produce a new visible order", four, shuffled)
         }
     }
+
+    @Test
+    fun curateFeed_excludesFujifilmRawHifFifTiffAndUnthumbnailedHugeDriveFiles() {
+        val dec6 = LocalDate.of(2026, 12, 6)
+
+        fun itemWith(
+            id: String,
+            name: String,
+            mimeType: String = "image/jpeg",
+            isLocal: Boolean = true,
+            thumb: String? = null,
+            sizeBytes: Long = 4_000_000L
+        ) = makePhoto(id, dec6).copy(
+            name = name,
+            mimeType = mimeType,
+            mediaType = MediaType.PHOTO,
+            sizeBytes = sizeBytes,
+            thumbnailLink = thumb,
+            isLocal = isLocal,
+            localContentUri = if (isLocal) "content://media/external/images/media/$id" else null
+        )
+
+        val fujiFif = itemWith("f1", "DSCF8061.FIF", mimeType = "application/octet-stream")
+        val fujiHif = itemWith("f2", "DSCF8062.HIF", mimeType = "image/heif")
+        val fujiRaf = itemWith("f3", "DSCF8063.RAF", mimeType = "image/x-fuji-raf")
+        val tiffFile = itemWith("f4", "scan_01.tiff", mimeType = "image/tiff")
+        val driveHugeNoThumb = itemWith(
+            "d1", "DSCF8064.JPG", isLocal = false, thumb = null, sizeBytes = 42_000_000L
+        )
+        val normalJpg = itemWith("ok1", "DSCF8065.JPG", mimeType = "image/jpeg")
+        val normalHeic = itemWith("ok2", "IMG_1001.HEIC", mimeType = "image/heic")
+
+        assertFalse(".FIF must be excluded from Stories", StoryCurator.isDisplayableStoryPhoto(fujiFif))
+        assertFalse(".HIF must be excluded from Stories", StoryCurator.isDisplayableStoryPhoto(fujiHif))
+        assertFalse(".RAF must be excluded from Stories even if MediaType was PHOTO", StoryCurator.isDisplayableStoryPhoto(fujiRaf))
+        assertFalse(".TIFF must be excluded from Stories", StoryCurator.isDisplayableStoryPhoto(tiffFile))
+        assertFalse("Huge Drive file with no thumbnailLink must be excluded from Stories", StoryCurator.isDisplayableStoryPhoto(driveHugeNoThumb))
+        assertTrue("Standard JPG must remain allowed in Stories", StoryCurator.isDisplayableStoryPhoto(normalJpg))
+        assertTrue("Standard HEIC must remain allowed in Stories", StoryCurator.isDisplayableStoryPhoto(normalHeic))
+
+        // A day containing ONLY .FIF/.HIF/.RAF files must produce ZERO black stories!
+        val rawOnlyFeed = StoryCurator.curateFeed(
+            allMedia = listOf(fujiFif, fujiHif, fujiRaf, tiffFile, driveHugeNoThumb),
+            locations = emptyList(),
+            favoriteStoryIds = emptySet(),
+            today = dec6,
+            zone = utc
+        )
+        assertTrue("Dec 6 with only undecodable FIF/HIF/RAF files must not generate a black story", rawOnlyFeed.stories.isEmpty())
+    }
 }

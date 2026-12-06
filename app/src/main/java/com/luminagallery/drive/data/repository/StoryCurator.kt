@@ -53,6 +53,18 @@ object StoryCurator {
     )
     private val LOW_SIGNAL_HINTS = listOf("screenshot", "download", "sticker", "meme", "cache", "temp")
 
+    /**
+     * File extensions that cannot be reliably decoded into standard Story cards/slides (camera RAWs
+     * including Fujifilm `.raf`, proprietary `.fif`, Fujifilm 10-bit `.hif`, high-bit-depth TIFF,
+     * vector/layered graphics). Standard `.jpg`/`.jpeg`/`.png`/`.webp`/`.heic` photos remain allowed.
+     */
+    private val UNSUPPORTED_STORY_EXTS: Set<String> = setOf(
+        "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2",
+        "orf", "rw2", "raf", "pef", "srw", "x3f", "raw", "iiq",
+        "rwl", "3fr", "erf", "mef", "mrw", "mos", "kdc", "dcr", "gpr",
+        "fif", "hif", "tif", "tiff", "psd", "bmp", "svg", "ico", "exr", "hdr", "jxl"
+    )
+
     private val CLEAN_COLLAGE_LAYOUTS = listOf(
         CollageLayoutMode.BENTO_EDITORIAL,
         CollageLayoutMode.HERO_TOP,
@@ -1274,10 +1286,31 @@ object StoryCurator {
 
     internal fun isDisplayableStoryPhoto(item: MediaItem): Boolean {
         if (item.isVideo || item.isRaw || item.createdTimeEpochMs <= 0L) return false
+        val nameExt = item.name.substringAfterLast('.', "").lowercase(Locale.US)
+        if (nameExt in UNSUPPORTED_STORY_EXTS) return false
+        val pathExt = item.storagePath?.substringAfterLast('.', "")?.lowercase(Locale.US).orEmpty()
+        if (pathExt in UNSUPPORTED_STORY_EXTS) return false
+        val mime = item.mimeType.lowercase(Locale.US)
+        if (mime.contains("raw") ||
+            mime.contains("dng") ||
+            mime.contains("raf") ||
+            mime.contains("fuji") ||
+            mime.contains("tiff") ||
+            mime.contains("fif") ||
+            mime.contains("photoshop") ||
+            mime.contains("svg") ||
+            mime == "application/octet-stream"
+        ) {
+            return false
+        }
         if (item.isLocal) {
             if (item.localContentUri.isNullOrBlank()) return false
             val hasKnownDims = (item.width ?: 0) > 0 && (item.height ?: 0) > 0
             if (item.sizeBytes <= 0L && !hasKnownDims) return false
+        } else {
+            // Google Drive items without a generated thumbnailLink that exceed the direct-media
+            // thumbnail download ceiling (~24 MB) cannot load into Story cards and would render black.
+            if (item.thumbnailLink.isNullOrBlank() && item.sizeBytes > 24_000_000L) return false
         }
         return true
     }

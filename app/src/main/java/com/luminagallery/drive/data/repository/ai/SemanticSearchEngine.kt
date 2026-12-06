@@ -653,18 +653,28 @@ internal object SemanticEmbeddingCodec {
         sceneBestPetScore: Float = -1f,
         sceneWildOrFarmScore: Float = -1f,
         isWeakOrRepeatedYolo: Boolean = false,
-        isSigLip2: Boolean = false
+        isSigLip2: Boolean = false,
+        hasLivestockOrZooInScene: Boolean = false,
+        petAreaFraction: Float = 1f
     ): Boolean {
         val margin = bestNonPetScore - bestPetScore
+        val isSmallDistant = petAreaFraction in 0.0001f..0.050f
         if (isSigLip2) {
             if (bestNonPetScore >= 0.085f && margin >= 0.009f) return true
             if (isWeakOrRepeatedYolo && bestNonPetScore >= 0.080f && (bestNonPetScore - claimedSpeciesScore) >= 0.008f) {
                 return true
             }
+            // Herd / livestock co-occurrence guard: when YOLO detected cows, horses, sheep, or
+            // zoo animals in the SAME photo (e.g. a pasture of Holstein dairy cows), require the
+            // candidate crop to decisively beat every livestock/non-pet concept!
+            if (hasLivestockOrZooInScene) {
+                if (margin > -0.032f) return true
+                if (isSmallDistant && bestNonPetScore >= 0.060f && margin > -0.045f) return true
+            }
             val isWildOrFarmScene = sceneWildOrFarmScore >= 0.090f &&
                 sceneBestPetScore >= 0f &&
                 (sceneWildOrFarmScore - sceneBestPetScore) >= 0.018f
-            if (isWildOrFarmScene && margin > -0.012f) return true
+            if (isWildOrFarmScene && margin > (if (isSmallDistant) -0.024f else -0.012f)) return true
             return false
         }
         // 1. Clear crop-level non-pet winner (cow, horse, sheep, monkey, statue, bust, doll, object)
@@ -674,13 +684,18 @@ internal object SemanticEmbeddingCodec {
         if (isWeakOrRepeatedYolo && bestNonPetScore >= 0.205f && (bestNonPetScore - claimedSpeciesScore) >= 0.015f) {
             return true
         }
+        // 2B. Herd / livestock co-occurrence guard (YOLO spotted cows/horses/sheep/zoo in this photo!)
+        if (hasLivestockOrZooInScene) {
+            if (margin > -0.048f) return true
+            if (isSmallDistant && bestNonPetScore >= 0.175f && margin > -0.065f) return true
+        }
         // 3. Whole-scene pasture/zoo context guard: when the whole photo strongly depicts farm
         //    livestock or zoo wildlife (`>= 0.23` beating all pets by `>= 0.045`), require the crop
         //    to clearly look like a domestic pet (`bestPet - bestNonPet >= 0.025`).
         val isWildOrFarmScene = sceneWildOrFarmScore >= 0.230f &&
             sceneBestPetScore >= 0f &&
             (sceneWildOrFarmScore - sceneBestPetScore) >= 0.045f
-        if (isWildOrFarmScene && margin > -0.025f) return true
+        if (isWildOrFarmScene && margin > (if (isSmallDistant) -0.040f else -0.025f)) return true
         return false
     }
 
@@ -1321,7 +1336,9 @@ internal class SemanticSearchEngine(private val context: Context) {
         petBox: PersonMemoryEngine.FaceBox,
         claimedSpecies: PetRecognitionEngine.PetSpecies,
         sceneSemanticInt8: ByteArray? = null,
-        isWeakOrRepeatedYolo: Boolean = false
+        isWeakOrRepeatedYolo: Boolean = false,
+        hasLivestockOrZooInScene: Boolean = false,
+        petAreaFraction: Float = petBox.area
     ): Boolean {
         if (!isAvailable || !petBox.isValidBox) return false
         ensureAllStaticPromptVectors()
@@ -1360,6 +1377,30 @@ internal class SemanticSearchEngine(private val context: Context) {
             }
         }
 
+        // For small distant animals (e.g. a Holstein cow in a wide green pasture) or whenever whole-scene
+        // embedding was not precomputed, also inspect a wider context crop (0.85x padding) so the VLM
+        // sees neighboring cattle, fencing, grass pastures, or zoo enclosures!
+        if (petAreaFraction < 0.06f || sceneSemanticInt8 == null) {
+            val wideVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.85f)
+            if (wideVec != null) {
+                var wideBestPet = -1f
+                var wideWildOrFarm = -1f
+                for ((_, vec) in petVecs) {
+                    val s = FaceClusteringEngine.cosineSimilarity(wideVec, vec)
+                    if (s > wideBestPet) wideBestPet = s
+                }
+                for ((isWildOrFarm, vec) in nonPetVecs) {
+                    if (!isWildOrFarm) continue
+                    val s = FaceClusteringEngine.cosineSimilarity(wideVec, vec)
+                    if (s > wideWildOrFarm) wideWildOrFarm = s
+                }
+                if (sceneBestPet < 0f || (wideWildOrFarm - wideBestPet) > (sceneWildOrFarm - sceneBestPet)) {
+                    sceneBestPet = wideBestPet
+                    sceneWildOrFarm = wideWildOrFarm
+                }
+            }
+        }
+
         return SemanticEmbeddingCodec.isPetCropVetoedByWorldKnowledge(
             bestPetScore = bestPetScore,
             claimedSpeciesScore = claimedSpeciesScore,
@@ -1367,7 +1408,9 @@ internal class SemanticSearchEngine(private val context: Context) {
             sceneBestPetScore = sceneBestPet,
             sceneWildOrFarmScore = sceneWildOrFarm,
             isWeakOrRepeatedYolo = isWeakOrRepeatedYolo,
-            isSigLip2 = isSigLip2Active
+            isSigLip2 = isSigLip2Active,
+            hasLivestockOrZooInScene = hasLivestockOrZooInScene,
+            petAreaFraction = petAreaFraction
         )
     }
 

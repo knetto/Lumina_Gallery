@@ -9,6 +9,7 @@ import coil3.SingletonImageLoader
 import com.luminagallery.drive.data.local.CrashLogRecorder
 import com.luminagallery.drive.data.repository.sync.LuminaWorkerFactory
 import com.luminagallery.drive.data.repository.sync.MediaIndexScheduler
+import com.luminagallery.drive.data.repository.sync.SmartScanScheduler
 import com.luminagallery.drive.widget.LuminaPhotoWidgetProvider
 import com.luminagallery.drive.widget.WidgetRefreshScheduler
 
@@ -22,6 +23,7 @@ class LuminaApplication : Application(), Configuration.Provider, SingletonImageL
         CrashLogRecorder.install(this)
         container = AppContainer(this)
         runCatching { MediaIndexScheduler.ensureScheduled(this) }
+        runCatching { SmartScanScheduler.restoreOvernightScanIfPending(this) }
         runCatching { WidgetRefreshScheduler.syncSchedule(this) }
         runCatching { LuminaPhotoWidgetProvider.scheduleColdStartRecovery(this) }
         LuminaPhotoWidgetProvider.refreshOnExclusionsChanged(this, container.galleryExtrasRepository.excludedAlbumIdsFlow)

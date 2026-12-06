@@ -2628,6 +2628,18 @@ private fun ZoomablePhotoPage(
             imageLoader = imageLoader,
             contentDescription = item.name,
             contentScale = ContentScale.Fit,
+            onLoading = { state ->
+                val intrinsic = state.painter?.intrinsicSize
+                if (intrinsic != null &&
+                    intrinsic.width > 1f && intrinsic.height > 1f &&
+                    !intrinsic.width.isNaN() && !intrinsic.height.isNaN() &&
+                    resolvedImageAspect == null
+                ) {
+                    val aspect = intrinsic.width / intrinsic.height
+                    resolvedImageAspect = aspect
+                    onImageAspectResolved(aspect)
+                }
+            },
             onSuccess = { state ->
                 val intrinsic = state.painter.intrinsicSize
                 if (intrinsic.width > 1f && intrinsic.height > 1f &&
@@ -2718,10 +2730,19 @@ private fun fittedViewerContentRect(
     if (item == null || areaWidth <= 1f || areaHeight <= 1f) return null
     val iw = item.effectiveWidth
     val ih = item.effectiveHeight
+    val metaAspect = if (iw != null && ih != null && iw > 0 && ih > 0) iw.toFloat() / ih.toFloat() else null
+    val validThumbAspect = cachedThumbAspect?.takeIf { it.isFinite() && it > 0.05f }
+    val thumbDisagreesWithMeta = metaAspect != null && validThumbAspect != null && (
+        ((validThumbAspect < 0.98f) != (metaAspect < 0.98f)) ||
+            kotlin.math.abs(validThumbAspect - metaAspect) / metaAspect.coerceAtLeast(0.05f) > 0.12f
+        )
     val imageAspect = when {
         fallbackAspectRatio != null && fallbackAspectRatio.isFinite() && fallbackAspectRatio > 0.05f -> fallbackAspectRatio
-        iw != null && ih != null && iw > 0 && ih > 0 -> iw.toFloat() / ih.toFloat()
-        cachedThumbAspect != null && cachedThumbAspect.isFinite() && cachedThumbAspect > 0.05f -> cachedThumbAspect
+        // When a Drive/DSLR JPEG's metadata omits EXIF rotation while the full photo is still loading,
+        // the rendered placeholder thumbnail already reflects true EXIF orientation — trust it!
+        thumbDisagreesWithMeta -> validThumbAspect ?: return null
+        metaAspect != null -> metaAspect
+        validThumbAspect != null -> validThumbAspect
         else -> return null
     }
     val areaAspect = areaWidth / areaHeight

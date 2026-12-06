@@ -20,7 +20,8 @@ object DriveMapper {
 
     private val RAW_EXTENSIONS = setOf(
         "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2",
-        "orf", "rw2", "raf", "pef", "srw", "x3f", "raw", "iiq"
+        "orf", "rw2", "raf", "pef", "srw", "x3f", "raw", "iiq",
+        "fif", "rwl", "3fr", "gpr"
     )
 
     private val EXIF_DATE_FORMATTER: DateTimeFormatter =
