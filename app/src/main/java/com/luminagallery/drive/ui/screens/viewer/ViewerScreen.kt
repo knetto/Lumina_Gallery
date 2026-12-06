@@ -1091,6 +1091,24 @@ fun ViewerScreen(
                                 viewModel.showMessage("Could not open web search")
                             }
                         },
+                        onOpenEmail = { email ->
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$email"))
+                                )
+                            }.onFailure {
+                                viewModel.showMessage("Could not open email app")
+                            }
+                        },
+                        onDialPhone = { phone ->
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(phone)}"))
+                                )
+                            }.onFailure {
+                                viewModel.showMessage("Could not open dialer")
+                            }
+                        },
                         onSwitchToFaces = if (!currentItem.isRaw) {
                             {
                                 activeLiveText = null

@@ -3,6 +3,9 @@ package com.luminagallery.drive
 import androidx.activity.BackEventCompat
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import com.luminagallery.drive.data.repository.LiveTextFontFamily
+import com.luminagallery.drive.data.repository.LiveTextQuad
+import com.luminagallery.drive.data.repository.LiveTextStyleAnalyzer
 import com.luminagallery.drive.data.repository.LiveTextWord
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
@@ -587,6 +590,135 @@ class MotionPolishTest {
         assertEquals("https://www.lumina.app", LiveTextGeometry.extractFirstUrl("Visit www.lumina.app."))
         assertEquals("https://example.org/docs", LiveTextGeometry.extractFirstUrl("See https://example.org/docs, thanks!"))
         assertNull(LiveTextGeometry.extractFirstUrl("Just plain photo text"))
+    }
+
+    @Test
+    fun liveTextLensUpgrade_orientedQuadsColorContrastTypographySpansAndSmartEntities() {
+        // 1. Oriented quad extraction on 30° tilted text inside a non-square 1600x900 photo
+        val imgW = 1600f
+        val imgH = 900f
+        val cx = 600f
+        val cy = 450f
+        val halfW = 160f // true width = 320px
+        val halfH = 22f  // true height = 44px
+        val rad = Math.toRadians(30.0)
+        val ux = kotlin.math.cos(rad).toFloat()
+        val uy = kotlin.math.sin(rad).toFloat()
+        val vx = -uy
+        val vy = ux
+        fun pt(lx: Float, ly: Float) = (cx + ux * lx + vx * ly) to (cy + uy * lx + vy * ly)
+        val corners30 = listOf(pt(-halfW, -halfH), pt(halfW, -halfH), pt(halfW, halfH), pt(-halfW, halfH))
+
+        val extracted = LiveTextStyleAnalyzer.extractQuadAndAngle(
+            cornerPoints = corners30,
+            leftPx = 440f,
+            topPx = 350f,
+            rightPx = 760f,
+            bottomPx = 550f, // axis-aligned bbox is massively inflated to 200px tall!
+            fallbackAngleDeg = 30f,
+            imgW = imgW,
+            imgH = imgH
+        )
+        assertEquals(30f, extracted.angleDeg, 0.2f)
+        assertEquals(320f, extracted.orientedWidthPx, 1f)
+        assertEquals(44f, extracted.orientedHeightPx, 1f)
+
+        // Vertical 90° text is NOT clamped to 45°!
+        val verticalCorners = listOf(520f to 100f, 520f to 360f, 480f to 360f, 480f to 100f)
+        val extractedVert = LiveTextStyleAnalyzer.extractQuadAndAngle(
+            cornerPoints = verticalCorners,
+            leftPx = 480f, topPx = 100f, rightPx = 520f, bottomPx = 360f,
+            fallbackAngleDeg = 0f,
+            imgW = imgW, imgH = imgH
+        )
+        assertEquals(90f, extractedVert.angleDeg, 0.5f)
+        assertEquals(260f, extractedVert.orientedWidthPx, 1f)
+        assertEquals(40f, extractedVert.orientedHeightPx, 1f)
+
+        // 2. Mapping 30° quad to a 16:9 screen rect preserves exact isotropic angle, size, and tilted hit-testing
+        val screenRect = Rect(0f, 50f, 800f, 500f) // exact 0.5x scale of 1600x900
+        val tiltedWord = LiveTextWord(
+            globalIndex = 0, blockIndex = 0, lineIndex = 0, wordIndexInLine = 0,
+            text = "OPEN",
+            left = 440f / imgW, top = 350f / imgH, right = 760f / imgW, bottom = 550f / imgH,
+            angleDeg = extracted.angleDeg,
+            quad = extracted.quad
+        )
+        val oriented = LiveTextGeometry.mapWordToOrientedBox(tiltedWord, screenRect)
+        assertEquals(30f, oriented.angleDeg, 0.3f)
+        assertEquals(160f, oriented.widthPx, 1.5f)
+        assertEquals(22f, oriented.heightPx, 1.5f)
+
+        // Tap inside the tilted band hits; tap in empty top-right corner of the axis-aligned bbox misses!
+        assertEquals(0, LiveTextGeometry.hitTestWord(oriented.center, listOf(tiltedWord), screenRect, paddingPx = 4f))
+        assertNull(
+            LiveTextGeometry.hitTestWord(
+                Offset(screenRect.left + 740f * 0.5f, screenRect.top + 365f * 0.5f),
+                listOf(tiltedWord),
+                screenRect,
+                paddingPx = 4f
+            )
+        )
+
+        // Oriented selection handles follow the tilted corners cleanly
+        val handles = LiveTextGeometry.computeOrientedHandles(oriented, oriented, padXPx = 3f, padYPx = 2f, handleOffsetPx = 14f)
+        assertTrue(handles.endCaretBottom.y > handles.startCaretBottom.y) // sloped downward to the right at +30°
+
+        // 3. Color sampling preserves legible colored ink and boosts low-contrast glare to WCAG-readable contrast
+        val whitePaper = LiveTextStyleAnalyzer.argb(248, 245, 238)
+        val crimsonSale = LiveTextStyleAnalyzer.argb(185, 24, 28)
+        val borderSamples = IntArray(12) { whitePaper }
+        val interiorSamples = IntArray(40) { idx -> if (idx < 16) crimsonSale else whitePaper }
+        val sampled = LiveTextStyleAnalyzer.analyzeColorsFromSamples(borderSamples, 12, interiorSamples, 40)
+        assertEquals(whitePaper, sampled.bgArgb)
+        assertTrue("Expected contrast >= 5.0", LiveTextStyleAnalyzer.contrastRatio(sampled.fgArgb, sampled.bgArgb) >= 5.0f)
+        // Red channel stays dominant for crimson ink on white
+        assertTrue(((sampled.fgArgb ushr 16) and 0xFF) > ((sampled.fgArgb and 0xFF) + 60))
+
+        val lowContrastGray = LiveTextStyleAnalyzer.argb(215, 215, 215)
+        val rescuedFg = LiveTextStyleAnalyzer.ensureReadableForeground(lowContrastGray, whitePaper, minContrast = 5.2f)
+        assertTrue(LiveTextStyleAnalyzer.contrastRatio(rescuedFg, whitePaper) >= 5.2f)
+
+        // 4. Typography inference classifies codes/prices as MONO, warm-paper prose as SERIF, and headlines as bold
+        val (_, monoFont) = LiveTextStyleAnalyzer.inferFontStyle("€14.95", 22f, 22f, 0.22f, whitePaper)
+        assertEquals(LiveTextFontFamily.MONO, monoFont)
+        val (_, serifFont) = LiveTextStyleAnalyzer.inferFontStyle(
+            "The quiet garden waited beneath morning mist.",
+            22f, 22f, 0.20f,
+            LiveTextStyleAnalyzer.argb(244, 236, 216)
+        )
+        assertEquals(LiveTextFontFamily.SERIF, serifFont)
+        val (headlineBold, _) = LiveTextStyleAnalyzer.inferFontStyle("SUMMER SALE", 42f, 22f, 0.28f, whitePaper)
+        assertTrue(headlineBold)
+
+        // 5. Line pill span builder merges normal words and splits wide 2-column receipt gutters + colored badges
+        val receiptWords = listOf(
+            LiveTextWord(0, 0, 0, 0, "Flat", 0.05f, 0.10f, 0.14f, 0.14f, bgColorArgb = whitePaper),
+            LiveTextWord(1, 0, 0, 1, "White", 0.155f, 0.10f, 0.27f, 0.14f, bgColorArgb = whitePaper),
+            LiveTextWord(2, 0, 0, 2, "€4.50", 0.80f, 0.10f, 0.92f, 0.14f, bgColorArgb = whitePaper)
+        )
+        val rect1000 = Rect(0f, 0f, 1000f, 1000f)
+        val rBoxes = receiptWords.map { LiveTextGeometry.mapWordToOrientedBox(it, rect1000) }
+        val spans = LiveTextGeometry.buildLinePillSpans(receiptWords, rBoxes)
+        assertEquals(2, spans.size)
+        assertEquals(0..1, spans[0].wordIndices)
+        assertEquals(2..2, spans[1].wordIndices)
+
+        // 6. Fitted text metrics clamp scale cleanly so wide text shrinks smoothly instead of squashing ugly
+        val tightFit = LiveTextGeometry.computeFittedTextMetrics(
+            targetWidthPx = 80f,
+            targetHeightPx = 30f,
+            measuredWidthAtRefSize = 300f,
+            refTextSizePx = 48f,
+            charCount = 12
+        )
+        assertTrue(tightFit.textScaleX >= 0.81f)
+        assertTrue(tightFit.textSizePx < 30f * 0.84f)
+
+        // 7. Smart email & phone entity detection (rejects ISO/numeric dates!)
+        assertEquals("support@lumina.app", LiveTextGeometry.extractFirstEmail("Reach us at support@lumina.app."))
+        assertEquals("+31 6 1234 5678", LiveTextGeometry.extractFirstPhone("Call +31 6 1234 5678 anytime"))
+        assertNull(LiveTextGeometry.extractFirstPhone("Receipt date: 2026-12-06"))
     }
 
     @Test
