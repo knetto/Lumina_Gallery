@@ -23,8 +23,8 @@ $models = @(
     },
     @{
         Name = 'depth_anything_v2_vits_int8.onnx'
-        Cache = Join-Path $cacheDir 'depth_anything_v2_vits_int8.onnx'
-        Url = 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_int8.onnx'
+        Cache = Join-Path $cacheDir 'depth_anything_v2_vits_uint8.onnx'
+        Url = 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_uint8.onnx'
         MinBytes = 24000000
     },
     @{
@@ -35,14 +35,14 @@ $models = @(
     },
     @{
         Name = 'pet_embedder_dinov2_base_int8.onnx'
-        Cache = Join-Path $cacheDir 'dinov2_base_int8.onnx'
-        Url = 'https://huggingface.co/onnx-community/dinov2-base-ONNX/resolve/main/onnx/model_int8.onnx'
+        Cache = Join-Path $cacheDir 'dinov2_base_uint8.onnx'
+        Url = 'https://huggingface.co/onnx-community/dinov2-base-ONNX/resolve/main/onnx/model_uint8.onnx'
         MinBytes = 82000000
     },
     @{
         Name = 'siglip2_base_256_vision_int8.onnx'
-        Cache = Join-Path $cacheDir 'siglip2_base_256_vision_int8.onnx'
-        Url = 'https://huggingface.co/onnx-community/siglip2-base-patch16-256-ONNX/resolve/main/onnx/vision_model_int8.onnx'
+        Cache = Join-Path $cacheDir 'siglip2_base_256_vision_uint8.onnx'
+        Url = 'https://huggingface.co/onnx-community/siglip2-base-patch16-256-ONNX/resolve/main/onnx/vision_model_uint8.onnx'
         MinBytes = 85000000
     },
     @{
@@ -74,6 +74,12 @@ $models = @(
         Cache = Join-Path $cacheDir 'selfie_multiclass_256x256.tflite'
         Url = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite'
         MinBytes = 14000000
+    },
+    @{
+        Name = 'rmbg_1_4_uint8.onnx'
+        Cache = Join-Path $cacheDir 'rmbg_1_4_uint8.onnx'
+        Url = 'https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx'
+        MinBytes = 40000000
     }
 )
 

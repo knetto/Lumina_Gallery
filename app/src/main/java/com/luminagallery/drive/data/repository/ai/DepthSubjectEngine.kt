@@ -120,6 +120,15 @@ internal object DepthSubjectScorer {
     ) {
         val isLikelyFlatPrintedPlane: Boolean
             get() = innerMedian >= 0.20f && depthJump <= 0.008f && innerStdDev <= 0.012f
+
+        /**
+         * Angled/curved flat wall or glass storefront display surface: perspective slant across a
+         * window/billboard creates a small linear depth ramp (`innerStdDev <= 0.040`), while the
+         * printed face itself sits flush or recessed behind its surrounding frame (`depthJump <= 0.006`),
+         * unlike a real 3D human head which protrudes forward (`depthJump >> 0.02`).
+         */
+        val isFlushOrRecessedInWall: Boolean
+            get() = innerMedian >= 0.15f && depthJump <= 0.006f && innerStdDev <= 0.040f
     }
 
     fun measureFaceFlatness(

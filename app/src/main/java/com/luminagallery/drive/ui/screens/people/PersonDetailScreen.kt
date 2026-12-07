@@ -131,6 +131,7 @@ import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
 import com.luminagallery.drive.ui.screens.stories.StorySlideshowDialog
 import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
+import com.luminagallery.drive.ui.screens.viewer.drawCameraFocusBrackets
 import com.luminagallery.drive.ui.screens.viewer.drawPlainFaceMask
 import com.luminagallery.drive.ui.components.FastScrollThumb
 import com.luminagallery.drive.ui.components.FormatUtils
@@ -2167,18 +2168,19 @@ private fun FaceHighlightedPhotoOverlay(
             LaunchedEffect(item.id, info.detectedFacesForCurrentPerson, info.otherFacesInPhoto) {
                 if (item.isVideo || item.isRaw) return@LaunchedEffect
                 val allPreviewFaces = info.detectedFacesForCurrentPerson + info.otherFacesInPhoto
-                val boxes = LinkedHashMap<String, PersonMemoryEngine.FaceBox>(allPreviewFaces.size)
+                val petBoxes = LinkedHashMap<String, PersonMemoryEngine.FaceBox>()
                 val petIds = HashSet<String>()
                 for (f in allPreviewFaces) {
+                    if (!f.faceId.contains("_pet")) continue
                     val box = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
                     if (!box.isValidBox || box.isLegacyWholePhotoPlaceholder) continue
-                    boxes[f.faceId] = box
-                    if (f.faceId.contains("_pet")) petIds.add(f.faceId)
+                    petBoxes[f.faceId] = box
+                    petIds.add(f.faceId)
                 }
-                if (boxes.isNotEmpty()) {
+                if (petBoxes.isNotEmpty()) {
                     previewContours = container.smartRecognitionManager.extractFaceContoursForOverlay(
                         item = item,
-                        faceBoxesById = boxes,
+                        faceBoxesById = petBoxes,
                         petFaceIds = petIds
                     )
                 }
@@ -2221,56 +2223,80 @@ private fun FaceHighlightedPhotoOverlay(
             }
 
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val otherRim = 0.85.dp.toPx()
+                val otherRim = 0.95.dp.toPx()
                 val primaryHalo = 2.4.dp.toPx()
-                val primaryRim = 1.1.dp.toPx()
+                val primaryRim = 1.25.dp.toPx()
                 val activeRimBlue = Color(0xFF9AD4FF)
                 val otherRimGray = Color(0xFFE6ECF4)
 
                 for ((face, rect) in otherRects) {
                     val faceRect = androidx.compose.ui.geometry.Rect(rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
-                    val contourPts = previewContours[face.faceId]?.let {
-                        FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                    val isPet = face.faceId.contains("_pet")
+                    val contourPts = if (isPet) {
+                        previewContours[face.faceId]?.let {
+                            FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                        }
+                    } else null
+                    if (isPet && contourPts != null && contourPts.size >= 12) {
+                        val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                            faceRect = faceRect,
+                            contourScreenPoints = contourPts,
+                            isPet = true
+                        )
+                        drawPlainFaceMask(
+                            maskPath = maskPath,
+                            fillColor = otherFaceGray,
+                            rimColor = otherRimGray,
+                            fillAlpha = 0.04f,
+                            rimAlpha = 0.74f,
+                            haloAlpha = 0.10f,
+                            rimWidthPx = otherRim,
+                            haloWidthPx = 1.6.dp.toPx(),
+                            boundsRect = faceRect
+                        )
+                    } else {
+                        drawCameraFocusBrackets(
+                            rect = faceRect,
+                            isAccent = false,
+                            isPet = isPet,
+                            bounds = fittedImageRect
+                        )
                     }
-                    val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
-                        faceRect = faceRect,
-                        contourScreenPoints = contourPts,
-                        isPet = face.faceId.contains("_pet")
-                    )
-                    drawPlainFaceMask(
-                        maskPath = maskPath,
-                        fillColor = otherFaceGray,
-                        rimColor = otherRimGray,
-                        fillAlpha = 0.22f,
-                        rimAlpha = 0.68f,
-                        haloAlpha = 0.10f,
-                        rimWidthPx = otherRim,
-                        haloWidthPx = 1.6.dp.toPx(),
-                        boundsRect = faceRect
-                    )
                 }
 
                 for ((face, rect) in currentRects) {
                     val faceRect = androidx.compose.ui.geometry.Rect(rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
-                    val contourPts = previewContours[face.faceId]?.let {
-                        FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                    val isPet = face.faceId.contains("_pet")
+                    val contourPts = if (isPet) {
+                        previewContours[face.faceId]?.let {
+                            FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                        }
+                    } else null
+                    if (isPet && contourPts != null && contourPts.size >= 12) {
+                        val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                            faceRect = faceRect,
+                            contourScreenPoints = contourPts,
+                            isPet = true
+                        )
+                        drawPlainFaceMask(
+                            maskPath = maskPath,
+                            fillColor = activePersonBlue,
+                            rimColor = activeRimBlue,
+                            fillAlpha = 0.08f,
+                            rimAlpha = 0.96f,
+                            haloAlpha = 0.20f,
+                            rimWidthPx = primaryRim,
+                            haloWidthPx = primaryHalo,
+                            boundsRect = faceRect
+                        )
+                    } else {
+                        drawCameraFocusBrackets(
+                            rect = faceRect,
+                            isAccent = true,
+                            isPet = isPet,
+                            bounds = fittedImageRect
+                        )
                     }
-                    val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
-                        faceRect = faceRect,
-                        contourScreenPoints = contourPts,
-                        isPet = face.faceId.contains("_pet")
-                    )
-                    drawPlainFaceMask(
-                        maskPath = maskPath,
-                        fillColor = activePersonBlue,
-                        rimColor = activeRimBlue,
-                        fillAlpha = 0.34f,
-                        rimAlpha = 0.92f,
-                        haloAlpha = 0.20f,
-                        rimWidthPx = primaryRim,
-                        haloWidthPx = primaryHalo,
-                        boundsRect = faceRect
-                    )
                 }
             }
 

@@ -105,6 +105,108 @@ sealed interface TeachAiReviewItemUi {
  *    out from under the user's finger milliseconds before they tap Yes / Combine.
  */
 internal object PeopleReviewQueueStabilizer {
+    data class MergeQueueState<T>(
+        val orderKeys: List<String> = emptyList(),
+        val pinnedKey: String? = null,
+        val pinnedItem: T? = null,
+        val items: List<T> = emptyList()
+    )
+
+    /**
+     * Pure, monotonic append-only queue state machine for Combine-People suggestions:
+     *  - Keeps the currently displayed head card ([previous.pinnedItem]) locked at index 0 until the
+     *    user handles it, one of its people enters an in-flight merge, or it becomes invalid.
+     *  - Preserves exact ordering of all previously queued items (even while an item is temporarily
+     *    hidden during an in-flight merge touching one of its people) so cards NEVER shuffle or jump.
+     *  - Appends newly discovered suggestions strictly at the END of the queue.
+     *  - Filters duplicates by BOTH primary key (`personId` pair) AND optional secondary key (`memoryId` pair).
+     */
+    fun <T> advanceMergeQueue(
+        previous: MergeQueueState<T>,
+        fresh: List<T>,
+        handledKeys: Set<String>,
+        keyOf: (T) -> String,
+        secondaryKeyOf: (T) -> String? = { null },
+        isBlocked: (T) -> Boolean = { false },
+        refreshRetainedHead: ((T) -> T?)? = null
+    ): MergeQueueState<T> {
+        fun isHandled(item: T): Boolean {
+            if (keyOf(item) in handledKeys) return true
+            val sec = secondaryKeyOf(item)
+            return sec != null && sec in handledKeys
+        }
+
+        val freshByKey = LinkedHashMap<String, T>(fresh.size * 2)
+        val seenSecondary = HashSet<String>(fresh.size * 2)
+        for (item in fresh) {
+            if (isHandled(item)) continue
+            val k = keyOf(item)
+            val sec = secondaryKeyOf(item)
+            if (sec != null && sec in seenSecondary) continue
+            if (freshByKey.putIfAbsent(k, item) == null && sec != null) {
+                seenSecondary.add(sec)
+            }
+        }
+
+        // Resolve retained head card: keep it rock-solid at slot 0 if still valid, unhandled & unblocked
+        val prevHead = previous.pinnedItem
+        val prevHeadKey = previous.pinnedKey
+        val retainedHead: T? = if (prevHead != null && prevHeadKey != null && prevHeadKey !in handledKeys) {
+            val freshHead = freshByKey[prevHeadKey]
+            val candidate = freshHead ?: refreshRetainedHead?.invoke(prevHead)
+            if (candidate != null && !isHandled(candidate) && !isBlocked(candidate)) candidate else null
+        } else null
+
+        val nextOrderKeys = ArrayList<String>(previous.orderKeys.size + freshByKey.size)
+        val nextOrderKeySet = HashSet<String>((previous.orderKeys.size + freshByKey.size) * 2)
+        val visibleItems = ArrayList<T>(freshByKey.size + 1)
+        val emittedKeys = HashSet<String>((freshByKey.size + 1) * 2)
+        val emittedSecondary = HashSet<String>((freshByKey.size + 1) * 2)
+
+        fun emitVisible(item: T) {
+            val k = keyOf(item)
+            val sec = secondaryKeyOf(item)
+            if (sec != null && sec in emittedSecondary) return
+            if (emittedKeys.add(k)) {
+                if (sec != null) emittedSecondary.add(sec)
+                visibleItems.add(item)
+            }
+        }
+
+        if (retainedHead != null) {
+            val hk = keyOf(retainedHead)
+            if (nextOrderKeySet.add(hk)) nextOrderKeys.add(hk)
+            emitVisible(retainedHead)
+        }
+
+        // Preserve existing queue order strictly (keeping temporarily blocked keys in place)
+        for (prevKey in previous.orderKeys) {
+            if (prevKey in handledKeys) continue
+            val freshItem = freshByKey[prevKey] ?: continue
+            if (nextOrderKeySet.add(prevKey)) nextOrderKeys.add(prevKey)
+            if (!isBlocked(freshItem)) {
+                emitVisible(freshItem)
+            }
+        }
+
+        // Append newly discovered items strictly at the END of the queue
+        for ((k, item) in freshByKey) {
+            if (k in nextOrderKeySet) continue
+            if (nextOrderKeySet.add(k)) nextOrderKeys.add(k)
+            if (!isBlocked(item)) {
+                emitVisible(item)
+            }
+        }
+
+        val nextHead = visibleItems.firstOrNull()
+        return MergeQueueState(
+            orderKeys = nextOrderKeys,
+            pinnedKey = nextHead?.let(keyOf),
+            pinnedItem = nextHead,
+            items = visibleItems
+        )
+    }
+
     fun <T> stabilizeQueue(
         fresh: List<T>,
         previousOrderKeys: List<String>,
@@ -184,10 +286,9 @@ class PeopleViewModel(
     private val teachAiDismissedFlow = MutableStateFlow(false)
     private val teachAiRefreshTick = MutableStateFlow(0)
     private val isOptimizingClustersFlow = MutableStateFlow(false)
-    private val handledMergePairKeysFlow = MutableStateFlow<Set<String>>(emptySet())
-    private val inFlightMergePersonIdsFlow = MutableStateFlow<Set<String>>(emptySet())
-    private val pinnedMergePairKeyFlow = MutableStateFlow<String?>(null)
-    @Volatile private var lastMergeOrderKeys: List<String> = emptyList()
+    private val mergeQueueStateRef = java.util.concurrent.atomic.AtomicReference(
+        PeopleReviewQueueStabilizer.MergeQueueState<PersonMergeSuggestionUi>()
+    )
 
     private val visibleMediaByIdFlow: StateFlow<Map<String, MediaItem>> = combine(
         localMediaRepository.observeAllLocalMedia(),
@@ -219,7 +320,7 @@ class PeopleViewModel(
         smartRecognitionManager.rejectedMergePairsFlow
     ) { summaries, rawEntities, allFaces, rejectedPairs ->
         val visible = summaries.filterNot { it.isHidden }
-        if (visible.size < 2) return@combine emptyList()
+        if (visible.size < 2) return@combine Triple(emptyList(), emptyMap(), rejectedPairs)
         val summaryById = visible.associateBy { it.personId }
         val entityById = rawEntities.associateBy { it.personId }
         val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
@@ -256,43 +357,64 @@ class PeopleViewModel(
                 companionAdultCounts = companionsByPerson[s.personId].orEmpty()
             )
         }
-        FaceClusteringEngine.findInteractiveMergeSuggestions(
+        val preferredOrder = mergeQueueStateRef.get().orderKeys
+        val suggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(
             clusters = candidates,
             rejectedPairs = rejectedPairs,
-            maxSuggestions = 12
+            maxSuggestions = 24,
+            preferredPairKeys = preferredOrder
         ).mapNotNull { m ->
             val target = summaryById[m.targetPersonId] ?: return@mapNotNull null
             val source = summaryById[m.sourcePersonId] ?: return@mapNotNull null
+            val memA = entityById[m.targetPersonId]?.memoryId?.takeIf { it.isNotBlank() }
+            val memB = entityById[m.sourcePersonId]?.memoryId?.takeIf { it.isNotBlank() }
+            val memKey = if (memA != null && memB != null && memA != memB) {
+                FaceClusteringEngine.canonicalPairKey(memA, memB)
+            } else null
             PersonMergeSuggestionUi(
                 target = target,
                 source = source,
                 similarity = m.similarity,
-                reason = m.reason
+                reason = m.reason,
+                memoryPairKey = memKey
             )
         }
-    }.flowOn(Dispatchers.Default).onStart { emit(emptyList()) }
+        Triple(suggestions, summaryById, rejectedPairs)
+    }.flowOn(Dispatchers.Default).onStart { emit(Triple(emptyList(), emptyMap(), emptySet())) }
 
     private val mergeSuggestionsFlow = combine(
         rawMergeSuggestionsFlow,
-        handledMergePairKeysFlow,
-        inFlightMergePersonIdsFlow,
-        pinnedMergePairKeyFlow
-    ) { fresh, handledKeys, inFlightIds, pinnedKey ->
-        val stabilized = PeopleReviewQueueStabilizer.stabilizeQueue(
-            fresh = fresh,
-            previousOrderKeys = lastMergeOrderKeys,
-            pinnedKey = pinnedKey,
-            handledKeys = handledKeys,
-            keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
-            isBlocked = { it.target.personId in inFlightIds || it.source.personId in inFlightIds }
-        )
-        val keys = stabilized.map { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) }
-        lastMergeOrderKeys = keys
-        val headKey = keys.firstOrNull()
-        if (headKey != null && pinnedMergePairKeyFlow.value != headKey) {
-            pinnedMergePairKeyFlow.value = headKey
+        smartRecognitionManager.handledMergePairKeysFlow,
+        smartRecognitionManager.inFlightMergePersonIdsFlow
+    ) { (fresh, summaryById, rejectedPairs), handledKeys, inFlightIds ->
+        val allBlockedPairKeys = if (rejectedPairs.isEmpty()) handledKeys else handledKeys + rejectedPairs
+        val updatedState = mergeQueueStateRef.updateAndGet { prev ->
+            PeopleReviewQueueStabilizer.advanceMergeQueue(
+                previous = prev,
+                fresh = fresh,
+                handledKeys = allBlockedPairKeys,
+                keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
+                secondaryKeyOf = { it.memoryPairKey },
+                isBlocked = { it.target.personId in inFlightIds || it.source.personId in inFlightIds },
+                refreshRetainedHead = { retained ->
+                    val latestTarget = summaryById[retained.target.personId]
+                    val latestSource = summaryById[retained.source.personId]
+                    val sharesPhoto = latestTarget != null && latestSource != null &&
+                        latestTarget.photoIds.isNotEmpty() &&
+                        latestSource.photoIds.any { it in latestTarget.photoIds }
+                    if (latestTarget != null && latestSource != null &&
+                        !latestTarget.isHidden && !latestSource.isHidden &&
+                        !(latestTarget.isNamed && latestSource.isNamed) &&
+                        !sharesPhoto
+                    ) {
+                        retained.copy(target = latestTarget, source = latestSource)
+                    } else {
+                        null
+                    }
+                }
+            )
         }
-        stabilized
+        updatedState.items
     }.flowOn(Dispatchers.Default).onStart { emit(emptyList()) }
 
     val uiState: StateFlow<PeopleUiState> = combine(
@@ -591,43 +713,31 @@ class PeopleViewModel(
     fun acceptMergeSuggestion(suggestion: PersonMergeSuggestionUi) {
         val targetId = suggestion.target.personId
         val sourceId = suggestion.source.personId
-        val pairKey = FaceClusteringEngine.canonicalPairKey(targetId, sourceId)
-        if (pairKey in handledMergePairKeysFlow.value) return
-        if (targetId in inFlightMergePersonIdsFlow.value || sourceId in inFlightMergePersonIdsFlow.value) return
-
-        // Optimistically lock & remove this pair immediately on the calling thread so it can NEVER
-        // be double-tapped or flash back while Room + active learning commit asynchronously!
-        handledMergePairKeysFlow.update { it + pairKey }
-        inFlightMergePersonIdsFlow.update { it + targetId + sourceId }
-        if (pinnedMergePairKeyFlow.value == pairKey) {
-            pinnedMergePairKeyFlow.value = null
-        }
-
-        viewModelScope.launch {
-            try {
-                smartRecognitionManager.mergePersons(
-                    targetPersonId = targetId,
-                    sourcePersonIds = listOf(sourceId)
-                )
-                val label = suggestion.target.name.ifBlank { suggestion.source.name }.ifBlank { "1 person" }
+        val extraKeys = listOfNotNull(suggestion.memoryPairKey)
+        val label = suggestion.target.name.ifBlank { suggestion.source.name }.ifBlank { "1 person" }
+        val accepted = smartRecognitionManager.acceptMergeSuggestionAsync(
+            targetPersonId = targetId,
+            sourcePersonId = sourceId,
+            extraPairKeys = extraKeys
+        ) { ok ->
+            if (ok) {
                 snackbarFlow.value = "Combined into $label"
-            } finally {
-                inFlightMergePersonIdsFlow.update { it - targetId - sourceId }
             }
         }
+        if (!accepted) return
     }
 
     fun dismissMergeSuggestion(suggestion: PersonMergeSuggestionUi) {
         val targetId = suggestion.target.personId
         val sourceId = suggestion.source.personId
         val pairKey = FaceClusteringEngine.canonicalPairKey(targetId, sourceId)
-        if (pairKey in handledMergePairKeysFlow.value) return
-
-        handledMergePairKeysFlow.update { it + pairKey }
-        if (pinnedMergePairKeyFlow.value == pairKey) {
-            pinnedMergePairKeyFlow.value = null
-        }
-        smartRecognitionManager.dismissMergeSuggestion(targetId, sourceId)
+        val handled = smartRecognitionManager.handledMergePairKeysFlow.value
+        if (pairKey in handled || (suggestion.memoryPairKey != null && suggestion.memoryPairKey in handled)) return
+        smartRecognitionManager.dismissMergeSuggestion(
+            personIdA = targetId,
+            personIdB = sourceId,
+            extraPairKeys = listOfNotNull(suggestion.memoryPairKey)
+        )
     }
 
     fun toggleShowHidden() {

@@ -978,6 +978,43 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Promotes a clear, foreground 3/4-turned face (which passed [isSideProfileRecoveryValid] at
+     * `38°..52°` yaw) from attach-only to a regular detected face so obvious seated/standing
+     * foreground people in indoor/candid shots (e.g. a 3-person room photo where one person turns
+     * toward the middle) are never silently deleted when unnamed.
+     *
+     * Still keeps `isDegradedNoDrift` when attaching to established centroids (so turned poses
+     * never drift frontal prototypes) and strictly rejects extreme `>52°` ear-only profiles, tiny
+     * background passersby, uncorroborated detections, or weak ArcFace feature norms.
+     */
+    fun shouldPromoteCorroboratedThreeQuarterFace(
+        absEulerY: Float,
+        relWidth: Float,
+        maxRelWidth: Float,
+        minSidePx: Float,
+        yoloPersonScore: Float,
+        confirmedFace: Boolean,
+        aiSubjectSaliency: Float,
+        juryRealHumanProb: Float,
+        rawFeatureNorm: Float,
+        isFlagshipR50OrR100: Boolean,
+        isBackgroundPasserby: Boolean
+    ): Boolean {
+        if (isBackgroundPasserby) return false
+        if (absEulerY > 52f) return false
+        if (minSidePx < 36f) return false
+        val foregroundSize = relWidth >= 0.056f ||
+            (maxRelWidth >= 0.065f && relWidth >= maxRelWidth * 0.72f && relWidth >= 0.048f)
+        if (!foregroundSize) return false
+        val livingCorroboration = yoloPersonScore >= 0.55f ||
+            (confirmedFace && aiSubjectSaliency >= 0.45f)
+        if (!livingCorroboration) return false
+        if (juryRealHumanProb >= 0f && juryRealHumanProb < 0.62f) return false
+        if (isFlagshipR50OrR100 && rawFeatureNorm > 0f && rawFeatureNorm < 17.5f) return false
+        return true
+    }
+
+    /**
      * Determines whether a photo should be trusted as a real multi-person group scene for relaxing
      * single-face inanimate vetoes. Crucially returns `false` when YOLOv8n-seg ran on the photo
      * and confirmed ZERO persons AND whole-photo ML Kit saw ZERO human/group cues — preventing 2+
@@ -1539,6 +1576,26 @@ object FaceClusteringEngine {
             }
         }
         val hasSalientNonFaceSubjectElsewhere = maxMaskFgFraction >= 0.04f && maxPhotoSaliency in 0f..0.30f
+        // Multi-row posed group photo detector (e.g., school class, sports team, family reunion):
+        // distinguished from 1-2 foreground subjects in front of a street/tourist crowd by having
+        // >= 4 substantial camera-facing faces (`relW >= 0.060`), >= 5 camera-facing medium faces,
+        // and >= 60% of all faces looking toward the camera!
+        val cameraFacingMediumCount = faces.count {
+            it.absEulerY <= 30f &&
+                it.box.width >= 0.044f &&
+                (it.sharpnessScore <= 0f || it.sharpnessScore >= 7.5f)
+        }
+        val substantialCameraFacingCount = faces.count {
+            it.absEulerY <= 30f && it.box.width >= 0.060f
+        }
+        val isPosedMultiRowGroupPhoto = faces.size in 5..30 &&
+            maxRelWidth >= 0.065f &&
+            substantialCameraFacingCount >= 4 &&
+            cameraFacingMediumCount >= 5 &&
+            cameraFacingMediumCount.toFloat() / faces.size.toFloat() >= 0.60f
+        val sortedWidths = if (isPosedMultiRowGroupPhoto) faces.map { it.box.width }.sorted() else emptyList()
+        val medianGroupRelW = if (sortedWidths.isNotEmpty()) sortedWidths[sortedWidths.size / 2] else 0f
+
         val result = HashMap<Int, FaceSalienceTier>(faces.size * 2)
         for (f in faces) {
             val relW = f.box.width
@@ -1552,6 +1609,17 @@ object FaceClusteringEngine {
                 (nearMotionEdge && (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency < 0.55f))) &&
                 f.absEulerY >= 42f &&
                 relW < 0.075f
+            // Full-size seated/standing foreground co-subject protection: in dim indoor photos where
+            // dark clothing against a dark window lowers U2-Net-P saliency on one side of a 2-4 person
+            // group, a peer with matching face scale, matching YOLO person height, and matching 3D
+            // depth plane is NEVER a background passerby!
+            val isSamePlaneForegroundPeer = faces.size >= 2 &&
+                relW >= 0.056f &&
+                relW >= maxRelWidth * 0.72f &&
+                maxForegroundPersonHeight >= 0.25f &&
+                f.matchedPersonHeight >= maxForegroundPersonHeight * 0.72f &&
+                (f.aiDepthScore < 0f || maxPhotoDepth <= 0f || (maxPhotoDepth - f.aiDepthScore) <= 0.22f) &&
+                !edgeTurnedSilhouette
             // 3D Depth + U2-Net-P Foreground Protection: Depth Anything V2 rescues genuine foreground
             // co-subjects standing in the closest 3D plane even when U2-Net-P dips near frame edges,
             // while never rescuing bottom/edge turned-away silhouettes walking past the camera!
@@ -1560,14 +1628,37 @@ object FaceClusteringEngine {
                 (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.25f || relW >= maxRelWidth * 0.60f) &&
                 !edgeTurnedSilhouette
             val aiConfirmedForegroundSubject = f.aiSubjectSaliency >= 0.68f ||
-                (depthConfirmedForeground && relW >= 0.055f)
+                (depthConfirmedForeground && relW >= 0.055f) ||
+                isSamePlaneForegroundPeer
+
+            // Multi-row posed group member protection (e.g. back-row kids in a class photo whose bodies
+            // are occluded behind front-row shoulders and backlit by bright classroom windows).
+            val isSpatiallyClusteredInGroup = if (isPosedMultiRowGroupPhoto) {
+                val maxNeighborDist = max(0.18f, relW * 3.2f)
+                faces.any { other ->
+                    other.index != f.index &&
+                        hypot(
+                            (other.box.centerX - f.box.centerX).toDouble(),
+                            (other.box.centerY - f.box.centerY).toDouble()
+                        ).toFloat() <= maxNeighborDist
+                }
+            } else {
+                false
+            }
+            val isPosedGroupMember = isPosedMultiRowGroupPhoto &&
+                isSpatiallyClusteredInGroup &&
+                f.absEulerY <= 32f &&
+                relW >= 0.036f &&
+                relH >= 0.034f &&
+                (medianGroupRelW <= 0f || relW >= medianGroupRelW * 0.46f) &&
+                (f.sharpnessScore <= 0f || f.sharpnessScore >= 7.5f)
 
             // 0A. AI Foreground Subject Saliency (U2-Net-P) + 3D Depth Separation (Depth Anything V2):
             //     cleanly separates distant background crowd/bar/restaurant bystanders from the photo's
             //     true foreground subjects, even when a distant bystander sits in crisp focus or bright light!
             //     Matched named friends STILL attach immediately; unmatched readable background faces are
             //     silently remembered in `background_face_memory` until they get a name!
-            val aiBackgroundCrowd = !depthConfirmedForeground && maxPhotoSaliency >= 0.58f &&
+            val aiBackgroundCrowd = !depthConfirmedForeground && !isSamePlaneForegroundPeer && maxPhotoSaliency >= 0.58f &&
                 f.aiSubjectSaliency in 0f..0.24f && (
                     (relW < 0.095f && relW < maxRelWidth * 0.78f) ||
                         (f.aiSubjectSaliency <= 0.12f && relW < 0.085f &&
@@ -1584,7 +1675,8 @@ object FaceClusteringEngine {
             // 0B. Non-face foreground subject (e.g. back-of-head portrait, pet, object, wide hall):
             //     U2-Net-P detected a clear foreground subject ELSEWHERE in the photo while this face
             //     sits in pure background (saliency <= 0.15) -> never spawn an Unnamed crowd tag!
-            val aiBackgroundWithNonFaceSubject = f.aiSubjectSaliency in 0f..0.15f &&
+            val aiBackgroundWithNonFaceSubject = !depthConfirmedForeground && !isSamePlaneForegroundPeer &&
+                f.aiSubjectSaliency in 0f..0.15f &&
                 relW < 0.090f && (
                     hasSalientNonFaceSubjectElsewhere ||
                         relW < 0.064f ||
@@ -1642,7 +1734,9 @@ object FaceClusteringEngine {
             // 2. Out-of-focus bokeh OR motion-blurred passerby walking across the frame edge.
             //    Protect crisp co-subjects standing right next to a super-sharp partner (absolute sharpness
             //    ceiling `< 12.0f` on the non-edge clause + foreground subject saliency guard!).
+            val sharpPosedBackRowProtection = isPosedGroupMember && f.sharpnessScore >= 8.5f
             val bokehBlurredBackground = !aiConfirmedForegroundSubject &&
+                !sharpPosedBackRowProtection &&
                 maxForegroundSharpness >= 16f &&
                 relW < maxRelWidth * 0.65f &&
                 relW < 0.085f &&
@@ -1655,6 +1749,7 @@ object FaceClusteringEngine {
                 (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.45f)
             val largeMotionBlurredPasserby = !aiConfirmedForegroundSubject &&
                 !isFullSizeCentralCoSubject &&
+                !sharpPosedBackRowProtection &&
                 relW < 0.16f && (
                     (maxForegroundSharpness >= 12f && f.sharpnessScore > 0f &&
                         f.sharpnessScore < 12.0f &&
@@ -1692,7 +1787,7 @@ object FaceClusteringEngine {
                 pureCrowdZeroSubject ||
                 edgeTurnedSilhouette ||
                 dwarfedByForeground
-            result[f.index] = if ((!smallChildInGroup && aiOrCrowdPasserby) ||
+            result[f.index] = if ((!smallChildInGroup && !isPosedGroupMember && aiOrCrowdPasserby) ||
                 bokehBlurredBackground ||
                 largeMotionBlurredPasserby ||
                 tinyStrayInNonGroup
@@ -4799,7 +4894,8 @@ object FaceClusteringEngine {
         clusters: List<ClusterCandidate>,
         rejectedPairs: Set<String> = emptySet(),
         maxSuggestions: Int = 6,
-        maxEvaluatedClusters: Int = 400
+        maxEvaluatedClusters: Int = 400,
+        preferredPairKeys: List<String> = emptyList()
     ): List<MergeSuggestion> {
         if (clusters.size < 2) return emptyList()
         val sorted = clusters.sortedWith(
@@ -4928,12 +5024,28 @@ object FaceClusteringEngine {
         )
         val usedIds = HashSet<String>()
         val selected = mutableListOf<MergeSuggestion>()
+        // Preserve already-queued pairs FIRST in their existing order so a newly discovered higher-scoring
+        // pair for the same person NEVER evicts the card the user is actively looking at!
+        if (preferredPairKeys.isNotEmpty() && rawPairs.isNotEmpty()) {
+            val rawByKey = HashMap<String, MergeSuggestion>(rawPairs.size * 2)
+            for (pair in rawPairs) {
+                rawByKey.putIfAbsent(canonicalPairKey(pair.targetPersonId, pair.sourcePersonId), pair)
+            }
+            for (prefKey in preferredPairKeys) {
+                if (selected.size >= maxSuggestions) break
+                val pair = rawByKey[prefKey] ?: continue
+                if (pair.targetPersonId in usedIds || pair.sourcePersonId in usedIds) continue
+                usedIds.add(pair.targetPersonId)
+                usedIds.add(pair.sourcePersonId)
+                selected.add(pair)
+            }
+        }
         for (pair in rawPairs) {
+            if (selected.size >= maxSuggestions) break
             if (pair.targetPersonId in usedIds || pair.sourcePersonId in usedIds) continue
             usedIds.add(pair.targetPersonId)
             usedIds.add(pair.sourcePersonId)
             selected.add(pair)
-            if (selected.size >= maxSuggestions) break
         }
         return selected
     }

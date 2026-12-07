@@ -89,7 +89,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val score: Float,
         val isPerson: Boolean,
         val isAnimal: Boolean,
-        val neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+        val neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        val corePositivePoints: List<Pair<Float, Float>> = emptyList()
     )
 
     private data class TensorSpec(
@@ -988,22 +989,86 @@ class SemanticSegmentationEngine(private val context: Context) {
             }
             val winner = covering.maxByOrNull { it.second }?.first ?: return null
 
-            // Collect nearby distinct neighbor boxes (other people/pets/objects) for negative prompt separation
+            // Collect nearby distinct neighbor boxes (other people/pets/separate objects) for
+            // negative prompt separation. Crucially, when lifting a PERSON, do NOT treat handheld
+            // props/accessories sitting inside their body/hands (laptop, phone, cup, backpack, bag,
+            // book, tie, etc.) as negative exclusions — otherwise lifting a person holding a laptop
+            // punches a rectangular hole right through their chest and fingers!
             val pad = 0.08f
+            val winnerIsPerson = winner.classId == COCO_CLASS_PERSON
             val neighbors = keptAll
                 .asSequence()
                 .filter { other ->
-                    other !== winner &&
-                        PersonMemoryEngine.computeIoU(other.origBox, winner.origBox) < 0.52f &&
-                        other.origBox.right >= winner.origBox.left - pad &&
-                        other.origBox.left <= winner.origBox.right + pad &&
-                        other.origBox.bottom >= winner.origBox.top - pad &&
-                        other.origBox.top <= winner.origBox.bottom + pad
+                    if (other === winner) return@filter false
+                    val ob = other.origBox
+                    val wb = winner.origBox
+                    if (PersonMemoryEngine.computeIoU(ob, wb) >= 0.52f) return@filter false
+                    val near = ob.right >= wb.left - pad &&
+                        ob.left <= wb.right + pad &&
+                        ob.bottom >= wb.top - pad &&
+                        ob.top <= wb.bottom + pad
+                    if (!near) return@filter false
+                    if (winnerIsPerson && other.classId != COCO_CLASS_PERSON && other.classId !in COCO_ANIMAL_CLASSES) {
+                        val ix0 = max(ob.left, wb.left)
+                        val iy0 = max(ob.top, wb.top)
+                        val ix1 = min(ob.right, wb.right)
+                        val iy1 = min(ob.bottom, wb.bottom)
+                        val interArea = (ix1 - ix0).coerceAtLeast(0f) * (iy1 - iy0).coerceAtLeast(0f)
+                        val containment = interArea / ob.area.coerceAtLeast(1e-5f)
+                        if (containment >= 0.40f) return@filter false
+                    }
+                    true
                 }
                 .sortedByDescending { it.score }
                 .map { it.origBox }
                 .take(4)
                 .toList()
+
+            // Sample up to 4 well-spread high-confidence interior points across the winner's actual
+            // 160x160 YOLO11m-seg pixel instance mask (head/upper, torso/mid, lower/legs, sides) so
+            // EdgeSAM lifts the ENTIRE person/pet/object instead of forgetting hair, sleeves, or shoes!
+            fun maskProbAtNorm(gx: Float, gy: Float): Float {
+                val px = (((snap.padX + gx.coerceIn(0f, 1f) * snap.drawW) * invIn) * pW - 0.5f)
+                    .roundToInt().coerceIn(0, pW - 1)
+                val py = (((snap.padY + gy.coerceIn(0f, 1f) * snap.drawH) * invIn) * pH - 0.5f)
+                    .roundToInt().coerceIn(0, pH - 1)
+                val baseOff = (py * pW + px) * pC
+                var dot = 0f
+                if (isInt8Proto) {
+                    for (c in 0 until pC) {
+                        dot += ((pBuf.get(baseOff + c).toInt() - protoZp) * protoScale) * winner.maskCoefs[c]
+                    }
+                } else {
+                    for (c in 0 until pC) {
+                        dot += readDequantized(pBuf, pSpec, baseOff + c) * winner.maskCoefs[c]
+                    }
+                }
+                return sigmoid(dot)
+            }
+            val wb = winner.origBox
+            val corePoints = ArrayList<Pair<Float, Float>>(4)
+            val probes = arrayOf(
+                (wb.left + wb.width * 0.50f) to (wb.top + wb.height * 0.18f),
+                (wb.left + wb.width * 0.50f) to (wb.top + wb.height * 0.48f),
+                (wb.left + wb.width * 0.50f) to (wb.top + wb.height * 0.78f),
+                (wb.left + wb.width * 0.30f) to (wb.top + wb.height * 0.52f),
+                (wb.left + wb.width * 0.70f) to (wb.top + wb.height * 0.52f)
+            )
+            val minSep = max(0.045f, minOf(wb.width, wb.height) * 0.22f)
+            for ((px, py) in probes) {
+                if (corePoints.size >= 4) break
+                if (kotlin.math.hypot((px - nx).toDouble(), (py - ny).toDouble()).toFloat() < minSep) continue
+                if (corePoints.any { kotlin.math.hypot((it.first - px).toDouble(), (it.second - py).toDouble()).toFloat() < minSep }) {
+                    continue
+                }
+                // Confirm pixel sits confidently inside the winner's mask and NOT inside a neighbor box
+                val inNeighbor = neighbors.any { nb ->
+                    px in (nb.left + 0.01f)..(nb.right - 0.01f) && py in (nb.top + 0.01f)..(nb.bottom - 0.01f)
+                }
+                if (!inNeighbor && maskProbAtNorm(px, py) >= 0.68f) {
+                    corePoints.add(px to py)
+                }
+            }
 
             return DetectedTapObject(
                 box = winner.origBox,
@@ -1011,7 +1076,8 @@ class SemanticSegmentationEngine(private val context: Context) {
                 score = winner.score,
                 isPerson = winner.classId == COCO_CLASS_PERSON,
                 isAnimal = winner.classId in COCO_ANIMAL_CLASSES,
-                neighborBoxes = neighbors
+                neighborBoxes = neighbors,
+                corePositivePoints = corePoints
             )
         }
     }

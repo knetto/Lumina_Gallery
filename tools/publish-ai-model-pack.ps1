@@ -29,6 +29,7 @@ $displayNames = @{
     'edge_sam_3x_encoder.onnx'          = 'EdgeSAM 3x Encoder'
     'yolo11m-seg-int8.tflite'           = 'YOLO11m-seg Object & Pet Masks'
     'depth_anything_v2_vits_int8.onnx'  = 'DepthAnything V2 Poster Guard'
+    'rmbg_1_4_uint8.onnx'               = 'BRIA RMBG-1.4 Studio Cutout'
     'pet_embedder_dinov2_base_int8.onnx'= 'DINOv2-Base Pet Re-ID'
     'siglip2_base_256_vision_int8.onnx' = 'SigLIP 2 Vision Search'
     'glintr100.onnx'                    = 'ArcFace GlintR100 Face Re-ID'
@@ -36,8 +37,8 @@ $displayNames = @{
 }
 
 $files = Get-ChildItem -Path $modelsDir -File | Sort-Object Length
-if ($files.Count -lt 11) {
-    throw "Expected 11 flagship model files in $modelsDir, found $($files.Count)"
+if ($files.Count -lt 12) {
+    throw "Expected 12 flagship model files in $modelsDir, found $($files.Count)"
 }
 
 $entries = @()

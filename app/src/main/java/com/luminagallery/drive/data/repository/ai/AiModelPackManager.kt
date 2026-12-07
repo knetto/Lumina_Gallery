@@ -631,21 +631,28 @@ class AiModelPackManager(
                 fileName = "depth_anything_v2_vits_int8.onnx",
                 displayName = "DepthAnything V2 Poster Guard",
                 sizeBytes = 27_258_801L,
-                sha256 = "01aa7a23de3f4a0ee1a2bb9997e6918104c85a9f95dea46d27b9b3fb0c6b9001",
+                sha256 = "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d",
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/depth_anything_v2_vits_int8.onnx"
+            ),
+            AiModelFileSpec(
+                fileName = "rmbg_1_4_uint8.onnx",
+                displayName = "BRIA RMBG-1.4 Studio Cutout",
+                sizeBytes = 44_403_226L,
+                sha256 = "a6648479275dfd0ede0f3a8abc20aa5c437b394681b05e5af6d268250aaf40f3",
+                downloadUrl = "$MODEL_DOWNLOAD_BASE/rmbg_1_4_uint8.onnx"
             ),
             AiModelFileSpec(
                 fileName = "pet_embedder_dinov2_base_int8.onnx",
                 displayName = "DINOv2-Base Pet Re-ID",
-                sizeBytes = 90_967_836L,
-                sha256 = "86fd90db3d32b725815dffc88a191c8d7d97a6bc551c33fa8d6e35c15367e99f",
+                sizeBytes = 90_948_899L,
+                sha256 = "553e226967f5a58344a9f5abbe4355acd8316ea96edff09b1cd478b0831d7ebd",
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_dinov2_base_int8.onnx"
             ),
             AiModelFileSpec(
                 fileName = "siglip2_base_256_vision_int8.onnx",
                 displayName = "SigLIP 2 Vision Search",
                 sizeBytes = 94_737_653L,
-                sha256 = "8243a496e524bf8fa19830ff42a40a4bae2e97acc2e288d4ae97601edf954977",
+                sha256 = "f2eb8ccfa3dc0b3761d9ea9a39554fe0f2be71b247ad7f68a80720ec88895650",
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/siglip2_base_256_vision_int8.onnx"
             ),
             AiModelFileSpec(

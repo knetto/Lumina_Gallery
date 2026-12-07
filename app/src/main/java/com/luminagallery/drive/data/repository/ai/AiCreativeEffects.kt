@@ -288,8 +288,10 @@ internal object AiCreativeMath {
     }
 
     /**
-     * Pulls semi-transparent rim pixel RGB (`alpha in 1..244`) cleanly toward nearby solid
-     * foreground pixels (`alpha >= 245`), eliminating colored background halos along hair/edges.
+     * Color-similarity-aware foreground RGB decontamination: pulls semi-transparent rim pixels
+     * (`alpha in 1..244`) cleanly toward nearby solid foreground pixels (`alpha >= 245`) that share
+     * similar hue/tone — erasing colored background fringes along hair, fur, and solid-colored
+     * garments WITHOUT smearing dark sleeves onto light skin or vice versa!
      */
     fun decontaminateEdgeRgbInPlace(
         rgbPixels: IntArray,
@@ -301,12 +303,19 @@ internal object AiCreativeMath {
         val total = width * height
         if (total <= 0 || rgbPixels.size < total || alpha.size < total || radius <= 0) return
         val snapshot = rgbPixels.copyOf()
+        val invColorSigmaSq = 1f / (2f * 48f * 48f * 3f)
         for (y in 0 until height) {
             val row = y * width
             for (x in 0 until width) {
                 val idx = row + x
                 val a = alpha[idx]
                 if (a !in 1..244) continue
+                val cur = snapshot[idx]
+                val cr = ((cur ushr 16) and 0xFF).toFloat()
+                val cg = ((cur ushr 8) and 0xFF).toFloat()
+                val cb = (cur and 0xFF).toFloat()
+                val curAlphaFrac = a / 255f
+
                 var sumW = 0f
                 var sumR = 0f
                 var sumG = 0f
@@ -322,23 +331,35 @@ internal object AiCreativeMath {
                         val nIdx = nRow + nx
                         if (alpha[nIdx] < 245) continue
                         val dx = nx - x
-                        val w = 1f / (dx * dx + dy * dy + 0.5f)
+                        val spatialW = 1f / (dx * dx + dy * dy + 0.5f)
                         val px = snapshot[nIdx]
+                        val pr = ((px ushr 16) and 0xFF).toFloat()
+                        val pg = ((px ushr 8) and 0xFF).toFloat()
+                        val pb = (px and 0xFF).toFloat()
+                        // Weight strongly by color affinity when pixel is moderately opaque (> 30%)
+                        // so dark hair pulls from hair and light skin pulls from skin; fall back to
+                        // pure spatial proximity on whisper-thin outer wispy fringes (< 20% alpha).
+                        val dr = pr - cr
+                        val dg = pg - cg
+                        val db = pb - cb
+                        val cDistSq = dr * dr + dg * dg + db * db
+                        val colorAff = if (curAlphaFrac >= 0.25f) {
+                            (0.15f + 0.85f * exp((-cDistSq * invColorSigmaSq).toDouble()).toFloat())
+                        } else {
+                            1f
+                        }
+                        val w = spatialW * colorAff
                         sumW += w
-                        sumR += ((px ushr 16) and 0xFF) * w
-                        sumG += ((px ushr 8) and 0xFF) * w
-                        sumB += (px and 0xFF) * w
+                        sumR += pr * w
+                        sumG += pg * w
+                        sumB += pb * w
                     }
                 }
                 if (sumW > 0f) {
                     val fgR = sumR / sumW
                     val fgG = sumG / sumW
                     val fgB = sumB / sumW
-                    val cur = snapshot[idx]
-                    val cr = ((cur ushr 16) and 0xFF).toFloat()
-                    val cg = ((cur ushr 8) and 0xFF).toFloat()
-                    val cb = (cur and 0xFF).toFloat()
-                    val blend = (((245 - a) / 244f).coerceIn(0f, 1f) * 0.85f)
+                    val blend = (((245 - a) / 244f).coerceIn(0f, 1f) * 0.88f)
                     val nr = (cr + (fgR - cr) * blend).roundToInt().coerceIn(0, 255)
                     val ng = (cg + (fgG - cg) * blend).roundToInt().coerceIn(0, 255)
                     val nb = (cb + (fgB - cb) * blend).roundToInt().coerceIn(0, 255)
@@ -599,17 +620,18 @@ internal object AiCreativeMath {
         // Only engage when the held subject clearly stands in front of a deeper background plane
         if (separation < 0.11f) return false
 
-        // Softly suppress outer boundary leaks whose 3D depth clearly sits on the far background plane
-        val farCut = fgMed - separation * 0.72f
+        // Softly suppress outer boundary leaks & cast shadows on plain walls/floors whose 3D depth
+        // clearly sits on the far background plane (while NEVER touching foreground-plane shadows!)
+        val farCut = fgMed - separation * 0.68f
         val safeKeep = fgMed - separation * 0.34f
         for (idx in 0 until total) {
             val a = alpha[idx]
-            if (a in 0.02f..0.88f) {
+            if (a in 0.02f..0.93f) {
                 val d = depth[idx]
                 if (d < safeKeep) {
                     val keepWeight = smoothstep(farCut, safeKeep, d)
-                    // Gently preserve strong confident core edges while decisively vetoing weak background leaks
-                    val floor = smoothstep(0.65f, 0.90f, a) * 0.55f
+                    // Gently preserve strong confident core edges while decisively vetoing background-plane shadows
+                    val floor = smoothstep(0.76f, 0.94f, a) * 0.45f
                     alpha[idx] = (a * maxOf(keepWeight, floor)).coerceIn(0f, 1f)
                 }
             }
@@ -948,20 +970,27 @@ internal object AiCreativeMath {
         width: Int,
         height: Int,
         upscaleFactor: Float = 2f,
-        depthGuide: FloatArray? = null
+        depthGuide: FloatArray? = null,
+        isHighResMatte: Boolean = false
     ): FloatArray {
         val total = width * height
         if (total <= 0 || alpha.size < total || rgbPixels.size < total) return alpha.copyOf()
 
-        // 1. Pre-smooth upsampled neural matte so coarse mask staircases melt into smooth curves
-        val preSmoothR = (upscaleFactor * 0.60f).roundToInt().coerceIn(2, 5)
+        // 1. Pre-smooth ONLY coarse neural masks; preserve BRIA RMBG-1.4's crisp native wispy hair!
         val smoothed = alpha.copyOf()
-        smoothFloatGaussianInPlace(smoothed, width, height, radius = preSmoothR, passes = 2)
+        if (isHighResMatte) {
+            if (upscaleFactor > 1.65f) {
+                smoothFloatGaussianInPlace(smoothed, width, height, radius = 1, passes = 1)
+            }
+        } else {
+            val preSmoothR = (upscaleFactor * 0.55f).roundToInt().coerceIn(2, 5)
+            smoothFloatGaussianInPlace(smoothed, width, height, radius = preSmoothR, passes = 2)
+        }
 
         // 2. Seal enclosed interior holes (eyes, pupils, glasses lenses, shiny noses) BEFORE matting
         fillSmallInteriorHolesInPlace(smoothed, width, height, maxHoleFraction = 0.045f)
 
-        // 3. Optional 3D Depth background-wall veto before edge snapping
+        // 3. Optional 3D Depth background-plane shadow/wall veto before edge snapping
         if (depthGuide != null && depthGuide.size >= total) {
             applyDepthBoundaryGuardInPlace(smoothed, depthGuide, width, height)
         }
@@ -969,8 +998,11 @@ internal object AiCreativeMath {
         // 4. Build a true EXTERIOR-SILHOUETTE-ONLY plateau trimap corridor so interior eyes/glasses
         // can NEVER enter the guided filter band or turn hollow!
         val isExteriorBg = computeExteriorBackgroundMask(smoothed, width, height, threshold = 0.45f)
-        val coarseR = (upscaleFactor * 1.45f).roundToInt().coerceIn(7, 13)
-        val bandR = (upscaleFactor * 1.20f).roundToInt().coerceIn(5, 10)
+        val bandR = if (isHighResMatte) {
+            (upscaleFactor * 0.85f).roundToInt().coerceIn(3, 6)
+        } else {
+            (upscaleFactor * 1.15f).roundToInt().coerceIn(5, 10)
+        }
         val bandInt = IntArray(total)
         for (y in 0 until height) {
             val row = y * width
@@ -990,33 +1022,57 @@ internal object AiCreativeMath {
         val bandWeight = FloatArray(total) { i -> dilatedBand[i] / 255f }
         smoothFloatGaussianInPlace(bandWeight, width, height, radius = 2, passes = 1)
 
-        // 5. Coarse Fast Guided Filter -> pulls misaligned coarse edges onto high-res RGB contours
-        val coarseGuided = guidedFilterAlphaRgb(
-            rgbPixels = rgbPixels,
-            alpha = smoothed,
-            width = width,
-            height = height,
-            radius = coarseR,
-            eps = 0.0018f,
-            depthGuide = depthGuide,
-            maxGuideDim = 320
-        )
-        for (i in 0 until total) {
-            coarseGuided[i] = smoothstep(0.14f, 0.86f, coarseGuided[i])
+        val guidedResult: FloatArray
+        if (isHighResMatte) {
+            // High-res studio matte (BRIA RMBG-1.4): gentle single fine guided pass with higher eps
+            // prevents plain-color shadow noise while snapping crisp edges to full 1440px RGB and
+            // preserving delicate continuous hair/fur translucency!
+            val fineR = if (minOf(width, height) >= 360) 4 else 2
+            val fineGuided = guidedFilterAlphaRgb(
+                rgbPixels = rgbPixels,
+                alpha = smoothed,
+                width = width,
+                height = height,
+                radius = fineR,
+                eps = 0.0048f,
+                depthGuide = depthGuide,
+                maxGuideDim = 480
+            )
+            guidedResult = FloatArray(total) { i ->
+                // Preserve native soft RMBG alpha (55%) + gentle RGB/Depth micro-snapping (45%)
+                val mixed = smoothed[i] * 0.55f + fineGuided[i] * 0.45f
+                smoothstep(0.04f, 0.96f, mixed)
+            }
+        } else {
+            // Coarse fallback matte (EdgeSAM 256px / U2-Net-P 320px): smooth plain-color-safe eps
+            // prevents flat-colored walls & shadowed shirts from shattering into jagged bites!
+            val coarseR = (upscaleFactor * 1.40f).roundToInt().coerceIn(6, 12)
+            val coarseGuided = guidedFilterAlphaRgb(
+                rgbPixels = rgbPixels,
+                alpha = smoothed,
+                width = width,
+                height = height,
+                radius = coarseR,
+                eps = 0.0042f,
+                depthGuide = depthGuide,
+                maxGuideDim = 320
+            )
+            for (i in 0 until total) {
+                coarseGuided[i] = smoothstep(0.09f, 0.91f, coarseGuided[i])
+            }
+            val fineR = if (minOf(width, height) >= 320) 4 else 2
+            val fineGuided = guidedFilterAlphaRgb(
+                rgbPixels = rgbPixels,
+                alpha = coarseGuided,
+                width = width,
+                height = height,
+                radius = fineR,
+                eps = 0.0022f,
+                depthGuide = null,
+                maxGuideDim = 448
+            )
+            guidedResult = FloatArray(total) { i -> smoothstep(0.06f, 0.94f, fineGuided[i]) }
         }
-
-        // 6. Fine Fast Guided Filter -> locks razor-sharp sub-pixel hair, fur & crisp hard edges
-        val fineR = if (minOf(width, height) >= 320) 4 else 2
-        val fineGuided = guidedFilterAlphaRgb(
-            rgbPixels = rgbPixels,
-            alpha = coarseGuided,
-            width = width,
-            height = height,
-            radius = fineR,
-            eps = 0.00065f,
-            depthGuide = null,
-            maxGuideDim = 448
-        )
 
         // 7. Exterior-silhouette trimap composite (solid interior stays 100% opaque, zero hollow eyes!)
         val out = FloatArray(total)
@@ -1025,9 +1081,10 @@ internal object AiCreativeMath {
             val solid = if (!isExteriorBg[i]) 1f else 0f
             out[i] = if (bw <= 0.001f) {
                 solid
+            } else if (bw >= 0.995f) {
+                guidedResult[i]
             } else {
-                val blended = if (bw >= 0.995f) fineGuided[i] else solid * (1f - bw) + fineGuided[i] * bw
-                smoothstep(0.05f, 0.95f, blended)
+                (solid * (1f - bw) + guidedResult[i] * bw).coerceIn(0f, 1f)
             }
         }
 
@@ -1278,7 +1335,8 @@ internal object AiCreativeBitmapRenderer {
         maskCropBox: PersonMemoryEngine.FaceBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f),
         depthMap: DepthSubjectEngine.DepthMap? = null,
         seedNormX: Float? = null,
-        seedNormY: Float? = null
+        seedNormY: Float? = null,
+        isHighResMatte: Boolean = false
     ): LiftedSubjectCutout? {
         val w = source.width
         val h = source.height
@@ -1375,14 +1433,15 @@ internal object AiCreativeBitmapRenderer {
             }
         }
 
-        // 3. Fast two-scale RGB(+Depth) Guided Filter matting + exterior-silhouette eye protection + connected cleanup
+        // 3. Fast RGB(+Depth) Guided Filter matting + exterior-silhouette eye protection + connected cleanup
         val refined = AiCreativeMath.refineCutoutAlphaGuided(
             alpha = cropAlpha,
             rgbPixels = srcPixels,
             width = cw,
             height = ch,
             upscaleFactor = upscaleFactor,
-            depthGuide = cropDepth
+            depthGuide = cropDepth,
+            isHighResMatte = isHighResMatte
         )
         val localSeedX = if (seedNormX != null) {
             ((seedNormX * w - cropL).roundToInt()).coerceIn(0, cw - 1)

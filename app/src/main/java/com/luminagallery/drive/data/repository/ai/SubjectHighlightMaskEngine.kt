@@ -690,6 +690,91 @@ internal object SubjectMaskMath {
     }
 
     /**
+     * Quality validator for whole-pet EdgeSAM highlight mattes: ensures the mask genuinely traces
+     * the detected pet rather than collapsing into a microscopic sliver, shifting onto an owner, or
+     * bleeding across the background in dark/crowded photos. Returning `false` lets the Viewer fall
+     * back cleanly to sleek rounded camera focus brackets instead of a messy mask.
+     */
+    fun isCleanPetHighlightMask(
+        alpha: FloatArray,
+        width: Int,
+        height: Int,
+        targetInWorkingCrop: PersonMemoryEngine.FaceBox
+    ): Boolean {
+        val total = width * height
+        if (total <= 0 || alpha.size < total || !targetInWorkingCrop.isValidBox) return false
+
+        val tx0 = (targetInWorkingCrop.left * width).toInt().coerceIn(0, width - 1)
+        val tx1 = (targetInWorkingCrop.right * width).toInt().coerceIn(tx0 + 1, width)
+        val ty0 = (targetInWorkingCrop.top * height).toInt().coerceIn(0, height - 1)
+        val ty1 = (targetInWorkingCrop.bottom * height).toInt().coerceIn(ty0 + 1, height)
+
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        var fgCount = 0
+        var inTargetFg = 0
+        var borderFg = 0
+        var borderTotal = 0
+        val targetAreaPx = ((tx1 - tx0) * (ty1 - ty0)).coerceAtLeast(1)
+
+        for (y in 0 until height) {
+            val row = y * width
+            val isBorderY = y <= 1 || y >= height - 2
+            val inTargetY = y in ty0 until ty1
+            for (x in 0 until width) {
+                val isFg = alpha[row + x] >= 0.45f
+                if (isBorderY || x <= 1 || x >= width - 2) {
+                    borderTotal++
+                    if (isFg) borderFg++
+                }
+                if (isFg) {
+                    fgCount++
+                    if (inTargetY && x in tx0 until tx1) inTargetFg++
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (fgCount < 24 || maxX < minX || maxY < minY) return false
+
+        val targetCoverage = inTargetFg.toFloat() / targetAreaPx.toFloat()
+        if (targetCoverage < 0.18f) return false
+
+        val invW = 1f / width.toFloat()
+        val invH = 1f / height.toFloat()
+        val maskBox = PersonMemoryEngine.FaceBox(
+            left = (minX * invW).coerceIn(0f, 1f),
+            top = (minY * invH).coerceIn(0f, 1f),
+            right = ((maxX + 1) * invW).coerceIn(0f, 1f),
+            bottom = ((maxY + 1) * invH).coerceIn(0f, 1f)
+        )
+        val boxIou = PersonMemoryEngine.computeIoU(maskBox, targetInWorkingCrop)
+        if (boxIou < 0.34f) return false
+
+        val areaRatio = maskBox.area / targetInWorkingCrop.area.coerceAtLeast(1e-4f)
+        if (areaRatio > 2.65f) return false
+
+        // Reject dark/crowded background explosions bleeding into 3+ corners of the crop
+        val cPad = (min(width, height) / 32).coerceIn(2, 6)
+        val cornersHit = listOf(
+            cPad to cPad,
+            (width - 1 - cPad) to cPad,
+            cPad to (height - 1 - cPad),
+            (width - 1 - cPad) to (height - 1 - cPad)
+        ).count { (cx, cy) -> alpha[cy * width + cx] >= 0.45f }
+        val borderFrac = if (borderTotal > 0) borderFg.toFloat() / borderTotal.toFloat() else 0f
+        if (targetInWorkingCrop.area < 0.70f && cornersHit >= 3 && borderFrac > 0.45f) {
+            return false
+        }
+
+        return true
+    }
+
+    /**
      * O(W*H) separable box-blur smoothing pass for float alpha mattes (2 passes approximate a silky
      * Gaussian kernel that rounds off jagged low-res staircase edges into fluid organic curves).
      */
@@ -1290,6 +1375,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 ?: computeZoomCropBoxForTarget(imgW, imgH, targetBox)
 
             val workingCropBox: PersonMemoryEngine.FaceBox
+            val targetInWorkingCrop: PersonMemoryEngine.FaceBox
             val fullAlpha: FloatArray
             if (zoomBox != null) {
                 // Direct high-res zoomed EdgeSAM pass on the pet crop (3×–5× sharper ears, fur & tails!)
@@ -1314,6 +1400,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                     right = toZoomX(targetBox.right),
                     bottom = toZoomY(targetBox.bottom)
                 )
+                targetInWorkingCrop = petInZoom
                 val negPts = humanFaceBoxes.filter { hf ->
                     hf.isValidBox && PersonMemoryEngine.computeIoU(hf, targetBox) < 0.50f &&
                         hf.centerX in workingCropBox.left..workingCropBox.right &&
@@ -1345,6 +1432,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             } else {
                 // Large close-up pet filling most of the photo -> cached full-photo embedding
                 workingCropBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f)
+                targetInWorkingCrop = targetBox
                 val emb = ensurePhotoSamEmbeddingLocked(enc, source, photoKey) ?: return null
                 val negPts = humanFaceBoxes.filter { hf ->
                     hf.isValidBox && PersonMemoryEngine.computeIoU(hf, targetBox) < 0.50f &&
@@ -1417,6 +1505,18 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 height = SAM_MASK_SIZE,
                 maxHoleFraction = 0.045f
             )
+
+            // Reject noisy/collapsed/bleeding pet masks so the Viewer cleanly falls back to
+            // crisp rounded camera focus brackets rather than showing a jagged halo.
+            if (isPet && !SubjectMaskMath.isCleanPetHighlightMask(
+                    alpha = fusedAlpha,
+                    width = SAM_MASK_SIZE,
+                    height = SAM_MASK_SIZE,
+                    targetInWorkingCrop = targetInWorkingCrop
+                )
+            ) {
+                return null
+            }
 
             var minX = SAM_MASK_SIZE
             var minY = SAM_MASK_SIZE
@@ -1540,7 +1640,8 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         guidedBox: PersonMemoryEngine.FaceBox,
         tapNormX: Float,
         tapNormY: Float,
-        neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+        neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        extraPositivePoints: List<Pair<Float, Float>> = emptyList()
     ): PointAlphaMaskResult? = synchronized(samLock) {
         if (source.width < 48 || source.height < 48 || !zoomBox.isValidBox || !guidedBox.isValidBox) return null
         val (enc, dec) = ensureSamSessions() ?: return null
@@ -1585,11 +1686,24 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 }
             }
 
+            val posPts = ArrayList<Pair<Float, Float>>(4)
+            posPts.add(tapZx to tapZy)
+            for ((ex, ey) in extraPositivePoints) {
+                if (posPts.size >= 4) break
+                if (ex in actualZoomBox.left..actualZoomBox.right && ey in actualZoomBox.top..actualZoomBox.bottom) {
+                    val zx = toZoomX(ex)
+                    val zy = toZoomY(ey)
+                    if (posPts.all { hypot(it.first - zx, it.second - zy) >= 0.08f }) {
+                        posPts.add(zx to zy)
+                    }
+                }
+            }
+
             val zoomedAlpha = decodeSamMaskLocked(
                 dec = dec,
                 emb = zoomEmb,
                 boxPrompt = objInZoom,
-                positivePoints = listOf(tapZx to tapZy),
+                positivePoints = posPts,
                 negativePoints = negPts,
                 tapNormX = tapZx,
                 tapNormY = tapZy,
@@ -1654,7 +1768,8 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         tapNormY: Float,
         hintBox: PersonMemoryEngine.FaceBox? = null,
         guidedBox: PersonMemoryEngine.FaceBox? = null,
-        neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+        neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        extraPositivePoints: List<Pair<Float, Float>> = emptyList()
     ): PointAlphaMaskResult? = synchronized(samLock) {
         if (source.width < 32 || source.height < 32) return null
         val (enc, dec) = ensureSamSessions() ?: return null
@@ -1663,14 +1778,22 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             val nx = tapNormX.coerceIn(0f, 1f)
             val ny = tapNormY.coerceIn(0f, 1f)
 
-            // Stage 1: Global Grounded (box+point+negatives) OR open-vocabulary point prompt
+            // Stage 1: Global Grounded (box+multi-point+negatives) OR open-vocabulary point prompt
             val pass1Alpha: FloatArray = run {
                 val grounded = if (guidedBox != null && guidedBox.isValidBox) {
+                    val posPts = ArrayList<Pair<Float, Float>>(4)
+                    posPts.add(nx to ny)
+                    for ((ex, ey) in extraPositivePoints) {
+                        if (posPts.size >= 4) break
+                        if (posPts.all { hypot(it.first - ex, it.second - ey) >= 0.04f }) {
+                            posPts.add(ex.coerceIn(0f, 1f) to ey.coerceIn(0f, 1f))
+                        }
+                    }
                     decodeSamMaskLocked(
                         dec = dec,
                         emb = emb,
                         boxPrompt = guidedBox,
-                        positivePoints = listOf(nx to ny),
+                        positivePoints = posPts,
                         negativePoints = neighborBoxes.take(3).mapNotNull { nb ->
                             val cx = nb.centerX
                             val cy = nb.centerY

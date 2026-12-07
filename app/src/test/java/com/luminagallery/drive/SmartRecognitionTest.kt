@@ -7025,6 +7025,16 @@ class SmartRecognitionTest {
         val flatMetrics = com.luminagallery.drive.data.repository.ai.DepthSubjectScorer.measureFaceFlatness(flatMap, w, h, box)
         assertNotNull(flatMetrics)
         assertTrue("Flat window poster must flag as flat plane", flatMetrics!!.isLikelyFlatPrintedPlane)
+        assertTrue("Flat window poster must also flag as flush/recessed in wall", flatMetrics.isFlushOrRecessedInWall)
+
+        // Angled storefront window (linear depth slant across glass, recessed/flush relative to frame)
+        val slantedWall = FloatArray(w * h) { idx ->
+            val x = idx % w
+            0.35f + (x / w.toFloat()) * 0.14f
+        }
+        val slantedMetrics = com.luminagallery.drive.data.repository.ai.DepthSubjectScorer.measureFaceFlatness(slantedWall, w, h, box)
+        assertNotNull(slantedMetrics)
+        assertTrue("Angled storefront window poster must flag as flush/recessed in wall", slantedMetrics!!.isFlushOrRecessedInWall)
 
         val headMap = FloatArray(w * h) { idx ->
             val x = idx % w; val y = idx / w
@@ -7749,6 +7759,595 @@ class SmartRecognitionTest {
         assertEquals(
             SmartLibraryScanWorker.OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI,
             wifiWaitPlan.action
+        )
+    }
+
+    @Test
+    fun subjectVerificationJury_faceAndPetVerdictsAndSamePhotoDedupAndCleanupSafety() {
+        val jury = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
+        val faceN = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.entries.size
+        val petN = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.entries.size
+
+        fun faceScores(vararg overrides: Pair<com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept, Float>): FloatArray {
+            val arr = FloatArray(faceN) { 0.050f }
+            for ((c, v) in overrides) arr[c.ordinal] = v
+            return arr
+        }
+
+        fun petScores(vararg overrides: Pair<com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept, Float>): FloatArray {
+            val arr = FloatArray(petN) { 0.045f }
+            for ((c, v) in overrides) arr[c.ordinal] = v
+            return arr
+        }
+
+        // 1. Real living human portrait passes cleanly
+        val realHuman = jury.judgeFace(
+            tightScores = faceScores(com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.115f),
+            wideScores = faceScores(com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.110f),
+            temperature = 110f
+        )
+        assertFalse("Real human must be accepted: $realHuman", realHuman.reject)
+        assertTrue("Real human prob should be high: ${realHuman.realHumanProb}", realHuman.realHumanProb > 0.85f)
+
+        // 2. Painted book cover (Witcher) rejected decisively
+        val witcherCover = jury.judgeFace(
+            tightScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.082f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.ILLUSTRATION to 0.112f
+            ),
+            wideScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.075f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.ILLUSTRATION to 0.118f
+            ),
+            temperature = 110f
+        )
+        assertTrue("Painted book cover must be rejected: $witcherCover", witcherCover.reject)
+
+        // 3. Photorealistic storefront window poster (Swarovski): tight looks real, wide reveals poster!
+        val swarovskiPoster = jury.judgeFace(
+            tightScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.110f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.POSTER_PRINT to 0.085f
+            ),
+            wideScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.084f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.POSTER_PRINT to 0.112f
+            ),
+            isDepthFlatPlane = false,
+            temperature = 110f
+        )
+        assertTrue("Storefront poster revealed by wide context must be rejected: $swarovskiPoster", swarovskiPoster.reject)
+
+        // 4. Flat-plane depth tie-breaker rejects unsure photorealistic poster while keeping real 3D face
+        val unsurePosterFlat = jury.judgeFace(
+            tightScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.098f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.POSTER_PRINT to 0.097f
+            ),
+            wideScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.095f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.POSTER_PRINT to 0.096f
+            ),
+            isDepthFlatPlane = true,
+            hasStrongLivingCorroboration = false,
+            temperature = 110f
+        )
+        assertTrue("Flat depth plane tie-breaker must reject unsure poster: $unsurePosterFlat", unsurePosterFlat.reject)
+
+        // 5. Theme-park pig figure (Efteling) rejected via tight/average inherent non-human concept
+        val eftelingPig = jury.judgeFace(
+            tightScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.072f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.THEME_PARK_FIGURE to 0.105f
+            ),
+            wideScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.080f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.THEME_PARK_FIGURE to 0.096f
+            ),
+            temperature = 110f
+        )
+        assertTrue("Theme-park figure must be rejected: $eftelingPig", eftelingPig.reject)
+
+        // 5b. Real corroborated 3D human on pure white studio background (tight is overwhelmingly real human!)
+        //     must NOT be rejected by a wide-crop cutout guess when depth is 3D (not flat)
+        val studioWhitePortrait = jury.judgeFace(
+            tightScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.120f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.CARDBOARD_CUTOUT to 0.065f
+            ),
+            wideScores = faceScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.088f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.CARDBOARD_CUTOUT to 0.108f
+            ),
+            isDepthFlatPlane = false,
+            hasStrongLivingCorroboration = true,
+            temperature = 110f
+        )
+        assertFalse("Real corroborated 3D studio portrait on white must be kept: $studioWhitePortrait", studioWhitePortrait.reject)
+
+        // 6. Zoo langur monkey rejected as pet even if tight crop has some dog similarity
+        val langurMonkey = jury.judgePet(
+            tightScores = petScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG to 0.090f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.MONKEY to 0.094f
+            ),
+            wideScores = petScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG to 0.070f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.MONKEY to 0.112f
+            ),
+            claimed = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG,
+            hasLivestockOrZooInScene = true,
+            temperature = 110f
+        )
+        assertTrue("Zoo langur monkey must NEVER become a pet dog: $langurMonkey", langurMonkey.reject)
+
+        // 7. Holstein cow rejected as pet, real domestic dog accepted
+        val holsteinCow = jury.judgePet(
+            tightScores = petScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG to 0.074f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.FARM_ANIMAL to 0.108f
+            ),
+            wideScores = petScores(
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG to 0.058f,
+                com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.FARM_ANIMAL to 0.120f
+            ),
+            claimed = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG,
+            hasLivestockOrZooInScene = true,
+            temperature = 110f
+        )
+        assertTrue("Farm cow must NEVER become a pet dog: $holsteinCow", holsteinCow.reject)
+
+        val realDog = jury.judgePet(
+            tightScores = petScores(com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG to 0.115f),
+            wideScores = petScores(com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG to 0.105f),
+            claimed = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.DOG,
+            temperature = 110f
+        )
+        assertFalse("Real domestic dog must be accepted: $realDog", realDog.reject)
+
+        // 8. Same-photo identity dedup: shifted overlapping box of same boy collapses to named/higher-priority face,
+        //    while a second distinct adjacent person is preserved!
+        val arjoEmb = FaceClusteringEngine.l2Normalize(FloatArray(512) { i -> if (i % 2 == 0) 1f else 0.25f })
+        val arjoShiftEmb = FaceClusteringEngine.l2Normalize(FloatArray(512) { i -> if (i % 2 == 0) 0.95f else 0.30f })
+        val siblingEmb = FaceClusteringEngine.l2Normalize(FloatArray(512) { i -> if (i % 3 == 0) -1f else 0.4f })
+        data class DummyFace(val id: String, val box: PersonMemoryEngine.FaceBox, val emb: FloatArray, val prio: Float)
+        val facesInPhoto = listOf(
+            DummyFace("arjo_named", PersonMemoryEngine.FaceBox(0.76f, 0.01f, 0.97f, 0.28f), arjoEmb, prio = 10.8f),
+            DummyFace("unnamed_dup", PersonMemoryEngine.FaceBox(0.79f, 0.03f, 0.94f, 0.24f), arjoShiftEmb, prio = 0.7f),
+            DummyFace("other_boy", PersonMemoryEngine.FaceBox(0.30f, 0.05f, 0.62f, 0.48f), siblingEmb, prio = 0.9f)
+        )
+        val collapsed = jury.collapseSamePhotoDuplicates(
+            items = facesInPhoto,
+            boxOf = { it.box },
+            embeddingOf = { it.emb },
+            priorityOf = { it.prio }
+        )
+        assertEquals(listOf("arjo_named", "other_boy"), collapsed.map { it.id })
+
+        // 9. Cleanup safety rule strictly protects named, favorited, hidden, user-merged & custom-cover clusters
+        assertTrue(jury.isPersonEligibleForAutoCleanup(name = "", isFavorite = false, isHidden = false))
+        assertFalse(jury.isPersonEligibleForAutoCleanup(name = "Arjo", isFavorite = false, isHidden = false))
+        assertFalse(jury.isPersonEligibleForAutoCleanup(name = "", isFavorite = true, isHidden = false))
+        assertFalse(jury.isPersonEligibleForAutoCleanup(name = "", isFavorite = false, isHidden = true))
+        assertFalse(jury.isPersonEligibleForAutoCleanup(name = "", isFavorite = false, isHidden = false, memoryName = "Arjo"))
+        assertFalse(jury.isPersonEligibleForAutoCleanup(name = "", isFavorite = false, isHidden = false, memoryIsUserMerged = true))
+        assertFalse(jury.isPersonEligibleForAutoCleanup(name = "", isFavorite = false, isHidden = false, memoryCoverItemId = "p1"))
+    }
+
+    @Test
+    fun combinePeoplePopupQueue_neverDuplicatesAndAppendsNewPairsAtEnd() {
+        data class PairItem(val a: String, val b: String, val memKey: String? = null) {
+            val key: String get() = FaceClusteringEngine.canonicalPairKey(a, b)
+        }
+        val p1 = PairItem("arjo", "u1", memKey = "m_arjo::m_1")
+        val p2 = PairItem("bob", "u2", memKey = "m_bob::m_2")
+        val p3 = PairItem("claire", "u3", memKey = "m_claire::m_3")
+        val pNewHigh = PairItem("dave", "u4", memKey = "m_dave::m_4")
+
+        // 1. Initial queue: [p1, p2]
+        val s1 = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.advanceMergeQueue(
+            previous = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.MergeQueueState(),
+            fresh = listOf(p1, p2),
+            handledKeys = emptySet(),
+            keyOf = { it.key },
+            secondaryKeyOf = { it.memKey }
+        )
+        assertEquals(listOf(p1.key, p2.key), s1.items.map { it.key })
+        assertEquals(p1.key, s1.pinnedKey)
+
+        // 2. Background scan discovers brand-new higher-ranked pNewHigh and p3 ahead of p1 in fresh:
+        //    p1 MUST stay pinned at index 0, p2 stays at index 1, and new pairs append strictly at the END!
+        val s2 = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.advanceMergeQueue(
+            previous = s1,
+            fresh = listOf(pNewHigh, p3, p2, p1),
+            handledKeys = emptySet(),
+            keyOf = { it.key },
+            secondaryKeyOf = { it.memKey }
+        )
+        assertEquals(listOf(p1.key, p2.key, pNewHigh.key, p3.key), s2.items.map { it.key })
+        assertEquals(p1.key, s2.pinnedKey)
+
+        // 3. Even if p1 transiently drops out of fresh (e.g. score jitter) while both people still exist,
+        //    refreshRetainedHead keeps p1 rock-solid under the user's finger until they tap!
+        val s2Retained = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.advanceMergeQueue(
+            previous = s2,
+            fresh = listOf(pNewHigh, p3, p2),
+            handledKeys = emptySet(),
+            keyOf = { it.key },
+            secondaryKeyOf = { it.memKey },
+            refreshRetainedHead = { it }
+        )
+        assertEquals(p1.key, s2Retained.items.first().key)
+
+        // 4. User taps Combine/Dismiss on p1 -> p1 removed cleanly, p2 glides into slot 0, pNewHigh stays behind p2,
+        //    and a duplicate carrying p1's memoryPairKey can NEVER resurface!
+        val handledAfterP1 = setOf(p1.key, p1.memKey!!)
+        val p1GhostDuplicate = PairItem("arjo_v2", "u1_v2", memKey = "m_arjo::m_1")
+        val s3 = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.advanceMergeQueue(
+            previous = s2,
+            fresh = listOf(p1GhostDuplicate, pNewHigh, p3, p2),
+            handledKeys = handledAfterP1,
+            keyOf = { it.key },
+            secondaryKeyOf = { it.memKey }
+        )
+        assertEquals(listOf(p2.key, pNewHigh.key, p3.key), s3.items.map { it.key })
+        assertEquals(p2.key, s3.pinnedKey)
+
+        // 5. findInteractiveMergeSuggestions honors preferredPairKeys so a higher-scoring competing match
+        //    for "arjo" NEVER evicts the currently displayed (arjo, u1) card!
+        val embBase = FaceClusteringEngine.l2Normalize(FloatArray(512) { i -> if (i % 2 == 0) 1f else 0.1f })
+        val embU1 = FaceClusteringEngine.l2Normalize(FloatArray(512) { i -> if (i % 2 == 0) 0.90f else 0.43f })
+        val embU2 = FaceClusteringEngine.l2Normalize(FloatArray(512) { i -> if (i % 2 == 0) 0.96f else 0.28f })
+        val clusters = listOf(
+            FaceClusteringEngine.ClusterCandidate("arjo", embBase, sampleCount = 5, isNamed = true, photoIds = setOf("a1")),
+            FaceClusteringEngine.ClusterCandidate("u1", embU1, sampleCount = 2, isNamed = false, photoIds = setOf("b1")),
+            FaceClusteringEngine.ClusterCandidate("u2", embU2, sampleCount = 2, isNamed = false, photoIds = setOf("c1"))
+        )
+        val pinnedKey = FaceClusteringEngine.canonicalPairKey("arjo", "u1")
+        val found = FaceClusteringEngine.findInteractiveMergeSuggestions(
+            clusters = clusters,
+            maxSuggestions = 10,
+            preferredPairKeys = listOf(pinnedKey)
+        )
+        assertEquals(1, found.size)
+        assertEquals(pinnedKey, FaceClusteringEngine.canonicalPairKey(found[0].targetPersonId, found[0].sourcePersonId))
+    }
+
+    @Test
+    fun classifyFaceSalience_preservesAllRowsInPosedClassGroupPhoto_andFiltersDistantTourists() {
+        // 15-kid multi-row school class group photo (38-IMG_4029.JPG pattern):
+        // Front row huge (0.14-0.16), middle row medium (0.085-0.105), back row smaller (0.048-0.060)
+        // with occluded bodies (matchedPersonHeight=0) and bright window backlight dropping saliency/depth.
+        val classFaces = listOf(
+            // Front row (4 large kids)
+            FaceClusteringEngine.FaceSalienceInput(0, PersonMemoryEngine.FaceBox(0.06f, 0.50f, 0.18f, 0.65f), sharpnessScore = 22f, edgeAcuityScore = 36f, matchedPersonHeight = 0.42f, absEulerY = 8f, aiSubjectSaliency = 0.88f, aiDepthScore = 0.85f),
+            FaceClusteringEngine.FaceSalienceInput(1, PersonMemoryEngine.FaceBox(0.22f, 0.44f, 0.35f, 0.58f), sharpnessScore = 24f, edgeAcuityScore = 38f, matchedPersonHeight = 0.45f, absEulerY = 5f, aiSubjectSaliency = 0.92f, aiDepthScore = 0.88f),
+            FaceClusteringEngine.FaceSalienceInput(2, PersonMemoryEngine.FaceBox(0.39f, 0.46f, 0.54f, 0.61f), sharpnessScore = 26f, edgeAcuityScore = 40f, matchedPersonHeight = 0.52f, absEulerY = 4f, aiSubjectSaliency = 0.95f, aiDepthScore = 0.92f),
+            FaceClusteringEngine.FaceSalienceInput(3, PersonMemoryEngine.FaceBox(0.71f, 0.41f, 0.87f, 0.57f), sharpnessScore = 25f, edgeAcuityScore = 39f, matchedPersonHeight = 0.55f, absEulerY = 12f, aiSubjectSaliency = 0.94f, aiDepthScore = 0.94f),
+            // Middle row (5 medium kids)
+            FaceClusteringEngine.FaceSalienceInput(4, PersonMemoryEngine.FaceBox(0.13f, 0.33f, 0.23f, 0.44f), sharpnessScore = 18f, edgeAcuityScore = 31f, matchedPersonHeight = 0.25f, absEulerY = 6f, aiSubjectSaliency = 0.70f, aiDepthScore = 0.68f),
+            FaceClusteringEngine.FaceSalienceInput(5, PersonMemoryEngine.FaceBox(0.30f, 0.30f, 0.39f, 0.40f), sharpnessScore = 17f, edgeAcuityScore = 29f, matchedPersonHeight = 0.22f, absEulerY = 7f, aiSubjectSaliency = 0.66f, aiDepthScore = 0.64f),
+            FaceClusteringEngine.FaceSalienceInput(6, PersonMemoryEngine.FaceBox(0.49f, 0.31f, 0.58f, 0.41f), sharpnessScore = 17f, edgeAcuityScore = 30f, matchedPersonHeight = 0.20f, absEulerY = 5f, aiSubjectSaliency = 0.64f, aiDepthScore = 0.62f),
+            FaceClusteringEngine.FaceSalienceInput(7, PersonMemoryEngine.FaceBox(0.67f, 0.27f, 0.77f, 0.37f), sharpnessScore = 18f, edgeAcuityScore = 31f, matchedPersonHeight = 0.22f, absEulerY = 9f, aiSubjectSaliency = 0.68f, aiDepthScore = 0.65f),
+            FaceClusteringEngine.FaceSalienceInput(8, PersonMemoryEngine.FaceBox(0.81f, 0.28f, 0.91f, 0.38f), sharpnessScore = 16f, edgeAcuityScore = 28f, matchedPersonHeight = 0.20f, absEulerY = 10f, aiSubjectSaliency = 0.55f, aiDepthScore = 0.60f),
+            // Back row against bright windows (6 smaller kids with occluded bodies & low saliency/depth)
+            FaceClusteringEngine.FaceSalienceInput(9, PersonMemoryEngine.FaceBox(0.11f, 0.28f, 0.17f, 0.35f), sharpnessScore = 11f, edgeAcuityScore = 24f, matchedPersonHeight = 0f, absEulerY = 10f, aiSubjectSaliency = 0.14f, aiDepthScore = 0.38f),
+            FaceClusteringEngine.FaceSalienceInput(10, PersonMemoryEngine.FaceBox(0.21f, 0.28f, 0.27f, 0.35f), sharpnessScore = 10.5f, edgeAcuityScore = 23f, matchedPersonHeight = 0f, absEulerY = 8f, aiSubjectSaliency = 0.12f, aiDepthScore = 0.36f),
+            FaceClusteringEngine.FaceSalienceInput(11, PersonMemoryEngine.FaceBox(0.39f, 0.27f, 0.45f, 0.34f), sharpnessScore = 10.2f, edgeAcuityScore = 22f, matchedPersonHeight = 0f, absEulerY = 12f, aiSubjectSaliency = 0.10f, aiDepthScore = 0.34f),
+            FaceClusteringEngine.FaceSalienceInput(12, PersonMemoryEngine.FaceBox(0.48f, 0.26f, 0.535f, 0.33f), sharpnessScore = 10.8f, edgeAcuityScore = 23f, matchedPersonHeight = 0f, absEulerY = 6f, aiSubjectSaliency = 0.11f, aiDepthScore = 0.35f),
+            FaceClusteringEngine.FaceSalienceInput(13, PersonMemoryEngine.FaceBox(0.54f, 0.27f, 0.595f, 0.34f), sharpnessScore = 10.0f, edgeAcuityScore = 22f, matchedPersonHeight = 0f, absEulerY = 9f, aiSubjectSaliency = 0.13f, aiDepthScore = 0.36f),
+            FaceClusteringEngine.FaceSalienceInput(14, PersonMemoryEngine.FaceBox(0.60f, 0.27f, 0.66f, 0.34f), sharpnessScore = 11.2f, edgeAcuityScore = 24f, matchedPersonHeight = 0f, absEulerY = 11f, aiSubjectSaliency = 0.15f, aiDepthScore = 0.38f)
+        )
+        val classTiers = FaceClusteringEngine.classifyFaceSalience(classFaces)
+        for (idx in 0 until 15) {
+            assertEquals(
+                "Class group member #$idx must stay PRIMARY_SUBJECT even in back row against bright window",
+                FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+                classTiers[idx]
+            )
+        }
+
+        // Contrast: 2 foreground tourists inside a busy cathedral (Sagrada Familia) + 5 distant passersby
+        val touristPhoto = listOf(
+            FaceClusteringEngine.FaceSalienceInput(0, PersonMemoryEngine.FaceBox(0.36f, 0.48f, 0.46f, 0.59f), sharpnessScore = 20f, edgeAcuityScore = 34f, matchedPersonHeight = 0.44f, absEulerY = 6f, aiSubjectSaliency = 0.86f, aiDepthScore = 0.80f, scenePersonCount = 8),
+            FaceClusteringEngine.FaceSalienceInput(1, PersonMemoryEngine.FaceBox(0.51f, 0.46f, 0.61f, 0.57f), sharpnessScore = 21f, edgeAcuityScore = 35f, matchedPersonHeight = 0.46f, absEulerY = 8f, aiSubjectSaliency = 0.88f, aiDepthScore = 0.82f, scenePersonCount = 8),
+            FaceClusteringEngine.FaceSalienceInput(2, PersonMemoryEngine.FaceBox(0.11f, 0.51f, 0.15f, 0.56f), sharpnessScore = 9f, edgeAcuityScore = 19f, matchedPersonHeight = 0.18f, absEulerY = 34f, aiSubjectSaliency = 0.08f, aiDepthScore = 0.28f, scenePersonCount = 8),
+            FaceClusteringEngine.FaceSalienceInput(3, PersonMemoryEngine.FaceBox(0.18f, 0.50f, 0.215f, 0.55f), sharpnessScore = 8.5f, edgeAcuityScore = 18f, matchedPersonHeight = 0.16f, absEulerY = 26f, aiSubjectSaliency = 0.06f, aiDepthScore = 0.25f, scenePersonCount = 8),
+            FaceClusteringEngine.FaceSalienceInput(4, PersonMemoryEngine.FaceBox(0.70f, 0.52f, 0.74f, 0.57f), sharpnessScore = 9f, edgeAcuityScore = 20f, matchedPersonHeight = 0.19f, absEulerY = 38f, aiSubjectSaliency = 0.10f, aiDepthScore = 0.30f, scenePersonCount = 8),
+            FaceClusteringEngine.FaceSalienceInput(5, PersonMemoryEngine.FaceBox(0.82f, 0.49f, 0.865f, 0.54f), sharpnessScore = 8.8f, edgeAcuityScore = 19f, matchedPersonHeight = 0.20f, absEulerY = 40f, aiSubjectSaliency = 0.07f, aiDepthScore = 0.26f, scenePersonCount = 8)
+        )
+        val touristTiers = FaceClusteringEngine.classifyFaceSalience(touristPhoto)
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, touristTiers[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, touristTiers[1])
+        for (idx in 2..5) {
+            assertEquals(
+                "Distant cathedral bystander #$idx must remain BACKGROUND_PASSERBY",
+                FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+                touristTiers[idx]
+            )
+        }
+    }
+
+    @Test
+    fun classifyFaceSalience_preservesDarkIndoorSamePlanePeer_andPromotesCorroboratedThreeQuarterFace() {
+        // 3 seated adults in a dim living room (DSC_0044.JPG pattern):
+        // Left woman in dark blazer against dark window gets low U2-Net saliency (0.10) & 34 deg turn,
+        // but matches foreground face width (0.072 vs 0.076), person height (0.44 vs 0.48), and 3D depth plane.
+        val livingRoom = listOf(
+            FaceClusteringEngine.FaceSalienceInput(0, PersonMemoryEngine.FaceBox(0.17f, 0.31f, 0.242f, 0.44f), sharpnessScore = 12f, edgeAcuityScore = 24f, matchedPersonHeight = 0.44f, absEulerY = 34f, aiSubjectSaliency = 0.10f, aiDepthScore = 0.58f),
+            FaceClusteringEngine.FaceSalienceInput(1, PersonMemoryEngine.FaceBox(0.43f, 0.32f, 0.506f, 0.45f), sharpnessScore = 15f, edgeAcuityScore = 28f, matchedPersonHeight = 0.48f, absEulerY = 6f, aiSubjectSaliency = 0.84f, aiDepthScore = 0.68f),
+            FaceClusteringEngine.FaceSalienceInput(2, PersonMemoryEngine.FaceBox(0.62f, 0.31f, 0.695f, 0.44f), sharpnessScore = 14f, edgeAcuityScore = 27f, matchedPersonHeight = 0.47f, absEulerY = 18f, aiSubjectSaliency = 0.72f, aiDepthScore = 0.64f)
+        )
+        val roomTiers = FaceClusteringEngine.classifyFaceSalience(livingRoom)
+        assertEquals(
+            "Dark-clad seated foreground co-subject must stay PRIMARY_SUBJECT",
+            FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+            roomTiers[0]
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, roomTiers[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, roomTiers[2])
+
+        // Corroborated 3/4 turned foreground face (46 deg yaw, YOLO person + AI Jury + strong ArcFace norm)
+        // must be promoted so it is NOT silently deleted when unnamed!
+        assertTrue(
+            "Clear corroborated 3/4 foreground face must promote from attach-only",
+            FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                absEulerY = 46f,
+                relWidth = 0.072f,
+                maxRelWidth = 0.076f,
+                minSidePx = 68f,
+                yoloPersonScore = 0.78f,
+                confirmedFace = true,
+                aiSubjectSaliency = 0.18f,
+                juryRealHumanProb = 0.86f,
+                rawFeatureNorm = 20.5f,
+                isFlagshipR50OrR100 = true,
+                isBackgroundPasserby = false
+            )
+        )
+        // Reject extreme side profile (> 52 deg), background passerby, or weak AI jury
+        assertFalse(
+            "Extreme 57 deg side profile must stay attach-only",
+            FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                absEulerY = 57f,
+                relWidth = 0.08f,
+                maxRelWidth = 0.08f,
+                minSidePx = 72f,
+                yoloPersonScore = 0.82f,
+                confirmedFace = true,
+                aiSubjectSaliency = 0.70f,
+                juryRealHumanProb = 0.90f,
+                rawFeatureNorm = 21f,
+                isFlagshipR50OrR100 = true,
+                isBackgroundPasserby = false
+            )
+        )
+        assertFalse(
+            "Background passerby must never promote",
+            FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                absEulerY = 44f,
+                relWidth = 0.072f,
+                maxRelWidth = 0.08f,
+                minSidePx = 64f,
+                yoloPersonScore = 0.75f,
+                confirmedFace = true,
+                aiSubjectSaliency = 0.60f,
+                juryRealHumanProb = 0.85f,
+                rawFeatureNorm = 20f,
+                isFlagshipR50OrR100 = true,
+                isBackgroundPasserby = true
+            )
+        )
+        assertFalse(
+            "Low AI-jury real-human probability must not promote",
+            FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                absEulerY = 44f,
+                relWidth = 0.08f,
+                maxRelWidth = 0.08f,
+                minSidePx = 64f,
+                yoloPersonScore = 0.75f,
+                confirmedFace = true,
+                aiSubjectSaliency = 0.60f,
+                juryRealHumanProb = 0.35f,
+                rawFeatureNorm = 20f,
+                isFlagshipR50OrR100 = true,
+                isBackgroundPasserby = false
+            )
+        )
+    }
+
+    @Test
+    fun optionAOverlay_focusBracketGeometryAndPetMaskQualityGate() {
+        val imageBounds = androidx.compose.ui.geometry.Rect(0f, 0f, 1000f, 1500f)
+
+        // 1. Focus bracket expansion hugs forehead/cheeks & clamps cleanly inside image bounds
+        val edgeFace = androidx.compose.ui.geometry.Rect(2f, 5f, 102f, 125f)
+        val expanded = com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry.expandFocusBracketRect(
+            faceRect = edgeFace,
+            bounds = imageBounds,
+            isPet = false
+        )
+        assertTrue("Expanded left must clamp to image left", expanded.left >= imageBounds.left)
+        assertTrue("Expanded top must clamp to image top", expanded.top >= imageBounds.top)
+        assertTrue("Expanded right must extend gently beyond raw box", expanded.right > edgeFace.right)
+        assertTrue("Expanded bottom must extend gently beyond raw box", expanded.bottom > edgeFace.bottom)
+
+        // 2. Bracket arm length never overlaps opposing corners on tiny, normal, or giant close-up faces
+        val sizes = listOf(22f, 60f, 160f, 750f)
+        for (sz in sizes) {
+            val rect = androidx.compose.ui.geometry.Rect(100f, 100f, 100f + sz, 100f + sz * 1.15f)
+            val spec = com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry.computeFocusBracketSpec(
+                rect = rect,
+                minArmPx = 18f,
+                maxArmPx = 72f,
+                minRadiusPx = 7f,
+                maxRadiusPx = 30f
+            )
+            assertTrue(
+                "Opposing bracket arms must leave an open center gap for size=$sz (arm=${spec.armLengthPx})",
+                spec.armLengthPx * 2f < sz * 0.75f
+            )
+            assertTrue(
+                "Corner radius must stay strictly smaller than arm length for size=$sz",
+                spec.cornerRadiusPx > 0f && spec.cornerRadiusPx < spec.armLengthPx
+            )
+        }
+
+        // 3. Pet EdgeSAM highlight quality gate accepts clean pet silhouette & rejects collapsed/shifted/bleeding masks
+        val size = 64
+        val target = PersonMemoryEngine.FaceBox(0.25f, 0.25f, 0.75f, 0.75f)
+
+        val cleanPetAlpha = FloatArray(size * size)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                val dx = (x - 32f) / 14f
+                val dy = (y - 32f) / 14f
+                if (dx * dx + dy * dy <= 1f) cleanPetAlpha[y * size + x] = 0.92f
+            }
+        }
+        assertTrue(
+            "Clean centered pet silhouette must pass rim-only highlight quality gate",
+            com.luminagallery.drive.data.repository.ai.SubjectMaskMath.isCleanPetHighlightMask(
+                alpha = cleanPetAlpha,
+                width = size,
+                height = size,
+                targetInWorkingCrop = target
+            )
+        )
+
+        val collapsedAlpha = FloatArray(size * size)
+        for (y in 30..32) for (x in 30..32) collapsedAlpha[y * size + x] = 0.9f
+        assertFalse(
+            "Collapsed tiny pet sliver must fail quality gate and fall back to focus brackets",
+            com.luminagallery.drive.data.repository.ai.SubjectMaskMath.isCleanPetHighlightMask(
+                alpha = collapsedAlpha,
+                width = size,
+                height = size,
+                targetInWorkingCrop = target
+            )
+        )
+
+        val shiftedOwnerAlpha = FloatArray(size * size)
+        for (y in 2..20) for (x in 2..20) shiftedOwnerAlpha[y * size + x] = 0.95f
+        assertFalse(
+            "Shifted off-target mask must fail quality gate and fall back to focus brackets",
+            com.luminagallery.drive.data.repository.ai.SubjectMaskMath.isCleanPetHighlightMask(
+                alpha = shiftedOwnerAlpha,
+                width = size,
+                height = size,
+                targetInWorkingCrop = target
+            )
+        )
+
+        val backgroundExplosion = FloatArray(size * size) { 0.92f }
+        assertFalse(
+            "Full-frame background bleed must fail quality gate and fall back to focus brackets",
+            com.luminagallery.drive.data.repository.ai.SubjectMaskMath.isCleanPetHighlightMask(
+                alpha = backgroundExplosion,
+                width = size,
+                height = size,
+                targetInWorkingCrop = target
+            )
+        )
+    }
+
+    @Test
+    fun studioMattingMath_recoversForgottenParts_isolatesMultiPerson_andPreservesHairAndDepthShadows() {
+        // 1. Normalization rejects flat noise & normalizes valid matte
+        val flatNoise = FloatArray(64) { 0.08f + (it % 3) * 0.01f }
+        assertFalse(com.luminagallery.drive.data.repository.ai.StudioMattingMath.normalizeRmbgOutputInPlace(flatNoise))
+        val validMatte = FloatArray(64) { i -> if (i < 32) 0.04f else 0.94f }
+        assertTrue(com.luminagallery.drive.data.repository.ai.StudioMattingMath.normalizeRmbgOutputInPlace(validMatte))
+        assertEquals(0f, validMatte[0], 0.01f)
+        assertEquals(1f, validMatte[63], 0.01f)
+
+        val sz = 64
+        // 2. Solo subject where EdgeSAM forgot the person's shadowed arm/hair on the left (x=14..22),
+        //    while BRIA RMBG-1.4 sees the full person cleanly (x=14..48, y=12..54) -> RMBG recovers it!
+        val rmbgSolo = FloatArray(sz * sz)
+        val samForgottenSleeve = FloatArray(sz * sz)
+        for (y in 12..54) {
+            for (x in 14..48) rmbgSolo[y * sz + x] = 0.96f
+            for (x in 24..48) samForgottenSleeve[y * sz + x] = 0.95f
+        }
+        val fusedSolo = com.luminagallery.drive.data.repository.ai.StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+            rmbgAlpha = rmbgSolo,
+            rmbgWidth = sz,
+            rmbgHeight = sz,
+            instanceAlpha = samForgottenSleeve,
+            instanceWidth = sz,
+            instanceHeight = sz,
+            tapCropX = 0.55f,
+            tapCropY = 0.50f,
+            neighborBoxesInCrop = emptyList()
+        )
+        assertTrue("Solo subject must activate high-res studio matte mode", fusedSolo.usedHighResStudioMatte)
+        assertTrue(
+            "RMBG-1.4 must recover the shadowed sleeve/hair that EdgeSAM forgot at (18, 32)",
+            fusedSolo.alpha[32 * sz + 18] >= 0.85f
+        )
+
+        // 3. Multi-person touching group: RMBG sees BOTH Person A (x=6..30) & Person B (x=31..58)
+        //    plus EdgeSAM has a plain-color shadow leak into background (x=2..5),
+        //    while user tapped Person A (x=18, y=32) with Person B as neighbor box!
+        val rmbgTwoPeople = FloatArray(sz * sz)
+        val samPersonAWithShadow = FloatArray(sz * sz)
+        for (y in 10..54) {
+            for (x in 6..58) rmbgTwoPeople[y * sz + x] = 0.96f
+            for (x in 2..30) samPersonAWithShadow[y * sz + x] = 0.82f // includes wall shadow x=2..5!
+        }
+        val fusedGroup = com.luminagallery.drive.data.repository.ai.StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+            rmbgAlpha = rmbgTwoPeople,
+            rmbgWidth = sz,
+            rmbgHeight = sz,
+            instanceAlpha = samPersonAWithShadow,
+            instanceWidth = sz,
+            instanceHeight = sz,
+            tapCropX = 18f / sz,
+            tapCropY = 32f / sz,
+            neighborBoxesInCrop = listOf(PersonMemoryEngine.FaceBox(32f / sz, 10f / sz, 58f / sz, 54f / sz))
+        )
+        assertTrue("Selected Person A core must remain solid", fusedGroup.alpha[32 * sz + 18] >= 0.85f)
+        assertTrue(
+            "Neighboring Person B must be cleanly excluded despite touching in RMBG",
+            fusedGroup.alpha[32 * sz + 48] <= 0.10f
+        )
+        assertTrue(
+            "Plain-color wall shadow outside RMBG (x=3) must be sheared cleanly",
+            fusedGroup.alpha[32 * sz + 3] <= 0.10f
+        )
+
+        // 4. High-res guided matting + 3D Depth shadow guard shears far wall shadow while sealing eyes
+        val rgb = IntArray(sz * sz) { 0xFFD8D8D8.toInt() }
+        val rawAlpha = FloatArray(sz * sz)
+        val depth = FloatArray(sz * sz) { 0.20f } // far plain wall
+        for (y in 14..50) {
+            for (x in 16..48) {
+                rawAlpha[y * sz + x] = 0.96f
+                depth[y * sz + x] = 0.82f // close foreground subject
+                rgb[y * sz + x] = 0xFF334455.toInt()
+            }
+        }
+        // Punch an interior hollow eye hole at (28..32, 24..27) + add a far-plane cast shadow leak on wall (x=49..53)
+        for (y in 24..27) for (x in 28..32) rawAlpha[y * sz + x] = 0.05f
+        for (y in 20..44) for (x in 49..53) {
+            rawAlpha[y * sz + x] = 0.70f // cast shadow wrongly included in mask
+            depth[y * sz + x] = 0.21f    // sits on the far wall plane!
+            rgb[y * sz + x] = 0xFF888888.toInt()
+        }
+        val refined = com.luminagallery.drive.data.repository.ai.AiCreativeMath.refineCutoutAlphaGuided(
+            alpha = rawAlpha,
+            rgbPixels = rgb,
+            width = sz,
+            height = sz,
+            upscaleFactor = 1.5f,
+            depthGuide = depth,
+            isHighResMatte = true
+        )
+        assertTrue("Interior eye hole must stay 100% sealed", refined[25 * sz + 30] >= 0.95f)
+        assertTrue(
+            "Far-plane cast shadow on plain wall must be strongly suppressed by 3D depth guard (${refined[32 * sz + 51]})",
+            refined[32 * sz + 51] < 0.35f
         )
     }
 }

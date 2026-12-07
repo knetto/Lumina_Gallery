@@ -504,14 +504,16 @@ fun ViewerScreen(
             }
     }
     val syncOverlayContours = remember(currentItem.id, overlayContourKey) {
-        val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
-        if (localized.isEmpty()) {
+        val petBoxes = overlayFaceItems
+            .filter { !it.isFullFrameManualTag && it.isPet }
+            .associate { it.faceId to it.normalizedBox }
+        if (petBoxes.isEmpty()) {
             emptyMap()
         } else {
             appContainer.smartRecognitionManager.getCachedFaceContoursSync(
                 itemId = currentItem.id,
-                faceBoxesById = localized.associate { it.faceId to it.normalizedBox },
-                petFaceIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
+                faceBoxesById = petBoxes,
+                petFaceIds = petBoxes.keys
             )
         }
     }
@@ -531,18 +533,42 @@ fun ViewerScreen(
             appContainer.smartRecognitionManager.prewarmFaceContoursForPhoto(currentItem)
         }
     }
+    val syncOverlayPixelMasks = remember(showFaceOverlay, currentItem.id, overlayContourKey) {
+        if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) {
+            emptyMap()
+        } else {
+            val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
+            val petIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
+            if (petIds.isEmpty()) {
+                emptyMap()
+            } else {
+                appContainer.smartRecognitionManager.getCachedSubjectPixelMasksSync(
+                    itemId = currentItem.id,
+                    faceBoxesById = localized.associate { it.faceId to it.normalizedBox },
+                    petFaceIds = petIds
+                )
+            }
+        }
+    }
     var overlayPixelMasks by remember(currentItem.id) {
         mutableStateOf<Map<String, com.luminagallery.drive.data.repository.ai.SubjectPixelMask>>(emptyMap())
+    }
+    val effectiveOverlayPixelMasks = remember(syncOverlayPixelMasks, overlayPixelMasks) {
+        when {
+            overlayPixelMasks.isEmpty() -> syncOverlayPixelMasks
+            syncOverlayPixelMasks.isEmpty() -> overlayPixelMasks
+            else -> syncOverlayPixelMasks + overlayPixelMasks
+        }
     }
     LaunchedEffect(showFaceOverlay, currentItem.id, overlayContourKey) {
         if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
         val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
-        if (localized.isEmpty()) {
+        val petIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
+        if (petIds.isEmpty()) {
             overlayPixelMasks = emptyMap()
             return@LaunchedEffect
         }
         val boxes = localized.associate { it.faceId to it.normalizedBox }
-        val petIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
         overlayPixelMasks = appContainer.smartRecognitionManager.extractSubjectPixelMasksForPhoto(
             item = currentItem,
             faceBoxesById = boxes,
@@ -552,30 +578,32 @@ fun ViewerScreen(
     LaunchedEffect(showFaceOverlay, currentItem.id, overlayContourKey) {
         if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
         val localized = overlayFaceItems.filterNot { it.isFullFrameManualTag }
-        if (localized.isEmpty()) {
+        val petBoxes = localized.filter { it.isPet }.associate { it.faceId to it.normalizedBox }
+        if (petBoxes.isEmpty()) {
             overlayFaceContours = emptyMap()
             return@LaunchedEffect
         }
-        val boxes = localized.associate { it.faceId to it.normalizedBox }
-        val petIds = localized.filter { it.isPet }.mapTo(HashSet()) { it.faceId }
+        val petIds = petBoxes.keys
         val instantCached = appContainer.smartRecognitionManager.getCachedFaceContoursSync(
             itemId = currentItem.id,
-            faceBoxesById = boxes,
+            faceBoxesById = petBoxes,
             petFaceIds = petIds
         )
         if (instantCached.isNotEmpty()) {
             overlayFaceContours = instantCached
-            if (instantCached.size >= boxes.size) return@LaunchedEffect
+            if (instantCached.size >= petBoxes.size) return@LaunchedEffect
         }
         overlayFaceContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
             item = currentItem,
-            faceBoxesById = boxes,
+            faceBoxesById = petBoxes,
             petFaceIds = petIds
         )
     }
     LaunchedEffect(showFaceOverlay, currentItem.id, activeTargetedFaceScan?.box, activeTargetedFaceScan?.existingFaceId, activeTargetedFaceScan?.entityKind) {
         val scan = activeTargetedFaceScan
-        if (!showFaceOverlay || scan == null || currentItem.isVideo || currentItem.isRaw) {
+        val isPetPreview = scan != null &&
+            scan.entityKind != com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_HUMAN
+        if (!showFaceOverlay || scan == null || !isPetPreview || currentItem.isVideo || currentItem.isRaw) {
             previewLockedContour = null
             return@LaunchedEffect
         }
@@ -585,11 +613,10 @@ fun ViewerScreen(
             return@LaunchedEffect
         }
         val previewKey = scan.existingFaceId ?: "__preview_target__"
-        val isPetPreview = scan.entityKind != com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_HUMAN
         val extracted = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
             item = currentItem,
             faceBoxesById = mapOf(previewKey to scan.box),
-            petFaceIds = if (isPetPreview) setOf(previewKey) else emptySet()
+            petFaceIds = setOf(previewKey)
         )
         previewLockedContour = extracted[previewKey]
     }
@@ -954,7 +981,7 @@ fun ViewerScreen(
                     activePersonIds = viewModel.activePersonIds,
                     activeFaceId = activeTargetedFaceScan?.existingFaceId,
                     faceContoursByFaceId = effectiveOverlayContours,
-                    subjectPixelMasksByFaceId = overlayPixelMasks,
+                    subjectPixelMasksByFaceId = effectiveOverlayPixelMasks,
                     isAddBoxMode = isManualAddBoxMode,
                     adjustingBox = adjustingFaceBox,
                     onAdjustingBoxChanged = { updated -> adjustingFaceBox = updated },

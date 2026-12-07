@@ -776,6 +776,221 @@ internal object FaceOverlayGeometry {
         }
         return buildSmoothClosedMaskPath(pts)
     }
+
+    /** Geometry parameters for rounded pro-camera autofocus corner brackets (`⌜ ⌝ ⌞ ⌟`). */
+    data class FocusBracketSpec(
+        val rect: Rect,
+        val armLengthPx: Float,
+        val cornerRadiusPx: Float
+    )
+
+    /**
+     * Gently expands a tight face/pet box into a balanced viewfinder frame so rounded corner
+     * brackets hug the forehead, cheeks, and chin cleanly (like a camera AF reticle) without
+     * clipping off the image edge or spilling into adjacent faces in crowded group shots.
+     */
+    fun expandFocusBracketRect(
+        faceRect: Rect,
+        bounds: Rect? = null,
+        isPet: Boolean = false
+    ): Rect {
+        val w = faceRect.width
+        val h = faceRect.height
+        if (w <= 1f || h <= 1f) return faceRect
+        val padX = if (isPet) w * 0.025f else w * 0.055f
+        val padTop = if (isPet) h * 0.025f else h * 0.105f
+        val padBottom = if (isPet) h * 0.025f else h * 0.045f
+        var l = faceRect.left - padX
+        var t = faceRect.top - padTop
+        var r = faceRect.right + padX
+        var b = faceRect.bottom + padBottom
+        if (bounds != null && bounds.width > 2f && bounds.height > 2f) {
+            l = l.coerceIn(bounds.left, bounds.right - 2f)
+            r = r.coerceIn(l + 2f, bounds.right)
+            t = t.coerceIn(bounds.top, bounds.bottom - 2f)
+            b = b.coerceIn(t + 2f, bounds.bottom)
+        }
+        return Rect(l, t, r, b)
+    }
+
+    /**
+     * Computes balanced arm lengths and smooth elbow corner radii for viewfinder corner brackets,
+     * guaranteeing opposing corners always leave an open breathing gap along every side — from
+     * tiny 20px preview faces up to giant close-up selfies.
+     */
+    fun computeFocusBracketSpec(
+        rect: Rect,
+        minArmPx: Float,
+        maxArmPx: Float,
+        minRadiusPx: Float,
+        maxRadiusPx: Float
+    ): FocusBracketSpec {
+        val shortSide = minOf(rect.width, rect.height).coerceAtLeast(1f)
+        val maxNonOverlappingArm = (shortSide * 0.34f).coerceAtLeast(2f)
+        val desiredArm = (shortSide * 0.24f).coerceIn(minArmPx, maxArmPx)
+        val armLen = desiredArm.coerceAtMost(maxNonOverlappingArm)
+        val cornerR = (armLen * 0.42f)
+            .coerceIn(minRadiusPx.coerceAtMost(armLen * 0.65f), maxRadiusPx)
+            .coerceAtMost(armLen * 0.65f)
+        return FocusBracketSpec(
+            rect = rect,
+            armLengthPx = armLen,
+            cornerRadiusPx = cornerR
+        )
+    }
+
+    /** Builds a single Compose [Path] containing all four smooth rounded corner arcs (`⌜ ⌝ ⌞ ⌟`). */
+    fun buildFocusBracketPath(spec: FocusBracketSpec): Path {
+        val r = spec.rect
+        val arm = spec.armLengthPx
+        val cr = spec.cornerRadiusPx
+        return Path().apply {
+            // Top-Left ⌜
+            moveTo(r.left, r.top + arm)
+            lineTo(r.left, r.top + cr)
+            quadraticTo(r.left, r.top, r.left + cr, r.top)
+            lineTo(r.left + arm, r.top)
+            // Top-Right ⌝
+            moveTo(r.right - arm, r.top)
+            lineTo(r.right - cr, r.top)
+            quadraticTo(r.right, r.top, r.right, r.top + cr)
+            lineTo(r.right, r.top + arm)
+            // Bottom-Right ⌟
+            moveTo(r.right, r.bottom - arm)
+            lineTo(r.right, r.bottom - cr)
+            quadraticTo(r.right, r.bottom, r.right - cr, r.bottom)
+            lineTo(r.right - arm, r.bottom)
+            // Bottom-Left ⌞
+            moveTo(r.left + arm, r.bottom)
+            lineTo(r.left + cr, r.bottom)
+            quadraticTo(r.left, r.bottom, r.left, r.bottom - cr)
+            lineTo(r.left, r.bottom - arm)
+        }
+    }
+}
+
+/**
+ * Draws flagship pro-camera autofocus corner brackets (`⌜ ⌝ ⌞ ⌟`) around a detected face or pet:
+ *  - Zero translucent fog or paint over the person's eyes, skin, or hair.
+ *  - Soft dark contrast casing so the corners stay razor-sharp over bright skies, backlit windows,
+ *    and dim indoor scenes alike.
+ *  - Vivid electric-blue luminous sheen with a subtle diagonal specular glint (and soft outer glow)
+ *    for the active/tapped subject; crisp frosted white corners for secondary faces.
+ */
+internal fun DrawScope.drawCameraFocusBrackets(
+    rect: Rect,
+    isAccent: Boolean,
+    isPet: Boolean = false,
+    isScanning: Boolean = false,
+    shimmerPhase: Float = 0.5f,
+    pulsePhase: Float = 0.5f,
+    bounds: Rect? = null,
+    expandRect: Boolean = true
+) {
+    if (rect.width < 4f || rect.height < 4f) return
+    val baseRect = if (expandRect) {
+        FaceOverlayGeometry.expandFocusBracketRect(rect, bounds = bounds, isPet = isPet)
+    } else {
+        rect
+    }
+    val finalRect = if (isScanning) {
+        val breathePx = (-1.2f + 2.8f * pulsePhase).dp.toPx()
+        Rect(
+            left = baseRect.left - breathePx,
+            top = baseRect.top - breathePx,
+            right = baseRect.right + breathePx,
+            bottom = baseRect.bottom + breathePx
+        )
+    } else {
+        baseRect
+    }
+
+    val spec = FaceOverlayGeometry.computeFocusBracketSpec(
+        rect = finalRect,
+        minArmPx = 7.dp.toPx(),
+        maxArmPx = 26.dp.toPx(),
+        minRadiusPx = 3.dp.toPx(),
+        maxRadiusPx = 11.dp.toPx()
+    )
+    val path = FaceOverlayGeometry.buildFocusBracketPath(spec)
+
+    val shortSideDp = minOf(finalRect.width, finalRect.height) / density
+    val strokePx = when {
+        isAccent -> (if (shortSideDp < 54f) 1.95f else 2.4f).dp.toPx()
+        else -> (if (shortSideDp < 54f) 1.45f else 1.8f).dp.toPx()
+    }
+    val casingPx = strokePx + (if (isAccent) 2.2f else 1.8f).dp.toPx()
+    val strokeStyle = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+    // 1. Subtle dark contrast shadow casing for 100% crispness over bright windows/sunlight
+    drawPath(
+        path = path,
+        color = Color.Black.copy(alpha = if (isAccent) 0.44f else 0.36f),
+        style = Stroke(width = casingPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    )
+
+    // 2. Soft luminous outer bloom for active/selected focus lock
+    if (isAccent || isScanning) {
+        val bloomColor = if (isScanning) Color(0xFF56CCF2) else Color(0xFF3A92FF)
+        val bloomAlpha = if (isScanning) 0.24f + 0.16f * pulsePhase else 0.26f
+        drawPath(
+            path = path,
+            color = bloomColor.copy(alpha = bloomAlpha),
+            style = Stroke(width = strokePx + 4.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+    }
+
+    // 3. Crisp diagonal traveling specular sheen along the 4 corner brackets
+    val w = finalRect.width.coerceAtLeast(1f)
+    val h = finalRect.height.coerceAtLeast(1f)
+    val sweep = shimmerPhase * 2.2f - 0.6f
+    val startOff = Offset(finalRect.left + (sweep - 0.55f) * w, finalRect.top + (sweep - 0.55f) * h)
+    val endOff = Offset(finalRect.left + (sweep + 0.55f) * w, finalRect.top + (sweep + 0.55f) * h)
+
+    val mainBrush = when {
+        isScanning -> {
+            val a = (0.76f + 0.24f * pulsePhase).coerceIn(0f, 1f)
+            Brush.linearGradient(
+                colorStops = arrayOf(
+                    0.00f to Color(0xFF2B8AFF).copy(alpha = a * 0.85f),
+                    0.50f to Color(0xFFE8FAFF).copy(alpha = a),
+                    1.00f to Color(0xFF56CCF2).copy(alpha = a * 0.85f)
+                ),
+                start = startOff,
+                end = endOff
+            )
+        }
+        isAccent -> Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to Color(0xFF2575FF).copy(alpha = 0.92f),
+                0.32f to Color(0xFF5AB2FF).copy(alpha = 0.97f),
+                0.50f to Color(0xFFF2FAFF),
+                0.68f to Color(0xFF84CCFF).copy(alpha = 0.97f),
+                1.00f to Color(0xFF2575FF).copy(alpha = 0.92f)
+            ),
+            start = startOff,
+            end = endOff
+        )
+        isPet -> Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to Color(0xFFE6A93B).copy(alpha = 0.84f),
+                0.50f to Color(0xFFFFF5D6).copy(alpha = 0.96f),
+                1.00f to Color(0xFFE6A93B).copy(alpha = 0.84f)
+            ),
+            start = startOff,
+            end = endOff
+        )
+        else -> Brush.linearGradient(
+            colorStops = arrayOf(
+                0.00f to Color.White.copy(alpha = 0.72f),
+                0.50f to Color.White.copy(alpha = 0.95f),
+                1.00f to Color.White.copy(alpha = 0.72f)
+            ),
+            start = startOff,
+            end = endOff
+        )
+    }
+    drawPath(path = path, brush = mainBrush, style = strokeStyle)
 }
 
 /**
@@ -883,10 +1098,9 @@ internal fun DrawScope.drawPlainFaceMask(
 }
 
 /**
- * Renders a pixel-exact (`EdgeSAM 3x` / `Selfie Multiclass`) subject matte with an animated
- * shimmer sweep clipped 1:1 to every strand of hair, hat brim, ear, paw, and tail, plus a
- * razor-thin (~1.5px) glowing luminous edge — vivid matching Samsung Blue shimmer for the main
- * person (`isAccent = true`) and subtle frosted pearl shimmer for secondary subjects.
+ * Renders a pixel-exact whole-pet (`EdgeSAM 3x`) silhouette with a **clean rim-only** luminous
+ * perimeter sweep and an ultra-subtle glass specular glint (~3–9% interior sheen, zero muddy tint
+ * over fur or eyes) — vivid electric blue for the active pet and soft pearl-gold for secondary pets.
  */
 internal fun DrawScope.drawShimmerPixelMask(
     mask: SubjectPixelMask,
@@ -915,24 +1129,26 @@ internal fun DrawScope.drawShimmerPixelMask(
     )
 
     val deepBlue = Color(0xFF2575FF)
-    val electricBlue = Color(0xFF4CA2FF)
-    val iceBlue = Color(0xFFA8DCFF)
-    val specWhite = Color(0xFFEAF6FF)
-    val pearl = Color(0xFFFFFFFF)
+    val electricBlue = Color(0xFF56B0FF)
+    val iceBlue = Color(0xFFAEE0FF)
+    val specWhite = Color(0xFFF2FAFF)
+    val petGold = Color(0xFFFFCA6B)
+    val petCream = Color(0xFFFFF7DE)
+    // Whisper-light rim-only interior glass sheen (never washes out fur, eyes, or natural coat tones)
     val baseAlpha = when {
-        isScanning -> 0.24f + 0.10f * shimmerPhase
-        isAccent -> 0.22f
-        else -> 0.065f
+        isScanning -> 0.06f + 0.04f * shimmerPhase
+        isAccent -> 0.045f
+        else -> 0.02f
     }
 
     val interiorBrush = if (isAccent) {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to deepBlue.copy(alpha = baseAlpha * 0.72f),
-                0.32f to electricBlue.copy(alpha = baseAlpha * 1.05f),
-                0.50f to iceBlue.copy(alpha = (baseAlpha * 1.55f).coerceAtMost(0.38f)),
-                0.68f to electricBlue.copy(alpha = baseAlpha * 1.05f),
-                1.00f to deepBlue.copy(alpha = baseAlpha * 0.72f)
+                0.00f to deepBlue.copy(alpha = baseAlpha * 0.25f),
+                0.38f to electricBlue.copy(alpha = baseAlpha * 0.70f),
+                0.50f to specWhite.copy(alpha = (baseAlpha * 2.1f).coerceAtMost(0.10f)),
+                0.62f to iceBlue.copy(alpha = baseAlpha * 0.70f),
+                1.00f to deepBlue.copy(alpha = baseAlpha * 0.25f)
             ),
             start = startOff,
             end = endOff
@@ -940,24 +1156,24 @@ internal fun DrawScope.drawShimmerPixelMask(
     } else {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to pearl.copy(alpha = baseAlpha * 0.45f),
-                0.50f to pearl.copy(alpha = baseAlpha * 1.50f),
-                1.00f to pearl.copy(alpha = baseAlpha * 0.45f)
+                0.00f to petCream.copy(alpha = baseAlpha * 0.20f),
+                0.50f to petCream.copy(alpha = (baseAlpha * 2.0f).coerceAtMost(0.05f)),
+                1.00f to petCream.copy(alpha = baseAlpha * 0.20f)
             ),
             start = startOff,
             end = endOff
         )
     }
 
-    val edgeAlpha = if (isAccent) 0.95f else 0.56f
+    val edgeAlpha = if (isAccent) 0.98f else 0.78f
     val edgeBrush = if (isAccent) {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to deepBlue.copy(alpha = edgeAlpha * 0.72f),
-                0.34f to electricBlue.copy(alpha = edgeAlpha * 0.94f),
+                0.00f to deepBlue.copy(alpha = edgeAlpha * 0.80f),
+                0.34f to electricBlue.copy(alpha = edgeAlpha * 0.96f),
                 0.50f to specWhite.copy(alpha = edgeAlpha),
-                0.66f to iceBlue.copy(alpha = edgeAlpha * 0.94f),
-                1.00f to deepBlue.copy(alpha = edgeAlpha * 0.72f)
+                0.66f to iceBlue.copy(alpha = edgeAlpha * 0.96f),
+                1.00f to deepBlue.copy(alpha = edgeAlpha * 0.80f)
             ),
             start = startOff,
             end = endOff
@@ -965,9 +1181,9 @@ internal fun DrawScope.drawShimmerPixelMask(
     } else {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.00f to pearl.copy(alpha = edgeAlpha * 0.36f),
-                0.50f to pearl.copy(alpha = edgeAlpha * 0.84f),
-                1.00f to pearl.copy(alpha = edgeAlpha * 0.36f)
+                0.00f to petGold.copy(alpha = edgeAlpha * 0.65f),
+                0.50f to petCream.copy(alpha = edgeAlpha),
+                1.00f to petGold.copy(alpha = edgeAlpha * 0.65f)
             ),
             start = startOff,
             end = endOff
@@ -975,7 +1191,7 @@ internal fun DrawScope.drawShimmerPixelMask(
     }
 
     val layerPaint = Paint()
-    // Layer 1: Pixel-exact translucent iridescent shimmer interior
+    // Layer 1: Ultra-subtle glass sheen across the silhouette
     drawIntoCanvas { canvas ->
         canvas.saveLayer(dstRect, layerPaint)
         drawImage(
@@ -992,7 +1208,7 @@ internal fun DrawScope.drawShimmerPixelMask(
         )
         canvas.restore()
     }
-    // Layer 2: Whisper-thin (~1.5px) glowing shimmering perimeter (no thick outline!)
+    // Layer 2: Crisp glowing shimmering perimeter rim
     drawIntoCanvas { canvas ->
         canvas.saveLayer(dstRect, layerPaint)
         drawImage(
@@ -1135,6 +1351,7 @@ internal fun ViewerFaceHighlightOverlay(
         orderedLocalizedFaces,
         imageRect,
         faceContoursByFaceId,
+        subjectPixelMasksByFaceId,
         mainFaceIds,
         scanningFaceId,
         density
@@ -1142,18 +1359,25 @@ internal fun ViewerFaceHighlightOverlay(
         orderedLocalizedFaces.mapNotNull { item ->
             val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
             if (r.width < 4f || r.height < 4f) return@mapNotNull null
-            val contourBoundsRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
-                val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
-                if (screenPts.isNotEmpty()) {
-                    Rect(
-                        left = screenPts.minOf { it.x },
-                        top = screenPts.minOf { it.y },
-                        right = screenPts.maxOf { it.x },
-                        bottom = screenPts.maxOf { it.y }
-                    )
-                } else null
+            val anchorRect = if (item.isPet) {
+                val maskRect = subjectPixelMasksByFaceId[item.faceId]?.let { pm ->
+                    FaceOverlayGeometry.mapNormalizedBoxToScreen(pm.cropBox, imageRect)
+                }
+                val contourRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
+                    val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
+                    if (screenPts.isNotEmpty()) {
+                        Rect(
+                            left = screenPts.minOf { it.x },
+                            top = screenPts.minOf { it.y },
+                            right = screenPts.maxOf { it.x },
+                            bottom = screenPts.maxOf { it.y }
+                        )
+                    } else null
+                }
+                maskRect ?: contourRect ?: FaceOverlayGeometry.expandFocusBracketRect(r, bounds = imageRect, isPet = true)
+            } else {
+                FaceOverlayGeometry.expandFocusBracketRect(r, bounds = imageRect, isPet = false)
             }
-            val anchorRect = contourBoundsRect ?: r
             val isScanningThis = scanningFaceId == item.faceId
             val isMainSubject = item.faceId in mainFaceIds
             val extraBadgePx = if (item.isPet && !item.cropPath.isNullOrBlank()) 14f else 0f
@@ -1315,7 +1539,7 @@ internal fun ViewerFaceHighlightOverlay(
                 }
             )
     ) {
-        // 1. Pixel-Exact Shimmery Subject & Head Highlights (EdgeSAM / Selfie Multiclass + whisper-thin shimmer fallback)
+        // 1. Pro Camera Focus Brackets (People — 0 ms instant, zero smudge) + Clean Rim-Only Whole-Pet Shimmer
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -1325,70 +1549,34 @@ internal fun ViewerFaceHighlightOverlay(
                     scaleY = s
                 }
         ) {
-            val activeRimPx = 1.1.dp.toPx()
-            val inactiveRimPx = 0.85.dp.toPx()
-            val activeHaloPx = 2.6.dp.toPx()
-            val inactiveHaloPx = 1.8.dp.toPx()
-            val activeRimBlue = Color(0xFF9AD4FF)
-            val inactiveRimGray = Color(0xFFE6ECF4)
-
             for (item in orderedLocalizedFaces) {
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
                 if (r.width < 4f || r.height < 4f) continue
                 val isScanningThis = scanningFaceId == item.faceId
                 val isMainSubject = item.faceId in mainFaceIds
-                val useBlueMask = isMainSubject
 
-                val pixelMask = subjectPixelMasksByFaceId[item.faceId]
-                if (pixelMask != null && !pixelMask.alphaBitmap.isRecycled && !pixelMask.edgeBitmap.isRecycled) {
-                    drawShimmerPixelMask(
-                        mask = pixelMask,
-                        imageRect = imageRect,
-                        shimmerPhase = shimmerPhase,
-                        isAccent = useBlueMask,
-                        isScanning = isScanningThis
-                    )
-                    continue
-                }
-
-                val fillColor = if (useBlueMask) activePersonBlue else inactiveFaceGray
-                val rimColor = if (useBlueMask) activeRimBlue else inactiveRimGray
-                val fillAlpha = when {
-                    isScanningThis -> 0.28f + 0.14f * pulsePhase
-                    isMainSubject -> 0.36f
-                    else -> 0.20f
-                }
-                val rimAlpha = when {
-                    isScanningThis -> 0.78f + 0.20f * pulsePhase
-                    isMainSubject -> 0.96f
-                    hasActiveFocus -> 0.56f
-                    else -> 0.68f
-                }
-                val haloAlpha = when {
-                    isScanningThis -> 0.28f * pulsePhase
-                    isMainSubject -> 0.28f
-                    else -> 0.10f
+                if (item.isPet) {
+                    val pixelMask = subjectPixelMasksByFaceId[item.faceId]
+                    if (pixelMask != null && !pixelMask.alphaBitmap.isRecycled && !pixelMask.edgeBitmap.isRecycled) {
+                        drawShimmerPixelMask(
+                            mask = pixelMask,
+                            imageRect = imageRect,
+                            shimmerPhase = shimmerPhase,
+                            isAccent = isMainSubject,
+                            isScanning = isScanningThis
+                        )
+                        continue
+                    }
                 }
 
-                val contourPts = faceContoursByFaceId[item.faceId]?.let { normPts ->
-                    FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
-                }
-                val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
-                    faceRect = r,
-                    contourScreenPoints = contourPts,
-                    isPet = item.isPet
-                )
-                drawPlainFaceMask(
-                    maskPath = maskPath,
-                    fillColor = fillColor,
-                    rimColor = rimColor,
-                    fillAlpha = fillAlpha,
-                    rimAlpha = rimAlpha,
-                    haloAlpha = haloAlpha,
-                    rimWidthPx = if (useBlueMask) activeRimPx else inactiveRimPx,
-                    haloWidthPx = if (useBlueMask) activeHaloPx else inactiveHaloPx,
+                drawCameraFocusBrackets(
+                    rect = r,
+                    isAccent = isMainSubject,
+                    isPet = item.isPet,
+                    isScanning = isScanningThis,
                     shimmerPhase = shimmerPhase,
-                    boundsRect = r
+                    pulsePhase = pulsePhase,
+                    bounds = imageRect
                 )
             }
 
@@ -1480,11 +1668,13 @@ internal fun ViewerFaceHighlightOverlay(
                 )
             }
 
-            // Live shimmery face / animal mask preview while Link Face sheet is open
+            // Live focus lock / rim-only pet mask preview while Link Face sheet is open
             if (previewLockedBox != null && adjustingBox == null) {
                 val pr = FaceOverlayGeometry.mapNormalizedBoxToScreen(previewLockedBox, imageRect)
                 if (pr.width >= 4f && pr.height >= 4f) {
-                    val activePixelMask = activeFaceId?.let { subjectPixelMasksByFaceId[it] }
+                    val activePixelMask = if (previewLockedIsPet) {
+                        activeFaceId?.let { subjectPixelMasksByFaceId[it] }
+                    } else null
                     if (activePixelMask != null && !activePixelMask.alphaBitmap.isRecycled && !activePixelMask.edgeBitmap.isRecycled) {
                         drawShimmerPixelMask(
                             mask = activePixelMask,
@@ -1493,24 +1683,13 @@ internal fun ViewerFaceHighlightOverlay(
                             isAccent = true
                         )
                     } else {
-                        val activeContourPts = (previewLockedContour ?: activeFaceId?.let { faceContoursByFaceId[it] })
-                            ?.let { FaceOverlayGeometry.mapNormalizedContourToScreen(it, imageRect) }
-                        val previewMaskPath = FaceOverlayGeometry.buildFaceMaskPath(
-                            faceRect = pr,
-                            contourScreenPoints = activeContourPts,
-                            isPet = previewLockedIsPet
-                        )
-                        drawPlainFaceMask(
-                            maskPath = previewMaskPath,
-                            fillColor = activePersonBlue,
-                            rimColor = activeRimBlue,
-                            fillAlpha = 0.34f,
-                            rimAlpha = 0.94f,
-                            haloAlpha = 0.22f,
-                            rimWidthPx = activeRimPx,
-                            haloWidthPx = activeHaloPx,
+                        drawCameraFocusBrackets(
+                            rect = pr,
+                            isAccent = true,
+                            isPet = previewLockedIsPet,
                             shimmerPhase = shimmerPhase,
-                            boundsRect = pr
+                            pulsePhase = pulsePhase,
+                            bounds = imageRect
                         )
                     }
                 }
@@ -1520,23 +1699,25 @@ internal fun ViewerFaceHighlightOverlay(
             if (adjustingBox != null) {
                 val ar = FaceOverlayGeometry.mapNormalizedBoxToScreen(adjustingBox, imageRect)
                 if (ar.width >= 4f && ar.height >= 4f) {
-                    val guideMask = FaceOverlayGeometry.buildFaceMaskPath(ar, contourScreenPoints = null, isPet = false)
-                    drawPlainFaceMask(
-                        maskPath = guideMask,
-                        fillColor = cyanHighlight,
-                        rimColor = cyanHighlight,
-                        fillAlpha = 0.22f,
-                        rimAlpha = 0.45f,
-                        haloAlpha = 0f,
-                        rimWidthPx = 1.2.dp.toPx(),
-                        haloWidthPx = 0f
+                    drawRoundRect(
+                        color = cyanHighlight.copy(alpha = 0.08f),
+                        topLeft = Offset(ar.left, ar.top),
+                        size = Size(ar.width, ar.height),
+                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
                     )
                     drawRoundRect(
-                        color = cyanHighlight,
+                        color = cyanHighlight.copy(alpha = 0.55f),
                         topLeft = Offset(ar.left, ar.top),
                         size = Size(ar.width, ar.height),
                         cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
-                        style = Stroke(width = 2.2.dp.toPx())
+                        style = Stroke(width = 1.4.dp.toPx())
+                    )
+                    drawCameraFocusBrackets(
+                        rect = ar,
+                        isAccent = true,
+                        shimmerPhase = shimmerPhase,
+                        pulsePhase = pulsePhase,
+                        expandRect = false
                     )
                     val dotOuter = 7.5.dp.toPx()
                     val dotInner = 4.2.dp.toPx()

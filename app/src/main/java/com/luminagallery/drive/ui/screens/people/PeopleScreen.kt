@@ -8,15 +8,23 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -179,6 +187,7 @@ import com.luminagallery.drive.ui.components.PersonAvatar
 import com.luminagallery.drive.ui.components.computeSettledScreenBounds
 import com.luminagallery.drive.ui.components.revealItemForReturnMorph
 import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
+import com.luminagallery.drive.ui.screens.viewer.drawCameraFocusBrackets
 import com.luminagallery.drive.ui.screens.viewer.drawPlainFaceMask
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -705,20 +714,20 @@ fun PeopleScreen(
                         MergeSuggestionCard(
                             suggestion = topSuggestion,
                             totalCount = uiState.mergeSuggestions.size,
-                            onInspectPerson = { pickedIdx ->
+                            onInspectPerson = { displayed, pickedIdx ->
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 fullPhotoPreview = PersonPhotoPreviewRequest(
-                                    people = listOf(topSuggestion.target, topSuggestion.source),
+                                    people = listOf(displayed.target, displayed.source),
                                     initialIndex = pickedIdx
                                 )
                             },
-                            onCombine = {
+                            onCombine = { displayed ->
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                viewModel.acceptMergeSuggestion(topSuggestion)
+                                viewModel.acceptMergeSuggestion(displayed)
                             },
-                            onDismiss = {
+                            onDismiss = { displayed ->
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.dismissMergeSuggestion(topSuggestion)
+                                viewModel.dismissMergeSuggestion(displayed)
                             }
                         )
                     }
@@ -1964,27 +1973,14 @@ private fun PersonGridCard(
 private fun MergeSuggestionCard(
     suggestion: PersonMergeSuggestionUi,
     totalCount: Int,
-    onInspectPerson: (index: Int) -> Unit,
-    onCombine: () -> Unit,
-    onDismiss: () -> Unit
+    onInspectPerson: (suggestion: PersonMergeSuggestionUi, index: Int) -> Unit,
+    onCombine: (suggestion: PersonMergeSuggestionUi) -> Unit,
+    onDismiss: (suggestion: PersonMergeSuggestionUi) -> Unit
 ) {
-    val pairKey = FaceClusteringEngine.canonicalPairKey(suggestion.target.personId, suggestion.source.personId)
+    // Track last action direction so "Combine" and "Not the same" each have a crisp, intuitive exit:
+    //  +1 = Combine (glides right with subtle merge scale), -1 = Not the same (dismisses left)
+    var lastExitDirection by remember { mutableStateOf(-1) }
     var firstSeenPairKey by remember { mutableStateOf<String?>(null) }
-    val shownAtUptimeMs = remember(pairKey) {
-        if (firstSeenPairKey == null) {
-            firstSeenPairKey = pairKey
-            0L // Very first suggestion shown is immediately clickable
-        } else {
-            android.os.SystemClock.uptimeMillis()
-        }
-    }
-    var tappedPairKey by remember(pairKey) { mutableStateOf<String?>(null) }
-    fun guardTap(action: () -> Unit) {
-        if (tappedPairKey == pairKey) return
-        if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < 420L) return
-        tappedPairKey = pairKey
-        action()
-    }
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -1997,176 +1993,231 @@ private fun MergeSuggestionCard(
                 RoundedCornerShape(22.dp)
             )
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            val isAgeBridge = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
-            val isFamilyChild = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.FAMILY_CONTEXT_CHILD
-            val isCompanionContext = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.COMPANION_CONTEXT
-            val matchPercent = (suggestion.similarity.coerceIn(0f, 1f) * 100f).toInt()
-            val cardTitle = when {
-                suggestion.target.isPet -> "Same pet?"
-                isAgeBridge && suggestion.target.isNamed -> "Earlier photos of ${suggestion.target.name}?"
-                isAgeBridge -> "Same person growing up?"
-                isFamilyChild && suggestion.target.isNamed -> "More photos of ${suggestion.target.name}?"
-                isFamilyChild -> "Same child?"
-                isCompanionContext && suggestion.target.isNamed -> "More photos of ${suggestion.target.name}?"
-                else -> "Same person?"
-            }
-            val cardSubtitle = when {
-                isAgeBridge -> "Keeps separate face templates for each age · tap to inspect"
-                isFamilyChild -> "Photographed with the same family · tap to inspect"
-                isCompanionContext -> "Often photographed with the same friends · $matchPercent% match"
-                else -> "$matchPercent% match · tap either photo to inspect"
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = cardTitle,
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = cardSubtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (totalCount > 1) {
-                    Text(
-                        text = "1 of $totalCount",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+        AnimatedContent(
+            targetState = suggestion,
+            contentKey = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
+            transitionSpec = {
+                val exitDir = lastExitDirection
+                val enter = fadeIn(
+                    animationSpec = tween(durationMillis = 240, delayMillis = 40, easing = FastOutSlowInEasing)
+                ) + slideInHorizontally(
+                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
+                ) { fullWidth -> (fullWidth * 0.18f).toInt() } + scaleIn(
+                    initialScale = 0.96f,
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+                )
+                val exit = fadeOut(
+                    animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
+                ) + slideOutHorizontally(
+                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
+                ) { fullWidth ->
+                    if (exitDir >= 0) (fullWidth * 0.22f).toInt() else -(fullWidth * 0.22f).toInt()
+                } + scaleOut(
+                    targetScale = if (exitDir >= 0) 0.94f else 0.97f,
+                    animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing)
+                )
+                (enter togetherWith exit).using(SizeTransform(clip = false))
+            },
+            label = "MergeSuggestionCardTransition"
+        ) { displayed ->
+            val pairKey = FaceClusteringEngine.canonicalPairKey(displayed.target.personId, displayed.source.personId)
+            val shownAtUptimeMs = remember(pairKey) {
+                if (firstSeenPairKey == null) {
+                    firstSeenPairKey = pairKey
+                    0L // Very first suggestion shown is immediately clickable
+                } else {
+                    android.os.SystemClock.uptimeMillis()
                 }
             }
+            var tappedPairKey by remember(pairKey) { mutableStateOf<String?>(null) }
+            fun guardTap(direction: Int, action: () -> Unit) {
+                if (tappedPairKey == pairKey) return
+                if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < 360L) return
+                tappedPairKey = pairKey
+                lastExitDirection = direction
+                action()
+            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable { onInspectPerson(0) }
-                        .padding(vertical = 4.dp)
+                val isAgeBridge = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
+                val isFamilyChild = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.FAMILY_CONTEXT_CHILD
+                val isCompanionContext = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.COMPANION_CONTEXT
+                val matchPercent = (displayed.similarity.coerceIn(0f, 1f) * 100f).toInt()
+                val cardTitle = when {
+                    displayed.target.isPet -> "Same pet?"
+                    isAgeBridge && displayed.target.isNamed -> "Earlier photos of ${displayed.target.name}?"
+                    isAgeBridge -> "Same person growing up?"
+                    isFamilyChild && displayed.target.isNamed -> "More photos of ${displayed.target.name}?"
+                    isFamilyChild -> "Same child?"
+                    isCompanionContext && displayed.target.isNamed -> "More photos of ${displayed.target.name}?"
+                    else -> "Same person?"
+                }
+                val cardSubtitle = when {
+                    isAgeBridge -> "Keeps separate face templates for each age · tap to inspect"
+                    isFamilyChild -> "Photographed with the same family · tap to inspect"
+                    isCompanionContext -> "Often photographed with the same friends · $matchPercent% match"
+                    else -> "$matchPercent% match · tap either photo to inspect"
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    PersonAvatar(
-                        cropPath = suggestion.target.coverCropPath,
-                        contentDescription = suggestion.target.displayTitle,
-                        size = 64.dp,
-                        isFavorite = suggestion.target.isFavorite,
-                        isPet = suggestion.target.isPet,
-                        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                    )
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        text = suggestion.target.displayTitle,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val targetMeta = buildString {
-                        append("${suggestion.target.photoCount} items")
-                        suggestion.target.yearSpanLabel?.let { append(" · $it") }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = cardTitle,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = cardSubtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    Text(
-                        text = targetMeta,
-                        fontSize = 10.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.CompareArrows,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable { onInspectPerson(1) }
-                        .padding(vertical = 4.dp)
-                ) {
-                    PersonAvatar(
-                        cropPath = suggestion.source.coverCropPath,
-                        contentDescription = suggestion.source.displayTitle,
-                        size = 64.dp,
-                        isFavorite = suggestion.source.isFavorite,
-                        isPet = suggestion.source.isPet,
-                        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                    )
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        text = suggestion.source.displayTitle,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val sourceMeta = buildString {
-                        append("${suggestion.source.photoCount} items")
-                        suggestion.source.yearSpanLabel?.let { append(" · $it") }
+                    if (totalCount > 1) {
+                        AnimatedContent(
+                            targetState = totalCount,
+                            transitionSpec = {
+                                (fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 }) togetherWith
+                                    (fadeOut(tween(140)) + slideOutVertically(tween(160)) { -it / 2 })
+                            },
+                            label = "MergeQueueCount"
+                        ) { count ->
+                            Text(
+                                text = "1 of $count",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                    Text(
-                        text = sourceMeta,
-                        fontSize = 10.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = { guardTap(onDismiss) },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(1f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Not the same", fontSize = 13.sp)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onInspectPerson(displayed, 0) }
+                            .padding(vertical = 4.dp)
+                    ) {
+                        PersonAvatar(
+                            cropPath = displayed.target.coverCropPath,
+                            contentDescription = displayed.target.displayTitle,
+                            size = 64.dp,
+                            isFavorite = displayed.target.isFavorite,
+                            isPet = displayed.target.isPet,
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = displayed.target.displayTitle,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val targetMeta = buildString {
+                            append("${displayed.target.photoCount} items")
+                            displayed.target.yearSpanLabel?.let { append(" · $it") }
+                        }
+                        Text(
+                            text = targetMeta,
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.CompareArrows,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onInspectPerson(displayed, 1) }
+                            .padding(vertical = 4.dp)
+                    ) {
+                        PersonAvatar(
+                            cropPath = displayed.source.coverCropPath,
+                            contentDescription = displayed.source.displayTitle,
+                            size = 64.dp,
+                            isFavorite = displayed.source.isFavorite,
+                            isPet = displayed.source.isPet,
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = displayed.source.displayTitle,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val sourceMeta = buildString {
+                            append("${displayed.source.photoCount} items")
+                            displayed.source.yearSpanLabel?.let { append(" · $it") }
+                        }
+                        Text(
+                            text = sourceMeta,
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
-                Button(
-                    onClick = { guardTap(onCombine) },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(1f)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Rounded.Merge, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = if (isAgeBridge) "Link ages" else "Combine",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    FilledTonalButton(
+                        onClick = { guardTap(-1) { onDismiss(displayed) } },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Not the same", fontSize = 13.sp)
+                    }
+                    Button(
+                        onClick = { guardTap(+1) { onCombine(displayed) } },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Merge, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (isAgeBridge) "Link ages" else "Combine",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
@@ -2678,16 +2729,18 @@ internal fun PersonFullPhotoPreviewDialog(
                                                 (!f.faceId.contains("_pet") && box == PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)) ||
                                                 (f.faceId.contains("_manual") && box.width >= 0.85f && box.height >= 0.85f)
                                         }
-                                        val boxes = validFaces.associate {
-                                            it.faceId to PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
-                                        }
                                         val petIds = validFaces
                                             .filter { it.faceId.contains("_pet") || (it.personId == activePerson.personId && activePerson.isPet) }
                                             .mapTo(HashSet()) { it.faceId }
-                                        if (boxes.isNotEmpty()) {
+                                        if (petIds.isNotEmpty()) {
+                                            val petBoxes = validFaces
+                                                .filter { it.faceId in petIds }
+                                                .associate {
+                                                    it.faceId to PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
+                                                }
                                             previewContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
                                                 item = item,
-                                                faceBoxesById = boxes,
+                                                faceBoxesById = petBoxes,
                                                 petFaceIds = petIds
                                             )
                                         }
@@ -2701,8 +2754,8 @@ internal fun PersonFullPhotoPreviewDialog(
                                         androidx.compose.ui.geometry.Rect(ox, oy, ox + drawnW, oy + drawnH)
                                     }
                                     Canvas(modifier = Modifier.fillMaxSize()) {
-                                        val activeRimPx = 1.1.dp.toPx()
-                                        val inactiveRimPx = 0.85.dp.toPx()
+                                        val activeRimPx = 1.25.dp.toPx()
+                                        val inactiveRimPx = 0.95.dp.toPx()
                                         val activeHaloPx = 2.4.dp.toPx()
                                         val inactiveHaloPx = 1.6.dp.toPx()
                                         val activeRimBlue = Color(0xFF9AD4FF)
@@ -2711,25 +2764,36 @@ internal fun PersonFullPhotoPreviewDialog(
                                         for ((face, r, isActiveFace) in localizedFaces) {
                                             val faceRect = androidx.compose.ui.geometry.Rect(r.left, r.top, r.left + r.width, r.top + r.height)
                                             val isPet = face.faceId.contains("_pet") || (isActiveFace && activePerson.isPet)
-                                            val contourPts = previewContours[face.faceId]?.let {
-                                                FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                                            val contourPts = if (isPet) {
+                                                previewContours[face.faceId]?.let {
+                                                    FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
+                                                }
+                                            } else null
+                                            if (isPet && contourPts != null && contourPts.size >= 12) {
+                                                val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
+                                                    faceRect = faceRect,
+                                                    contourScreenPoints = contourPts,
+                                                    isPet = true
+                                                )
+                                                drawPlainFaceMask(
+                                                    maskPath = maskPath,
+                                                    fillColor = if (isActiveFace) activePersonBlue else otherFaceGray,
+                                                    rimColor = if (isActiveFace) activeRimBlue else inactiveRimGray,
+                                                    fillAlpha = if (isActiveFace) 0.08f else 0.04f,
+                                                    rimAlpha = if (isActiveFace) 0.96f else 0.74f,
+                                                    haloAlpha = if (isActiveFace) 0.20f else 0.10f,
+                                                    rimWidthPx = if (isActiveFace) activeRimPx else inactiveRimPx,
+                                                    haloWidthPx = if (isActiveFace) activeHaloPx else inactiveHaloPx,
+                                                    boundsRect = faceRect
+                                                )
+                                            } else {
+                                                drawCameraFocusBrackets(
+                                                    rect = faceRect,
+                                                    isAccent = isActiveFace,
+                                                    isPet = isPet,
+                                                    bounds = fittedImageRect
+                                                )
                                             }
-                                            val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
-                                                faceRect = faceRect,
-                                                contourScreenPoints = contourPts,
-                                                isPet = isPet
-                                            )
-                                            drawPlainFaceMask(
-                                                maskPath = maskPath,
-                                                fillColor = if (isActiveFace) activePersonBlue else otherFaceGray,
-                                                rimColor = if (isActiveFace) activeRimBlue else inactiveRimGray,
-                                                fillAlpha = if (isActiveFace) 0.34f else 0.22f,
-                                                rimAlpha = if (isActiveFace) 0.92f else 0.68f,
-                                                haloAlpha = if (isActiveFace) 0.20f else 0.10f,
-                                                rimWidthPx = if (isActiveFace) activeRimPx else inactiveRimPx,
-                                                haloWidthPx = if (isActiveFace) activeHaloPx else inactiveHaloPx,
-                                                boundsRect = faceRect
-                                            )
                                         }
                                     }
 

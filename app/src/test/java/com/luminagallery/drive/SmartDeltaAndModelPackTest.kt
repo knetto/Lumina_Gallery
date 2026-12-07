@@ -166,8 +166,8 @@ class SmartDeltaAndModelPackTest {
     @Test
     fun aiModelPackManager_validatesBuiltinCatalogManifestSecurityAndIncrementalDiff() {
         val specs = AiModelPackManager.BUILTIN_FLAGSHIP_SPECS
-        assertEquals(11, specs.size)
-        assertEquals(11, specs.map { it.fileName }.toSet().size)
+        assertEquals(12, specs.size)
+        assertEquals(12, specs.map { it.fileName }.toSet().size)
         val shaRegex = Regex("^[0-9a-f]{64}$")
         for (s in specs) {
             assertTrue("Invalid size for ${s.fileName}", s.sizeBytes > 1_000_000L)
