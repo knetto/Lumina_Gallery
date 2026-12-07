@@ -63,7 +63,9 @@ internal object SubjectVerificationJury {
         val topNonPet: PetConcept?,
         val topNonPetProb: Float,
         val reject: Boolean,
-        val reason: String
+        val reason: String,
+        val resolvedDomesticConcept: PetConcept? = null,
+        val resolvedDomesticProb: Float = 0f
     )
 
     fun softmax(scores: FloatArray, temperature: Float = DEFAULT_TEMPERATURE): FloatArray {
@@ -80,6 +82,61 @@ internal object SubjectVerificationJury {
         val inv = if (sum > 0.0) (1.0 / sum).toFloat() else 0f
         for (i in out.indices) out[i] *= inv
         return out
+    }
+
+    /**
+     * Open-set softmax for sigmoid-trained SigLIP 2 (`temperature >= 80`): appends a calibrated
+     * virtual OOD null-class logit at `oodCosineFloor` (`~0.042`) into the denominator so OOD
+     * background/foliage/headlight noise naturally leaks probability mass into the null class
+     * instead of forcing closed-world probabilities to sum to 1.0!
+     */
+    fun openSetSoftmax(
+        scores: FloatArray,
+        temperature: Float = DEFAULT_TEMPERATURE,
+        oodCosineFloor: Float = SIGLIP2_OPENSET_OOD_COSINE
+    ): FloatArray {
+        if (scores.isEmpty()) return FloatArray(0)
+        if (temperature < 80f) return softmax(scores, temperature)
+        var maxS = oodCosineFloor
+        for (s in scores) if (s > maxS) maxS = s
+        val out = FloatArray(scores.size)
+        var sum = exp(((oodCosineFloor - maxS) * temperature).toDouble())
+        for (i in scores.indices) {
+            val e = exp(((scores[i] - maxS) * temperature).toDouble())
+            out[i] = e.toFloat()
+            sum += e
+        }
+        val inv = if (sum > 0.0) (1.0 / sum).toFloat() else 0f
+        for (i in out.indices) out[i] *= inv
+        return out
+    }
+
+    /**
+     * Log-linear (Product-of-Experts) multi-view fusion: combines tight + wide raw cosine scores
+     * in **logit space** BEFORE open-set softmax so a narrow `+0.02` tight win vs a massive `+0.14`
+     * wide poster/screen win resolves cleanly instead of saturating to an artificial `0.50 / 0.50` tie!
+     */
+    fun fuseViewProbabilities(
+        tightScores: FloatArray?,
+        wideScores: FloatArray?,
+        size: Int,
+        temperature: Float = DEFAULT_TEMPERATURE,
+        tightWeight: Float = 0.5f,
+        oodCosineFloor: Float = SIGLIP2_OPENSET_OOD_COSINE
+    ): FloatArray {
+        val validTight = tightScores?.takeIf { it.size == size }
+        val validWide = wideScores?.takeIf { it.size == size }
+        return when {
+            validTight != null && validWide != null -> {
+                val tw = tightWeight.coerceIn(0f, 1f)
+                val ww = 1f - tw
+                val fusedRaw = FloatArray(size) { i -> validTight[i] * tw + validWide[i] * ww }
+                openSetSoftmax(fusedRaw, temperature, oodCosineFloor)
+            }
+            validTight != null -> openSetSoftmax(validTight, temperature, oodCosineFloor)
+            validWide != null -> openSetSoftmax(validWide, temperature, oodCosineFloor)
+            else -> FloatArray(size)
+        }
     }
 
     /** Averages per-view softmax probabilities (missing views are skipped). */
@@ -110,7 +167,7 @@ internal object SubjectVerificationJury {
     ): Boolean {
         val n = FaceConcept.entries.size
         if (tightScores == null || tightScores.size != n) return false
-        val p = softmax(tightScores, temperature)
+        val p = openSetSoftmax(tightScores, temperature)
         if (p[FaceConcept.REAL_HUMAN.ordinal] < FACE_TIGHT_FASTPATH_REAL_PROB) return false
         for (i in 0 until n) {
             if (FaceConcept.entries[i].isRealHuman) continue
@@ -119,18 +176,6 @@ internal object SubjectVerificationJury {
         return true
     }
 
-    /**
-     * Face verdict from raw cosine similarities of the tight + wide crops against [FaceConcept] prompts.
-     *
-     * Rejects when:
-     *  1. A single non-human concept clearly wins (`p >= 0.50` and beats real-human by `>= 0.15`), or
-     *  2. Real-human probability is low (`< 0.25`) — the crop looks like several kinds of fake at once, or
-     *  3. The verdict is unsure (`realHuman < 0.45`) AND depth says the face sits on a flat 2D plane.
-     *
-     * [hasStrongLivingCorroboration] (e.g. a smiling, eyes-open, high-SCRFD face filling the frame with a
-     * confirmed YOLO body) relaxes rule 2 & 3 so real-but-unusual photos (heavy filters, stage lighting)
-     * are never removed by an unsure verdict.
-     */
     fun judgeFace(
         tightScores: FloatArray?,
         wideScores: FloatArray?,
@@ -139,12 +184,38 @@ internal object SubjectVerificationJury {
         temperature: Float = DEFAULT_TEMPERATURE
     ): FaceVerdict {
         val n = FaceConcept.entries.size
-        if ((tightScores == null || tightScores.size != n) && (wideScores == null || wideScores.size != n)) {
+        val validTight = tightScores?.takeIf { it.size == n }
+        val validWide = wideScores?.takeIf { it.size == n }
+        if (validTight == null && validWide == null) {
             return FaceVerdict(1f, null, 0f, reject = false, reason = "no-evidence")
         }
-        val p = averageProbabilities(listOf(tightScores, wideScores), n, temperature)
-        val pTight = if (tightScores != null && tightScores.size == n) softmax(tightScores, temperature) else null
-        val pWide = if (wideScores != null && wideScores.size == n) softmax(wideScores, temperature) else null
+        // Absolute open-set OOD guard for SigLIP 2 (temperature >= 80): rejects non-face textures
+        // (foliage, headlights, fabric) where even REAL_HUMAN cosine is near zero!
+        if (temperature >= 80f) {
+            val maxRealRaw = maxOf(
+                validTight?.get(FaceConcept.REAL_HUMAN.ordinal) ?: Float.NEGATIVE_INFINITY,
+                validWide?.get(FaceConcept.REAL_HUMAN.ordinal) ?: Float.NEGATIVE_INFINITY
+            )
+            if (maxRealRaw.isFinite() && maxRealRaw < FACE_MIN_SIGLIP_REAL_COSINE) {
+                return FaceVerdict(0f, null, 1f, reject = true, reason = "ood-noise")
+            }
+        }
+        // Log-linear Product-of-Experts fusion + open-set OOD null-class softmax.
+        // Guard for corroborated real humans standing in front of a movie poster / TV wall:
+        // when living corroboration is strong + NOT flat + tight crop is unmistakably real (>= 0.88),
+        // average probabilities so an adversarial background poster in the 2.35x wide crop cannot
+        // falsely erase a real person (preserving exact mathematical equivalence with fast-path!).
+        val pTight = validTight?.let { openSetSoftmax(it, temperature) }
+        val pWide = validWide?.let { openSetSoftmax(it, temperature) }
+        val tightIsUnmistakableCorroboratedHuman = hasStrongLivingCorroboration &&
+            !isDepthFlatPlane &&
+            validTight != null &&
+            isTightFaceUnmistakablyReal(validTight, temperature)
+        val p = if (tightIsUnmistakableCorroboratedHuman && pTight != null && pWide != null) {
+            FloatArray(n) { i -> (pTight[i] + pWide[i]) * 0.5f }
+        } else {
+            fuseViewProbabilities(validTight, validWide, n, temperature)
+        }
         val real = p[FaceConcept.REAL_HUMAN.ordinal]
         var topIdx = -1
         var topP = 0f
@@ -229,14 +300,75 @@ internal object SubjectVerificationJury {
         if ((tightScores == null || tightScores.size != n) && (wideScores == null || wideScores.size != n)) {
             return PetVerdict(1f, 1f, null, 0f, reject = false, reason = "no-evidence")
         }
-        val p = averageProbabilities(listOf(tightScores, wideScores), n, temperature)
+
+        // Absolute OOD cosine guard for sigmoid-trained SigLIP 2 (temperature >= 80): prevents
+        // closed-world softmax from accepting 10-way uniform background/texture noise as 40% domestic!
+        if (temperature >= 80f && tightScores != null && tightScores.size == n) {
+            var maxDomRaw = Float.NEGATIVE_INFINITY
+            for (i in 0 until n) {
+                if (PetConcept.entries[i].isDomesticPet && tightScores[i] > maxDomRaw) {
+                    maxDomRaw = tightScores[i]
+                }
+            }
+            if (maxDomRaw.isFinite() && maxDomRaw < PET_MIN_SIGLIP_DOMESTIC_COSINE) {
+                return PetVerdict(
+                    domesticPetProb = 0f,
+                    claimedSpeciesProb = 0f,
+                    topNonPet = PetConcept.NO_ANIMAL,
+                    topNonPetProb = 1f,
+                    reject = true,
+                    reason = "ood-noise"
+                )
+            }
+        }
+
+        val pTight = if (tightScores != null && tightScores.size == n) openSetSoftmax(tightScores, temperature) else null
+        val pWide = if (wideScores != null && wideScores.size == n) openSetSoftmax(wideScores, temperature) else null
+        val p = if (pTight != null && pWide != null && tightScores != null && wideScores != null) {
+            var tightDomestic = 0f
+            for (i in 0 until n) if (PetConcept.entries[i].isDomesticPet) tightDomestic += pTight[i]
+            val wideClutter = pWide[PetConcept.PERSON.ordinal] + pWide[PetConcept.NO_ANIMAL.ordinal]
+            // Held / shoulder / lap / couch pet guard: when the tight crop clearly shows a real
+            // domestic pet while the 7.3x wide crop is filled with the human owner or living-room
+            // furniture, combine view-level probabilities (preserving softmax shift-invariance!)
+            // keeping domestic/person/no-animal from tight while checking wildlife/livestock/monkey/toy
+            // across tight+wide so stuffed plush toys on a couch are still caught!
+            if (tightDomestic >= 0.52f && wideClutter >= 0.45f) {
+                val blended = FloatArray(n)
+                var sum = 0f
+                for (i in 0 until n) {
+                    val v = when (PetConcept.entries[i]) {
+                        PetConcept.MONKEY, PetConcept.FARM_ANIMAL, PetConcept.WILD_ZOO_ANIMAL, PetConcept.TOY_OR_STATUE ->
+                            (pTight[i] + pWide[i]) * 0.5f
+                        else -> pTight[i]
+                    }
+                    blended[i] = v
+                    sum += v
+                }
+                if (sum > 1e-6f) {
+                    val inv = 1f / sum
+                    for (i in 0 until n) blended[i] *= inv
+                }
+                blended
+            } else {
+                fuseViewProbabilities(tightScores, wideScores, n, temperature)
+            }
+        } else {
+            fuseViewProbabilities(tightScores, wideScores, n, temperature)
+        }
         var domestic = 0f
+        var topDomIdx = -1
+        var topDomP = 0f
         var topIdx = -1
         var topP = 0f
         for (i in 0 until n) {
             val c = PetConcept.entries[i]
             if (c.isDomesticPet) {
                 domestic += p[i]
+                if (p[i] > topDomP) {
+                    topDomP = p[i]
+                    topDomIdx = i
+                }
             } else if (p[i] > topP) {
                 topP = p[i]
                 topIdx = i
@@ -244,6 +376,7 @@ internal object SubjectVerificationJury {
         }
         val claimedP = p[claimed.ordinal]
         val top = if (topIdx >= 0) PetConcept.entries[topIdx] else null
+        val topDom = if (topDomIdx >= 0) PetConcept.entries[topDomIdx] else null
         val minDomestic = if (hasLivestockOrZooInScene) PET_MIN_DOMESTIC_PROB_WILD_SCENE else PET_MIN_DOMESTIC_PROB
         val clearNonPet = topP >= PET_CLEAR_WIN_PROB && topP > domestic
         val primateOrWild = (top == PetConcept.MONKEY || top == PetConcept.WILD_ZOO_ANIMAL || top == PetConcept.FARM_ANIMAL) &&
@@ -256,7 +389,62 @@ internal object SubjectVerificationJury {
             lowDomestic -> "low-domestic"
             else -> "accept"
         }
-        return PetVerdict(domestic, claimedP, top, topP, reject, reason)
+        return PetVerdict(
+            domesticPetProb = domestic,
+            claimedSpeciesProb = claimedP,
+            topNonPet = top,
+            topNonPetProb = topP,
+            reject = reject,
+            reason = reason,
+            resolvedDomesticConcept = topDom,
+            resolvedDomesticProb = topDomP
+        )
+    }
+
+    /**
+     * Corrects obvious detector species mix-ups (especially cats curled up or seen from above
+     * that YOLO/ImageNet mislabeled as `DOG` due to 118 dog classes vs 5 cat classes) when
+     * SigLIP 2 overwhelmingly favors another domestic pet species!
+     */
+    fun resolveCorrectedPetSpecies(
+        claimed: PetRecognitionEngine.PetSpecies,
+        verdict: PetVerdict
+    ): PetRecognitionEngine.PetSpecies {
+        if (verdict.reject) return claimed
+        val winner = verdict.resolvedDomesticConcept ?: return claimed
+        val claimedConcept = petConceptFor(claimed)
+        if (winner == claimedConcept) return claimed
+        val winnerP = verdict.resolvedDomesticProb
+        val claimedP = verdict.claimedSpeciesProb
+        val margin = winnerP - claimedP
+
+        return when (winner) {
+            PetConcept.CAT -> {
+                // Cats are frequently misclassified as DOG by ImageNet/YOLO from loaf or overhead angles.
+                if (winnerP >= 0.48f && margin >= 0.18f && winnerP >= claimedP * 1.65f) {
+                    PetRecognitionEngine.PetSpecies.CAT
+                } else claimed
+            }
+            PetConcept.DOG -> {
+                if (winnerP >= 0.54f && margin >= 0.22f && winnerP >= claimedP * 2.0f) {
+                    PetRecognitionEngine.PetSpecies.DOG
+                } else claimed
+            }
+            PetConcept.PET_BIRD -> {
+                if (winnerP >= 0.62f && margin >= 0.28f && winnerP >= claimedP * 2.4f) {
+                    PetRecognitionEngine.PetSpecies.BIRD
+                } else claimed
+            }
+            PetConcept.RABBIT_SMALL_PET -> {
+                if (claimed != PetRecognitionEngine.PetSpecies.RABBIT &&
+                    claimed != PetRecognitionEngine.PetSpecies.SMALL_PET &&
+                    winnerP >= 0.62f && margin >= 0.28f && winnerP >= claimedP * 2.4f
+                ) {
+                    PetRecognitionEngine.PetSpecies.RABBIT
+                } else claimed
+            }
+            else -> claimed
+        }
     }
 
     fun petConceptFor(species: PetRecognitionEngine.PetSpecies): PetConcept = when (species) {
@@ -391,5 +579,8 @@ internal object SubjectVerificationJury {
     const val PET_PRIMATE_WILD_PROB = 0.30f
     const val PET_MIN_DOMESTIC_PROB = 0.35f
     const val PET_MIN_DOMESTIC_PROB_WILD_SCENE = 0.55f
+    const val PET_MIN_SIGLIP_DOMESTIC_COSINE = 0.045f
+    const val FACE_MIN_SIGLIP_REAL_COSINE = 0.042f
+    const val SIGLIP2_OPENSET_OOD_COSINE = 0.042f
     const val SAME_FACE_MIN_EMBEDDING_SIM = 0.45f
 }

@@ -476,7 +476,13 @@ class SemanticSegmentationEngine(private val context: Context) {
             }
         }
 
-        val keptAnimals = nmsInstances(rawAnimals, iouThreshold = 0.48f, maxKeep = 8)
+        val keptAnimals = nmsAnimalInstancesWithMaskIoU(
+            instances = rawAnimals,
+            pSpec = pSpec,
+            pBuf = protosBuf,
+            inSize = inW,
+            maxKeep = 8
+        )
         val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 14)
         val keptTeddys = nmsInstances(rawTeddys, iouThreshold = 0.48f, maxKeep = 4)
 
@@ -505,6 +511,89 @@ class SemanticSegmentationEngine(private val context: Context) {
         cachedMinTeddyScore = minTeddyScore
         cachedSnapshot = snap
         return snap
+    }
+
+    /**
+     * Mask-IoU-aware animal NMS: keeps two cuddling or overlapping pets (e.g. a tabby cat sitting
+     * directly in front of a black tuxedo cat with `boxIoU = 0.55`, `maskIoU = 0.12`) BOTH alive,
+     * while cleanly deduplicating duplicate anchor boxes on the exact same animal (`maskIoU >= 0.48`
+     * or extreme `boxIoU >= 0.72`).
+     */
+    private fun nmsAnimalInstancesWithMaskIoU(
+        instances: List<RawInstance>,
+        pSpec: TensorSpec,
+        pBuf: ByteBuffer,
+        inSize: Int,
+        maxKeep: Int
+    ): List<RawInstance> {
+        if (instances.size <= 1) return instances
+        val pH = pSpec.shape[1]
+        val pW = pSpec.shape[2]
+        val pC = pSpec.shape[3]
+        val sorted = instances.sortedByDescending { it.score }
+        val kept = ArrayList<RawInstance>(min(sorted.size, maxKeep))
+
+        fun quickProtoMaskIoU(a: RawInstance, b: RawInstance): Float {
+            val l = min(a.letterboxBox.left, b.letterboxBox.left)
+            val t = min(a.letterboxBox.top, b.letterboxBox.top)
+            val r = max(a.letterboxBox.right, b.letterboxBox.right)
+            val bt = max(a.letterboxBox.bottom, b.letterboxBox.bottom)
+            if (r <= l || bt <= t) return 0f
+            val grid = 14
+            var inter = 0
+            var union = 0
+            // `letterboxBox` is already normalized in `[0..1]`, so scale directly by `pW`/`pH`!
+            for (gy in 0 until grid) {
+                val ly = t + ((gy + 0.5f) / grid) * (bt - t)
+                val py = (ly * pH).toInt().coerceIn(0, pH - 1)
+                val inAy = ly in a.letterboxBox.top..a.letterboxBox.bottom
+                val inBy = ly in b.letterboxBox.top..b.letterboxBox.bottom
+                for (gx in 0 until grid) {
+                    val lx = l + ((gx + 0.5f) / grid) * (r - l)
+                    val px = (lx * pW).toInt().coerceIn(0, pW - 1)
+                    val inA = inAy && lx in a.letterboxBox.left..a.letterboxBox.right
+                    val inB = inBy && lx in b.letterboxBox.left..b.letterboxBox.right
+                    if (!inA && !inB) continue
+                    val base = (py * pW + px) * pC
+                    var fgA = false
+                    var fgB = false
+                    if (inA) {
+                        var sum = 0f
+                        for (c in 0 until pC) sum += a.maskCoefs[c] * readDequantized(pBuf, pSpec, base + c)
+                        fgA = sum > 0f // sigmoid(sum) > 0.5
+                    }
+                    if (inB) {
+                        var sum = 0f
+                        for (c in 0 until pC) sum += b.maskCoefs[c] * readDequantized(pBuf, pSpec, base + c)
+                        fgB = sum > 0f
+                    }
+                    if (fgA && fgB) inter++
+                    if (fgA || fgB) union++
+                }
+            }
+            return if (union > 0) inter.toFloat() / union.toFloat() else 0f
+        }
+
+        for (cand in sorted) {
+            val suppressed = kept.any { ex ->
+                val boxIou = PersonMemoryEngine.computeIoU(cand.origBox, ex.origBox)
+                val sameClass = cand.classId == ex.classId
+                when {
+                    sameClass && boxIou >= 0.72f -> true
+                    !sameClass && boxIou >= 0.80f -> true
+                    boxIou < 0.42f -> false
+                    else -> {
+                        val maskIou = quickProtoMaskIoU(cand, ex)
+                        if (sameClass) maskIou >= 0.48f else maskIou >= 0.60f
+                    }
+                }
+            }
+            if (!suppressed) {
+                kept.add(cand)
+                if (kept.size >= maxKeep) break
+            }
+        }
+        return kept
     }
 
     private fun nmsInstances(
@@ -721,12 +810,19 @@ class SemanticSegmentationEngine(private val context: Context) {
             }
         }
 
-        // A two-tone coat can share a color with bedding. Keep the instance mask
-        // for cats and dogs, excluding pixels another instance owns more strongly.
+        // A two-tone coat can share a color with bedding. Keep the instance mask for cats and dogs,
+        // while strongly suppressing contested overlap pixels where a neighbor pet or person competes
+        // (`rival >= 0.32 && a - rival < 0.22`) so adjacent pet fur NEVER leaks into DINOv2 or LAB coat!
         val refined = if (animal.classId == COCO_CLASS_CAT || animal.classId == COCO_CLASS_DOG) {
             FloatArray(animalProbs.size) { i ->
                 val a = animalProbs[i]
-                if (personProbs[i] > a || otherAnimalProbs[i] > a) 0f else a
+                val rival = max(personProbs[i], otherAnimalProbs[i])
+                when {
+                    rival >= a -> 0f
+                    rival >= 0.32f && (a - rival) < 0.22f -> 0f
+                    rival >= 0.20f -> (a - rival * 0.65f).coerceAtLeast(0f)
+                    else -> a
+                }
             }
         } else refineAnimalMaskWithRgbColors(
             animalProbs = animalProbs,
@@ -804,6 +900,17 @@ class SemanticSegmentationEngine(private val context: Context) {
         val boxIou = PersonMemoryEngine.computeIoU(tightBox, animal.origBox)
         if (boxIou < 0.16f && tightBox.area < animal.origBox.area * 0.15f) return null
 
+        // Flood-fill the single connected foreground component containing `(seedX, seedY)` so
+        // disconnected fragments of a neighboring cat/dog in the corner of `tightBox` are zeroed out!
+        val componentMask = extractConnectedComponentMask(
+            mask = refined,
+            width = innerW,
+            height = innerH,
+            seedX = (seedX - pad).coerceIn(0, innerW - 1),
+            seedY = (seedY - pad).coerceIn(0, innerH - 1),
+            threshold = 0.32f
+        )
+
         // Extract tight pixel-aligned foreground probability mask matching `tightBox` 1:1 so
         // downstream PetVisualEmbeddingEngine & masked LAB coat descriptors ignore background completely!
         val mL = (((tightBox.left - roiL) / roiNormW) * innerW).toInt().coerceIn(0, innerW - 1)
@@ -817,7 +924,7 @@ class SemanticSegmentationEngine(private val context: Context) {
             val srcRow = (mT + my) * innerW + mL
             val dstRow = my * mW
             for (mx in 0 until mW) {
-                tightMask[dstRow + mx] = refined[srcRow + mx]
+                tightMask[dstRow + mx] = if (componentMask[srcRow + mx]) refined[srcRow + mx] else 0f
             }
         }
 
@@ -2331,6 +2438,138 @@ class SemanticSegmentationEngine(private val context: Context) {
                 }
             }
             return best
+        }
+
+        /**
+         * BFS flood-fill from `(seedX, seedY)` over `mask >= threshold` (plus 1-pixel soft edge
+         * halo so anti-aliased fur fringes stay intact!) that isolates the single foreground animal
+         * component and zeros disconnected fragments of neighboring pets inside the bounding box.
+         */
+        internal fun extractConnectedComponentMask(
+            mask: FloatArray,
+            width: Int,
+            height: Int,
+            seedX: Int,
+            seedY: Int,
+            threshold: Float = 0.32f
+        ): BooleanArray {
+            val total = width * height
+            val kept = BooleanArray(total)
+            if (width <= 0 || height <= 0 || mask.size < total) return kept
+            val sx = seedX.coerceIn(0, width - 1)
+            val sy = seedY.coerceIn(0, height - 1)
+            var startIdx = sy * width + sx
+            if (mask[startIdx] < threshold) {
+                var bestD = Int.MAX_VALUE
+                var found = -1
+                val r = 6
+                for (y in max(0, sy - r)..min(height - 1, sy + r)) {
+                    val row = y * width
+                    for (x in max(0, sx - r)..min(width - 1, sx + r)) {
+                        if (mask[row + x] >= threshold) {
+                            val d = (x - sx) * (x - sx) + (y - sy) * (y - sy)
+                            if (d < bestD) {
+                                bestD = d
+                                found = row + x
+                            }
+                        }
+                    }
+                }
+                if (found < 0) {
+                    kept.fill(true)
+                    return kept
+                }
+                startIdx = found
+            }
+            val queue = IntArray(total)
+            var head = 0
+            var tail = 0
+            kept[startIdx] = true
+            queue[tail++] = startIdx
+            while (head < tail) {
+                val cur = queue[head++]
+                val cx = cur % width
+                val cy = cur / width
+                if (cx > 0) {
+                    val n = cur - 1
+                    if (!kept[n] && mask[n] >= threshold) { kept[n] = true; queue[tail++] = n }
+                }
+                if (cx + 1 < width) {
+                    val n = cur + 1
+                    if (!kept[n] && mask[n] >= threshold) { kept[n] = true; queue[tail++] = n }
+                }
+                if (cy > 0) {
+                    val n = cur - width
+                    if (!kept[n] && mask[n] >= threshold) { kept[n] = true; queue[tail++] = n }
+                }
+                if (cy + 1 < height) {
+                    val n = cur + width
+                    if (!kept[n] && mask[n] >= threshold) { kept[n] = true; queue[tail++] = n }
+                }
+            }
+            // Dilate kept mask by 1 pixel so soft exterior fur alpha transitions stay smooth
+            val dilated = kept.copyOf()
+            for (y in 0 until height) {
+                val row = y * width
+                for (x in 0 until width) {
+                    if (!kept[row + x]) continue
+                    if (x > 0) dilated[row + x - 1] = true
+                    if (x + 1 < width) dilated[row + x + 1] = true
+                    if (y > 0) dilated[row - width + x] = true
+                    if (y + 1 < height) dilated[row + width + x] = true
+                }
+            }
+            return dilated
+        }
+
+        /**
+         * Computes fast normalized mask IoU in photo space between two masked detections (e.g.
+         * two cuddling cats whose bounding boxes overlap 55% while their actual fur silhouettes
+         * only overlap 6%!).
+         */
+        internal fun computeTwoMaskedBoxesIoU(
+            boxA: PersonMemoryEngine.FaceBox,
+            maskA: FloatArray,
+            wA: Int,
+            hA: Int,
+            boxB: PersonMemoryEngine.FaceBox,
+            maskB: FloatArray,
+            wB: Int,
+            hB: Int,
+            threshold: Float = 0.45f
+        ): Float {
+            if (wA <= 0 || hA <= 0 || wB <= 0 || hB <= 0 || maskA.size < wA * hA || maskB.size < wB * hB) return 0f
+            val uL = min(boxA.left, boxB.left)
+            val uT = min(boxA.top, boxB.top)
+            val uR = max(boxA.right, boxB.right)
+            val uB = max(boxA.bottom, boxB.bottom)
+            if (uR <= uL || uB <= uT) return 0f
+            val grid = 20
+            var inter = 0
+            var union = 0
+            val aW = boxA.width.coerceAtLeast(1e-5f)
+            val aH = boxA.height.coerceAtLeast(1e-5f)
+            val bW = boxB.width.coerceAtLeast(1e-5f)
+            val bH = boxB.height.coerceAtLeast(1e-5f)
+            for (gy in 0 until grid) {
+                val ny = uT + ((gy + 0.5f) / grid) * (uB - uT)
+                for (gx in 0 until grid) {
+                    val nx = uL + ((gx + 0.5f) / grid) * (uR - uL)
+                    val fgA = if (nx in boxA.left..boxA.right && ny in boxA.top..boxA.bottom) {
+                        val mx = (((nx - boxA.left) / aW) * wA).toInt().coerceIn(0, wA - 1)
+                        val my = (((ny - boxA.top) / aH) * hA).toInt().coerceIn(0, hA - 1)
+                        maskA[my * wA + mx] >= threshold
+                    } else false
+                    val fgB = if (nx in boxB.left..boxB.right && ny in boxB.top..boxB.bottom) {
+                        val mx = (((nx - boxB.left) / bW) * wB).toInt().coerceIn(0, wB - 1)
+                        val my = (((ny - boxB.top) / bH) * hB).toInt().coerceIn(0, hB - 1)
+                        maskB[my * wB + mx] >= threshold
+                    } else false
+                    if (fgA && fgB) inter++
+                    if (fgA || fgB) union++
+                }
+            }
+            return if (union > 0) inter.toFloat() / union.toFloat() else 0f
         }
     }
 }

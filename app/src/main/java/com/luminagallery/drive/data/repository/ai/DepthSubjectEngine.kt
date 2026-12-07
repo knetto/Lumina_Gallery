@@ -116,19 +116,72 @@ internal object DepthSubjectScorer {
         val innerMedian: Float,
         val ringMedian: Float,
         val depthJump: Float,
-        val innerStdDev: Float
+        val innerStdDev: Float,
+        val planeResidualRms: Float = 1f,
+        val planeR2: Float = 0f,
+        val centerConvexity: Float = 1f,
+        val protrusionAboveWallPlane: Float = depthJump,
+        val minBoxDimPx: Int = 24
     ) {
         val isLikelyFlatPrintedPlane: Boolean
-            get() = innerMedian >= 0.20f && depthJump <= 0.008f && innerStdDev <= 0.012f
+            get() = innerMedian >= 0.20f && (
+                (depthJump <= 0.008f && innerStdDev <= 0.012f) ||
+                    // Slanted flat poster/billboard/TV screen: linear depth ramp absorbed by OLS plane!
+                    (planeResidualRms <= 0.0085f && planeR2 >= 0.84f && protrusionAboveWallPlane <= 0.010f) ||
+                    // Handheld phone/tablet/printed photo held forward of a wall: flat interior + zero nose-dome!
+                    // Gated on minBoxDimPx >= 18 (~1.3+ ViT patches) so tiny distant 6–15px real heads aren't misflagged!
+                    (minBoxDimPx >= 18 && planeResidualRms <= 0.0065f && centerConvexity <= 0.0030f && innerStdDev <= 0.024f)
+                )
 
         /**
          * Angled/curved flat wall or glass storefront display surface: perspective slant across a
          * window/billboard creates a small linear depth ramp (`innerStdDev <= 0.040`), while the
-         * printed face itself sits flush or recessed behind its surrounding frame (`depthJump <= 0.006`),
-         * unlike a real 3D human head which protrudes forward (`depthJump >> 0.02`).
+         * printed face itself sits flush or recessed behind its extrapolated surrounding wall plane,
+         * unlike a real 3D human head which protrudes forward (`depthJump >> 0.02`, `centerConvexity > 0.006`).
          */
         val isFlushOrRecessedInWall: Boolean
-            get() = innerMedian >= 0.15f && depthJump <= 0.006f && innerStdDev <= 0.040f
+            get() = innerMedian >= 0.15f && (
+                (depthJump <= 0.006f && innerStdDev <= 0.040f) ||
+                    (protrusionAboveWallPlane <= 0.007f && planeResidualRms <= 0.014f && centerConvexity <= 0.0045f)
+                )
+    }
+
+    /**
+     * Exact 3×3 symmetric normal-equation OLS plane solver for `z_hat(u, v) = a*u + b*v + c`.
+     * Returns `Triple(a, b, c)` or `null` if points are collinear/degenerate.
+     */
+    private fun fitDepthPlane3x3(
+        us: FloatArray,
+        vs: FloatArray,
+        zs: FloatArray,
+        count: Int
+    ): Triple<Double, Double, Double>? {
+        if (count < 4) return null
+        var sUU = 0.0; var sUV = 0.0; var sU = 0.0
+        var sVV = 0.0; var sV = 0.0
+        var sUZ = 0.0; var sVZ = 0.0; var sZ = 0.0
+        for (i in 0 until count) {
+            val u = us[i].toDouble()
+            val v = vs[i].toDouble()
+            val z = zs[i].toDouble()
+            sUU += u * u; sUV += u * v; sU += u
+            sVV += v * v; sV += v
+            sUZ += u * z; sVZ += v * z; sZ += z
+        }
+        val n = count.toDouble()
+        val c00 = sVV * n - sV * sV
+        val c01 = sV * sU - sUV * n
+        val c02 = sUV * sV - sVV * sU
+        val c11 = sUU * n - sU * sU
+        val c12 = sU * sUV - sUU * sV
+        val c22 = sUU * sVV - sUV * sUV
+        val det = sUU * c00 + sUV * c01 + sU * c02
+        if (kotlin.math.abs(det) < 1e-10) return null
+        val inv = 1.0 / det
+        val a = (c00 * sUZ + c01 * sVZ + c02 * sZ) * inv
+        val b = (c01 * sUZ + c11 * sVZ + c12 * sZ) * inv
+        val c = (c02 * sUZ + c12 * sVZ + c22 * sZ) * inv
+        return Triple(a, b, c)
     }
 
     fun measureFaceFlatness(
@@ -146,16 +199,26 @@ internal object DepthSubjectScorer {
         val y1 = (box.bottom * mapHeight).toInt().coerceIn(y0 + 1, mapHeight)
         val bw = (x1 - x0).coerceAtLeast(1)
         val bh = (y1 - y0).coerceAtLeast(1)
+        val cx = (x0 + x1) * 0.5f
+        val cy = (y0 + y1) * 0.5f
+        val invHalfW = 2f / bw.toFloat()
+        val invHalfH = 2f / bh.toFloat()
 
         val innerList = FloatArray(bw * bh)
+        val innerUs = FloatArray(bw * bh)
+        val innerVs = FloatArray(bw * bh)
         var innerCount = 0
         var innerSum = 0.0
         for (y in y0 until y1) {
             val rowOff = y * mapWidth
+            val nv = (y + 0.5f - cy) * invHalfH
             for (x in x0 until x1) {
                 val v = depthMap[rowOff + x]
                 if (v.isFinite()) {
-                    innerList[innerCount++] = v
+                    innerList[innerCount] = v
+                    innerUs[innerCount] = (x + 0.5f - cx) * invHalfW
+                    innerVs[innerCount] = nv
+                    innerCount++
                     innerSum += v.toDouble()
                 }
             }
@@ -167,9 +230,44 @@ internal object DepthSubjectScorer {
             val d = innerList[i] - innerMean
             varSum += d * d
         }
-        val innerStd = kotlin.math.sqrt(varSum / innerCount).toFloat()
-        innerList.sort(0, innerCount)
-        val innerMed = innerList[innerCount / 2]
+        val innerVar = varSum / innerCount
+        val innerStd = kotlin.math.sqrt(innerVar).toFloat()
+
+        // 3D OLS plane fit + detrended convex nose-dome relief across face interior
+        var planeRms = innerStd
+        var planeR2 = 0f
+        var centerConvexity = 0.02f
+        val facePlane = fitDepthPlane3x3(innerUs, innerVs, innerList, innerCount)
+        if (facePlane != null) {
+            val (pa, pb, pc) = facePlane
+            var resSqSum = 0.0
+            val coreRes = FloatArray(innerCount)
+            val rimRes = FloatArray(innerCount)
+            var coreN = 0
+            var rimN = 0
+            for (i in 0 until innerCount) {
+                val u = innerUs[i]
+                val v = innerVs[i]
+                val r = (innerList[i] - (pa * u + pb * v + pc)).toFloat()
+                resSqSum += r.toDouble() * r.toDouble()
+                if (kotlin.math.abs(u) <= 0.45f && kotlin.math.abs(v) <= 0.45f) {
+                    coreRes[coreN++] = r
+                } else {
+                    rimRes[rimN++] = r
+                }
+            }
+            val resVar = resSqSum / innerCount
+            planeRms = kotlin.math.sqrt(resVar).toFloat()
+            planeR2 = if (innerVar > 1e-8) (1.0 - resVar / innerVar).toFloat().coerceIn(0f, 1f) else 1f
+            if (coreN >= 2 && rimN >= 4) {
+                coreRes.sort(0, coreN)
+                rimRes.sort(0, rimN)
+                centerConvexity = coreRes[coreN / 2] - rimRes[rimN / 2]
+            }
+        }
+
+        val sortedInner = innerList.copyOf(innerCount).also { it.sort() }
+        val innerMed = sortedInner[innerCount / 2]
 
         val rx0 = (x0 - bw).coerceAtLeast(0)
         val ry0 = (y0 - bh).coerceAtLeast(0)
@@ -178,28 +276,66 @@ internal object DepthSubjectScorer {
         val ringArea = ((rx1 - rx0) * (ry1 - ry0) - bw * bh).coerceAtLeast(0)
         if (ringArea < 4) return null
         val stride = if (ringArea > 320) (ringArea / 320).coerceAtLeast(1) else 1
-        val ringVals = FloatArray((ringArea + stride - 1) / stride)
+        val maxRing = (ringArea + stride - 1) / stride
+        val ringVals = FloatArray(maxRing)
+        val ringValsNoTorso = FloatArray(maxRing)
+        val ringUsNoTorso = FloatArray(maxRing)
+        val ringVsNoTorso = FloatArray(maxRing)
         var ringCount = 0
+        var ringNoTorsoCount = 0
         var lin = 0
         for (y in ry0 until ry1) {
             val rowOff = y * mapWidth
+            val isBelowFace = y >= y1
+            val nv = (y + 0.5f - cy) * invHalfH
             for (x in rx0 until rx1) {
                 if (x in x0 until x1 && y in y0 until y1) continue
                 if (lin % stride == 0 && ringCount < ringVals.size) {
                     val v = depthMap[rowOff + x]
-                    if (v.isFinite()) ringVals[ringCount++] = v
+                    if (v.isFinite()) {
+                        ringVals[ringCount++] = v
+                        if (!(isBelowFace && x in x0 until x1) && ringNoTorsoCount < ringValsNoTorso.size) {
+                            ringValsNoTorso[ringNoTorsoCount] = v
+                            ringUsNoTorso[ringNoTorsoCount] = (x + 0.5f - cx) * invHalfW
+                            ringVsNoTorso[ringNoTorsoCount] = nv
+                            ringNoTorsoCount++
+                        }
+                    }
                 }
                 lin++
             }
         }
-        if (ringCount < 4) return null
-        ringVals.sort(0, ringCount)
-        val ringMed = ringVals[ringCount / 2]
+        val useNoTorso = ringNoTorsoCount >= 4
+        val activeCount = if (useNoTorso) ringNoTorsoCount else ringCount
+        if (activeCount < 4) return null
+        val activeArr = (if (useNoTorso) ringValsNoTorso else ringVals).copyOf(activeCount).also { it.sort() }
+        val ringMed = activeArr[activeCount / 2]
+        val rawJump = innerMed - ringMed
+
+        // Fit surrounding wall plane to cancel perspective tilt on slanted storefronts/bus ads!
+        var wallProtrusion = rawJump
+        if (useNoTorso) {
+            val wallPlane = fitDepthPlane3x3(ringUsNoTorso, ringVsNoTorso, ringValsNoTorso, ringNoTorsoCount)
+            if (wallPlane != null) {
+                val (wa, wb, wc) = wallPlane
+                val diffs = FloatArray(innerCount) { i ->
+                    (innerList[i] - (wa * innerUs[i] + wb * innerVs[i] + wc)).toFloat()
+                }
+                diffs.sort()
+                wallProtrusion = diffs[innerCount / 2]
+            }
+        }
+
         return DepthFlatnessMetrics(
             innerMedian = innerMed,
             ringMedian = ringMed,
-            depthJump = innerMed - ringMed,
-            innerStdDev = innerStd
+            depthJump = rawJump,
+            innerStdDev = innerStd,
+            planeResidualRms = planeRms,
+            planeR2 = planeR2,
+            centerConvexity = centerConvexity,
+            protrusionAboveWallPlane = wallProtrusion,
+            minBoxDimPx = minOf(bw, bh)
         )
     }
 
@@ -284,13 +420,13 @@ internal class DepthSubjectEngine(private val context: Context) {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
     }
 
-    private class InputBuffers {
-        val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-        val pixels = IntArray(SIZE * SIZE)
-        val channels = ByteBuffer.allocateDirect(SIZE * SIZE * 3 * Float.SIZE_BYTES)
+    private class InputBuffers(val width: Int, val height: Int) {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(width * height)
+        val channels = ByteBuffer.allocateDirect(width * height * 3 * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        val dstRect = Rect(0, 0, SIZE, SIZE)
+        val dstRect = Rect(0, 0, width, height)
     }
 
     private var inputBuffers: InputBuffers? = null
@@ -345,11 +481,20 @@ internal class DepthSubjectEngine(private val context: Context) {
     fun computeDepthMap(source: Bitmap): DepthMap? {
         val detector = ensureSession() ?: return null
         return try {
-            val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
+            // Preserve original photo aspect ratio with ViT-Small patch-14 multiples (~252^2 area)
+            // instead of squashing 3:4 / 9:16 photos into a 252x252 square!
+            val (targetW, targetH) = computeAspectPreservingGridSize(source.width, source.height)
+            val existing = inputBuffers
+            val work = if (existing != null && existing.width == targetW && existing.height == targetH) {
+                existing
+            } else {
+                existing?.bitmap?.recycle()
+                InputBuffers(targetW, targetH).also { inputBuffers = it }
+            }
             Canvas(work.bitmap).drawBitmap(source, null, work.dstRect, work.paint)
-            work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+            work.bitmap.getPixels(work.pixels, 0, targetW, 0, 0, targetW, targetH)
 
-            val plane = SIZE * SIZE
+            val plane = targetW * targetH
             val inv255 = 1f / 255f
             val buf = work.channels
             for (i in 0 until plane) {
@@ -363,12 +508,12 @@ internal class DepthSubjectEngine(private val context: Context) {
             }
             buf.rewind()
 
-            OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong())).use { tensor ->
+            OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, targetH.toLong(), targetW.toLong())).use { tensor ->
                 detector.run(mapOf(inputName to tensor)).use { result ->
                     val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
                     val shape = outTensor.info.shape
-                    val outH = if (shape.size >= 3) shape[shape.size - 2].toInt() else SIZE
-                    val outW = if (shape.size >= 2) shape[shape.size - 1].toInt() else SIZE
+                    val outH = if (shape.size >= 3) shape[shape.size - 2].toInt() else targetH
+                    val outW = if (shape.size >= 2) shape[shape.size - 1].toInt() else targetW
                     if (outW <= 0 || outH <= 0) return null
                     val fb = outTensor.floatBuffer
                     val expected = outW * outH
@@ -408,5 +553,22 @@ internal class DepthSubjectEngine(private val context: Context) {
         private const val INV_STD_R = 1f / 0.229f
         private const val INV_STD_G = 1f / 0.224f
         private const val INV_STD_B = 1f / 0.225f
+        private const val PATCH_SIZE = 14
+
+        /**
+         * Computes aspect-preserving ViT-Small patch-14 dimensions targeting `SIZE * SIZE` total
+         * pixels (`~63.5k`), keeping vertical/horizontal depth geometry undistorted at the same speed.
+         */
+        internal fun computeAspectPreservingGridSize(srcW: Int, srcH: Int): Pair<Int, Int> {
+            val w = srcW.coerceAtLeast(1).toFloat()
+            val h = srcH.coerceAtLeast(1).toFloat()
+            val aspect = (w / h).coerceIn(0.42f, 2.38f)
+            val targetArea = (SIZE * SIZE).toFloat()
+            val rawW = kotlin.math.sqrt(targetArea * aspect)
+            val rawH = kotlin.math.sqrt(targetArea / aspect)
+            val gridW = (((rawW / PATCH_SIZE) + 0.5f).toInt() * PATCH_SIZE).coerceIn(140, 364)
+            val gridH = (((rawH / PATCH_SIZE) + 0.5f).toInt() * PATCH_SIZE).coerceIn(140, 364)
+            return gridW to gridH
+        }
     }
 }

@@ -48,9 +48,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items as lazyRowItems
 import androidx.compose.foundation.lazy.itemsIndexed as lazyRowItemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -119,11 +121,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -153,6 +158,7 @@ import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.ExifMetadataBottomSheet
@@ -438,10 +444,13 @@ fun PersonDetailScreen(
                     ) {
                         if (person != null) {
                             item(key = "person_hero_header", span = { GridItemSpan(maxLineSpan) }) {
+                                val actionsRowState = rememberLazyListState()
+                                val companionsRowState = rememberLazyListState()
+                                val filtersRowState = rememberLazyListState()
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 12.dp),
+                                        .padding(vertical = 12.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
@@ -479,7 +488,10 @@ fun PersonDetailScreen(
                                         }
                                     }
 
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier.padding(horizontal = 12.dp)
+                                    ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -563,22 +575,28 @@ fun PersonDetailScreen(
                                                     )
                                                     Text(
                                                         text = if (person.isPet) {
-                                                            "Multi-template pet recognition active · lighting & growth"
+                                                            "Smart pet recognition"
                                                         } else {
-                                                            "Multi-age recognition active · baby & adult templates"
+                                                            "Multi-age recognition"
                                                         },
                                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
                                                     )
                                                 }
                                             }
                                         }
                                     }
 
-                                    // Clean One UI quick-action chip bar
+                                    // Clean One UI quick-action chip bar (edge-to-edge with soft scroll feather fade)
                                     LazyRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        contentPadding = PaddingValues(horizontal = 4.dp)
+                                        state = actionsRowState,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScrollEdgeFade(actionsRowState),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                        contentPadding = PaddingValues(horizontal = 10.dp)
                                     ) {
                                         if (uiState.highlightStory != null) {
                                             item(key = "act_highlights") {
@@ -683,7 +701,7 @@ fun PersonDetailScreen(
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(horizontal = 4.dp),
+                                                    .padding(horizontal = 12.dp),
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
@@ -712,8 +730,12 @@ fun PersonDetailScreen(
                                                 }
                                             }
                                             LazyRow(
+                                                state = companionsRowState,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScrollEdgeFade(companionsRowState),
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                contentPadding = PaddingValues(horizontal = 2.dp)
+                                                contentPadding = PaddingValues(horizontal = 10.dp)
                                             ) {
                                                 lazyRowItems(
                                                     items = uiState.frequentCompanions,
@@ -762,7 +784,8 @@ fun PersonDetailScreen(
                                     AnimatedVisibility(
                                         visible = uiState.possibleMatches.isNotEmpty() && !uiState.possibleMatchesDismissed,
                                         enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(220, easing = OneUiMotion.FluidEasing)),
-                                        exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(160))
+                                        exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(160)),
+                                        modifier = Modifier.padding(horizontal = 10.dp)
                                     ) {
                                         PossibleMatchesBannerCard(
                                             personName = person.displayTitle,
@@ -780,7 +803,8 @@ fun PersonDetailScreen(
                                     AnimatedVisibility(
                                         visible = uiState.uncertainFaces.isNotEmpty() && !uiState.uncertainFacesDismissed,
                                         enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(220, easing = OneUiMotion.FluidEasing)),
-                                        exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(160))
+                                        exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(160)),
+                                        modifier = Modifier.padding(horizontal = 10.dp)
                                     ) {
                                         UncertainFacesBannerCard(
                                             personName = person.displayTitle,
@@ -794,14 +818,16 @@ fun PersonDetailScreen(
                                         )
                                     }
 
-                                    // Smart Filters · Years · Sort · Face Portraits View Toggle
+                                    // Smart Filters · Years · Sort · Face Portraits View Toggle (edge-to-edge with soft fade)
                                     if (uiState.allPhotosCount > 1) {
                                         LazyRow(
+                                            state = filtersRowState,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(top = 2.dp),
+                                                .padding(top = 2.dp)
+                                                .horizontalScrollEdgeFade(filtersRowState),
                                             horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                            contentPadding = PaddingValues(horizontal = 2.dp)
+                                            contentPadding = PaddingValues(horizontal = 10.dp)
                                         ) {
                                             item(key = "flt_all") {
                                                 FilterChip(
@@ -1104,10 +1130,14 @@ fun PersonDetailScreen(
         }
     }
 
-    // Rename Dialog (with duplicate-name auto-merge option!)
+    // Rename Dialog (with duplicate-name auto-merge option + 1-tap pet species selector!)
     if (showRenameDialog && person != null) {
         var draft by remember(person.name) { mutableStateOf(person.name) }
         var duplicateName by remember { mutableStateOf<String?>(null) }
+        val initialSpecies = remember(person.entityKind) {
+            PetRecognitionEngine.PetSpecies.fromEntityKind(person.entityKind)
+        }
+        var selectedSpecies by remember(person.entityKind) { mutableStateOf(initialSpecies) }
         val kindWord = if (person.isPet) "pet" else "person"
 
         LuminaHyperModalDialog(onDismissRequest = { showRenameDialog = false }) { dismissSmooth ->
@@ -1142,6 +1172,37 @@ fun PersonDetailScreen(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             )
+            if (person.isPet && selectedSpecies != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Pet type",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val speciesRowState = rememberLazyListState()
+                    LazyRow(
+                        state = speciesRowState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScrollEdgeFade(speciesRowState),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        lazyRowItems(
+                            items = PetRecognitionEngine.PetSpecies.entries,
+                            key = { it.entityKind }
+                        ) { sp ->
+                            FilterChip(
+                                selected = selectedSpecies == sp,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedSpecies = sp
+                                },
+                                label = { Text(sp.displayLabel) }
+                            )
+                        }
+                    }
+                }
+            }
             if (duplicateName != null) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -1162,9 +1223,15 @@ fun PersonDetailScreen(
                 primaryIcon = if (duplicateName != null) Icons.Rounded.Merge else null,
                 onSecondaryClick = dismissSmooth,
                 onPrimaryClick = {
+                    val speciesChanged = person.isPet && selectedSpecies != null && selectedSpecies != initialSpecies
+                    val newSp = if (speciesChanged) selectedSpecies else null
+                    val nameChanged = draft.trim() != person.name.trim()
                     if (duplicateName != null) {
                         dismissSmooth()
-                        viewModel.renamePerson(draft, mergeIfDuplicate = true)
+                        viewModel.renamePersonAndOptionalSpecies(draft, newSp, mergeIfDuplicate = true)
+                    } else if (!nameChanged && newSp != null) {
+                        dismissSmooth()
+                        viewModel.updatePetSpecies(newSp)
                     } else {
                         scope.launch {
                             val dup = viewModel.findDuplicateNameTarget(draft)
@@ -1172,7 +1239,7 @@ fun PersonDetailScreen(
                                 duplicateName = dup
                             } else {
                                 dismissSmooth()
-                                viewModel.renamePerson(draft, mergeIfDuplicate = false)
+                                viewModel.renamePersonAndOptionalSpecies(draft, newSp, mergeIfDuplicate = false)
                             }
                         }
                     }
@@ -4483,3 +4550,42 @@ internal fun ReviewFaceZoomInspectorDialog(
         }
     }
 }
+
+/**
+ * Subtle GPU-composited edge feather for horizontal chip strips: feathers ONLY the edges that can
+ * actually scroll so off-screen chips fade gracefully instead of slicing mid-word.
+ */
+private fun Modifier.horizontalScrollEdgeFade(
+    listState: LazyListState,
+    fadeWidthDp: androidx.compose.ui.unit.Dp = 22.dp
+): Modifier = this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        val fadePx = fadeWidthDp.toPx().coerceAtMost(size.width * 0.25f)
+        if (fadePx <= 1f) return@drawWithContent
+        if (listState.canScrollBackward) {
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, Color.Black),
+                    startX = 0f,
+                    endX = fadePx
+                ),
+                topLeft = Offset.Zero,
+                size = Size(fadePx, size.height),
+                blendMode = BlendMode.DstIn
+            )
+        }
+        if (listState.canScrollForward) {
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Black, Color.Transparent),
+                    startX = size.width - fadePx,
+                    endX = size.width
+                ),
+                topLeft = Offset(size.width - fadePx, 0f),
+                size = Size(fadePx, size.height),
+                blendMode = BlendMode.DstIn
+            )
+        }
+    }

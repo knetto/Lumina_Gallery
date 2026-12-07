@@ -132,17 +132,22 @@ class ImageNetObjectEngine(private val context: Context) {
     }
 
     /**
-     * Full 1000-class softmax for [bitmap] (center-crop, zero aspect distortion), or null if the
-     * model is unavailable. Feed it to [AnimalTaxonomy.analyze] for group-level reasoning.
+     * Full 1000-class softmax for [bitmap], or null if the model is unavailable.
+     * Pass [preserveFullFrame] = `true` for localized pet crops so rectangular lying cats & dogs
+     * use aspect-preserving neutral padding instead of center-cropping off heads & tails!
      */
-    fun classifyProbabilities(bitmap: Bitmap): FloatArray? {
+    fun classifyProbabilities(bitmap: Bitmap, preserveFullFrame: Boolean = false): FloatArray? {
         return synchronized(inferenceLock) {
             if (!ensureInitialized()) return@synchronized null
             val interp = interpreter ?: return@synchronized null
             runCatching {
                 val w = inputWidth
                 val h = inputHeight
-                val prepared = centerCropScale(bitmap, w, h)
+                val prepared = if (preserveFullFrame) {
+                    letterboxScale(bitmap, w, h)
+                } else {
+                    centerCropScale(bitmap, w, h)
+                }
                 try {
                     val pixels = IntArray(w * h)
                     prepared.getPixels(pixels, 0, w, 0, 0, w, h)
@@ -228,6 +233,29 @@ class ImageNetObjectEngine(private val context: Context) {
         val scale = max(targetW.toFloat() / src.width.coerceAtLeast(1), targetH.toFloat() / src.height.coerceAtLeast(1))
         val dx = (targetW - src.width * scale) * 0.5f
         val dy = (targetH - src.height * scale) * 0.5f
+        val matrix = Matrix().apply {
+            setScale(scale, scale)
+            postTranslate(dx, dy)
+        }
+        canvas.drawBitmap(src, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        return out
+    }
+
+    private fun letterboxScale(src: Bitmap, targetW: Int, targetH: Int): Bitmap {
+        if (src.width == targetW && src.height == targetH) return src
+        val sw = src.width.coerceAtLeast(1).toFloat()
+        val sh = src.height.coerceAtLeast(1).toFloat()
+        if (max(sw / sh, sh / sw) <= 1.15f) {
+            return Bitmap.createScaledBitmap(src, targetW, targetH, true)
+        }
+        val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
+        val scale = minOf(targetW.toFloat() / sw, targetH.toFloat() / sh)
+        val dw = sw * scale
+        val dh = sh * scale
+        val dx = (targetW - dw) * 0.5f
+        val dy = (targetH - dh) * 0.5f
         val matrix = Matrix().apply {
             setScale(scale, scale)
             postTranslate(dx, dy)

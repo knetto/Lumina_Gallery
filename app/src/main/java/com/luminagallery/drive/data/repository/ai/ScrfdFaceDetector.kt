@@ -79,9 +79,11 @@ internal object ScrfdFaceDecoder {
                 if (r - l < 4f || b - t < 4f) continue
 
                 val kOff = idx * 10
+                // Keep predicted 5-point keypoints unclamped (display box is clamped above) so
+                // tight edge-cropped selfies preserve exact 5-point Procrustes alignment geometry!
                 fun point(n: Int) = FaceClusteringEngine.Point2D(
-                    x = ((ax + kps[kOff + 2 * n] * strideF - dstLeft) * sx).coerceIn(0f, sw),
-                    y = ((ay + kps[kOff + 2 * n + 1] * strideF - dstTop) * sy).coerceIn(0f, sh)
+                    x = (ax + kps[kOff + 2 * n] * strideF - dstLeft) * sx,
+                    y = (ay + kps[kOff + 2 * n + 1] * strideF - dstTop) * sy
                 )
 
                 val rightEye = point(0)
@@ -101,6 +103,7 @@ internal object ScrfdFaceDecoder {
                 val span = hypot(dx, dy).coerceAtLeast(1f)
                 val yaw = ((nose.x - (leftEye.x + rightEye.x) * 0.5f) * dx +
                     (nose.y - (leftEye.y + rightEye.y) * 0.5f) * dy) / (span * span)
+                val estPitch = estimatePitchFromFivePoints(rightEye, leftEye, nose, mouth)
 
                 raw.add(
                     FaceEmbeddingEngine.DetectedFaceCandidate(
@@ -108,7 +111,7 @@ internal object ScrfdFaceDecoder {
                         top = t,
                         right = r,
                         bottom = b,
-                        eulerX = 0f,
+                        eulerX = estPitch,
                         eulerY = (yaw * 96f).coerceIn(-65f, 65f),
                         eulerZ = -roll,
                         leftEye = leftEye,
@@ -138,6 +141,116 @@ internal object ScrfdFaceDecoder {
             }
         }
         return kept
+    }
+
+    /**
+     * Estimates head pitch (`eulerX` in degrees: positive = chin up, negative = looking down)
+     * directly from SCRFD's 5-point landmarks in the roll-invariant eye-to-mouth frame, calibrated
+     * against InsightFace's canonical 112x112 neutral ratio `0.495`. Fixes the blind spot where
+     * looking-down adults detected only by SCRFD fooled baby geometry and frontal quality scoring.
+     */
+    internal fun estimatePitchFromFivePoints(
+        eyeA: FaceClusteringEngine.Point2D,
+        eyeB: FaceClusteringEngine.Point2D,
+        nose: FaceClusteringEngine.Point2D,
+        mouthMid: FaceClusteringEngine.Point2D
+    ): Float {
+        val midEyeX = (eyeA.x + eyeB.x) * 0.5f
+        val midEyeY = (eyeA.y + eyeB.y) * 0.5f
+        val ex = eyeB.x - eyeA.x
+        val ey = eyeB.y - eyeA.y
+        val span = hypot(ex, ey)
+        if (span < 2f) return 0f
+        val ux = ex / span
+        val uy = ey / span
+        val mx = mouthMid.x - midEyeX
+        val my = mouthMid.y - midEyeY
+        var vx = -uy
+        var vy = ux
+        if (mx * vx + my * vy < 0f) {
+            vx = -vx
+            vy = -vy
+        }
+        val dEn = (nose.x - midEyeX) * vx + (nose.y - midEyeY) * vy
+        val dNm = (mouthMid.x - nose.x) * vx + (mouthMid.y - nose.y) * vy
+        val total = dEn + dNm
+        if (total < 2f) return 0f
+        if (dEn <= 0.5f) return 45f
+        if (dNm <= 0.5f) return -45f
+        val ratio = dEn / total
+        return (-140f * (ratio - 0.495f)).coerceIn(-45f, 45f)
+    }
+
+    /**
+     * Confidence- and resolution-weighted 5-point landmark fusion (WBF) for two overlapping
+     * **same-schema SCRFD** detections (`conf >= 0.52f`, strictly never mixing ML Kit's lower
+     * `NOSE_BASE` with SCRFD's pronasale!). Cuts 1–2 px alignment jitter on small group faces.
+     */
+    internal fun fuseSameSchemaScrfdCandidates(
+        a: FaceEmbeddingEngine.DetectedFaceCandidate,
+        b: FaceEmbeddingEngine.DetectedFaceCandidate
+    ): FaceEmbeddingEngine.DetectedFaceCandidate? {
+        val confA = a.scrfdConfidence ?: return null
+        val confB = b.scrfdConfidence ?: return null
+        if (confA < 0.52f || confB < 0.52f) return null
+        val leA = a.leftEye ?: return null
+        val reA = a.rightEye ?: return null
+        val nA = a.nose ?: return null
+        val mlA = a.mouthLeft ?: return null
+        val mrA = a.mouthRight ?: return null
+        val leB = b.leftEye ?: return null
+        val reB = b.rightEye ?: return null
+        val nB = b.nose ?: return null
+        val mlB = b.mouthLeft ?: return null
+        val mrB = b.mouthRight ?: return null
+
+        val eyeDist = hypot(leA.x - reA.x, leA.y - reA.y)
+        if (eyeDist < 3f) return null
+        val maxDrift = eyeDist * 0.25f
+        fun dist(p1: FaceClusteringEngine.Point2D, p2: FaceClusteringEngine.Point2D): Float =
+            hypot(p1.x - p2.x, p1.y - p2.y)
+        if (dist(leA, leB) > maxDrift || dist(reA, reB) > maxDrift || dist(nA, nB) > maxDrift) {
+            return null
+        }
+
+        val wA = confA * confA * a.sourceTileScale.coerceIn(0.5f, 2.5f)
+        val wB = confB * confB * b.sourceTileScale.coerceIn(0.5f, 2.5f)
+        val invW = 1f / (wA + wB).coerceAtLeast(1e-6f)
+        fun blend(p1: FaceClusteringEngine.Point2D, p2: FaceClusteringEngine.Point2D) =
+            FaceClusteringEngine.Point2D(
+                x = (p1.x * wA + p2.x * wB) * invW,
+                y = (p1.y * wA + p2.y * wB) * invW
+            )
+
+        val fLe = blend(leA, leB)
+        val fRe = blend(reA, reB)
+        val fNose = blend(nA, nB)
+        val fMl = blend(mlA, mlB)
+        val fMr = blend(mrA, mrB)
+        val fMouth = FaceClusteringEngine.Point2D((fMl.x + fMr.x) * 0.5f, (fMl.y + fMr.y) * 0.5f)
+        val roll = FaceClusteringEngine.computeUprightEyeRollDegrees(fRe, fLe, fNose, fMouth, maxAbsDegrees = 180f)
+        val dx = fLe.x - fRe.x
+        val dy = fLe.y - fRe.y
+        val span = hypot(dx, dy).coerceAtLeast(1f)
+        val yaw = ((fNose.x - (fLe.x + fRe.x) * 0.5f) * dx + (fNose.y - (fLe.y + fRe.y) * 0.5f) * dy) / (span * span)
+        val pitch = estimatePitchFromFivePoints(fRe, fLe, fNose, fMouth)
+        val base = if (wB > wA) b else a
+        return base.copy(
+            left = (a.left * wA + b.left * wB) * invW,
+            top = (a.top * wA + b.top * wB) * invW,
+            right = (a.right * wA + b.right * wB) * invW,
+            bottom = (a.bottom * wA + b.bottom * wB) * invW,
+            eulerX = pitch,
+            eulerY = (yaw * 96f).coerceIn(-65f, 65f),
+            eulerZ = -roll,
+            leftEye = fLe,
+            rightEye = fRe,
+            nose = fNose,
+            mouthLeft = fMl,
+            mouthRight = fMr,
+            sourceTileScale = maxOf(a.sourceTileScale, b.sourceTileScale),
+            scrfdConfidence = maxOf(confA, confB)
+        )
     }
 }
 
@@ -255,7 +368,18 @@ internal class ScrfdFaceDetector(private val context: Context) {
             val y = (SIZE - h) / 2
             val dst = Rect(x, y, x + w, y + h)
             work.bitmap.eraseColor(Color.BLACK)
-            Canvas(work.bitmap).drawBitmap(source, null, dst, work.paint)
+            if (maxOf(source.width, source.height) > contentSize * 2) {
+                val halfW = (source.width / 2).coerceAtLeast(1)
+                val halfH = (source.height / 2).coerceAtLeast(1)
+                val preScaled = Bitmap.createScaledBitmap(source, halfW, halfH, true)
+                try {
+                    Canvas(work.bitmap).drawBitmap(preScaled, null, dst, work.paint)
+                } finally {
+                    if (preScaled !== source) preScaled.recycle()
+                }
+            } else {
+                Canvas(work.bitmap).drawBitmap(source, null, dst, work.paint)
+            }
             work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
 
             val plane = SIZE * SIZE
@@ -333,13 +457,29 @@ internal class ScrfdFaceDetector(private val context: Context) {
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
         val full = detect(source, minScore = minScore, contentSize = SIZE) ?: return null
         if (full.isNotEmpty() && full.none { it.width >= source.width * 0.22f }) return full
-        val portraits = detect(source, minScore = minScore, contentSize = SIZE / 2) ?: return full
+        val portraits = detect(source, minScore = minScore, contentSize = SIZE / 2, sourceTileScale = 0.5f) ?: return full
         val w = source.width.toFloat().coerceAtLeast(1f)
         val h = source.height.toFloat().coerceAtLeast(1f)
-        return full + portraits.filter { candidate ->
+        // Prefer whichever scale achieved the higher SCRFD confidence when detections overlap!
+        val merged = full.toMutableList()
+        for (candidate in portraits) {
             val box = candidate.toNormalizedBox(w, h)
-            full.none { PersonMemoryEngine.computeIoU(it.toNormalizedBox(w, h), box) >= 0.42f }
+            val overlapIdx = merged.indexOfFirst {
+                PersonMemoryEngine.computeIoU(it.toNormalizedBox(w, h), box) >= 0.42f
+            }
+            if (overlapIdx < 0) {
+                merged.add(candidate)
+            } else {
+                val existing = merged[overlapIdx]
+                val fused = ScrfdFaceDecoder.fuseSameSchemaScrfdCandidates(existing, candidate)
+                if (fused != null) {
+                    merged[overlapIdx] = fused
+                } else if ((candidate.scrfdConfidence ?: 0f) > (existing.scrfdConfidence ?: 0f) + 0.04f) {
+                    merged[overlapIdx] = candidate
+                }
+            }
         }
+        return merged
     }
 
     @Synchronized

@@ -7,11 +7,13 @@ import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -45,9 +47,18 @@ internal object StudioMattingMath {
             values.fill(0f)
             return false
         }
-        // RMBG-1.4 outputs sigmoid probabilities in [0..1]; only gently stretch when max < 0.98
-        // or min > 0.02 so calibrated semi-transparent hair strands keep natural soft opacity.
-        val invSpan = 1f / span
+        // RMBG-1.4 outputs sigmoid probabilities in [0..1]; keep calibrated mattes intact ONLY when
+        // already bounded near [0..1], so uncalibrated logits (e.g. [-6..+6]) still normalize cleanly!
+        if (minVal in -0.02f..0.02f && maxVal in 0.98f..1.02f) {
+            for (i in values.indices) {
+                val v = values[i]
+                values[i] = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+            }
+            return true
+        }
+        val effMax = maxVal.coerceAtLeast(0.65f)
+        val effSpan = (effMax - minVal).coerceAtLeast(0.08f)
+        val invSpan = 1f / effSpan
         for (i in values.indices) {
             val v = values[i]
             values[i] = if (v.isFinite()) ((v - minVal) * invSpan).coerceIn(0f, 1f) else 0f
@@ -158,7 +169,7 @@ internal object StudioMattingMath {
                     guardMask = null
                 )
             }
-            AiCreativeMath.fillSmallInteriorHolesInPlace(rmbgIsolated, rmbgWidth, rmbgHeight, maxHoleFraction = 0.045f)
+            AiCreativeMath.fillSmallInteriorHolesInPlace(rmbgIsolated, rmbgWidth, rmbgHeight, maxHoleFraction = 0.014f)
             return FusedStudioAlpha(rmbgIsolated, rmbgWidth, rmbgHeight, usedHighResStudioMatte = true)
         }
 
@@ -248,7 +259,7 @@ internal object StudioMattingMath {
                     guardMask = null
                 )
             }
-            AiCreativeMath.fillSmallInteriorHolesInPlace(out, rmbgWidth, rmbgHeight, maxHoleFraction = 0.045f)
+            AiCreativeMath.fillSmallInteriorHolesInPlace(out, rmbgWidth, rmbgHeight, maxHoleFraction = 0.014f)
             return FusedStudioAlpha(out, rmbgWidth, rmbgHeight, usedHighResStudioMatte = true)
         }
 
@@ -332,7 +343,7 @@ internal object StudioMattingMath {
             seedY = ty,
             searchRadius = searchR
         )
-        AiCreativeMath.fillSmallInteriorHolesInPlace(fused, rmbgWidth, rmbgHeight, maxHoleFraction = 0.045f)
+        AiCreativeMath.fillSmallInteriorHolesInPlace(fused, rmbgWidth, rmbgHeight, maxHoleFraction = 0.014f)
         return FusedStudioAlpha(fused, rmbgWidth, rmbgHeight, usedHighResStudioMatte = true)
     }
 
@@ -490,7 +501,7 @@ internal object StudioMattingMath {
             for (i in 0 until total) {
                 out[i] = max(baseFullAlpha[i].coerceIn(0f, 1f), deltaFullAlpha[i].coerceIn(0f, 1f))
             }
-            AiCreativeMath.fillSmallInteriorHolesInPlace(out, width, height, maxHoleFraction = 0.035f)
+            AiCreativeMath.fillSmallInteriorHolesInPlace(out, width, height, maxHoleFraction = 0.014f)
         } else {
             for (i in 0 until total) {
                 val b = baseFullAlpha[i].coerceIn(0f, 1f)
@@ -524,6 +535,9 @@ internal class StudioMattingEngine(private val context: Context) {
     private var inputName: String = "input"
     private var inputSize: Int = DEFAULT_INPUT_SIZE
     private var unavailable = false
+    private var reusableWorkBmp: Bitmap? = null
+    private var reusablePixels: IntArray? = null
+    private var reusableChannels: FloatBuffer? = null
 
     val isAvailable: Boolean
         get() = !unavailable && (session != null || AiModelStorage.hasModel(context, MODEL_ASSET_NAME, MIN_MODEL_BYTES))
@@ -591,30 +605,34 @@ internal class StudioMattingEngine(private val context: Context) {
         if (source.width < 32 || source.height < 32 || !cropBox.isValidBox) return null
         val ort = ensureSessionLocked() ?: return null
         val sz = inputSize
-        var workBmp: Bitmap? = null
         return try {
             val cL = (cropBox.left * source.width).toInt().coerceIn(0, source.width - 2)
             val cT = (cropBox.top * source.height).toInt().coerceIn(0, source.height - 2)
             val cR = (cropBox.right * source.width).toInt().coerceIn(cL + 2, source.width)
             val cB = (cropBox.bottom * source.height).toInt().coerceIn(cT + 2, source.height)
 
-            workBmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(workBmp)
-            canvas.drawBitmap(
+            val workBmp = reusableWorkBmp?.takeIf { !it.isRecycled && it.width == sz && it.height == sz }
+                ?: Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888).also {
+                    reusableWorkBmp?.recycle()
+                    reusableWorkBmp = it
+                }
+            if (source.hasAlpha()) workBmp.eraseColor(Color.BLACK)
+            Canvas(workBmp).drawBitmap(
                 source,
                 Rect(cL, cT, cR, cB),
                 Rect(0, 0, sz, sz),
                 Paint(Paint.FILTER_BITMAP_FLAG)
             )
-            val pixels = IntArray(sz * sz)
-            workBmp.getPixels(pixels, 0, sz, 0, 0, sz, sz)
-            workBmp.recycle()
-            workBmp = null
-
             val plane = sz * sz
-            val buf = ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
+            val pixels = reusablePixels?.takeIf { it.size == plane }
+                ?: IntArray(plane).also { reusablePixels = it }
+            workBmp.getPixels(pixels, 0, sz, 0, 0, sz, sz)
+
+            val buf = reusableChannels?.takeIf { it.capacity() == plane * 3 }
+                ?: ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                    .also { reusableChannels = it }
             val inv255 = 1f / 255f
             for (i in 0 until plane) {
                 val px = pixels[i]
@@ -646,8 +664,6 @@ internal class StudioMattingEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "RMBG-1.4 inference error", e)
             null
-        } finally {
-            workBmp?.recycle()
         }
     }
 
@@ -660,6 +676,10 @@ internal class StudioMattingEngine(private val context: Context) {
     private fun closeLocked() {
         runCatching { session?.close() }
         session = null
+        reusableWorkBmp?.recycle()
+        reusableWorkBmp = null
+        reusablePixels = null
+        reusableChannels = null
     }
 
     companion object {

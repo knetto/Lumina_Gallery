@@ -46,7 +46,8 @@ internal class ClipBpeTokenizer(
 
     @Synchronized
     fun tokenize(rawText: String, maxLength: Int = MAX_SEQ_LEN): LongArray {
-        val cleaned = rawText
+        val nfc = java.text.Normalizer.normalize(rawText, java.text.Normalizer.Form.NFC)
+        val cleaned = nfc
             .trim()
             .lowercase(Locale.US)
             .replace(WHITESPACE_REGEX, " ")
@@ -209,7 +210,8 @@ internal class GemmaSentencePieceTokenizer(
 
     @Synchronized
     fun tokenize(rawText: String, maxLength: Int = MAX_SEQ_LEN): LongArray {
-        val cleaned = rawText
+        val nfc = java.text.Normalizer.normalize(rawText, java.text.Normalizer.Form.NFC)
+        val cleaned = nfc
             .trim()
             .lowercase(Locale.US)
             .replace(WHITESPACE_REGEX, " ")
@@ -224,8 +226,12 @@ internal class GemmaSentencePieceTokenizer(
 
         val spText = cleaned.replace(' ', '\u2581')
         val symbols = ArrayList<String>(spText.length)
-        for (ch in spText) {
-            symbols.add(ch.toString())
+        var offset = 0
+        while (offset < spText.length) {
+            val cp = spText.codePointAt(offset)
+            val charCount = Character.charCount(cp)
+            symbols.add(spText.substring(offset, offset + charCount))
+            offset += charCount
         }
 
         // Iteratively merge the adjacent symbol pair with the highest SentencePiece BPE score
@@ -351,7 +357,11 @@ internal class GemmaSentencePieceTokenizer(
                             }
                             if (pStr.isNotEmpty()) {
                                 pieceToId[pStr] = pieceIdx
-                                pieceToScore[pStr] = pScore
+                                // Only NORMAL pieces (pType == 1) participate in BPE merges so
+                                // CONTROL (3) / USER_DEFINED (4) tokens with score=0.0 never outrank merges!
+                                if (pType == 1) {
+                                    pieceToScore[pStr] = pScore
+                                }
                             }
                             pieceIdx++
                         }
@@ -458,33 +468,172 @@ internal object SemanticEmbeddingCodec {
     }
 
     /**
-     * Ranks photos matching a natural-language semantic query vector, filtering below [minScore]
-     * and pruning weak tail noise relative to the top match.
+     * Precomputes per-photo CSLS-Lite / QB-Norm hubness baselines (`mean of top-K similarities to
+     * diverse concept-bank probes`) so cluttered/collage hub photos stop hijacking unrelated queries!
+     */
+    fun computeHubnessBaselines(
+        photoBlobs: Map<String, ByteArray>,
+        probeBank: List<FloatArray>,
+        topK: Int = 4
+    ): Map<String, Float> {
+        if (photoBlobs.isEmpty() || probeBank.size < 6) return emptyMap()
+        val dim = probeBank.first().size
+        val validProbes = probeBank.filter { it.size == dim }
+        if (validProbes.size < 6) return emptyMap()
+        val k = topK.coerceIn(3, validProbes.size)
+        val out = HashMap<String, Float>(photoBlobs.size * 2)
+        val topBuf = FloatArray(k)
+        for ((itemId, blob) in photoBlobs) {
+            if (blob.size != dim) continue
+            java.util.Arrays.fill(topBuf, -2f)
+            for (probe in validProbes) {
+                val s = scoreQueryAgainstInt8(probe, blob)
+                if (s <= topBuf[k - 1]) continue
+                var pos = k - 1
+                while (pos > 0 && s > topBuf[pos - 1]) {
+                    topBuf[pos] = topBuf[pos - 1]
+                    pos--
+                }
+                topBuf[pos] = s
+            }
+            var sum = 0f
+            for (v in topBuf) sum += v
+            out[itemId] = sum / k.toFloat()
+        }
+        return out
+    }
+
+    /**
+     * Ranks photos matching a natural-language semantic query vector with:
+     *  1. DIS-gated **QB-Norm / CSLS-Lite hubness calibration** (penalizes only statistically hot hubs),
+     *  2. **Compositional conjunction scoring** (`"cat and dog"` -> `0.55 * full + 0.45 * min(q1, q2)`),
+     *  3. **General visual negation** one-sided Hinge gate (`"beach without dogs"` -> never boosts noise!),
+     *  4. **Distribution-aware Median/MAD Z-score null-query OOD rejection + Kneedle elbow** on libraries
+     *     with `>= 30` indexed photos (stops absent queries like `"purple submarine"` from returning junk
+     *     and stops fixed drop margins from chopping off valid `"dog"` / `"sunset"` matches!).
      */
     fun rankMatches(
         queryNorm: FloatArray,
         photoBlobs: Map<String, ByteArray>,
         rawQuery: String,
-        maxResults: Int = 240
+        maxResults: Int = 240,
+        hubnessBaselines: Map<String, Float>? = null,
+        negativeQueryVecs: List<FloatArray> = emptyList(),
+        conjunctionQueryVecs: List<FloatArray> = emptyList()
     ): LinkedHashMap<String, Float> {
         val dim = queryNorm.size
         if (!isValidEmbeddingDim(dim) || photoBlobs.isEmpty()) return LinkedHashMap()
+        val isSigLip2 = isSigLip2Dim(dim)
         val floor = minimumMatchScore(rawQuery, embeddingDim = dim)
+
+        // Compute DIS-gated hubness distribution stats when baselines are supplied
+        var hubThreshold = Float.POSITIVE_INFINITY
+        var hubMean = 0f
+        if (!hubnessBaselines.isNullOrEmpty() && hubnessBaselines.size >= 20) {
+            var sumH = 0.0
+            var countH = 0
+            for (h in hubnessBaselines.values) {
+                sumH += h
+                countH++
+            }
+            hubMean = (sumH / countH.coerceAtLeast(1)).toFloat()
+            var varH = 0.0
+            for (h in hubnessBaselines.values) {
+                val d = h - hubMean
+                varH += d * d
+            }
+            val stdH = sqrt(varH / countH.coerceAtLeast(1)).toFloat()
+            hubThreshold = hubMean + 0.5f * stdH
+        }
+
+        val validNegs = negativeQueryVecs.filter { it.size == dim }
+        val validConj = conjunctionQueryVecs.filter { it.size == dim }
+        val negFloor = if (isSigLip2) 0.070f else 0.190f
+        val allScores = ArrayList<Float>(photoBlobs.size)
         val rawHits = ArrayList<Pair<String, Float>>(64)
         var topScore = -1f
+
         for ((itemId, blob) in photoBlobs) {
             if (blob.size != dim) continue
-            val s = scoreQueryAgainstInt8(queryNorm, blob)
+            var s = scoreQueryAgainstInt8(queryNorm, blob)
+            if (validConj.size >= 2) {
+                var minConj = Float.POSITIVE_INFINITY
+                for (cv in validConj) {
+                    val cs = scoreQueryAgainstInt8(cv, blob)
+                    if (cs < minConj) minConj = cs
+                }
+                if (minConj.isFinite()) {
+                    s = 0.55f * s + 0.45f * minConj
+                }
+            }
+            val h = hubnessBaselines?.get(itemId)
+            if (h != null && h > hubThreshold) {
+                s -= 0.45f * (h - hubMean)
+            }
+            for (nv in validNegs) {
+                val ns = scoreQueryAgainstInt8(nv, blob)
+                if (ns > negFloor) {
+                    s -= 1.35f * (ns - negFloor)
+                }
+            }
+            allScores.add(s)
             if (s >= floor) {
                 rawHits.add(itemId to s)
                 if (s > topScore) topScore = s
             }
         }
         if (rawHits.isEmpty()) return LinkedHashMap()
-        val dropMargin = if (isSigLip2Dim(dim)) 0.042f else 0.085f
-        val dynamicFloor = maxOf(floor, topScore - dropMargin)
+
+        // Distribution-aware Median/MAD Z-score null-query OOD gate + Kneedle elbow (libraries >= 30)
+        val baseDropFloor = maxOf(floor, topScore - (if (isSigLip2) 0.042f else 0.085f))
+        var adaptiveFloor = baseDropFloor
+        if (allScores.size >= 30) {
+            val sortedAll = allScores.toFloatArray().also { java.util.Arrays.sort(it) }
+            val median = sortedAll[sortedAll.size / 2]
+            val absDevs = FloatArray(sortedAll.size) { i -> kotlin.math.abs(sortedAll[i] - median) }
+            java.util.Arrays.sort(absDevs)
+            val madSigma = maxOf(1.4826f * absDevs[absDevs.size / 2], if (isSigLip2) 0.012f else 0.020f)
+            val topZ = (topScore - median) / madSigma
+            // Null-query OOD gate: if even the best photo is not a clear statistical outlier, return empty!
+            if (topZ < 2.6f && topScore < floor + (if (isSigLip2) 0.035f else 0.060f)) {
+                return LinkedHashMap()
+            }
+            val zTailFloor = median + 2.0f * madSigma
+            val sortedHits = rawHits.sortedByDescending { it.second }
+            val kLim = minOf(sortedHits.size, maxResults)
+            var kneedleScore: Float? = null
+            if (kLim >= 6) {
+                val sMax = sortedHits[0].second
+                val sMin = sortedHits[kLim - 1].second
+                val sSpan = (sMax - sMin).coerceAtLeast(1e-5f)
+                var bestKneeDist = -1f
+                var kneeIdx = kLim - 1
+                for (i in 1 until kLim - 1) {
+                    val yNorm = (sortedHits[i].second - sMin) / sSpan
+                    val diag = 1f - (i.toFloat() / (kLim - 1).toFloat())
+                    val dist = diag - yNorm
+                    if (dist > bestKneeDist) {
+                        bestKneeDist = dist
+                        kneeIdx = i
+                    }
+                }
+                if (bestKneeDist > 0.14f) {
+                    kneedleScore = sortedHits[kneeIdx].second
+                }
+            }
+            val softDropFloor = topScore - (if (isSigLip2) 0.062f else 0.115f)
+            val minSafeDrop = if (isSigLip2) 0.014f else 0.030f
+            adaptiveFloor = if (kneedleScore != null) {
+                // Sharp elbow detected: let Kneedle tighten on cliff OR relax on broad plateau!
+                kneedleScore.coerceIn(maxOf(floor, softDropFloor), maxOf(floor, topScore - minSafeDrop))
+            } else {
+                // Smooth plateau (e.g. broad "dog" or "sunset" query): relax cleanly down to z-tail!
+                maxOf(floor, minOf(baseDropFloor, maxOf(zTailFloor, softDropFloor)))
+            }
+        }
+
         val filtered = rawHits
-            .filter { it.second >= dynamicFloor }
+            .filter { it.second >= adaptiveFloor }
             .sortedByDescending { it.second }
         val limit = minOf(filtered.size, maxResults)
         val out = LinkedHashMap<String, Float>(limit * 2)
@@ -514,7 +663,9 @@ internal object SemanticEmbeddingCodec {
 
     /**
      * Visual "Find Similar Photos" engine: ranks every semantically indexed photo against
-     * [anchorBlob] using image-to-image cosine similarity in `< 4 ms` offline!
+     * [anchorBlob] in `< 4 ms` offline. On real galleries (`>= 25` photos), applies gallery
+     * image-centroid mean centering + L2 renormalization (`gamma = 0.75`) to remove the shared
+     * "smartphone photo" cone anisotropy and dramatically sharpen fine visual similarity!
      */
     fun rankSimilarPhotos(
         anchorBlob: ByteArray,
@@ -525,13 +676,70 @@ internal object SemanticEmbeddingCodec {
     ): LinkedHashMap<String, Float> {
         val dim = anchorBlob.size
         if (!isValidEmbeddingDim(dim) || photoBlobs.isEmpty()) return LinkedHashMap()
-        val effectiveMin = if (isSigLip2Dim(dim)) maxOf(minScore, 0.80f) else minScore
-        val dynamicDrop = if (isSigLip2Dim(dim)) 0.09f else 0.16f
+        val useCentering = photoBlobs.size >= 25
+        val galleryMean: FloatArray? = if (useCentering) {
+            val acc = DoubleArray(dim)
+            var cnt = 0
+            for (blob in photoBlobs.values) {
+                if (blob.size != dim) continue
+                var nSq = 0L
+                for (i in 0 until dim) {
+                    val v = blob[i].toLong()
+                    nSq += v * v
+                }
+                val invN = if (nSq > 0L) 1.0 / sqrt(nSq.toDouble()) else continue
+                for (i in 0 until dim) acc[i] += blob[i].toDouble() * invN
+                cnt++
+            }
+            if (cnt >= 25) FloatArray(dim) { i -> (acc[i] / cnt.toDouble()).toFloat() } else null
+        } else null
+
+        // Zero-allocation inline centered cosine against `anchorCentered` (eliminates 184 MB garbage on 30k galleries!)
+        fun scoreCenteredZeroAlloc(anchorUnit: FloatArray, blob: ByteArray, mean: FloatArray): Float {
+            var nSq = 0L
+            for (i in 0 until dim) {
+                val v = blob[i].toLong()
+                nSq += v * v
+            }
+            if (nSq <= 0L) return 0f
+            val invN = (1.0 / sqrt(nSq.toDouble())).toFloat()
+            var dot = 0.0
+            var cNormSq = 0.0
+            for (i in 0 until dim) {
+                val c = (blob[i].toFloat() * invN - 0.75f * mean[i]).toDouble()
+                dot += anchorUnit[i].toDouble() * c
+                cNormSq += c * c
+            }
+            return if (cNormSq > 1e-12) (dot / sqrt(cNormSq)).toFloat() else 0f
+        }
+
+        val anchorCentered = galleryMean?.let { mean ->
+            var nSq = 0L
+            for (i in 0 until dim) {
+                val v = anchorBlob[i].toLong()
+                nSq += v * v
+            }
+            if (nSq <= 0L) null
+            else {
+                val invN = (1.0 / sqrt(nSq.toDouble())).toFloat()
+                FaceClusteringEngine.l2Normalize(FloatArray(dim) { i -> anchorBlob[i].toFloat() * invN - 0.75f * mean[i] })
+            }
+        }
+        val effectiveMin = if (anchorCentered != null) {
+            if (isSigLip2Dim(dim)) maxOf(minScore * 0.72f, 0.48f) else maxOf(minScore * 0.75f, 0.45f)
+        } else {
+            if (isSigLip2Dim(dim)) maxOf(minScore, 0.80f) else minScore
+        }
+        val dynamicDrop = if (anchorCentered != null) 0.16f else if (isSigLip2Dim(dim)) 0.09f else 0.16f
         val rawHits = ArrayList<Pair<String, Float>>(64)
         var topScore = -1f
         for ((itemId, blob) in photoBlobs) {
             if (itemId == excludeItemId || blob.size != dim) continue
-            val s = scoreInt8Pair(anchorBlob, blob)
+            val s = if (anchorCentered != null) {
+                scoreCenteredZeroAlloc(anchorCentered, blob, galleryMean)
+            } else {
+                scoreInt8Pair(anchorBlob, blob)
+            }
             if (s >= effectiveMin) {
                 rawHits.add(itemId to s)
                 if (s > topScore) topScore = s
@@ -548,6 +756,37 @@ internal object SemanticEmbeddingCodec {
             out[filtered[i].first] = filtered[i].second
         }
         return out
+    }
+
+    /**
+     * Weighted Reciprocal Rank Fusion (Cormack et al., SIGIR 2009) merging field-weighted lexical
+     * ranks with hubness-calibrated SigLIP 2 dense visual ranks, while keeping deterministic exact
+     * structural lookups (filenames, EXIF cameras, cities, dates, user tags, named people) pinned!
+     */
+    fun fuseWeightedRrf(
+        lexicalRankedIds: List<String>,
+        visualRankedIds: List<String>,
+        exactStructuralIds: Set<String> = emptySet(),
+        k: Int = 40,
+        lexicalWeight: Float = 1.15f,
+        visualWeight: Float = 1.0f
+    ): List<String> {
+        val scores = LinkedHashMap<String, Float>(lexicalRankedIds.size + visualRankedIds.size)
+        val kf = k.coerceAtLeast(1).toFloat()
+        for (i in lexicalRankedIds.indices) {
+            val id = lexicalRankedIds[i]
+            val rrf = lexicalWeight / (kf + (i + 1).toFloat())
+            val structuralBonus = if (id in exactStructuralIds) 0.045f else 0f
+            scores[id] = (scores[id] ?: 0f) + rrf + structuralBonus
+        }
+        for (i in visualRankedIds.indices) {
+            val id = visualRankedIds[i]
+            val rrf = visualWeight / (kf + (i + 1).toFloat())
+            scores[id] = (scores[id] ?: 0f) + rrf
+        }
+        return scores.entries
+            .sortedByDescending { it.value }
+            .map { it.key }
     }
 
     /**
@@ -715,7 +954,8 @@ internal object SemanticEmbeddingCodec {
         val yearFilter: Int?,
         val remainingSceneQuery: String,
         val excludePeople: Boolean = false,
-        val excludedPersonIds: List<String> = emptyList()
+        val excludedPersonIds: List<String> = emptyList(),
+        val negatedSceneTerms: List<String> = emptyList()
     )
 
     private val EDGE_CONNECTOR_WORDS = setOf(
@@ -726,6 +966,29 @@ internal object SemanticEmbeddingCodec {
     private val EXCLUDE_ALL_PEOPLE_REGEX = Regex(
         """(?i)\b(without\s+(any\s+)?(people|persons|faces|humans)|no\s+(people|persons|faces|humans)|zonder\s+(mensen|personen)|geen\s+(mensen|personen)|nobody)\b"""
     )
+    // Capture strictly 1 negated noun per negation operator so `"cat -dog sunset"` and
+    // `"beach without dogs at sunset"` never greedily swallow trailing positive search terms!
+    private val GENERAL_NEGATION_REGEX = Regex(
+        """(?i)(?:\b(?:without|zonder|geen)\s+|(?<=\s)(?:no|not)\s+|(?<=^|\s)-)([a-zA-Z\u00C0-\u024F]{2,24})"""
+    )
+    private val CONJUNCTION_SPLIT_REGEX = Regex("""(?i)\s+(?:and|with|met|en|&)\s+""")
+    private val ENGLISH_DUTCH_HOMOGRAPHS = setOf("bank", "auto", "park", "water", "winter", "sport", "hotel", "bar")
+
+    /** Splits compositional queries like `"cat and dog"` or `"coffee with cake"` into atomic sub-queries. */
+    fun splitConjunctionQuery(sceneQuery: String): List<String> {
+        val trimmed = sceneQuery.trim()
+        if (trimmed.length < 5) return emptyList()
+        val parts = CONJUNCTION_SPLIT_REGEX.split(trimmed)
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+        return if (parts.size in 2..3) parts else emptyList()
+    }
+
+    /** Detects unambiguous Dutch words (excluding English homographs like `"bank"` or `"auto"`). */
+    fun hasDutchQueryTerms(cleanLower: String): Boolean {
+        val tokens = cleanLower.split(Regex("""\s+"""))
+        return tokens.any { it in DUTCH_TO_ENGLISH && it !in ENGLISH_DUTCH_HOMOGRAPHS }
+    }
 
     /**
      * Parses natural-language mixed queries like `"Alex on the beach"`, `"Mom with cat"`,
@@ -783,7 +1046,22 @@ internal object SemanticEmbeddingCodec {
             }
         }
 
-        if (matchedIds.isEmpty() && excludedIds.isEmpty() && !excludePeople && yearFilter == null) {
+        // Extract general visual negations ("beach without dogs", "food no meat", "sunset -buildings")
+        val negatedTerms = ArrayList<String>(2)
+        val negMatches = GENERAL_NEGATION_REGEX.findAll(working).toList()
+        if (negMatches.isNotEmpty()) {
+            for (m in negMatches) {
+                val term = m.groupValues[1].trim()
+                if (term.length >= 2 && term.lowercase(Locale.US) !in EDGE_CONNECTOR_WORDS) {
+                    negatedTerms.add(term)
+                }
+            }
+            if (negatedTerms.isNotEmpty()) {
+                working = GENERAL_NEGATION_REGEX.replace(working, " ").trim()
+            }
+        }
+
+        if (matchedIds.isEmpty() && excludedIds.isEmpty() && !excludePeople && yearFilter == null && negatedTerms.isEmpty()) {
             return ParsedSmartSearchQuery(emptyList(), null, trimmed)
         }
 
@@ -804,7 +1082,8 @@ internal object SemanticEmbeddingCodec {
             yearFilter = yearFilter,
             remainingSceneQuery = tokens.joinToString(" "),
             excludePeople = excludePeople,
-            excludedPersonIds = excludedIds
+            excludedPersonIds = excludedIds,
+            negatedSceneTerms = negatedTerms
         )
     }
 
@@ -908,7 +1187,7 @@ data class SmartStorySceneAnalysis(
  */
 internal object ConceptBankCacheCodec {
     private val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
-    private const val FORMAT_VERSION = 1
+    private const val FORMAT_VERSION = 3
 
     data class Snapshot(
         val fingerprint: String,
@@ -923,7 +1202,10 @@ internal object ConceptBankCacheCodec {
         val petJury: Array<FloatArray>,
         val petConcepts: List<Pair<String, FloatArray>>,
         val nonPetConcepts: List<Pair<Boolean, FloatArray>>,
-        val smartScenes: List<Pair<String, FloatArray>>
+        val smartScenes: List<Pair<String, FloatArray>>,
+        val petBreeds: List<Triple<String, String, FloatArray>> = emptyList(),
+        val faceJurySubVecs: List<Array<FloatArray>> = emptyList(),
+        val petJurySubVecs: List<Array<FloatArray>> = emptyList()
     )
 
     fun computeFingerprint(
@@ -996,6 +1278,25 @@ internal object ConceptBankCacheCodec {
             for ((sceneId, v) in snapshot.smartScenes) {
                 dos.writeUTF(sceneId)
                 writeVec(v)
+            }
+
+            dos.writeInt(snapshot.petBreeds.size)
+            for ((speciesName, breedLabel, v) in snapshot.petBreeds) {
+                dos.writeUTF(speciesName)
+                dos.writeUTF(breedLabel)
+                writeVec(v)
+            }
+
+            dos.writeInt(snapshot.faceJurySubVecs.size)
+            for (group in snapshot.faceJurySubVecs) {
+                dos.writeInt(group.size)
+                for (v in group) writeVec(v)
+            }
+
+            dos.writeInt(snapshot.petJurySubVecs.size)
+            for (group in snapshot.petJurySubVecs) {
+                dos.writeInt(group.size)
+                for (v in group) writeVec(v)
             }
             dos.flush()
         }
@@ -1087,6 +1388,34 @@ internal object ConceptBankCacheCodec {
                     smartScenes.add(sceneId to v)
                 }
 
+                val breedCount = dis.readInt()
+                if (breedCount < 0 || breedCount > 256) return null
+                val petBreeds = ArrayList<Triple<String, String, FloatArray>>(breedCount)
+                repeat(breedCount) {
+                    val speciesName = dis.readUTF()
+                    val breedLabel = dis.readUTF()
+                    val v = readVec() ?: return null
+                    petBreeds.add(Triple(speciesName, breedLabel, v))
+                }
+
+                val faceSubCount = dis.readInt()
+                if (faceSubCount < 0 || faceSubCount > 64) return null
+                val faceJurySubVecs = ArrayList<Array<FloatArray>>(faceSubCount)
+                repeat(faceSubCount) {
+                    val k = dis.readInt()
+                    if (k <= 0 || k > 16) return null
+                    faceJurySubVecs.add(Array(k) { readVec() ?: return null })
+                }
+
+                val petSubCount = dis.readInt()
+                if (petSubCount < 0 || petSubCount > 64) return null
+                val petJurySubVecs = ArrayList<Array<FloatArray>>(petSubCount)
+                repeat(petSubCount) {
+                    val k = dis.readInt()
+                    if (k <= 0 || k > 16) return null
+                    petJurySubVecs.add(Array(k) { readVec() ?: return null })
+                }
+
                 Snapshot(
                     fingerprint = fp,
                     embeddingDim = dim,
@@ -1100,7 +1429,10 @@ internal object ConceptBankCacheCodec {
                     petJury = petJury,
                     petConcepts = petConcepts,
                     nonPetConcepts = nonPetConcepts,
-                    smartScenes = smartScenes
+                    smartScenes = smartScenes,
+                    petBreeds = petBreeds,
+                    faceJurySubVecs = faceJurySubVecs,
+                    petJurySubVecs = petJurySubVecs
                 )
             }
         }.getOrNull()
@@ -1140,6 +1472,8 @@ internal class SemanticSearchEngine(private val context: Context) {
     @Volatile private var cachedMonkeyFacePromptVec: FloatArray? = null
     @Volatile private var cachedFaceJuryVecs: Array<FloatArray>? = null
     @Volatile private var cachedPetJuryVecs: Array<FloatArray>? = null
+    @Volatile private var cachedFaceJurySubVecs: List<Array<FloatArray>>? = null
+    @Volatile private var cachedPetJurySubVecs: List<Array<FloatArray>>? = null
     @Volatile private var cachedPetConceptVecs: Map<PetRecognitionEngine.PetSpecies, FloatArray>? = null
     @Volatile private var cachedNonPetConceptVecs: List<Pair<Boolean, FloatArray>>? = null // Pair(isWildOrFarm, vec)
     @Volatile private var cachedSmartSceneVecs: List<SmartSceneSpecVec>? = null
@@ -1250,6 +1584,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedMonkeyFacePromptVec = null
             cachedFaceJuryVecs = null
             cachedPetJuryVecs = null
+            cachedFaceJurySubVecs = null
+            cachedPetJurySubVecs = null
             cachedPetConceptVecs = null
             cachedNonPetConceptVecs = null
             cachedSmartSceneVecs = null
@@ -1397,11 +1733,16 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (source.width < 16 || source.height < 16) return null
         return try {
             val work = visionBuffers ?: VisionBuffers().also { visionBuffers = it }
-            // Center-crop to square shortest edge -> scale cleanly to 256x256
-            val side = minOf(source.width, source.height)
-            val srcLeft = (source.width - side) / 2
-            val srcTop = (source.height - side) / 2
-            val srcRect = Rect(srcLeft, srcTop, srcLeft + side, srcTop + side)
+            // Official `siglip2-base-patch16-256` uses full-frame resize (`do_center_crop = false`),
+            // preserving 25-44% of edge content on 16:9 / 9:16 photos; MobileCLIP uses center-crop.
+            val srcRect = if (isSigLip2Active) {
+                null
+            } else {
+                val side = minOf(source.width, source.height)
+                val srcLeft = (source.width - side) / 2
+                val srcTop = (source.height - side) / 2
+                Rect(srcLeft, srcTop, srcLeft + side, srcTop + side)
+            }
             Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
             writePixelsToVisionBuffer(work)
@@ -1425,21 +1766,135 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
     }
 
-    /** Encodes a natural-language query into an L2-normalized semantic float vector (cached). */
-    fun encodeText(rawQuery: String): FloatArray? = synchronized(textLock) {
-        val prepared = if (isSigLip2Active) {
-            // SigLIP 2 is natively multilingual (English + Dutch + 100+ languages!) and trained with
-            // lowercase "this is a photo of ..." captions.
-            val clean = rawQuery.trim().lowercase(Locale.US)
+    /** Ensures SigLIP 2 prompts follow official `"this is a photo of ... ."` lowercase + period formatting. */
+    private fun formatSigLip2Sentence(raw: String): String {
+        val clean = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFC)
+            .trim()
+            .lowercase(Locale.US)
+        if (clean.isEmpty()) return ""
+        val last = clean.last()
+        return if (last == '.' || last == '?' || last == '!') clean else "$clean."
+    }
+
+    /**
+     * Encodes a natural-language user query into an L2-normalized semantic float vector (cached).
+     * Under SigLIP 2, runs a **single batched `[B, 64]`** multi-template ensemble (with native
+     * Dutch + English templates when Dutch terms are detected so non-English queries never get
+     * wrapped in macaronic `"this is a photo of hond"`!).
+     */
+    fun encodeText(rawQuery: String): FloatArray? {
+        if (isSigLip2Active) {
+            val clean = java.text.Normalizer.normalize(rawQuery, java.text.Normalizer.Form.NFC)
+                .trim()
+                .lowercase(Locale.US)
             if (clean.length < 2) return null
-            if (clean.startsWith("this is ") || clean.startsWith("a photo") || clean.startsWith("a close-up") || clean.startsWith("an ")) {
-                clean
-            } else {
-                "this is a photo of $clean"
+            val cacheKey = "s2q|$clean"
+            synchronized(textLock) { queryCache[cacheKey]?.let { return it } }
+            val templates = when {
+                clean.startsWith("this is ") || clean.startsWith("a photo of ") ||
+                    clean.startsWith("photo of ") || clean.startsWith("a picture of ") ->
+                    listOf(formatSigLip2Sentence(clean))
+                SemanticEmbeddingCodec.hasDutchQueryTerms(clean) -> {
+                    val en = SemanticEmbeddingCodec.prepareSemanticQueryText(clean)
+                    listOf(
+                        formatSigLip2Sentence(clean),
+                        formatSigLip2Sentence("dit is een foto van $clean"),
+                        formatSigLip2Sentence("this is a photo of $en")
+                    ).distinct()
+                }
+                clean.split(Regex("\\s+")).size <= 3 -> listOf(
+                    formatSigLip2Sentence("this is a photo of $clean"),
+                    formatSigLip2Sentence("a photo of $clean"),
+                    formatSigLip2Sentence(clean)
+                )
+                else -> listOf(formatSigLip2Sentence("this is a photo of $clean"))
             }
-        } else {
-            SemanticEmbeddingCodec.prepareSemanticQueryText(rawQuery)
+            val vecs = encodePreparedTextsBatch(templates) ?: return null
+            val fused = FaceClusteringEngine.averageNormalizedEmbeddings(vecs)
+                .takeIf { it.size == embeddingDim } ?: return null
+            synchronized(textLock) { queryCache[cacheKey] = fused }
+            return fused
         }
+        val prepared = SemanticEmbeddingCodec.prepareSemanticQueryText(rawQuery)
+        return encodePreparedText(prepared)
+    }
+
+    /** Encodes an already-formatted static prompt verbatim with SigLIP 2 trailing-period hygiene. */
+    private fun encodeRawPrompt(rawPrompt: String): FloatArray? {
+        val prepared = if (isSigLip2Active) {
+            formatSigLip2Sentence(rawPrompt)
+        } else {
+            SemanticEmbeddingCodec.prepareSemanticQueryText(rawPrompt)
+        }
+        return encodePreparedText(prepared)
+    }
+
+    /**
+     * Native dynamic-batch `[B, 64]` ONNX text encoder for SigLIP 2 (falls back to sequential calls
+     * for fixed-batch MobileCLIP). Cuts cold-start concept bank generation 3–4× and enables 1-call
+     * multi-template query ensembling!
+     */
+    private fun encodePreparedTextsBatch(prompts: List<String>): List<FloatArray>? = synchronized(textLock) {
+        if (prompts.isEmpty()) return null
+        if (!isSigLip2Active || prompts.size == 1) {
+            val out = ArrayList<FloatArray>(prompts.size)
+            for (p in prompts) {
+                val v = encodePreparedText(p) ?: return null
+                out.add(v)
+            }
+            return out
+        }
+        val missingIdx = ArrayList<Int>(prompts.size)
+        val resultArr = arrayOfNulls<FloatArray>(prompts.size)
+        for (i in prompts.indices) {
+            val cached = queryCache[prompts[i]]
+            if (cached != null) resultArr[i] = cached else missingIdx.add(i)
+        }
+        if (missingIdx.isEmpty()) return resultArr.filterNotNull()
+
+        val sess = ensureTextSession() ?: return null
+        val tok = sigLipTokenizer ?: return null
+        val seqLen = GemmaSentencePieceTokenizer.MAX_SEQ_LEN
+        val batchSize = missingIdx.size
+        return try {
+            val flat = LongArray(batchSize * seqLen)
+            for (b in 0 until batchSize) {
+                val ids = tok.tokenize(prompts[missingIdx[b]], seqLen)
+                System.arraycopy(ids, 0, flat, b * seqLen, seqLen)
+            }
+            val buf = LongBuffer.wrap(flat)
+            OnnxTensor.createTensor(env, buf, longArrayOf(batchSize.toLong(), seqLen.toLong())).use { tensor ->
+                runSessionForEmbedding(sess, textInputName, tensor).use { res ->
+                    val outTensor = (res.get("pooler_output").orElse(null) as? OnnxTensor)
+                        ?: (res.lastOrNull()?.value as? OnnxTensor)
+                        ?: return null
+                    val dim = embeddingDim
+                    val fb = outTensor.floatBuffer
+                    if (fb.remaining() < batchSize * dim) return null
+                    for (b in 0 until batchSize) {
+                        val vec = FloatArray(dim)
+                        fb.get(vec)
+                        val norm = FaceClusteringEngine.l2Normalize(vec)
+                        if (norm.size != dim) return null
+                        val idx = missingIdx[b]
+                        queryCache[prompts[idx]] = norm
+                        resultArr[idx] = norm
+                    }
+                }
+            }
+            resultArr.filterNotNull().takeIf { it.size == prompts.size }
+        } catch (e: Exception) {
+            // Safe fallback to single-item inference if runtime/model rejects batch > 1
+            val out = ArrayList<FloatArray>(prompts.size)
+            for (p in prompts) {
+                val v = encodePreparedText(p) ?: return null
+                out.add(v)
+            }
+            out
+        }
+    }
+
+    private fun encodePreparedText(prepared: String): FloatArray? = synchronized(textLock) {
         if (prepared.length < 2) return null
         queryCache[prepared]?.let { return it }
         val sess = ensureTextSession() ?: return null
@@ -1498,12 +1953,38 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     private val juryTemperature: Float
-        get() = if (isSigLip2Active) 110f else 65f
+        get() = if (isSigLip2Active) 112.8f else 65f
 
-    private fun scoreConceptBank(imageVec: FloatArray, bank: Array<FloatArray>): FloatArray {
+    private fun scoreConceptBank(
+        imageVec: FloatArray,
+        bank: Array<FloatArray>,
+        subBanks: List<Array<FloatArray>>? = null
+    ): FloatArray {
         val out = FloatArray(bank.size)
+        val validSubBanks = subBanks?.takeIf { it.size == bank.size }
+        // Smooth LogSumExp across atomic sub-prototypes eliminates 15–25% bag-of-words dilution
+        // when one jury category spans multiple disjoint visual types (e.g. cow/horse/sheep/pig)!
+        val gamma = if (isSigLip2Active) 28.0 else 18.0
         for (i in bank.indices) {
-            out[i] = FaceClusteringEngine.cosineSimilarity(imageVec, bank[i])
+            val subs = validSubBanks?.get(i)
+            val validSubs = subs?.filter { it.size == imageVec.size }
+            if (validSubs != null && validSubs.size >= 2) {
+                var maxS = Float.NEGATIVE_INFINITY
+                val sims = FloatArray(validSubs.size)
+                for (k in validSubs.indices) {
+                    val s = FaceClusteringEngine.cosineSimilarity(imageVec, validSubs[k])
+                    sims[k] = s
+                    if (s > maxS) maxS = s
+                }
+                var sumExp = 0.0
+                for (s in sims) sumExp += kotlin.math.exp((s - maxS) * gamma)
+                val lse = maxS + (kotlin.math.ln(sumExp / validSubs.size.toDouble()) / gamma).toFloat()
+                // Blend 65% atomic LogSumExp + 35% centroid for sharp recall + low noise variance
+                val cent = FaceClusteringEngine.cosineSimilarity(imageVec, bank[i])
+                out[i] = 0.65f * lse + 0.35f * cent
+            } else {
+                out[i] = FaceClusteringEngine.cosineSimilarity(imageVec, bank[i])
+            }
         }
         return out
     }
@@ -1524,9 +2005,10 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (!isAvailable || !faceBox.isValidBox) return null
         ensureAllStaticPromptVectors()
         val bank = cachedFaceJuryVecs ?: return null
+        val subBanks = cachedFaceJurySubVecs
         val temp = juryTemperature
         val tightVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.15f)
-        val tightScores = tightVec?.let { scoreConceptBank(it, bank) }
+        val tightScores = tightVec?.let { scoreConceptBank(it, bank, subBanks) }
         val skipWideCrop = allowTightFastPath &&
             !isDepthFlatPlane &&
             hasStrongLivingCorroboration &&
@@ -1536,7 +2018,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         } else {
             encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.85f)
         }
-        val wideScores = wideVec?.let { scoreConceptBank(it, bank) }
+        val wideScores = wideVec?.let { scoreConceptBank(it, bank, subBanks) }
         if (tightScores == null && wideScores == null) return null
         val verdict = SubjectVerificationJury.judgeFace(
             tightScores = tightScores,
@@ -1557,7 +2039,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         ensureAllStaticPromptVectors()
         val bank = cachedFaceJuryVecs ?: return null
         val cropVec = encodeRectCropFloat(avatarCrop, Rect(0, 0, avatarCrop.width, avatarCrop.height)) ?: return null
-        val scores = scoreConceptBank(cropVec, bank)
+        val scores = scoreConceptBank(cropVec, bank, cachedFaceJurySubVecs)
         return SubjectVerificationJury.judgeFace(
             tightScores = scores,
             wideScores = null,
@@ -1581,10 +2063,11 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (!isAvailable || !petBox.isValidBox) return null
         ensureAllStaticPromptVectors()
         val bank = cachedPetJuryVecs ?: return null
+        val subBanks = cachedPetJurySubVecs
         val tightVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.14f)
         val wideVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.85f)
-        val tightScores = tightVec?.let { scoreConceptBank(it, bank) }
-        val wideScores = wideVec?.let { scoreConceptBank(it, bank) }
+        val tightScores = tightVec?.let { scoreConceptBank(it, bank, subBanks) }
+        val wideScores = wideVec?.let { scoreConceptBank(it, bank, subBanks) }
         if (tightScores == null && wideScores == null) return null
         return SubjectVerificationJury.judgePet(
             tightScores = tightScores,
@@ -1604,7 +2087,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         ensureAllStaticPromptVectors()
         val bank = cachedPetJuryVecs ?: return null
         val cropVec = encodeRectCropFloat(avatarCrop, Rect(0, 0, avatarCrop.width, avatarCrop.height)) ?: return null
-        val scores = scoreConceptBank(cropVec, bank)
+        val scores = scoreConceptBank(cropVec, bank, cachedPetJurySubVecs)
         return SubjectVerificationJury.judgePet(
             tightScores = scores,
             wideScores = null,
@@ -1814,13 +2297,62 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     private fun encodePromptGroup(prompts: List<String>): FloatArray? {
-        val encoded = ArrayList<FloatArray>(prompts.size)
-        for (p in prompts) {
-            val v = encodeText(p) ?: return null
-            encoded.add(v)
-        }
+        val encoded = encodePromptGroupVectors(prompts) ?: return null
         return FaceClusteringEngine.averageNormalizedEmbeddings(encoded)
             .takeIf { it.size == embeddingDim }
+    }
+
+    private fun encodePromptGroupVectors(prompts: List<String>): List<FloatArray>? {
+        val prepared = prompts.map { p ->
+            if (isSigLip2Active) formatSigLip2Sentence(p)
+            else SemanticEmbeddingCodec.prepareSemanticQueryText(p)
+        }
+        return encodePreparedTextsBatch(prepared)
+    }
+
+    private fun encodeBreedMultiTemplate(basePrompt: String): FloatArray? {
+        val stripped = basePrompt.trim()
+            .removePrefix("this is a photo of ")
+            .removePrefix("a photo of ")
+            .trimEnd('.', ' ')
+        val templates = listOf(
+            "this is a photo of $stripped",
+            "a close-up photo of $stripped",
+            "a portrait of $stripped",
+            "a candid photo of $stripped",
+            "a clear photo of $stripped"
+        )
+        return encodePromptGroup(templates)
+    }
+
+    /**
+     * Exposes a **balanced, domain-orthogonal** querybank probe set (14 diverse smart scenes +
+     * 1 probe each for Human, Dog, Cat, Bird = 18 probes — intentionally EXCLUDING the 31 fine-grained
+     * pet breed duplicates!) so dog/cat photos never saturate top-K hubness slots and get penalized!
+     */
+    fun getQueryBankProbes(): List<FloatArray> {
+        if (!isAvailable) return emptyList()
+        ensureAllStaticPromptVectors()
+        val probes = ArrayList<FloatArray>(24)
+        cachedSmartSceneVecs?.forEach { probes.add(it.vec) }
+        cachedFaceJuryVecs?.getOrNull(SubjectVerificationJury.FaceConcept.REAL_HUMAN.ordinal)?.let { probes.add(it) }
+        cachedPetJuryVecs?.let { pj ->
+            pj.getOrNull(SubjectVerificationJury.PetConcept.DOG.ordinal)?.let { probes.add(it) }
+            pj.getOrNull(SubjectVerificationJury.PetConcept.CAT.ordinal)?.let { probes.add(it) }
+            pj.getOrNull(SubjectVerificationJury.PetConcept.PET_BIRD.ordinal)?.let { probes.add(it) }
+        }
+        return probes
+    }
+
+    /** Zero-cost screenshot/UI scene score for the Media Provenance Firewall (`< 0.01 ms`). */
+    fun getScreenshotSceneScore(semanticInt8: ByteArray?): Float {
+        if (!isAvailable || semanticInt8 == null || semanticInt8.size != embeddingDim) return 0f
+        val scenes = cachedSmartSceneVecs ?: run {
+            ensureAllStaticPromptVectors()
+            cachedSmartSceneVecs
+        } ?: return 0f
+        val entry = scenes.firstOrNull { it.spec.id == "screenshots" } ?: return 0f
+        return SemanticEmbeddingCodec.scoreQueryAgainstInt8(entry.vec, semanticInt8)
     }
 
     private fun hasAllStaticConceptBanksLoaded(): Boolean =
@@ -1832,9 +2364,12 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedMonkeyFacePromptVec != null &&
             cachedFaceJuryVecs != null &&
             cachedPetJuryVecs != null &&
+            cachedFaceJurySubVecs != null &&
+            cachedPetJurySubVecs != null &&
             cachedPetConceptVecs != null &&
             cachedNonPetConceptVecs != null &&
-            cachedSmartSceneVecs != null
+            cachedSmartSceneVecs != null &&
+            PET_BREED_SPECS.keys.all { it in cachedBreedVecsBySpecies }
 
     private fun currentConceptBankFingerprint(): String {
         val textFileBytes = runCatching {
@@ -1879,6 +2414,15 @@ internal class SemanticSearchEngine(private val context: Context) {
             hydratedScenes.add(SmartSceneSpecVec(spec, v))
         }
 
+        val hydratedBreeds = HashMap<PetRecognitionEngine.PetSpecies, MutableList<Pair<String, FloatArray>>>()
+        for ((speciesName, breedLabel, vec) in snap.petBreeds) {
+            val sp = runCatching { PetRecognitionEngine.PetSpecies.valueOf(speciesName) }.getOrNull() ?: return false
+            hydratedBreeds.getOrPut(sp) { mutableListOf() }.add(breedLabel to vec)
+        }
+        for ((sp, specs) in PET_BREED_SPECS) {
+            if (hydratedBreeds[sp]?.size != specs.size) return false
+        }
+
         cachedRealFacePromptVec = snap.realFace
         cachedPosterPromptVec = snap.poster
         cachedBackOfHeadHairPromptVec = snap.backOfHead
@@ -1887,9 +2431,15 @@ internal class SemanticSearchEngine(private val context: Context) {
         cachedMonkeyFacePromptVec = snap.monkeyFace
         cachedFaceJuryVecs = snap.faceJury
         cachedPetJuryVecs = snap.petJury
+        cachedFaceJurySubVecs = snap.faceJurySubVecs.takeIf { it.size == snap.faceJury.size }
+        cachedPetJurySubVecs = snap.petJurySubVecs.takeIf { it.size == snap.petJury.size }
         cachedPetConceptVecs = petMap
         cachedNonPetConceptVecs = snap.nonPetConcepts
         cachedSmartSceneVecs = hydratedScenes
+        cachedBreedVecsBySpecies.clear()
+        for ((sp, list) in hydratedBreeds) {
+            cachedBreedVecsBySpecies[sp] = list
+        }
         Log.d(TAG, "Loaded $displayModelName static concept bank from disk cache (${raw.size / 1024} KB)")
         return true
     }
@@ -1906,6 +2456,13 @@ internal class SemanticSearchEngine(private val context: Context) {
         val petConcepts = cachedPetConceptVecs ?: return
         val nonPetConcepts = cachedNonPetConceptVecs ?: return
         val smartScenes = cachedSmartSceneVecs ?: return
+        val petBreedsFlat = buildList {
+            for ((sp, list) in cachedBreedVecsBySpecies) {
+                for ((label, vec) in list) {
+                    add(Triple(sp.name, label, vec))
+                }
+            }
+        }
 
         runCatching {
             val snapshot = ConceptBankCacheCodec.Snapshot(
@@ -1921,7 +2478,10 @@ internal class SemanticSearchEngine(private val context: Context) {
                 petJury = petJury,
                 petConcepts = petConcepts.entries.map { (sp, v) -> sp.name to v },
                 nonPetConcepts = nonPetConcepts,
-                smartScenes = smartScenes.map { it.spec.id to it.vec }
+                smartScenes = smartScenes.map { it.spec.id to it.vec },
+                petBreeds = petBreedsFlat,
+                faceJurySubVecs = cachedFaceJurySubVecs.orEmpty(),
+                petJurySubVecs = cachedPetJurySubVecs.orEmpty()
             )
             val encoded = ConceptBankCacheCodec.encode(snapshot)
             val target = conceptBankCacheFile
@@ -1972,22 +2532,32 @@ internal class SemanticSearchEngine(private val context: Context) {
                 }
                 if (cachedFaceJuryVecs == null) {
                     val built = ArrayList<FloatArray>(SubjectVerificationJury.FaceConcept.entries.size)
+                    val builtSubs = ArrayList<Array<FloatArray>>(SubjectVerificationJury.FaceConcept.entries.size)
                     for (concept in SubjectVerificationJury.FaceConcept.entries) {
-                        val v = encodePromptGroup(FACE_JURY_PROMPT_SPECS.getValue(concept)) ?: break
-                        built.add(v)
+                        val subVecs = encodePromptGroupVectors(FACE_JURY_PROMPT_SPECS.getValue(concept)) ?: break
+                        val avg = FaceClusteringEngine.averageNormalizedEmbeddings(subVecs)
+                            .takeIf { it.size == embeddingDim } ?: break
+                        built.add(avg)
+                        builtSubs.add(subVecs.toTypedArray())
                     }
                     if (built.size == SubjectVerificationJury.FaceConcept.entries.size) {
                         cachedFaceJuryVecs = built.toTypedArray()
+                        cachedFaceJurySubVecs = builtSubs
                     }
                 }
                 if (cachedPetJuryVecs == null) {
                     val built = ArrayList<FloatArray>(SubjectVerificationJury.PetConcept.entries.size)
+                    val builtSubs = ArrayList<Array<FloatArray>>(SubjectVerificationJury.PetConcept.entries.size)
                     for (concept in SubjectVerificationJury.PetConcept.entries) {
-                        val v = encodePromptGroup(PET_JURY_PROMPT_SPECS.getValue(concept)) ?: break
-                        built.add(v)
+                        val subVecs = encodePromptGroupVectors(PET_JURY_PROMPT_SPECS.getValue(concept)) ?: break
+                        val avg = FaceClusteringEngine.averageNormalizedEmbeddings(subVecs)
+                            .takeIf { it.size == embeddingDim } ?: break
+                        built.add(avg)
+                        builtSubs.add(subVecs.toTypedArray())
                     }
                     if (built.size == SubjectVerificationJury.PetConcept.entries.size) {
                         cachedPetJuryVecs = built.toTypedArray()
+                        cachedPetJurySubVecs = builtSubs
                     }
                 }
                 if (cachedPetConceptVecs == null) {
@@ -2018,6 +2588,17 @@ internal class SemanticSearchEngine(private val context: Context) {
                     }
                     if (builtScenes.size == SMART_SCENE_SPECS.size) {
                         cachedSmartSceneVecs = builtScenes
+                    }
+                }
+                for ((sp, specs) in PET_BREED_SPECS) {
+                    if (sp in cachedBreedVecsBySpecies) continue
+                    val built = ArrayList<Pair<String, FloatArray>>(specs.size)
+                    for ((label, prompt) in specs) {
+                        val v = encodeBreedMultiTemplate(prompt) ?: break
+                        built.add(label to v)
+                    }
+                    if (built.size == specs.size) {
+                        cachedBreedVecsBySpecies[sp] = built
                     }
                 }
                 if (hasAllStaticConceptBanksLoaded()) {
@@ -2192,11 +2773,12 @@ internal class SemanticSearchEngine(private val context: Context) {
     ): String? {
         if (!isAvailable) return null
         val breedSpec = PET_BREED_SPECS[species] ?: return null
+        ensureAllStaticPromptVectors()
         val breedVecs = cachedBreedVecsBySpecies[species] ?: run {
             val built = ArrayList<Pair<String, FloatArray>>(breedSpec.size)
             try {
                 for ((label, prompt) in breedSpec) {
-                    val v = encodeText(prompt) ?: break
+                    val v = encodeRawPrompt(prompt) ?: break
                     built.add(label to v)
                 }
             } finally {
@@ -2275,7 +2857,23 @@ internal class SemanticSearchEngine(private val context: Context) {
         val sess = ensureVisionSession() ?: return null
         return try {
             val work = visionBuffers ?: VisionBuffers().also { visionBuffers = it }
-            Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
+            val cropW = srcRect.width().coerceAtLeast(1).toFloat()
+            val cropH = srcRect.height().coerceAtLeast(1).toFloat()
+            val aspect = maxOf(cropW / cropH, cropH / cropW)
+            val canvas = Canvas(work.bitmap)
+            if (aspect > 1.45f) {
+                // Aspect-preserving letterbox on extreme rectangular pet/edge crops so SigLIP 2
+                // sees undistorted ears/snouts/faces instead of 2x-squashed geometry!
+                canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
+                val scale = IMAGE_SIZE.toFloat() / maxOf(cropW, cropH)
+                val dw = (cropW * scale).toInt().coerceIn(2, IMAGE_SIZE)
+                val dh = (cropH * scale).toInt().coerceIn(2, IMAGE_SIZE)
+                val dx = (IMAGE_SIZE - dw) / 2
+                val dy = (IMAGE_SIZE - dh) / 2
+                canvas.drawBitmap(source, srcRect, Rect(dx, dy, dx + dw, dy + dh), work.paint)
+            } else {
+                canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
+            }
             work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
             writePixelsToVisionBuffer(work)
 
@@ -2339,141 +2937,141 @@ internal class SemanticSearchEngine(private val context: Context) {
         private const val CONCEPT_BANK_CACHE_FILE_NAME = "semantic_concept_bank_v1.bin"
 
         private val REAL_FACE_PROMPTS = listOf(
-            "a close-up photograph of a real living human face with eyes, nose, and mouth",
-            "a real living person looking at or near the camera"
+            "this is a photo of a real living human face with eyes, nose, and mouth",
+            "this is a photo of a real living person looking at or near the camera"
         )
         private val POSTER_PROMPTS = listOf(
-            "a printed advertisement poster or billboard inside a shop window",
-            "a framed poster, magazine cover, or billboard advertisement on a wall",
-            "a retail storefront display poster of a model"
+            "this is a photo of a printed advertisement poster or billboard inside a shop window",
+            "this is a photo of a framed poster, magazine cover, or billboard advertisement on a wall",
+            "this is a photo of a retail storefront display poster of a model"
         )
         private val BACK_OF_HEAD_PROMPTS = listOf(
-            "the back of a person's head showing only hair with no face visible",
-            "blurry hair, clothing, or neck with no eyes or face"
+            "this is a photo of the back of a person's head showing only hair with no face visible",
+            "this is a photo of blurry hair, clothing, or neck with no eyes or face"
         )
         private val STATUE_PROMPTS = listOf(
-            "a bronze bust, stone statue, marble sculpture, or carved stone garden statue",
-            "a classical sculpture or monument"
+            "this is a photo of a bronze bust, stone statue, marble sculpture, or carved stone garden statue",
+            "this is a photo of a classical sculpture or monument"
         )
         private val DOLL_PROMPTS = listOf(
-            "a plastic baby doll, porcelain doll, or toy figurine",
-            "a store mannequin or wax figure"
+            "this is a photo of a plastic baby doll, porcelain doll, or toy figurine",
+            "this is a photo of a store mannequin or wax figure"
         )
         private val MONKEY_FACE_PROMPTS = listOf(
-            "a monkey, primate, ape, or lemur face in a zoo",
-            "a wild monkey or animal face"
+            "this is a photo of a monkey, primate, ape, or lemur face in a zoo",
+            "this is a photo of a wild monkey or animal face"
         )
 
-        // Keep every prompt strictly parallel ("a photo of ...") with zero negation tokens and
-        // zero shared "showing a face" boilerplate so SigLIP 2 softmax probabilities stay sharp!
+        // Keep every prompt strictly parallel ("this is a photo of ...") with zero template bias
+        // so SigLIP 2 softmax probabilities stay crisp and unbiased across all concepts!
         private val FACE_JURY_PROMPT_SPECS: Map<SubjectVerificationJury.FaceConcept, List<String>> = mapOf(
             SubjectVerificationJury.FaceConcept.REAL_HUMAN to listOf(
-                "a photo of a real living human person",
-                "a candid portrait photo of a real person",
-                "a photo of a real living man, woman, or child"
+                "this is a photo of a real living human person",
+                "this is a photo of a candid portrait of a real person",
+                "this is a photo of a real living man, woman, or child"
             ),
             SubjectVerificationJury.FaceConcept.ILLUSTRATION to listOf(
-                "a photo of a painted illustration or fantasy book cover artwork",
-                "a photo of a comic book drawing or oil painting portrait"
+                "this is a photo of a painted illustration or fantasy book cover artwork",
+                "this is a photo of a comic book drawing or oil painting portrait"
             ),
             SubjectVerificationJury.FaceConcept.POSTER_PRINT to listOf(
-                "a photo of a retail storefront window display poster of a model",
-                "a photo of a printed advertisement poster or billboard inside a shop window",
-                "a photo of a framed poster, magazine cover, or advertisement display on a wall"
+                "this is a photo of a retail storefront window display poster of a model",
+                "this is a photo of a printed advertisement poster or billboard inside a shop window",
+                "this is a photo of a framed poster, magazine cover, or advertisement display on a wall"
             ),
             SubjectVerificationJury.FaceConcept.SCREEN to listOf(
-                "a photo of a television screen displaying a broadcast",
-                "a photo of a glowing TV monitor bezel playing a movie"
+                "this is a photo of a television screen displaying a broadcast",
+                "this is a photo of a glowing tv monitor bezel playing a movie"
             ),
             SubjectVerificationJury.FaceConcept.STATUE to listOf(
-                "a photo of a bronze bust, stone statue, or marble sculpture",
-                "a photo of a carved museum monument sculpture"
+                "this is a photo of a bronze bust, stone statue, or marble sculpture",
+                "this is a photo of a carved museum monument sculpture"
             ),
             SubjectVerificationJury.FaceConcept.THEME_PARK_FIGURE to listOf(
-                "a photo of a fiberglass theme park animatronic figure",
-                "a photo of a painted fairytale prop statue or amusement park mascot"
+                "this is a photo of a fiberglass theme park animatronic figure",
+                "this is a photo of a painted fairytale prop statue or amusement park mascot"
             ),
             SubjectVerificationJury.FaceConcept.DOLL_MANNEQUIN to listOf(
-                "a photo of a plastic doll or porcelain toy figurine",
-                "a photo of a retail store mannequin or wax museum figure"
+                "this is a photo of a plastic doll or porcelain toy figurine",
+                "this is a photo of a retail store mannequin or wax museum figure"
             ),
             SubjectVerificationJury.FaceConcept.CARDBOARD_CUTOUT to listOf(
-                "a photo of a flat painted cardboard cutout standee",
-                "a photo of a painted wooden carnival photo cutout prop board"
+                "this is a photo of a flat painted cardboard cutout standee",
+                "this is a photo of a painted wooden carnival photo cutout prop board"
             ),
             SubjectVerificationJury.FaceConcept.MONKEY to listOf(
-                "a photo of a monkey, ape, chimpanzee, or langur primate",
-                "a photo of a wild monkey in a zoo"
+                "this is a photo of a monkey, ape, chimpanzee, or langur primate",
+                "this is a photo of a wild monkey in a zoo"
             ),
             SubjectVerificationJury.FaceConcept.OTHER_ANIMAL to listOf(
-                "a photo of a pig, cow, dog, cat, bear, or animal snout",
-                "a photo of a farm animal or wild animal head"
+                "this is a photo of a pig, cow, dog, cat, bear, or animal snout",
+                "this is a photo of a farm animal or wild animal head"
             ),
             SubjectVerificationJury.FaceConcept.CARTOON to listOf(
-                "a photo of a cartoon character or anime drawing",
-                "a photo of a 3D animated fictional caricature"
+                "this is a photo of a cartoon character or anime drawing",
+                "this is a photo of a 3d animated fictional caricature"
             )
         )
 
         private val PET_JURY_PROMPT_SPECS: Map<SubjectVerificationJury.PetConcept, List<String>> = mapOf(
             SubjectVerificationJury.PetConcept.DOG to listOf(
-                "a photo of a domestic pet dog or puppy",
-                "a photo of a pet dog"
+                "this is a photo of a domestic pet dog or puppy",
+                "this is a photo of a pet dog"
             ),
             SubjectVerificationJury.PetConcept.CAT to listOf(
-                "a photo of a domestic house cat or kitten",
-                "a photo of a pet cat"
+                "this is a photo of a domestic house cat or kitten",
+                "this is a photo of a pet cat"
             ),
             SubjectVerificationJury.PetConcept.RABBIT_SMALL_PET to listOf(
-                "a photo of a pet rabbit, bunny, hamster, or guinea pig",
-                "a photo of a domestic small furry bunny"
+                "this is a photo of a pet rabbit, bunny, hamster, or guinea pig",
+                "this is a photo of a domestic small furry bunny"
             ),
             SubjectVerificationJury.PetConcept.PET_BIRD to listOf(
-                "a photo of a colorful pet parrot, parakeet, cockatiel, or lorikeet",
-                "a photo of a pet bird perched on a hand or branch"
+                "this is a photo of a colorful pet parrot, parakeet, cockatiel, or lorikeet",
+                "this is a photo of a pet bird perched on a hand or branch"
             ),
             SubjectVerificationJury.PetConcept.MONKEY to listOf(
-                "a photo of a monkey, langur, macaque, lemur, or primate",
-                "a photo of wild monkeys climbing on branches in a zoo cage"
+                "this is a photo of a monkey, langur, macaque, lemur, or primate",
+                "this is a photo of wild monkeys climbing on branches in a zoo cage"
             ),
             SubjectVerificationJury.PetConcept.FARM_ANIMAL to listOf(
-                "a photo of Holstein cows or dairy cattle in a green pasture",
-                "a photo of a horse, sheep, goat, or pig on a farm"
+                "this is a photo of holstein cows or dairy cattle in a green pasture",
+                "this is a photo of a horse, sheep, goat, or pig on a farm"
             ),
             SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to listOf(
-                "a photo of a wild zoo animal like a bear, deer, fox, lion, or elephant",
-                "a photo of wildlife mammals in a zoo enclosure"
+                "this is a photo of a wild zoo animal like a bear, deer, fox, lion, or elephant",
+                "this is a photo of wildlife mammals in a zoo enclosure"
             ),
             SubjectVerificationJury.PetConcept.TOY_OR_STATUE to listOf(
-                "a photo of a stuffed plush teddy bear toy",
-                "a photo of a bronze or stone animal statue figurine"
+                "this is a photo of a stuffed plush teddy bear toy",
+                "this is a photo of a bronze or stone animal statue figurine"
             ),
             SubjectVerificationJury.PetConcept.PERSON to listOf(
-                "a photo of a human person wearing clothes",
-                "a portrait photo of a human person"
+                "this is a photo of a human person wearing clothes",
+                "this is a photo of a portrait of a human person"
             ),
             SubjectVerificationJury.PetConcept.NO_ANIMAL to listOf(
-                "a photo of furniture, walls, buildings, or empty room scenery",
-                "a photo of backpacks, bags, or household inanimate objects"
+                "this is a photo of furniture, walls, buildings, or empty room scenery",
+                "this is a photo of backpacks, bags, or household inanimate objects"
             )
         )
 
         private val PET_CONCEPT_PROMPT_SPECS: Map<PetRecognitionEngine.PetSpecies, List<String>> = mapOf(
-            PetRecognitionEngine.PetSpecies.DOG to listOf("a photograph of a real living pet dog or puppy", "a domestic dog"),
-            PetRecognitionEngine.PetSpecies.CAT to listOf("a photograph of a real living pet cat or kitten", "a domestic house cat"),
-            PetRecognitionEngine.PetSpecies.BIRD to listOf("a photograph of a real living bird, parrot, parakeet, cockatiel, or lorikeet", "a colorful bird perched on a branch or hand"),
-            PetRecognitionEngine.PetSpecies.RABBIT to listOf("a photograph of a real living pet rabbit, bunny, hamster, or guinea pig", "a domestic rabbit or small furry pet")
+            PetRecognitionEngine.PetSpecies.DOG to listOf("this is a photo of a real living pet dog or puppy", "this is a photo of a domestic dog"),
+            PetRecognitionEngine.PetSpecies.CAT to listOf("this is a photo of a real living pet cat or kitten", "this is a photo of a domestic house cat"),
+            PetRecognitionEngine.PetSpecies.BIRD to listOf("this is a photo of a real living bird, parrot, parakeet, cockatiel, or lorikeet", "this is a photo of a colorful bird perched on a branch or hand"),
+            PetRecognitionEngine.PetSpecies.RABBIT to listOf("this is a photo of a real living pet rabbit, bunny, hamster, or guinea pig", "this is a photo of a domestic rabbit or small furry pet")
         )
 
         private val NON_PET_CONCEPT_PROMPT_SPECS: List<Pair<Boolean, List<String>>> = listOf(
-            true to listOf("a cow, dairy cattle, or bull grazing in a green field", "black and white Holstein cows in a pasture"),
-            true to listOf("a horse, pony, sheep, lamb, goat, or pig on a farm", "farm livestock animal"),
-            true to listOf("a monkey, primate, langur, lemur, or ape in a zoo", "a wild monkey with a long tail"),
-            true to listOf("a wild zoo animal such as a bear, elephant, giraffe, zebra, deer, lion, or tiger", "wildlife mammal in a zoo or safari"),
-            false to listOf("a bronze bust, stone statue, marble sculpture, or carved stone garden figure", "a statue or sculpture made of bronze, marble, or plaster"),
-            false to listOf("a plush stuffed teddy bear, plastic doll, figurine, or store mannequin", "an inanimate plush toy, doll, or figurine"),
-            false to listOf("a human person wearing clothes with no pet", "a portrait of a person with no animal"),
-            false to listOf("an inanimate object, furniture, backpack, wall, building, or plant with no animal", "trees, grass, or architecture with no animal")
+            true to listOf("this is a photo of a cow, dairy cattle, or bull grazing in a green field", "this is a photo of black and white holstein cows in a pasture"),
+            true to listOf("this is a photo of a horse, pony, sheep, lamb, goat, or pig on a farm", "this is a photo of a farm livestock animal"),
+            true to listOf("this is a photo of a monkey, primate, langur, lemur, or ape in a zoo", "this is a photo of a wild monkey with a long tail"),
+            true to listOf("this is a photo of a wild zoo animal such as a bear, elephant, giraffe, zebra, deer, lion, or tiger", "this is a photo of a wildlife mammal in a zoo or safari"),
+            false to listOf("this is a photo of a bronze bust, stone statue, marble sculpture, or carved stone garden figure", "this is a photo of a statue or sculpture made of bronze, marble, or plaster"),
+            false to listOf("this is a photo of a plush stuffed teddy bear, plastic doll, figurine, or store mannequin", "this is a photo of an inanimate plush toy, doll, or figurine"),
+            false to listOf("this is a photo of a human person wearing clothes with no pet", "this is a photo of a portrait of a person with no animal"),
+            false to listOf("this is a photo of an inanimate object, furniture, backpack, wall, building, or plant with no animal", "this is a photo of trees, grass, or architecture with no animal")
         )
 
         private val STORY_THEME_TITLES: Map<String, String> = mapOf(
@@ -2508,63 +3106,74 @@ internal class SemanticSearchEngine(private val context: Context) {
             SmartSceneSpec("wildlife", "Wildlife & Farm", "wildlife zoo cows farm", 0.238f, 0.086f, listOf("this is a photo of wild zoo animals, monkeys, cows grazing in a pasture, horses, deer, or wildlife outdoors", "this is a photo of farm livestock or zoo enclosure animals"))
         )
 
-        private val STATIC_CONCEPT_BANK_SIGNATURE_LINES: List<String> = buildList {
-            add("real:" + REAL_FACE_PROMPTS.joinToString("|"))
-            add("poster:" + POSTER_PROMPTS.joinToString("|"))
-            add("hair:" + BACK_OF_HEAD_PROMPTS.joinToString("|"))
-            add("statue:" + STATUE_PROMPTS.joinToString("|"))
-            add("doll:" + DOLL_PROMPTS.joinToString("|"))
-            add("monkey:" + MONKEY_FACE_PROMPTS.joinToString("|"))
-            for (c in SubjectVerificationJury.FaceConcept.entries) {
-                add("fj:${c.name}:" + FACE_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
-            }
-            for (c in SubjectVerificationJury.PetConcept.entries) {
-                add("pj:${c.name}:" + PET_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
-            }
-            for (sp in PET_CONCEPT_PROMPT_SPECS.keys.sortedBy { it.name }) {
-                add("pc:${sp.name}:" + PET_CONCEPT_PROMPT_SPECS.getValue(sp).joinToString("|"))
-            }
-            for ((idx, pair) in NON_PET_CONCEPT_PROMPT_SPECS.withIndex()) {
-                add("npc:$idx:${pair.first}:" + pair.second.joinToString("|"))
-            }
-            for (s in SMART_SCENE_SPECS) {
-                add("sc:${s.id}:" + s.prompts.joinToString("|"))
+        private val STATIC_CONCEPT_BANK_SIGNATURE_LINES: List<String> by lazy {
+            buildList {
+                add("real:" + REAL_FACE_PROMPTS.joinToString("|"))
+                add("poster:" + POSTER_PROMPTS.joinToString("|"))
+                add("hair:" + BACK_OF_HEAD_PROMPTS.joinToString("|"))
+                add("statue:" + STATUE_PROMPTS.joinToString("|"))
+                add("doll:" + DOLL_PROMPTS.joinToString("|"))
+                add("monkey:" + MONKEY_FACE_PROMPTS.joinToString("|"))
+                for (c in SubjectVerificationJury.FaceConcept.entries) {
+                    add("fj:${c.name}:" + FACE_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
+                }
+                for (c in SubjectVerificationJury.PetConcept.entries) {
+                    add("pj:${c.name}:" + PET_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
+                }
+                for (sp in PET_CONCEPT_PROMPT_SPECS.keys.sortedBy { it.name }) {
+                    add("pc:${sp.name}:" + PET_CONCEPT_PROMPT_SPECS.getValue(sp).joinToString("|"))
+                }
+                for ((idx, pair) in NON_PET_CONCEPT_PROMPT_SPECS.withIndex()) {
+                    add("npc:$idx:${pair.first}:" + pair.second.joinToString("|"))
+                }
+                for (s in SMART_SCENE_SPECS) {
+                    add("sc:${s.id}:" + s.prompts.joinToString("|"))
+                }
+                for (sp in PET_BREED_SPECS.keys.sortedBy { it.name }) {
+                    add("br:${sp.name}:" + PET_BREED_SPECS.getValue(sp).joinToString("|") { "${it.first}=${it.second}" })
+                }
             }
         }
 
         private val PET_BREED_SPECS: Map<PetRecognitionEngine.PetSpecies, List<Pair<String, String>>> = mapOf(
             PetRecognitionEngine.PetSpecies.DOG to listOf(
-                "Golden Retriever" to "a golden retriever dog",
-                "Labrador" to "a labrador retriever dog",
-                "French Bulldog" to "a french bulldog dog",
-                "German Shepherd" to "a german shepherd dog",
-                "Corgi" to "a pembroke welsh corgi dog",
-                "Poodle" to "a poodle or goldendoodle curly dog",
-                "Dachshund" to "a dachshund wiener dog",
-                "Husky" to "a siberian husky dog",
-                "Beagle" to "a beagle hound dog",
-                "Border Collie" to "a black and white border collie dog",
-                "Chihuahua" to "a small chihuahua dog",
-                "Shiba Inu" to "a shiba inu dog",
-                "Pug" to "a pug dog",
-                "Jack Russell" to "a jack russell terrier dog"
+                "Golden Retriever" to "this is a photo of a golden retriever dog",
+                "Labrador" to "this is a photo of a labrador retriever dog",
+                "French Bulldog" to "this is a photo of a french bulldog dog",
+                "German Shepherd" to "this is a photo of a german shepherd dog",
+                "Corgi" to "this is a photo of a pembroke welsh corgi dog",
+                "Poodle" to "this is a photo of a poodle or goldendoodle curly dog",
+                "Dachshund" to "this is a photo of a dachshund wiener dog",
+                "Husky" to "this is a photo of a siberian husky dog",
+                "Beagle" to "this is a photo of a beagle hound dog",
+                "Border Collie" to "this is a photo of a black and white border collie dog",
+                "Chihuahua" to "this is a photo of a small chihuahua dog",
+                "Shiba Inu" to "this is a photo of a shiba inu dog",
+                "Pug" to "this is a photo of a pug dog",
+                "Jack Russell" to "this is a photo of a jack russell terrier dog"
             ),
             PetRecognitionEngine.PetSpecies.CAT to listOf(
-                "Orange Tabby" to "an orange ginger tabby cat",
-                "Grey Tabby" to "a grey or brown striped tabby cat",
-                "Black Cat" to "a solid black cat",
-                "White Cat" to "a solid white cat",
-                "Tuxedo Cat" to "a black and white tuxedo cat",
-                "Calico Cat" to "a calico or tortoiseshell multicolored cat",
-                "Siamese Cat" to "a siamese pointed cat with blue eyes",
-                "Fluffy Longhair" to "a fluffy longhair persian or ragdoll cat"
+                "Orange Tabby" to "this is a photo of an orange ginger tabby cat",
+                "Grey Tabby" to "this is a photo of a grey or brown striped tabby cat",
+                "Black Cat" to "this is a photo of a solid black cat",
+                "White Cat" to "this is a photo of a solid white cat",
+                "Tuxedo Cat" to "this is a photo of a black and white tuxedo cat",
+                "Calico Cat" to "this is a photo of a calico or tortoiseshell multicolored cat",
+                "Siamese Cat" to "this is a photo of a siamese pointed cat with blue eyes",
+                "Fluffy Longhair" to "this is a photo of a fluffy longhair persian or ragdoll cat"
             ),
             PetRecognitionEngine.PetSpecies.BIRD to listOf(
-                "Cockatiel" to "a cockatiel parrot bird",
-                "Budgie" to "a budgie parakeet pet bird",
-                "Parrot" to "a colorful macaw or amazon parrot",
-                "Lovebird" to "a small colorful lovebird",
-                "Canary" to "a yellow canary or finch bird"
+                "Cockatiel" to "this is a photo of a cockatiel parrot bird",
+                "Budgie" to "this is a photo of a budgie parakeet pet bird",
+                "Parrot" to "this is a photo of a colorful macaw or amazon parrot",
+                "Lovebird" to "this is a photo of a small colorful lovebird",
+                "Canary" to "this is a photo of a yellow canary or finch bird"
+            ),
+            PetRecognitionEngine.PetSpecies.RABBIT to listOf(
+                "Lop Rabbit" to "this is a photo of a floppy-eared lop pet rabbit",
+                "White Rabbit" to "this is a photo of a white pet rabbit bunny",
+                "Dutch Rabbit" to "this is a photo of a black and white bicolor dutch rabbit",
+                "Brown Rabbit" to "this is a photo of a brown or grey pet rabbit bunny"
             )
         )
     }

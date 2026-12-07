@@ -15,6 +15,9 @@ import com.google.mlkit.vision.face.FaceLandmark
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.FloatBuffer
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -52,11 +55,13 @@ class FaceEmbeddingEngine(private val context: Context) {
         get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
 
     val isFlagshipR50Active: Boolean
-        get() = activeModelAssetName == FLAGSHIP_R100_MODEL_ASSET_NAME ||
-            activeModelAssetName == FLAGSHIP_MODEL_ASSET_NAME
+        get() {
+            val effective = loadedModelName ?: activeModelAssetName
+            return effective == FLAGSHIP_R100_MODEL_ASSET_NAME || effective == FLAGSHIP_MODEL_ASSET_NAME
+        }
 
     val isFlagshipR100Active: Boolean
-        get() = activeModelAssetName == FLAGSHIP_R100_MODEL_ASSET_NAME
+        get() = (loadedModelName ?: activeModelAssetName) == FLAGSHIP_R100_MODEL_ASSET_NAME
 
     data class EmbeddingWithNorm(
         val embedding: FloatArray,
@@ -317,11 +322,74 @@ class FaceEmbeddingEngine(private val context: Context) {
                 outputSize = outputSize
             )
             if (transform != null) {
+                val scale = hypot(transform.a, transform.b)
                 val out = Bitmap.createBitmap(outputSize, outputSize, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(out)
-                val matrix = Matrix().apply { setValues(transform.toMatrixValues()) }
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                canvas.drawBitmap(source, matrix, paint)
+                // Android Skia FILTER_BITMAP_FLAG uses single-tap 2x2 bilinear without mipmaps;
+                // when shrinking large portraits (>224px face, scale < 0.5f), box-filter halve the
+                // tight face ROI first to eliminate high-frequency skin/glasses aliasing!
+                var warpedViaBoxPyramid = false
+                if (scale in 1e-4f..0.499f && source.width >= 32 && source.height >= 32) {
+                    val det = transform.a * transform.a + transform.b * transform.b
+                    val corners = arrayOf(
+                        0f to 0f,
+                        outputSize.toFloat() to 0f,
+                        0f to outputSize.toFloat(),
+                        outputSize.toFloat() to outputSize.toFloat()
+                    )
+                    var minSx = Float.POSITIVE_INFINITY
+                    var minSy = Float.POSITIVE_INFINITY
+                    var maxSx = Float.NEGATIVE_INFINITY
+                    var maxSy = Float.NEGATIVE_INFINITY
+                    for ((dx, dy) in corners) {
+                        val rx = dx - transform.tx
+                        val ry = dy - transform.ty
+                        val sx = (transform.a * rx + transform.b * ry) / det
+                        val sy = (-transform.b * rx + transform.a * ry) / det
+                        if (sx < minSx) minSx = sx
+                        if (sx > maxSx) maxSx = sx
+                        if (sy < minSy) minSy = sy
+                        if (sy > maxSy) maxSy = sy
+                    }
+                    val pad = 16
+                    val x0 = floor(minSx).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
+                    val y0 = floor(minSy).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
+                    val x1 = ceil(maxSx).toInt().let { (it + pad).coerceAtMost(source.width) }
+                    val y1 = ceil(maxSy).toInt().let { (it + pad).coerceAtMost(source.height) }
+                    val roiW = x1 - x0
+                    val roiH = y1 - y0
+                    if (roiW >= 16 && roiH >= 16 && roiW.toLong() * roiH.toLong() <= 4_000_000L) {
+                        var curPx = IntArray(roiW * roiH)
+                        source.getPixels(curPx, 0, roiW, x0, y0, roiW, roiH)
+                        var curW = roiW
+                        var curH = roiH
+                        var factor = 1
+                        while (scale * factor < 0.5f && curW >= 32 && curH >= 32 && factor < 16) {
+                            val (nextPx, nextW, nextH) = halvePixelsBox2x2(curPx, curW, curH)
+                            curPx = nextPx
+                            curW = nextW
+                            curH = nextH
+                            factor *= 2
+                        }
+                        if (factor > 1) {
+                            val halvedBmp = Bitmap.createBitmap(curW, curH, Bitmap.Config.ARGB_8888)
+                            try {
+                                halvedBmp.setPixels(curPx, 0, curW, 0, 0, curW, curH)
+                                val adjusted = adjustTransformForBoxHalvedRoi(transform, x0, y0, factor)
+                                val matrix = Matrix().apply { setValues(adjusted.toMatrixValues()) }
+                                canvas.drawBitmap(halvedBmp, matrix, paint)
+                                warpedViaBoxPyramid = true
+                            } finally {
+                                halvedBmp.recycle()
+                            }
+                        }
+                    }
+                }
+                if (!warpedViaBoxPyramid) {
+                    val matrix = Matrix().apply { setValues(transform.toMatrixValues()) }
+                    canvas.drawBitmap(source, matrix, paint)
+                }
                 return@runCatching out
             }
         }
@@ -513,7 +581,7 @@ class FaceEmbeddingEngine(private val context: Context) {
         val useMultiScaleTta = enhancedMultiScaleTta ||
             kotlin.math.abs(candidate.eulerY) >= 20f ||
             kotlin.math.abs(candidate.eulerZ) >= 18f
-        val embeddings = ArrayList<FloatArray>(if (useMultiScaleTta) 4 else 2)
+        val weightedRawEmbeddings = ArrayList<Pair<FloatArray, Float>>(if (useMultiScaleTta) 4 else 2)
         val rawNorms = ArrayList<Float>(if (useMultiScaleTta) 4 else 2)
 
         val primaryCrop = extractCanonicalRecognitionCrop(
@@ -523,12 +591,12 @@ class FaceEmbeddingEngine(private val context: Context) {
             templateScaleFactor = 1.0f
         ) ?: return null
         try {
-            runInferenceFlippedPair(primaryCrop, embeddings, rawNorms)
+            runInferenceFlippedPairRaw(primaryCrop, scaleWeight = 1.0f, weightedRawEmbeddings, rawNorms)
         } finally {
             primaryCrop.recycle()
         }
 
-        if (useMultiScaleTta && embeddings.isNotEmpty()) {
+        if (useMultiScaleTta && weightedRawEmbeddings.isNotEmpty()) {
             val wideCrop = extractCanonicalRecognitionCrop(
                 source = source,
                 candidate = candidate,
@@ -537,19 +605,17 @@ class FaceEmbeddingEngine(private val context: Context) {
             )
             if (wideCrop != null) {
                 try {
-                    runInferenceFlippedPair(wideCrop, embeddings, rawNorms)
+                    runInferenceFlippedPairRaw(wideCrop, scaleWeight = 0.65f, weightedRawEmbeddings, rawNorms)
                 } finally {
                     wideCrop.recycle()
                 }
             }
         }
 
-        if (embeddings.isEmpty()) return null
-        val merged = if (embeddings.size == 1) {
-            FaceClusteringEngine.l2Normalize(embeddings[0])
-        } else {
-            FaceClusteringEngine.averageNormalizedEmbeddings(embeddings)
-        }
+        if (weightedRawEmbeddings.isEmpty()) return null
+        // Pre-L2 QMagFace norm-weighted TTA summation: crisp crops naturally have larger feature
+        // norm ||z|| and dominate weaker edge-clipped views at zero extra inference cost!
+        val merged = fusePreL2NormWeightedEmbeddings(weightedRawEmbeddings)
         val avgNorm = if (rawNorms.isNotEmpty()) rawNorms.average().toFloat() else 0f
         return EmbeddingWithNorm(
             embedding = merged,
@@ -561,18 +627,14 @@ class FaceEmbeddingEngine(private val context: Context) {
 
     /**
      * Computes a 512-dim ArcFace embedding directly from a user-drawn or pre-cropped upright face
-     * bitmap (with horizontal-flip TTA) so manual face taps teach real facial prototypes!
+     * bitmap (with pre-L2 norm-weighted horizontal-flip TTA) so manual face taps teach real facial prototypes!
      */
     fun computeEmbeddingFromCrop(faceCrop: Bitmap): FloatArray? {
         if (ensureSession() == null) return null
-        val embeddings = ArrayList<FloatArray>(2)
-        runInferenceFlippedPair(faceCrop, embeddings, null)
-        if (embeddings.isEmpty()) return null
-        return if (embeddings.size == 1) {
-            FaceClusteringEngine.l2Normalize(embeddings[0])
-        } else {
-            FaceClusteringEngine.averageNormalizedEmbeddings(embeddings)
-        }
+        val weightedRaw = ArrayList<Pair<FloatArray, Float>>(2)
+        runInferenceFlippedPairRaw(faceCrop, scaleWeight = 1.0f, weightedRaw, null)
+        if (weightedRaw.isEmpty()) return null
+        return fusePreL2NormWeightedEmbeddings(weightedRaw)
     }
 
     private fun vectorL2Norm(v: FloatArray): Float {
@@ -583,12 +645,13 @@ class FaceEmbeddingEngine(private val context: Context) {
 
     /**
      * Runs horizontal-flip TTA (normal + mirrored) with ONCE-only pixel extraction & stabilization,
-     * zero per-face buffer churn, and true batched `[2, 3, 112, 112]` ONNX inference when the model
-     * supports dynamic batching (automatically falling back to 2× `[1, 3, 112, 112]` otherwise).
+     * zero per-face buffer churn, pre-L2 raw output retention (for norm-weighted TTA), and true
+     * batched `[2, 3, 112, 112]` ONNX inference when the model supports dynamic batching.
      */
-    private fun runInferenceFlippedPair(
+    private fun runInferenceFlippedPairRaw(
         bitmap: Bitmap,
-        outEmbeddings: MutableList<FloatArray>,
+        scaleWeight: Float,
+        outWeightedRaw: MutableList<Pair<FloatArray, Float>>,
         outRawNorms: MutableList<Float>? = null
     ) = synchronized(inferenceLock) {
         val session = ensureSession() ?: return@synchronized
@@ -641,8 +704,8 @@ class FaceEmbeddingEngine(private val context: Context) {
                                     if (v0 != null && v0.size >= 32 && v1 != null && v1.size >= 32) {
                                         outRawNorms?.add(vectorL2Norm(v0))
                                         outRawNorms?.add(vectorL2Norm(v1))
-                                        outEmbeddings.add(FaceClusteringEngine.l2Normalize(v0))
-                                        outEmbeddings.add(FaceClusteringEngine.l2Normalize(v1))
+                                        outWeightedRaw.add(v0.copyOf() to scaleWeight)
+                                        outWeightedRaw.add(v1.copyOf() to scaleWeight)
                                         true
                                     } else false
                                 } else false
@@ -668,7 +731,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                             }
                             if (rawVec != null && rawVec.size >= 32) {
                                 outRawNorms?.add(vectorL2Norm(rawVec))
-                                outEmbeddings.add(FaceClusteringEngine.l2Normalize(rawVec))
+                                outWeightedRaw.add(rawVec.copyOf() to scaleWeight)
                             }
                         }
                     }
@@ -707,6 +770,7 @@ class FaceEmbeddingEngine(private val context: Context) {
         synchronized(inferenceLock) {
             runCatching { ortSession?.close() }
             ortSession = null
+            loadedModelName = null
             initAttempted = false
             reusablePixels = null
             reusableNchw1 = null
@@ -750,11 +814,88 @@ class FaceEmbeddingEngine(private val context: Context) {
         }
 
         /**
-         * Gentle luminance-percentile contrast & extreme-color-cast stabilization for under-exposed
-         * indoor baby photos, harsh backlit shadows, washed-out old scans, and neon/club LED lighting.
-         *
-         * Well-exposed natural-color portraits (`p95 - p5 >= 115`, `p5 <= 55`, `p95 >= 185`, and no
-         * extreme monochrome color cast) are returned untouched with zero allocation.
+         * Exact 2x2 integer box-filter halving used to eliminate Skia single-tap bilinear
+         * downscale aliasing on large portraits before canonical 112x112 ArcFace affine warping.
+         */
+        internal fun halvePixelsBox2x2(
+            pixels: IntArray,
+            width: Int,
+            height: Int
+        ): Triple<IntArray, Int, Int> {
+            val outW = (width / 2).coerceAtLeast(1)
+            val outH = (height / 2).coerceAtLeast(1)
+            val out = IntArray(outW * outH)
+            for (y in 0 until outH) {
+                val r0 = (y * 2) * width
+                val r1 = (y * 2 + 1).coerceAtMost(height - 1) * width
+                val dstRow = y * outW
+                for (x in 0 until outW) {
+                    val c0 = x * 2
+                    val c1 = (c0 + 1).coerceAtMost(width - 1)
+                    val p00 = pixels[r0 + c0]
+                    val p01 = pixels[r0 + c1]
+                    val p10 = pixels[r1 + c0]
+                    val p11 = pixels[r1 + c1]
+                    val a = (((p00 ushr 24) + (p01 ushr 24) + (p10 ushr 24) + (p11 ushr 24) + 2) ushr 2) and 0xFF
+                    val r = ((((p00 ushr 16) and 0xFF) + ((p01 ushr 16) and 0xFF) +
+                        ((p10 ushr 16) and 0xFF) + ((p11 ushr 16) and 0xFF) + 2) ushr 2) and 0xFF
+                    val g = ((((p00 ushr 8) and 0xFF) + ((p01 ushr 8) and 0xFF) +
+                        ((p10 ushr 8) and 0xFF) + ((p11 ushr 8) and 0xFF) + 2) ushr 2) and 0xFF
+                    val b = (((p00 and 0xFF) + (p01 and 0xFF) + (p10 and 0xFF) + (p11 and 0xFF) + 2) ushr 2) and 0xFF
+                    out[dstRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            return Triple(out, outW, outH)
+        }
+
+        /**
+         * Remaps a full-source similarity transform onto a 2^k box-halved ROI rooted at `(x0, y0)`.
+         * Exact pixel-center identity: `sx = x0 + factor * u`, `sy = y0 + factor * v`.
+         */
+        internal fun adjustTransformForBoxHalvedRoi(
+            transform: FaceClusteringEngine.SimilarityTransform2D,
+            x0: Int,
+            y0: Int,
+            factor: Int
+        ): FaceClusteringEngine.SimilarityTransform2D {
+            val f = factor.toFloat()
+            val x0f = x0.toFloat()
+            val y0f = y0.toFloat()
+            return FaceClusteringEngine.SimilarityTransform2D(
+                a = transform.a * f,
+                b = transform.b * f,
+                tx = transform.a * x0f - transform.b * y0f + transform.tx,
+                ty = transform.b * x0f + transform.a * y0f + transform.ty
+            )
+        }
+
+        /**
+         * Fuses raw (pre-L2) ArcFace TTA vectors with optional per-scale weights so higher-norm
+         * (sharper, better-aligned) views naturally carry more weight per QMagFace/ArcFace theory.
+         */
+        internal fun fusePreL2NormWeightedEmbeddings(
+            weightedRaw: List<Pair<FloatArray, Float>>
+        ): FloatArray {
+            if (weightedRaw.isEmpty()) return FloatArray(0)
+            val dim = weightedRaw.first().first.size
+            if (dim <= 0) return FloatArray(0)
+            val acc = FloatArray(dim)
+            for ((vec, w) in weightedRaw) {
+                if (vec.size != dim || w <= 0f) continue
+                for (i in 0 until dim) acc[i] += vec[i] * w
+            }
+            return FaceClusteringEngine.l2Normalize(acc)
+        }
+
+        /**
+         * Domain-faithful face crop stabilizer for `glintr100` / ArcFace:
+         *  - Leaves ALL normal daylight, overcast, warm indoor tungsten, golden-hour, and
+         *    melanin-rich skin portraits **100% untouched** (zero domain shift!).
+         *  - Neutralizes ONLY genuine non-skin extreme neon/club LED casts (purple/blue/green LED
+         *    or near-zero channel collapse `minC / maxC < 0.22`).
+         *  - Applies **hue-preserving luminance gain** ONLY on genuinely crushed/underexposed or
+         *    severely washed-out/foggy scans (`p95 < 92`, `span < 42`, or `p5 > 125 && span < 85`),
+         *    ignoring transparent out-of-bounds border pixels (`alpha == 0`).
          */
         internal fun stabilizeFaceCropPixelsIfNeeded(pixels: IntArray): IntArray {
             if (pixels.isEmpty()) return pixels
@@ -762,7 +903,10 @@ class FaceEmbeddingEngine(private val context: Context) {
             var sumR = 0L
             var sumG = 0L
             var sumB = 0L
+            var validCount = 0
             for (px in pixels) {
+                // Skip transparent out-of-bounds pixels created by edge-cropped Canvas warps
+                if ((px ushr 24) < 16) continue
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
@@ -771,21 +915,32 @@ class FaceEmbeddingEngine(private val context: Context) {
                 sumB += b
                 val lum = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
                 hist[lum]++
+                validCount++
             }
-            val invN = 1f / pixels.size.toFloat()
+            if (validCount < 16) return pixels
+            val invN = 1f / validCount.toFloat()
             val meanR = sumR * invN
             val meanG = sumG * invN
             val meanB = sumB * invN
-            val extremeColorCast = FaceClusteringEngine.isExtremeColorCast(meanR, meanG, meanB)
+            val maxC = max(meanR, max(meanG, meanB)).coerceAtLeast(1f)
+            val minC = minOf(meanR, minOf(meanG, meanB))
+            val ratio = minC / maxC
+            // Never trigger monochrome on natural warm skin tones (R > G > B under tungsten/sunset or
+            // melanin-rich skin)! Only trigger on non-skin neon channels (blue/green/purple LED) or
+            // extreme single-channel collapse (< 0.22).
+            val isNaturalWarmSkinOrder = meanR >= meanG * 1.02f && meanG >= meanB * 1.02f && ratio >= 0.22f
+            val extremeColorCast = maxC >= 35f && !isNaturalWarmSkinOrder && (
+                ratio < 0.22f ||
+                    ((meanB > meanR * 1.15f || meanG > meanR * 1.15f) && ratio < 0.45f)
+                )
             if (extremeColorCast) {
-                val maxC = max(meanR, max(meanG, meanB)).coerceAtLeast(1f)
-                val minC = minOf(meanR, minOf(meanG, meanB))
-                val ratio = minC / maxC
                 val severity = ((0.45f - ratio) / 0.27f).coerceIn(0.35f, 1.0f)
                 val monoBlend = (0.55f + 0.35f * severity).coerceIn(0.55f, 0.90f)
                 val mono = FaceClusteringEngine.convertToChannelBalancedMonochrome(pixels)
                 var monoSum = 0L
-                for (mPx in mono) monoSum += ((mPx shr 16) and 0xFF)
+                for (i in pixels.indices) {
+                    if ((pixels[i] ushr 24) >= 16) monoSum += ((mono[i] shr 16) and 0xFF)
+                }
                 val liftDarkNeon = (monoSum * invN) < 95f
                 val out = IntArray(pixels.size)
                 for (i in pixels.indices) {
@@ -808,8 +963,8 @@ class FaceEmbeddingEngine(private val context: Context) {
                 return out
             }
 
-            val lowTarget = (pixels.size * 0.05f).toInt()
-            val highTarget = (pixels.size * 0.95f).toInt()
+            val lowTarget = (validCount * 0.05f).toInt()
+            val highTarget = (validCount * 0.95f).toInt()
             var acc = 0
             var p5 = 0
             var p95 = 255
@@ -826,10 +981,11 @@ class FaceEmbeddingEngine(private val context: Context) {
                 }
             }
             val span = (p95 - p5).coerceAtLeast(1)
-            val needsStabilization = span < 115 || p5 > 55 || p95 < 185
+            val needsStabilization = p95 < 92 || span < 42 || (p5 > 125 && span < 85)
             if (!needsStabilization || span < 10) return pixels
 
-            // Blend 55% toward a clean [18..238] luminance stretch to preserve natural skin tones
+            // Hue-preserving luminance stretch (55% blend toward [18..238]) so severely dim or faded
+            // scans recover facial contrast without shifting natural skin hue!
             val blend = 0.55f
             val invSpan = 220f / span.toFloat()
             val out = IntArray(pixels.size)
@@ -839,9 +995,13 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
-                val nr = (r + (((r - p5) * invSpan + 18f) - r) * blend).roundToInt().coerceIn(0, 255)
-                val ng = (g + (((g - p5) * invSpan + 18f) - g) * blend).roundToInt().coerceIn(0, 255)
-                val nb = (b + (((b - p5) * invSpan + 18f) - b) * blend).roundToInt().coerceIn(0, 255)
+                val lum = (0.299f * r + 0.587f * g + 0.114f * b).coerceAtLeast(1f)
+                val stretchedLum = ((lum - p5) * invSpan + 18f).coerceIn(0f, 255f)
+                val targetLum = lum + (stretchedLum - lum) * blend
+                val gain = (targetLum / lum).coerceIn(0.35f, 3.2f)
+                val nr = (r * gain).roundToInt().coerceIn(0, 255)
+                val ng = (g * gain).roundToInt().coerceIn(0, 255)
+                val nb = (b * gain).roundToInt().coerceIn(0, 255)
                 out[i] = a or (nr shl 16) or (ng shl 8) or nb
             }
             return out

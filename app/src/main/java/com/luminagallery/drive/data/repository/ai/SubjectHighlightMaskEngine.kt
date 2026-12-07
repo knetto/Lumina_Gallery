@@ -6,6 +6,7 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.util.Log
@@ -933,6 +934,12 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
     private var selfieOutputBuf: Array<Array<Array<FloatArray>>>? = null
 
     // EdgeSAM 3x (ONNX Runtime CPU)
+    private class EncodedSamImage(
+        val embedding: FloatArray,
+        val contentW: Int,
+        val contentH: Int
+    )
+
     private var samEncoder: OrtSession? = null
     private var samDecoder: OrtSession? = null
     private var samUnavailable = false
@@ -940,7 +947,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
     private var samPixels: IntArray? = null
     private var samChannels: FloatBuffer? = null
     private var cachedSamPhotoKey: String? = null
-    private var cachedSamEmbedding: FloatArray? = null
+    private var cachedSamEmbedding: EncodedSamImage? = null
 
     private val modelsDir: File by lazy {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
@@ -1100,11 +1107,12 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 val inBuf = selfieInputBuf ?: ByteBuffer.allocateDirect(SELFIE_SIZE * SELFIE_SIZE * 3 * Float.SIZE_BYTES)
                     .order(ByteOrder.nativeOrder()).also { selfieInputBuf = it }
                 inBuf.rewind()
-                val inv255 = 1f / 255f
+                // MediaPipe Selfie Multiclass M001 metadata expects [-1.0, +1.0] (mean=127.5, std=127.5)
+                val inv1275 = 1f / 127.5f
                 for (rgb in px) {
-                    inBuf.putFloat(((rgb ushr 16) and 0xFF) * inv255)
-                    inBuf.putFloat(((rgb ushr 8) and 0xFF) * inv255)
-                    inBuf.putFloat((rgb and 0xFF) * inv255)
+                    inBuf.putFloat(((rgb ushr 16) and 0xFF) * inv1275 - 1f)
+                    inBuf.putFloat(((rgb ushr 8) and 0xFF) * inv1275 - 1f)
+                    inBuf.putFloat((rgb and 0xFF) * inv1275 - 1f)
                 }
                 inBuf.rewind()
 
@@ -1311,11 +1319,12 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             val inBuf = selfieInputBuf ?: ByteBuffer.allocateDirect(SELFIE_SIZE * SELFIE_SIZE * 3 * Float.SIZE_BYTES)
                 .order(ByteOrder.nativeOrder()).also { selfieInputBuf = it }
             inBuf.rewind()
-            val inv255 = 1f / 255f
+            // MediaPipe Selfie Multiclass M001 metadata expects [-1.0, +1.0] (mean=127.5, std=127.5)
+            val inv1275 = 1f / 127.5f
             for (rgb in px) {
-                inBuf.putFloat(((rgb ushr 16) and 0xFF) * inv255)
-                inBuf.putFloat(((rgb ushr 8) and 0xFF) * inv255)
-                inBuf.putFloat((rgb and 0xFF) * inv255)
+                inBuf.putFloat(((rgb ushr 16) and 0xFF) * inv1275 - 1f)
+                inBuf.putFloat(((rgb ushr 8) and 0xFF) * inv1275 - 1f)
+                inBuf.putFloat((rgb and 0xFF) * inv1275 - 1f)
             }
             inBuf.rewind()
 
@@ -1724,7 +1733,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 alpha = zoomedAlpha,
                 width = SAM_MASK_SIZE,
                 height = SAM_MASK_SIZE,
-                maxHoleFraction = 0.045f
+                maxHoleFraction = 0.014f
             )
 
             var fgCount = 0
@@ -1833,7 +1842,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 alpha = pass1Alpha,
                 width = SAM_MASK_SIZE,
                 height = SAM_MASK_SIZE,
-                maxHoleFraction = 0.045f
+                maxHoleFraction = 0.014f
             )
 
             // Measure tight object bounding box in Pass 1
@@ -1868,6 +1877,55 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 bottom = ((maxY + 1) * invM).coerceIn(0f, 1f)
             )
 
+            // Zero-Encode Pass 2 Decoder Refinement (~8 ms on cached `emb`) for open-vocabulary
+            // objects (`guidedBox == null`) when Stage 2 zoom isn't taken: uses EDT Pole-of-Inaccessibility
+            // core point + Pass 1 box + verified exterior background negative ring points!
+            var finalPassAlpha = pass1Alpha
+            if (guidedBox == null && !(objBox.width < 0.48f && objBox.height < 0.48f && objBox.width >= 0.04f && objBox.height >= 0.04f)) {
+                val edtPeak = findFarthestInteriorMaskPoint(pass1Alpha, SAM_MASK_SIZE, SAM_MASK_SIZE)
+                val pos2 = ArrayList<Pair<Float, Float>>(2).apply {
+                    add(nx to ny)
+                    if (edtPeak != null && hypot(edtPeak.first - nx, edtPeak.second - ny) >= 0.05f) {
+                        add(edtPeak)
+                    }
+                }
+                val negRing = sampleBackgroundRingNegatives(pass1Alpha, SAM_MASK_SIZE, SAM_MASK_SIZE, objBox)
+                if (negRing.isNotEmpty() || pos2.size >= 2) {
+                    val pass2 = decodeSamMaskLocked(
+                        dec = dec,
+                        emb = emb,
+                        boxPrompt = objBox,
+                        positivePoints = pos2,
+                        negativePoints = negRing,
+                        tapNormX = nx,
+                        tapNormY = ny,
+                        hintBox = objBox
+                    )
+                    if (pass2 != null) {
+                        SubjectMaskMath.keepCenterConnectedComponentInPlace(
+                            alpha = pass2,
+                            width = SAM_MASK_SIZE,
+                            height = SAM_MASK_SIZE,
+                            seedX = seedX,
+                            seedY = seedY,
+                            searchRadius = 12
+                        )
+                        var inter = 0
+                        var union = 0
+                        for (i in 0 until plane) {
+                            val a1 = pass1Alpha[i] >= 0.45f
+                            val a2 = pass2[i] >= 0.45f
+                            if (a1 && a2) inter++
+                            if (a1 || a2) union++
+                        }
+                        val iou12 = if (union > 0) inter.toFloat() / union.toFloat() else 0f
+                        if (iou12 >= 0.55f) {
+                            finalPassAlpha = pass2
+                        }
+                    }
+                }
+            }
+
             // Stage 2: High-Res Zoomed-Crop EdgeSAM Re-Segmentation ONLY for smaller objects
             // (< 48% on both axes) where full-photo 256×256 loses fine detail!
             if (objBox.width < 0.48f && objBox.height < 0.48f && objBox.width >= 0.04f && objBox.height >= 0.04f) {
@@ -1875,7 +1933,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                     enc = enc,
                     dec = dec,
                     source = source,
-                    pass1Alpha = pass1Alpha,
+                    pass1Alpha = finalPassAlpha,
                     objBox = objBox,
                     tapNormX = nx,
                     tapNormY = ny,
@@ -1885,7 +1943,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             }
 
             PointAlphaMaskResult(
-                alpha = pass1Alpha,
+                alpha = finalPassAlpha,
                 width = SAM_MASK_SIZE,
                 height = SAM_MASK_SIZE,
                 maskCropBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f)
@@ -2025,7 +2083,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             alpha = zoomedAlpha,
             width = SAM_MASK_SIZE,
             height = SAM_MASK_SIZE,
-            maxHoleFraction = 0.045f
+            maxHoleFraction = 0.014f
         )
 
         // Verify zoomed mask agrees substantially with Pass 1 (IoU >= 0.42) so it can never flip to background
@@ -2057,7 +2115,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
 
     private fun decodeSamMaskLocked(
         dec: OrtSession,
-        emb: FloatArray,
+        emb: EncodedSamImage,
         boxPrompt: PersonMemoryEngine.FaceBox?,
         positivePoints: List<Pair<Float, Float>>,
         negativePoints: List<Pair<Float, Float>>,
@@ -2066,31 +2124,35 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         hintBox: PersonMemoryEngine.FaceBox?
     ): FloatArray? {
         val validBox = boxPrompt?.takeIf { it.isValidBox }
-        val padNeeded = validBox == null && negativePoints.isEmpty() && positivePoints.size == 1
+        // Official SAM / EdgeSAM PromptEncoder ALWAYS appends `not_a_point_embed` (label = -1)
+        // whenever there is NO box prompt, even for multi-point / positive+negative prompts!
+        val padNeeded = validBox == null
         val numPts = (if (validBox != null) 2 else 0) + positivePoints.size + negativePoints.size + (if (padNeeded) 1 else 0)
         if (numPts <= 0) return null
 
+        val scaleW = emb.contentW.toFloat()
+        val scaleH = emb.contentH.toFloat()
         val coordsArr = FloatArray(numPts * 2)
         val labelsArr = FloatArray(numPts)
         var p = 0
         if (validBox != null) {
             val bPadX = validBox.width * 0.025f
             val bPadY = validBox.height * 0.025f
-            coordsArr[p * 2] = ((validBox.left - bPadX) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
-            coordsArr[p * 2 + 1] = ((validBox.top - bPadY) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[p * 2] = ((validBox.left - bPadX) * scaleW).coerceIn(0f, scaleW)
+            coordsArr[p * 2 + 1] = ((validBox.top - bPadY) * scaleH).coerceIn(0f, scaleH)
             labelsArr[p++] = 2f
-            coordsArr[p * 2] = ((validBox.right + bPadX) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
-            coordsArr[p * 2 + 1] = ((validBox.bottom + bPadY) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[p * 2] = ((validBox.right + bPadX) * scaleW).coerceIn(0f, scaleW)
+            coordsArr[p * 2 + 1] = ((validBox.bottom + bPadY) * scaleH).coerceIn(0f, scaleH)
             labelsArr[p++] = 3f
         }
         for ((px, py) in positivePoints) {
-            coordsArr[p * 2] = (px.coerceIn(0f, 1f) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
-            coordsArr[p * 2 + 1] = (py.coerceIn(0f, 1f) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[p * 2] = (px.coerceIn(0f, 1f) * scaleW).coerceIn(0f, scaleW)
+            coordsArr[p * 2 + 1] = (py.coerceIn(0f, 1f) * scaleH).coerceIn(0f, scaleH)
             labelsArr[p++] = 1f
         }
         for ((nxPt, nyPt) in negativePoints) {
-            coordsArr[p * 2] = (nxPt.coerceIn(0f, 1f) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
-            coordsArr[p * 2 + 1] = (nyPt.coerceIn(0f, 1f) * SAM_INPUT_SIZE).coerceIn(0f, SAM_INPUT_SIZE.toFloat())
+            coordsArr[p * 2] = (nxPt.coerceIn(0f, 1f) * scaleW).coerceIn(0f, scaleW)
+            coordsArr[p * 2 + 1] = (nyPt.coerceIn(0f, 1f) * scaleH).coerceIn(0f, scaleH)
             labelsArr[p++] = 0f
         }
         if (padNeeded) {
@@ -2099,7 +2161,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             labelsArr[p++] = -1f
         }
 
-        return OnnxTensor.createTensor(env, FloatBuffer.wrap(emb), longArrayOf(1L, 256L, 64L, 64L)).use { embTensor ->
+        return OnnxTensor.createTensor(env, FloatBuffer.wrap(emb.embedding), longArrayOf(1L, 256L, 64L, 64L)).use { embTensor ->
             OnnxTensor.createTensor(env, FloatBuffer.wrap(coordsArr), longArrayOf(1L, numPts.toLong(), 2L)).use { coordTensor ->
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(labelsArr), longArrayOf(1L, numPts.toLong())).use { labelTensor ->
                     dec.run(
@@ -2122,12 +2184,37 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                         val masksFb = masksTensor.floatBuffer
                         val plane = SAM_MASK_SIZE * SAM_MASK_SIZE
                         if (masksFb.remaining() < numMasks * plane) return null
-                        val allMasks = FloatArray(numMasks * plane)
-                        masksFb.get(allMasks)
+                        val rawAllMasks = FloatArray(numMasks * plane)
+                        masksFb.get(rawAllMasks)
+
+                        // Un-pad each 256x256 logit grid from [0..contentW/4, 0..contentH/4] back to full
+                        // normalized [0..1, 0..1] crop space so mask scoring & downstream rendering align 1:1!
+                        val allMasks = if (emb.contentW != SAM_INPUT_SIZE || emb.contentH != SAM_INPUT_SIZE) {
+                            unpadEdgeSamMasks(
+                                rawAllMasks = rawAllMasks,
+                                numMasks = numMasks,
+                                maskSize = SAM_MASK_SIZE,
+                                contentW = emb.contentW,
+                                contentH = emb.contentH,
+                                inputSize = SAM_INPUT_SIZE
+                            )
+                        } else {
+                            rawAllMasks
+                        }
+
+                        // Recompute Meta SAM's exact unpadded stability score on valid content logits
+                        // (`IoU(logit > +1, logit > -1)`) so portrait photos are NEVER corrupted by the
+                        // 44% dead padding strip included in ONNX `scores[k]`!
+                        val effectiveScores = computeUnpaddedSamStabilityScores(
+                            unpaddedMasksFlat = allMasks,
+                            rawOnnxScores = scores,
+                            numMasks = numMasks,
+                            maskSize = SAM_MASK_SIZE
+                        )
 
                         val bestIdx = if (validBox != null) {
                             SubjectMaskMath.selectBestEdgeSamMaskIndex(
-                                scores = scores,
+                                scores = effectiveScores,
                                 masksFlat = allMasks,
                                 numMasks = numMasks,
                                 maskSize = SAM_MASK_SIZE,
@@ -2135,7 +2222,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                             )
                         } else {
                             SubjectMaskMath.selectBestPointSamMaskIndex(
-                                scores = scores,
+                                scores = effectiveScores,
                                 masksFlat = allMasks,
                                 numMasks = numMasks,
                                 maskSize = SAM_MASK_SIZE,
@@ -2160,34 +2247,35 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         }
     }
 
-    /** Encodes an arbitrary crop rect into a fresh EdgeSAM embedding without clobbering the full-photo cache. */
+    /**
+     * Encodes an arbitrary crop rect into a fresh EdgeSAM embedding using official `ResizeLongestSide(1024)`
+     * + ImageNet normalization `(RGB - [123.675, 116.28, 103.53]) / [58.395, 57.12, 57.375]` + bottom/right
+     * `0.0f` padding (without clobbering the full-photo cache).
+     */
     private fun encodeCropSamEmbeddingLocked(
         enc: OrtSession,
         source: Bitmap,
         srcRect: Rect
-    ): FloatArray? {
+    ): EncodedSamImage? {
+        val srcW = srcRect.width().coerceAtLeast(1)
+        val srcH = srcRect.height().coerceAtLeast(1)
+        val (contentW, contentH) = computeEdgeSamResizeLongestSide(srcW, srcH, SAM_INPUT_SIZE)
         val workBmp = samImageBitmap ?: Bitmap.createBitmap(SAM_INPUT_SIZE, SAM_INPUT_SIZE, Bitmap.Config.ARGB_8888)
             .also { samImageBitmap = it }
+        if (source.hasAlpha()) workBmp.eraseColor(Color.BLACK)
         Canvas(workBmp).drawBitmap(
             source,
             srcRect,
-            Rect(0, 0, SAM_INPUT_SIZE, SAM_INPUT_SIZE),
+            Rect(0, 0, contentW, contentH),
             Paint(Paint.FILTER_BITMAP_FLAG)
         )
         val px = samPixels ?: IntArray(SAM_INPUT_SIZE * SAM_INPUT_SIZE).also { samPixels = it }
-        workBmp.getPixels(px, 0, SAM_INPUT_SIZE, 0, 0, SAM_INPUT_SIZE, SAM_INPUT_SIZE)
+        workBmp.getPixels(px, 0, SAM_INPUT_SIZE, 0, 0, contentW, contentH)
 
         val plane = SAM_INPUT_SIZE * SAM_INPUT_SIZE
         val buf = samChannels ?: ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().also { samChannels = it }
-        val inv255 = 1f / 255f
-        for (i in 0 until plane) {
-            val rgb = px[i]
-            buf.put(i, ((rgb ushr 16) and 0xFF) * inv255)
-            buf.put(i + plane, ((rgb ushr 8) and 0xFF) * inv255)
-            buf.put(i + 2 * plane, (rgb and 0xFF) * inv255)
-        }
-        buf.rewind()
+        fillEdgeSamNormalizedTensor(px, SAM_INPUT_SIZE, contentW, contentH, buf)
 
         return OnnxTensor.createTensor(
             env,
@@ -2201,7 +2289,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 if (fb.remaining() < expected) return null
                 val emb = FloatArray(expected)
                 fb.get(emb)
-                emb
+                EncodedSamImage(embedding = emb, contentW = contentW, contentH = contentH)
             }
         }
     }
@@ -2243,15 +2331,18 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         }
 
         val scaleRatio = max(dstW.toFloat() / rawW.coerceAtLeast(1), dstH.toFloat() / rawH.coerceAtLeast(1))
-        val preSmoothRadius = if (scaleRatio >= 2.2f) 3 else 2
-        val upAlpha = SubjectMaskMath.upsampleAndSmoothAlpha(
-            srcAlpha = rawAlpha,
-            srcW = rawW,
-            srcH = rawH,
-            dstW = dstW,
-            dstH = dstH,
-            smoothRadius = preSmoothRadius
-        )
+        // Bilinearly upsample continuous probabilities directly into `refineCutoutAlphaGuided`
+        // (avoids premature double-blur + hard S-curve cliff before RGB-Guided edge snapping!).
+        val upAlpha = FloatArray(dstW * dstH)
+        val invDstW = 1f / (dstW - 1).coerceAtLeast(1).toFloat()
+        val invDstH = 1f / (dstH - 1).coerceAtLeast(1).toFloat()
+        for (y in 0 until dstH) {
+            val v = y * invDstH
+            val row = y * dstW
+            for (x in 0 until dstW) {
+                upAlpha[row + x] = AiCreativeMath.bilinearSample(rawAlpha, rawW, rawH, x * invDstW, v)
+            }
+        }
 
         // Snap the smooth upsampled contour accurately onto real photo RGB edges via He & Sun (2015)
         // Fast Color-Guided Filter (~4 ms) with Exterior-Silhouette-Only trimap + interior hole seal!
@@ -2305,50 +2396,18 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         enc: OrtSession,
         source: Bitmap,
         photoKey: String
-    ): FloatArray? {
+    ): EncodedSamImage? {
         if (cachedSamPhotoKey == photoKey && cachedSamEmbedding != null) {
             return cachedSamEmbedding
         }
-        val workBmp = samImageBitmap ?: Bitmap.createBitmap(SAM_INPUT_SIZE, SAM_INPUT_SIZE, Bitmap.Config.ARGB_8888)
-            .also { samImageBitmap = it }
-        Canvas(workBmp).drawBitmap(
-            source,
-            null,
-            Rect(0, 0, SAM_INPUT_SIZE, SAM_INPUT_SIZE),
-            Paint(Paint.FILTER_BITMAP_FLAG)
-        )
-        val px = samPixels ?: IntArray(SAM_INPUT_SIZE * SAM_INPUT_SIZE).also { samPixels = it }
-        workBmp.getPixels(px, 0, SAM_INPUT_SIZE, 0, 0, SAM_INPUT_SIZE, SAM_INPUT_SIZE)
-
-        val plane = SAM_INPUT_SIZE * SAM_INPUT_SIZE
-        val buf = samChannels ?: ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer().also { samChannels = it }
-        val inv255 = 1f / 255f
-        for (i in 0 until plane) {
-            val rgb = px[i]
-            buf.put(i, ((rgb ushr 16) and 0xFF) * inv255)
-            buf.put(i + plane, ((rgb ushr 8) and 0xFF) * inv255)
-            buf.put(i + 2 * plane, (rgb and 0xFF) * inv255)
-        }
-        buf.rewind()
-
-        return OnnxTensor.createTensor(
-            env,
-            buf,
-            longArrayOf(1L, 3L, SAM_INPUT_SIZE.toLong(), SAM_INPUT_SIZE.toLong())
-        ).use { tensor ->
-            enc.run(mapOf("image" to tensor)).use { result ->
-                val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return null
-                val fb = outTensor.floatBuffer
-                val expected = 256 * 64 * 64
-                if (fb.remaining() < expected) return null
-                val emb = FloatArray(expected)
-                fb.get(emb)
-                cachedSamPhotoKey = photoKey
-                cachedSamEmbedding = emb
-                emb
-            }
-        }
+        val encoded = encodeCropSamEmbeddingLocked(
+            enc = enc,
+            source = source,
+            srcRect = Rect(0, 0, source.width, source.height)
+        ) ?: return null
+        cachedSamPhotoKey = photoKey
+        cachedSamEmbedding = encoded
+        return encoded
     }
 
     private fun closeEdgeSamLocked() {
@@ -2389,5 +2448,244 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
         private const val SELFIE_SIZE = 256
         private const val SAM_INPUT_SIZE = 1024
         private const val SAM_MASK_SIZE = 256
+        private const val SAM_MEAN_R = 123.675f
+        private const val SAM_MEAN_G = 116.28f
+        private const val SAM_MEAN_B = 103.53f
+        private const val SAM_INV_STD_R = 1f / 58.395f
+        private const val SAM_INV_STD_G = 1f / 57.12f
+        private const val SAM_INV_STD_B = 1f / 57.375f
+
+        /** Official EdgeSAM `ResizeLongestSide`: scales longest side to [targetLong] preserving aspect ratio. */
+        internal fun computeEdgeSamResizeLongestSide(
+            srcW: Int,
+            srcH: Int,
+            targetLong: Int = SAM_INPUT_SIZE
+        ): Pair<Int, Int> {
+            val w = srcW.coerceAtLeast(1)
+            val h = srcH.coerceAtLeast(1)
+            val scale = targetLong.toFloat() / max(w, h).toFloat()
+            val nw = (w * scale + 0.5f).toInt().coerceIn(4, targetLong)
+            val nh = (h * scale + 0.5f).toInt().coerceIn(4, targetLong)
+            return nw to nh
+        }
+
+        /**
+         * Fills NCHW `[1, 3, inputSize, inputSize]` EdgeSAM tensor using exact ImageNet normalization
+         * `(RGB_255 - mean) / std` over `[0..contentW, 0..contentH)` and `0.0f` padding elsewhere.
+         */
+        internal fun fillEdgeSamNormalizedTensor(
+            pixels: IntArray,
+            inputSize: Int,
+            contentW: Int,
+            contentH: Int,
+            dst: FloatBuffer
+        ) {
+            val plane = inputSize * inputSize
+            for (y in 0 until inputSize) {
+                val rowOff = y * inputSize
+                if (y >= contentH) {
+                    for (x in 0 until inputSize) {
+                        val idx = rowOff + x
+                        dst.put(idx, 0f)
+                        dst.put(idx + plane, 0f)
+                        dst.put(idx + 2 * plane, 0f)
+                    }
+                } else {
+                    for (x in 0 until contentW) {
+                        val idx = rowOff + x
+                        val rgb = pixels[idx]
+                        dst.put(idx, (((rgb ushr 16) and 0xFF) - SAM_MEAN_R) * SAM_INV_STD_R)
+                        dst.put(idx + plane, (((rgb ushr 8) and 0xFF) - SAM_MEAN_G) * SAM_INV_STD_G)
+                        dst.put(idx + 2 * plane, ((rgb and 0xFF) - SAM_MEAN_B) * SAM_INV_STD_B)
+                    }
+                    for (x in contentW until inputSize) {
+                        val idx = rowOff + x
+                        dst.put(idx, 0f)
+                        dst.put(idx + plane, 0f)
+                        dst.put(idx + 2 * plane, 0f)
+                    }
+                }
+            }
+            dst.rewind()
+        }
+
+        /**
+         * Un-pads EdgeSAM `maskSize × maskSize` decoder logit planes from their valid sub-rectangle
+         * `[0..contentW/4, 0..contentH/4)` back to full normalized `maskSize × maskSize` crop coordinates.
+         */
+        /**
+         * Computes Meta SAM's exact unpadded stability score `sum(logit > +1) / max(1, sum(logit > -1))`
+         * directly on unpadded valid-content logits, blended 80/20 with raw ONNX `scores`.
+         */
+        internal fun computeUnpaddedSamStabilityScores(
+            unpaddedMasksFlat: FloatArray,
+            rawOnnxScores: FloatArray,
+            numMasks: Int,
+            maskSize: Int
+        ): FloatArray {
+            val plane = maskSize * maskSize
+            val out = FloatArray(numMasks)
+            for (k in 0 until numMasks) {
+                val off = k * plane
+                if (off + plane > unpaddedMasksFlat.size) {
+                    out[k] = rawOnnxScores.getOrElse(k) { 0f }
+                    continue
+                }
+                var high = 0
+                var low = 0
+                for (i in 0 until plane) {
+                    val l = unpaddedMasksFlat[off + i]
+                    if (l > -1.0f) {
+                        low++
+                        if (l > 1.0f) high++
+                    }
+                }
+                val stability = if (low >= 8) high.toFloat() / low.toFloat() else 0f
+                val raw = rawOnnxScores.getOrElse(k) { stability }.coerceIn(0f, 1f)
+                out[k] = (0.80f * stability + 0.20f * raw).coerceIn(0f, 1f)
+            }
+            return out
+        }
+
+        /**
+         * Finds the global maximum Euclidean-distance interior peak (pole of inaccessibility) of a
+         * foreground mask via 2D squared EDT, guaranteeing auto-sampled SAM positive points land
+         * deep inside curved/crescent/L-shaped objects (curled cats, bikes, leaning people).
+         */
+        internal fun findFarthestInteriorMaskPoint(
+            alpha: FloatArray,
+            width: Int,
+            height: Int,
+            threshold: Float = 0.65f
+        ): Pair<Float, Float>? {
+            val total = width * height
+            if (width < 4 || height < 4 || alpha.size < total) return null
+            val inf = 1e12f
+            val distSq = FloatArray(total) { i -> if (alpha[i] >= threshold) inf else 0f }
+            // Pass 1: 1D EDT along rows
+            val rowIn = FloatArray(width)
+            val rowOut = FloatArray(width)
+            val v = IntArray(max(width, height))
+            val z = FloatArray(max(width, height) + 1)
+            for (y in 0 until height) {
+                val off = y * width
+                for (x in 0 until width) rowIn[x] = distSq[off + x]
+                edt1dLocal(rowIn, width, rowOut, v, z)
+                for (x in 0 until width) distSq[off + x] = rowOut[x]
+            }
+            // Pass 2: 1D EDT along columns + find peak
+            val colIn = FloatArray(height)
+            val colOut = FloatArray(height)
+            var bestD = 0f
+            var bestX = -1
+            var bestY = -1
+            for (x in 0 until width) {
+                for (y in 0 until height) colIn[y] = distSq[y * width + x]
+                edt1dLocal(colIn, height, colOut, v, z)
+                for (y in 0 until height) {
+                    val d = colOut[y]
+                    if (d < inf * 0.5f && d > bestD) {
+                        bestD = d
+                        bestX = x
+                        bestY = y
+                    }
+                }
+            }
+            if (bestX < 0 || bestY < 0 || bestD < 2f) return null
+            return ((bestX + 0.5f) / width.toFloat()) to ((bestY + 0.5f) / height.toFloat())
+        }
+
+        private fun edt1dLocal(f: FloatArray, n: Int, d: FloatArray, v: IntArray, z: FloatArray) {
+            var k = 0
+            v[0] = 0
+            z[0] = Float.NEGATIVE_INFINITY
+            z[1] = Float.POSITIVE_INFINITY
+            for (q in 1 until n) {
+                var s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2f * (q - v[k]))
+                while (k > 0 && s <= z[k]) {
+                    k--
+                    s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2f * (q - v[k]))
+                }
+                k++
+                v[k] = q
+                z[k] = s
+                z[k + 1] = Float.POSITIVE_INFINITY
+            }
+            k = 0
+            for (q in 0 until n) {
+                while (z[k + 1] < q) k++
+                val dq = q - v[k]
+                d[q] = dq * dq + f[v[k]]
+            }
+        }
+
+        private fun sampleBackgroundRingNegatives(
+            alpha: FloatArray,
+            width: Int,
+            height: Int,
+            objBox: PersonMemoryEngine.FaceBox
+        ): List<Pair<Float, Float>> {
+            val padX = (objBox.width * 0.08f).coerceIn(0.03f, 0.09f)
+            val padY = (objBox.height * 0.08f).coerceIn(0.03f, 0.09f)
+            val candidates = listOf(
+                (objBox.left - padX) to objBox.centerY,
+                (objBox.right + padX) to objBox.centerY,
+                objBox.centerX to (objBox.top - padY),
+                objBox.centerX to (objBox.bottom + padY)
+            )
+            val out = ArrayList<Pair<Float, Float>>(4)
+            for ((nx, ny) in candidates) {
+                if (nx !in 0.02f..0.98f || ny !in 0.02f..0.98f) continue
+                val mx = (nx * (width - 1)).roundToInt().coerceIn(0, width - 1)
+                val my = (ny * (height - 1)).roundToInt().coerceIn(0, height - 1)
+                if (alpha[my * width + mx] < 0.04f) {
+                    out.add(nx to ny)
+                }
+            }
+            return out
+        }
+
+        internal fun unpadEdgeSamMasks(
+            rawAllMasks: FloatArray,
+            numMasks: Int,
+            maskSize: Int,
+            contentW: Int,
+            contentH: Int,
+            inputSize: Int = SAM_INPUT_SIZE
+        ): FloatArray {
+            val plane = maskSize * maskSize
+            val out = FloatArray(numMasks * plane)
+            val validW = (contentW.toFloat() / inputSize.toFloat() * maskSize).coerceIn(1f, maskSize.toFloat())
+            val validH = (contentH.toFloat() / inputSize.toFloat() * maskSize).coerceIn(1f, maskSize.toFloat())
+            val maxSrcX = (validW - 1f).coerceAtLeast(0f)
+            val maxSrcY = (validH - 1f).coerceAtLeast(0f)
+            val invDst = 1f / (maskSize - 1).coerceAtLeast(1).toFloat()
+            for (m in 0 until numMasks) {
+                val base = m * plane
+                for (y in 0 until maskSize) {
+                    val sy = ((y * invDst) * maxSrcY).coerceIn(0f, (maskSize - 1).toFloat())
+                    val y0 = sy.toInt().coerceIn(0, maskSize - 1)
+                    val y1 = (y0 + 1).coerceAtMost(maskSize - 1)
+                    val fy = sy - y0
+                    val row0 = base + y0 * maskSize
+                    val row1 = base + y1 * maskSize
+                    val dstRow = base + y * maskSize
+                    for (x in 0 until maskSize) {
+                        val sx = ((x * invDst) * maxSrcX).coerceIn(0f, (maskSize - 1).toFloat())
+                        val x0 = sx.toInt().coerceIn(0, maskSize - 1)
+                        val x1 = (x0 + 1).coerceAtMost(maskSize - 1)
+                        val fx = sx - x0
+                        val v00 = rawAllMasks[row0 + x0]
+                        val v10 = rawAllMasks[row0 + x1]
+                        val v01 = rawAllMasks[row1 + x0]
+                        val v11 = rawAllMasks[row1 + x1]
+                        val top = v00 + (v10 - v00) * fx
+                        val bot = v01 + (v11 - v01) * fx
+                        out[dstRow + x] = top + (bot - top) * fy
+                    }
+                }
+            }
+            return out
+        }
     }
 }

@@ -15,9 +15,11 @@ import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonMemoryEntity
+import com.luminagallery.drive.data.repository.ai.AiCreativeMath
 import com.luminagallery.drive.data.repository.ai.AnimalTaxonomy
 import com.luminagallery.drive.data.repository.ai.BlazeFaceFullRangeDecoder
 import com.luminagallery.drive.data.repository.ai.ChildPhotoBurst
+import com.luminagallery.drive.data.repository.ai.DepthSubjectEngine
 import com.luminagallery.drive.data.repository.ai.DepthSubjectScorer
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
@@ -30,6 +32,8 @@ import com.luminagallery.drive.data.repository.ai.ScrfdFaceDecoder
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SubjectHighlightMaskEngine
+import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
 import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.data.repository.ai.ClipBpeTokenizer
 import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
@@ -8692,5 +8696,1037 @@ class SmartRecognitionTest {
         val maxPanY = 1920f * (zoom.scale - 1f) * 0.5f
         assertTrue("panX must remain clamped within viewport bounds", kotlin.math.abs(zoom.panX) <= maxPanX + 0.01f)
         assertTrue("panY must remain clamped within viewport bounds", kotlin.math.abs(zoom.panY) <= maxPanY + 0.01f)
+    }
+
+    @Test
+    fun petJury_correctsCatMislabeledAsDogWithoutAffectingRealDogsOrRejects() {
+        fun petScores(vararg entries: Pair<SubjectVerificationJury.PetConcept, Float>): FloatArray {
+            val arr = FloatArray(SubjectVerificationJury.PetConcept.entries.size) { 0.05f }
+            for ((concept, score) in entries) arr[concept.ordinal] = score
+            return arr
+        }
+
+        // Loafed / overhead tabby cat misclassified as DOG by YOLO/ImageNet -> SigLIP 2 strongly sees CAT!
+        val catScores = petScores(
+            SubjectVerificationJury.PetConcept.CAT to 0.34f,
+            SubjectVerificationJury.PetConcept.DOG to 0.24f
+        )
+        val catVerdict = SubjectVerificationJury.judgePet(
+            tightScores = catScores,
+            wideScores = catScores,
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 25f
+        )
+        assertFalse("Real domestic cat must not be rejected", catVerdict.reject)
+        assertEquals(SubjectVerificationJury.PetConcept.CAT, catVerdict.resolvedDomesticConcept)
+        assertEquals(
+            PetRecognitionEngine.PetSpecies.CAT,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.DOG, catVerdict)
+        )
+
+        // Genuine dog stays DOG cleanly
+        val dogScores = petScores(
+            SubjectVerificationJury.PetConcept.DOG to 0.33f,
+            SubjectVerificationJury.PetConcept.CAT to 0.21f
+        )
+        val dogVerdict = SubjectVerificationJury.judgePet(
+            tightScores = dogScores,
+            wideScores = dogScores,
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 25f
+        )
+        assertFalse(dogVerdict.reject)
+        assertEquals(
+            PetRecognitionEngine.PetSpecies.DOG,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.DOG, dogVerdict)
+        )
+
+        // Borderline / ambiguous Cat vs Dog does not flip blindly
+        val closeScores = petScores(
+            SubjectVerificationJury.PetConcept.CAT to 0.28f,
+            SubjectVerificationJury.PetConcept.DOG to 0.26f
+        )
+        val closeVerdict = SubjectVerificationJury.judgePet(
+            tightScores = closeScores,
+            wideScores = closeScores,
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 25f
+        )
+        assertEquals(
+            PetRecognitionEngine.PetSpecies.DOG,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.DOG, closeVerdict)
+        )
+
+        // Non-pet wildlife (monkey/cow) remains rejected and never flips
+        val wildScores = petScores(
+            SubjectVerificationJury.PetConcept.FARM_ANIMAL to 0.36f,
+            SubjectVerificationJury.PetConcept.CAT to 0.14f
+        )
+        val wildVerdict = SubjectVerificationJury.judgePet(
+            tightScores = wildScores,
+            wideScores = wildScores,
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 25f
+        )
+        assertTrue(wildVerdict.reject)
+        assertEquals(
+            PetRecognitionEngine.PetSpecies.DOG,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.DOG, wildVerdict)
+        )
+    }
+
+    @Test
+    fun petCoatAndMarkingVeto_separatesTuxedoFromTabbyAndSurfacesMergedOutliers() {
+        // Build realistic 992-dim DINOv2-Base cat embeddings sharing a high visual similarity (same kitchen table)
+        // but distinctly different CIELAB coat palettes & facial markings (black tuxedo vs brown tabby-white).
+        fun makeCatEmbedding(
+            visualSeedOffset: Float,
+            coatDirA: Float,
+            coatDirB: Float,
+            spatialDirA: Float,
+            spatialDirB: Float
+        ): FloatArray {
+            val probs = FloatArray(1000).apply { this[281] = 0.85f }
+            val coat = FloatArray(PetRecognitionEngine.PET_COAT_SLOTS) { idx ->
+                if (idx % 2 == 0) coatDirA else coatDirB
+            }
+            val spatial = FloatArray(PetRecognitionEngine.PET_SPATIAL_SLOTS) { idx ->
+                if (idx < 32) spatialDirA else spatialDirB
+            }
+            val visual = FloatArray(PetRecognitionEngine.PET_DINOV2_BASE_VISUAL_SLOTS) { idx ->
+                when (idx) {
+                    0 -> 1.0f
+                    1 -> visualSeedOffset
+                    else -> 0f
+                }
+            }
+            return PetRecognitionEngine.buildDeepPetEmbedding(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                probs = probs,
+                coatDescriptor = coat,
+                spatialDescriptor = spatial,
+                visualEmbedding = visual
+            )
+        }
+
+        val tuxedoA = makeCatEmbedding(visualSeedOffset = 0.05f, coatDirA = 0.90f, coatDirB = 0.10f, spatialDirA = 0.88f, spatialDirB = 0.12f)
+        val tuxedoB = makeCatEmbedding(visualSeedOffset = 0.12f, coatDirA = 0.84f, coatDirB = 0.16f, spatialDirA = 0.82f, spatialDirB = 0.18f)
+        // Tabby cat shares very similar DINOv2 background/pose vector (visualSeedOffset = 0.18f -> visual cosine ~0.99!)
+        // yet has opposing coat color & spatial marking pattern!
+        val tabbyOnSameTable = makeCatEmbedding(visualSeedOffset = 0.18f, coatDirA = 0.10f, coatDirB = 0.90f, spatialDirA = 0.12f, spatialDirB = 0.88f)
+
+        assertTrue(
+            "Same tuxedo cat in slightly shifted lighting must pass coat & marking compatibility",
+            PetRecognitionEngine.passesCoatAndMarkingCompatibility(PetRecognitionEngine.PetSpecies.CAT, tuxedoA, tuxedoB)
+        )
+        assertFalse(
+            "Brown-tabby cat on same table must be vetoed against black tuxedo cat",
+            PetRecognitionEngine.passesCoatAndMarkingCompatibility(PetRecognitionEngine.PetSpecies.CAT, tuxedoA, tabbyOnSameTable)
+        )
+
+        val tuxedoCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "cat_tuxedo",
+            centroid = tuxedoA,
+            sampleCount = 12,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            photoIds = setOf("p1", "p2", "p3"),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(tuxedoA, sampleCount = 12))
+        )
+        // Matching tuxedoB succeeds; matching tabbyOnSameTable is strictly blocked despite high visual sim!
+        assertEquals(
+            "cat_tuxedo",
+            PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = tuxedoB,
+                candidates = listOf(tuxedoCluster)
+            )?.personId
+        )
+        assertNull(
+            "Tabby cat must NEVER auto-assign into Tuxedo Cat cluster",
+            PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = tabbyOnSameTable,
+                candidates = listOf(tuxedoCluster)
+            )
+        )
+
+        // Outlier auditor surfaces a 3-photo brown-tabby sub-cluster merged inside a 15-photo tuxedo cat cluster!
+        val clusterFaces = (1..15).map { idx ->
+            FaceClusteringEngine.ClusterMemberFace(
+                faceId = "tux_$idx",
+                itemId = "item_tux_$idx",
+                embedding = if (idx % 2 == 0) tuxedoA else tuxedoB,
+                qualityScore = 0.85f
+            )
+        } + (1..3).map { idx ->
+            FaceClusteringEngine.ClusterMemberFace(
+                faceId = "tabby_$idx",
+                itemId = "item_tabby_$idx",
+                embedding = tabbyOnSameTable,
+                qualityScore = 0.82f
+            )
+        }
+        val uncertain = FaceClusteringEngine.findUncertainFacesInCluster(
+            faces = clusterFaces,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            maxResults = 10
+        )
+        val uncertainIds = uncertain.map { it.faceId }.toSet()
+        assertTrue("Merged tabby outlier 1 must surface in Check uncertain photos ($uncertainIds)", "tabby_1" in uncertainIds)
+        assertTrue("Merged tabby outlier 2 must surface in Check uncertain photos ($uncertainIds)", "tabby_2" in uncertainIds)
+        assertTrue("Merged tabby outlier 3 must surface in Check uncertain photos ($uncertainIds)", "tabby_3" in uncertainIds)
+        assertFalse("Genuine tuxedo core photos must NOT be flagged ($uncertainIds)", "tux_1" in uncertainIds)
+    }
+
+    @Test
+    fun petSelfHealOutliersAndInteractiveGates_ejectMergedTabbyAndBlockCoatConflictingSuggestions() {
+        fun makeCatEmbedding(
+            visualSeedOffset: Float,
+            coatDirA: Float,
+            coatDirB: Float,
+            spatialDirA: Float,
+            spatialDirB: Float
+        ): FloatArray {
+            val probs = FloatArray(1000).apply { this[281] = 0.85f }
+            val coat = FloatArray(PetRecognitionEngine.PET_COAT_SLOTS) { idx ->
+                if (idx % 2 == 0) coatDirA else coatDirB
+            }
+            val spatial = FloatArray(PetRecognitionEngine.PET_SPATIAL_SLOTS) { idx ->
+                if (idx < 32) spatialDirA else spatialDirB
+            }
+            val visual = FloatArray(PetRecognitionEngine.PET_DINOV2_BASE_VISUAL_SLOTS) { idx ->
+                when (idx) {
+                    0 -> 1.0f
+                    1 -> visualSeedOffset
+                    else -> 0f
+                }
+            }
+            return PetRecognitionEngine.buildDeepPetEmbedding(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                probs = probs,
+                coatDescriptor = coat,
+                spatialDescriptor = spatial,
+                visualEmbedding = visual
+            )
+        }
+
+        val tuxedoA = makeCatEmbedding(0.04f, 0.90f, 0.10f, 0.88f, 0.12f)
+        val tuxedoB = makeCatEmbedding(0.11f, 0.84f, 0.16f, 0.82f, 0.18f)
+        val tuxedoC = makeCatEmbedding(0.16f, 0.80f, 0.20f, 0.78f, 0.22f)
+        val tabbyOnTable = makeCatEmbedding(0.14f, 0.10f, 0.90f, 0.12f, 0.88f)
+
+        // 1. Self-heal outlier detector ejects all 3 merged tabby photos from a 15-photo tuxedo cluster
+        val mixedFaces = (1..15).map { idx ->
+            "tux_$idx" to when (idx % 3) {
+                0 -> tuxedoA
+                1 -> tuxedoB
+                else -> tuxedoC
+            }
+        } + (1..3).map { idx -> "tabby_$idx" to tabbyOnTable }
+
+        val ejected = PetRecognitionEngine.findOutlierPetFaceIds(mixedFaces, PetRecognitionEngine.PetSpecies.CAT).toSet()
+        assertEquals(setOf("tabby_1", "tabby_2", "tabby_3"), ejected)
+
+        // 2. Cohesive single-cat cluster with natural lighting variation suffers ZERO false ejections
+        val pureTuxedo = (1..15).map { idx ->
+            "tux_$idx" to when (idx % 3) {
+                0 -> tuxedoA
+                1 -> tuxedoB
+                else -> tuxedoC
+            }
+        }
+        assertTrue(
+            "Pure tuxedo cluster must never be split by self-heal",
+            PetRecognitionEngine.findOutlierPetFaceIds(pureTuxedo, PetRecognitionEngine.PetSpecies.CAT).isEmpty()
+        )
+
+        // 3. Interactive merge suggestions, Find More, and Combine rankings must NEVER recommend a coat-conflicting cat
+        val tuxedoCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "cat_tuxedo",
+            centroid = tuxedoA,
+            sampleCount = 15,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            photoIds = setOf("p1", "p2", "p3"),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(tuxedoA, sampleCount = 15))
+        )
+        val tabbyCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "cat_tabby",
+            centroid = tabbyOnTable,
+            sampleCount = 4,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            photoIds = setOf("p9", "p10"),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(tabbyOnTable, sampleCount = 4))
+        )
+        assertTrue(
+            "People screen must NOT ask 'Are these the same Cat?' for tuxedo vs tabby",
+            FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(tuxedoCluster, tabbyCluster)).isEmpty()
+        )
+        val findMoreMatches = FaceClusteringEngine.findBorderlineMatchesForPerson(
+            target = tuxedoCluster,
+            allClusters = listOf(tuxedoCluster, tabbyCluster),
+            candidateFaces = listOf(
+                FaceClusteringEngine.RetroactiveFaceCandidate(
+                    faceId = "tabby_face",
+                    itemId = "p9",
+                    sourcePersonId = "cat_tabby",
+                    embedding = tabbyOnTable,
+                    qualityScore = 0.85f
+                )
+            )
+        )
+        assertTrue("Find More on Tuxedo Cat must NOT suggest coat-conflicting Tabby photos", findMoreMatches.isEmpty())
+
+        val combineRanked = FaceClusteringEngine.rankCombineCandidates(
+            target = tuxedoCluster,
+            otherClusters = listOf(tabbyCluster)
+        )
+        assertEquals(1, combineRanked.size)
+        assertEquals(
+            "Combine sheet must demote coat-conflicting Tabby to OTHER (never STRONG/LIKELY)",
+            FaceClusteringEngine.CombineMatchTier.OTHER,
+            combineRanked.first().tier
+        )
+    }
+
+    @Test
+    fun zeroMismatchedBreedSlice_clearsDogNoiseAndImprovesTrueCatAlignment() {
+        val dogProbs = FloatArray(1000).apply { this[207] = 0.85f } // Golden Retriever slot
+        val catProbs = FloatArray(1000).apply { this[281] = 0.85f } // Tabby Cat slot
+        val sharedCoat = FloatArray(PetRecognitionEngine.PET_COAT_SLOTS) { idx -> if (idx % 3 == 0) 0.9f else 0.1f }
+        val sharedSpatial = FloatArray(PetRecognitionEngine.PET_SPATIAL_SLOTS) { idx -> if (idx < 24) 0.8f else 0.2f }
+        val sharedVisual = FloatArray(PetRecognitionEngine.PET_DINOV2_BASE_VISUAL_SLOTS) { idx -> if (idx == 0) 1f else 0.05f }
+
+        val mislabeledAsDog = PetRecognitionEngine.buildDeepPetEmbedding(
+            species = PetRecognitionEngine.PetSpecies.DOG,
+            probs = dogProbs,
+            coatDescriptor = sharedCoat,
+            spatialDescriptor = sharedSpatial,
+            visualEmbedding = sharedVisual
+        )
+        val trueCat = PetRecognitionEngine.buildDeepPetEmbedding(
+            species = PetRecognitionEngine.PetSpecies.CAT,
+            probs = catProbs,
+            coatDescriptor = sharedCoat,
+            spatialDescriptor = sharedSpatial,
+            visualEmbedding = sharedVisual
+        )
+
+        val simBefore = FaceClusteringEngine.cosineSimilarity(mislabeledAsDog, trueCat)
+        val repaired = PetRecognitionEngine.zeroMismatchedBreedSlice(mislabeledAsDog)
+        val simAfter = FaceClusteringEngine.cosineSimilarity(repaired, trueCat)
+
+        // All 118 breed slots are cleanly zeroed and vector stays unit-normalized
+        for (i in 0 until PetRecognitionEngine.PET_BREED_SLOTS) {
+            assertEquals(0f, repaired[i], 1e-6f)
+        }
+        val normSq = repaired.fold(0f) { acc, v -> acc + v * v }
+        assertEquals(1f, normSq, 1e-4f)
+        assertTrue(
+            "Clearing stale cross-species dog breed slice must improve similarity to true CAT cluster ($simBefore -> $simAfter)",
+            simAfter > simBefore
+        )
+        val comps = PetRecognitionEngine.computePetAppearanceComponents(repaired, trueCat)
+        assertEquals(1f, comps.coatSim ?: 0f, 1e-4f)
+        assertEquals(1f, comps.spatialSim ?: 0f, 1e-4f)
+        assertEquals(1f, comps.visualSim ?: 0f, 1e-4f)
+    }
+
+    @Test
+    fun petFallbackCornerVignette_neutralizesOuterCornersWhilePreservingCenterSubject() {
+        val size = 64
+        val brightRed = (0xFF shl 24) or (255 shl 16) or (0 shl 8) or 0
+        val pixels = IntArray(size * size) { brightRed }
+        PetVisualEmbeddingEngine.applyFallbackCornerVignetteInPlace(pixels, size, size)
+
+        // Center pet face/body pixels remain 100% untouched
+        assertEquals(brightRed, pixels[(size / 2) * size + (size / 2)])
+        assertEquals(brightRed, pixels[(size / 2) * size + (size * 3 / 4)])
+
+        // Far corner background fades strongly toward neutral mid-gray #808080 (128, 128, 128)
+        val cornerPx = pixels[0]
+        val cornerR = (cornerPx shr 16) and 0xFF
+        val cornerG = (cornerPx shr 8) and 0xFF
+        val cornerB = cornerPx and 0xFF
+        assertTrue("Corner red ($cornerR) should fade sharply toward 128", cornerR in 135..170)
+        assertTrue("Corner green ($cornerG) should lift sharply toward 128", cornerG in 90..120)
+        assertTrue("Corner blue ($cornerB) should lift sharply toward 128", cornerB in 90..120)
+    }
+
+    @Test
+    fun edgeSamAndDepthAspectMath_normalizesImageNetPadsAndUnpadsAccurately() {
+        // 1. EdgeSAM ResizeLongestSide(1024) preserves 16:9 aspect ratio cleanly
+        val (cw, ch) = SubjectHighlightMaskEngine.computeEdgeSamResizeLongestSide(1600, 900, 1024)
+        assertEquals(1024, cw)
+        assertEquals(576, ch)
+
+        // 2. ImageNet normalization maps pure black (0,0,0) to ~(-2.12, -2.04, -1.80) and padded area to 0.0f
+        val smallSz = 16
+        val contentW = 16
+        val contentH = 9
+        val blackPx = IntArray(smallSz * smallSz) { 0xFF000000.toInt() }
+        val buf = java.nio.ByteBuffer.allocateDirect(smallSz * smallSz * 3 * Float.SIZE_BYTES)
+            .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+        SubjectHighlightMaskEngine.fillEdgeSamNormalizedTensor(blackPx, smallSz, contentW, contentH, buf)
+        assertTrue("Active black pixel R must be ~ -2.12σ, got ${buf.get(0)}", buf.get(0) < -2.0f)
+        val paddedIdx = 12 * smallSz + 4
+        assertEquals("Padded area below contentH must be exact 0.0f", 0f, buf.get(paddedIdx), 1e-6f)
+        assertEquals("Padded area G plane must be exact 0.0f", 0f, buf.get(paddedIdx + smallSz * smallSz), 1e-6f)
+
+        // 3. Un-padding maps valid bottom-right logit (y = 8/16 * 16 - 1 = 7) cleanly to output bottom-right (15, 15)
+        val maskSz = 16
+        val rawMasks = FloatArray(maskSz * maskSz) { -4f }
+        rawMasks[7 * maskSz + 15] = 6.0f
+        val unpadded = SubjectHighlightMaskEngine.unpadEdgeSamMasks(rawMasks, 1, maskSz, contentW = 1024, contentH = 512, inputSize = 1024)
+        assertTrue("Bottom-right content corner must map to output bottom-right: ${unpadded[15 * maskSz + 15]}", unpadded[15 * maskSz + 15] > 4.0f)
+
+        // 4. Depth Anything V2 aspect-preserving grid stays multiple of 14 and matches 3:4 orientation
+        val (dw, dh) = DepthSubjectEngine.computeAspectPreservingGridSize(3000, 4000)
+        assertEquals(0, dw % 14)
+        assertEquals(0, dh % 14)
+        assertTrue("Portrait 3:4 photo must produce taller depth grid (got ${dw}x${dh})", dh > dw)
+    }
+
+    @Test
+    fun sigLip2JuryHeldPetAndOodNoiseGuard_protectsHeldPetsAndRejectsUniformNoise() {
+        fun petScores(vararg overrides: Pair<SubjectVerificationJury.PetConcept, Float>): FloatArray {
+            val arr = FloatArray(SubjectVerificationJury.PetConcept.entries.size) { 0.04f }
+            for ((c, s) in overrides) arr[c.ordinal] = s
+            return arr
+        }
+
+        // 1. Small kitten held on owner's shoulder: tight sees CAT, 7.3x wide sees owner PERSON -> MUST ACCEPT!
+        val heldKitten = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.CAT to 0.145f,
+                SubjectVerificationJury.PetConcept.PERSON to 0.060f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.155f,
+                SubjectVerificationJury.PetConcept.CAT to 0.055f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.CAT,
+            temperature = 110f
+        )
+        assertFalse("Held kitten on owner's shoulder must NOT be falsely rejected as PERSON: $heldKitten", heldKitten.reject)
+
+        // 2. Uniform 10-way OOD noise (all cosines ~0.02f) must be rejected instead of passing at 40% domestic!
+        val uniformNoise = FloatArray(SubjectVerificationJury.PetConcept.entries.size) { 0.02f }
+        val noiseVerdict = SubjectVerificationJury.judgePet(
+            tightScores = uniformNoise,
+            wideScores = uniformNoise,
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 110f
+        )
+        assertTrue("10-way uniform low-cosine OOD noise must be rejected: $noiseVerdict", noiseVerdict.reject)
+        assertEquals("ood-noise", noiseVerdict.reason)
+    }
+
+    @Test
+    fun dinov2MaskedPatchPoolingAndPoseInvariantSpatialCoat_preserveFurIdentityAcrossPoses() {
+        // 1. Masked patch pooling focuses on foreground patch tokens (mask=1) and ignores background patches (mask=0)
+        val dim = 8
+        val numTokens = 1 + 4
+        val tokens = FloatArray(numTokens * dim)
+        // CLS = neutral mixed [1, 1, 0, ...], foreground patches (0,1) = [1, 0, 0, ...], bg patches (2,3) = [0, 1, 0, ...]
+        tokens[0] = 1f; tokens[1] = 1f
+        tokens[1 * dim + 0] = 5f
+        tokens[2 * dim + 0] = 5f
+        tokens[3 * dim + 1] = 5f
+        tokens[4 * dim + 1] = 5f
+        val pooled = PetVisualEmbeddingEngine.poolDinoClsAndMaskedPatches(
+            allTokens = tokens,
+            numTokens = numTokens,
+            dim = dim,
+            patchWeights = floatArrayOf(1f, 1f, 0f, 0f),
+            patchBlendWeight = 0.50f
+        )
+        assertTrue("Foreground patch feature [0] (${pooled[0]}) must strictly beat masked-out bg feature [1] (${pooled[1]})", pooled[0] > pooled[1] + 0.15f)
+
+        // 2. Pose-invariant spatial coat: upright tuxedo (black top, white bottom) matches horizontal lying tuxedo (white left, black right)!
+        val darkPx = (0xFF shl 24) or (24 shl 16) or (24 shl 8) or 28
+        val lightPx = (0xFF shl 24) or (235 shl 16) or (235 shl 8) or 232
+        val uprightW = 40; val uprightH = 80
+        val uprightPx = IntArray(uprightW * uprightH) { idx ->
+            val y = idx / uprightW
+            if (y < uprightH / 2) darkPx else lightPx
+        }
+        val lyingW = 80; val lyingH = 40
+        val lyingPx = IntArray(lyingW * lyingH) { idx ->
+            val x = idx % lyingW
+            if (x < lyingW / 2) lightPx else darkPx
+        }
+        val uprightDesc = PetRecognitionEngine.computeMaskedSpatialCoatDescriptor(uprightPx, uprightW, uprightH)
+        val lyingDesc = PetRecognitionEngine.computeMaskedSpatialCoatDescriptor(lyingPx, lyingW, lyingH)
+        val poseSim = FaceClusteringEngine.cosineSimilarity(uprightDesc, lyingDesc)
+        assertTrue("Upright vs reversed-horizontal lying tuxedo cat must stay tightly aligned (poseSim=$poseSim)", poseSim >= 0.85f)
+
+        // 3. Connected-component tight-mask filter zeros disconnected neighbor cat island in corner
+        val mw = 12; val mh = 12
+        val rawMask = FloatArray(mw * mh)
+        for (y in 4..8) for (x in 4..8) rawMask[y * mw + x] = 0.9f // main cat
+        rawMask[0 * mw + 0] = 0.9f; rawMask[0 * mw + 1] = 0.9f // disconnected neighbor corner fragment
+        val comp = SemanticSegmentationEngine.extractConnectedComponentMask(rawMask, mw, mh, seedX = 6, seedY = 6)
+        assertTrue("Main foreground cat must be kept", comp[6 * mw + 6])
+        assertFalse("Disconnected neighbor cat fragment in corner must be zeroed", comp[0])
+    }
+
+    @Test
+    fun humanFaceSotaGuards_preserveWarmSkinBlockZeroWeightPrototypesAndEnforceAdultInfantFirewall() {
+        fun packRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        // 1. Warm indoor tungsten portrait (R=180, G=115, B=75) & melanin-rich skin (R=110, G=68, B=46)
+        //    must pass through stabilizeFaceCropPixelsIfNeeded 100% untouched (zero false monochrome!)
+        val warmTungsten = IntArray(128) { i ->
+            val s = 0.65f + 0.50f * (i / 127f)
+            packRgb((180 * s).toInt().coerceAtMost(255), (115 * s).toInt().coerceAtMost(255), (75 * s).toInt().coerceAtMost(255))
+        }
+        assertTrue(
+            "Warm indoor tungsten portrait must remain untouched RGB",
+            FaceEmbeddingEngine.stabilizeFaceCropPixelsIfNeeded(warmTungsten) === warmTungsten
+        )
+        val darkerSkin = IntArray(128) { i ->
+            val s = 0.70f + 0.65f * (i / 127f)
+            packRgb((110 * s).toInt().coerceAtMost(255), (68 * s).toInt().coerceAtMost(255), (46 * s).toInt().coerceAtMost(255))
+        }
+        assertTrue(
+            "Melanin-rich portrait must remain untouched RGB (no false monochrome!)",
+            FaceEmbeddingEngine.stabilizeFaceCropPixelsIfNeeded(darkerSkin) === darkerSkin
+        )
+
+        // 2. Pre-L2 QMagFace norm-weighted TTA favors higher-norm sharp view over low-norm blurry view
+        val sharpRaw = FloatArray(512).apply { this[0] = 24f }
+        val blurryRaw = FloatArray(512).apply { this[1] = 8f }
+        val tta = FaceEmbeddingEngine.fusePreL2NormWeightedEmbeddings(listOf(sharpRaw to 1.0f, blurryRaw to 0.65f))
+        assertTrue("High-norm sharp view (${tta[0]}) must dominate blurry view (${tta[1]})", tta[0] > tta[1] * 3.5f)
+
+        // 3. updatePrototypeBank with sampleWeight == 0f must NOT poison an established prototype bank!
+        val goodProto = FaceClusteringEngine.FacePrototype(FloatArray(512).apply { this[0] = 1f }, sampleCount = 5)
+        val junkBlurry = FloatArray(512).apply { this[1] = 1f }
+        val afterJunk = FaceClusteringEngine.updatePrototypeBank(
+            existing = listOf(goodProto),
+            newEmbedding = junkBlurry,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            photoEpochMs = 1_700_000_000_000L,
+            sampleWeight = 0f
+        )
+        assertEquals("Zero-weight junk face must never be appended as a prototype", 1, afterJunk.size)
+        assertEquals(5, afterJunk.first().sampleCount)
+
+        // 4. Adult<->Infant firewall holds even when an established 20-photo adult has a sampleCount=1 sub-prototype!
+        val adultVec = FloatArray(512).apply { this[0] = 1f }
+        val adultCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "adult_mom",
+            centroid = adultVec,
+            sampleCount = 20,
+            isNamed = true,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            prototypes = listOf(
+                FaceClusteringEngine.FacePrototype(adultVec, FaceClusteringEngine.FaceAgeBand.STANDARD, sampleCount = 19),
+                FaceClusteringEngine.FacePrototype(adultVec, FaceClusteringEngine.FaceAgeBand.STANDARD, sampleCount = 1)
+            )
+        )
+        val infantEval = FaceClusteringEngine.evaluateFaceAgainstCandidate(
+            embedding = adultVec,
+            faceAgeBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            faceQuality = 0.85f,
+            context = FaceClusteringEngine.PhotoMatchContext(),
+            candidate = adultCluster
+        )
+        assertFalse("Infant face must NEVER bypass adult firewall via a sampleCount=1 secondary prototype", infantEval.eligible)
+
+        // 5. Tiny 2-photo unnamed scan-order split must NOT trigger twin-rival threshold tightening!
+        val splitA = FaceClusteringEngine.ClusterCandidate(
+            personId = "u1",
+            centroid = FloatArray(512).apply { this[0] = 0.90f; this[1] = 0.436f },
+            sampleCount = 3,
+            isNamed = false
+        )
+        val splitB = FaceClusteringEngine.ClusterCandidate(
+            personId = "u2",
+            centroid = FloatArray(512).apply { this[0] = 0.50f; this[2] = 0.866f },
+            sampleCount = 2,
+            isNamed = false
+        )
+        val splitCal = FaceClusteringEngine.computeClusterCalibrations(listOf(splitA, splitB))
+        assertEquals(0f, splitCal["u1"]?.thresholdDelta ?: 0f, 1e-6f)
+        assertEquals(0f, splitCal["u1"]?.extraAmbiguityMargin ?: 0f, 1e-6f)
+    }
+
+    @Test
+    fun realWorldSotaWaveA_antiAliasBoxPyramidScrfdPitchWbfHungarianBurstMedoidSpectralAndProvenance() {
+        // 1. 2x2 box-filter halving + ROI transform remapping preserves exact pixel-center mapping
+        val px4x4 = IntArray(16) { (0xFF shl 24) or (120 shl 16) or (80 shl 8) or 40 }
+        val (halved, hw, hh) = FaceEmbeddingEngine.halvePixelsBox2x2(px4x4, 4, 4)
+        assertEquals(2, hw); assertEquals(2, hh)
+        assertEquals(120, (halved[0] ushr 16) and 0xFF)
+        val origTf = FaceClusteringEngine.SimilarityTransform2D(a = 0.25f, b = 0.0f, tx = -10f, ty = -20f)
+        val adjTf = FaceEmbeddingEngine.adjustTransformForBoxHalvedRoi(origTf, x0 = 40, y0 = 80, factor = 4)
+        val pOrig = origTf.map(FaceClusteringEngine.Point2D(40f + 4f * 12f, 80f + 4f * 7f))
+        val pAdj = adjTf.map(FaceClusteringEngine.Point2D(12f, 7f))
+        assertEquals(pOrig.x, pAdj.x, 1e-4f)
+        assertEquals(pOrig.y, pAdj.y, 1e-4f)
+
+        // 2. SCRFD 5-point pitch detects looking-down (< -12°) vs neutral (~0°) vs chin-up (> +12°)
+        val lEye = FaceClusteringEngine.Point2D(38.3f, 51.6f)
+        val rEye = FaceClusteringEngine.Point2D(73.5f, 51.6f)
+        val mouth = FaceClusteringEngine.Point2D(56.0f, 92.3f)
+        val neutralPitch = ScrfdFaceDecoder.estimatePitchFromFivePoints(lEye, rEye, FaceClusteringEngine.Point2D(56.0f, 71.7f), mouth)
+        val downPitch = ScrfdFaceDecoder.estimatePitchFromFivePoints(lEye, rEye, FaceClusteringEngine.Point2D(56.0f, 80.0f), mouth)
+        val upPitch = ScrfdFaceDecoder.estimatePitchFromFivePoints(lEye, rEye, FaceClusteringEngine.Point2D(56.0f, 62.0f), mouth)
+        assertTrue("Neutral pitch should be near 0 (got $neutralPitch)", kotlin.math.abs(neutralPitch) < 3f)
+        assertTrue("Looking-down pitch must be strongly negative (got $downPitch)", downPitch < -15f)
+        assertTrue("Chin-up pitch must be strongly positive (got $upPitch)", upPitch > 15f)
+
+        // 3. Same-schema SCRFD WBF landmark fusion blends overlapping detections by conf^2 * tileScale
+        val candA = FaceEmbeddingEngine.DetectedFaceCandidate(
+            left = 100f, top = 100f, right = 200f, bottom = 200f,
+            eulerX = 0f, eulerY = 0f, eulerZ = 0f,
+            leftEye = FaceClusteringEngine.Point2D(130f, 140f),
+            rightEye = FaceClusteringEngine.Point2D(170f, 140f),
+            nose = FaceClusteringEngine.Point2D(150f, 160f),
+            mouthLeft = FaceClusteringEngine.Point2D(135f, 180f),
+            mouthRight = FaceClusteringEngine.Point2D(165f, 180f),
+            mouthBottom = null, leftEyeOpenProb = null, rightEyeOpenProb = null, smilingProb = null,
+            sourceTileScale = 1f, scrfdConfidence = 0.65f
+        )
+        val candB = candA.copy(
+            leftEye = FaceClusteringEngine.Point2D(132f, 141f),
+            sourceTileScale = 2f, scrfdConfidence = 0.90f
+        )
+        val fusedCand = ScrfdFaceDecoder.fuseSameSchemaScrfdCandidates(candA, candB)
+        assertNotNull("Overlapping high-conf SCRFD detections must fuse via WBF", fusedCand)
+        assertTrue("Higher-weight 2x tile detection must pull fused eye closer to 132", (fusedCand?.leftEye?.x ?: 0f) > 131.3f)
+
+        // 4. Exact Hungarian bipartite matching solves group-photo look-alike case where greedy fails!
+        //    Face 0: Alice = 0.72, Bob = 0.70 (greedy grabs Alice!)
+        //    Face 1: Alice = 0.70, Bob = 0.00 (greedy orphans Face 1; Hungarian assigns F0->Bob, F1->Alice!)
+        val vAlice = FloatArray(512).apply { this[0] = 1f }
+        val vBob = FloatArray(512).apply { this[1] = 1f }
+        val f0Emb = FaceClusteringEngine.l2Normalize(FloatArray(512).apply { this[0] = 0.72f; this[1] = 0.70f })
+        val f1Emb = FaceClusteringEngine.l2Normalize(FloatArray(512).apply { this[0] = 0.70f; this[2] = 0.714f })
+        val cAlice = FaceClusteringEngine.ClusterCandidate("alice", vAlice, sampleCount = 10, isNamed = true)
+        val cBob = FaceClusteringEngine.ClusterCandidate("bob", vBob, sampleCount = 10, isNamed = true)
+        val hungarianRes = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                FaceClusteringEngine.PhotoFaceForAssignment(0, f0Emb, qualityScore = 0.85f, ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD),
+                FaceClusteringEngine.PhotoFaceForAssignment(1, f1Emb, qualityScore = 0.85f, ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD)
+            ),
+            candidates = listOf(cAlice, cBob)
+        )
+        assertEquals("Hungarian must route Face 0 -> Bob so BOTH faces match!", "bob", hungarianRes[0]?.personId)
+        assertEquals("Hungarian must route Face 1 -> Alice instead of stranding it!", "alice", hungarianRes[1]?.personId)
+
+        // 5. IJB-C temporal burst de-weighting downweights a 16-shot burst by 1/sqrt(16) = 0.25x
+        val baseT = 1_700_000_000_000L
+        val epochs = LongArray(17) { i -> if (i == 0) baseT - 86_400_000L * 10 else baseT + i * 2_000L }
+        val quals = FloatArray(17) { 0.8f }
+        val burstW = FaceClusteringEngine.computeBurstSessionWeights(epochs, quals)
+        assertEquals("Standalone photo gets full q^2 = 0.64", 0.64f, burstW[0], 1e-4f)
+        assertEquals("Each frame of 16-shot burst gets q^2 / 4 = 0.16", 0.16f, burstW[1], 1e-4f)
+
+        // 6. Medoid+Recency cover selector rejects crisp outlier in favor of representative core face
+        val coreEmb = FloatArray(512).apply { this[0] = 1f }
+        val outlierEmb = FloatArray(512).apply { this[1] = 1f }
+        val coverPick = FaceClusteringEngine.selectBestRepresentativeCover(
+            faces = listOf(
+                FaceClusteringEngine.CoverCandidateFace("f_outlier", outlierEmb, qualityScore = 0.99f, photoEpochMs = 2000L),
+                FaceClusteringEngine.CoverCandidateFace("f_core1", coreEmb, qualityScore = 0.82f, photoEpochMs = 1000L),
+                FaceClusteringEngine.CoverCandidateFace("f_core2", coreEmb, qualityScore = 0.85f, photoEpochMs = 2000L),
+                FaceClusteringEngine.CoverCandidateFace("f_core3", coreEmb, qualityScore = 0.78f, photoEpochMs = 1500L)
+            ),
+            centroid = coreEmb
+        )
+        assertEquals("Medoid+recency cover must pick sharp recent core face, NOT 0.99 outlier!", "f_core2", coverPick?.faceId)
+
+        // 7. Spectral bimodal mixed-cluster detector catches 2-person accidental merge & ignores clean cluster
+        val mixedFaces = (0 until 5).map { i ->
+            FaceClusteringEngine.ClusterMemberFace("a$i", "pa$i", FloatArray(512).apply { this[0] = 0.99f; this[10 + i] = 0.1f })
+        } + (0 until 5).map { i ->
+            FaceClusteringEngine.ClusterMemberFace("b$i", "pb$i", FloatArray(512).apply { this[1] = 0.99f; this[20 + i] = 0.1f })
+        }
+        val split = FaceClusteringEngine.detectMixedClusterBipartition(mixedFaces)
+        assertNotNull("Bimodal 2-person mixed cluster must be detected cleanly", split)
+        assertEquals(5, split?.groupAFaceIds?.size)
+        assertEquals(5, split?.groupBFaceIds?.size)
+        val cleanFaces = (0 until 8).map { i ->
+            FaceClusteringEngine.ClusterMemberFace("c$i", "pc$i", FloatArray(512).apply { this[0] = 0.97f; this[10 + i] = 0.12f })
+        }
+        assertNull("Clean single-identity cluster must NOT trigger mixed split", FaceClusteringEngine.detectMixedClusterBipartition(cleanFaces))
+
+        // 8. Media Provenance Firewall + 64-bit Perceptual dHash dedup
+        assertEquals(
+            FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER,
+            FaceClusteringEngine.classifyMediaProvenance("Screenshot_20261207.png", "Pictures/Screenshots/", "image/png")
+        )
+        assertEquals(
+            FaceClusteringEngine.MediaProvenance.MESSENGER_SHARED,
+            FaceClusteringEngine.classifyMediaProvenance("IMG-20261207-WA0012.jpg", "Android/media/com.whatsapp/WhatsApp Images/", "image/jpeg")
+        )
+        assertEquals(
+            FaceClusteringEngine.MediaProvenance.CAMERA_ORIGINAL,
+            FaceClusteringEngine.classifyMediaProvenance("PXL_20261207.jpg", "DCIM/Camera/", "image/jpeg", hasCameraExif = true)
+        )
+        val lumaA = IntArray(72) { i -> (i % 9) * 28 }
+        val lumaB = IntArray(72) { i -> ((i % 9) * 28 + 2).coerceAtMost(255) } // minor HEVC compression jitter
+        assertTrue(
+            "Minor H.264/HEVC brightness jitter must stay identical under dHash",
+            FaceClusteringEngine.dHashHammingDistance(
+                FaceClusteringEngine.computePerceptualDHash64(lumaA),
+                FaceClusteringEngine.computePerceptualDHash64(lumaB)
+            ) <= 1
+        )
+    }
+
+    @Test
+    fun realWorldSotaWaveB_dinov2ArtifactGateShadesOfGrayRivalFisherOpenSetJuryAndHybridRrf() {
+        // 1. DINOv2 high-norm register-artifact outlier token (10x median norm) MUST be rejected!
+        val dim = 64
+        val patchCount = 16
+        val tokens = FloatArray((1 + patchCount) * dim)
+        tokens[0] = 1f // CLS
+        for (p in 0 until patchCount) {
+            val off = (p + 1) * dim
+            if (p == 0) {
+                // Register-artifact outlier scratchpad token with 10x norm pointing in junk dim 2!
+                tokens[off + 2] = 10.0f
+            } else {
+                tokens[off + 1] = 1.0f // Genuine fur signal in dim 1
+            }
+        }
+        val weights = FloatArray(patchCount) { 1f }
+        val pooled = PetVisualEmbeddingEngine.poolDinoClsAndMaskedPatches(tokens, 1 + patchCount, dim, weights, 0.55f)
+        assertTrue("Genuine fur signal dim 1 (${pooled[1]}) must crush 10x artifact outlier dim 2 (${pooled[2]})", pooled[1] > pooled[2] + 0.25f)
+
+        // 2. Background-anchored Shades-of-Gray reads warm white wall WITHOUT being fooled by orange ginger cat!
+        val w = 32; val h = 32
+        val pixels = IntArray(w * h)
+        val alpha = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val isCat = x in 6..25 && y in 6..25
+                alpha[y * w + x] = if (isCat) 1f else 0f
+                // Warm tungsten neutral white wall around cat (R=220, G=180, B=130) vs vivid orange cat
+                pixels[y * w + x] = if (isCat) {
+                    (0xFF shl 24) or (235 shl 16) or (110 shl 8) or 30
+                } else {
+                    (0xFF shl 24) or (220 shl 16) or (180 shl 8) or 130
+                }
+            }
+        }
+        val wbGains = PetRecognitionEngine.computeBackgroundAnchoredIlluminantGains(pixels, w, h, alpha)
+        assertTrue("Warm tungsten background must boost blue gain (${wbGains[2]}) > red gain (${wbGains[0]})", wbGains[2] > wbGains[0] + 0.15f)
+
+        // 3. Rival Household Diagonal-LDA Fisher Discriminant separates two similar cats cleanly!
+        val catAProtos = (0 until 4).map { i ->
+            FaceClusteringEngine.FacePrototype(
+                FaceClusteringEngine.l2Normalize(FloatArray(768).apply { this[0] = 0.90f; this[5] = 0.25f; this[10 + i] = 0.05f })
+            )
+        }
+        val catBProtos = (0 until 4).map { i ->
+            FaceClusteringEngine.FacePrototype(
+                FaceClusteringEngine.l2Normalize(FloatArray(768).apply { this[0] = 0.90f; this[5] = -0.25f; this[20 + i] = 0.05f })
+            )
+        }
+        val candCatA = FaceClusteringEngine.ClusterCandidate("catA", catAProtos[0].embedding, 4, isNamed = true, entityKind = PersonClusterEntity.KIND_PET_CAT, prototypes = catAProtos)
+        val candCatB = FaceClusteringEngine.ClusterCandidate("catB", catBProtos[0].embedding, 4, isNamed = true, entityKind = PersonClusterEntity.KIND_PET_CAT, prototypes = catBProtos)
+        val queryCatA = FaceClusteringEngine.l2Normalize(FloatArray(768).apply { this[0] = 0.90f; this[5] = 0.22f })
+        val fisherScore = PetRecognitionEngine.computeRivalFisherPreference(queryCatA, candCatA, candCatB)
+        assertTrue("Diagonal-LDA Fisher axis must strongly confirm Cat A over look-alike Cat B ($fisherScore)", fisherScore >= 0.75f)
+
+        // 4. SigLIP 2 Open-Set OOD Face Guard + Log-Linear View Fusion
+        val oodFaceNoise = FloatArray(SubjectVerificationJury.FaceConcept.entries.size) { 0.015f }
+        val oodFaceVerdict = SubjectVerificationJury.judgeFace(oodFaceNoise, oodFaceNoise, temperature = 112.8f)
+        assertTrue("Uniform low-cosine OOD foliage/noise must be rejected by judgeFace", oodFaceVerdict.reject)
+        assertEquals("ood-noise", oodFaceVerdict.reason)
+
+        // Razor-thin tight real (+0.015) vs massive wide poster win (+0.11): log-linear fusion must REJECT!
+        val tightBarelyReal = FloatArray(SubjectVerificationJury.FaceConcept.entries.size) { 0.04f }.apply {
+            this[SubjectVerificationJury.FaceConcept.REAL_HUMAN.ordinal] = 0.135f
+            this[SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal] = 0.120f
+        }
+        val wideClearPoster = FloatArray(SubjectVerificationJury.FaceConcept.entries.size) { 0.04f }.apply {
+            this[SubjectVerificationJury.FaceConcept.REAL_HUMAN.ordinal] = 0.080f
+            this[SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal] = 0.190f
+        }
+        val posterVerdict = SubjectVerificationJury.judgeFace(tightBarelyReal, wideClearPoster, temperature = 112.8f)
+        assertTrue("Log-linear view fusion must let strong wide poster defeat narrow tight real", posterVerdict.reject)
+
+        // 5. General Visual Negation + Conjunction Splitting + Weighted RRF
+        val negParsed = SemanticEmbeddingCodec.parsePersonAndSceneQuery("beach without dogs", emptyList())
+        assertEquals("beach", negParsed.remainingSceneQuery)
+        assertEquals(listOf("dogs"), negParsed.negatedSceneTerms)
+        val conjParts = SemanticEmbeddingCodec.splitConjunctionQuery("cat and dog")
+        assertEquals(listOf("cat", "dog"), conjParts)
+        val rrf = SemanticEmbeddingCodec.fuseWeightedRrf(
+            lexicalRankedIds = listOf("receipt_ocr_only", "sunset_beach_both"),
+            visualRankedIds = listOf("sunset_beach_both", "sunset_beach_vis"),
+            exactStructuralIds = emptySet()
+        )
+        assertEquals("Photo matching BOTH lexical and visual channels must rank #1 under RRF!", "sunset_beach_both", rrf.first())
+    }
+
+    @Test
+    fun realWorldSotaWaveC_interiorHolePreservationBlurFusionUnpaddedSamStabilityAnd3dPlaneAntiSpoof() {
+        // 1. refineCutoutAlphaGuided MUST preserve large enclosed background hole (arm-waist / mug handle)
+        //    while still sealing a tiny 2x2 eye pinhole!
+        val w = 64; val h = 64
+        val alpha = FloatArray(w * h)
+        val rgb = IntArray(w * h) { (0xFF shl 24) or (220 shl 16) or (220 shl 8) or 220 } // light gray bg
+        for (y in 8..55) {
+            for (x in 8..55) {
+                val isLargeHole = x in 24..39 && y in 24..39 // 256 px = 6.25% > 1.8% -> genuine enclosed bg hole!
+                val isTinyEye = x in 14..15 && y in 14..15    // 4 px = 0.1% <= 1.8% -> eye pinhole to seal!
+                if (!isLargeHole && !isTinyEye) {
+                    alpha[y * w + x] = 1f
+                    rgb[y * w + x] = (0xFF shl 24) or (30 shl 16) or (40 shl 8) or 180 // dark blue subject
+                }
+            }
+        }
+        val refined = AiCreativeMath.refineCutoutAlphaGuided(alpha, rgb, w, h, upscaleFactor = 1.2f, isHighResMatte = true)
+        assertTrue("Center of enclosed mug-handle / arm-waist gap must STAY transparent (${refined[32 * w + 32]})", refined[32 * w + 32] < 0.25f)
+        assertTrue("Tiny 2x2 eye pinhole must still seal solid (${refined[14 * w + 14]})", refined[14 * w + 14] > 0.85f)
+
+        // 2. PhotoRoom Dual-Radius Blur-Fusion unmixes green-screen spill from semi-transparent hair
+        //    while keeping opaque interior pixels bit-exactly unchanged!
+        val bw = 40; val bh = 40
+        val fgColor = (0xFF shl 24) or (220 shl 16) or (40 shl 8) or 40 // crisp red hair
+        val bgColor = (0xFF shl 24) or (20 shl 16) or (230 shl 8) or 20 // bright green bg
+        val bfPixels = IntArray(bw * bh) { bgColor }
+        val bfAlpha = FloatArray(bw * bh) { 0f }
+        for (y in 8..31) {
+            for (x in 8..31) {
+                val isEdge = x <= 11 || x >= 28 || y <= 11 || y >= 28
+                if (isEdge) {
+                    bfAlpha[y * bw + x] = 0.5f
+                    // Composited pixel I = 0.5 * F + 0.5 * B = (120, 135, 30) — strong green halo!
+                    bfPixels[y * bw + x] = (0xFF shl 24) or (120 shl 16) or (135 shl 8) or 30
+                } else {
+                    bfAlpha[y * bw + x] = 1.0f
+                    bfPixels[y * bw + x] = fgColor
+                }
+            }
+        }
+        AiCreativeMath.estimateForegroundBlurFusionInPlace(bfPixels, bfAlpha, bw, bh)
+        val unmixedEdge = bfPixels[9 * bw + 20]
+        val unmixedR = (unmixedEdge ushr 16) and 0xFF
+        val unmixedG = (unmixedEdge ushr 8) and 0xFF
+        assertTrue("Blur-Fusion must recover red foreground ($unmixedR) and erase green spill ($unmixedG)", unmixedR > 180 && unmixedG < 80)
+        assertEquals("Opaque interior pixel must remain bit-exact", fgColor, bfPixels[20 * bw + 20])
+
+        // 3. EdgeSAM unpadded stability + EDT Pole-of-Inaccessibility on C-shaped crescent object
+        val maskSize = 16
+        val flatLogits = FloatArray(2 * maskSize * maskSize)
+        for (i in 0 until maskSize * maskSize) {
+            flatLogits[i] = if (i < 64) 3.0f else -3.0f // Mask 0: rock-solid stability = 1.0
+            flatLogits[maskSize * maskSize + i] = if (i < 64) 0.2f else -3.0f // Mask 1: fragile logits in (-1..+1), stability = 0.0
+        }
+        val stab = SubjectHighlightMaskEngine.computeUnpaddedSamStabilityScores(flatLogits, floatArrayOf(0.5f, 0.9f), 2, maskSize)
+        assertTrue("Rock-solid unpadded mask 0 (${stab[0]}) must outrank fragile mask 1 (${stab[1]})", stab[0] > stab[1] + 0.5f)
+
+        val cMask = FloatArray(32 * 32)
+        for (y in 4..27) for (x in 4..27) {
+            if (x <= 11 || y <= 9 || y >= 22) cMask[y * 32 + x] = 1f // C-shape (center (16,16) is EMPTY!)
+        }
+        val peak = SubjectHighlightMaskEngine.findFarthestInteriorMaskPoint(cMask, 32, 32)
+        assertNotNull("EDT pole-of-inaccessibility must find interior core on C-shape", peak)
+        val pxIdx = ((peak!!.first * 32).toInt().coerceIn(0, 31))
+        val pyIdx = ((peak.second * 32).toInt().coerceIn(0, 31))
+        assertTrue("EDT peak must land strictly INSIDE the C-shape foreground (not empty center!)", cMask[pyIdx * 32 + pxIdx] >= 0.9f)
+
+        // 4. 3D OLS Plane-Fitting + Convex Nose-Dome Anti-Spoofing
+        val dmW = 48; val dmH = 48
+        val faceBox = PersonMemoryEngine.FaceBox(0.30f, 0.25f, 0.70f, 0.65f)
+        // 4a. Slanted flat storefront billboard (steep linear ramp across face & wall -> high raw stdDev!)
+        val slantedPoster = FloatArray(dmW * dmH) { idx ->
+            val x = idx % dmW; val y = idx / dmW
+            0.35f + 0.008f * x + 0.004f * y
+        }
+        val slantedMetrics = DepthSubjectScorer.measureFaceFlatness(slantedPoster, dmW, dmH, faceBox)
+        assertNotNull(slantedMetrics)
+        assertTrue("Slanted flat storefront poster must be caught by 3D OLS plane fit: $slantedMetrics", slantedMetrics!!.isLikelyFlatPrintedPlane)
+
+        // 4b. Flat handheld phone screen held far forward of background wall (large depthJump, zero nose dome!)
+        val handheldPhone = FloatArray(dmW * dmH) { idx ->
+            val x = idx % dmW; val y = idx / dmW
+            if (x in 12..35 && y in 10..33) 0.78f else 0.22f
+        }
+        val phoneMetrics = DepthSubjectScorer.measureFaceFlatness(handheldPhone, dmW, dmH, faceBox)
+        assertNotNull(phoneMetrics)
+        assertTrue("Flat handheld phone screen with zero nose-dome relief must be caught: $phoneMetrics", phoneMetrics!!.isLikelyFlatPrintedPlane)
+
+        // 4c. Real 3D convex human head protruding from wall with nose-dome relief!
+        val real3dHead = FloatArray(dmW * dmH) { idx ->
+            val x = idx % dmW; val y = idx / dmW
+            val dx = (x - 24f) / 10f; val dy = (y - 21f) / 10f
+            val r2 = dx * dx + dy * dy
+            if (r2 <= 1.2f) 0.65f + 0.14f * (1f - r2 / 1.2f) else 0.25f
+        }
+        val realMetrics = DepthSubjectScorer.measureFaceFlatness(real3dHead, dmW, dmH, faceBox)
+        assertNotNull(realMetrics)
+        assertFalse("Real 3D convex human head must NEVER be flagged as flat plane: $realMetrics", realMetrics!!.isLikelyFlatPrintedPlane)
+        assertFalse("Real 3D convex human head must NEVER be flagged as wall-flush: $realMetrics", realMetrics.isFlushOrRecessedInWall)
+    }
+
+    @Test
+    fun v238AdversarialHardeningRegressionSuite() {
+        // 1. Non-greedy 1-word negation regex: "cat -dog sunset" keeps "cat sunset" & negates ONLY "dog"!
+        val parsedNeg = SemanticEmbeddingCodec.parsePersonAndSceneQuery("cat -dog sunset", emptyList())
+        assertEquals("cat sunset", parsedNeg.remainingSceneQuery)
+        assertEquals(listOf("dog"), parsedNeg.negatedSceneTerms)
+
+        // 2. Dutch query detector must NOT trigger on English homographs ("river bank", "auto race")
+        assertFalse(
+            "English 'river bank' must NOT trigger Dutch translation",
+            SemanticEmbeddingCodec.hasDutchQueryTerms("river bank")
+        )
+        assertFalse(
+            "English 'auto show' must NOT trigger Dutch translation",
+            SemanticEmbeddingCodec.hasDutchQueryTerms("auto show")
+        )
+        assertTrue(
+            "Real Dutch 'hond op het strand' must trigger Dutch translation",
+            SemanticEmbeddingCodec.hasDutchQueryTerms("hond op het strand")
+        )
+
+        // 3. DepthFlatnessMetrics Clause 3 gated on minBoxDimPx >= 18: tiny distant real face (10x10px)
+        //    protruding from background wall must NOT be misflagged as a handheld flat phone screen!
+        val tinyDmW = 100; val tinyDmH = 100
+        val tinyFaceBox = PersonMemoryEngine.FaceBox(0.45f, 0.45f, 0.55f, 0.55f) // 10x10 px (< 18)
+        val tinyDistantReal = FloatArray(tinyDmW * tinyDmH) { idx ->
+            val x = idx % tinyDmW; val y = idx / tinyDmW
+            if (x in 45 until 55 && y in 45 until 55) 0.72f else 0.25f
+        }
+        val tinyMetrics = DepthSubjectScorer.measureFaceFlatness(tinyDistantReal, tinyDmW, tinyDmH, tinyFaceBox)
+        assertNotNull(tinyMetrics)
+        assertEquals(10, tinyMetrics!!.minBoxDimPx)
+        assertFalse("Tiny 10x10px protruding real distant head must NOT be misflagged as flat phone: $tinyMetrics", tinyMetrics.isLikelyFlatPrintedPlane)
+
+        // 4. Pet bunny with YOLO cat mis-label + generic ML Kit "Pet" must NEVER be hijacked as CAT!
+        val rabbitProbs = FloatArray(1000)
+        rabbitProbs[330] = 0.55f // wood rabbit (ImageNet 330)
+        rabbitProbs[281] = 0.08f // tabby cat spillover (would previously trigger both YOLO rescue & cat disambiguator!)
+        val rabbitAnalysis = AnimalTaxonomy.analyze(rabbitProbs)
+        val rabbitResult = PetRecognitionEngine.detectDomesticPet(
+            probs = rabbitProbs,
+            analysis = rabbitAnalysis,
+            mlKitLabels = listOf("Pet" to 0.88f, "Rabbit" to 0.72f),
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.90f
+        )
+        assertNotNull("Pet rabbit must still be detected", rabbitResult)
+        assertEquals(
+            "Pet bunny must NEVER be hijacked as CAT by YOLO + generic ML Kit 'Pet' label!",
+            PetRecognitionEngine.PetSpecies.RABBIT,
+            rabbitResult!!.species
+        )
+
+        // 5. Lying pet horizontal coat partitioning: wide cropAspectRatio=2.2f on square 32x32 pixels
+        //    must partition left-vs-right along horizontal axis (separating bicolor head/body cleanly!)
+        val sw = 32; val sh = 32
+        val leftWhiteRightBlack = IntArray(sw * sh) { idx ->
+            val x = idx % sw
+            if (x < sw / 2) (0xFF shl 24) or (245 shl 16) or (245 shl 8) or 245
+            else (0xFF shl 24) or (15 shl 16) or (15 shl 8) or 15
+        }
+        val allBlack = IntArray(sw * sh) { (0xFF shl 24) or (15 shl 16) or (15 shl 8) or 15 }
+        val fullMask = FloatArray(sw * sh) { 1f }
+        val descWideBicolor = PetRecognitionEngine.computeMaskedSpatialCoatDescriptor(
+            argbPixels = leftWhiteRightBlack,
+            width = sw,
+            height = sh,
+            foregroundMask = fullMask,
+            maskWidth = sw,
+            maskHeight = sh,
+            cropAspectRatio = 2.2f
+        )
+        val descWideBlack = PetRecognitionEngine.computeMaskedSpatialCoatDescriptor(
+            argbPixels = allBlack,
+            width = sw,
+            height = sh,
+            foregroundMask = fullMask,
+            maskWidth = sw,
+            maskHeight = sh,
+            cropAspectRatio = 2.2f
+        )
+        val wideCos = FaceClusteringEngine.cosineSimilarity(descWideBicolor, descWideBlack)
+        assertTrue("Horizontal-axis spatial descriptor must clearly separate bicolor lying pet from solid black ($wideCos)", wideCos < 0.75f)
+
+        // 6. RMBG output normalization must still normalize uncalibrated logits [-5..+5] into [0..1]
+        val rawLogits = floatArrayOf(-5f, -1f, 0f, 1f, 5f)
+        assertTrue(com.luminagallery.drive.data.repository.ai.StudioMattingMath.normalizeRmbgOutputInPlace(rawLogits))
+        assertEquals(0.0f, rawLogits[0], 1e-4f)
+        assertEquals(0.5f, rawLogits[2], 1e-4f)
+        assertEquals(1.0f, rawLogits[4], 1e-4f)
+
+        // 7. Compact GuidedRgbCoefficients accurately snaps coarse depth onto sharp high-res RGB edge
+        //    without allocating any full-res float depth array!
+        val gw = 64; val gh = 64
+        val rgbEdge = IntArray(gw * gh) { idx ->
+            val x = idx % gw
+            if (x < 32) (0xFF shl 24) or (230 shl 16) or (40 shl 8) or 40
+            else (0xFF shl 24) or (30 shl 16) or (40 shl 8) or 220
+        }
+        val coarseDepth = FloatArray(16 * 16) { idx -> if (idx % 16 < 8) 0.90f else 0.10f }
+        val coeffs = AiCreativeMath.computeGuidedFilterCoefficientsForLowResMap(
+            rgbPixels = rgbEdge,
+            width = gw,
+            height = gh,
+            lowResMap = coarseDepth,
+            lowResWidth = 16,
+            lowResHeight = 16,
+            radius = 6,
+            eps = 0.002f,
+            maxGuideDim = 32
+        )
+        assertNotNull(coeffs)
+        val leftDepth = coeffs!!.sampleAtPixel(rgbEdge[32 * gw + 10], 10f / 63f, 32f / 63f)
+        val rightDepth = coeffs.sampleAtPixel(rgbEdge[32 * gw + 54], 54f / 63f, 32f / 63f)
+        assertTrue("Guided depth coefficients must preserve crisp near foreground ($leftDepth) vs far background ($rightDepth)",
+            leftDepth > 0.80f && rightDepth < 0.20f)
+
+        // 8. Held-pet guard in SubjectVerificationJury must veto a plush toy held in a person's arms!
+        val tightToy = FloatArray(SubjectVerificationJury.PetConcept.entries.size) { 0.03f }.apply {
+            this[SubjectVerificationJury.PetConcept.TOY_OR_STATUE.ordinal] = 0.165f
+            this[SubjectVerificationJury.PetConcept.DOG.ordinal] = 0.095f
+        }
+        val wideHumanHoldingToy = FloatArray(SubjectVerificationJury.PetConcept.entries.size) { 0.03f }.apply {
+            this[SubjectVerificationJury.PetConcept.PERSON.ordinal] = 0.175f
+            this[SubjectVerificationJury.PetConcept.TOY_OR_STATUE.ordinal] = 0.130f
+            this[SubjectVerificationJury.PetConcept.DOG.ordinal] = 0.075f
+        }
+        val heldToyVerdict = SubjectVerificationJury.judgePet(
+            tightScores = tightToy,
+            wideScores = wideHumanHoldingToy,
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 112.8f
+        )
+        assertTrue("Held plush toy in human's arms must be rejected (never excused by held-pet guard!): $heldToyVerdict", heldToyVerdict.reject)
+
+        // 9. CSLS hubness in findGlobalGraphConsolidationGroups includes (Named, Named) pairs symmetrically
+        //    so a Named cluster is NOT falsely penalized as a hub when absorbing its own unnamed split!
+        val rng = java.util.Random(2380L)
+        fun uVec(): FloatArray = FaceClusteringEngine.l2Normalize(FloatArray(512) { rng.nextGaussian().toFloat() })
+        fun mixCos(a: FloatArray, b: FloatArray, c: Float): FloatArray {
+            val d = FaceClusteringEngine.cosineSimilarity(a, b)
+            val orth = FaceClusteringEngine.l2Normalize(FloatArray(512) { b[it] - d * a[it] })
+            val s = kotlin.math.sqrt((1f - c * c).coerceAtLeast(0f))
+            return FaceClusteringEngine.l2Normalize(FloatArray(512) { a[it] * c + orth[it] * s })
+        }
+        val n1Base = uVec()
+        val n1Split = mixCos(n1Base, uVec(), 0.72f)
+        val pool = mutableListOf(
+            FaceClusteringEngine.ClusterCandidate("N1", n1Base, sampleCount = 15, isNamed = true, photoIds = setOf("p_n1"), exemplarEmbeddings = listOf(n1Base)),
+            FaceClusteringEngine.ClusterCandidate("U1", n1Split, sampleCount = 3, isNamed = false, photoIds = setOf("p_u1"), exemplarEmbeddings = listOf(n1Split))
+        )
+        // Add 10 unrelated Named clusters (previously masked out of CSLS for Named nodes!)
+        for (i in 0 until 10) {
+            val v = uVec()
+            pool.add(FaceClusteringEngine.ClusterCandidate("OTHER_$i", v, sampleCount = 8, isNamed = true, photoIds = setOf("p_o_$i"), exemplarEmbeddings = listOf(v)))
+        }
+        val merged = FaceClusteringEngine.findGlobalGraphConsolidationGroups(pool)
+        assertTrue("Named cluster N1 must cleanly absorb its unnamed split U1 even among 10 Named peers: $merged",
+            merged.any { it.targetPersonId == "N1" && "U1" in it.sourcePersonIds })
     }
 }

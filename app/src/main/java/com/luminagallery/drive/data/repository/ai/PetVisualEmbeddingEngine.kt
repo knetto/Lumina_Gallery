@@ -5,6 +5,10 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.File
@@ -73,6 +77,9 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     val isDinoBaseActive: Boolean
         get() = activeModelAssetName == DINOV2_BASE_ASSET_NAME
 
+    val isDinoPreferred: Boolean
+        get() = activeModelAssetName == DINOV2_BASE_ASSET_NAME || activeModelAssetName == DINOV2_ASSET_NAME
+
     private val expectedDinoDim: Int
         get() = if (isDinoBaseActive) DINOV2_BASE_DIM else DINOV2_DIM
 
@@ -109,29 +116,87 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         return dinoSession
     }
 
+    private data class LetterboxedCrop(
+        val bitmap: Bitmap,
+        val ownsBitmap: Boolean,
+        val dx: Int,
+        val dy: Int,
+        val dw: Int,
+        val dh: Int
+    )
+
+    private fun prepareAspectPreservingSquare224(
+        src: Bitmap,
+        preScaledBody224: Bitmap? = null
+    ): LetterboxedCrop? {
+        val sz = DEFAULT_INPUT_SIZE
+        val sw = src.width.coerceAtLeast(1)
+        val sh = src.height.coerceAtLeast(1)
+        val aspect = maxOf(sw.toFloat() / sh.toFloat(), sh.toFloat() / sw.toFloat())
+        // Near-square crops (<= 1.12:1) fill 224x224 cleanly with zero padding; rectangular crops
+        // (tall sitting cats, wide lying cats) use aspect-preserving letterbox with exact ImageNet
+        // zero-mean RGB (124, 116, 104) so ears/faces/bodies are never 2x squashed!
+        if (aspect <= 1.12f) {
+            if (preScaledBody224 != null && preScaledBody224.width == sz && preScaledBody224.height == sz) {
+                return LetterboxedCrop(preScaledBody224, ownsBitmap = false, dx = 0, dy = 0, dw = sz, dh = sz)
+            }
+            if (sw == sz && sh == sz) {
+                return LetterboxedCrop(src, ownsBitmap = false, dx = 0, dy = 0, dw = sz, dh = sz)
+            }
+            val scaled = runCatching { Bitmap.createScaledBitmap(src, sz, sz, true) }.getOrNull() ?: return null
+            return LetterboxedCrop(scaled, ownsBitmap = scaled !== src, dx = 0, dy = 0, dw = sz, dh = sz)
+        }
+        val out = runCatching { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) }.getOrNull() ?: return null
+        val scale = sz.toFloat() / maxOf(sw, sh).toFloat()
+        val dw = (sw * scale + 0.5f).toInt().coerceIn(8, sz)
+        val dh = (sh * scale + 0.5f).toInt().coerceIn(8, sz)
+        val dx = (sz - dw) / 2
+        val dy = (sz - dh) / 2
+        val canvas = Canvas(out)
+        canvas.drawColor(Color.rgb(IMAGENET_ZERO_R, IMAGENET_ZERO_G, IMAGENET_ZERO_B))
+        canvas.drawBitmap(src, null, Rect(dx, dy, dx + dw, dy + dh), Paint(Paint.FILTER_BITMAP_FLAG))
+        return LetterboxedCrop(out, ownsBitmap = true, dx = dx, dy = dy, dw = dw, dh = dh)
+    }
+
     private fun runDinoSinglePass(
         session: OrtSession,
         pixels: IntArray,
         w: Int,
         h: Int,
-        flipHorizontal: Boolean
+        flipHorizontal: Boolean,
+        pixelAlpha: FloatArray? = null,
+        chromaticGains: FloatArray? = null
     ): FloatArray? = runCatching {
         val plane = w * h
         val buf = dinoChannels?.takeIf { it.capacity() == plane * 3 }
             ?: ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer().also { dinoChannels = it }
         val inv255 = 1f / 255f
+        val gains = chromaticGains?.takeIf { it.size >= 3 }
+        val applyChroma = gains != null
+        val gR = gains?.get(0) ?: 1f
+        val gG = gains?.get(1) ?: 1f
+        val gB = gains?.get(2) ?: 1f
         for (y in 0 until h) {
             val row = y * w
             for (x in 0 until w) {
-                val px = pixels[row + if (flipHorizontal) (w - 1 - x) else x]
+                val srcIdx = row + if (flipHorizontal) (w - 1 - x) else x
+                val px = pixels[srcIdx]
+                val alpha = pixelAlpha?.get(srcIdx) ?: 1f
                 val idx = row + x
-                val r = ((px shr 16) and 0xFF) * inv255
-                val g = ((px shr 8) and 0xFF) * inv255
-                val b = (px and 0xFF) * inv255
-                buf.put(idx, (r - MEAN_R) * INV_STD_R)
-                buf.put(idx + plane, (g - MEAN_G) * INV_STD_G)
-                buf.put(idx + 2 * plane, (b - MEAN_B) * INV_STD_B)
+                var r = ((px shr 16) and 0xFF) * inv255
+                var g = ((px shr 8) and 0xFF) * inv255
+                var b = (px and 0xFF) * inv255
+                if (applyChroma) {
+                    r = (r * gR).coerceIn(0f, 1f)
+                    g = (g * gG).coerceIn(0f, 1f)
+                    b = (b * gB).coerceIn(0f, 1f)
+                }
+                // Multiply AFTER ImageNet normalization so masked exterior & letterbox padding are
+                // exact (0.0f, 0.0f, 0.0f) with ZERO +0.43σ blue background bias!
+                buf.put(idx, ((r - MEAN_R) * INV_STD_R) * alpha)
+                buf.put(idx + plane, ((g - MEAN_G) * INV_STD_G) * alpha)
+                buf.put(idx + 2 * plane, ((b - MEAN_B) * INV_STD_B) * alpha)
             }
         }
         buf.rewind()
@@ -143,11 +208,35 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 val dim = if (shape.isNotEmpty()) shape.last().toInt() else expectedDinoDim
                 if (dim < 64) return@runCatching null
                 val fb = outTensor.floatBuffer
-                if (fb.remaining() < dim) return@runCatching null
-                // CLS token is token 0 in [1, num_tokens, 384] -> first `dim` floats!
-                val cls = FloatArray(dim)
-                fb.get(cls)
-                zeroCenterAndNormalize(cls)
+                val totalFloats = fb.remaining()
+                if (totalFloats < dim) return@runCatching null
+                val numTokens = totalFloats / dim
+                val patchGrid = w / DINO_PATCH_SIZE
+                val patchCount = patchGrid * patchGrid
+                // Supports both vanilla dinov2-base (1 + 256 = 257 tokens) and dinov2-with-registers (1 + 4 + 256 = 261 tokens)!
+                val validTokenLayout = (numTokens == 1 + patchCount || numTokens == 1 + 4 + patchCount)
+                if (validTokenLayout && pixelAlpha != null && w == DEFAULT_INPUT_SIZE && h == DEFAULT_INPUT_SIZE) {
+                    val allTokens = FloatArray(numTokens * dim)
+                    fb.get(allTokens)
+                    val patchWeights = computeFlippedPatchAlphaWeights(
+                        pixelAlpha = pixelAlpha,
+                        width = w,
+                        height = h,
+                        patchSize = DINO_PATCH_SIZE,
+                        flipHorizontal = flipHorizontal
+                    )
+                    poolDinoClsAndMaskedPatches(
+                        allTokens = allTokens,
+                        numTokens = numTokens,
+                        dim = dim,
+                        patchWeights = patchWeights,
+                        patchBlendWeight = MASKED_PATCH_POOL_WEIGHT
+                    )
+                } else {
+                    val cls = FloatArray(dim)
+                    fb.get(cls)
+                    zeroCenterAndNormalizeStatic(cls)
+                }
             }
         }
     }.getOrNull()
@@ -212,29 +301,60 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         foregroundMask: FloatArray? = null,
         maskWidth: Int = 0,
         maskHeight: Int = 0,
-        auxiliaryEmbedding: FloatArray? = null
+        auxiliaryEmbedding: FloatArray? = null,
+        preScaledBody224: Bitmap? = null
     ): FloatArray? = synchronized(inferenceLock) {
-        // Primary flagship path: DINOv2-Small INT8 (384-dim CLS, 99.84% DogFaceNet AUC & 100% same-breed cat separation!)
+        // Primary flagship path: DINOv2-Base/Small INT8 (CLS + Mask-Weighted Foreground Patch Pooling!)
         val dino = ensureDinoSession()
         if (dino != null) {
             val w = DEFAULT_INPUT_SIZE
             val h = DEFAULT_INPUT_SIZE
-            val resized = if (petCrop.width == w && petCrop.height == h) {
-                petCrop
-            } else {
-                runCatching { Bitmap.createScaledBitmap(petCrop, w, h, true) }.getOrNull() ?: return@synchronized null
+            val validMask = foregroundMask?.takeIf {
+                maskWidth >= 8 && maskHeight >= 8 && it.size >= maskWidth * maskHeight
             }
+            val bodyPrep = prepareAspectPreservingSquare224(petCrop, preScaledBody224) ?: return@synchronized null
             try {
                 val pixels = reusablePixels?.takeIf { it.size == w * h }
                     ?: IntArray(w * h).also { reusablePixels = it }
-                resized.getPixels(pixels, 0, w, 0, 0, w, h)
-                if (foregroundMask != null && maskWidth >= 8 && maskHeight >= 8 &&
-                    foregroundMask.size >= maskWidth * maskHeight
-                ) {
-                    applySoftForegroundMaskInPlace(pixels, w, h, foregroundMask, maskWidth, maskHeight)
-                }
-                val v1 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = false)
-                val v2 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = true)
+                bodyPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                val bodyAlpha = buildLetterboxedPixelAlpha(
+                    width = w,
+                    height = h,
+                    contentDx = bodyPrep.dx,
+                    contentDy = bodyPrep.dy,
+                    contentW = bodyPrep.dw,
+                    contentH = bodyPrep.dh,
+                    mask = validMask,
+                    maskWidth = maskWidth,
+                    maskHeight = maskHeight
+                )
+                // Zero-cost illumination-invariant flip TTA: sample ONLY active content rect
+                // (excluding synthetic RGB(124,116,104) letterbox bars!) and convert linear gains
+                // to sRGB via `g^(1/2.2)` so flipped passes never over-correct by g^2.2!
+                val wbGains = PetRecognitionEngine.computeBackgroundAnchoredIlluminantGains(
+                    argbPixels = pixels,
+                    width = w,
+                    height = h,
+                    pixelAlpha = bodyAlpha,
+                    contentLeft = bodyPrep.dx,
+                    contentTop = bodyPrep.dy,
+                    contentWidth = bodyPrep.dw,
+                    contentHeight = bodyPrep.dh
+                )
+                val strongCast = kotlin.math.abs(wbGains[0] / wbGains[2].coerceAtLeast(0.1f) - 1f) > 0.25f
+                val mildFlipGains = if (strongCast) {
+                    fun linearToMildSrgbGain(gLin: Float, lo: Float, hi: Float): Float {
+                        val mildLin = (1f + (gLin - 1f) * 0.50f).coerceIn(lo, hi)
+                        return Math.pow(mildLin.toDouble(), 1.0 / 2.2).toFloat()
+                    }
+                    floatArrayOf(
+                        linearToMildSrgbGain(wbGains[0], 0.72f, 1.35f),
+                        linearToMildSrgbGain(wbGains[1], 0.85f, 1.18f),
+                        linearToMildSrgbGain(wbGains[2], 0.72f, 1.48f)
+                    )
+                } else null
+                val v1 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = false, pixelAlpha = bodyAlpha)
+                val v2 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = true, pixelAlpha = bodyAlpha, chromaticGains = mildFlipGains)
                 val bodyVec = when {
                     v1 != null && v2 != null -> FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
                     v1 != null -> v1
@@ -244,11 +364,12 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 val targetDim = expectedDinoDim
                 if (bodyVec != null && (bodyVec.size == targetDim || bodyVec.size == DINOV2_BASE_DIM || bodyVec.size == DINOV2_DIM)) {
                     val actualDim = bodyVec.size
-                    // Dual-crop Mask-Anchored Head/Upper-Body + Whole-Body DINOv2 Fusion (anchors dynamically
-                    // onto the upper foreground silhouette so off-center curled pets get a crisp head lock!)
+                    // Dual-crop Mask-Anchored Head/Upper-Body + Whole-Body DINOv2 Fusion: crops directly
+                    // from full-res `petCrop` with aspect preservation + horizontal-flip TTA, and dials
+                    // down head weight on horizontal lying pets so a cat's spine doesn't overpower body markings!
                     val fused = if (petCrop.width >= 120 && petCrop.height >= 120) {
                         val headBox = computeMaskAnchoredHeadCropRect(
-                            mask = foregroundMask,
+                            mask = validMask,
                             maskWidth = maskWidth,
                             maskHeight = maskHeight
                         )
@@ -259,39 +380,46 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         val headRaw = runCatching {
                             Bitmap.createBitmap(petCrop, hx0, hy0, hx1 - hx0, hy1 - hy0)
                         }.getOrNull()
-                        val headScaled = if (headRaw != null) {
+                        val headPrep = if (headRaw != null) {
                             try {
-                                runCatching { Bitmap.createScaledBitmap(headRaw, w, h, true) }.getOrNull()
+                                prepareAspectPreservingSquare224(headRaw)
                             } finally {
                                 if (headRaw !== petCrop) headRaw.recycle()
                             }
                         } else null
-                        val headVec = if (headScaled != null) {
+                        val headVec = if (headPrep != null) {
                             try {
-                                headScaled.getPixels(pixels, 0, w, 0, 0, w, h)
-                                if (foregroundMask != null && maskWidth >= 8 && maskHeight >= 8 &&
-                                    foregroundMask.size >= maskWidth * maskHeight
-                                ) {
-                                    applySubRectSoftForegroundMaskInPlace(
-                                        pixels = pixels,
-                                        width = w,
-                                        height = h,
-                                        mask = foregroundMask,
-                                        maskWidth = maskWidth,
-                                        maskHeight = maskHeight,
-                                        normLeft = headBox.left,
-                                        normTop = headBox.top,
-                                        normRight = headBox.right,
-                                        normBottom = headBox.bottom
-                                    )
+                                headPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                                val headAlpha = buildLetterboxedPixelAlpha(
+                                    width = w,
+                                    height = h,
+                                    contentDx = headPrep.dx,
+                                    contentDy = headPrep.dy,
+                                    contentW = headPrep.dw,
+                                    contentH = headPrep.dh,
+                                    mask = validMask,
+                                    maskWidth = maskWidth,
+                                    maskHeight = maskHeight,
+                                    normLeft = headBox.left,
+                                    normTop = headBox.top,
+                                    normRight = headBox.right,
+                                    normBottom = headBox.bottom
+                                )
+                                val hv1 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = false, pixelAlpha = headAlpha)
+                                val hv2 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = true, pixelAlpha = headAlpha, chromaticGains = mildFlipGains)
+                                when {
+                                    hv1 != null && hv2 != null -> FaceClusteringEngine.averageNormalizedEmbeddings(listOf(hv1, hv2))
+                                    hv1 != null -> hv1
+                                    else -> hv2
                                 }
-                                runDinoSinglePass(dino, pixels, w, h, flipHorizontal = false)
                             } finally {
-                                headScaled.recycle()
+                                if (headPrep.ownsBitmap) headPrep.bitmap.recycle()
                             }
                         } else null
                         if (headVec != null && headVec.size == actualDim) {
-                            fuseDualCropPetVectors(bodyVec, headVec, headWeight = 0.25f)
+                            val isHorizontalLyingPet = petCrop.width > petCrop.height * 1.35f
+                            val effHeadWeight = if (isHorizontalLyingPet) 0.22f else HEAD_CROP_FUSION_WEIGHT
+                            fuseDualCropPetVectors(bodyVec, headVec, headWeight = effHeadWeight)
                         } else {
                             bodyVec
                         }
@@ -301,7 +429,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     return@synchronized fused
                 }
             } finally {
-                if (resized !== petCrop) resized.recycle()
+                if (bodyPrep.ownsBitmap) bodyPrep.bitmap.recycle()
             }
         }
 
@@ -324,6 +452,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 foregroundMask.size >= maskWidth * maskHeight
             ) {
                 applySoftForegroundMaskInPlace(pixels, w, h, foregroundMask, maskWidth, maskHeight)
+            } else {
+                applyFallbackCornerVignetteInPlace(pixels, w, h)
             }
             val v1 = runSinglePass(interp, pixels, w, h, flipHorizontal = false)
             val v2 = runSinglePass(interp, pixels, w, h, flipHorizontal = true)
@@ -440,13 +570,236 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         const val DINOV2_BASE_DIM = 768
         const val DINOV2_DIM = 384
         private const val DEFAULT_INPUT_SIZE = 224
+        private const val DINO_PATCH_SIZE = 14
         private const val NEUTRAL_BG_GRAY = 128
+        private const val IMAGENET_ZERO_R = 124
+        private const val IMAGENET_ZERO_G = 116
+        private const val IMAGENET_ZERO_B = 104
+        internal const val HEAD_CROP_FUSION_WEIGHT = 0.38f
+        internal const val MASKED_PATCH_POOL_WEIGHT = 0.45f
         private const val MEAN_R = 0.485f
         private const val MEAN_G = 0.456f
         private const val MEAN_B = 0.406f
         private const val INV_STD_R = 1f / 0.229f
         private const val INV_STD_G = 1f / 0.224f
         private const val INV_STD_B = 1f / 0.225f
+
+        internal fun zeroCenterAndNormalizeStatic(vec: FloatArray): FloatArray {
+            if (vec.isEmpty()) return vec
+            var sum = 0.0
+            for (v in vec) if (v.isFinite()) sum += v.toDouble()
+            val mean = (sum / vec.size.toDouble()).toFloat()
+            return FaceClusteringEngine.l2Normalize(FloatArray(vec.size) { i ->
+                val v = vec[i]
+                if (v.isFinite()) v - mean else 0f
+            })
+        }
+
+        /**
+         * Builds a per-pixel `[0..1]` foreground alpha map aligned with a letterboxed square frame
+         * `(contentDx, contentDy, contentW, contentH)`: pixels outside the content rect are `0f`,
+         * pixels inside use the soft YOLO foreground mask (or soft radial corner vignette when no
+         * mask exists).
+         */
+        internal fun buildLetterboxedPixelAlpha(
+            width: Int,
+            height: Int,
+            contentDx: Int,
+            contentDy: Int,
+            contentW: Int,
+            contentH: Int,
+            mask: FloatArray? = null,
+            maskWidth: Int = 0,
+            maskHeight: Int = 0,
+            normLeft: Float = 0f,
+            normTop: Float = 0f,
+            normRight: Float = 1f,
+            normBottom: Float = 1f
+        ): FloatArray {
+            val out = FloatArray(width * height)
+            val cw = contentW.coerceAtLeast(1)
+            val ch = contentH.coerceAtLeast(1)
+            val validMask = mask?.takeIf { maskWidth >= 8 && maskHeight >= 8 && it.size >= maskWidth * maskHeight }
+            val wSpan = (normRight - normLeft).coerceAtLeast(0.05f)
+            val hSpan = (normBottom - normTop).coerceAtLeast(0.05f)
+            val invCw = 1f / cw.toFloat()
+            val invCh = 1f / ch.toFloat()
+            val halfCw = (cw - 1).coerceAtLeast(1) * 0.5f
+            val halfCh = (ch - 1).coerceAtLeast(1) * 0.5f
+            val innerR = 0.82f
+            val fadeSpan = 0.48f
+
+            val yEnd = (contentDy + ch).coerceAtMost(height)
+            val xEnd = (contentDx + cw).coerceAtMost(width)
+            for (y in contentDy.coerceAtLeast(0) until yEnd) {
+                val cy = y - contentDy
+                val rowOff = y * width
+                if (validMask != null) {
+                    val my = ((normTop + (cy * invCh) * hSpan) * maskHeight).toInt().coerceIn(0, maskHeight - 1)
+                    val maskRow = my * maskWidth
+                    for (x in contentDx.coerceAtLeast(0) until xEnd) {
+                        val cx = x - contentDx
+                        val mx = ((normLeft + (cx * invCw) * wSpan) * maskWidth).toInt().coerceIn(0, maskWidth - 1)
+                        val m = validMask[maskRow + mx]
+                        out[rowOff + x] = if (m >= 0.55f) 1f else ((m - 0.18f) / 0.37f).coerceIn(0f, 1f)
+                    }
+                } else {
+                    val ny = (cy - halfCh) / halfCh
+                    val ny2 = ny * ny
+                    for (x in contentDx.coerceAtLeast(0) until xEnd) {
+                        val cx = x - contentDx
+                        val nx = (cx - halfCw) / halfCw
+                        val r2 = nx * nx + ny2
+                        out[rowOff + x] = if (r2 <= innerR * innerR) {
+                            1f
+                        } else {
+                            val r = sqrt(r2)
+                            val t = ((r - innerR) / fadeSpan).coerceIn(0f, 1f)
+                            1f - (t * t * 0.82f)
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        /** Downsamples per-pixel alpha onto the DINOv2 `16×16` patch grid (matching `flipHorizontal`). */
+        internal fun computeFlippedPatchAlphaWeights(
+            pixelAlpha: FloatArray,
+            width: Int,
+            height: Int,
+            patchSize: Int = DINO_PATCH_SIZE,
+            flipHorizontal: Boolean = false
+        ): FloatArray {
+            val gridW = width / patchSize
+            val gridH = height / patchSize
+            val out = FloatArray(gridW * gridH)
+            val invCell = 1f / (patchSize * patchSize).toFloat()
+            for (py in 0 until gridH) {
+                val y0 = py * patchSize
+                for (px in 0 until gridW) {
+                    val x0 = px * patchSize
+                    var sum = 0f
+                    for (dy in 0 until patchSize) {
+                        val row = (y0 + dy) * width
+                        for (dx in 0 until patchSize) {
+                            val sx = x0 + dx
+                            val srcX = if (flipHorizontal) (width - 1 - sx) else sx
+                            sum += pixelAlpha[row + srcX]
+                        }
+                    }
+                    out[py * gridW + px] = (sum * invCell).coerceIn(0f, 1f)
+                }
+            }
+            return out
+        }
+
+        /**
+         * SOTA DINOv2 Foreground-Masked Patch Pooling fused with CLS (`0.55 * CLS + 0.45 * MaskedPatch`):
+         *  1. Skips register tokens automatically when `numTokens == 1 + 4 + 256` (`dinov2-with-registers`).
+         *  2. Rejects high-norm ViT register-artifact scratchpad patches (`norm > 2.15 * median`,
+         *     Darcet et al. ICLR 2024) on vanilla `dinov2-base` so 1–2 outlier tokens never drown out
+         *     120 genuine fur/facial patches!
+         *  3. Applies per-patch L2 normalization + Signed-GeM (`p = 2.5`, Radenović TPAMI 2018) to
+         *     sharpen discriminative markings (forehead stripes, nose blaze, eye rims) over solid fur,
+         *     followed by mild Signed Square Root (SSR, `alpha = 0.72`) burstiness suppression!
+         */
+        internal fun poolDinoClsAndMaskedPatches(
+            allTokens: FloatArray,
+            numTokens: Int,
+            dim: Int,
+            patchWeights: FloatArray,
+            patchBlendWeight: Float = MASKED_PATCH_POOL_WEIGHT
+        ): FloatArray {
+            if (dim <= 0 || allTokens.size < dim) return FloatArray(0)
+            val cls = FloatArray(dim) { i -> allTokens[i] }
+            val clsNorm = zeroCenterAndNormalizeStatic(cls)
+            val patchCount = patchWeights.size.coerceAtMost(numTokens - 1)
+            if (patchCount <= 0) return clsNorm
+            // Skip CLS token (index 0) and any register tokens (indices 1..4 on 261-token models)
+            val patchStartToken = (numTokens - patchCount).coerceAtLeast(1)
+            if (allTokens.size < (patchStartToken + patchCount) * dim) return clsNorm
+
+            // 1. Compute per-patch L2 norms across active foreground patches
+            val fgIndices = ArrayList<Int>(patchCount)
+            val fgNorms = ArrayList<Float>(patchCount)
+            val allNorms = FloatArray(patchCount)
+            for (p in 0 until patchCount) {
+                val w = patchWeights[p]
+                if (w < 0.01f) continue
+                val off = (patchStartToken + p) * dim
+                var sumSq = 0.0
+                for (d in 0 until dim) {
+                    val v = allTokens[off + d].toDouble()
+                    sumSq += v * v
+                }
+                val norm = kotlin.math.sqrt(sumSq).toFloat()
+                allNorms[p] = norm
+                if (w >= 0.25f && norm > 1e-5f) {
+                    fgIndices.add(p)
+                    fgNorms.add(norm)
+                }
+            }
+
+            // 2. Darcet et al. (ICLR 2024) high-norm register-artifact outlier rejection (> 2.15 * median)
+            val cleanFg = if (fgIndices.size >= 4) {
+                val sortedNorms = fgNorms.toFloatArray().also { java.util.Arrays.sort(it) }
+                val medianNorm = sortedNorms[sortedNorms.size / 2]
+                val maxAllowedNorm = medianNorm * 2.15f
+                val filtered = fgIndices.filter { allNorms[it] <= maxAllowedNorm }
+                if (filtered.size >= 4) filtered else fgIndices
+            } else {
+                // Fallback for sparse/tiny masks: any patch with weight > 0.01
+                (0 until patchCount).filter { patchWeights[it] > 0.01f && allNorms[it] > 1e-5f }
+            }
+            if (cleanFg.isEmpty()) return clsNorm
+
+            // 3. Per-patch L2 normalization + fast Signed-GeM pooling (p = 2.5 via x^2 * sqrt(x), ~15x faster than pow!)
+            val invGemP = 1.0 / 2.5
+            val acc = DoubleArray(dim)
+            var weightSum = 0.0
+            for (p in cleanFg) {
+                val w = patchWeights[p].toDouble()
+                val invNorm = 1.0 / allNorms[p].toDouble()
+                val off = (patchStartToken + p) * dim
+                for (d in 0 until dim) {
+                    val u = allTokens[off + d].toDouble() * invNorm
+                    val absU = kotlin.math.abs(u)
+                    if (absU > 1e-9) {
+                        val mag = absU * absU * kotlin.math.sqrt(absU)
+                        acc[d] += if (u >= 0.0) w * mag else -w * mag
+                    }
+                }
+                weightSum += w
+            }
+            if (weightSum <= 1e-5) return clsNorm
+
+            val invW = 1.0 / weightSum
+            val pooled = FloatArray(dim) { d ->
+                val s = acc[d] * invW
+                val absS = kotlin.math.abs(s)
+                if (absS <= 1e-12) 0f
+                else {
+                    val g = Math.pow(absS, invGemP).toFloat()
+                    if (s >= 0.0) g else -g
+                }
+            }
+            val patchNorm = zeroCenterAndNormalizeStatic(pooled)
+            val pw = patchBlendWeight.coerceIn(0f, 0.7f)
+            val cw = 1f - pw
+            // 4. Mild Signed Square Root (SSR, alpha = 0.72) burstiness suppression before final L2-norm
+            val ssrAlpha = 0.72
+            val fused = FloatArray(dim) { d ->
+                val raw = (clsNorm[d] * cw + patchNorm[d] * pw).toDouble()
+                val absR = kotlin.math.abs(raw)
+                if (absR <= 1e-12) 0f
+                else {
+                    val v = Math.pow(absR, ssrAlpha).toFloat()
+                    if (raw >= 0.0) v else -v
+                }
+            }
+            return FaceClusteringEngine.l2Normalize(fused)
+        }
 
         /**
          * Softly blends non-animal exterior pixels toward neutral mid-gray `#808080` while keeping
@@ -518,6 +871,46 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     val nr = (NEUTRAL_BG_GRAY + (r - NEUTRAL_BG_GRAY) * alpha).toInt().coerceIn(0, 255)
                     val ng = (NEUTRAL_BG_GRAY + (g - NEUTRAL_BG_GRAY) * alpha).toInt().coerceIn(0, 255)
                     val nb = (NEUTRAL_BG_GRAY + (b - NEUTRAL_BG_GRAY) * alpha).toInt().coerceIn(0, 255)
+                    pixels[pxRow + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                }
+            }
+        }
+
+        /**
+         * Soft radial outer-corner neutral `#808080` vignette used ONLY when no YOLO foreground
+         * segmentation mask is available: leaves the entire central subject (`r <= 0.82`) 100%
+         * untouched while fading far background corners (`r >= 0.82 .. 1.41`) toward neutral gray
+         * so furniture, tables, and floor textures stop dominating deep DINOv2 embeddings.
+         */
+        internal fun applyFallbackCornerVignetteInPlace(
+            pixels: IntArray,
+            width: Int,
+            height: Int
+        ) {
+            if (width <= 0 || height <= 0 || pixels.size < width * height) return
+            val halfW = (width - 1).coerceAtLeast(1) * 0.5f
+            val halfH = (height - 1).coerceAtLeast(1) * 0.5f
+            val innerR = 0.82f
+            val fadeSpan = 0.48f
+            for (y in 0 until height) {
+                val ny = (y - halfH) / halfH
+                val ny2 = ny * ny
+                val pxRow = y * width
+                for (x in 0 until width) {
+                    val nx = (x - halfW) / halfW
+                    val r2 = nx * nx + ny2
+                    if (r2 <= innerR * innerR) continue
+                    val r = kotlin.math.sqrt(r2)
+                    val t = ((r - innerR) / fadeSpan).coerceIn(0f, 1f)
+                    // Keep at least 18% original edge context so ears touching a corner stay visible
+                    val alpha = 1f - (t * t * 0.82f)
+                    val px = pixels[pxRow + x]
+                    val cr = (px shr 16) and 0xFF
+                    val cg = (px shr 8) and 0xFF
+                    val cb = px and 0xFF
+                    val nr = (NEUTRAL_BG_GRAY + (cr - NEUTRAL_BG_GRAY) * alpha).toInt().coerceIn(0, 255)
+                    val ng = (NEUTRAL_BG_GRAY + (cg - NEUTRAL_BG_GRAY) * alpha).toInt().coerceIn(0, 255)
+                    val nb = (NEUTRAL_BG_GRAY + (cb - NEUTRAL_BG_GRAY) * alpha).toInt().coerceIn(0, 255)
                     pixels[pxRow + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                 }
             }

@@ -22,6 +22,7 @@ import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
 import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
@@ -1449,40 +1450,132 @@ class PersonDetailViewModel(
         val searched = if (rawQuery.isEmpty()) {
             structurallyFiltered
         } else {
-            val tokens = rawQuery.split(Regex("\\s+")).map { it.removePrefix("#").trim() }.filter { it.isNotEmpty() }
-            val exactMatches = structurallyFiltered.filter { item ->
-                val loc = enrich.locationsByItem[item.id]
-                val ann = enrich.annotationsByItem[item.id]
-                val ocr = enrich.ocrByItem[item.id]
-                val smart = enrich.smartIndexByItem[item.id]
-                val names = content.peopleNamesByItem[item.id]
-                tokens.all { tok -> matchesPersonPhotoToken(item, loc, ann, ocr, smart, names, tok) }
+            val parsed = SemanticEmbeddingCodec.parsePersonAndSceneQuery(rawQuery, emptyList())
+            val hasParsedScope = parsed.excludePeople ||
+                parsed.yearFilter != null ||
+                parsed.negatedSceneTerms.isNotEmpty()
+            val negTermVecs: List<Pair<String, FloatArray>> = if (hasSemanticEmbeddings && parsed.negatedSceneTerms.isNotEmpty()) {
+                parsed.negatedSceneTerms.mapNotNull { term ->
+                    smartRecognitionManager.encodeSemanticQuery(term)?.let { term to it }
+                }
+            } else {
+                emptyList()
             }
-            if (hasSemanticEmbeddings && rawQuery.length >= 3) {
-                val queryVec = smartRecognitionManager.encodeSemanticQuery(rawQuery)
-                if (queryVec != null) {
-                    val blobsById = HashMap<String, ByteArray>(structurallyFiltered.size)
-                    for (item in structurallyFiltered) {
-                        val blob = enrich.smartIndexByItem[item.id]?.semanticEmbeddingBlob
-                        if (blob != null && blob.size == queryVec.size) {
-                            blobsById[item.id] = blob
+            val scopedCandidates = if (hasParsedScope) {
+                structurallyFiltered.filter { item ->
+                    if (parsed.excludePeople && item.id !in content.soloPhotoIds) return@filter false
+                    if (parsed.yearFilter != null && yearOf(item) != parsed.yearFilter) return@filter false
+                    val loc = enrich.locationsByItem[item.id]
+                    val ann = enrich.annotationsByItem[item.id]
+                    val ocr = enrich.ocrByItem[item.id]
+                    val smart = enrich.smartIndexByItem[item.id]
+                    val names = content.peopleNamesByItem[item.id]
+                    for (negTerm in parsed.negatedSceneTerms) {
+                        if (scorePersonPhotoToken(item, loc, ann, ocr, smart, names, negTerm).first > 0f) {
+                            return@filter false
                         }
                     }
-                    val semanticRanked = SemanticEmbeddingCodec.rankMatches(
-                        queryNorm = queryVec,
-                        photoBlobs = blobsById,
-                        rawQuery = rawQuery
-                    )
-                    if (semanticRanked.isNotEmpty()) {
-                        val exactIds = exactMatches.mapTo(HashSet(exactMatches.size * 2)) { it.id }
-                        val itemById = structurallyFiltered.associateBy { it.id }
-                        val extraVisual = semanticRanked.keys.mapNotNull { id ->
-                            if (id in exactIds) null else itemById[id]
+                    val blob = smart?.semanticEmbeddingBlob
+                    if (blob != null && negTermVecs.isNotEmpty()) {
+                        for ((negTerm, nv) in negTermVecs) {
+                            if (blob.size == nv.size) {
+                                val visThresh = SemanticEmbeddingCodec.minimumMatchScore(negTerm, embeddingDim = nv.size)
+                                if (SemanticEmbeddingCodec.scoreQueryAgainstInt8(nv, blob) >= visThresh) {
+                                    return@filter false
+                                }
+                            }
                         }
-                        if (exactMatches.isEmpty()) extraVisual else exactMatches + extraVisual
-                    } else exactMatches
-                } else exactMatches
-            } else exactMatches
+                    }
+                    true
+                }
+            } else {
+                structurallyFiltered
+            }
+
+            val sceneQuery = if (hasParsedScope) parsed.remainingSceneQuery else rawQuery
+            val effectiveTokens = sceneQuery.split(Regex("\\s+")).map { it.removePrefix("#").trim() }.filter { it.isNotEmpty() }
+            if (hasParsedScope && effectiveTokens.isEmpty()) {
+                scopedCandidates
+            } else {
+                val lexicalScored = ArrayList<Pair<MediaItem, Float>>(32)
+                val exactStructuralIds = HashSet<String>(32)
+                val allTokenMatches = ArrayList<MediaItem>(32)
+                for (item in scopedCandidates) {
+                    val loc = enrich.locationsByItem[item.id]
+                    val ann = enrich.annotationsByItem[item.id]
+                    val ocr = enrich.ocrByItem[item.id]
+                    val smart = enrich.smartIndexByItem[item.id]
+                    val names = content.peopleNamesByItem[item.id]
+                    var matchedCount = 0
+                    var structuralCount = 0
+                    var scoreSum = 0f
+                    for (tok in effectiveTokens) {
+                        val (w, isStructural) = scorePersonPhotoToken(item, loc, ann, ocr, smart, names, tok)
+                        if (w > 0f) {
+                            matchedCount++
+                            if (isStructural) structuralCount++
+                            scoreSum += w
+                        }
+                    }
+                    if (matchedCount == effectiveTokens.size) {
+                        allTokenMatches.add(item)
+                        lexicalScored.add(item to (scoreSum * 1.5f))
+                        if (structuralCount == effectiveTokens.size) exactStructuralIds.add(item.id)
+                    } else if (matchedCount > 0 && hasSemanticEmbeddings && effectiveTokens.size >= 2) {
+                        lexicalScored.add(item to scoreSum)
+                    }
+                }
+                if (hasSemanticEmbeddings && sceneQuery.length >= 2 && scopedCandidates.isNotEmpty()) {
+                    val queryVec = smartRecognitionManager.encodeSemanticQuery(sceneQuery)
+                    if (queryVec != null) {
+                        val blobsById = HashMap<String, ByteArray>(scopedCandidates.size)
+                        for (item in scopedCandidates) {
+                            val blob = enrich.smartIndexByItem[item.id]?.semanticEmbeddingBlob
+                            if (blob != null && blob.size == queryVec.size) {
+                                blobsById[item.id] = blob
+                            }
+                        }
+                        val libraryBlobs = HashMap<String, ByteArray>(enrich.smartIndexByItem.size)
+                        for ((id, entry) in enrich.smartIndexByItem) {
+                            if (entry.semanticEmbeddingBlob.size == queryVec.size) {
+                                libraryBlobs[id] = entry.semanticEmbeddingBlob
+                            }
+                        }
+                        val negVecs = negTermVecs.map { it.second }
+                        val conjParts = SemanticEmbeddingCodec.splitConjunctionQuery(sceneQuery)
+                        val conjVecs = if (conjParts.size >= 2) {
+                            conjParts.mapNotNull { part -> smartRecognitionManager.encodeSemanticQuery(part) }
+                        } else {
+                            emptyList()
+                        }
+                        val hubness = smartRecognitionManager.getSemanticHubnessBaselines(libraryBlobs)
+                        val semanticRanked = SemanticEmbeddingCodec.rankMatches(
+                            queryNorm = queryVec,
+                            photoBlobs = blobsById,
+                            rawQuery = sceneQuery,
+                            hubnessBaselines = hubness,
+                            negativeQueryVecs = negVecs,
+                            conjunctionQueryVecs = conjVecs
+                        )
+                        if (semanticRanked.isNotEmpty()) {
+                            val visualIds = semanticRanked.keys.toList()
+                            val itemById = scopedCandidates.associateBy { it.id }
+                            val visualSet = semanticRanked.keys
+                            val allTokenSet = allTokenMatches.mapTo(HashSet(allTokenMatches.size * 2)) { it.id }
+                            val qualifiedLexicalIds = lexicalScored
+                                .filter { (it.first.id in allTokenSet) || (it.first.id in visualSet) }
+                                .sortedByDescending { it.second }
+                                .map { it.first.id }
+                            val fusedIds = SemanticEmbeddingCodec.fuseWeightedRrf(
+                                lexicalRankedIds = qualifiedLexicalIds,
+                                visualRankedIds = visualIds,
+                                exactStructuralIds = exactStructuralIds
+                            )
+                            fusedIds.mapNotNull { itemById[it] }
+                        } else allTokenMatches
+                    } else allTokenMatches
+                } else allTokenMatches
+            }
         }
 
         val sortedPhotos = when (params.sortMode) {
@@ -2042,6 +2135,55 @@ class PersonDetailViewModel(
         }
     }
 
+    fun updatePetSpecies(newSpecies: PetRecognitionEngine.PetSpecies) {
+        viewModelScope.launch {
+            val changed = smartRecognitionManager.updatePetSpecies(personId, newSpecies)
+            if (changed) {
+                snackbarFlow.value = "Updated pet type to ${newSpecies.displayLabel}"
+            }
+        }
+    }
+
+    /**
+     * Atomically applies an optional pet species update BEFORE renaming or combining clusters inside
+     * a single sequential coroutine, eliminating any race between `updatePetSpecies` and `mergePersons`!
+     */
+    fun renamePersonAndOptionalSpecies(
+        newName: String,
+        newSpecies: PetRecognitionEngine.PetSpecies? = null,
+        mergeIfDuplicate: Boolean = false
+    ) {
+        viewModelScope.launch {
+            val speciesChanged = if (newSpecies != null) {
+                smartRecognitionManager.updatePetSpecies(personId, newSpecies)
+            } else {
+                false
+            }
+            val clean = newName.trim()
+            if (mergeIfDuplicate && clean.isNotEmpty()) {
+                val existing = smartRecognitionManager.findExistingPersonByName(clean, excludePersonId = personId)
+                if (existing != null) {
+                    smartRecognitionManager.mergePersons(
+                        targetPersonId = existing.personId,
+                        sourcePersonIds = listOf(personId),
+                        overrideName = existing.name
+                    )
+                    snackbarFlow.value = "Combined with ${existing.name}"
+                    mergedAwayFlow.value = true
+                    return@launch
+                }
+            }
+            val cameosFound = smartRecognitionManager.renamePerson(personId, clean)
+            snackbarFlow.value = when {
+                clean.isEmpty() && speciesChanged && newSpecies != null -> "Updated pet type to ${newSpecies.displayLabel}"
+                clean.isEmpty() -> "Name cleared"
+                cameosFound > 0 -> "Named \"$clean\" · found $cameosFound background ${if (cameosFound == 1) "cameo" else "cameos"}!"
+                speciesChanged && newSpecies != null -> "Named \"$clean\" (${newSpecies.displayLabel})"
+                else -> "Named \"$clean\""
+            }
+        }
+    }
+
     fun toggleFavorite() {
         viewModelScope.launch { smartRecognitionManager.togglePersonFavorite(personId) }
     }
@@ -2359,7 +2501,7 @@ class PersonDetailViewModel(
         }
     }
 
-    private fun matchesPersonPhotoToken(
+    private fun scorePersonPhotoToken(
         item: MediaItem,
         loc: PhotoLocationEntity?,
         ann: MediaAnnotationEntity?,
@@ -2367,23 +2509,36 @@ class PersonDetailViewModel(
         smart: PhotoSmartIndexEntity?,
         peopleNames: List<String>?,
         token: String
-    ): Boolean {
+    ): Pair<Float, Boolean> {
         val q = token.lowercase(Locale.US)
-        if (item.name.lowercase(Locale.US).contains(q)) return true
-        if (item.monthYearLabel.lowercase(Locale.US).contains(q)) return true
-        if (loc != null && loc.hasLocation) {
-            if (loc.city.lowercase(Locale.US).contains(q) || loc.country.lowercase(Locale.US).contains(q)) return true
+        var best = 0f
+        var isStructural = false
+        if (peopleNames != null && peopleNames.any { it.lowercase(Locale.US).contains(q) }) {
+            best = maxOf(best, 3.0f); isStructural = true
         }
-        if (ann != null) {
-            if (ann.tagsCsv.lowercase(Locale.US).contains(q) || ann.note.lowercase(Locale.US).contains(q)) return true
+        if (loc != null && loc.hasLocation &&
+            (loc.city.lowercase(Locale.US).contains(q) || loc.country.lowercase(Locale.US).contains(q))
+        ) {
+            best = maxOf(best, 2.8f); isStructural = true
         }
-        if (ocr != null && ocr.hasText && ocr.extractedText.lowercase(Locale.US).contains(q)) return true
-        if (smart != null) {
-            if (smart.labelsCsv.lowercase(Locale.US).contains(q)) return true
-            if (SmartObjectVocabulary.tokensMatch(smart.labelSearchTokens, q)) return true
+        if (ann != null && (ann.tagsCsv.lowercase(Locale.US).contains(q) || ann.note.lowercase(Locale.US).contains(q))) {
+            best = maxOf(best, 2.6f); isStructural = true
         }
-        if (peopleNames != null && peopleNames.any { it.lowercase(Locale.US).contains(q) }) return true
-        return false
+        if (item.monthYearLabel.lowercase(Locale.US).contains(q)) {
+            best = maxOf(best, 2.2f); isStructural = true
+        }
+        if (ocr != null && ocr.hasText && ocr.extractedText.lowercase(Locale.US).contains(q)) {
+            best = maxOf(best, 2.0f)
+        }
+        if (smart != null &&
+            (smart.labelsCsv.lowercase(Locale.US).contains(q) || SmartObjectVocabulary.tokensMatch(smart.labelSearchTokens, q))
+        ) {
+            best = maxOf(best, 1.5f)
+        }
+        if (item.name.lowercase(Locale.US).contains(q)) {
+            best = maxOf(best, 1.0f)
+        }
+        return best to isStructural
     }
 
     private fun buildHighlightStory(
