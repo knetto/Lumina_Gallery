@@ -148,7 +148,7 @@ private fun AlbumActionButton(
         verticalArrangement = Arrangement.spacedBy(3.dp),
         modifier = Modifier
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
+            .oneUiClickable(pressedScale = 0.88f, hoveredScale = 1.04f, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
         Icon(

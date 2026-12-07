@@ -1,12 +1,15 @@
 package com.luminagallery.drive.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -138,13 +141,25 @@ fun MultiSelectActionBar(
                     }
                     Spacer(Modifier.width(2.dp))
                     Column {
-                        Text(
-                            text = "$selectedCount selected",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        AnimatedContent(
+                            targetState = selectedCount,
+                            transitionSpec = {
+                                val dir = if (targetState >= initialState) 1 else -1
+                                (slideInVertically(tween(170, easing = OneUiMotion.FluidEasing)) { dir * 10 } + fadeIn(tween(140)))
+                                    .togetherWith(
+                                        slideOutVertically(tween(130, easing = OneUiMotion.FluidEasing)) { -dir * 8 } + fadeOut(tween(100))
+                                    )
+                            },
+                            label = "multiSelectCountRoll"
+                        ) { count ->
+                            Text(
+                                text = "$count selected",
+                                style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         if (!exportProgressText.isNullOrBlank()) {
                             Text(
                                 text = exportProgressText,
@@ -186,6 +201,7 @@ fun MultiSelectActionBar(
                                 DropdownMenu(
                                     expanded = overflowExpanded,
                                     onDismissRequest = { overflowExpanded = false },
+                                    shape = RoundedCornerShape(22.dp),
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
                                 ) {
                                     overflowActions.forEach { action ->
@@ -225,9 +241,11 @@ private fun ActionIconPill(
     contentDescription: String,
     onClick: () -> Unit
 ) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.size(40.dp)
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .oneUiClickable(pressedScale = 0.86f, hoveredScale = 1.06f, onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,

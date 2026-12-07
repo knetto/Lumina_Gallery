@@ -71,7 +71,11 @@ sealed interface TeachAiReviewItemUi {
         val faceId: String,
         val item: MediaItem,
         val cropPath: String?,
-        val similarity: Float
+        val similarity: Float,
+        val bboxLeft: Float = 0f,
+        val bboxTop: Float = 0f,
+        val bboxRight: Float = 0f,
+        val bboxBottom: Float = 0f
     ) : TeachAiReviewItemUi
 
     @Immutable
@@ -81,7 +85,11 @@ sealed interface TeachAiReviewItemUi {
         val faceId: String,
         val item: MediaItem,
         val cropPath: String?,
-        val similarity: Float
+        val similarity: Float,
+        val bboxLeft: Float = 0f,
+        val bboxTop: Float = 0f,
+        val bboxRight: Float = 0f,
+        val bboxBottom: Float = 0f
     ) : TeachAiReviewItemUi
 
     @Immutable
@@ -91,9 +99,40 @@ sealed interface TeachAiReviewItemUi {
         val faceId: String,
         val item: MediaItem,
         val qualityScore: Float,
-        val cropPath: String?
+        val cropPath: String?,
+        val bboxLeft: Float = 0f,
+        val bboxTop: Float = 0f,
+        val bboxRight: Float = 0f,
+        val bboxBottom: Float = 0f
     ) : TeachAiReviewItemUi
 }
+
+@Immutable
+data class CombineCandidateUi(
+    val person: PersonSummary,
+    val visualSimilarity: Float,
+    val similarityPercent: Int,
+    val sharedFamilyCount: Int,
+    val isEarlierEra: Boolean,
+    val isYouthCluster: Boolean,
+    val sharesPhoto: Boolean,
+    val tier: FaceClusteringEngine.CombineMatchTier,
+    val subtitleHint: String
+) {
+    val isSuggested: Boolean
+        get() = tier == FaceClusteringEngine.CombineMatchTier.STRONG ||
+            tier == FaceClusteringEngine.CombineMatchTier.LIKELY ||
+            tier == FaceClusteringEngine.CombineMatchTier.EARLIER_ERA
+}
+
+@Immutable
+data class ReassignCandidateUi(
+    val person: PersonSummary,
+    val similarity: Float,
+    val similarityPercent: Int,
+    val isLikelyMatch: Boolean,
+    val alreadyInPhoto: Boolean
+)
 
 /**
  * Pure-Kotlin queue stabilizer for interactive People & Pets review prompts
@@ -528,7 +567,11 @@ class PeopleViewModel(
                                     faceId = item.match.faceId,
                                     item = media,
                                     cropPath = item.match.cropPath,
-                                    similarity = item.match.similarity
+                                    similarity = item.match.similarity,
+                                    bboxLeft = item.match.bboxLeft,
+                                    bboxTop = item.match.bboxTop,
+                                    bboxRight = item.match.bboxRight,
+                                    bboxBottom = item.match.bboxBottom
                                 )
                             }
                             is TeachAiReviewItem.UncertainOutlier -> mediaById[item.match.itemId]?.let { media ->
@@ -538,7 +581,11 @@ class PeopleViewModel(
                                     faceId = item.match.faceId,
                                     item = media,
                                     cropPath = item.match.cropPath,
-                                    similarity = item.match.similarity
+                                    similarity = item.match.similarity,
+                                    bboxLeft = item.match.bboxLeft,
+                                    bboxTop = item.match.bboxTop,
+                                    bboxRight = item.match.bboxRight,
+                                    bboxBottom = item.match.bboxBottom
                                 )
                             }
                             is TeachAiReviewItem.SuspiciousUnnamed -> mediaById[item.itemId]?.let { media ->
@@ -903,6 +950,24 @@ class PeopleViewModel(
         }
     }
 
+    /**
+     * Ranks all visible same-kind people/pets from highest to lowest AI match likelihood against
+     * [sourcePersonId] for the single-person "Combine with…" dialog on PeopleScreen.
+     */
+    fun rankCombineCandidatesForPerson(sourcePersonId: String): List<CombineCandidateUi> {
+        val visible = uiState.value.visiblePersons
+        val source = visible.firstOrNull { it.personId == sourcePersonId } ?: return emptyList()
+        val others = visible.filter { it.personId != sourcePersonId && it.entityKind == source.entityKind }
+        if (others.isEmpty()) return emptyList()
+        return buildRankedCombineCandidates(
+            current = source,
+            sameKindOthers = others,
+            rawPersons = smartRecognitionManager.allPersonsFlow.value,
+            allFaces = smartRecognitionManager.allActiveLightFacesFlow.value,
+            rejectedPairs = smartRecognitionManager.rejectedMergePairsFlow.value
+        )
+    }
+
     fun clearSnackbar() {
         snackbarFlow.value = null
     }
@@ -1024,6 +1089,7 @@ data class PersonDetailUiState(
     val faceCropByItemId: Map<String, String> = emptyMap(),
     val otherPersons: List<PersonSummary> = emptyList(),
     val linkableEarlierCandidates: List<LinkableAgeCandidateUi> = emptyList(),
+    val combineCandidates: List<CombineCandidateUi> = emptyList(),
     val possibleMatches: List<PossibleFaceMatchUi> = emptyList(),
     val possibleMatchesDismissed: Boolean = false,
     val uncertainFaces: List<UncertainFaceMatchUi> = emptyList(),
@@ -1225,6 +1291,18 @@ class PersonDetailViewModel(
             emptyList()
         }
 
+        val combineCandidates = if (current != null) {
+            buildRankedCombineCandidates(
+                current = current,
+                sameKindOthers = others.filter { it.entityKind == current.entityKind },
+                rawPersons = rawPersons,
+                allFaces = allFaces,
+                rejectedPairs = rejectedPairs
+            )
+        } else {
+            emptyList()
+        }
+
         // O(K log K) on just this person's photos instead of sorting the entire 20k-item library!
         val personPhotos = if (current != null) {
             val targetIds = if (activeCompanion != null) activeCompanion.photoIds else current.photoIds
@@ -1298,6 +1376,7 @@ class PersonDetailViewModel(
             availableYears = availableYears,
             otherPersons = others,
             linkableEarlier = linkableEarlier,
+            combineCandidates = combineCandidates,
             frequentCompanions = companions,
             selectedCompanion = activeCompanion
         )
@@ -1610,6 +1689,7 @@ class PersonDetailViewModel(
             faceCropByItemId = content.faceCropByItemId,
             otherPersons = content.otherPersons,
             linkableEarlierCandidates = content.linkableEarlier,
+            combineCandidates = content.combineCandidates,
             possibleMatches = inter.possibleMatches,
             possibleMatchesDismissed = inter.possibleMatchesDismissed,
             uncertainFaces = inter.uncertainFaces,
@@ -1786,6 +1866,135 @@ class PersonDetailViewModel(
             if (uncertainFacesFlow.value.isEmpty()) uncertainRefreshTick.update { it + 1 }
             snackbarFlow.value = "Removed from $label"
         }
+    }
+
+    /** Moves a single audited uncertain face directly to another person/pet (or a new group). */
+    fun reassignUncertainFace(
+        match: UncertainFaceMatchUi,
+        targetPersonId: String?,
+        newPersonName: String = ""
+    ) {
+        if (match.faceId in handledUncertainFaceIdsFlow.value) return
+        handledUncertainFaceIdsFlow.update { it + match.faceId }
+        uncertainFacesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
+        val targetSummary = targetPersonId?.let { tid -> uiState.value.otherPersons.firstOrNull { it.personId == tid } }
+        val destLabel = targetSummary?.displayTitle
+            ?: newPersonName.trim().ifBlank { if (uiState.value.person?.isPet == true) "new pet" else "new person" }
+        viewModelScope.launch {
+            smartRecognitionManager.reassignFaceToPerson(
+                faceId = match.faceId,
+                targetPersonId = targetPersonId,
+                newPersonName = newPersonName
+            )
+            if (uncertainFacesFlow.value.isEmpty()) uncertainRefreshTick.update { it + 1 }
+            snackbarFlow.value = "Moved to $destLabel"
+        }
+    }
+
+    /**
+     * Ranks same-kind people/pets from highest to lowest AI similarity against the face(s) in
+     * [photoIds] belonging to the current person (used by "Not [Name]?" reassignment picker).
+     */
+    suspend fun rankReassignCandidatesForSelectedPhotos(photoIds: Set<String>): List<ReassignCandidateUi> {
+        val current = uiState.value.person ?: return emptyList()
+        if (photoIds.isEmpty()) return emptyList()
+        val activeFaces = smartRecognitionManager.getActiveFacesForPhotos(photoIds)
+        val targetEmbeddings = activeFaces
+            .filter { it.personId == personId && it.embeddingBlob.isNotEmpty() }
+            .map { FaceClusteringEngine.decodeEmbedding(it.embeddingBlob) }
+            .filter { it.isNotEmpty() }
+        val alreadyInPhoto = if (photoIds.size == 1) {
+            activeFaces.mapNotNullTo(HashSet()) { f -> f.personId?.takeIf { it != personId } }
+        } else {
+            emptySet()
+        }
+        return rankReassignCandidatesForEmbeddings(
+            current = current,
+            embeddings = targetEmbeddings,
+            alreadyInPhotoIds = alreadyInPhoto
+        )
+    }
+
+    /** Ranks same-kind people/pets from highest to lowest AI similarity for a single audited face. */
+    suspend fun rankReassignCandidatesForFace(faceId: String, itemId: String): List<ReassignCandidateUi> {
+        val current = uiState.value.person ?: return emptyList()
+        val activeFaces = smartRecognitionManager.getActiveFacesForPhotos(listOf(itemId))
+        val targetFace = activeFaces.firstOrNull { it.faceId == faceId }
+        val emb = targetFace?.embeddingBlob?.takeIf { it.isNotEmpty() }
+            ?.let { FaceClusteringEngine.decodeEmbedding(it) }
+            ?.takeIf { it.isNotEmpty() }
+        val alreadyInPhoto = activeFaces.mapNotNullTo(HashSet()) { f -> f.personId?.takeIf { it != personId } }
+        return rankReassignCandidatesForEmbeddings(
+            current = current,
+            embeddings = listOfNotNull(emb),
+            alreadyInPhotoIds = alreadyInPhoto
+        )
+    }
+
+    private fun rankReassignCandidatesForEmbeddings(
+        current: PersonSummary,
+        embeddings: List<FloatArray>,
+        alreadyInPhotoIds: Set<String>
+    ): List<ReassignCandidateUi> {
+        val sameKindOthers = uiState.value.otherPersons.filter { it.entityKind == current.entityKind }
+        if (sameKindOthers.isEmpty()) return emptyList()
+        val entityById = smartRecognitionManager.allPersonsFlow.value.associateBy { it.personId }
+        val otherById = sameKindOthers.associateBy { it.personId }
+        val clusterCandidates = sameKindOthers.mapNotNull { s ->
+            val entity = entityById[s.personId] ?: return@mapNotNull null
+            val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
+            if (centroid.isEmpty()) return@mapNotNull null
+            val protos = if (entity.prototypesBlob.isNotEmpty()) {
+                FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
+            } else emptyList()
+            FaceClusteringEngine.ClusterCandidate(
+                personId = s.personId,
+                centroid = centroid,
+                sampleCount = s.photoCount,
+                isNamed = s.isNamed,
+                photoIds = s.photoIds,
+                memoryId = entity.memoryId,
+                entityKind = entity.entityKind,
+                prototypes = protos
+            )
+        }
+        val rankedPairs = FaceClusteringEngine.rankReassignTargetsForFaces(
+            faceEmbeddings = embeddings,
+            targetEntityKind = current.entityKind,
+            otherClusters = clusterCandidates,
+            alreadyInPhotoIds = alreadyInPhotoIds
+        )
+        val likelyThreshold = if (current.isPet) 0.50f else 0.36f
+        val rankedIds = HashSet<String>(rankedPairs.size * 2)
+        val out = ArrayList<ReassignCandidateUi>(sameKindOthers.size)
+        for ((pid, sim) in rankedPairs) {
+            val summary = otherById[pid] ?: continue
+            rankedIds.add(pid)
+            val pct = (sim * 100f).toInt().coerceIn(0, 99)
+            val inPhoto = pid in alreadyInPhotoIds
+            out.add(
+                ReassignCandidateUi(
+                    person = summary,
+                    similarity = sim,
+                    similarityPercent = pct,
+                    isLikelyMatch = !inPhoto && sim >= likelyThreshold,
+                    alreadyInPhoto = inPhoto
+                )
+            )
+        }
+        for (extra in sameKindOthers) {
+            if (extra.personId in rankedIds) continue
+            out.add(
+                ReassignCandidateUi(
+                    person = extra,
+                    similarity = 0f,
+                    similarityPercent = 0,
+                    isLikelyMatch = false,
+                    alreadyInPhoto = extra.personId in alreadyInPhotoIds
+                )
+            )
+        }
+        return out
     }
 
     fun dismissUncertainFacesBanner() {
@@ -2226,6 +2435,7 @@ class PersonDetailViewModel(
         val availableYears: List<Int>,
         val otherPersons: List<PersonSummary>,
         val linkableEarlier: List<LinkableAgeCandidateUi>,
+        val combineCandidates: List<CombineCandidateUi>,
         val frequentCompanions: List<PersonSummary>,
         val selectedCompanion: PersonSummary?
     )
@@ -2301,4 +2511,124 @@ class PersonDetailViewModel(
             networkMonitor = container.networkMonitor
         ) as T
     }
+}
+
+/**
+ * Shared high-to-low AI combine ranking builder used by both [PersonDetailViewModel] ("Combine with…")
+ * and [PeopleViewModel] (single-person Combine dialog), so every combine picker consistently puts
+ * the strongest visual AI matches first with clear `% match` badges and never hides any same-kind group.
+ */
+internal fun buildRankedCombineCandidates(
+    current: PersonSummary,
+    sameKindOthers: List<PersonSummary>,
+    rawPersons: List<PersonClusterEntity>,
+    allFaces: List<LightFaceRow>,
+    rejectedPairs: Set<String>
+): List<CombineCandidateUi> {
+    if (sameKindOthers.isEmpty()) return emptyList()
+    val entityById = rawPersons.associateBy { it.personId }
+    val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
+        persons = rawPersons,
+        faces = allFaces
+    )
+    fun toClusterCandidate(summary: PersonSummary): FaceClusteringEngine.ClusterCandidate? {
+        val entity = entityById[summary.personId] ?: return null
+        val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
+        if (centroid.isEmpty()) return null
+        val protos = if (entity.prototypesBlob.isNotEmpty()) {
+            FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
+        } else emptyList()
+        val negatives = if (entity.negativePrototypesBlob.isNotEmpty()) {
+            FaceClusteringEngine.decodeNegativePrototypes(entity.negativePrototypesBlob)
+        } else emptyList()
+        return FaceClusteringEngine.ClusterCandidate(
+            personId = summary.personId,
+            centroid = centroid,
+            sampleCount = summary.photoCount,
+            isNamed = summary.isNamed,
+            photoIds = summary.photoIds,
+            memoryId = entity.memoryId,
+            entityKind = entity.entityKind,
+            ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
+            minPhotoEpochMs = entity.minPhotoEpochMs,
+            maxPhotoEpochMs = entity.maxPhotoEpochMs,
+            prototypes = protos,
+            negativePrototypes = negatives,
+            companionAdultCounts = companionsByPerson[summary.personId].orEmpty()
+        )
+    }
+
+    val currentCand = toClusterCandidate(current)
+    val sameKindById = sameKindOthers.associateBy { it.personId }
+    val otherCands = sameKindOthers.mapNotNull(::toClusterCandidate)
+    val out = ArrayList<CombineCandidateUi>(sameKindOthers.size)
+    val seenIds = HashSet<String>(sameKindOthers.size * 2)
+
+    if (currentCand != null && otherCands.isNotEmpty()) {
+        val ranked = FaceClusteringEngine.rankCombineCandidates(
+            target = currentCand,
+            otherClusters = otherCands,
+            rejectedPairs = rejectedPairs
+        )
+        for (rec in ranked) {
+            val summary = sameKindById[rec.personId] ?: continue
+            seenIds.add(rec.personId)
+            val pct = (rec.visualSimilarity * 100f).toInt().coerceIn(0, 99)
+            val ageTag = when {
+                summary.isPet -> summary.petSpeciesLabel
+                summary.isInfantOrToddler -> "Baby / Toddler"
+                summary.isYoungChild -> "Child"
+                else -> null
+            }
+            val parts = buildList {
+                if (rec.sharesPhoto) add("Together in photo")
+                if (ageTag != null) add(ageTag)
+                summary.yearSpanLabel?.let { add(it) }
+                if (rec.sharedFamilyCount > 0 && !rec.sharesPhoto) {
+                    add(if (current.isPet) "Same owner" else "Same family")
+                }
+                add(if (summary.photoCount == 1) "1 photo" else "${summary.photoCount} photos")
+            }
+            out.add(
+                CombineCandidateUi(
+                    person = summary,
+                    visualSimilarity = rec.visualSimilarity,
+                    similarityPercent = pct,
+                    sharedFamilyCount = rec.sharedFamilyCount,
+                    isEarlierEra = rec.isEarlierEra,
+                    isYouthCluster = rec.isYouthCluster,
+                    sharesPhoto = rec.sharesPhoto,
+                    tier = rec.tier,
+                    subtitleHint = parts.joinToString(" · ")
+                )
+            )
+        }
+    }
+
+    for (extra in sameKindOthers) {
+        if (extra.personId in seenIds) continue
+        val parts = buildList {
+            when {
+                extra.isPet -> extra.petSpeciesLabel?.let { add(it) }
+                extra.isInfantOrToddler -> add("Baby / Toddler")
+                extra.isYoungChild -> add("Child")
+            }
+            extra.yearSpanLabel?.let { add(it) }
+            add(if (extra.photoCount == 1) "1 photo" else "${extra.photoCount} photos")
+        }
+        out.add(
+            CombineCandidateUi(
+                person = extra,
+                visualSimilarity = 0f,
+                similarityPercent = 0,
+                sharedFamilyCount = 0,
+                isEarlierEra = false,
+                isYouthCluster = extra.isYouth,
+                sharesPhoto = current.photoIds.isNotEmpty() && extra.photoIds.any { it in current.photoIds },
+                tier = FaceClusteringEngine.CombineMatchTier.OTHER,
+                subtitleHint = parts.joinToString(" · ")
+            )
+        )
+    }
+    return out
 }

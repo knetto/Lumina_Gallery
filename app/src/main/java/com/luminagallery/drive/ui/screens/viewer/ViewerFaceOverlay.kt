@@ -1855,13 +1855,18 @@ internal fun ViewerFaceHighlightOverlay(
             }
         }
 
-        // 3. Sleek Floating Top Control Bar
+        // 3. Sleek Floating Top Control Bar (slides smoothly from top edge with spring reveal)
+        val chromeProgress = ((popAnim.value - 0.90f) / 0.10f).coerceIn(0f, 1f)
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 12.dp),
+                .padding(horizontal = 10.dp, vertical = 12.dp)
+                .graphicsLayer {
+                    alpha = chromeProgress
+                    translationY = -(1f - chromeProgress) * 18.dp.toPx()
+                },
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -2071,7 +2076,11 @@ internal fun ViewerFaceHighlightOverlay(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 16.dp),
+                .padding(horizontal = 16.dp, vertical = 16.dp)
+                .graphicsLayer {
+                    alpha = chromeProgress
+                    translationY = (1f - chromeProgress) * 18.dp.toPx()
+                },
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {

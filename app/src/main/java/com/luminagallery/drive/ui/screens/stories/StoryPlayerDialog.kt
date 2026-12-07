@@ -1,7 +1,7 @@
 package com.luminagallery.drive.ui.screens.stories
 
 import androidx.activity.BackEventCompat
-import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
@@ -98,8 +98,9 @@ import com.luminagallery.drive.domain.model.StoryLook
 import com.luminagallery.drive.ui.components.AnimatedFavoriteIcon
 import com.luminagallery.drive.ui.components.AnimatedPlayPauseIcon
 import com.luminagallery.drive.ui.components.OneUiMotion
+import com.luminagallery.drive.ui.components.SYSTEM_EDGE_BACK_GUARD_DP
+import com.luminagallery.drive.ui.components.isInSystemEdgeBackZone
 import com.luminagallery.drive.ui.components.oneUiClickable
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -450,19 +451,8 @@ fun StorySlideshowDialog(
         SideEffect {
             (dialogView.parent as? DialogWindowProvider)?.window?.setDimAmount(0f)
         }
-        PredictiveBackHandler(enabled = !isDismissing) { progressFlow ->
-            isPredictiveBackActive = true
-            try {
-                progressFlow.collect { backEvent ->
-                    predictiveBackEdge = backEvent.swipeEdge
-                    predictiveBackProgress.snapTo(backEvent.progress.coerceIn(0f, 1f))
-                }
-                isPredictiveBackActive = false
-                dismissSmooth(fromPredictiveBack = true)
-            } catch (_: CancellationException) {
-                isPredictiveBackActive = false
-                predictiveBackProgress.animateTo(0f, OneUiMotion.fluidSpring())
-            }
+        BackHandler(enabled = !isDismissing) {
+            dismissSmooth()
         }
         val dialogLocBuf = remember { IntArray(2) }
 
@@ -653,17 +643,33 @@ fun StorySlideshowDialog(
                         )
                     }
                     .pointerInput(slides.size) {
+                        val edgeGuardPx = SYSTEM_EDGE_BACK_GUARD_DP.dp.toPx()
                         var dragAccum = 0f
+                        var ignoreEdgeDrag = false
                         detectHorizontalDragGestures(
-                            onDragStart = {
+                            onDragStart = { startOffset ->
                                 dragAccum = 0f
-                                isHoldingPause = true
+                                ignoreEdgeDrag = isInSystemEdgeBackZone(
+                                    touchX = startOffset.x,
+                                    viewportWidthPx = size.width.toFloat(),
+                                    edgeWidthPx = edgeGuardPx
+                                )
+                                if (!ignoreEdgeDrag) {
+                                    isHoldingPause = true
+                                }
                             },
-                            onHorizontalDrag = { _, dragAmount -> dragAccum += dragAmount },
-                            onDragCancel = { isHoldingPause = false },
-                            onDragEnd = {
+                            onHorizontalDrag = { _, dragAmount ->
+                                if (!ignoreEdgeDrag) dragAccum += dragAmount
+                            },
+                            onDragCancel = {
+                                ignoreEdgeDrag = false
                                 isHoldingPause = false
-                                if (isDismissing) return@detectHorizontalDragGestures
+                            },
+                            onDragEnd = {
+                                val wasIgnored = ignoreEdgeDrag
+                                ignoreEdgeDrag = false
+                                isHoldingPause = false
+                                if (wasIgnored || isDismissing) return@detectHorizontalDragGestures
                                 if (abs(dragAccum) > 70f) {
                                     if (dragAccum < 0f) {
                                         if (currentIndex < slides.lastIndex) {

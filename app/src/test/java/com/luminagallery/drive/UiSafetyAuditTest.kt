@@ -298,4 +298,21 @@ class UiSafetyAuditTest {
             pinchBlock.contains(".fillMaxWidth()")
         )
     }
+
+    @Test
+    fun backNavigation_neverQueuesDelayedMultiPopsOrDragsPageUnderEdgeArrow() {
+        val navGraph = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/navigation/LuminaNavGraph.kt"
+        ).readText()
+        assertFalse(
+            "LuminaNavGraph must not queue pendingBackPops (causes unresponsive back followed by multi-pop bursts)",
+            navGraph.contains("pendingBackPops")
+        )
+        val manifest = File(projectSrcRoot(), "AndroidManifest.xml").readText()
+        assertFalse(
+            "AndroidManifest must disable live predictive back page dragging while pulling the Android edge arrow",
+            manifest.contains("android:enableOnBackInvokedCallback=\"true\"")
+        )
+    }
 }

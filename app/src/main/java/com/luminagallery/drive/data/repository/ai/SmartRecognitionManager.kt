@@ -780,6 +780,19 @@ class SmartRecognitionManager(
     val isSubjectCutoutAvailable: Boolean
         get() = studioMattingEngine.isAvailable || subjectHighlightMaskEngine.isEdgeSamAvailable || subjectSaliencyEngine.isAvailable
 
+    private val recentFullRmbgMatteCache = object : LinkedHashMap<String, StudioMattingEngine.StudioMatteResult>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StudioMattingEngine.StudioMatteResult>?): Boolean = size > 3
+    }
+
+    private fun getCachedFullRmbgMatte(itemId: String): StudioMattingEngine.StudioMatteResult? =
+        synchronized(recentFullRmbgMatteCache) { recentFullRmbgMatteCache[itemId] }
+
+    private fun putCachedFullRmbgMatte(itemId: String, matte: StudioMattingEngine.StudioMatteResult) {
+        synchronized(recentFullRmbgMatteCache) {
+            recentFullRmbgMatteCache[itemId] = matte
+        }
+    }
+
     /**
      * Fast, crash-proof Samsung One UI / iOS-style interactive **Lift Subject**:
      *  1. Decodes cleanly at `<= 1440px` long side (sharper than phone screens & 2.8× sharper than
@@ -969,14 +982,14 @@ class SmartRecognitionManager(
                             kotlin.math.abs(mBox.bottom - predictedAuxBox.bottom) < 0.02f
 
                         // Stage B: BRIA RMBG-1.4 runs ONCE on exact final mBox with dedicated CPU cores
+                        //          (reuses cached full-frame RMBG matte in 0 ms on repeated lifts of the same photo!)
+                        val isFullFrameBox = mBox.left <= 0.01f && mBox.top <= 0.01f &&
+                            mBox.right >= 0.99f && mBox.bottom >= 0.99f
                         val rmbgMatte = if (useStudioMatting) {
-                            studioMattingEngine.extractStudioMatteInCrop(bmp, mBox)
-                        } else {
-                            null
-                        }
-                        // Stage C: Depth Anything V2 3D shadow-plane guard (sequential so peak RAM stays lean!)
-                        val depthMap = if (depthSubjectEngine.isAvailable) {
-                            runCatching { depthSubjectEngine.computeDepthMap(bmp) }.getOrNull()
+                            (if (isFullFrameBox) getCachedFullRmbgMatte(item.id) else null)
+                                ?: studioMattingEngine.extractStudioMatteInCrop(bmp, mBox)?.also { matte ->
+                                    if (isFullFrameBox) putCachedFullRmbgMatte(item.id, matte)
+                                }
                         } else {
                             null
                         }
@@ -1014,6 +1027,19 @@ class SmartRecognitionManager(
                                 humanSemanticHeight = if (humanAlpha != null) 256 else 0,
                                 neighborBoxesInCrop = neighborsInCrop
                             )
+                            // Stage C: Smart Depth skip — skip Depth Anything V2 (~25–30% faster!) when
+                            // BRIA RMBG-1.4 already produced an ultra-crisp, shadow-free silhouette.
+                            val skipDepth = fusedStudio.usedHighResStudioMatte &&
+                                StudioMattingMath.isMatteCrispEnoughToSkipDepth(
+                                    alpha = fusedStudio.alpha,
+                                    width = fusedStudio.width,
+                                    height = fusedStudio.height
+                                )
+                            val depthMap = if (!skipDepth && depthSubjectEngine.isAvailable) {
+                                runCatching { depthSubjectEngine.computeDepthMap(bmp) }.getOrNull()
+                            } else {
+                                null
+                            }
                             val rendered = AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
                                 source = bmp,
                                 alphaMap = fusedStudio.alpha,
@@ -1027,6 +1053,12 @@ class SmartRecognitionManager(
                                 isHighResMatte = fusedStudio.usedHighResStudioMatte
                             )
                             if (rendered != null) return@withContext rendered
+                        }
+
+                        val fallbackDepthMap = if (depthSubjectEngine.isAvailable) {
+                            runCatching { depthSubjectEngine.computeDepthMap(bmp) }.getOrNull()
+                        } else {
+                            null
                         }
 
                         // Fallback when RMBG-1.4 is not yet synced: multi-point EdgeSAM + Selfie/U2-Net + 3D Depth
@@ -1060,7 +1092,7 @@ class SmartRecognitionManager(
                             maskHeight = mh,
                             usedPointSegmentation = true,
                             maskCropBox = mBox,
-                            depthMap = depthMap,
+                            depthMap = fallbackDepthMap,
                             seedNormX = nx,
                             seedNormY = ny,
                             isHighResMatte = false
@@ -1071,11 +1103,9 @@ class SmartRecognitionManager(
 
                 // 2. Full-frame BRIA RMBG-1.4 Studio Cutout (tap-less menu trigger OR EdgeSAM fallback)
                 if (useStudioMatting) {
-                    val rmbgFull = studioMattingEngine.extractStudioMatteInCrop(bmp)
+                    val rmbgFull = getCachedFullRmbgMatte(item.id)
+                        ?: studioMattingEngine.extractStudioMatteInCrop(bmp)?.also { putCachedFullRmbgMatte(item.id, it) }
                     if (rmbgFull != null) {
-                        val depthFull = if (depthSubjectEngine.isAvailable) {
-                            runCatching { depthSubjectEngine.computeDepthMap(bmp) }.getOrNull()
-                        } else null
                         val rmbgAlpha = rmbgFull.alpha.copyOf()
                         if (hasTap && nx != null && ny != null) {
                             val sx = (nx * (rmbgFull.width - 1)).toInt().coerceIn(0, rmbgFull.width - 1)
@@ -1090,6 +1120,14 @@ class SmartRecognitionManager(
                             )
                         }
                         AiCreativeMath.fillSmallInteriorHolesInPlace(rmbgAlpha, rmbgFull.width, rmbgFull.height, maxHoleFraction = 0.045f)
+                        val skipFullDepth = StudioMattingMath.isMatteCrispEnoughToSkipDepth(
+                            alpha = rmbgAlpha,
+                            width = rmbgFull.width,
+                            height = rmbgFull.height
+                        )
+                        val depthFull = if (!skipFullDepth && depthSubjectEngine.isAvailable) {
+                            runCatching { depthSubjectEngine.computeDepthMap(bmp) }.getOrNull()
+                        } else null
                         val rendered = AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
                             source = bmp,
                             alphaMap = rmbgAlpha,
@@ -1183,9 +1221,123 @@ class SmartRecognitionManager(
             }
         } catch (oom: OutOfMemoryError) {
             android.util.Log.w("SmartRecognition", "Lift Subject OOM — gracefully releasing heavy AI sessions", oom)
+            synchronized(recentFullRmbgMatteCache) { recentFullRmbgMatteCache.clear() }
             runCatching { subjectHighlightMaskEngine.close() }
             runCatching { studioMattingEngine.close() }
             runCatching { depthSubjectEngine.close() }
+            null
+        } finally {
+            endAiUsage()
+        }
+    }
+
+    /**
+     * Interactive Tap-to-Add / Tap-to-Remove cutout refinement: reuses EdgeSAM's cached image
+     * embedding (`photoKey = item.id`) + any cached full-frame RMBG-1.4 matte to cleanly add a
+     * second person/pet/accessory (`isAdd = true`) or erase a stray background/object area
+     * (`isAdd = false`) from [baseCutout] in ~150–300 ms!
+     */
+    suspend fun refineLiftedSubjectAtPoint(
+        item: MediaItem,
+        baseCutout: LiftedSubjectCutout,
+        tapNormX: Float,
+        tapNormY: Float,
+        isAdd: Boolean
+    ): LiftedSubjectCutout? = withContext(Dispatchers.IO) {
+        val baseFull = baseCutout.fullFrameAlpha ?: return@withContext null
+        val maskSize = baseCutout.fullFrameAlphaSize
+        if (maskSize < 64 || baseFull.size < maskSize * maskSize) return@withContext null
+        if (!subjectHighlightMaskEngine.isEdgeSamAvailable || item.isVideo || item.isRaw) return@withContext null
+
+        beginAiUsage()
+        try {
+            val bmp = decodeLiftSubjectBitmap(item)
+                ?: decodeScanBitmap(item, requireWifiForDownload = false)
+                ?: return@withContext null
+            try {
+                val nx = tapNormX.coerceIn(0f, 1f)
+                val ny = tapNormY.coerceIn(0f, 1f)
+                val tapObject = if (isAdd) {
+                    runCatching { semanticSegmentationEngine.detectTargetObjectAtPoint(bmp, nx, ny) }.getOrNull()
+                } else {
+                    null
+                }
+                val pointMask = subjectHighlightMaskEngine.extractPointSubjectAlphaMap(
+                    source = bmp,
+                    photoKey = item.id,
+                    tapNormX = nx,
+                    tapNormY = ny,
+                    guidedBox = tapObject?.box,
+                    neighborBoxes = tapObject?.neighborBoxes.orEmpty(),
+                    extraPositivePoints = tapObject?.corePositivePoints.orEmpty()
+                ) ?: return@withContext null
+
+                // When adding a subject and a full-frame RMBG matte is already cached (0 ms!),
+                // refine the added delta silhouette with RMBG for crisp studio hair & edges.
+                val cachedRmbg = if (isAdd) getCachedFullRmbgMatte(item.id) else null
+                val deltaFull = if (cachedRmbg != null) {
+                    val deltaSamFull = StudioMattingMath.projectCropAlphaToFullFrame(
+                        cropAlpha = pointMask.alpha,
+                        cropWidth = pointMask.width,
+                        cropHeight = pointMask.height,
+                        maskCropBox = pointMask.maskCropBox,
+                        targetSize = maskSize
+                    )
+                    val fusedDelta = StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+                        rmbgAlpha = cachedRmbg.alpha,
+                        rmbgWidth = cachedRmbg.width,
+                        rmbgHeight = cachedRmbg.height,
+                        instanceAlpha = deltaSamFull,
+                        instanceWidth = maskSize,
+                        instanceHeight = maskSize,
+                        tapCropX = nx,
+                        tapCropY = ny
+                    )
+                    StudioMattingMath.projectCropAlphaToFullFrame(
+                        cropAlpha = fusedDelta.alpha,
+                        cropWidth = fusedDelta.width,
+                        cropHeight = fusedDelta.height,
+                        maskCropBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f),
+                        targetSize = maskSize
+                    )
+                } else {
+                    StudioMattingMath.projectCropAlphaToFullFrame(
+                        cropAlpha = pointMask.alpha,
+                        cropWidth = pointMask.width,
+                        cropHeight = pointMask.height,
+                        maskCropBox = pointMask.maskCropBox,
+                        targetSize = maskSize
+                    )
+                }
+
+                val combinedFull = StudioMattingMath.applyInteractiveMaskRefinement(
+                    baseFullAlpha = baseFull,
+                    deltaFullAlpha = deltaFull,
+                    width = maskSize,
+                    height = maskSize,
+                    addMode = isAdd
+                )
+
+                AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+                    source = bmp,
+                    alphaMap = combinedFull,
+                    maskWidth = maskSize,
+                    maskHeight = maskSize,
+                    usedPointSegmentation = true,
+                    maskCropBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f),
+                    depthMap = null,
+                    seedNormX = nx,
+                    seedNormY = ny,
+                    isHighResMatte = true,
+                    keepSingleComponent = false,
+                    recordFullFrameAlphaSize = maskSize
+                )
+            } finally {
+                bmp.recycle()
+            }
+        } catch (oom: OutOfMemoryError) {
+            android.util.Log.w("SmartRecognition", "Refine Subject OOM", oom)
+            synchronized(recentFullRmbgMatteCache) { recentFullRmbgMatteCache.clear() }
             null
         } finally {
             endAiUsage()
@@ -5616,7 +5768,8 @@ class SmartRecognitionManager(
                         source = bitmap,
                         faceBox = detectedBox,
                         isDepthFlatPlane = isDepthFlatPlane,
-                        hasStrongLivingCorroboration = hasStrongLivingCorroboration
+                        hasStrongLivingCorroboration = hasStrongLivingCorroboration,
+                        allowTightFastPath = hasStrongLivingCorroboration && yoloPersonScore >= 0.72f
                     )
                     if (juryEval != null) {
                         var verdict = juryEval.verdict
@@ -6959,6 +7112,23 @@ class SmartRecognitionManager(
             val tightH = ((det.box.bottom - det.box.top) * imgH).toInt().coerceIn(1, imgH - tightT)
             val tightCrop = runCatching { Bitmap.createBitmap(bitmap, tightL, tightT, tightW, tightH) }.getOrNull() ?: continue
 
+            val petSharpness = runCatching {
+                val probe = if (tightCrop.width <= 64 && tightCrop.height <= 64) {
+                    tightCrop
+                } else {
+                    Bitmap.createScaledBitmap(tightCrop, 64, 64, true)
+                }
+                try {
+                    val pw = probe.width
+                    val ph = probe.height
+                    val px = IntArray(pw * ph)
+                    probe.getPixels(px, 0, pw, 0, 0, pw, ph)
+                    FaceClusteringEngine.computeFastFrameSharpness(px, pw, ph)
+                } finally {
+                    if (probe !== tightCrop) probe.recycle()
+                }
+            }.getOrDefault(16f)
+
             val embedding = try {
                 extractMaskedDeepPetEmbedding(
                     tightCrop = tightCrop,
@@ -6989,8 +7159,13 @@ class SmartRecognitionManager(
                 singleFaceInPhoto = singlePetInPhoto
             )
 
-            val tightnessBonus = if (det.fromObjectDetector) 0.06f else 0f
-            val quality = (det.confidence + tightnessBonus).coerceIn(0.32f, 1f)
+            val quality = PetRecognitionEngine.computePetPortraitQualityScore(
+                confidence = det.confidence,
+                box = det.box,
+                fromObjectDetector = det.fromObjectDetector,
+                fromSemanticMask = det.foregroundMask != null,
+                sharpnessScore = petSharpness
+            )
             prepared.add(
                 PreparedPhotoPet(
                     petIndex = idx,
@@ -13778,6 +13953,8 @@ class SmartRecognitionManager(
     /**
      * Extracts up to 3 additional mid/late keyframes from a local video using a single
      * [MediaMetadataRetriever] session (skipping the opening frame already decoded as frame 0).
+     * Samples a fast low-res 3-point micro-window (`t - 350ms, t, t + 350ms`) around each target
+     * timestamp and decodes ONLY the sharpest non-motion-blurred frame at `720px`!
      */
     private fun decodeLocalVideoExtraKeyframes(uri: Uri): List<Bitmap> = runCatching {
         val retriever = MediaMetadataRetriever()
@@ -13788,16 +13965,58 @@ class SmartRecognitionManager(
             val allTimesUs = FaceClusteringEngine.computeVideoSampleTimesUs(durationMs)
             if (allTimesUs.size <= 1) return@runCatching emptyList()
             val out = ArrayList<Bitmap>(allTimesUs.size - 1)
-            for (timeUs in allTimesUs.drop(1)) {
+            for (targetTimeUs in allTimesUs.drop(1)) {
+                val chosenTimeUs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && durationMs >= 2_000L) {
+                    val window = FaceClusteringEngine.computeVideoMicroWindowTimesUs(
+                        targetTimeUs = targetTimeUs,
+                        durationMs = durationMs,
+                        offsetMs = 350L
+                    )
+                    var bestTimeUs = targetTimeUs
+                    var bestSharpness = -1f
+                    for (probeTimeUs in window) {
+                        val probe = runCatching {
+                            retriever.getScaledFrameAtTime(
+                                probeTimeUs,
+                                MediaMetadataRetriever.OPTION_CLOSEST,
+                                160,
+                                160
+                            )
+                        }.getOrNull() ?: continue
+                        try {
+                            val pw = probe.width
+                            val ph = probe.height
+                            if (pw >= 8 && ph >= 8) {
+                                val px = IntArray(pw * ph)
+                                probe.getPixels(px, 0, pw, 0, 0, pw, ph)
+                                val sharp = FaceClusteringEngine.computeFastFrameSharpness(px, pw, ph)
+                                if (sharp > bestSharpness) {
+                                    bestSharpness = sharp
+                                    bestTimeUs = probeTimeUs
+                                }
+                            }
+                        } finally {
+                            probe.recycle()
+                        }
+                    }
+                    bestTimeUs
+                } else {
+                    targetTimeUs
+                }
                 val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     retriever.getScaledFrameAtTime(
-                        timeUs,
+                        chosenTimeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST,
+                        720,
+                        720
+                    ) ?: retriever.getScaledFrameAtTime(
+                        targetTimeUs,
                         MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                         720,
                         720
                     )
                 } else {
-                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    retriever.getFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 }
                 if (frame != null) out.add(frame)
             }

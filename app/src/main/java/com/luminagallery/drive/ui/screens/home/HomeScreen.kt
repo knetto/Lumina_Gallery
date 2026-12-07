@@ -796,7 +796,11 @@ fun HomeScreen(
                                                                 }
                                                             },
                                                             onLongClick = null,
-                                                            modifier = Modifier.animateItem()
+                                                            modifier = Modifier.animateItem(
+                                                                fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                                                fadeOutSpec = tween(140),
+                                                                placementSpec = OneUiMotion.smoothPlacementSpring()
+                                                            )
                                                         )
                                                     }
                                                 }

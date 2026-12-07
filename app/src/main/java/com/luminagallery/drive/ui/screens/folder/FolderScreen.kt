@@ -158,6 +158,8 @@ import com.luminagallery.drive.ui.components.HyperOsTrashConfirmSheet
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.MediaGridItem
 import com.luminagallery.drive.ui.components.MediaGridShimmer
+import com.luminagallery.drive.ui.components.SYSTEM_EDGE_BACK_GUARD_DP
+import com.luminagallery.drive.ui.components.isInSystemEdgeBackZone
 import com.luminagallery.drive.ui.components.MoveCopyToAlbumSheet
 import com.luminagallery.drive.ui.components.MultiSelectActionBar
 import com.luminagallery.drive.LocalAppContainer
@@ -870,9 +872,14 @@ fun FolderScreen(
                 // Samsung One UI horizontal swipe left/right anywhere in an album to hide/show the album sidebar!
                 .pointerInput(Unit) {
                     val touchSlop = viewConfiguration.touchSlop
+                    val edgeGuardPx = SYSTEM_EDGE_BACK_GUARD_DP.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
                         if (!latestCanHaveSidebar || latestIsPhotoDragActive) return@awaitEachGesture
+                        // Never steal Android's side-edge `<` back arrow swipe!
+                        if (isInSystemEdgeBackZone(down.position.x, size.width.toFloat(), edgeGuardPx)) {
+                            return@awaitEachGesture
+                        }
                         val startFraction = sidebarFraction.value
                         var totalDx = 0f
                         var totalDy = 0f
@@ -1378,7 +1385,11 @@ fun FolderScreen(
                                                                 }
                                                             },
                                                             onLongClick = null,
-                                                            modifier = Modifier.animateItem()
+                                                            modifier = Modifier.animateItem(
+                                                                fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                                                fadeOutSpec = tween(140),
+                                                                placementSpec = OneUiMotion.smoothPlacementSpring()
+                                                            )
                                                         )
                                                     }
                                                 }

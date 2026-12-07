@@ -1,14 +1,20 @@
 package com.luminagallery.drive.ui.navigation
 
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,8 +29,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -40,9 +46,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
-import androidx.navigationevent.NavigationEvent
-import androidx.navigationevent.NavigationEventTransitionState
-import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.local.LocalMediaRepository
@@ -51,6 +54,7 @@ import com.luminagallery.drive.domain.model.AlbumMediaSort
 import com.luminagallery.drive.domain.model.MediaType
 import com.luminagallery.drive.domain.model.SpecialGalleryFilter
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
+import com.luminagallery.drive.ui.components.BackNavigationGuard
 import com.luminagallery.drive.ui.components.BiometricLockHelper
 import com.luminagallery.drive.ui.components.HyperOsRectMorphFrame
 import com.luminagallery.drive.ui.components.HyperOsTransitionFrame
@@ -172,11 +176,6 @@ private fun pageSlideSpec() = tween<IntOffset>(
     easing = OneUiMotion.PageSlideEasing
 )
 
-private fun linearPageSlideSpec() = tween<IntOffset>(
-    durationMillis = OneUiMotion.PAGE_SLIDE_MS,
-    easing = LinearEasing
-)
-
 /**
  * Keeps the outgoing screen fully composed & untouched until every transition (including the
  * morph frame's own draw-phase animation) has finished. Unlike the old near-opaque fadeOut hold
@@ -190,11 +189,10 @@ private fun holdStillExit(durationMs: Int = OneUiMotion.MORPH_CLOSE_MS): ExitTra
 private fun holdStillEnter(): EnterTransition = EnterTransition.None
 
 /**
- * If the NavHost still reports more than one visible entry this long after the last change (and no
- * back gesture is being held), the transition is considered stuck (e.g. a tiny cancelled predictive
- * back flick). Back presses then go straight through instead of being queued forever.
+ * If the NavHost still reports more than one visible entry this long after the last change,
+ * the transition is considered settled/stuck so back navigation can never be stalled.
  */
-private const val NAV_TRANSITION_STUCK_TIMEOUT_MS = 900L
+private const val NAV_TRANSITION_STUCK_TIMEOUT_MS = 450L
 
 private fun NavDestination.isMorphRoute(parentDestination: NavDestination? = null): Boolean =
     hasRoute<ViewerRoute>() ||
@@ -205,6 +203,10 @@ private fun NavDestination.isMorphRoute(parentDestination: NavDestination? = nul
                 parentDestination.hasRoute<PeopleRoute>() ||
                 parentDestination.hasRoute<SearchRoute>()
             ))
+
+/** Routes that bloom cleanly in place over their parent instead of pushing sideways. */
+private fun NavDestination.isInPlaceBloomRoute(): Boolean =
+    hasRoute<EditorRoute>() || hasRoute<CompareRoute>() || hasRoute<SearchRoute>()
 
 
 @Composable
@@ -285,73 +287,52 @@ fun LuminaNavGraph(
         targetEntry?.savedStateHandle?.set(key, value)
     }
 
-    // Track active NavHost transitions so back-to-back closes (e.g. close photo then immediately
-    // close album) play BOTH animations cleanly one after the other instead of NavHost cancelling
-    // the second route's exit transition mid-flight!
+    // Instant, queue-free back navigation guard:
+    // Every deliberate back swipe or back button tap pops immediately (0 ms wait, zero hidden
+    // pending-pop queue that could fire multiple delayed pops in a burst!), while blocking
+    // accidental duplicate taps on a screen that is already mid-exit.
     val visibleEntries by navController.visibleEntries.collectAsStateWithLifecycle()
-    var pendingBackPops by remember { mutableIntStateOf(0) }
+    val currentBackStack by navController.currentBackStack.collectAsStateWithLifecycle()
+    val backNavGuard = remember { BackNavigationGuard() }
+    var backDebounceActive by remember { mutableStateOf(false) }
 
-    // Self-healing guard: a transition that never reports completion (cancelled micro back-flick,
-    // interrupted seek, app backgrounded mid-animation...) must never swallow back presses forever.
+    // Watchdog so a stalled NavHost transition can never keep any back debounce active.
     val transitionInFlight = visibleEntries.size > 1
     var navTransitionStuck by remember { mutableStateOf(false) }
-    LaunchedEffect(transitionInFlight, visibleEntries.lastOrNull()?.id, originTracker.backGestureActive) {
+    LaunchedEffect(transitionInFlight, visibleEntries.lastOrNull()?.id) {
         navTransitionStuck = false
-        if (transitionInFlight && !originTracker.backGestureActive) {
+        if (transitionInFlight) {
             delay(NAV_TRANSITION_STUCK_TIMEOUT_MS)
             navTransitionStuck = true
         }
     }
 
-    fun safePopBackStack() {
-        if (navController.previousBackStackEntry == null) {
-            pendingBackPops = 0
-            return
-        }
-        val inFlight = navController.visibleEntries.value.size > 1
-        if (inFlight && !navTransitionStuck) {
-            if (pendingBackPops < 2) {
-                pendingBackPops += 1
-            }
-        } else {
-            pendingBackPops = 0
-            navController.popBackStack()
-        }
-    }
-
-    // Passive observer of the system back gesture (never consumes it): lets the page frames switch
-    // to direct finger tracking while the NavHost seeks its predictive-back transition.
-    val navigationEventOwner = LocalNavigationEventDispatcherOwner.current
-    LaunchedEffect(navigationEventOwner) {
-        navigationEventOwner?.navigationEventDispatcher?.transitionState?.collect { state ->
-            if (state is NavigationEventTransitionState.InProgress) {
-                originTracker.onBackGesture(
-                    active = true,
-                    swipeEdge = state.latestEvent.swipeEdge,
-                    touchY = state.latestEvent.touchY
-                )
-            } else {
-                originTracker.onBackGesture(active = false, swipeEdge = 0)
-            }
+    // Track real stack pops (including system edge-back gestures handled directly by NavHost)
+    // and enforce only a brief 140 ms accidental-bounce guard so normal back presses are instant.
+    var lastStackSize by remember { mutableIntStateOf(currentBackStack.size) }
+    var lastTopEntryId by remember { mutableStateOf(currentBackStack.lastOrNull()?.id) }
+    LaunchedEffect(currentBackStack.size, currentBackStack.lastOrNull()?.id) {
+        val newSize = currentBackStack.size
+        val newTop = currentBackStack.lastOrNull()?.id
+        val popped = newSize < lastStackSize
+        val poppedId = lastTopEntryId
+        lastStackSize = newSize
+        lastTopEntryId = newTop
+        if (popped) {
+            backNavGuard.recordExternalPop(poppedId, SystemClock.uptimeMillis())
+            backDebounceActive = true
+            delay(140L)
+            backDebounceActive = false
         }
     }
 
-    LaunchedEffect(visibleEntries.size, pendingBackPops, navTransitionStuck) {
-        if (pendingBackPops <= 0) return@LaunchedEffect
-        if (navController.previousBackStackEntry == null) {
-            pendingBackPops = 0
-            return@LaunchedEffect
-        }
-        if (visibleEntries.size <= 1 || navTransitionStuck) {
-            withFrameNanos { }
-            val settled = navController.visibleEntries.value.size <= 1
-            if (navController.previousBackStackEntry != null && (settled || navTransitionStuck)) {
-                pendingBackPops -= 1
-                navController.popBackStack()
-            } else if (navController.previousBackStackEntry == null) {
-                pendingBackPops = 0
-            }
-        }
+    fun safePopBackStack(expectedEntryId: String? = null) {
+        val currentId = navController.currentBackStackEntry?.id
+        val hasPrevious = navController.previousBackStackEntry != null
+        val now = SystemClock.uptimeMillis()
+        if (!backNavGuard.tryPop(currentId, hasPrevious, now, expectedEntryId)) return
+        originTracker.onBackGesture(active = false, swipeEdge = 0)
+        navController.popBackStack()
     }
 
     // Auto-relock private albums whenever the app goes to background (home / recents / screen lock),
@@ -368,7 +349,7 @@ fun LuminaNavGraph(
                     addAll(navController.visibleEntries.value)
                 }
                 if (entriesToCheck.any { it.isLockedDestination(currentLocked) }) {
-                    pendingBackPops = 0
+                    backDebounceActive = false
                     navController.popBackStack(route = HomeRoute, inclusive = false)
                 }
             }
@@ -380,7 +361,7 @@ fun LuminaNavGraph(
     // Handle static launcher shortcuts (Search, Favorites, Trash, Clean Out)
     LaunchedEffect(shortcutTarget) {
         val target = shortcutTarget ?: return@LaunchedEffect
-        pendingBackPops = 0
+        backDebounceActive = false
         when (target) {
             "search" -> navController.navigate(SearchRoute()) { launchSingleTop = true }
             "favorites" -> navController.navigate(SpecialCollectionRoute(SpecialGalleryFilter.FAVORITES.name))
@@ -393,7 +374,7 @@ fun LuminaNavGraph(
     // Handle Home Screen Photo Widget tap deep-link
     LaunchedEffect(widgetOpenItemId) {
         val itemId = widgetOpenItemId ?: return@LaunchedEffect
-        pendingBackPops = 0
+        backDebounceActive = false
         navController.navigate(
             ViewerRoute(
                 folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
@@ -408,7 +389,7 @@ fun LuminaNavGraph(
 
     fun prewarmFolderAndNavigate(folderId: String, folderName: String) {
         val navigateNow: () -> Unit = {
-            pendingBackPops = 0
+            backDebounceActive = false
             val prefs = container.preferencesManager.latestPreferences
             val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
             val cachedItems = if (LocalMediaRepository.isLocalFolderId(folderId)) {
@@ -473,14 +454,21 @@ fun LuminaNavGraph(
                     originTracker.setMorphEnabled(initialState.id, false)
                     originTracker.setPredictivePopEntry(initialState.id, false)
                     val toMorphRoute = targetState.destination.isMorphRoute(parentDestination = initialState.destination)
-                    originTracker.notePush(dimBackground = !toMorphRoute)
-                    if (toMorphRoute) {
-                        // Grid / album / people list stays perfectly still while the tapped card blooms open
-                        // (exact HyperOS behaviour, keeps the recorded tile rects valid for the return trip).
-                        holdStillExit(OneUiMotion.MORPH_OPEN_MS)
-                    } else {
-                        // Underlying page drifts left a quarter width under a soft depth scrim
-                        slideOutHorizontally(pageSlideSpec()) { -it / 4 }
+                    val toInPlaceBloom = targetState.destination.isInPlaceBloomRoute()
+                    originTracker.notePush(dimBackground = !toMorphRoute && !toInPlaceBloom)
+                    when {
+                        toMorphRoute -> {
+                            // Grid / album / people list stays perfectly still while the tapped card blooms open
+                            // (exact HyperOS behaviour, keeps the recorded tile rects valid for the return trip).
+                            holdStillExit(OneUiMotion.MORPH_OPEN_MS)
+                        }
+                        toInPlaceBloom -> {
+                            holdStillExit(250)
+                        }
+                        else -> {
+                            // Underlying page recedes smoothly in 3D depth with a soft scrim & parallax drift
+                            slideOutHorizontally(pageSlideSpec()) { -it / 4 }
+                        }
                     }
                 },
                 popEnterTransition = {
@@ -488,12 +476,13 @@ fun LuminaNavGraph(
                     originTracker.setMorphEnabled(targetState.id, false)
                     originTracker.setPredictivePopEntry(targetState.id, false)
                     val fromMorphRoute = initialState.destination.isMorphRoute(parentDestination = targetState.destination)
+                    val fromInPlaceBloom = initialState.destination.isInPlaceBloomRoute()
                     originTracker.notePop(
-                        dimBackground = !fromMorphRoute,
+                        dimBackground = !fromMorphRoute && !fromInPlaceBloom,
                         mode = if (fromMorphRoute) PopTransitionMode.MORPH else PopTransitionMode.SLIDE_BUTTON
                     )
-                    if (fromMorphRoute) {
-                        // Grid stays rock-solid so the photo / album / person lands pixel-for-pixel on its slot
+                    if (fromMorphRoute || fromInPlaceBloom) {
+                        // Parent stays rock-solid while morphing tile or in-place modal returns cleanly
                         EnterTransition.None
                     } else {
                         slideInHorizontally(pageSlideSpec()) { -it / 4 }
@@ -503,75 +492,29 @@ fun LuminaNavGraph(
                     originTracker.setPredictivePopEntry(initialState.id, false)
                     slideOutHorizontally(pageSlideSpec()) { it }
                 },
-                predictivePopEnterTransition = { swipeEdge ->
-                    // Explicit predictive-back override so Navigation Compose 2.10+ NEVER substitutes
-                    // DefaultNavTransitions.fadeIn() over black on gesture back!
+                predictivePopEnterTransition = {
+                    // Keep the page completely steady while the Android side `<` back arrow is pulled
+                    // (never inject DefaultNavTransitions.fadeIn() or shift the page under the arrow).
                     originTracker.setMorphEnabled(targetState.id, false)
                     originTracker.setPredictivePopEntry(targetState.id, false)
                     val fromMorphRoute = initialState.destination.isMorphRoute(parentDestination = targetState.destination)
-                    when {
-                        fromMorphRoute -> {
-                            originTracker.notePop(
-                                dimBackground = false,
-                                mode = PopTransitionMode.MORPH,
-                                swipeEdge = swipeEdge
-                            )
-                            EnterTransition.None
-                        }
-                        swipeEdge == NavigationEvent.EDGE_RIGHT -> {
-                            originTracker.notePop(
-                                dimBackground = true,
-                                mode = PopTransitionMode.PREDICTIVE_RIGHT_CARD,
-                                swipeEdge = swipeEdge
-                            )
-                            EnterTransition.None
-                        }
-                        else -> {
-                            originTracker.notePop(
-                                dimBackground = true,
-                                mode = PopTransitionMode.PREDICTIVE_LEFT_SLIDE,
-                                swipeEdge = swipeEdge
-                            )
-                            slideInHorizontally(linearPageSlideSpec()) { -it / 4 }
-                        }
-                    }
+                    originTracker.notePop(
+                        dimBackground = !fromMorphRoute,
+                        mode = if (fromMorphRoute) PopTransitionMode.MORPH else PopTransitionMode.SLIDE_BUTTON
+                    )
+                    EnterTransition.None
                 },
-                predictivePopExitTransition = { swipeEdge ->
-                    // Explicit predictive-back override so Navigation Compose 2.10+ NEVER applies
-                    // DefaultNavTransitions.scaleOut(0.7f) on top of our morph frames or slides!
+                predictivePopExitTransition = {
+                    // Keep the current page rock-solid still while pulling the Android `<` back arrow
+                    // (never inject DefaultNavTransitions.scaleOut(0.7f) or drag/shrink the page).
                     val isMorphExit = initialState.destination.isMorphRoute(parentDestination = targetState.destination)
-                    when {
-                        isMorphExit -> {
-                            originTracker.setMorphEnabled(initialState.id, true)
-                            originTracker.setPredictivePopEntry(initialState.id, true)
-                            originTracker.notePop(
-                                dimBackground = false,
-                                mode = PopTransitionMode.MORPH,
-                                swipeEdge = swipeEdge
-                            )
-                            holdStillExit(OneUiMotion.PREDICTIVE_MORPH_CLOSE_MS)
-                        }
-                        swipeEdge == NavigationEvent.EDGE_RIGHT -> {
-                            originTracker.setMorphEnabled(initialState.id, false)
-                            originTracker.setPredictivePopEntry(initialState.id, true)
-                            originTracker.notePop(
-                                dimBackground = true,
-                                mode = PopTransitionMode.PREDICTIVE_RIGHT_CARD,
-                                swipeEdge = swipeEdge
-                            )
-                            holdStillExit(OneUiMotion.PREDICTIVE_PAGE_POP_MS)
-                        }
-                        else -> {
-                            originTracker.setMorphEnabled(initialState.id, false)
-                            originTracker.setPredictivePopEntry(initialState.id, true)
-                            originTracker.notePop(
-                                dimBackground = true,
-                                mode = PopTransitionMode.PREDICTIVE_LEFT_SLIDE,
-                                swipeEdge = swipeEdge
-                            )
-                            slideOutHorizontally(linearPageSlideSpec()) { it }
-                        }
-                    }
+                    originTracker.setMorphEnabled(initialState.id, isMorphExit)
+                    originTracker.setPredictivePopEntry(initialState.id, false)
+                    originTracker.notePop(
+                        dimBackground = !isMorphExit,
+                        mode = if (isMorphExit) PopTransitionMode.MORPH else PopTransitionMode.SLIDE_BUTTON
+                    )
+                    holdStillExit(if (isMorphExit) OneUiMotion.MORPH_CLOSE_MS else OneUiMotion.PAGE_SLIDE_MS)
                 }
             ) {
                 composable<HomeRoute> { backStackEntry ->
@@ -712,7 +655,7 @@ fun LuminaNavGraph(
                             filter = filter,
                             lastViewedItemId = lastViewedItemId,
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
-                            onNavigateBack = { safePopBackStack() },
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenViewer = { activeFilter, itemId ->
                                 navController.navigate(
                                     ViewerRoute(
@@ -732,7 +675,7 @@ fun LuminaNavGraph(
                         LocationsScreen(
                             lastViewedItemId = lastViewedItemId,
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
-                            onNavigateBack = { safePopBackStack() },
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPhoto = { item, locKey ->
                                 navController.navigate(
                                     ViewerRoute(
@@ -756,7 +699,7 @@ fun LuminaNavGraph(
                             viewModel = peopleViewModel,
                             lastViewedPersonId = lastViewedPersonId,
                             onConsumedLastViewedPersonId = { backStackEntry.clearLastViewedPersonId() },
-                            onNavigateBack = { safePopBackStack() },
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPerson = { personId ->
                                 val prefs = container.preferencesManager.latestPreferences
                                 val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
@@ -835,7 +778,7 @@ fun LuminaNavGraph(
                             lastViewedItemId = lastViewedItemId,
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
                             viewModel = detailViewModel,
-                            onNavigateBack = { safePopBackStack() },
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenViewer = { pids, itemId ->
                                 navController.navigate(
                                     ViewerRoute(
@@ -862,7 +805,7 @@ fun LuminaNavGraph(
                     HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         CleanOutScreen(
                             viewModel = cleanOutViewModel,
-                            onNavigateBack = { safePopBackStack() },
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPreview = { item ->
                                 navController.navigate(
                                     ViewerRoute(
@@ -921,7 +864,7 @@ fun LuminaNavGraph(
                             viewModel = collectionViewModel,
                             lastViewedAlbumId = lastViewedAlbumId,
                             onConsumedLastViewedAlbumId = { backStackEntry.clearLastViewedAlbumId() },
-                            onNavigateBack = { safePopBackStack() },
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onNavigateHome = {
                                 navController.popBackStack(route = HomeRoute, inclusive = false)
                             },
@@ -997,7 +940,7 @@ fun LuminaNavGraph(
                             viewModel = folderViewModel,
                             lastViewedItemId = lastViewedItemId,
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
-                            onNavigateBack = { safePopBackStack() },
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onNavigateHome = {
                                 navController.popBackStack(route = HomeRoute, inclusive = false)
                             },
@@ -1049,7 +992,32 @@ fun LuminaNavGraph(
                     }
                 }
 
-                composable<SearchRoute> { backStackEntry ->
+                // Top-anchored Apple / HyperOS fluid bloom for Search (anchored to the top search bar)
+                composable<SearchRoute>(
+                    enterTransition = {
+                        originTracker.setMorphEnabled(targetState.id, false)
+                        originTracker.setPredictivePopEntry(targetState.id, false)
+                        scaleIn(
+                            animationSpec = tween(240, easing = OneUiMotion.FluidEasing),
+                            initialScale = 0.965f,
+                            transformOrigin = TransformOrigin(0.5f, 0.08f)
+                        ) + slideInVertically(
+                            animationSpec = tween(240, easing = OneUiMotion.FluidEasing)
+                        ) { -it / 24 } + fadeIn(tween(180, easing = OneUiMotion.FluidEasing))
+                    },
+                    exitTransition = null,
+                    popEnterTransition = null,
+                    popExitTransition = {
+                        originTracker.setPredictivePopEntry(initialState.id, false)
+                        scaleOut(
+                            animationSpec = tween(190, easing = OneUiMotion.FluidEasing),
+                            targetScale = 0.965f,
+                            transformOrigin = TransformOrigin(0.5f, 0.08f)
+                        ) + slideOutVertically(
+                            animationSpec = tween(190, easing = OneUiMotion.FluidEasing)
+                        ) { -it / 28 } + fadeOut(tween(150))
+                    }
+                ) { backStackEntry ->
                     val route = backStackEntry.toRoute<SearchRoute>()
                     val searchViewModel: SearchViewModel = viewModel(
                         key = "search_${route.initialQuery}_${route.similarToItemId.orEmpty()}",
@@ -1065,7 +1033,7 @@ fun LuminaNavGraph(
                             viewModel = searchViewModel,
                             lastViewedItemId = lastViewedItemId,
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
-                            onNavigateBack = { safePopBackStack() },
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPeople = {
                                 navController.navigate(PeopleRoute)
                             },
@@ -1103,17 +1071,30 @@ fun LuminaNavGraph(
                         holdStillEnter()
                     },
                     exitTransition = {
-                        // Viewer -> Editor / PersonDetail / Search: regular HyperOS page push
+                        // Viewer -> Editor / Search: stay rock-solid in place; PersonDetail: depth push
                         originTracker.setMorphEnabled(initialState.id, false)
                         originTracker.setPredictivePopEntry(initialState.id, false)
-                        originTracker.notePush(dimBackground = true)
-                        slideOutHorizontally(pageSlideSpec()) { -it / 4 }
+                        val toInPlaceBloom = targetState.destination.isInPlaceBloomRoute()
+                        originTracker.notePush(dimBackground = !toInPlaceBloom)
+                        if (toInPlaceBloom) {
+                            holdStillExit(250)
+                        } else {
+                            slideOutHorizontally(pageSlideSpec()) { -it / 4 }
+                        }
                     },
                     popEnterTransition = {
                         originTracker.setMorphEnabled(targetState.id, false)
                         originTracker.setPredictivePopEntry(targetState.id, false)
-                        originTracker.notePop(dimBackground = true, mode = PopTransitionMode.SLIDE_BUTTON)
-                        slideInHorizontally(pageSlideSpec()) { -it / 4 }
+                        val fromInPlaceBloom = initialState.destination.isInPlaceBloomRoute()
+                        originTracker.notePop(
+                            dimBackground = !fromInPlaceBloom,
+                            mode = PopTransitionMode.SLIDE_BUTTON
+                        )
+                        if (fromInPlaceBloom) {
+                            EnterTransition.None
+                        } else {
+                            slideInHorizontally(pageSlideSpec()) { -it / 4 }
+                        }
                     },
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
@@ -1220,12 +1201,29 @@ fun LuminaNavGraph(
                             onFindSimilar = { itemId ->
                                 navController.navigate(SearchRoute(similarToItemId = itemId))
                             },
-                            onDismiss = { safePopBackStack() }
+                            onDismiss = { safePopBackStack(backStackEntry.id) }
                         )
                     }
                 }
 
-                composable<EditorRoute> { backStackEntry ->
+                // Apple Photos / HyperOS in-place darkroom bloom for Photo Editor
+                composable<EditorRoute>(
+                    enterTransition = {
+                        originTracker.setMorphEnabled(targetState.id, false)
+                        originTracker.setPredictivePopEntry(targetState.id, false)
+                        scaleIn(
+                            animationSpec = tween(250, easing = OneUiMotion.FluidEasing),
+                            initialScale = 0.948f
+                        ) + fadeIn(tween(200, easing = OneUiMotion.FluidEasing))
+                    },
+                    popExitTransition = {
+                        originTracker.setPredictivePopEntry(initialState.id, false)
+                        scaleOut(
+                            animationSpec = tween(210, easing = OneUiMotion.FluidEasing),
+                            targetScale = 0.948f
+                        ) + fadeOut(tween(170))
+                    }
+                ) { backStackEntry ->
                     val route = backStackEntry.toRoute<EditorRoute>()
                     HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         PhotoEditorScreen(
@@ -1235,15 +1233,32 @@ fun LuminaNavGraph(
                             isLocal = route.isLocal,
                             onSavedAndClose = { msg ->
                                 Toast.makeText(activityContext, msg, Toast.LENGTH_SHORT).show()
-                                safePopBackStack()
+                                safePopBackStack(backStackEntry.id)
                             },
-                            onDismiss = { safePopBackStack() },
+                            onDismiss = { safePopBackStack(backStackEntry.id) },
                             isLocked = route.isLocked
                         )
                     }
                 }
 
-                composable<CompareRoute> { backStackEntry ->
+                // Crisp darkroom zoom-bloom for Side-by-Side Photo Compare
+                composable<CompareRoute>(
+                    enterTransition = {
+                        originTracker.setMorphEnabled(targetState.id, false)
+                        originTracker.setPredictivePopEntry(targetState.id, false)
+                        scaleIn(
+                            animationSpec = tween(250, easing = OneUiMotion.FluidEasing),
+                            initialScale = 0.935f
+                        ) + fadeIn(tween(190, easing = OneUiMotion.FluidEasing))
+                    },
+                    popExitTransition = {
+                        originTracker.setPredictivePopEntry(initialState.id, false)
+                        scaleOut(
+                            animationSpec = tween(200, easing = OneUiMotion.FluidEasing),
+                            targetScale = 0.935f
+                        ) + fadeOut(tween(160))
+                    }
+                ) { backStackEntry ->
                     val route = backStackEntry.toRoute<CompareRoute>()
                     val ids = remember(route.itemIdsCsv) {
                         route.itemIdsCsv.split(",").filter { it.isNotBlank() }
@@ -1251,7 +1266,7 @@ fun LuminaNavGraph(
                     HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         CompareScreen(
                             itemIds = ids,
-                            onNavigateBack = { safePopBackStack() }
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) }
                         )
                     }
                 }
@@ -1266,22 +1281,19 @@ fun LuminaNavGraph(
                     HyperOsTransitionFrame(entryId = backStackEntry.id) {
                         SettingsScreen(
                             viewModel = settingsViewModel,
-                            onNavigateBack = { safePopBackStack() }
+                            onNavigateBack = { safePopBackStack(backStackEntry.id) }
                         )
                     }
                 }
             }
 
-            // Predictive back gestures go straight to the NavHost so every page (including the photo /
-            // album morph routes) tracks the thumb live. Only while a transition is already running do
-            // we intercept back presses and queue them, so back-to-back closes (photo -> album) play
-            // both animations cleanly one after the other instead of cutting the first one short.
-            // Never intercept while a gesture is being held (the NavHost owns it) or when the
-            // transition is stuck (the press must go through so back can never "break").
+            // Only absorb accidental sub-140 ms duplicate bounces immediately after a route pops.
+            // Normal back gestures go straight to NavHost with 0 ms delay and zero queued pops,
+            // and any stalled transition automatically bypasses this guard via !navTransitionStuck.
             BackHandler(
-                enabled = transitionInFlight && !navTransitionStuck && !originTracker.backGestureActive
+                enabled = backDebounceActive && transitionInFlight && !navTransitionStuck && !originTracker.backGestureActive
             ) {
-                safePopBackStack()
+                // Intentionally ignore accidental sub-140 ms double-bounce without queueing extra pops.
             }
 
             if (!externalViewUri.isNullOrBlank()) {

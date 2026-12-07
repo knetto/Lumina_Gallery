@@ -3,6 +3,7 @@ package com.luminagallery.drive.ui.screens.stories
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
@@ -52,12 +53,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +77,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -84,7 +88,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.zIndex
+import com.luminagallery.drive.ui.components.OneUiMotion
+import kotlinx.coroutines.launch
 import coil3.compose.AsyncImage
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
@@ -630,6 +637,22 @@ internal fun StoryPhotoPickerDialog(
     var activeTab by remember { mutableIntStateOf(0) } // 0 = Recent, 1 = Days, 2 = Trips
     var suggestedLabel by remember { mutableIntStateOf(-1) }
     val selectedIds = selectedList.mapTo(HashSet()) { it.id }
+    val pickerScope = rememberCoroutineScope()
+    val sheetReveal = remember { Animatable(0f) }
+    var isDismissingPicker by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        sheetReveal.animateTo(1f, tween(270, easing = OneUiMotion.MorphOpenEasing))
+    }
+
+    fun dismissPickerSmooth(then: () -> Unit = onDismiss) {
+        if (isDismissingPicker) return
+        isDismissingPicker = true
+        pickerScope.launch {
+            sheetReveal.animateTo(0f, tween(190, easing = OneUiMotion.MorphCloseEasing))
+            then()
+        }
+    }
 
     fun toggleItem(item: MediaItem) {
         val existingIdx = selectedList.indexOfFirst { it.id == item.id }
@@ -641,40 +664,68 @@ internal fun StoryPhotoPickerDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { dismissPickerSmooth() },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
-        Column(
+        val dialogView = LocalView.current
+        SideEffect {
+            (dialogView.parent as? DialogWindowProvider)?.window?.setDimAmount(0f)
+        }
+        BackHandler(enabled = !isDismissingPicker) {
+            dismissPickerSmooth()
+        }
+        val reveal = sheetReveal.value.coerceIn(0f, 1f)
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .background(Color.Black.copy(alpha = 0.56f * reveal))
         ) {
-            // Top bar
-            Row(
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationY = (1f - reveal) * 88.dp.toPx()
+                        val s = 0.965f + 0.035f * reveal
+                        scaleX = s
+                        scaleY = s
+                        alpha = reveal
+                        val topCornerPx = (28.dp.toPx() * (1f - reveal)).coerceAtLeast(0f)
+                        if (topCornerPx > 0.5f) {
+                            clip = true
+                            shape = RoundedCornerShape(topStart = topCornerPx, topEnd = topCornerPx)
+                        }
+                    }
+                    .background(MaterialTheme.colorScheme.background)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
             ) {
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close")
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                    )
-                    Text(
-                        text = "${selectedList.size} of $maxSelection selected (min $minSelection)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Button(
-                    enabled = selectedList.size >= minSelection,
-                    onClick = { onConfirm(selectedList.toList(), null) },
+                // Top bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = { dismissPickerSmooth() }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close")
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        Text(
+                            text = "${selectedList.size} of $maxSelection selected (min $minSelection)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Button(
+                        enabled = selectedList.size >= minSelection && !isDismissingPicker,
+                        onClick = {
+                            val picked = selectedList.toList()
+                            dismissPickerSmooth { onConfirm(picked, null) }
+                        },
                     shape = RoundedCornerShape(50),
                     contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
                 ) {
@@ -951,7 +1002,8 @@ internal fun StoryPhotoPickerDialog(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable {
-                                                onConfirm(tripPhotos.take(min(6, maxSelection)), trip.title)
+                                                val picked = tripPhotos.take(min(6, maxSelection))
+                                                dismissPickerSmooth { onConfirm(picked, trip.title) }
                                             }
                                     ) {
                                         Row(
@@ -997,6 +1049,7 @@ internal fun StoryPhotoPickerDialog(
                     }
                 }
             }
+        }
         }
     }
 }

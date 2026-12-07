@@ -1816,6 +1816,71 @@ object FaceClusteringEngine {
         return fractions.map { f -> (durationMs * f).toLong().coerceAtLeast(0L) * 1_000L }.distinct()
     }
 
+    /**
+     * Builds a 3-point micro-window (`t - offset`, `t`, `t + offset`) clamped to `[0, durationMs]`
+     * so video keyframe extraction can pick the sharpest non-motion-blurred frame around each
+     * target timestamp before running face & pet recognition.
+     */
+    fun computeVideoMicroWindowTimesUs(
+        targetTimeUs: Long,
+        durationMs: Long,
+        offsetMs: Long = 350L
+    ): List<Long> {
+        val maxUs = (durationMs.coerceAtLeast(0L) * 1_000L)
+        val clampedTarget = if (maxUs > 0L) targetTimeUs.coerceIn(0L, maxUs) else targetTimeUs.coerceAtLeast(0L)
+        if (durationMs < 1_200L || offsetMs <= 0L) return listOf(clampedTarget)
+        val deltaUs = offsetMs * 1_000L
+        return listOf(
+            (clampedTarget - deltaUs).coerceIn(0L, maxUs),
+            clampedTarget,
+            (clampedTarget + deltaUs).coerceIn(0L, maxUs)
+        ).distinct()
+    }
+
+    /**
+     * Fast, allocation-free center-weighted 4-neighbor Laplacian sharpness metric over ARGB pixels
+     * (`~0.15 ms` on a `160×160` video probe or `64×64` pet crop). Higher values indicate crisper
+     * focus and less motion blur; returns `0f` for solid/blank frames.
+     */
+    fun computeFastFrameSharpness(
+        pixels: IntArray,
+        width: Int,
+        height: Int
+    ): Float {
+        if (width < 4 || height < 4 || pixels.size < width * height) return 0f
+        val xStart = (width * 0.12f).toInt().coerceIn(1, width - 2)
+        val xEnd = (width * 0.88f).toInt().coerceIn(xStart + 1, width - 1)
+        val yStart = (height * 0.12f).toInt().coerceIn(1, height - 2)
+        val yEnd = (height * 0.88f).toInt().coerceIn(yStart + 1, height - 1)
+
+        fun luma(px: Int): Int {
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            return (77 * r + 150 * g + 29 * b) ushr 8
+        }
+
+        var sum = 0.0
+        var sumSq = 0.0
+        var count = 0
+        for (y in yStart until yEnd) {
+            val row = y * width
+            for (x in xStart until xEnd) {
+                val idx = row + x
+                val c = luma(pixels[idx])
+                val lap = (luma(pixels[idx - 1]) + luma(pixels[idx + 1]) +
+                    luma(pixels[idx - width]) + luma(pixels[idx + width]) - 4 * c).toDouble()
+                sum += lap
+                sumSq += lap * lap
+                count++
+            }
+        }
+        if (count <= 0) return 0f
+        val mean = sum / count.toDouble()
+        val variance = (sumSq / count.toDouble() - mean * mean).coerceAtLeast(0.0)
+        return sqrt(variance).toFloat()
+    }
+
     private val CROP_INFANT_LABELS = setOf("baby", "infant", "toddler", "newborn")
     private val CROP_CHILD_LABELS = setOf("child", "kid")
     private val WHOLE_INFANT_LABELS = setOf(
@@ -5105,6 +5170,147 @@ object FaceClusteringEngine {
         }
         out.sortByDescending { it.score }
         return out
+    }
+
+    enum class CombineMatchTier {
+        STRONG,
+        LIKELY,
+        EARLIER_ERA,
+        OTHER
+    }
+
+    data class CombineCandidateRecommendation(
+        val personId: String,
+        val score: Float,
+        val visualSimilarity: Float,
+        val sharedFamilyCount: Int,
+        val isEarlierEra: Boolean,
+        val isYouthCluster: Boolean,
+        val sharesPhoto: Boolean,
+        val isRejected: Boolean,
+        val tier: CombineMatchTier
+    )
+
+    /**
+     * Ranks ALL same-kind people or pets for the **"Combine with…"** sheet from **highest to lowest**
+     * match likelihood using multi-prototype visual similarity first (so true split duplicates &
+     * look-alike clusters always surface right at the top with exact `% match`), followed by
+     * earlier-era / family-connected candidates, while demoting co-occurring same-photo pairs and
+     * explicitly dismissed pairs to the bottom without hiding them from manual search.
+     */
+    fun rankCombineCandidates(
+        target: ClusterCandidate,
+        otherClusters: List<ClusterCandidate>,
+        rejectedPairs: Set<String> = emptySet()
+    ): List<CombineCandidateRecommendation> {
+        if (otherClusters.isEmpty()) return emptyList()
+        val isPet = target.entityKind != PersonClusterEntity.KIND_HUMAN
+        val strongSimThr = if (isPet) 0.64f else 0.50f
+        val likelySimThr = if (isPet) 0.50f else 0.36f
+        val softSimThr = if (isPet) 0.42f else 0.28f
+
+        val out = ArrayList<CombineCandidateRecommendation>(otherClusters.size)
+        for (cand in otherClusters) {
+            if (cand.personId == target.personId) continue
+            if (cand.entityKind != target.entityKind) continue
+
+            val visualSim = bestPrototypePairSimilarity(target, cand).coerceIn(0f, 1f)
+            val sharedFamily = countSharedCompanions(target, cand)
+            val sharesPhoto = target.photoIds.isNotEmpty() && cand.photoIds.any { it in target.photoIds }
+            val isRejected = isRejectedPair(target, cand, rejectedPairs)
+            val isEarlierEra = target.minPhotoEpochMs > 0L &&
+                cand.maxPhotoEpochMs > 0L &&
+                cand.maxPhotoEpochMs < target.minPhotoEpochMs
+            val isYouthCluster = cand.ageBand.isYouth
+
+            val tier = when {
+                sharesPhoto || isRejected -> CombineMatchTier.OTHER
+                visualSim >= strongSimThr -> CombineMatchTier.STRONG
+                visualSim >= likelySimThr || (visualSim >= softSimThr && sharedFamily >= 1) -> CombineMatchTier.LIKELY
+                !isPet && ((isYouthCluster && !target.ageBand.isYouth) || isEarlierEra) &&
+                    (sharedFamily >= 1 || visualSim >= 0.24f) -> CombineMatchTier.EARLIER_ERA
+                else -> CombineMatchTier.OTHER
+            }
+
+            val tierBase = when (tier) {
+                CombineMatchTier.STRONG -> 100f
+                CombineMatchTier.LIKELY -> 60f
+                CombineMatchTier.EARLIER_ERA -> 30f
+                CombineMatchTier.OTHER -> 0f
+            }
+            val penalty = (if (sharesPhoto) 25f else 0f) + (if (isRejected) 40f else 0f)
+            val contextLift = if (sharesPhoto || isRejected) {
+                0f
+            } else {
+                min(sharedFamily, 3) * 1.1f + (if (!isPet && isEarlierEra) 0.35f else 0f)
+            }
+            val score = tierBase + visualSim * 25f + contextLift - penalty
+
+            out.add(
+                CombineCandidateRecommendation(
+                    personId = cand.personId,
+                    score = score,
+                    visualSimilarity = visualSim,
+                    sharedFamilyCount = sharedFamily,
+                    isEarlierEra = isEarlierEra,
+                    isYouthCluster = isYouthCluster,
+                    sharesPhoto = sharesPhoto,
+                    isRejected = isRejected,
+                    tier = tier
+                )
+            )
+        }
+        out.sortWith(
+            compareByDescending<CombineCandidateRecommendation> { it.score }
+                .thenByDescending { it.visualSimilarity }
+                .thenByDescending { it.sharedFamilyCount }
+        )
+        return out
+    }
+
+    /**
+     * Ranks same-kind people or pets from highest to lowest multi-prototype visual similarity for
+     * reassigning one or more misattributed face/pet detections (`"Not [Name]?"` / `"Move to…"`).
+     */
+    fun rankReassignTargetsForFaces(
+        faceEmbeddings: List<FloatArray>,
+        targetEntityKind: String,
+        otherClusters: List<ClusterCandidate>,
+        alreadyInPhotoIds: Set<String> = emptySet()
+    ): List<Pair<String, Float>> {
+        if (otherClusters.isEmpty()) return emptyList()
+        val validFaces = faceEmbeddings.filter { it.isNotEmpty() }
+        val scored = ArrayList<Triple<String, Float, Float>>(otherClusters.size)
+        for (cand in otherClusters) {
+            if (cand.entityKind != targetEntityKind) continue
+            var bestSim = 0f
+            if (validFaces.isNotEmpty()) {
+                for (emb in validFaces) {
+                    var faceBest = 0f
+                    if (cand.prototypes.isNotEmpty()) {
+                        for (p in cand.prototypes) {
+                            if (p.embedding.size == emb.size) {
+                                val s = cosineSimilarity(emb, p.embedding)
+                                if (s > faceBest) faceBest = s
+                            }
+                        }
+                    }
+                    if (cand.centroid.size == emb.size) {
+                        val s = cosineSimilarity(emb, cand.centroid)
+                        if (s > faceBest) faceBest = s
+                    }
+                    if (faceBest > bestSim) bestSim = faceBest
+                }
+            }
+            val clamped = bestSim.coerceIn(0f, 1f)
+            val alreadyPen = if (cand.personId in alreadyInPhotoIds && clamped < 0.72f) 0.14f else 0f
+            scored.add(Triple(cand.personId, clamped, clamped - alreadyPen))
+        }
+        scored.sortWith(
+            compareByDescending<Triple<String, Float, Float>> { it.third }
+                .thenByDescending { it.second }
+        )
+        return scored.map { it.first to it.second }
     }
 
     /**

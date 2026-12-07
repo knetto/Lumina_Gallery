@@ -1,6 +1,7 @@
 package com.luminagallery.drive.ui.components
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.CubicBezierEasing
@@ -16,6 +17,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -69,6 +72,11 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
@@ -80,6 +88,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.navigationevent.NavigationEvent
 import coil3.ImageLoader
@@ -936,6 +945,37 @@ private fun Modifier.hyperOsPageMotion(
                 }
             }
 
+            PopTransitionMode.NONE,
+            PopTransitionMode.SLIDE_BUTTON -> {
+                val visual = motion.slideVisualProgress()?.coerceIn(0f, 1f) ?: return@graphicsLayer
+                if (isUnderneath) {
+                    val coverage = if (entering) 1f - visual else visual
+                    val depthScale = HyperOsDepthStackMath.backgroundScale(coverage)
+                    val cornerPx = HyperOsDepthStackMath.backgroundCornerPx(
+                        coverage = coverage,
+                        maxCornerPx = DEPTH_BG_MAX_CORNER.toPx()
+                    )
+                    scaleX = depthScale
+                    scaleY = depthScale
+                    if (cornerPx > 0.5f) {
+                        clip = true
+                        shape = RoundedCornerShape(cornerPx)
+                    }
+                } else {
+                    val cornerPx = HyperOsDepthStackMath.foregroundCornerPx(
+                        visualProgress = visual,
+                        maxCornerPx = DEPTH_FG_MAX_CORNER.toPx()
+                    )
+                    if (cornerPx > 0.5f) {
+                        clip = true
+                        shape = RoundedCornerShape(
+                            topStart = cornerPx,
+                            bottomStart = cornerPx
+                        )
+                    }
+                }
+            }
+
             else -> Unit
         }
     }
@@ -1016,11 +1056,41 @@ private fun Modifier.hyperOsPageMotion(
 
 private val PAGE_EDGE_SHADOW_WIDTH = 18.dp
 private const val PAGE_EDGE_SHADOW_ALPHA = 0.16f
+private val DEPTH_FG_MAX_CORNER = 24.dp
+private val DEPTH_BG_MAX_CORNER = 18.dp
 private val RIGHT_CARD_PREVIEW_CORNER = 26.dp
 private val RIGHT_CARD_COMMIT_CORNER = 30.dp
 private val RIGHT_CARD_SHADOW = 16.dp
 private val FALLBACK_DISMISS_DRIFT = 28.dp
 private val FALLBACK_DISMISS_CORNER = 24.dp
+
+/**
+ * Pure-Kotlin HyperOS / Apple iOS 3D depth-stack curves for push/pop page transitions
+ * (100% deterministic & JVM unit-testable):
+ * - Underlying page gently recedes (`1.0f -> 0.958f`) with soft rounded corners as a foreground
+ *   page covers it, and smoothly rises back (`0.958f -> 1.0f`) on Back.
+ * - Foreground sliding page gains soft rounded leading corners mid-flight (`sin(v * PI)`)
+ *   that flatten seamlessly to `0px` at both endpoints (zero pop-off on the final frame).
+ */
+internal object HyperOsDepthStackMath {
+    const val BACKGROUND_MIN_SCALE = 0.958f
+
+    fun backgroundScale(coverage: Float): Float {
+        val c = coverage.coerceIn(0f, 1f)
+        return 1f - (1f - BACKGROUND_MIN_SCALE) * c
+    }
+
+    fun backgroundCornerPx(coverage: Float, maxCornerPx: Float): Float {
+        val c = coverage.coerceIn(0f, 1f)
+        return maxCornerPx.coerceAtLeast(0f) * c
+    }
+
+    fun foregroundCornerPx(visualProgress: Float, maxCornerPx: Float): Float {
+        val v = visualProgress.coerceIn(0f, 1f)
+        val bell = sin(v * PI.toFloat()).coerceIn(0f, 1f)
+        return maxCornerPx.coerceAtLeast(0f) * bell
+    }
+}
 
 /** Extra time past the open duration before a morph that never settled is treated as finished. */
 private const val MORPH_STUCK_GRACE_MS = 650L
@@ -1842,5 +1912,159 @@ fun prefetchDriveAlbumCovers(
                 .build()
             imageLoader.enqueue(req)
         }
+    }
+}
+
+internal const val SYSTEM_EDGE_BACK_GUARD_DP = 28f
+
+/**
+ * Returns true when a touch begins inside the left or right Android system gesture back-arrow strip.
+ * Used to prevent horizontal pagers, sidebars, and swipe-dismiss detectors from shifting the current
+ * page sideways while the user pulls the system `<` back arrow from the screen edge.
+ */
+internal fun isInSystemEdgeBackZone(
+    touchX: Float,
+    viewportWidthPx: Float,
+    edgeWidthPx: Float
+): Boolean {
+    if (viewportWidthPx <= 0f || edgeWidthPx <= 0f) return false
+    val clampedEdge = edgeWidthPx.coerceAtMost(viewportWidthPx * 0.25f)
+    return touchX <= clampedEdge || touchX >= (viewportWidthPx - clampedEdge)
+}
+
+/**
+ * Pure-Kotlin state tracker for [blockSystemEdgeBackHorizontalScroll] (100% JVM unit-testable).
+ * Keeps horizontal scroll/fling blocked during an active edge-strip touch AND for a short grace
+ * window on release/cancel so the final lift frame never flings the pager, while instantly
+ * unblocking the moment the user touches anywhere in the interior.
+ */
+internal class EdgeBackTouchGuardState(
+    private val releaseGraceMs: Long = 120L
+) {
+    private var activeEdgeTouch: Boolean = false
+    private var lastEdgeEndUptimeMs: Long = Long.MIN_VALUE
+
+    fun onEdgeDown() {
+        activeEdgeTouch = true
+    }
+
+    fun onEdgeEnd(nowUptimeMs: Long) {
+        activeEdgeTouch = false
+        lastEdgeEndUptimeMs = nowUptimeMs
+    }
+
+    fun onInteriorDown() {
+        activeEdgeTouch = false
+        lastEdgeEndUptimeMs = Long.MIN_VALUE
+    }
+
+    fun isBlockingHorizontal(nowUptimeMs: Long): Boolean {
+        if (activeEdgeTouch) return true
+        if (lastEdgeEndUptimeMs == Long.MIN_VALUE) return false
+        val elapsed = nowUptimeMs - lastEdgeEndUptimeMs
+        return elapsed in 0L..releaseGraceMs
+    }
+}
+
+/**
+ * Blocks horizontal scroll & fling deltas on child pagers/carousels whenever a touch starts inside
+ * the left or right Android system gesture back-arrow zone, without interfering with normal taps or
+ * interior swipes.
+ */
+internal fun Modifier.blockSystemEdgeBackHorizontalScroll(
+    edgeWidthDp: Dp = SYSTEM_EDGE_BACK_GUARD_DP.dp
+): Modifier = composed {
+    val edgeWidthPx = with(LocalDensity.current) { edgeWidthDp.toPx() }
+    val guardState = remember { EdgeBackTouchGuardState() }
+    val nestedConnection = remember(guardState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                return if (source == NestedScrollSource.UserInput &&
+                    guardState.isBlockingHorizontal(SystemClock.uptimeMillis())
+                ) {
+                    Offset(available.x, 0f)
+                } else {
+                    Offset.Zero
+                }
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                return if (guardState.isBlockingHorizontal(SystemClock.uptimeMillis())) {
+                    Velocity(available.x, 0f)
+                } else {
+                    Velocity.Zero
+                }
+            }
+        }
+    }
+    this
+        .nestedScroll(nestedConnection)
+        .pointerInput(edgeWidthPx, guardState) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                val inEdge = isInSystemEdgeBackZone(
+                    touchX = down.position.x,
+                    viewportWidthPx = size.width.toFloat(),
+                    edgeWidthPx = edgeWidthPx
+                )
+                if (!inEdge) {
+                    guardState.onInteriorDown()
+                    return@awaitEachGesture
+                }
+                guardState.onEdgeDown()
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.changes.none { it.pressed }) break
+                    }
+                } finally {
+                    guardState.onEdgeEnd(SystemClock.uptimeMillis())
+                }
+            }
+        }
+}
+
+/**
+ * Instant, queue-free back-navigation guard:
+ * - Every deliberate back press pops immediately (0 ms delay, zero queued multi-pop bursts).
+ * - Blocks accidental rapid duplicate taps on the *same* closing screen from popping the parent
+ *   route underneath it during its exit animation.
+ */
+internal class BackNavigationGuard(
+    private val sameEntryCooldownMs: Long = 350L,
+    private val minInterPopMs: Long = 140L
+) {
+    private var lastPoppedEntryId: String? = null
+    private var lastPopUptimeMs: Long = Long.MIN_VALUE
+
+    fun recordExternalPop(poppedEntryId: String?, nowUptimeMs: Long) {
+        if (poppedEntryId != null) {
+            lastPoppedEntryId = poppedEntryId
+        }
+        lastPopUptimeMs = nowUptimeMs
+    }
+
+    fun tryPop(
+        currentEntryId: String?,
+        hasPrevious: Boolean,
+        nowUptimeMs: Long,
+        expectedEntryId: String? = null
+    ): Boolean {
+        if (!hasPrevious || currentEntryId == null) return false
+        if (expectedEntryId != null && expectedEntryId != currentEntryId) return false
+        val elapsed = if (lastPopUptimeMs == Long.MIN_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            nowUptimeMs - lastPopUptimeMs
+        }
+        if (currentEntryId == lastPoppedEntryId && elapsed in 0L until sameEntryCooldownMs) {
+            return false
+        }
+        if (elapsed in 0L until minInterPopMs) {
+            return false
+        }
+        lastPoppedEntryId = currentEntryId
+        lastPopUptimeMs = nowUptimeMs
+        return true
     }
 }

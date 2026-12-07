@@ -83,6 +83,7 @@ import com.luminagallery.drive.domain.model.StoryCategory
 import com.luminagallery.drive.domain.model.StoryLook
 import com.luminagallery.drive.domain.model.StoryMagicEdit
 import com.luminagallery.drive.ui.components.AnimatedFavoriteIcon
+import com.luminagallery.drive.ui.components.blockSystemEdgeBackHorizontalScroll
 import com.luminagallery.drive.ui.components.AnimatedStoriesNavIcon
 import com.luminagallery.drive.ui.components.ShimmerBox
 import com.luminagallery.drive.ui.components.oneUiClickable
@@ -158,6 +159,8 @@ fun StoriesTabContent(
     var activeStory by remember { mutableStateOf<GalleryStory?>(null) }
     var activeStoryOrigin by remember { mutableStateOf<StoryCardOrigin?>(null) }
     var collageStudioRequest by remember { mutableStateOf<CollageStudioRequest?>(null) }
+    var activeCollageCardId by remember { mutableStateOf<String?>(null) }
+    var activeCollageOrigin by remember { mutableStateOf<StoryCardOrigin?>(null) }
     var activeMagicEdit by remember { mutableStateOf<StoryMagicEdit?>(null) }
 
     val cardOrigins = remember { mutableStateMapOf<String, StoryCardOrigin>() }
@@ -350,7 +353,9 @@ fun StoriesTabContent(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             pageSpacing = 12.dp,
                             beyondViewportPageCount = 1,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .blockSystemEdgeBackHorizontalScroll()
                         ) { page ->
                             val story = featured[page]
                             val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
@@ -593,11 +598,20 @@ fun StoriesTabContent(
                                 items = feed.premadeCollages,
                                 key = { it.id }
                             ) { collage ->
+                                val collageKey = "collage_${collage.id}"
                                 CleanCollageCard(
                                     collage = collage,
                                     isUnmeteredWifi = isUnmeteredWifi,
+                                    isSourceHidden = activeCollageCardId == collage.id,
+                                    onBoundsChanged = { rect ->
+                                        cardOrigins[collageKey] = StoryCardOrigin(rect, 20.dp)
+                                    },
+                                    hostView = hostView,
+                                    locBuf = locBuf,
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        activeCollageCardId = collage.id
+                                        activeCollageOrigin = cardOrigins[collageKey]
                                         collageStudioRequest = CollageStudioRequest.fromPremade(collage)
                                     }
                                 )
@@ -643,16 +657,23 @@ fun StoriesTabContent(
         )
     }
 
-    // Full-screen Interactive Collage Studio
+    // Full-screen Interactive Collage Studio (HyperOS rect-to-rect morph from tapped collage card!)
     collageStudioRequest?.let { req ->
+        val latestCollageOrigin = activeCollageCardId?.let { cardOrigins["collage_$it"] } ?: activeCollageOrigin
         CollageStudioDialog(
             request = req,
             allPhotos = allPhotos,
             dayBuckets = feed.dayBuckets,
             trips = tripsOnly,
             isUnmeteredWifi = isUnmeteredWifi,
+            originBoundsInScreen = latestCollageOrigin?.rectInScreen,
+            originCornerRadius = latestCollageOrigin?.cornerRadius ?: 20.dp,
             onCompletedMessage = onShowMessage,
-            onDismiss = { collageStudioRequest = null }
+            onDismiss = {
+                collageStudioRequest = null
+                activeCollageCardId = null
+                activeCollageOrigin = null
+            }
         )
     }
 
@@ -918,6 +939,10 @@ private fun CleanMemoryPortraitCard(
 private fun CleanCollageCard(
     collage: PremadeCollage,
     isUnmeteredWifi: Boolean,
+    isSourceHidden: Boolean,
+    onBoundsChanged: (Rect) -> Unit,
+    hostView: android.view.View,
+    locBuf: IntArray,
     onClick: () -> Unit
 ) {
     val layout = remember(collage.layoutName) { resolveCollageLayout(collage.layoutName) }
@@ -935,6 +960,10 @@ private fun CleanCollageCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.82f)
+                .onGloballyPositioned { coords ->
+                    measureRectInScreen(coords, hostView, locBuf)?.let(onBoundsChanged)
+                }
+                .graphicsLayer { alpha = if (isSourceHidden) 0f else 1f }
                 .clip(MemoryCardShape)
                 .background(dividerColor)
                 .border(

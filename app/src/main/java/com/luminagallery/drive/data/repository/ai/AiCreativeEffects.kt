@@ -10,6 +10,21 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
+ * Instant die-cut sticker border presets rendered directly from the lifted cutout's alpha matte
+ * (~12 ms, zero AI re-run).
+ */
+enum class StickerBorderStyle(
+    val label: String,
+    val radiusScale: Float,
+    val borderRgb: Int
+) {
+    CLASSIC_WHITE("Classic", 1.00f, 0xFDFDFD),
+    THIN_CRISP("Thin", 0.54f, 0xFFFFFF),
+    BOLD_VINYL("Bold", 1.48f, 0xFFFDF8),
+    DARK_INK("Dark", 1.05f, 0x161920)
+}
+
+/**
  * High-resolution pixel-aligned lifted subject cutout for the Samsung One UI-style in-place
  * Lift Subject overlay:
  *  - [cleanBitmap]: crisp RGB-edge-refined & color-decontaminated transparent PNG cutout.
@@ -18,6 +33,8 @@ import kotlin.math.sqrt
  *  - [edgeGlowBitmap]: compact razor-thin (~1.5px) glowing contour matte for liquid-light rim sweep.
  *  - [cropBox]: exact normalized `[0..1]` rect inside the photo shared 1:1 by all four bitmaps so
  *    the lifted cutout aligns pixel-for-pixel over the live photo with zero shift or jump!
+ *  - [fullFrameAlpha] / [fullFrameAlphaSize]: compact full-photo normalized alpha matte enabling
+ *    interactive Tap-to-Add / Tap-to-Remove Refine edits & instant multi-step Undo.
  */
 @Immutable
 data class LiftedSubjectCutout(
@@ -27,7 +44,10 @@ data class LiftedSubjectCutout(
     val alphaMaskBitmap: Bitmap,
     val cropBox: PersonMemoryEngine.FaceBox,
     val usedPointSegmentation: Boolean,
-    val sourceAspectRatio: Float = 0f
+    val sourceAspectRatio: Float = 0f,
+    val baseOutlineRadiusPx: Int = 10,
+    val fullFrameAlpha: FloatArray? = null,
+    val fullFrameAlphaSize: Int = 0
 )
 
 /**
@@ -71,6 +91,52 @@ internal object AiCreativeMath {
         val top = v00 + (v10 - v00) * tx
         val bot = v01 + (v11 - v01) * tx
         return (top + (bot - top) * ty).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Pure-Kotlin styled vinyl sticker renderer operating directly on a lifted cutout's ARGB
+     * [cleanPixels] so switching between `Classic`, `Thin`, `Bold`, and `Dark` borders is instant
+     * (~12 ms) with zero AI re-run and zero position shift.
+     */
+    fun renderStyledStickerPixels(
+        cleanPixels: IntArray,
+        width: Int,
+        height: Int,
+        baseOutlineRadius: Int,
+        style: StickerBorderStyle
+    ): IntArray {
+        val total = width * height
+        if (total <= 0 || cleanPixels.size < total) return IntArray(0)
+        val alphaInt = IntArray(total) { i -> (cleanPixels[i] ushr 24) and 0xFF }
+        val scaledRadius = (baseOutlineRadius * style.radiusScale).roundToInt().coerceIn(3, 30)
+        val borderMask = buildSmoothStickerBorderMask(alphaInt, width, height, scaledRadius)
+        val borderR = ((style.borderRgb ushr 16) and 0xFF).toFloat()
+        val borderG = ((style.borderRgb ushr 8) and 0xFF).toFloat()
+        val borderB = (style.borderRgb and 0xFF).toFloat()
+        val out = IntArray(total)
+        for (i in 0 until total) {
+            val outA = borderMask[i]
+            if (outA <= 0) {
+                out[i] = 0
+                continue
+            }
+            val fgA = alphaInt[i]
+            val px = cleanPixels[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            out[i] = if (fgA >= 250) {
+                (255 shl 24) or (r shl 16) or (g shl 8) or b
+            } else {
+                val fgFrac = fgA / 255f
+                val invFrac = 1f - fgFrac
+                val br = (r * fgFrac + borderR * invFrac).roundToInt().coerceIn(0, 255)
+                val bg = (g * fgFrac + borderG * invFrac).roundToInt().coerceIn(0, 255)
+                val bb = (b * fgFrac + borderB * invFrac).roundToInt().coerceIn(0, 255)
+                (outA shl 24) or (br shl 16) or (bg shl 8) or bb
+            }
+        }
+        return out
     }
 
     /** Crisp smoothstep foreground alpha (`0..255`) from a normalized `[0..1]` U2-Net-P saliency value. */
@@ -1336,7 +1402,9 @@ internal object AiCreativeBitmapRenderer {
         depthMap: DepthSubjectEngine.DepthMap? = null,
         seedNormX: Float? = null,
         seedNormY: Float? = null,
-        isHighResMatte: Boolean = false
+        isHighResMatte: Boolean = false,
+        keepSingleComponent: Boolean = true,
+        recordFullFrameAlphaSize: Int = 384
     ): LiftedSubjectCutout? {
         val w = source.width
         val h = source.height
@@ -1375,11 +1443,12 @@ internal object AiCreativeBitmapRenderer {
         val regionPxH = (boxH * h).coerceAtLeast(8f)
 
         val outlineRadius = (minOf(w, h) * 0.016f).roundToInt().coerceIn(6, 20)
+        val maxStyleOutlineRadius = (outlineRadius * StickerBorderStyle.BOLD_VINYL.radiusScale).roundToInt().coerceAtLeast(outlineRadius + 4)
         val upscaleFactor = maxOf(regionPxW / maskWidth.toFloat(), regionPxH / maskHeight.toFloat()).coerceAtLeast(1f)
         val cellPadX = ceil(regionPxW / maskWidth.toFloat()).toInt().coerceAtLeast(2) * 2
         val cellPadY = ceil(regionPxH / maskHeight.toFloat()).toInt().coerceAtLeast(2) * 2
-        val padX = outlineRadius + 18 + cellPadX
-        val padY = outlineRadius + 18 + cellPadY
+        val padX = maxStyleOutlineRadius + 18 + cellPadX
+        val padY = maxStyleOutlineRadius + 18 + cellPadY
 
         val scaleX = (regionPxW - 1f).coerceAtLeast(1f) / (maskWidth - 1).coerceAtLeast(1).toFloat()
         val scaleY = (regionPxH - 1f).coerceAtLeast(1f) / (maskHeight - 1).coerceAtLeast(1).toFloat()
@@ -1443,24 +1512,26 @@ internal object AiCreativeBitmapRenderer {
             depthGuide = cropDepth,
             isHighResMatte = isHighResMatte
         )
-        val localSeedX = if (seedNormX != null) {
-            ((seedNormX * w - cropL).roundToInt()).coerceIn(0, cw - 1)
-        } else {
-            cw / 2
+        if (keepSingleComponent) {
+            val localSeedX = if (seedNormX != null) {
+                ((seedNormX * w - cropL).roundToInt()).coerceIn(0, cw - 1)
+            } else {
+                cw / 2
+            }
+            val localSeedY = if (seedNormY != null) {
+                ((seedNormY * h - cropT).roundToInt()).coerceIn(0, ch - 1)
+            } else {
+                ch / 2
+            }
+            SubjectMaskMath.keepCenterConnectedComponentInPlace(
+                alpha = refined,
+                width = cw,
+                height = ch,
+                seedX = localSeedX,
+                seedY = localSeedY,
+                searchRadius = maxOf(14, (minOf(cw, ch) * 0.16f).roundToInt())
+            )
         }
-        val localSeedY = if (seedNormY != null) {
-            ((seedNormY * h - cropT).roundToInt()).coerceIn(0, ch - 1)
-        } else {
-            ch / 2
-        }
-        SubjectMaskMath.keepCenterConnectedComponentInPlace(
-            alpha = refined,
-            width = cw,
-            height = ch,
-            seedX = localSeedX,
-            seedY = localSeedY,
-            searchRadius = maxOf(14, (minOf(cw, ch) * 0.16f).roundToInt())
-        )
         AiCreativeMath.fillSmallInteriorHolesInPlace(refined, cw, ch, maxHoleFraction = 0.045f)
 
         val alphaInt = IntArray(cw * ch)
@@ -1483,13 +1554,15 @@ internal object AiCreativeBitmapRenderer {
         )
 
         // 4. Silky vector-smooth die-cut vinyl sticker outline & tight shared pixel bounds
+        //    Reserve just enough transparent margin for Bold Vinyl so switching styles never clips or shifts!
         val borderMask = AiCreativeMath.buildSmoothStickerBorderMask(alphaInt, cw, ch, outlineRadius)
+        val styleExtraPad = (maxStyleOutlineRadius - outlineRadius + 8).coerceIn(8, 22)
         val tight = AiCreativeMath.computeNonTransparentBounds(
             alpha = borderMask,
             width = cw,
             height = ch,
             minAlpha = 6,
-            paddingPx = 8
+            paddingPx = styleExtraPad
         ) ?: return null
         val fw = tight.width
         val fh = tight.height
@@ -1590,6 +1663,24 @@ internal object AiCreativeBitmapRenderer {
             right = (gRight.toFloat() / w.toFloat()).coerceIn(0f, 1f),
             bottom = (gBottom.toFloat() / h.toFloat()).coerceIn(0f, 1f)
         )
+        val recordedSize = recordFullFrameAlphaSize.coerceIn(0, 512)
+        val fullFrameAlpha = if (recordedSize >= 64) {
+            val refinedBox = PersonMemoryEngine.FaceBox(
+                left = (cropL.toFloat() / w.toFloat()).coerceIn(0f, 1f),
+                top = (cropT.toFloat() / h.toFloat()).coerceIn(0f, 1f),
+                right = (cropR.toFloat() / w.toFloat()).coerceIn(0f, 1f),
+                bottom = (cropB.toFloat() / h.toFloat()).coerceIn(0f, 1f)
+            )
+            StudioMattingMath.projectCropAlphaToFullFrame(
+                cropAlpha = refined,
+                cropWidth = cw,
+                cropHeight = ch,
+                maskCropBox = refinedBox,
+                targetSize = recordedSize
+            )
+        } else {
+            null
+        }
         return LiftedSubjectCutout(
             cleanBitmap = cleanBitmap,
             stickerBitmap = stickerBitmap,
@@ -1597,8 +1688,38 @@ internal object AiCreativeBitmapRenderer {
             alphaMaskBitmap = alphaMaskBitmap,
             cropBox = cropBox,
             usedPointSegmentation = usedPointSegmentation,
-            sourceAspectRatio = w.toFloat() / h.toFloat().coerceAtLeast(1f)
+            sourceAspectRatio = w.toFloat() / h.toFloat().coerceAtLeast(1f),
+            baseOutlineRadiusPx = outlineRadius,
+            fullFrameAlpha = fullFrameAlpha,
+            fullFrameAlphaSize = if (fullFrameAlpha != null) recordedSize else 0
         )
+    }
+
+    /**
+     * Renders any [StickerBorderStyle] preset directly from [cleanBitmap] at the exact same pixel
+     * dimensions (~12 ms, zero AI re-run, zero layout shift in the Lift Subject overlay).
+     */
+    fun renderStyledStickerBitmap(
+        cleanBitmap: Bitmap,
+        baseOutlineRadiusPx: Int,
+        style: StickerBorderStyle
+    ): Bitmap? {
+        if (cleanBitmap.isRecycled || cleanBitmap.width < 8 || cleanBitmap.height < 8) return null
+        val w = cleanBitmap.width
+        val h = cleanBitmap.height
+        val srcPixels = IntArray(w * h)
+        cleanBitmap.getPixels(srcPixels, 0, w, 0, 0, w, h)
+        val styledPixels = AiCreativeMath.renderStyledStickerPixels(
+            cleanPixels = srcPixels,
+            width = w,
+            height = h,
+            baseOutlineRadius = baseOutlineRadiusPx,
+            style = style
+        )
+        if (styledPixels.size != w * h) return null
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(styledPixels, 0, w, 0, 0, w, h)
+        }
     }
 
     /**

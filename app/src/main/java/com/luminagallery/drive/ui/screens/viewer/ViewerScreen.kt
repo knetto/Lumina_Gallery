@@ -26,6 +26,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -188,6 +190,7 @@ import com.luminagallery.drive.ui.components.MoveCopyToAlbumSheet
 import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.SecureWindowEffect
 import com.luminagallery.drive.ui.components.TrashConfirmMode
+import com.luminagallery.drive.ui.components.blockSystemEdgeBackHorizontalScroll
 import com.luminagallery.drive.ui.components.findActivity
 import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.ui.components.topViewerScrim
@@ -794,6 +797,7 @@ fun ViewerScreen(
                 beyondViewportPageCount = 1,
                 modifier = Modifier
                     .fillMaxSize()
+                    .blockSystemEdgeBackHorizontalScroll()
                     .graphicsLayer {
                         val scale = dismissDrag.scale(size.height)
                         scaleX = scale
@@ -962,8 +966,10 @@ fun ViewerScreen(
 
             AnimatedVisibility(
                 visible = showFaceOverlay && !currentItem.isVideo,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(150))
+                enter = fadeIn(tween(200, easing = OneUiMotion.FluidEasing)) +
+                    scaleIn(tween(220, easing = OneUiMotion.FluidEasing), initialScale = 0.97f),
+                exit = fadeOut(tween(150)) +
+                    scaleOut(tween(150, easing = OneUiMotion.FluidEasing), targetScale = 0.985f)
             ) {
                 ViewerFaceHighlightOverlay(
                     faces = overlayFaceItems,
@@ -1110,8 +1116,10 @@ fun ViewerScreen(
 
             AnimatedVisibility(
                 visible = activeLiveText != null && !currentItem.isVideo,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(140))
+                enter = fadeIn(tween(200, easing = OneUiMotion.FluidEasing)) +
+                    scaleIn(tween(220, easing = OneUiMotion.FluidEasing), initialScale = 0.98f),
+                exit = fadeOut(tween(145)) +
+                    scaleOut(tween(145, easing = OneUiMotion.FluidEasing), targetScale = 0.99f)
             ) {
                 val live = activeLiveText
                 if (live != null) {
@@ -1209,12 +1217,13 @@ fun ViewerScreen(
         // Translucent Top Bar (vanishes cleanly on morph close so it never shrinks inside the photo!)
         AnimatedVisibility(
             visible = showChromeNow,
-            enter = fadeIn(tween(150)),
+            enter = fadeIn(tween(185, easing = OneUiMotion.FluidEasing)) +
+                slideInVertically(tween(210, easing = OneUiMotion.FluidEasing)) { -it / 3 },
             exit = if (isRectMorphing) {
                 // Quick dissolve as the photo lifts into the back-gesture card (no hard pop).
                 fadeOut(tween(90))
             } else {
-                fadeOut(tween(150)) + slideOutVertically { -it / 2 }
+                fadeOut(tween(150)) + slideOutVertically(tween(170, easing = OneUiMotion.FluidEasing)) { -it / 3 }
             },
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
@@ -1226,11 +1235,18 @@ fun ViewerScreen(
                     .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onDismiss) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .oneUiClickable(pressedScale = 0.86f, hoveredScale = 1.06f, onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back",
-                        tint = Color.White
+                        tint = Color.White,
+                        modifier = Modifier.size(23.dp)
                     )
                 }
 
@@ -1291,15 +1307,19 @@ fun ViewerScreen(
                 }
 
                 if (!currentItem.isVideo && !currentItem.isRaw && !isApplyingQuickAction) {
-                    IconButton(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            isPlayingMotionPhoto = false
-                            activeLiveText = null
-                            liveTextInitialWordIdx = null
-                            activeSubjectLift = null
-                            showFaceOverlay = true
-                        }
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .oneUiClickable(pressedScale = 0.86f, hoveredScale = 1.06f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                isPlayingMotionPhoto = false
+                                activeLiveText = null
+                                liveTextInitialWordIdx = null
+                                activeSubjectLift = null
+                                showFaceOverlay = true
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Face,
@@ -1311,8 +1331,15 @@ fun ViewerScreen(
                 }
 
                 if (!currentItem.isVideo && !isApplyingQuickAction) {
-                    IconButton(
-                        onClick = { openLiveTextOverlayFor(currentItem) }
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .oneUiClickable(pressedScale = 0.86f, hoveredScale = 1.06f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                openLiveTextOverlayFor(currentItem)
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DocumentScanner,
@@ -1335,18 +1362,27 @@ fun ViewerScreen(
 
                 // Overflow menu for Set as Wallpaper, Album Cover, Move/Copy, Rename, Offline Pin, External Edit, Trim
                 Box {
-                    IconButton(onClick = { showOverflowMenu = true }) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .oneUiClickable(pressedScale = 0.86f, hoveredScale = 1.06f) {
+                                showOverflowMenu = true
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
                             contentDescription = "More options",
-                            tint = Color.White
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                     DropdownMenu(
                         expanded = showOverflowMenu,
                         onDismissRequest = { showOverflowMenu = false },
                         shape = RoundedCornerShape(22.dp),
-                        containerColor = Color(0xFF28282B)
+                        containerColor = Color(0xF2171A22)
                     ) {
                         val openInLabel = if (prefs.externalGalleryPackage.isNotBlank()) {
                             "Open in ${prefs.externalGalleryLabel.ifBlank { "other gallery" }}"
@@ -1583,12 +1619,13 @@ fun ViewerScreen(
         // Playback, filmstrip navigation and media actions share the bottom of the viewer.
         AnimatedVisibility(
             visible = showChromeNow,
-            enter = fadeIn(tween(150)),
+            enter = fadeIn(tween(185, easing = OneUiMotion.FluidEasing)) +
+                slideInVertically(tween(210, easing = OneUiMotion.FluidEasing)) { it / 3 },
             exit = if (isRectMorphing) {
                 // Quick dissolve as the photo lifts into the back-gesture card (no hard pop).
                 fadeOut(tween(90))
             } else {
-                fadeOut(tween(150)) + slideOutVertically { it / 2 }
+                fadeOut(tween(150)) + slideOutVertically(tween(170, easing = OneUiMotion.FluidEasing)) { it / 3 }
             },
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
@@ -1598,23 +1635,24 @@ fun ViewerScreen(
             ) {
                 AnimatedVisibility(
                     visible = currentItem.isVideo,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(120)),
+                    enter = fadeIn(tween(200, easing = OneUiMotion.FluidEasing)) +
+                        scaleIn(tween(220, easing = OneUiMotion.FluidEasing), initialScale = 0.94f),
+                    exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
                     modifier = Modifier.align(Alignment.CenterHorizontally)
                 ) {
                     VideoPlaybackControls(
                         controller = activeVideoController,
                         itemId = currentItem.id,
                         fallbackDurationMs = currentItem.durationMillis ?: 0L,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
                 }
 
-                // Pure-black Samsung Bottom Dock (Filmstrip + Icon Row)
+                // Pure-black Samsung Bottom Dock (Filmstrip + Minimal Tactile Icon Row)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(if (currentItem.isVideo) Color(0xED0C1119) else Color.Black)
+                        .background(if (currentItem.isVideo) Color(0xF007080B) else Color.Black)
                         .navigationBarsPadding()
                 ) {
                     // 2. Samsung Filmstrip Thumbnail Scrubber
@@ -1645,16 +1683,25 @@ fun ViewerScreen(
                         )
                     }
 
-                    // 3. Minimalist Icon-Only Samsung Action Row (zero text label clutter!)
+                    // 3. Minimalist Icon-Only Samsung Action Row with Tactile HyperOS Spring Press
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp)
-                            .padding(horizontal = 16.dp),
+                            .padding(horizontal = 18.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = { viewModel.toggleFavorite(currentItem) }) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .oneUiClickable(pressedScale = 0.84f, hoveredScale = 1.08f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.toggleFavorite(currentItem)
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
                             AnimatedFavoriteIcon(
                                 isFavorite = isFavorited,
                                 size = 25.dp,
@@ -1665,68 +1712,112 @@ fun ViewerScreen(
                         }
 
                         if (!currentItem.isVideo) {
-                            IconButton(
-                                onClick = {
-                                    onOpenEditor(
-                                        currentItem.id,
-                                        currentItem.localContentUri.orEmpty(),
-                                        currentItem.name,
-                                        currentItem.isLocal
-                                    )
-                                }
+                            Box(
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .oneUiClickable(pressedScale = 0.84f, hoveredScale = 1.08f) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onOpenEditor(
+                                            currentItem.id,
+                                            currentItem.localContentUri.orEmpty(),
+                                            currentItem.name,
+                                            currentItem.isLocal
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Edit,
                                     contentDescription = "Edit",
                                     tint = Color.White,
-                                    modifier = Modifier.size(24.dp)
+                                    modifier = Modifier.size(23.dp)
                                 )
                             }
                         }
 
-                        IconButton(onClick = { viewModel.openExifSheet(currentItem) }) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .oneUiClickable(pressedScale = 0.84f, hoveredScale = 1.08f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.openExifSheet(currentItem)
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
                                 imageVector = Icons.Outlined.Info,
                                 contentDescription = "Details",
                                 tint = Color.White,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(23.dp)
                             )
                         }
 
-                        IconButton(
-                            onClick = { viewModel.shareItem(currentItem) },
-                            enabled = !uiState.isExporting
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .oneUiClickable(
+                                    enabled = !uiState.isExporting,
+                                    pressedScale = 0.84f,
+                                    hoveredScale = 1.08f
+                                ) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.shareItem(currentItem)
+                                },
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Share,
                                 contentDescription = "Share",
                                 tint = if (!uiState.isExporting) Color.White else Color.White.copy(alpha = 0.4f),
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(23.dp)
                             )
                         }
 
                         if (currentItem.isLocal) {
-                            IconButton(
-                                onClick = { trashConfirmItem = currentItem },
-                                enabled = !uiState.isExporting
+                            Box(
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .oneUiClickable(
+                                        enabled = !uiState.isExporting,
+                                        pressedScale = 0.84f,
+                                        hoveredScale = 1.08f
+                                    ) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        trashConfirmItem = currentItem
+                                    },
+                                contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Delete,
                                     contentDescription = "Delete",
                                     tint = if (!uiState.isExporting) Color.White else Color.White.copy(alpha = 0.4f),
-                                    modifier = Modifier.size(25.dp)
+                                    modifier = Modifier.size(24.dp)
                                 )
                             }
                         } else {
-                            IconButton(
-                                onClick = { viewModel.saveItemToDevice(currentItem) },
-                                enabled = !uiState.isExporting
+                            Box(
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .oneUiClickable(
+                                        enabled = !uiState.isExporting,
+                                        pressedScale = 0.84f,
+                                        hoveredScale = 1.08f
+                                    ) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.saveItemToDevice(currentItem)
+                                    },
+                                contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Download,
                                     contentDescription = "Save to device",
                                     tint = if (!uiState.isExporting) Color.White else Color.White.copy(alpha = 0.4f),
-                                    modifier = Modifier.size(25.dp)
+                                    modifier = Modifier.size(24.dp)
                                 )
                             }
                         }

@@ -12,6 +12,10 @@ import android.util.Log
 import com.luminagallery.drive.domain.model.StoryAiThemeInput
 import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -19,7 +23,9 @@ import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.LongBuffer
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.CRC32
 import java.util.zip.GZIPInputStream
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -895,6 +901,213 @@ data class SmartStorySceneAnalysis(
 )
 
 /**
+ * Pure-Kotlin binary codec for persisting the static SigLIP 2 / MobileCLIP Concept Bank to disk
+ * (`noBackupFilesDir/models/semantic_concept_bank_v1.bin`). Eliminates loading the ~270 MB INT8
+ * text encoder + 256k SentencePiece tokenizer on every cold start and overnight library scan slice,
+ * while automatically invalidating whenever the active model file or any prompt string changes.
+ */
+internal object ConceptBankCacheCodec {
+    private val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
+    private const val FORMAT_VERSION = 1
+
+    data class Snapshot(
+        val fingerprint: String,
+        val embeddingDim: Int,
+        val realFace: FloatArray,
+        val poster: FloatArray,
+        val backOfHead: FloatArray,
+        val statue: FloatArray,
+        val doll: FloatArray,
+        val monkeyFace: FloatArray,
+        val faceJury: Array<FloatArray>,
+        val petJury: Array<FloatArray>,
+        val petConcepts: List<Pair<String, FloatArray>>,
+        val nonPetConcepts: List<Pair<Boolean, FloatArray>>,
+        val smartScenes: List<Pair<String, FloatArray>>
+    )
+
+    fun computeFingerprint(
+        textModelAssetName: String,
+        textModelFileBytes: Long,
+        tokenizerAssetName: String,
+        embeddingDim: Int,
+        promptSignatureLines: List<String>
+    ): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        fun feed(s: String) {
+            md.update(s.toByteArray(Charsets.UTF_8))
+            md.update('\n'.code.toByte())
+        }
+        feed("v$FORMAT_VERSION")
+        feed(textModelAssetName)
+        feed(textModelFileBytes.toString())
+        feed(tokenizerAssetName)
+        feed(embeddingDim.toString())
+        for (line in promptSignatureLines) {
+            feed(line)
+        }
+        val digest = md.digest()
+        val hex = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            hex.append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+        }
+        return hex.toString()
+    }
+
+    fun encode(snapshot: Snapshot): ByteArray {
+        val payloadOut = ByteArrayOutputStream(96 * 1024)
+        DataOutputStream(payloadOut).use { dos ->
+            dos.write(MAGIC)
+            dos.writeInt(FORMAT_VERSION)
+            dos.writeUTF(snapshot.fingerprint)
+            dos.writeInt(snapshot.embeddingDim)
+
+            fun writeVec(v: FloatArray) {
+                require(v.size == snapshot.embeddingDim) { "Expected dim ${snapshot.embeddingDim}, got ${v.size}" }
+                for (f in v) dos.writeFloat(f)
+            }
+
+            writeVec(snapshot.realFace)
+            writeVec(snapshot.poster)
+            writeVec(snapshot.backOfHead)
+            writeVec(snapshot.statue)
+            writeVec(snapshot.doll)
+            writeVec(snapshot.monkeyFace)
+
+            dos.writeInt(snapshot.faceJury.size)
+            for (v in snapshot.faceJury) writeVec(v)
+
+            dos.writeInt(snapshot.petJury.size)
+            for (v in snapshot.petJury) writeVec(v)
+
+            dos.writeInt(snapshot.petConcepts.size)
+            for ((speciesName, v) in snapshot.petConcepts) {
+                dos.writeUTF(speciesName)
+                writeVec(v)
+            }
+
+            dos.writeInt(snapshot.nonPetConcepts.size)
+            for ((isWildOrFarm, v) in snapshot.nonPetConcepts) {
+                dos.writeBoolean(isWildOrFarm)
+                writeVec(v)
+            }
+
+            dos.writeInt(snapshot.smartScenes.size)
+            for ((sceneId, v) in snapshot.smartScenes) {
+                dos.writeUTF(sceneId)
+                writeVec(v)
+            }
+            dos.flush()
+        }
+        val payload = payloadOut.toByteArray()
+        val crc = CRC32().apply { update(payload) }.value
+        val full = ByteArrayOutputStream(payload.size + 8)
+        DataOutputStream(full).use { dos ->
+            dos.write(payload)
+            dos.writeLong(crc)
+            dos.flush()
+        }
+        return full.toByteArray()
+    }
+
+    fun decode(
+        bytes: ByteArray,
+        expectedFingerprint: String,
+        expectedEmbeddingDim: Int
+    ): Snapshot? {
+        if (bytes.size < MAGIC.size + 16 || expectedEmbeddingDim <= 0) return null
+        val payloadLen = bytes.size - 8
+        for (i in MAGIC.indices) {
+            if (bytes[i] != MAGIC[i]) return null
+        }
+        val expectedCrc = ByteBuffer.wrap(bytes, payloadLen, 8).order(ByteOrder.BIG_ENDIAN).long
+        val actualCrc = CRC32().apply { update(bytes, 0, payloadLen) }.value
+        if (expectedCrc != actualCrc) return null
+
+        return runCatching {
+            DataInputStream(ByteArrayInputStream(bytes, 0, payloadLen)).use { dis ->
+                val magicBuf = ByteArray(MAGIC.size)
+                dis.readFully(magicBuf)
+                val version = dis.readInt()
+                if (version != FORMAT_VERSION) return null
+                val fp = dis.readUTF()
+                if (fp != expectedFingerprint) return null
+                val dim = dis.readInt()
+                if (dim != expectedEmbeddingDim) return null
+
+                fun readVec(): FloatArray? {
+                    val out = FloatArray(dim)
+                    for (i in 0 until dim) {
+                        val f = dis.readFloat()
+                        if (!f.isFinite()) return null
+                        out[i] = f
+                    }
+                    return out
+                }
+
+                val realFace = readVec() ?: return null
+                val poster = readVec() ?: return null
+                val backOfHead = readVec() ?: return null
+                val statue = readVec() ?: return null
+                val doll = readVec() ?: return null
+                val monkeyFace = readVec() ?: return null
+
+                val faceCount = dis.readInt()
+                if (faceCount <= 0 || faceCount > 64) return null
+                val faceJury = Array(faceCount) { readVec() ?: return null }
+
+                val petCount = dis.readInt()
+                if (petCount <= 0 || petCount > 64) return null
+                val petJury = Array(petCount) { readVec() ?: return null }
+
+                val petConceptCount = dis.readInt()
+                if (petConceptCount <= 0 || petConceptCount > 32) return null
+                val petConcepts = ArrayList<Pair<String, FloatArray>>(petConceptCount)
+                repeat(petConceptCount) {
+                    val speciesName = dis.readUTF()
+                    val v = readVec() ?: return null
+                    petConcepts.add(speciesName to v)
+                }
+
+                val nonPetCount = dis.readInt()
+                if (nonPetCount <= 0 || nonPetCount > 64) return null
+                val nonPetConcepts = ArrayList<Pair<Boolean, FloatArray>>(nonPetCount)
+                repeat(nonPetCount) {
+                    val isWild = dis.readBoolean()
+                    val v = readVec() ?: return null
+                    nonPetConcepts.add(isWild to v)
+                }
+
+                val sceneCount = dis.readInt()
+                if (sceneCount <= 0 || sceneCount > 128) return null
+                val smartScenes = ArrayList<Pair<String, FloatArray>>(sceneCount)
+                repeat(sceneCount) {
+                    val sceneId = dis.readUTF()
+                    val v = readVec() ?: return null
+                    smartScenes.add(sceneId to v)
+                }
+
+                Snapshot(
+                    fingerprint = fp,
+                    embeddingDim = dim,
+                    realFace = realFace,
+                    poster = poster,
+                    backOfHead = backOfHead,
+                    statue = statue,
+                    doll = doll,
+                    monkeyFace = monkeyFace,
+                    faceJury = faceJury,
+                    petJury = petJury,
+                    petConcepts = petConcepts,
+                    nonPetConcepts = nonPetConcepts,
+                    smartScenes = smartScenes
+                )
+            }
+        }.getOrNull()
+    }
+}
+
+/**
  * 100% offline Natural-Language Semantic Photo Search powered by Apple **MobileCLIP-S0**
  * (`mobileclip_s0_vision.onnx` 45.5 MB FP32 + `mobileclip_s0_text_int8.onnx` 42.8 MB INT8)
  * on ONNX Runtime + XNNPACK:
@@ -907,6 +1120,7 @@ internal class SemanticSearchEngine(private val context: Context) {
     private val env get() = OrtEnvironment.getEnvironment()
     private val visionLock = Any()
     private val textLock = Any()
+    private val conceptBankLock = Any()
 
     private var visionSession: OrtSession? = null
     private var visionInputName: String = "pixel_values"
@@ -953,6 +1167,9 @@ internal class SemanticSearchEngine(private val context: Context) {
     private val modelsDir: File by lazy {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
     }
+
+    private val conceptBankCacheFile: File
+        get() = File(modelsDir, CONCEPT_BANK_CACHE_FILE_NAME)
 
     private class VisionBuffers {
         val bitmap = Bitmap.createBitmap(IMAGE_SIZE, IMAGE_SIZE, Bitmap.Config.ARGB_8888)
@@ -1037,6 +1254,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedNonPetConceptVecs = null
             cachedSmartSceneVecs = null
             cachedBreedVecsBySpecies.clear()
+            runCatching { conceptBankCacheFile.delete() }
         }
     }
 
@@ -1300,17 +1518,26 @@ internal class SemanticSearchEngine(private val context: Context) {
         source: Bitmap,
         faceBox: PersonMemoryEngine.FaceBox,
         isDepthFlatPlane: Boolean = false,
-        hasStrongLivingCorroboration: Boolean = false
+        hasStrongLivingCorroboration: Boolean = false,
+        allowTightFastPath: Boolean = false
     ): FaceJuryEvaluation? {
         if (!isAvailable || !faceBox.isValidBox) return null
         ensureAllStaticPromptVectors()
         val bank = cachedFaceJuryVecs ?: return null
+        val temp = juryTemperature
         val tightVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.15f)
-        val wideVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.85f)
         val tightScores = tightVec?.let { scoreConceptBank(it, bank) }
+        val skipWideCrop = allowTightFastPath &&
+            !isDepthFlatPlane &&
+            hasStrongLivingCorroboration &&
+            SubjectVerificationJury.isTightFaceUnmistakablyReal(tightScores, temp)
+        val wideVec = if (skipWideCrop) {
+            null
+        } else {
+            encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.85f)
+        }
         val wideScores = wideVec?.let { scoreConceptBank(it, bank) }
         if (tightScores == null && wideScores == null) return null
-        val temp = juryTemperature
         val verdict = SubjectVerificationJury.judgeFace(
             tightScores = tightScores,
             wideScores = wideScores,
@@ -1596,14 +1823,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             .takeIf { it.size == embeddingDim }
     }
 
-    /**
-     * Computes the complete static World-Knowledge Concept Bank (human vs poster/statue/doll/monkey/hair
-     * AND domestic pets vs farm livestock/zoo primates/wildlife/statues/toys/objects) in ONE burst and
-     * immediately releases the INT8 text ONNX session + BPE tokenizer (~110–140 MB RAM!) so long
-     * library scans NEVER keep the text encoder pinned in memory!
-     */
-    private fun ensureAllStaticPromptVectors() {
-        if (cachedRealFacePromptVec != null &&
+    private fun hasAllStaticConceptBanksLoaded(): Boolean =
+        cachedRealFacePromptVec != null &&
             cachedPosterPromptVec != null &&
             cachedBackOfHeadHairPromptVec != null &&
             cachedStatuePromptVec != null &&
@@ -1614,217 +1835,197 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedPetConceptVecs != null &&
             cachedNonPetConceptVecs != null &&
             cachedSmartSceneVecs != null
-        ) {
-            return
+
+    private fun currentConceptBankFingerprint(): String {
+        val textFileBytes = runCatching {
+            AiModelStorage.resolveModelFile(context, activeTextAssetName, minBytes = 1024L)?.length() ?: 0L
+        }.getOrDefault(0L)
+        return ConceptBankCacheCodec.computeFingerprint(
+            textModelAssetName = activeTextAssetName,
+            textModelFileBytes = textFileBytes,
+            tokenizerAssetName = activeTokenizerAssetName.orEmpty(),
+            embeddingDim = embeddingDim,
+            promptSignatureLines = STATIC_CONCEPT_BANK_SIGNATURE_LINES
+        )
+    }
+
+    private fun tryHydrateStaticConceptBankFromDisk(expectedFingerprint: String): Boolean {
+        val cacheFile = conceptBankCacheFile
+        if (!cacheFile.isFile) return false
+        val len = cacheFile.length()
+        if (len < 128L || len > 8_000_000L) return false
+        val raw = runCatching { cacheFile.readBytes() }.getOrNull() ?: return false
+        val snap = ConceptBankCacheCodec.decode(
+            bytes = raw,
+            expectedFingerprint = expectedFingerprint,
+            expectedEmbeddingDim = embeddingDim
+        ) ?: return false
+
+        if (snap.faceJury.size != SubjectVerificationJury.FaceConcept.entries.size) return false
+        if (snap.petJury.size != SubjectVerificationJury.PetConcept.entries.size) return false
+        if (snap.nonPetConcepts.size != NON_PET_CONCEPT_PROMPT_SPECS.size) return false
+
+        val petMap = HashMap<PetRecognitionEngine.PetSpecies, FloatArray>(snap.petConcepts.size)
+        for ((name, vec) in snap.petConcepts) {
+            val sp = runCatching { PetRecognitionEngine.PetSpecies.valueOf(name) }.getOrNull() ?: return false
+            petMap[sp] = vec
         }
-        try {
-            if (cachedRealFacePromptVec == null) {
-                cachedRealFacePromptVec = encodePromptGroup(
-                    listOf(
-                        "a close-up photograph of a real living human face with eyes, nose, and mouth",
-                        "a real living person looking at or near the camera"
-                    )
-                )
+        if (petMap.size != PET_CONCEPT_PROMPT_SPECS.size) return false
+
+        val sceneById = snap.smartScenes.toMap()
+        val hydratedScenes = ArrayList<SmartSceneSpecVec>(SMART_SCENE_SPECS.size)
+        for (spec in SMART_SCENE_SPECS) {
+            val v = sceneById[spec.id] ?: return false
+            hydratedScenes.add(SmartSceneSpecVec(spec, v))
+        }
+
+        cachedRealFacePromptVec = snap.realFace
+        cachedPosterPromptVec = snap.poster
+        cachedBackOfHeadHairPromptVec = snap.backOfHead
+        cachedStatuePromptVec = snap.statue
+        cachedDollPromptVec = snap.doll
+        cachedMonkeyFacePromptVec = snap.monkeyFace
+        cachedFaceJuryVecs = snap.faceJury
+        cachedPetJuryVecs = snap.petJury
+        cachedPetConceptVecs = petMap
+        cachedNonPetConceptVecs = snap.nonPetConcepts
+        cachedSmartSceneVecs = hydratedScenes
+        Log.d(TAG, "Loaded $displayModelName static concept bank from disk cache (${raw.size / 1024} KB)")
+        return true
+    }
+
+    private fun persistStaticConceptBankToDisk(fingerprint: String) {
+        val realFace = cachedRealFacePromptVec ?: return
+        val poster = cachedPosterPromptVec ?: return
+        val backOfHead = cachedBackOfHeadHairPromptVec ?: return
+        val statue = cachedStatuePromptVec ?: return
+        val doll = cachedDollPromptVec ?: return
+        val monkeyFace = cachedMonkeyFacePromptVec ?: return
+        val faceJury = cachedFaceJuryVecs ?: return
+        val petJury = cachedPetJuryVecs ?: return
+        val petConcepts = cachedPetConceptVecs ?: return
+        val nonPetConcepts = cachedNonPetConceptVecs ?: return
+        val smartScenes = cachedSmartSceneVecs ?: return
+
+        runCatching {
+            val snapshot = ConceptBankCacheCodec.Snapshot(
+                fingerprint = fingerprint,
+                embeddingDim = embeddingDim,
+                realFace = realFace,
+                poster = poster,
+                backOfHead = backOfHead,
+                statue = statue,
+                doll = doll,
+                monkeyFace = monkeyFace,
+                faceJury = faceJury,
+                petJury = petJury,
+                petConcepts = petConcepts.entries.map { (sp, v) -> sp.name to v },
+                nonPetConcepts = nonPetConcepts,
+                smartScenes = smartScenes.map { it.spec.id to it.vec }
+            )
+            val encoded = ConceptBankCacheCodec.encode(snapshot)
+            val target = conceptBankCacheFile
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            FileOutputStream(tmp).use { it.write(encoded) }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
             }
-            if (cachedPosterPromptVec == null) {
-                cachedPosterPromptVec = encodePromptGroup(
-                    listOf(
-                        "a printed advertisement poster or billboard inside a shop window",
-                        "a framed poster, magazine cover, or billboard advertisement on a wall",
-                        "a retail storefront display poster of a model"
-                    )
-                )
-            }
-            if (cachedBackOfHeadHairPromptVec == null) {
-                cachedBackOfHeadHairPromptVec = encodePromptGroup(
-                    listOf(
-                        "the back of a person's head showing only hair with no face visible",
-                        "blurry hair, clothing, or neck with no eyes or face"
-                    )
-                )
-            }
-            if (cachedStatuePromptVec == null) {
-                cachedStatuePromptVec = encodePromptGroup(
-                    listOf(
-                        "a bronze bust, stone statue, marble sculpture, or carved stone garden statue",
-                        "a classical sculpture or monument"
-                    )
-                )
-            }
-            if (cachedDollPromptVec == null) {
-                cachedDollPromptVec = encodePromptGroup(
-                    listOf(
-                        "a plastic baby doll, porcelain doll, or toy figurine",
-                        "a store mannequin or wax figure"
-                    )
-                )
-            }
-            if (cachedMonkeyFacePromptVec == null) {
-                cachedMonkeyFacePromptVec = encodePromptGroup(
-                    listOf(
-                        "a monkey, primate, ape, or lemur face in a zoo",
-                        "a wild monkey or animal face"
-                    )
-                )
-            }
-            if (cachedFaceJuryVecs == null) {
-                // Keep every prompt strictly parallel ("a photo of ...") with zero negation tokens and
-                // zero shared "showing a face" boilerplate so SigLIP 2 softmax probabilities stay sharp!
-                val faceSpecs: Map<SubjectVerificationJury.FaceConcept, List<String>> = mapOf(
-                    SubjectVerificationJury.FaceConcept.REAL_HUMAN to listOf(
-                        "a photo of a real living human person",
-                        "a candid portrait photo of a real person",
-                        "a photo of a real living man, woman, or child"
-                    ),
-                    SubjectVerificationJury.FaceConcept.ILLUSTRATION to listOf(
-                        "a photo of a painted illustration or fantasy book cover artwork",
-                        "a photo of a comic book drawing or oil painting portrait"
-                    ),
-                    SubjectVerificationJury.FaceConcept.POSTER_PRINT to listOf(
-                        "a photo of a retail storefront window display poster of a model",
-                        "a photo of a printed advertisement poster or billboard inside a shop window",
-                        "a photo of a framed poster, magazine cover, or advertisement display on a wall"
-                    ),
-                    SubjectVerificationJury.FaceConcept.SCREEN to listOf(
-                        "a photo of a television screen displaying a broadcast",
-                        "a photo of a glowing TV monitor bezel playing a movie"
-                    ),
-                    SubjectVerificationJury.FaceConcept.STATUE to listOf(
-                        "a photo of a bronze bust, stone statue, or marble sculpture",
-                        "a photo of a carved museum monument sculpture"
-                    ),
-                    SubjectVerificationJury.FaceConcept.THEME_PARK_FIGURE to listOf(
-                        "a photo of a fiberglass theme park animatronic figure",
-                        "a photo of a painted fairytale prop statue or amusement park mascot"
-                    ),
-                    SubjectVerificationJury.FaceConcept.DOLL_MANNEQUIN to listOf(
-                        "a photo of a plastic doll or porcelain toy figurine",
-                        "a photo of a retail store mannequin or wax museum figure"
-                    ),
-                    SubjectVerificationJury.FaceConcept.CARDBOARD_CUTOUT to listOf(
-                        "a photo of a flat painted cardboard cutout standee",
-                        "a photo of a painted wooden carnival photo cutout prop board"
-                    ),
-                    SubjectVerificationJury.FaceConcept.MONKEY to listOf(
-                        "a photo of a monkey, ape, chimpanzee, or langur primate",
-                        "a photo of a wild monkey in a zoo"
-                    ),
-                    SubjectVerificationJury.FaceConcept.OTHER_ANIMAL to listOf(
-                        "a photo of a pig, cow, dog, cat, bear, or animal snout",
-                        "a photo of a farm animal or wild animal head"
-                    ),
-                    SubjectVerificationJury.FaceConcept.CARTOON to listOf(
-                        "a photo of a cartoon character or anime drawing",
-                        "a photo of a 3D animated fictional caricature"
-                    )
-                )
-                val built = ArrayList<FloatArray>(SubjectVerificationJury.FaceConcept.entries.size)
-                for (concept in SubjectVerificationJury.FaceConcept.entries) {
-                    val v = encodePromptGroup(faceSpecs.getValue(concept)) ?: break
-                    built.add(v)
+            Log.d(TAG, "Saved $displayModelName static concept bank cache (${encoded.size / 1024} KB)")
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to persist concept bank cache", e)
+        }
+    }
+
+    /**
+     * Loads the complete static World-Knowledge Concept Bank from persistent disk cache in `< 4 ms`
+     * (ZERO text-encoder RAM on cold starts & overnight worker slices!). On first launch or after a
+     * model/prompt upgrade, encodes all static prompts in ONE burst, writes the verified binary cache,
+     * and immediately releases the INT8 text ONNX session + tokenizer (~140–270 MB RAM!).
+     */
+    private fun ensureAllStaticPromptVectors() {
+        if (hasAllStaticConceptBanksLoaded()) return
+        synchronized(conceptBankLock) {
+            if (hasAllStaticConceptBanksLoaded()) return
+            val fingerprint = currentConceptBankFingerprint()
+            if (tryHydrateStaticConceptBankFromDisk(fingerprint)) return
+
+            try {
+                if (cachedRealFacePromptVec == null) {
+                    cachedRealFacePromptVec = encodePromptGroup(REAL_FACE_PROMPTS)
                 }
-                if (built.size == SubjectVerificationJury.FaceConcept.entries.size) {
-                    cachedFaceJuryVecs = built.toTypedArray()
+                if (cachedPosterPromptVec == null) {
+                    cachedPosterPromptVec = encodePromptGroup(POSTER_PROMPTS)
                 }
+                if (cachedBackOfHeadHairPromptVec == null) {
+                    cachedBackOfHeadHairPromptVec = encodePromptGroup(BACK_OF_HEAD_PROMPTS)
+                }
+                if (cachedStatuePromptVec == null) {
+                    cachedStatuePromptVec = encodePromptGroup(STATUE_PROMPTS)
+                }
+                if (cachedDollPromptVec == null) {
+                    cachedDollPromptVec = encodePromptGroup(DOLL_PROMPTS)
+                }
+                if (cachedMonkeyFacePromptVec == null) {
+                    cachedMonkeyFacePromptVec = encodePromptGroup(MONKEY_FACE_PROMPTS)
+                }
+                if (cachedFaceJuryVecs == null) {
+                    val built = ArrayList<FloatArray>(SubjectVerificationJury.FaceConcept.entries.size)
+                    for (concept in SubjectVerificationJury.FaceConcept.entries) {
+                        val v = encodePromptGroup(FACE_JURY_PROMPT_SPECS.getValue(concept)) ?: break
+                        built.add(v)
+                    }
+                    if (built.size == SubjectVerificationJury.FaceConcept.entries.size) {
+                        cachedFaceJuryVecs = built.toTypedArray()
+                    }
+                }
+                if (cachedPetJuryVecs == null) {
+                    val built = ArrayList<FloatArray>(SubjectVerificationJury.PetConcept.entries.size)
+                    for (concept in SubjectVerificationJury.PetConcept.entries) {
+                        val v = encodePromptGroup(PET_JURY_PROMPT_SPECS.getValue(concept)) ?: break
+                        built.add(v)
+                    }
+                    if (built.size == SubjectVerificationJury.PetConcept.entries.size) {
+                        cachedPetJuryVecs = built.toTypedArray()
+                    }
+                }
+                if (cachedPetConceptVecs == null) {
+                    val built = HashMap<PetRecognitionEngine.PetSpecies, FloatArray>(PET_CONCEPT_PROMPT_SPECS.size)
+                    for ((sp, prompts) in PET_CONCEPT_PROMPT_SPECS) {
+                        val v = encodePromptGroup(prompts) ?: break
+                        built[sp] = v
+                    }
+                    if (built.size == PET_CONCEPT_PROMPT_SPECS.size) {
+                        cachedPetConceptVecs = built
+                    }
+                }
+                if (cachedNonPetConceptVecs == null) {
+                    val built = ArrayList<Pair<Boolean, FloatArray>>(NON_PET_CONCEPT_PROMPT_SPECS.size)
+                    for ((isWildOrFarm, prompts) in NON_PET_CONCEPT_PROMPT_SPECS) {
+                        val v = encodePromptGroup(prompts) ?: break
+                        built.add(isWildOrFarm to v)
+                    }
+                    if (built.size == NON_PET_CONCEPT_PROMPT_SPECS.size) {
+                        cachedNonPetConceptVecs = built
+                    }
+                }
+                if (cachedSmartSceneVecs == null) {
+                    val builtScenes = ArrayList<SmartSceneSpecVec>(SMART_SCENE_SPECS.size)
+                    for (spec in SMART_SCENE_SPECS) {
+                        val v = encodePromptGroup(spec.prompts) ?: break
+                        builtScenes.add(SmartSceneSpecVec(spec, v))
+                    }
+                    if (builtScenes.size == SMART_SCENE_SPECS.size) {
+                        cachedSmartSceneVecs = builtScenes
+                    }
+                }
+                if (hasAllStaticConceptBanksLoaded()) {
+                    persistStaticConceptBankToDisk(fingerprint)
+                }
+            } finally {
+                releaseTextEncoder()
             }
-            if (cachedPetJuryVecs == null) {
-                val petSpecs: Map<SubjectVerificationJury.PetConcept, List<String>> = mapOf(
-                    SubjectVerificationJury.PetConcept.DOG to listOf(
-                        "a photo of a domestic pet dog or puppy",
-                        "a photo of a pet dog"
-                    ),
-                    SubjectVerificationJury.PetConcept.CAT to listOf(
-                        "a photo of a domestic house cat or kitten",
-                        "a photo of a pet cat"
-                    ),
-                    SubjectVerificationJury.PetConcept.RABBIT_SMALL_PET to listOf(
-                        "a photo of a pet rabbit, bunny, hamster, or guinea pig",
-                        "a photo of a domestic small furry bunny"
-                    ),
-                    SubjectVerificationJury.PetConcept.PET_BIRD to listOf(
-                        "a photo of a colorful pet parrot, parakeet, cockatiel, or lorikeet",
-                        "a photo of a pet bird perched on a hand or branch"
-                    ),
-                    SubjectVerificationJury.PetConcept.MONKEY to listOf(
-                        "a photo of a monkey, langur, macaque, lemur, or primate",
-                        "a photo of wild monkeys climbing on branches in a zoo cage"
-                    ),
-                    SubjectVerificationJury.PetConcept.FARM_ANIMAL to listOf(
-                        "a photo of Holstein cows or dairy cattle in a green pasture",
-                        "a photo of a horse, sheep, goat, or pig on a farm"
-                    ),
-                    SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to listOf(
-                        "a photo of a wild zoo animal like a bear, deer, fox, lion, or elephant",
-                        "a photo of wildlife mammals in a zoo enclosure"
-                    ),
-                    SubjectVerificationJury.PetConcept.TOY_OR_STATUE to listOf(
-                        "a photo of a stuffed plush teddy bear toy",
-                        "a photo of a bronze or stone animal statue figurine"
-                    ),
-                    SubjectVerificationJury.PetConcept.PERSON to listOf(
-                        "a photo of a human person wearing clothes",
-                        "a portrait photo of a human person"
-                    ),
-                    SubjectVerificationJury.PetConcept.NO_ANIMAL to listOf(
-                        "a photo of furniture, walls, buildings, or empty room scenery",
-                        "a photo of backpacks, bags, or household inanimate objects"
-                    )
-                )
-                val built = ArrayList<FloatArray>(SubjectVerificationJury.PetConcept.entries.size)
-                for (concept in SubjectVerificationJury.PetConcept.entries) {
-                    val v = encodePromptGroup(petSpecs.getValue(concept)) ?: break
-                    built.add(v)
-                }
-                if (built.size == SubjectVerificationJury.PetConcept.entries.size) {
-                    cachedPetJuryVecs = built.toTypedArray()
-                }
-            }
-            if (cachedPetConceptVecs == null) {
-                val dogV = encodePromptGroup(listOf("a photograph of a real living pet dog or puppy", "a domestic dog"))
-                val catV = encodePromptGroup(listOf("a photograph of a real living pet cat or kitten", "a domestic house cat"))
-                val birdV = encodePromptGroup(listOf("a photograph of a real living bird, parrot, parakeet, cockatiel, or lorikeet", "a colorful bird perched on a branch or hand"))
-                val rabV = encodePromptGroup(listOf("a photograph of a real living pet rabbit, bunny, hamster, or guinea pig", "a domestic rabbit or small furry pet"))
-                if (dogV != null && catV != null && birdV != null && rabV != null) {
-                    cachedPetConceptVecs = mapOf(
-                        PetRecognitionEngine.PetSpecies.DOG to dogV,
-                        PetRecognitionEngine.PetSpecies.CAT to catV,
-                        PetRecognitionEngine.PetSpecies.BIRD to birdV,
-                        PetRecognitionEngine.PetSpecies.RABBIT to rabV
-                    )
-                }
-            }
-            if (cachedNonPetConceptVecs == null) {
-                val specs = listOf(
-                    true to listOf("a cow, dairy cattle, or bull grazing in a green field", "black and white Holstein cows in a pasture"),
-                    true to listOf("a horse, pony, sheep, lamb, goat, or pig on a farm", "farm livestock animal"),
-                    true to listOf("a monkey, primate, langur, lemur, or ape in a zoo", "a wild monkey with a long tail"),
-                    true to listOf("a wild zoo animal such as a bear, elephant, giraffe, zebra, deer, lion, or tiger", "wildlife mammal in a zoo or safari"),
-                    false to listOf("a bronze bust, stone statue, marble sculpture, or carved stone garden figure", "a statue or sculpture made of bronze, marble, or plaster"),
-                    false to listOf("a plush stuffed teddy bear, plastic doll, figurine, or store mannequin", "an inanimate plush toy, doll, or figurine"),
-                    false to listOf("a human person wearing clothes with no pet", "a portrait of a person with no animal"),
-                    false to listOf("an inanimate object, furniture, backpack, wall, building, or plant with no animal", "trees, grass, or architecture with no animal")
-                )
-                val built = ArrayList<Pair<Boolean, FloatArray>>(specs.size)
-                for ((isWildOrFarm, prompts) in specs) {
-                    val v = encodePromptGroup(prompts) ?: break
-                    built.add(isWildOrFarm to v)
-                }
-                if (built.size == specs.size) {
-                    cachedNonPetConceptVecs = built
-                }
-            }
-            if (cachedSmartSceneVecs == null) {
-                val builtScenes = ArrayList<SmartSceneSpecVec>(SMART_SCENE_SPECS.size)
-                for (spec in SMART_SCENE_SPECS) {
-                    val v = encodePromptGroup(spec.prompts) ?: break
-                    builtScenes.add(SmartSceneSpecVec(spec, v))
-                }
-                if (builtScenes.size == SMART_SCENE_SPECS.size) {
-                    cachedSmartSceneVecs = builtScenes
-                }
-            }
-        } finally {
-            releaseTextEncoder()
         }
     }
 
@@ -2135,6 +2336,145 @@ internal class SemanticSearchEngine(private val context: Context) {
         const val TOKENIZER_ASSET_NAME = "mobileclip_bpe.txt.gz"
         /** Android `aapt2` automatically gunzips `.gz` assets and strips `.gz` inside APKs. */
         const val TOKENIZER_PLAIN_ASSET_NAME = "mobileclip_bpe.txt"
+        private const val CONCEPT_BANK_CACHE_FILE_NAME = "semantic_concept_bank_v1.bin"
+
+        private val REAL_FACE_PROMPTS = listOf(
+            "a close-up photograph of a real living human face with eyes, nose, and mouth",
+            "a real living person looking at or near the camera"
+        )
+        private val POSTER_PROMPTS = listOf(
+            "a printed advertisement poster or billboard inside a shop window",
+            "a framed poster, magazine cover, or billboard advertisement on a wall",
+            "a retail storefront display poster of a model"
+        )
+        private val BACK_OF_HEAD_PROMPTS = listOf(
+            "the back of a person's head showing only hair with no face visible",
+            "blurry hair, clothing, or neck with no eyes or face"
+        )
+        private val STATUE_PROMPTS = listOf(
+            "a bronze bust, stone statue, marble sculpture, or carved stone garden statue",
+            "a classical sculpture or monument"
+        )
+        private val DOLL_PROMPTS = listOf(
+            "a plastic baby doll, porcelain doll, or toy figurine",
+            "a store mannequin or wax figure"
+        )
+        private val MONKEY_FACE_PROMPTS = listOf(
+            "a monkey, primate, ape, or lemur face in a zoo",
+            "a wild monkey or animal face"
+        )
+
+        // Keep every prompt strictly parallel ("a photo of ...") with zero negation tokens and
+        // zero shared "showing a face" boilerplate so SigLIP 2 softmax probabilities stay sharp!
+        private val FACE_JURY_PROMPT_SPECS: Map<SubjectVerificationJury.FaceConcept, List<String>> = mapOf(
+            SubjectVerificationJury.FaceConcept.REAL_HUMAN to listOf(
+                "a photo of a real living human person",
+                "a candid portrait photo of a real person",
+                "a photo of a real living man, woman, or child"
+            ),
+            SubjectVerificationJury.FaceConcept.ILLUSTRATION to listOf(
+                "a photo of a painted illustration or fantasy book cover artwork",
+                "a photo of a comic book drawing or oil painting portrait"
+            ),
+            SubjectVerificationJury.FaceConcept.POSTER_PRINT to listOf(
+                "a photo of a retail storefront window display poster of a model",
+                "a photo of a printed advertisement poster or billboard inside a shop window",
+                "a photo of a framed poster, magazine cover, or advertisement display on a wall"
+            ),
+            SubjectVerificationJury.FaceConcept.SCREEN to listOf(
+                "a photo of a television screen displaying a broadcast",
+                "a photo of a glowing TV monitor bezel playing a movie"
+            ),
+            SubjectVerificationJury.FaceConcept.STATUE to listOf(
+                "a photo of a bronze bust, stone statue, or marble sculpture",
+                "a photo of a carved museum monument sculpture"
+            ),
+            SubjectVerificationJury.FaceConcept.THEME_PARK_FIGURE to listOf(
+                "a photo of a fiberglass theme park animatronic figure",
+                "a photo of a painted fairytale prop statue or amusement park mascot"
+            ),
+            SubjectVerificationJury.FaceConcept.DOLL_MANNEQUIN to listOf(
+                "a photo of a plastic doll or porcelain toy figurine",
+                "a photo of a retail store mannequin or wax museum figure"
+            ),
+            SubjectVerificationJury.FaceConcept.CARDBOARD_CUTOUT to listOf(
+                "a photo of a flat painted cardboard cutout standee",
+                "a photo of a painted wooden carnival photo cutout prop board"
+            ),
+            SubjectVerificationJury.FaceConcept.MONKEY to listOf(
+                "a photo of a monkey, ape, chimpanzee, or langur primate",
+                "a photo of a wild monkey in a zoo"
+            ),
+            SubjectVerificationJury.FaceConcept.OTHER_ANIMAL to listOf(
+                "a photo of a pig, cow, dog, cat, bear, or animal snout",
+                "a photo of a farm animal or wild animal head"
+            ),
+            SubjectVerificationJury.FaceConcept.CARTOON to listOf(
+                "a photo of a cartoon character or anime drawing",
+                "a photo of a 3D animated fictional caricature"
+            )
+        )
+
+        private val PET_JURY_PROMPT_SPECS: Map<SubjectVerificationJury.PetConcept, List<String>> = mapOf(
+            SubjectVerificationJury.PetConcept.DOG to listOf(
+                "a photo of a domestic pet dog or puppy",
+                "a photo of a pet dog"
+            ),
+            SubjectVerificationJury.PetConcept.CAT to listOf(
+                "a photo of a domestic house cat or kitten",
+                "a photo of a pet cat"
+            ),
+            SubjectVerificationJury.PetConcept.RABBIT_SMALL_PET to listOf(
+                "a photo of a pet rabbit, bunny, hamster, or guinea pig",
+                "a photo of a domestic small furry bunny"
+            ),
+            SubjectVerificationJury.PetConcept.PET_BIRD to listOf(
+                "a photo of a colorful pet parrot, parakeet, cockatiel, or lorikeet",
+                "a photo of a pet bird perched on a hand or branch"
+            ),
+            SubjectVerificationJury.PetConcept.MONKEY to listOf(
+                "a photo of a monkey, langur, macaque, lemur, or primate",
+                "a photo of wild monkeys climbing on branches in a zoo cage"
+            ),
+            SubjectVerificationJury.PetConcept.FARM_ANIMAL to listOf(
+                "a photo of Holstein cows or dairy cattle in a green pasture",
+                "a photo of a horse, sheep, goat, or pig on a farm"
+            ),
+            SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to listOf(
+                "a photo of a wild zoo animal like a bear, deer, fox, lion, or elephant",
+                "a photo of wildlife mammals in a zoo enclosure"
+            ),
+            SubjectVerificationJury.PetConcept.TOY_OR_STATUE to listOf(
+                "a photo of a stuffed plush teddy bear toy",
+                "a photo of a bronze or stone animal statue figurine"
+            ),
+            SubjectVerificationJury.PetConcept.PERSON to listOf(
+                "a photo of a human person wearing clothes",
+                "a portrait photo of a human person"
+            ),
+            SubjectVerificationJury.PetConcept.NO_ANIMAL to listOf(
+                "a photo of furniture, walls, buildings, or empty room scenery",
+                "a photo of backpacks, bags, or household inanimate objects"
+            )
+        )
+
+        private val PET_CONCEPT_PROMPT_SPECS: Map<PetRecognitionEngine.PetSpecies, List<String>> = mapOf(
+            PetRecognitionEngine.PetSpecies.DOG to listOf("a photograph of a real living pet dog or puppy", "a domestic dog"),
+            PetRecognitionEngine.PetSpecies.CAT to listOf("a photograph of a real living pet cat or kitten", "a domestic house cat"),
+            PetRecognitionEngine.PetSpecies.BIRD to listOf("a photograph of a real living bird, parrot, parakeet, cockatiel, or lorikeet", "a colorful bird perched on a branch or hand"),
+            PetRecognitionEngine.PetSpecies.RABBIT to listOf("a photograph of a real living pet rabbit, bunny, hamster, or guinea pig", "a domestic rabbit or small furry pet")
+        )
+
+        private val NON_PET_CONCEPT_PROMPT_SPECS: List<Pair<Boolean, List<String>>> = listOf(
+            true to listOf("a cow, dairy cattle, or bull grazing in a green field", "black and white Holstein cows in a pasture"),
+            true to listOf("a horse, pony, sheep, lamb, goat, or pig on a farm", "farm livestock animal"),
+            true to listOf("a monkey, primate, langur, lemur, or ape in a zoo", "a wild monkey with a long tail"),
+            true to listOf("a wild zoo animal such as a bear, elephant, giraffe, zebra, deer, lion, or tiger", "wildlife mammal in a zoo or safari"),
+            false to listOf("a bronze bust, stone statue, marble sculpture, or carved stone garden figure", "a statue or sculpture made of bronze, marble, or plaster"),
+            false to listOf("a plush stuffed teddy bear, plastic doll, figurine, or store mannequin", "an inanimate plush toy, doll, or figurine"),
+            false to listOf("a human person wearing clothes with no pet", "a portrait of a person with no animal"),
+            false to listOf("an inanimate object, furniture, backpack, wall, building, or plant with no animal", "trees, grass, or architecture with no animal")
+        )
 
         private val STORY_THEME_TITLES: Map<String, String> = mapOf(
             "sunsets" to "Golden Hour",
@@ -2167,6 +2507,30 @@ internal class SemanticSearchEngine(private val context: Context) {
             SmartSceneSpec("screenshots", "Screenshots", "screenshot app chat", 0.245f, 0.090f, listOf("this is a photo of a smartphone screenshot of a chat conversation, app UI, webpage, or social media post", "this is a mobile phone screen capture")),
             SmartSceneSpec("wildlife", "Wildlife & Farm", "wildlife zoo cows farm", 0.238f, 0.086f, listOf("this is a photo of wild zoo animals, monkeys, cows grazing in a pasture, horses, deer, or wildlife outdoors", "this is a photo of farm livestock or zoo enclosure animals"))
         )
+
+        private val STATIC_CONCEPT_BANK_SIGNATURE_LINES: List<String> = buildList {
+            add("real:" + REAL_FACE_PROMPTS.joinToString("|"))
+            add("poster:" + POSTER_PROMPTS.joinToString("|"))
+            add("hair:" + BACK_OF_HEAD_PROMPTS.joinToString("|"))
+            add("statue:" + STATUE_PROMPTS.joinToString("|"))
+            add("doll:" + DOLL_PROMPTS.joinToString("|"))
+            add("monkey:" + MONKEY_FACE_PROMPTS.joinToString("|"))
+            for (c in SubjectVerificationJury.FaceConcept.entries) {
+                add("fj:${c.name}:" + FACE_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
+            }
+            for (c in SubjectVerificationJury.PetConcept.entries) {
+                add("pj:${c.name}:" + PET_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
+            }
+            for (sp in PET_CONCEPT_PROMPT_SPECS.keys.sortedBy { it.name }) {
+                add("pc:${sp.name}:" + PET_CONCEPT_PROMPT_SPECS.getValue(sp).joinToString("|"))
+            }
+            for ((idx, pair) in NON_PET_CONCEPT_PROMPT_SPECS.withIndex()) {
+                add("npc:$idx:${pair.first}:" + pair.second.joinToString("|"))
+            }
+            for (s in SMART_SCENE_SPECS) {
+                add("sc:${s.id}:" + s.prompts.joinToString("|"))
+            }
+        }
 
         private val PET_BREED_SPECS: Map<PetRecognitionEngine.PetSpecies, List<Pair<String, String>>> = mapOf(
             PetRecognitionEngine.PetSpecies.DOG to listOf(

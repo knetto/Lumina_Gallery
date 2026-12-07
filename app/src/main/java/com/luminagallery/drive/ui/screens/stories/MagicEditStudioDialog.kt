@@ -1,7 +1,9 @@
 package com.luminagallery.drive.ui.screens.stories
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -52,6 +54,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,12 +73,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -85,12 +91,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.data.repository.MagicEditRenderOptions
 import com.luminagallery.drive.domain.model.MagicEditFrame
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.StoryLook
 import com.luminagallery.drive.domain.model.StoryMagicEdit
+import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.oneUiClickable
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -123,6 +131,22 @@ internal fun MagicEditStudioDialog(
     var splitFraction by remember(edit.id) { mutableFloatStateOf(0.50f) }
     var isHoldingOriginal by remember(edit.id) { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
+    val studioReveal = remember(edit.id) { Animatable(0f) }
+    var isDismissing by remember(edit.id) { mutableStateOf(false) }
+
+    LaunchedEffect(edit.id) {
+        studioReveal.snapTo(0f)
+        studioReveal.animateTo(1f, tween(270, easing = OneUiMotion.MorphOpenEasing))
+    }
+
+    fun dismissSmooth() {
+        if (isExporting || isDismissing) return
+        isDismissing = true
+        scope.launch {
+            studioReveal.animateTo(0f, tween(200, easing = OneUiMotion.MorphCloseEasing))
+            onDismiss()
+        }
+    }
 
     val activeAccent by animateColorAsState(
         targetValue = Color(look.accentArgb),
@@ -149,7 +173,7 @@ internal fun MagicEditStudioDialog(
                 if (saveToGallery) {
                     container.localMediaRepository.notifyPermissionChanged()
                     onCompletedMessage("Saved stylized edit to Pictures/LuminaGallery")
-                    onDismiss()
+                    dismissSmooth()
                 } else {
                     shareSingleUri(context, uri, "image/jpeg")
                 }
@@ -161,7 +185,7 @@ internal fun MagicEditStudioDialog(
     }
 
     Dialog(
-        onDismissRequest = { if (!isExporting) onDismiss() },
+        onDismissRequest = { dismissSmooth() },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -169,36 +193,60 @@ internal fun MagicEditStudioDialog(
             dismissOnClickOutside = false
         )
     ) {
+        val dialogView = LocalView.current
+        SideEffect {
+            (dialogView.parent as? DialogWindowProvider)?.window?.setDimAmount(0f)
+        }
+        BackHandler(enabled = !isExporting && !isDismissing) {
+            dismissSmooth()
+        }
+        val reveal = studioReveal.value.coerceIn(0f, 1f)
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF07070A))
+                .background(Color.Black.copy(alpha = 0.72f * reveal))
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(360.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(activeAccent.copy(alpha = 0.28f), Color.Transparent)
-                        )
-                    )
-            )
-
-            Column(
-                modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
+                    .graphicsLayer {
+                        val s = 0.92f + 0.08f * reveal
+                        scaleX = s
+                        scaleY = s
+                        alpha = reveal
+                        val cornerPx = (26.dp.toPx() * (1f - reveal)).coerceAtLeast(0f)
+                        if (cornerPx > 0.5f) {
+                            clip = true
+                            shape = RoundedCornerShape(cornerPx)
+                        }
+                    }
+                    .background(Color(0xFF07070A))
             ) {
-                // Top Bar
-                Row(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .height(360.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(activeAccent.copy(alpha = 0.28f), Color.Transparent)
+                            )
+                        )
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
                 ) {
-                    IconButton(onClick = { if (!isExporting) onDismiss() }) {
+                    // Top Bar
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { dismissSmooth() }) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -518,6 +566,7 @@ internal fun MagicEditStudioDialog(
                     }
                 }
             }
+        }
         }
     }
 }

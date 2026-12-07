@@ -7,9 +7,13 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -76,6 +81,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -99,8 +105,14 @@ import com.luminagallery.drive.domain.model.ServiceAccountState
 import com.luminagallery.drive.domain.model.ThemeMode
 import com.luminagallery.drive.ui.components.BiometricLockHelper
 import com.luminagallery.drive.ui.components.FormatUtils
+import com.luminagallery.drive.ui.components.LuminaDialogActionRow
+import com.luminagallery.drive.ui.components.LuminaHyperModalDialog
+import com.luminagallery.drive.ui.components.LuminaSheetHandle
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
+import com.luminagallery.drive.ui.components.LuminaSwitch
+import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PersonAvatar
+import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.widget.LuminaPhotoWidgetProvider
 import com.luminagallery.drive.widget.WidgetManagerSheetContent
 import com.luminagallery.drive.widget.listPlacedWidgets
@@ -325,8 +337,8 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 36.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 40.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
             // 1. CLOUD & SYNC (Samsung "Cloud sync" style top card — NO JSON Import)
             item(key = "section_cloud") {
@@ -1123,15 +1135,7 @@ fun SettingsScreen(
             onDismissRequest = { activePicker = null },
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             shape = OneUiSheetShape,
-            dragHandle = {
-                Box(
-                    modifier = Modifier
-                        .padding(top = 12.dp, bottom = 6.dp)
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f))
-                )
-            }
+            dragHandle = { LuminaSheetHandle() }
         ) {
             when (sheet) {
                 SettingsPickerSheet.THEME -> OneUiPickerSheetContent(
@@ -1420,195 +1424,207 @@ fun SettingsScreen(
     }
 
     if (showSignOutDialog) {
-        AlertDialog(
-            onDismissRequest = { showSignOutDialog = false },
-            shape = OneUiGroupShape,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("Sign out of Google Drive?", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    "Your on-device photos stay untouched. You can sign back in anytime to view your Google Drive folders.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showSignOutDialog = false
-                        viewModel.signOutGoogleAccount()
-                    }
-                ) {
-                    Text("Sign out", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+        LuminaHyperModalDialog(onDismissRequest = { showSignOutDialog = false }) { dismissSmooth ->
+            Text(
+                text = "Sign out of Google Drive?",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "Your on-device photos stay untouched. You can sign back in anytime to view your Google Drive folders.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = "Sign out",
+                primaryDestructive = true,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    dismissSmooth()
+                    viewModel.signOutGoogleAccount()
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSignOutDialog = false }) { Text("Cancel") }
-            }
-        )
+            )
+        }
     }
 
     if (showRebuildAiDialog) {
         var alsoResetGoogleMemory by remember { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { showRebuildAiDialog = false },
-            shape = OneUiGroupShape,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = {
-                Text(
-                    if (alsoResetGoogleMemory) "Reset People, Pets & Google Memory?" else "Rebuild People, Pets & Objects?",
+        LuminaHyperModalDialog(onDismissRequest = { showRebuildAiDialog = false }) { dismissSmooth ->
+            Text(
+                text = if (alsoResetGoogleMemory) "Reset People, Pets & Google Memory?" else "Rebuild People, Pets & Objects?",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        if (alsoResetGoogleMemory) {
-                            "Wipes all saved names, combined groups, anchors, and clears saved People & Pets memory from your Google account backup so everything scans 100% fresh. Your photos, albums, favorites, and settings stay untouched."
-                        } else {
-                            "Re-analyzes your local & Google Drive photos and videos on-device while automatically keeping your saved names, combined groups, and pinned people/pets (locked folders are always skipped)."
-                        },
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (alsoResetGoogleMemory) {
-                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { alsoResetGoogleMemory = !alsoResetGoogleMemory }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Also reset saved names & Google backup",
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Clears old People memory so every person & pet starts fresh",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = alsoResetGoogleMemory,
-                                onCheckedChange = { alsoResetGoogleMemory = it }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showRebuildAiDialog = false
-                        viewModel.rebuildSmartRecognitionIndex(clearSavedPeopleMemory = alsoResetGoogleMemory)
-                    }
+                ),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = if (alsoResetGoogleMemory) {
+                    "Wipes all saved names, combined groups, anchors, and clears saved People & Pets memory from your Google account backup so everything scans 100% fresh. Your photos, albums, favorites, and settings stay untouched."
+                } else {
+                    "Re-analyzes your local & Google Drive photos and videos on-device while automatically keeping your saved names, combined groups, and pinned people/pets (locked folders are always skipped)."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            val toggleBg by animateColorAsState(
+                targetValue = if (alsoResetGoogleMemory) {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
+                },
+                animationSpec = tween(200),
+                label = "rebuildResetBg"
+            )
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = toggleBg,
+                border = BorderStroke(
+                    0.7.dp,
+                    if (alsoResetGoogleMemory) MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable { alsoResetGoogleMemory = !alsoResetGoogleMemory }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(
-                        if (alsoResetGoogleMemory) "Reset & Rescan" else "Rebuild",
-                        color = if (alsoResetGoogleMemory) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRebuildAiDialog = false }) { Text("Cancel") }
-            }
-        )
-    }
-
-    if (showResetDefaultsDialog) {
-        AlertDialog(
-            onDismissRequest = { showResetDefaultsDialog = false },
-            shape = OneUiGroupShape,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("Reset settings?", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    "All display, viewer, playback, and cache limit settings will return to their defaults. Your albums, favorites, and Google account stay untouched.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showResetDefaultsDialog = false
-                        viewModel.resetSettingsToDefaults()
-                    }
-                ) {
-                    Text("Reset", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showResetDefaultsDialog = false }) { Text("Cancel") }
-            }
-        )
-    }
-
-    if (showAboutDialog) {
-        AlertDialog(
-            onDismissRequest = { showAboutDialog = false },
-            shape = OneUiGroupShape,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = null,
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(72.dp)
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(Color.White),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_launcher_foreground),
-                            contentDescription = "Lumina Gallery",
-                            modifier = Modifier.size(96.dp)
-                        )
-                    }
-                    Text(
-                        text = "Lumina Gallery",
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
-                    )
-                    Text(
-                        text = "Version ${BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "Fast 120 Hz unified photo & video gallery for your phone and Google Drive.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (uiState.hiddenAlbumCount > 0) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${uiState.hiddenAlbumCount} hidden album(s) · ${uiState.storageStats.cachedMediaCount} indexed Drive items",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "Also reset saved names & Google backup",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Clears old People memory so every person & pet starts fresh",
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showAboutDialog = false }) {
-                    Text("Done", fontWeight = FontWeight.SemiBold)
+                    LuminaSwitch(
+                        checked = alsoResetGoogleMemory,
+                        activeTrackColor = MaterialTheme.colorScheme.error,
+                        onCheckedChange = { alsoResetGoogleMemory = it }
+                    )
                 }
             }
-        )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = if (alsoResetGoogleMemory) "Reset & Rescan" else "Rebuild",
+                primaryDestructive = alsoResetGoogleMemory,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    dismissSmooth()
+                    viewModel.rebuildSmartRecognitionIndex(clearSavedPeopleMemory = alsoResetGoogleMemory)
+                }
+            )
+        }
+    }
+
+    if (showResetDefaultsDialog) {
+        LuminaHyperModalDialog(onDismissRequest = { showResetDefaultsDialog = false }) { dismissSmooth ->
+            Text(
+                text = "Reset settings?",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "All display, viewer, playback, and cache limit settings will return to their defaults. Your albums, favorites, and Google account stay untouched.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = "Reset",
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    dismissSmooth()
+                    viewModel.resetSettingsToDefaults()
+                }
+            )
+        }
+    }
+
+    if (showAboutDialog) {
+        LuminaHyperModalDialog(onDismissRequest = { showAboutDialog = false }) { dismissSmooth ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color.White),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                        contentDescription = "Lumina Gallery",
+                        modifier = Modifier.size(96.dp)
+                    )
+                }
+                Text(
+                    text = "Lumina Gallery",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = "Version ${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+                }
+                Text(
+                    text = "Fast 120 Hz unified photo & video gallery for your phone and Google Drive.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                if (uiState.hiddenAlbumCount > 0) {
+                    Text(
+                        text = "${uiState.hiddenAlbumCount} hidden album(s) · ${uiState.storageStats.cachedMediaCount} indexed Drive items",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .oneUiClickable(pressedScale = 0.96f, onClick = dismissSmooth)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "Done",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1624,17 +1640,18 @@ private fun OneUiSettingsSection(
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = title,
-            style = MaterialTheme.typography.labelLarge.copy(
-                fontSize = 13.sp,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.2.sp
+                letterSpacing = 0.35.sp
             ),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 20.dp, bottom = 8.dp)
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.82f),
+            modifier = Modifier.padding(start = 18.dp, bottom = 9.dp)
         )
         Surface(
             shape = OneUiGroupShape,
             color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.24f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -1649,8 +1666,8 @@ private fun OneUiSettingsSection(
 private fun OneUiDivider() {
     HorizontalDivider(
         modifier = Modifier.padding(horizontal = 20.dp),
-        thickness = 0.6.dp,
-        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+        thickness = 0.55.dp,
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f)
     )
 }
 
@@ -1673,10 +1690,10 @@ private fun OneUiAccountRow(
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
+                .size(42.dp)
+                .clip(RoundedCornerShape(14.dp))
                 .background(
-                    if (account != null) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                    if (account != null) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
                     else MaterialTheme.colorScheme.surfaceContainerHigh
                 ),
             contentAlignment = Alignment.Center
@@ -1690,45 +1707,63 @@ private fun OneUiAccountRow(
         }
 
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "Sync with Google Drive",
-                style = MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Medium
-                ),
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Google Drive",
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (account != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF4ADE80))
+                    )
+                }
+            }
             Spacer(Modifier.height(2.dp))
             Text(
                 text = account?.clientEmail ?: "Tap to sign in with Google",
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                color = if (account != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (account != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
 
         if (account != null) {
-            Text(
-                text = "Sign out",
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable(onClick = onSignOutClick)
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            )
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.error.copy(alpha = 0.10f),
+                modifier = Modifier.oneUiClickable(pressedScale = 0.93f, onClick = onSignOutClick)
+            ) {
+                Text(
+                    text = "Sign out",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                )
+            }
         } else {
-            Text(
-                text = "Sign in",
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
-                    .clickable(onClick = onSignInClick)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            )
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                modifier = Modifier.oneUiClickable(pressedScale = 0.93f, onClick = onSignInClick)
+            ) {
+                Text(
+                    text = "Sign in",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
         }
     }
 }
@@ -1741,11 +1776,15 @@ private fun OneUiToggleRow(
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.45f)
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .clickable(enabled = enabled) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCheckedChange(!checked)
+            }
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp)
@@ -1754,7 +1793,7 @@ private fun OneUiToggleRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = 16.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.Normal
                 ),
                 color = MaterialTheme.colorScheme.onSurface
@@ -1762,24 +1801,17 @@ private fun OneUiToggleRow(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
         }
 
-        Switch(
+        LuminaSwitch(
             checked = checked,
-            onCheckedChange = if (enabled) onCheckedChange else null,
             enabled = enabled,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = MaterialTheme.colorScheme.primary,
-                uncheckedThumbColor = Color.White,
-                uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                uncheckedBorderColor = Color.Transparent
-            )
+            onCheckedChange = onCheckedChange
         )
     }
 }
@@ -1798,34 +1830,46 @@ private fun OneUiValueRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Normal
-                ),
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                ),
-                color = MaterialTheme.colorScheme.primary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyLarge.copy(
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Normal
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh
+            ) {
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.size(19.dp)
             )
         }
-
-        Icon(
-            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-            modifier = Modifier.size(20.dp)
-        )
     }
 }
 
@@ -1845,7 +1889,7 @@ private fun OneUiActionRow(
             .fillMaxWidth()
             .alpha(if (enabled || !dimWhenDisabled) 1f else 0.45f)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 15.dp),
+            .padding(horizontal = 20.dp, vertical = 14.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -1853,7 +1897,7 @@ private fun OneUiActionRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = 16.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.Normal
                 ),
                 color = MaterialTheme.colorScheme.onSurface
@@ -1861,7 +1905,7 @@ private fun OneUiActionRow(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
                 color = if (subtitleAccent) {
                     MaterialTheme.colorScheme.primary
                 } else {
@@ -1878,8 +1922,8 @@ private fun OneUiActionRow(
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                modifier = Modifier.size(20.dp)
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.size(19.dp)
             )
         }
     }
@@ -1896,6 +1940,7 @@ private fun OneUiStorageMeterBlock(
     val usedRatio = (usedBytes.toFloat() / maxBytes.toFloat()).coerceIn(0f, 1f)
     val animatedRatio by animateFloatAsState(
         targetValue = usedRatio,
+        animationSpec = OneUiMotion.fluidSpring(),
         label = "oneUiCacheBar"
     )
 
@@ -1913,31 +1958,46 @@ private fun OneUiStorageMeterBlock(
             Column {
                 Text(
                     text = FormatUtils.formatFileSize(usedBytes),
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum"
+                    ),
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "used of ${formatMbLabel(maxCacheMb)} thumbnail cache",
+                    text = "of ${formatMbLabel(maxCacheMb)} thumbnail cache",
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Text(
-                text = "$cachedMediaCount items · $cachedFolderCount folders",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh
+            ) {
+                Text(
+                    text = "$cachedMediaCount items · $cachedFolderCount folders",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
         }
 
-        LinearProgressIndicator(
-            progress = { animatedRatio },
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(7.dp),
-            color = MaterialTheme.colorScheme.primary,
-            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-            strokeCap = StrokeCap.Round
-        )
+                .height(8.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(animatedRatio.coerceAtLeast(if (usedBytes > 0L) 0.02f else 0f))
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+        }
     }
 }
 
@@ -1952,6 +2012,7 @@ private fun OneUiSmartRecognitionMeterBlock(
     val ratio = if (total > 0) (indexed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
     val animatedRatio by animateFloatAsState(
         targetValue = ratio,
+        animationSpec = OneUiMotion.fluidSpring(),
         label = "oneUiSmartAiBar"
     )
     val percent = (ratio * 100f).toInt().coerceIn(0, 100)
@@ -1989,7 +2050,7 @@ private fun OneUiSmartRecognitionMeterBlock(
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
+            verticalAlignment = Alignment.Top
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -2010,11 +2071,24 @@ private fun OneUiSmartRecognitionMeterBlock(
             }
             if (total > 0) {
                 Spacer(Modifier.width(10.dp))
-                Text(
-                    text = "$indexed / $total",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (progress.isIndexing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (progress.isIndexing) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    }
+                ) {
+                    Text(
+                        text = "$indexed / $total",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = if (progress.isIndexing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
             }
         }
 
@@ -2022,21 +2096,28 @@ private fun OneUiSmartRecognitionMeterBlock(
             LinearProgressIndicator(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(7.dp),
+                    .height(7.dp)
+                    .clip(CircleShape),
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                 strokeCap = StrokeCap.Round
             )
         } else if (total > 0) {
-            LinearProgressIndicator(
-                progress = { animatedRatio },
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(7.dp),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                strokeCap = StrokeCap.Round
-            )
+                    .height(8.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animatedRatio.coerceAtLeast(if (indexed > 0) 0.02f else 0f))
+                        .fillMaxHeight()
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+            }
         }
 
         if (countsLine.isNotEmpty()) {
@@ -2066,7 +2147,9 @@ private fun <T> OneUiPickerSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(bottom = 22.dp)
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
             text = title,
@@ -2075,56 +2158,85 @@ private fun <T> OneUiPickerSheetContent(
                 fontWeight = FontWeight.SemiBold
             ),
             color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
         )
 
-        options.forEachIndexed { idx, opt ->
+        options.forEach { opt ->
             val isSelected = opt.value == selected
-            Row(
+            val cardBg by animateColorAsState(
+                targetValue = if (isSelected) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.13f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f)
+                },
+                animationSpec = tween(180),
+                label = "pickerOptBg"
+            )
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = cardBg,
+                border = BorderStroke(
+                    width = if (isSelected) 1.dp else 0.6.dp,
+                    color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.22f)
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onSelect(opt.value) }
-                    .padding(horizontal = 24.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    .oneUiClickable(pressedScale = 0.98f) { onSelect(opt.value) }
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = opt.label,
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontSize = 16.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
-                        ),
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        }
-                    )
-                    Text(
-                        text = opt.description,
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = opt.label,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 15.5.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                            ),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                        Text(
+                            text = opt.description,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
 
-                if (isSelected) {
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = "Selected",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                } else {
-                    Spacer(Modifier.width(22.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isSelected) MaterialTheme.colorScheme.primary
+                                else Color.Transparent
+                            )
+                            .border(
+                                width = if (isSelected) 0.dp else 1.4.dp,
+                                color = if (isSelected) Color.Transparent
+                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Selected",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
                 }
-            }
-            if (idx < options.lastIndex) {
-                HorizontalDivider(
-                    modifier = Modifier.padding(horizontal = 24.dp),
-                    thickness = 0.5.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-                )
             }
         }
     }

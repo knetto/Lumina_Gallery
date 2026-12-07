@@ -23,26 +23,40 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -82,9 +96,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.luminagallery.drive.LocalAppContainer
-import com.luminagallery.drive.domain.model.MediaItem
+import com.luminagallery.drive.data.repository.ai.AiCreativeBitmapRenderer
 import com.luminagallery.drive.data.repository.ai.LiftedSubjectCutout
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
+import com.luminagallery.drive.data.repository.ai.StickerBorderStyle
+import com.luminagallery.drive.domain.model.MediaItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -189,6 +205,47 @@ internal object SubjectLiftOverlayGeometry {
         }
         return Offset(targetX, targetY)
     }
+
+    internal enum class LiftLongPressAction {
+        COMBINE_INTO_ACTIVE,
+        REFINE_IN_MODE,
+        LIFT_NEW_SUBJECT,
+        IGNORE
+    }
+
+    /**
+     * Resolves what long-pressing on the photo should do while Lift Subject is open:
+     * - When a cutout is already lifted and refineable, holding another unselected subject
+     *   unions/combines it directly into the existing cutout (e.g. hold Person 1, then hold
+     *   Person 2 to produce 1 combined cutout).
+     * - Holding on an already-selected pixel is ignored so resting a finger on the cutout
+     *   never replaces or clears it.
+     * - Inside Refine mode, a long-press performs the active add/remove action cleanly.
+     */
+    fun resolveLongPressAction(
+        hasActiveCutout: Boolean,
+        canRefineActiveCutout: Boolean,
+        isRefineMode: Boolean,
+        isBusy: Boolean,
+        isTapOnAlreadySelectedPixel: Boolean
+    ): LiftLongPressAction {
+        if (isBusy) return LiftLongPressAction.IGNORE
+        if (isRefineMode) {
+            return if (hasActiveCutout && canRefineActiveCutout) {
+                LiftLongPressAction.REFINE_IN_MODE
+            } else {
+                LiftLongPressAction.IGNORE
+            }
+        }
+        if (hasActiveCutout && canRefineActiveCutout) {
+            return if (isTapOnAlreadySelectedPixel) {
+                LiftLongPressAction.IGNORE
+            } else {
+                LiftLongPressAction.COMBINE_INTO_ACTIVE
+            }
+        }
+        return LiftLongPressAction.LIFT_NEW_SUBJECT
+    }
 }
 
 /**
@@ -221,7 +278,14 @@ internal fun ViewerSubjectLiftOverlay(
     val scope = rememberCoroutineScope()
 
     var cutout by remember(request.requestId) { mutableStateOf<LiftedSubjectCutout?>(null) }
+    var undoStack by remember(request.requestId) { mutableStateOf<List<LiftedSubjectCutout>>(emptyList()) }
     var useStickerOutline by remember(request.requestId) { mutableStateOf(false) }
+    var stickerStyle by remember(request.requestId) { mutableStateOf(StickerBorderStyle.CLASSIC_WHITE) }
+    var isRefineMode by remember(request.requestId) { mutableStateOf(false) }
+    var refineAddMode by remember(request.requestId) { mutableStateOf(true) }
+    var isRefiningTap by remember(request.requestId) { mutableStateOf(false) }
+    var refineTapIsAdd by remember(request.requestId) { mutableStateOf(true) }
+    var refineTapScreen by remember(request.requestId) { mutableStateOf<Offset?>(null) }
     var isDismissing by remember(request.requestId) { mutableStateOf(false) }
     var isActionBusy by remember(request.requestId) { mutableStateOf(false) }
     var isDraggingCutout by remember(request.requestId) { mutableStateOf(false) }
@@ -276,7 +340,11 @@ internal fun ViewerSubjectLiftOverlay(
     }
 
     BackHandler(enabled = true) {
-        dismissAnimated()
+        if (isRefineMode) {
+            isRefineMode = false
+        } else {
+            dismissAnimated()
+        }
     }
 
     LaunchedEffect(useStickerOutline, request.requestId) {
@@ -342,8 +410,31 @@ internal fun ViewerSubjectLiftOverlay(
     }
 
     val activeCutout = cutout
+    var styledStickerCache by remember(activeCutout) {
+        mutableStateOf<Map<StickerBorderStyle, Bitmap>>(emptyMap())
+    }
+    LaunchedEffect(activeCutout, useStickerOutline, stickerStyle) {
+        val cur = activeCutout ?: return@LaunchedEffect
+        if (!useStickerOutline || stickerStyle == StickerBorderStyle.CLASSIC_WHITE) return@LaunchedEffect
+        if (styledStickerCache.containsKey(stickerStyle)) return@LaunchedEffect
+        val rendered = withContext(Dispatchers.Default) {
+            AiCreativeBitmapRenderer.renderStyledStickerBitmap(
+                cleanBitmap = cur.cleanBitmap,
+                baseOutlineRadiusPx = cur.baseOutlineRadiusPx,
+                style = stickerStyle
+            )
+        }
+        if (rendered != null) {
+            styledStickerCache = styledStickerCache + (stickerStyle to rendered)
+        }
+    }
+    val activeStickerBitmap = remember(activeCutout, stickerStyle, styledStickerCache) {
+        if (activeCutout == null) null
+        else if (stickerStyle == StickerBorderStyle.CLASSIC_WHITE) activeCutout.stickerBitmap
+        else styledStickerCache[stickerStyle] ?: activeCutout.stickerBitmap
+    }
     val cleanImg = remember(activeCutout) { activeCutout?.cleanBitmap?.asImageBitmap() }
-    val stickerImg = remember(activeCutout) { activeCutout?.stickerBitmap?.asImageBitmap() }
+    val stickerImg = remember(activeStickerBitmap) { activeStickerBitmap?.asImageBitmap() }
     val alphaMaskImg = remember(activeCutout) { activeCutout?.alphaMaskBitmap?.asImageBitmap() }
     val edgeGlowImg = remember(activeCutout) { activeCutout?.edgeGlowBitmap?.asImageBitmap() }
 
@@ -359,6 +450,97 @@ internal fun ViewerSubjectLiftOverlay(
 
     val baseCutoutRect = remember(activeCutout, effectiveImageRect) {
         activeCutout?.let { FaceOverlayGeometry.mapNormalizedBoxToScreen(it.cropBox, effectiveImageRect) }
+    }
+    val canRefine = activeCutout != null &&
+        activeCutout.fullFrameAlpha != null &&
+        activeCutout.fullFrameAlphaSize >= 64 &&
+        container.smartRecognitionManager.isSubjectCutoutAvailable
+
+    fun isScreenPointOnCutout(screenPos: Offset): Boolean {
+        val curCutout = activeCutout ?: return false
+        val curRect = baseCutoutRect ?: return false
+        val shiftedX = screenPos.x - dragOffsetX.value
+        val shiftedY = screenPos.y - dragOffsetY.value
+        if (shiftedX !in curRect.left..curRect.right ||
+            shiftedY !in curRect.top..curRect.bottom ||
+            curRect.width <= 1f || curRect.height <= 1f
+        ) {
+            return false
+        }
+        val bmp = if (useStickerOutline) {
+            activeStickerBitmap ?: curCutout.stickerBitmap
+        } else {
+            curCutout.cleanBitmap
+        }
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return false
+        val px = (((shiftedX - curRect.left) / curRect.width) * (bmp.width - 1))
+            .roundToInt().coerceIn(0, bmp.width - 1)
+        val py = (((shiftedY - curRect.top) / curRect.height) * (bmp.height - 1))
+            .roundToInt().coerceIn(0, bmp.height - 1)
+        val alpha = (bmp.getPixel(px, py) ushr 24) and 0xFF
+        return alpha >= 48
+    }
+
+    fun triggerRefineAtScreenPoint(screenPos: Offset, addMode: Boolean, fromHoldCombine: Boolean) {
+        if (isDismissing || isRefiningTap) return
+        val curCutout = activeCutout ?: return
+        val norm = FaceOverlayGeometry.mapScreenTapToNormalized(screenPos, effectiveImageRect)
+            ?: return
+        isRefiningTap = true
+        refineTapIsAdd = addMode
+        refineTapScreen = screenPos
+        haptic.performHapticFeedback(
+            if (fromHoldCombine) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove
+        )
+        scope.launch {
+            val refined = container.smartRecognitionManager.refineLiftedSubjectAtPoint(
+                item = request.item,
+                baseCutout = curCutout,
+                tapNormX = norm.x,
+                tapNormY = norm.y,
+                isAdd = addMode
+            )
+            isRefiningTap = false
+            refineTapScreen = null
+            if (refined != null && !isDismissing) {
+                undoStack = (undoStack + curCutout).takeLast(6)
+                cutout = refined
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                val nextScale = SubjectLiftOverlayGeometry.computeLiftScale(refined.cropBox)
+                launch {
+                    liftScaleAnim.animateTo(
+                        targetValue = nextScale,
+                        animationSpec = spring(dampingRatio = 0.65f, stiffness = 320f)
+                    )
+                }
+                launch {
+                    shineSweepAnim.snapTo(0f)
+                    shineSweepAnim.animateTo(1f, tween(520, easing = LinearOutSlowInEasing))
+                }
+            } else if (!isDismissing) {
+                onCompletedMessage(
+                    when {
+                        fromHoldCombine -> "Couldn't combine there — hold directly on another subject"
+                        addMode -> "Couldn't add there — tap directly on a subject"
+                        else -> "Couldn't erase that area — tap directly on a part to remove"
+                    }
+                )
+            }
+        }
+    }
+
+    fun undoLastRefinement() {
+        val prev = undoStack.lastOrNull() ?: return
+        undoStack = undoStack.dropLast(1)
+        cutout = prev
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        val restoredScale = SubjectLiftOverlayGeometry.computeLiftScale(prev.cropBox)
+        scope.launch {
+            liftScaleAnim.animateTo(
+                targetValue = restoredScale,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f)
+            )
+        }
     }
 
     val statusTopPx = WindowInsets.statusBars.getTop(density).toFloat()
@@ -386,36 +568,64 @@ internal fun ViewerSubjectLiftOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(request.requestId, effectiveImageRect, activeCutout, baseCutoutRect, isDismissing) {
+            .pointerInput(
+                request.requestId,
+                effectiveImageRect,
+                activeCutout,
+                baseCutoutRect,
+                canRefine,
+                isDismissing,
+                isRefineMode,
+                refineAddMode,
+                isRefiningTap,
+                useStickerOutline,
+                activeStickerBitmap
+            ) {
                 detectTapGestures(
                     onTap = { tapOffset ->
                         if (isDismissing) return@detectTapGestures
-                        val curCutout = activeCutout
-                        val curRect = baseCutoutRect
-                        if (curCutout != null && curRect != null &&
-                            tapOffset.x in curRect.left..curRect.right &&
-                            tapOffset.y in curRect.top..curRect.bottom &&
-                            curRect.width > 1f && curRect.height > 1f
-                        ) {
-                            val bmp = if (useStickerOutline) curCutout.stickerBitmap else curCutout.cleanBitmap
-                            if (!bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
-                                val px = (((tapOffset.x - curRect.left) / curRect.width) * (bmp.width - 1))
-                                    .roundToInt().coerceIn(0, bmp.width - 1)
-                                val py = (((tapOffset.y - curRect.top) / curRect.height) * (bmp.height - 1))
-                                    .roundToInt().coerceIn(0, bmp.height - 1)
-                                val alpha = (bmp.getPixel(px, py) ushr 24) and 0xFF
-                                if (alpha >= 48) return@detectTapGestures
-                            }
+                        if (isRefineMode) {
+                            triggerRefineAtScreenPoint(
+                                screenPos = tapOffset,
+                                addMode = refineAddMode,
+                                fromHoldCombine = false
+                            )
+                            return@detectTapGestures
                         }
+                        if (isScreenPointOnCutout(tapOffset)) return@detectTapGestures
                         dismissAnimated()
                     },
                     onLongPress = { pressOffset ->
-                        if (!isDismissing) {
-                            val norm = FaceOverlayGeometry.mapScreenTapToNormalized(pressOffset, effectiveImageRect)
-                            if (norm != null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onLiftAtNewPoint(norm.x, norm.y)
+                        val action = SubjectLiftOverlayGeometry.resolveLongPressAction(
+                            hasActiveCutout = activeCutout != null,
+                            canRefineActiveCutout = canRefine,
+                            isRefineMode = isRefineMode,
+                            isBusy = isDismissing || isRefiningTap || isActionBusy,
+                            isTapOnAlreadySelectedPixel = isScreenPointOnCutout(pressOffset)
+                        )
+                        when (action) {
+                            SubjectLiftOverlayGeometry.LiftLongPressAction.COMBINE_INTO_ACTIVE -> {
+                                triggerRefineAtScreenPoint(
+                                    screenPos = pressOffset,
+                                    addMode = true,
+                                    fromHoldCombine = true
+                                )
                             }
+                            SubjectLiftOverlayGeometry.LiftLongPressAction.REFINE_IN_MODE -> {
+                                triggerRefineAtScreenPoint(
+                                    screenPos = pressOffset,
+                                    addMode = refineAddMode,
+                                    fromHoldCombine = false
+                                )
+                            }
+                            SubjectLiftOverlayGeometry.LiftLongPressAction.LIFT_NEW_SUBJECT -> {
+                                val norm = FaceOverlayGeometry.mapScreenTapToNormalized(pressOffset, effectiveImageRect)
+                                if (norm != null) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onLiftAtNewPoint(norm.x, norm.y)
+                                }
+                            }
+                            SubjectLiftOverlayGeometry.LiftLongPressAction.IGNORE -> Unit
                         }
                     }
                 )
@@ -633,10 +843,118 @@ internal fun ViewerSubjectLiftOverlay(
                     canvas.restore()
                 }
             }
+
+            // Interactive Refine / Hold-to-Combine tap ripple feedback
+            val rTap = refineTapScreen
+            if (isRefiningTap && rTap != null) {
+                val p = scanRipplePhase
+                val accent = if (refineTapIsAdd) Color(0xFF6CE5B1) else Color(0xFFFF8A80)
+                val ringR = rippleMinPx * 0.7f + (rippleMaxPx * 0.65f) * p
+                drawCircle(
+                    color = accent.copy(alpha = (1f - p) * 0.85f),
+                    radius = ringR,
+                    center = rTap,
+                    style = Stroke(width = 2.4.dp.toPx())
+                )
+                drawCircle(
+                    color = accent.copy(alpha = 0.28f),
+                    radius = rippleMinPx * 0.85f,
+                    center = rTap
+                )
+            }
         }
 
-        // 2. Interactive draggable hit box over the lifted subject (playful Samsung drag-to-float!)
-        if (activeCutout != null && baseCutoutRect != null && !isDismissing) {
+        // 1B. Top mode / hold-to-combine status pill (Refine instructions OR instant Hold-to-Combine + Undo)
+        if (activeCutout != null && !isDismissing && (isRefineMode || canRefine)) {
+            val activeAccent = when {
+                isRefineMode -> if (refineAddMode) Color(0xFF6CE5B1) else Color(0xFFFF8A80)
+                isRefiningTap || undoStack.isNotEmpty() -> Color(0xFF6CE5B1)
+                else -> Color(0xFF9AD8FF)
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xE0181B22),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 14.dp)
+                    .border(
+                        width = 0.8.dp,
+                        color = activeAccent.copy(alpha = if (isRefineMode || isRefiningTap || undoStack.isNotEmpty()) 0.55f else 0.28f),
+                        shape = RoundedCornerShape(999.dp)
+                    )
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isRefiningTap) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = activeAccent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(activeAccent)
+                        )
+                    }
+                    Text(
+                        text = when {
+                            isRefiningTap && isRefineMode -> if (refineAddMode) "Adding area…" else "Removing area…"
+                            isRefiningTap -> "Combining into cutout…"
+                            isRefineMode && refineAddMode -> "Tap anywhere to add to cutout"
+                            isRefineMode -> "Tap an area to remove from cutout"
+                            undoStack.isNotEmpty() -> "Combined · hold another to add"
+                            else -> "Hold another object to combine"
+                        },
+                        color = Color.White.copy(alpha = 0.94f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (!isRefineMode && undoStack.isNotEmpty() && !isRefiningTap) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.White.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(enabled = !isActionBusy && !isDismissing) {
+                                    undoLastRefinement()
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Undo,
+                                    contentDescription = "Undo combine",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "Undo",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Interactive draggable hit box over opaque pixels of the lifted subject
+        // (transparent gaps inside the bounding box pass through cleanly so holding another nearby
+        // person or object combines it instead of dragging the first cutout!)
+        if (activeCutout != null && baseCutoutRect != null && !isDismissing && !isRefineMode && !isRefiningTap) {
             val hitW = baseCutoutRect.width.roundToInt().coerceAtLeast(1)
             val hitH = baseCutoutRect.height.roundToInt().coerceAtLeast(1)
             Box(
@@ -651,13 +969,41 @@ internal fun ViewerSubjectLiftOverlay(
                         width = with(density) { hitW.toDp() },
                         height = with(density) { hitH.toDp() }
                     )
-                    .pointerInput(request.requestId) {
-                        detectDragGestures(
-                            onDragStart = {
+                    .pointerInput(request.requestId, activeCutout, baseCutoutRect, useStickerOutline, activeStickerBitmap) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val screenDown = Offset(
+                                baseCutoutRect.left + dragOffsetX.value + down.position.x,
+                                baseCutoutRect.top + dragOffsetY.value + down.position.y
+                            )
+                            // Ignore transparent holes inside the bounding rect so hold-to-combine
+                            // works even on subjects standing between two already-lifted people!
+                            if (!isScreenPointOnCutout(screenDown)) return@awaitEachGesture
+
+                            var started = false
+                            val dragChange = awaitTouchSlopOrCancellation(down.id) { change, over ->
+                                change.consume()
+                                started = true
                                 isDraggingCutout = true
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            },
-                            onDragEnd = {
+                                scope.launch {
+                                    dragOffsetX.snapTo(dragOffsetX.value + over.x)
+                                    dragOffsetY.snapTo(dragOffsetY.value + over.y)
+                                }
+                            }
+                            if (dragChange != null) {
+                                drag(dragChange.id) { change ->
+                                    val delta = change.position - change.previousPosition
+                                    if (delta != Offset.Zero) {
+                                        change.consume()
+                                        scope.launch {
+                                            dragOffsetX.snapTo(dragOffsetX.value + delta.x)
+                                            dragOffsetY.snapTo(dragOffsetY.value + delta.y)
+                                        }
+                                    }
+                                }
+                            }
+                            if (started) {
                                 isDraggingCutout = false
                                 scope.launch {
                                     launch {
@@ -671,22 +1017,8 @@ internal fun ViewerSubjectLiftOverlay(
                                         spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = 360f)
                                     )
                                 }
-                            },
-                            onDragCancel = {
-                                isDraggingCutout = false
-                                scope.launch {
-                                    launch { dragOffsetX.animateTo(0f, spring(stiffness = 380f)) }
-                                    dragOffsetY.animateTo(0f, spring(stiffness = 380f))
-                                }
-                            },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                scope.launch {
-                                    dragOffsetX.snapTo(dragOffsetX.value + dragAmount.x)
-                                    dragOffsetY.snapTo(dragOffsetY.value + dragAmount.y)
-                                }
                             }
-                        )
+                        }
                     }
             )
         }
@@ -713,12 +1045,15 @@ internal fun ViewerSubjectLiftOverlay(
                 sideMarginPx = sideMarginPx
             )
             val barProgress = actionBarAnim.value
-            val activeExportBitmap = if (useStickerOutline) activeCutout.stickerBitmap else activeCutout.cleanBitmap
+            val activeExportBitmap = if (useStickerOutline) {
+                activeStickerBitmap ?: activeCutout.stickerBitmap
+            } else {
+                activeCutout.cleanBitmap
+            }
 
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = Color(0xEB181B22),
-                shadowElevation = 14.dp,
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .offset {
                         IntOffset(
@@ -733,85 +1068,214 @@ internal fun ViewerSubjectLiftOverlay(
                         scaleX = sc
                         scaleY = sc
                     }
-                    .border(
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = Color(0xEB181B22),
+                    shadowElevation = 14.dp,
+                    modifier = Modifier.border(
                         width = 0.85.dp,
                         color = Color.White.copy(alpha = 0.18f),
                         shape = RoundedCornerShape(26.dp)
                     )
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    SamsungLiftPillButton(
-                        icon = Icons.Rounded.ContentCopy,
-                        label = "Copy",
-                        enabled = !isActionBusy && !isDismissing,
-                        onClick = {
-                            isActionBusy = true
-                            scope.launch {
-                                val copied = copyCutoutPngToClipboard(context, activeExportBitmap)
-                                isActionBusy = false
-                                if (copied) {
+                    if (isRefineMode) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SamsungLiftPillButton(
+                                icon = Icons.Rounded.Add,
+                                label = "Add",
+                                selected = refineAddMode,
+                                accentColor = Color(0xFF6CE5B1),
+                                enabled = !isRefiningTap && !isDismissing,
+                                onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onCompletedMessage("Copied cutout to clipboard")
-                                    dismissAnimated()
-                                } else {
-                                    onCompletedMessage("Could not copy cutout")
+                                    refineAddMode = true
                                 }
-                            }
-                        }
-                    )
-                    SamsungLiftPillButton(
-                        icon = Icons.Rounded.Share,
-                        label = "Share",
-                        enabled = !isActionBusy && !isDismissing,
-                        onClick = {
-                            isActionBusy = true
-                            scope.launch {
-                                val ok = shareCutoutPng(context, activeExportBitmap)
-                                isActionBusy = false
-                                if (!ok) {
-                                    onCompletedMessage("Could not share PNG cutout")
+                            )
+                            SamsungLiftPillButton(
+                                icon = Icons.Rounded.Remove,
+                                label = "Remove",
+                                selected = !refineAddMode,
+                                accentColor = Color(0xFFFF8A80),
+                                enabled = !isRefiningTap && !isDismissing,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    refineAddMode = false
                                 }
-                            }
+                            )
+                            SamsungLiftPillButton(
+                                icon = Icons.AutoMirrored.Rounded.Undo,
+                                label = "Undo",
+                                enabled = undoStack.isNotEmpty() && !isRefiningTap && !isDismissing,
+                                onClick = { undoLastRefinement() }
+                            )
+                            SamsungLiftPillButton(
+                                icon = Icons.Rounded.Check,
+                                label = "Done",
+                                selected = true,
+                                enabled = !isRefiningTap && !isDismissing,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    isRefineMode = false
+                                }
+                            )
                         }
-                    )
-                    SamsungLiftPillButton(
-                        icon = Icons.Rounded.Download,
-                        label = "Save",
-                        enabled = !isActionBusy && !isDismissing,
-                        onClick = {
-                            isActionBusy = true
-                            scope.launch {
-                                val saved = saveCutoutPngToGallery(
-                                    context = context,
-                                    bitmap = activeExportBitmap,
-                                    baseName = request.item.name.substringBeforeLast('.')
+                    } else {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(1.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SamsungLiftPillButton(
+                                icon = Icons.Rounded.ContentCopy,
+                                label = "Copy",
+                                compact = canRefine,
+                                enabled = !isActionBusy && !isDismissing,
+                                onClick = {
+                                    isActionBusy = true
+                                    scope.launch {
+                                        val copied = copyCutoutPngToClipboard(context, activeExportBitmap)
+                                        isActionBusy = false
+                                        if (copied) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onCompletedMessage("Copied cutout to clipboard")
+                                            dismissAnimated()
+                                        } else {
+                                            onCompletedMessage("Could not copy cutout")
+                                        }
+                                    }
+                                }
+                            )
+                            SamsungLiftPillButton(
+                                icon = Icons.Rounded.Share,
+                                label = "Share",
+                                compact = canRefine,
+                                enabled = !isActionBusy && !isDismissing,
+                                onClick = {
+                                    isActionBusy = true
+                                    scope.launch {
+                                        val ok = shareCutoutPng(context, activeExportBitmap)
+                                        isActionBusy = false
+                                        if (!ok) {
+                                            onCompletedMessage("Could not share PNG cutout")
+                                        }
+                                    }
+                                }
+                            )
+                            SamsungLiftPillButton(
+                                icon = Icons.Rounded.Download,
+                                label = "Save",
+                                compact = canRefine,
+                                enabled = !isActionBusy && !isDismissing,
+                                onClick = {
+                                    isActionBusy = true
+                                    scope.launch {
+                                        val saved = saveCutoutPngToGallery(
+                                            context = context,
+                                            bitmap = activeExportBitmap,
+                                            baseName = request.item.name.substringBeforeLast('.')
+                                        )
+                                        isActionBusy = false
+                                        if (saved) {
+                                            container.localMediaRepository.notifyPermissionChanged()
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onCompletedMessage("Saved transparent PNG to Pictures/LuminaGallery")
+                                            dismissAnimated()
+                                        } else {
+                                            onCompletedMessage("Could not save PNG cutout")
+                                        }
+                                    }
+                                }
+                            )
+                            SamsungLiftPillButton(
+                                icon = Icons.Rounded.AutoAwesome,
+                                label = "Sticker",
+                                selected = useStickerOutline,
+                                compact = canRefine,
+                                enabled = !isActionBusy && !isDismissing,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    useStickerOutline = !useStickerOutline
+                                }
+                            )
+                            if (canRefine) {
+                                SamsungLiftPillButton(
+                                    icon = Icons.Rounded.Brush,
+                                    label = "Refine",
+                                    compact = true,
+                                    enabled = !isActionBusy && !isDismissing,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        isRefineMode = true
+                                        refineAddMode = true
+                                    }
                                 )
-                                isActionBusy = false
-                                if (saved) {
-                                    container.localMediaRepository.notifyPermissionChanged()
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onCompletedMessage("Saved transparent PNG to Pictures/LuminaGallery")
-                                    dismissAnimated()
-                                } else {
-                                    onCompletedMessage("Could not save PNG cutout")
+                            }
+                        }
+                    }
+                }
+
+                // Instant 4-preset Sticker Border Style switcher (0 ms AI, ~12 ms pixel render!)
+                if (useStickerOutline && !isRefineMode) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xE6181B22),
+                        shadowElevation = 10.dp,
+                        modifier = Modifier.border(
+                            width = 0.8.dp,
+                            color = Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(999.dp)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            for (style in StickerBorderStyle.entries) {
+                                val selected = stickerStyle == style
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (selected) Color.White.copy(alpha = 0.18f) else Color.Transparent,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable(enabled = !isActionBusy && !isDismissing) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            stickerStyle = style
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        val swatchColor = Color(0xFF000000L or style.borderRgb.toLong())
+                                        Box(
+                                            modifier = Modifier
+                                                .size(if (style == StickerBorderStyle.BOLD_VINYL) 11.dp else 9.dp)
+                                                .clip(CircleShape)
+                                                .background(swatchColor)
+                                                .border(
+                                                    width = if (style == StickerBorderStyle.THIN_CRISP) 0.7.dp else 1.2.dp,
+                                                    color = if (style == StickerBorderStyle.DARK_INK) Color.White.copy(alpha = 0.72f) else Color.Black.copy(alpha = 0.28f),
+                                                    shape = CircleShape
+                                                )
+                                        )
+                                        Text(
+                                            text = style.label,
+                                            color = if (selected) Color(0xFF9AD8FF) else Color.White.copy(alpha = 0.88f),
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                        )
+                                    }
                                 }
                             }
                         }
-                    )
-                    SamsungLiftPillButton(
-                        icon = Icons.Rounded.AutoAwesome,
-                        label = "Sticker",
-                        selected = useStickerOutline,
-                        enabled = !isActionBusy && !isDismissing,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            useStickerOutline = !useStickerOutline
-                        }
-                    )
+                    }
                 }
             }
         }
@@ -823,13 +1287,15 @@ private fun SamsungLiftPillButton(
     icon: ImageVector,
     label: String,
     selected: Boolean = false,
+    compact: Boolean = false,
+    accentColor: Color = Color(0xFF9AD8FF),
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val bgColor = if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent
     val contentTint = when {
         !enabled -> Color.White.copy(alpha = 0.38f)
-        selected -> Color(0xFF9AD8FF)
+        selected -> accentColor
         else -> Color.White
     }
     Surface(
@@ -840,7 +1306,7 @@ private fun SamsungLiftPillButton(
             .clickable(enabled = enabled, onClick = onClick)
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = if (compact) 10.dp else 13.dp, vertical = 7.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {

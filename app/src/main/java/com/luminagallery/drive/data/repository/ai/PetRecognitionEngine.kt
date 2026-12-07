@@ -499,6 +499,68 @@ object PetRecognitionEngine {
         return kept
     }
 
+    /**
+     * Pure-Kotlin portrait & cover quality scorer for detected pets: prefers sharp, well-centered,
+     * unclipped pet portraits over edge-cropped, blurry, or extreme-sliver shots so pet profile
+     * covers and Best Shots consistently showcase crisp framing.
+     */
+    fun computePetPortraitQualityScore(
+        confidence: Float,
+        box: PersonMemoryEngine.FaceBox,
+        fromObjectDetector: Boolean,
+        fromSemanticMask: Boolean = false,
+        sharpnessScore: Float = 16f
+    ): Float {
+        var score = confidence.coerceIn(0.25f, 0.96f)
+        if (fromObjectDetector) score += 0.05f
+        if (fromSemanticMask) score += 0.04f
+
+        if (box.isValidBox) {
+            val area = box.area.coerceIn(0f, 1f)
+            // Sweet-spot portrait size (7%..68% of frame) beats tiny specks or ultra-tight fur macro
+            val sizeBonus = when {
+                area in 0.07f..0.68f -> 0.06f
+                area in 0.03f..0.82f -> 0.02f
+                else -> -0.05f
+            }
+            score += sizeBonus
+
+            // Prefer centered subjects slightly over corner-tucked detections
+            val centerDist = sqrt(
+                (box.centerX - 0.5f) * (box.centerX - 0.5f) +
+                    (box.centerY - 0.5f) * (box.centerY - 0.5f)
+            )
+            score += ((0.35f - centerDist).coerceIn(-0.15f, 0.25f) * 0.16f)
+
+            // Gently penalize edge-clipped shots where part of the pet is cut off by frame borders
+            var clippedEdges = 0
+            if (box.left <= 0.015f) clippedEdges++
+            if (box.right >= 0.985f) clippedEdges++
+            if (box.top <= 0.015f) clippedEdges++
+            if (box.bottom >= 0.985f) clippedEdges++
+            score -= (clippedEdges * 0.045f).coerceAtMost(0.12f)
+
+            // Penalize extreme sliver boxes (often tail/ear/leg peeking in from frame edge)
+            val aspect = box.width / box.height.coerceAtLeast(1e-4f)
+            if (aspect < 0.38f || aspect > 2.65f) {
+                score -= 0.08f
+            }
+        }
+
+        // Fold in sharpness so crisp portraits outrank motion-blurred frames
+        if (sharpnessScore.isFinite()) {
+            val sharpDelta = when {
+                sharpnessScore >= 18f -> 0.05f
+                sharpnessScore >= 10f -> 0.02f
+                sharpnessScore < 4.5f -> -0.09f
+                else -> -0.03f
+            }
+            score += sharpDelta
+        }
+
+        return score.coerceIn(0.30f, 1.0f)
+    }
+
     private fun computeIntersectionArea(a: PersonMemoryEngine.FaceBox, b: PersonMemoryEngine.FaceBox): Float {
         val ix1 = max(a.left, b.left)
         val iy1 = max(a.top, b.top)

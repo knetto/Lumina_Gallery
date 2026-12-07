@@ -471,7 +471,12 @@ fun SpecialCollectionScreen(
                                                 selectedTrashIds + item.id
                                             }
                                         }
-                                    }
+                                    },
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                        fadeOutSpec = tween(140),
+                                        placementSpec = OneUiMotion.smoothPlacementSpring()
+                                    )
                                 )
                             }
                         }
@@ -884,7 +889,12 @@ fun LocationsScreen(
                                     isSelectionMode = false,
                                     isSelected = false,
                                     isFavorite = item.id in favoriteIds,
-                                    onClick = { onOpenPhoto(item, activeCity.locationKey) }
+                                    onClick = { onOpenPhoto(item, activeCity.locationKey) },
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                        fadeOutSpec = tween(140),
+                                        placementSpec = OneUiMotion.smoothPlacementSpring()
+                                    )
                                 )
                             }
                         }
@@ -1137,7 +1147,12 @@ fun LocationsScreen(
                                                         isSelectionMode = false,
                                                         isSelected = false,
                                                         isFavorite = geo.item.id in favoriteIds,
-                                                        onClick = { onOpenPhoto(geo.item, locKey) }
+                                                        onClick = { onOpenPhoto(geo.item, locKey) },
+                                                        modifier = Modifier.animateItem(
+                                                            fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                                            fadeOutSpec = tween(140),
+                                                            placementSpec = OneUiMotion.smoothPlacementSpring()
+                                                        )
                                                     )
                                                 }
                                             }

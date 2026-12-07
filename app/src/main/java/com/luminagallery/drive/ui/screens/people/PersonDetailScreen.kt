@@ -2,14 +2,33 @@ package com.luminagallery.drive.ui.screens.people
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -46,11 +65,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.PersonAdd
@@ -62,6 +83,7 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Visibility
@@ -100,11 +122,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -112,6 +137,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -123,6 +149,7 @@ import coil3.request.crossfade
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
 import com.luminagallery.drive.data.repository.DriveThumbnailRequest
+import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
@@ -135,12 +162,17 @@ import com.luminagallery.drive.ui.screens.viewer.drawCameraFocusBrackets
 import com.luminagallery.drive.ui.screens.viewer.drawPlainFaceMask
 import com.luminagallery.drive.ui.components.FastScrollThumb
 import com.luminagallery.drive.ui.components.FormatUtils
+import com.luminagallery.drive.ui.components.LuminaDialogActionRow
+import com.luminagallery.drive.ui.components.LuminaHyperModalDialog
+import com.luminagallery.drive.ui.components.LuminaSheetHandle
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.MediaGridItem
 import com.luminagallery.drive.ui.components.MultiSelectActionBar
 import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PersonAvatar
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
+import com.luminagallery.drive.ui.components.blockSystemEdgeBackHorizontalScroll
+import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.ui.components.photoGridDragSelect
 import java.io.File
 import kotlinx.coroutines.launch
@@ -222,14 +254,32 @@ fun PersonDetailScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    if (uiState.isSelectionMode) {
+                    AnimatedContent(
+                        targetState = uiState.isSelectionMode to (
+                            if (uiState.isSelectionMode) {
+                                "${uiState.selectedIds.size} selected"
+                            } else {
+                                person?.name?.takeIf { it.isNotBlank() }
+                                    ?: if (person?.isPet == true) (person.petSpeciesLabel ?: "Pet") else "Person"
+                            }
+                            ),
+                        transitionSpec = {
+                            if (initialState.first != targetState.first) {
+                                val dir = if (targetState.first) 1 else -1
+                                (slideInVertically(tween(220, easing = OneUiMotion.FluidEasing)) { dir * 16 } +
+                                    fadeIn(tween(180)))
+                                    .togetherWith(
+                                        slideOutVertically(tween(160, easing = OneUiMotion.FluidEasing)) { -dir * 12 } +
+                                            fadeOut(tween(120))
+                                    )
+                            } else {
+                                fadeIn(tween(120)).togetherWith(fadeOut(tween(100)))
+                            }
+                        },
+                        label = "personDetailTitleTransition"
+                    ) { (_, titleText) ->
                         Text(
-                            text = "${uiState.selectedIds.size} selected",
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
-                        )
-                    } else {
-                        Text(
-                            text = person?.name?.takeIf { it.isNotBlank() } ?: "Person",
+                            text = titleText,
                             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -288,7 +338,11 @@ fun PersonDetailScreen(
                 .padding(innerPadding)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                AnimatedVisibility(visible = uiState.isSearchActive && !uiState.isSelectionMode && person != null) {
+                AnimatedVisibility(
+                    visible = uiState.isSearchActive && !uiState.isSelectionMode && person != null,
+                    enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(200, easing = OneUiMotion.FluidEasing)),
+                    exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(150))
+                ) {
                     OutlinedTextField(
                         value = uiState.searchQuery,
                         onValueChange = viewModel::setSearchQuery,
@@ -705,7 +759,11 @@ fun PersonDetailScreen(
                                     }
 
                                     // Active-learning "Review possible matches" banner card
-                                    if (uiState.possibleMatches.isNotEmpty() && !uiState.possibleMatchesDismissed) {
+                                    AnimatedVisibility(
+                                        visible = uiState.possibleMatches.isNotEmpty() && !uiState.possibleMatchesDismissed,
+                                        enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(220, easing = OneUiMotion.FluidEasing)),
+                                        exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(160))
+                                    ) {
                                         PossibleMatchesBannerCard(
                                             personName = person.displayTitle,
                                             isPet = person.isPet,
@@ -719,7 +777,11 @@ fun PersonDetailScreen(
                                     }
 
                                     // Outlier auditor "Check uncertain photos" banner card
-                                    if (uiState.uncertainFaces.isNotEmpty() && !uiState.uncertainFacesDismissed) {
+                                    AnimatedVisibility(
+                                        visible = uiState.uncertainFaces.isNotEmpty() && !uiState.uncertainFacesDismissed,
+                                        enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(220, easing = OneUiMotion.FluidEasing)),
+                                        exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(160))
+                                    ) {
                                         UncertainFacesBannerCard(
                                             personName = person.displayTitle,
                                             isPet = person.isPet,
@@ -968,7 +1030,11 @@ fun PersonDetailScreen(
                                                 isSelectionMode = uiState.isSelectionMode,
                                                 isSelected = item.id in uiState.selectedIds,
                                                 onClick = openOrToggle,
-                                                modifier = Modifier.animateItem()
+                                                modifier = Modifier.animateItem(
+                                                    fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                                    fadeOutSpec = tween(140),
+                                                    placementSpec = OneUiMotion.smoothPlacementSpring()
+                                                )
                                             )
                                         } else {
                                             MediaGridItem(
@@ -980,7 +1046,11 @@ fun PersonDetailScreen(
                                                 showCloudBadge = true,
                                                 onClick = openOrToggle,
                                                 onLongClick = null,
-                                                modifier = Modifier.animateItem()
+                                                modifier = Modifier.animateItem(
+                                                    fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                                    fadeOutSpec = tween(140),
+                                                    placementSpec = OneUiMotion.smoothPlacementSpring()
+                                                )
                                             )
                                         }
                                     }
@@ -1038,63 +1108,77 @@ fun PersonDetailScreen(
     if (showRenameDialog && person != null) {
         var draft by remember(person.name) { mutableStateOf(person.name) }
         var duplicateName by remember { mutableStateOf<String?>(null) }
+        val kindWord = if (person.isPet) "pet" else "person"
 
-        AlertDialog(
-            onDismissRequest = { showRenameDialog = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(26.dp),
-            title = { Text(if (person.isNamed) "Rename person" else "Name this person") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = {
-                            draft = it
-                            duplicateName = null
-                        },
-                        label = { Text("Name") },
-                        placeholder = { Text("e.g. Emma, Dad…") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
+        LuminaHyperModalDialog(onDismissRequest = { showRenameDialog = false }) { dismissSmooth ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                PersonAvatar(
+                    cropPath = person.coverCropPath,
+                    contentDescription = person.displayTitle,
+                    size = 44.dp,
+                    isPet = person.isPet
+                )
+                Text(
+                    text = if (person.isNamed) "Rename $kindWord" else "Name this $kindWord",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            OutlinedTextField(
+                value = draft,
+                onValueChange = {
+                    draft = it
+                    duplicateName = null
+                },
+                label = { Text("Name") },
+                placeholder = { Text(if (person.isPet) "e.g. Bella, Milo…" else "e.g. Emma, Dad…") },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (duplicateName != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "\"$duplicateName\" already exists — combine both groups into one $kindWord?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                     )
-                    if (duplicateName != null) {
-                        Text(
-                            text = "\"$duplicateName\" already exists — combine both groups into one person?",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
                 }
-            },
-            confirmButton = {
-                if (duplicateName != null) {
-                    Button(
-                        onClick = {
-                            showRenameDialog = false
-                            viewModel.renamePerson(draft, mergeIfDuplicate = true)
-                        }
-                    ) { Text("Combine") }
-                } else {
-                    TextButton(
-                        onClick = {
-                            scope.launch {
-                                val dup = viewModel.findDuplicateNameTarget(draft)
-                                if (dup != null) {
-                                    duplicateName = dup
-                                } else {
-                                    showRenameDialog = false
-                                    viewModel.renamePerson(draft, mergeIfDuplicate = false)
-                                }
+            }
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = if (duplicateName != null) "Combine" else "Save",
+                primaryIcon = if (duplicateName != null) Icons.Rounded.Merge else null,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    if (duplicateName != null) {
+                        dismissSmooth()
+                        viewModel.renamePerson(draft, mergeIfDuplicate = true)
+                    } else {
+                        scope.launch {
+                            val dup = viewModel.findDuplicateNameTarget(draft)
+                            if (dup != null) {
+                                duplicateName = dup
+                            } else {
+                                dismissSmooth()
+                                viewModel.renamePerson(draft, mergeIfDuplicate = false)
                             }
                         }
-                    ) { Text("Save", fontWeight = FontWeight.SemiBold) }
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") }
-            }
-        )
+            )
+        }
     }
 
     // Active-learning "Review possible matches" Bottom Sheet
@@ -1119,7 +1203,7 @@ fun PersonDetailScreen(
         }
     }
 
-    // Outlier auditor "Check uncertain photos" Bottom Sheet
+    // Outlier auditor "Check uncertain photos" Bottom Sheet (with live face brackets, tap-to-zoom & Move to…)
     if (showUncertainFacesSheet && person != null) {
         if (uiState.uncertainFaces.isEmpty()) {
             LaunchedEffect(Unit) { showUncertainFacesSheet = false }
@@ -1127,7 +1211,9 @@ fun PersonDetailScreen(
             UncertainFacesReviewSheet(
                 person = person,
                 matches = uiState.uncertainFaces,
+                sameKindOtherPersons = sameKindOtherPersons,
                 isUnmeteredWifi = uiState.isUnmeteredWifi,
+                loadRankedReassignTargets = viewModel::rankReassignCandidatesForFace,
                 onKeep = { match ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     viewModel.confirmUncertainFace(match)
@@ -1135,6 +1221,10 @@ fun PersonDetailScreen(
                 onRemove = { match ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     viewModel.rejectUncertainFace(match)
+                },
+                onReassign = { match, targetPersonId, newName ->
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    viewModel.reassignUncertainFace(match, targetPersonId, newName)
                 },
                 onDismiss = { showUncertainFacesSheet = false }
             )
@@ -1159,17 +1249,17 @@ fun PersonDetailScreen(
         )
     }
 
-    // Unified "Combine with…" Bottom Sheet (handles same-age merges AND baby/earlier-age linking seamlessly!)
+    // Unified AI-Ranked "Combine with…" Bottom Sheet (high-to-low match likelihood + multi-age linking!)
     if (showCombineSheet && person != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         var pickedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
         var searchQuery by remember { mutableStateOf("") }
 
-        val unifiedCombineCandidates = remember(uiState.linkableEarlierCandidates, sameKindOtherPersons) {
-            val rankedIds = uiState.linkableEarlierCandidates.mapTo(HashSet()) { it.person.personId }
-            val fallbackExtras = sameKindOtherPersons
-                .filter { it.personId !in rankedIds }
-                .map { other ->
+        val unifiedCombineCandidates = remember(uiState.combineCandidates, sameKindOtherPersons) {
+            if (uiState.combineCandidates.isNotEmpty()) {
+                uiState.combineCandidates
+            } else {
+                sameKindOtherPersons.map { other ->
                     val parts = buildList {
                         when {
                             other.isPet -> other.petSpeciesLabel?.let { add(it) }
@@ -1179,16 +1269,19 @@ fun PersonDetailScreen(
                         other.yearSpanLabel?.let { add(it) }
                         add(if (other.photoCount == 1) "1 photo" else "${other.photoCount} photos")
                     }
-                    LinkableAgeCandidateUi(
+                    CombineCandidateUi(
                         person = other,
+                        visualSimilarity = 0f,
+                        similarityPercent = 0,
                         sharedFamilyCount = 0,
                         isEarlierEra = false,
                         isYouthCluster = other.isYouth,
-                        isRecommended = false,
+                        sharesPhoto = person.photoIds.isNotEmpty() && other.photoIds.any { it in person.photoIds },
+                        tier = FaceClusteringEngine.CombineMatchTier.OTHER,
                         subtitleHint = parts.joinToString(" · ")
                     )
                 }
-            uiState.linkableEarlierCandidates + fallbackExtras
+            }
         }
 
         val filteredCombineCandidates = remember(unifiedCombineCandidates, searchQuery) {
@@ -1203,6 +1296,14 @@ fun PersonDetailScreen(
                 }
             }
         }
+        val suggestedCandidates = remember(filteredCombineCandidates, searchQuery) {
+            if (searchQuery.isNotBlank()) emptyList()
+            else filteredCombineCandidates.filter { it.isSuggested }
+        }
+        val otherCandidates = remember(filteredCombineCandidates, suggestedCandidates, searchQuery) {
+            if (searchQuery.isNotBlank() || suggestedCandidates.isEmpty()) filteredCombineCandidates
+            else filteredCombineCandidates.filterNot { it.isSuggested }
+        }
 
         ModalBottomSheet(
             onDismissRequest = {
@@ -1210,6 +1311,7 @@ fun PersonDetailScreen(
                 previewCombinePersonId = null
             },
             sheetState = sheetState,
+            dragHandle = { LuminaSheetHandle() },
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
         ) {
@@ -1237,9 +1339,9 @@ fun PersonDetailScreen(
                         )
                         Text(
                             text = if (person.isPet) {
-                                "Select groups showing the same pet — keeps separate templates across ages."
+                                "Ranked highest to lowest AI match — keeps separate templates across ages & lighting."
                             } else {
-                                "Select groups of the same person (including baby or earlier photos) — separate age templates are kept automatically."
+                                "Ranked highest to lowest AI match (including earlier-age clusters) — separate age templates are kept."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1267,7 +1369,7 @@ fun PersonDetailScreen(
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search name or year (e.g. 2004)…") },
+                        placeholder = { Text(if (person.isPet) "Search pet name or year…" else "Search name or year (e.g. 2004)…") },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.Search,
@@ -1316,153 +1418,81 @@ fun PersonDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 400.dp)
+                            .heightIn(max = 420.dp)
                     ) {
-                        lazyRowItems(
-                            items = filteredCombineCandidates,
-                            key = { it.person.personId }
-                        ) { cand ->
-                            val picked = cand.person.personId in pickedIds
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = if (picked) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerLowest
-                                },
-                                border = BorderStroke(
-                                    width = if (picked) 1.5.dp else 1.dp,
-                                    color = if (picked) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .clickable {
+                        if (suggestedCandidates.isNotEmpty()) {
+                            item(key = "hdr_suggested_combines") {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(top = 2.dp, bottom = 2.dp, start = 2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Suggested matches (${suggestedCandidates.size})",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                            lazyRowItems(
+                                items = suggestedCandidates,
+                                key = { "sug_${it.person.personId}" }
+                            ) { cand ->
+                                CombineCandidateRowCard(
+                                    cand = cand,
+                                    picked = cand.person.personId in pickedIds,
+                                    onTogglePick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        pickedIds = if (picked) {
+                                        pickedIds = if (cand.person.personId in pickedIds) {
                                             pickedIds - cand.person.personId
                                         } else {
                                             pickedIds + cand.person.personId
                                         }
+                                    },
+                                    onPreview = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        previewCombinePersonId = cand.person.personId
                                     }
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .clickable {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                previewCombinePersonId = cand.person.personId
-                                            }
-                                    ) {
-                                        PersonAvatar(
-                                            cropPath = cand.person.coverCropPath,
-                                            contentDescription = "Preview ${cand.person.displayTitle}",
-                                            size = 54.dp,
-                                            isSelected = picked,
-                                            isPet = cand.person.isPet
-                                        )
-                                    }
-
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = cand.person.displayTitle,
-                                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            if (cand.isRecommended) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(999.dp),
-                                                    color = MaterialTheme.colorScheme.primaryContainer
-                                                ) {
-                                                    Text(
-                                                        text = "Suggested",
-                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                                    )
-                                                }
-                                            } else if (cand.person.isInfantOrToddler) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(999.dp),
-                                                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f)
-                                                ) {
-                                                    Text(
-                                                        text = "Baby",
-                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                                    )
-                                                }
-                                            } else if (cand.person.isYoungChild) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(999.dp),
-                                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
-                                                ) {
-                                                    Text(
-                                                        text = "Child",
-                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        Text(
-                                            text = cand.subtitleHint,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-
-                                    IconButton(
-                                        onClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            previewCombinePersonId = cand.person.personId
-                                        },
-                                        modifier = Modifier.size(34.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.ZoomIn,
-                                            contentDescription = "Inspect full photos",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(19.dp)
-                                        )
-                                    }
-
-                                    Icon(
-                                        imageVector = if (picked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                                        contentDescription = if (picked) "Selected" else "Not selected",
-                                        tint = if (picked) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                        },
-                                        modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            if (otherCandidates.isNotEmpty()) {
+                                item(key = "hdr_other_combines") {
+                                    Text(
+                                        text = if (person.isPet) "All other pets (highest to lowest)" else "All other people (highest to lowest)",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp, start = 2.dp)
                                     )
                                 }
                             }
+                        }
+
+                        lazyRowItems(
+                            items = otherCandidates,
+                            key = { "oth_${it.person.personId}" }
+                        ) { cand ->
+                            CombineCandidateRowCard(
+                                cand = cand,
+                                picked = cand.person.personId in pickedIds,
+                                onTogglePick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    pickedIds = if (cand.person.personId in pickedIds) {
+                                        pickedIds - cand.person.personId
+                                    } else {
+                                        pickedIds + cand.person.personId
+                                    }
+                                },
+                                onPreview = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    previewCombinePersonId = cand.person.personId
+                                }
+                            )
                         }
                     }
                 }
@@ -1471,8 +1501,8 @@ fun PersonDetailScreen(
         }
 
         previewCombinePersonId?.let { targetId ->
-            val previewPeople = remember(filteredCombineCandidates) {
-                filteredCombineCandidates.map { it.person }
+            val previewPeople = remember(filteredCombineCandidates, person) {
+                listOf(person) + filteredCombineCandidates.map { it.person }
             }
             val startIdx = previewPeople.indexOfFirst { it.personId == targetId }
             if (startIdx >= 0) {
@@ -1495,10 +1525,12 @@ fun PersonDetailScreen(
         var showCreateNewField by remember { mutableStateOf(false) }
         var newPersonName by remember { mutableStateOf("") }
         var selectedFaceDetails by remember { mutableStateOf<List<SelectedWrongPersonPhotoInfo>>(emptyList()) }
+        var rankedReassignTargets by remember { mutableStateOf<List<ReassignCandidateUi>>(emptyList()) }
         var inspectorInitialIndex by remember { mutableStateOf<Int?>(null) }
 
         LaunchedEffect(uiState.selectedIds) {
             selectedFaceDetails = viewModel.loadSelectedPhotoFaceDetails(uiState.selectedIds)
+            rankedReassignTargets = viewModel.rankReassignCandidatesForSelectedPhotos(uiState.selectedIds)
         }
 
         val singlePhotoDetail = selectedFaceDetails.singleOrNull()
@@ -1506,10 +1538,26 @@ fun PersonDetailScreen(
             singlePhotoDetail?.otherFacesInPhoto?.mapNotNullTo(HashSet()) { it.personId }.orEmpty()
         }
 
-        val filteredCandidates = remember(sameKindOtherPersons, searchQuery) {
+        val baseReassignCandidates = remember(rankedReassignTargets, sameKindOtherPersons, alreadyTaggedPersonIdsInSingle) {
+            if (rankedReassignTargets.isNotEmpty()) {
+                rankedReassignTargets
+            } else {
+                sameKindOtherPersons.map { p ->
+                    ReassignCandidateUi(
+                        person = p,
+                        similarity = 0f,
+                        similarityPercent = 0,
+                        isLikelyMatch = false,
+                        alreadyInPhoto = p.personId in alreadyTaggedPersonIdsInSingle
+                    )
+                }
+            }
+        }
+
+        val filteredCandidates = remember(baseReassignCandidates, searchQuery) {
             val q = searchQuery.trim()
-            if (q.isEmpty()) sameKindOtherPersons
-            else sameKindOtherPersons.filter { it.displayTitle.contains(q, ignoreCase = true) }
+            if (q.isEmpty()) baseReassignCandidates
+            else baseReassignCandidates.filter { it.person.displayTitle.contains(q, ignoreCase = true) }
         }
 
         ModalBottomSheet(
@@ -1876,8 +1924,9 @@ fun PersonDetailScreen(
                                 .fillMaxWidth()
                                 .heightIn(max = 260.dp)
                         ) {
-                            items(filteredCandidates, key = { "move_${it.personId}" }) { candidate ->
-                                val alreadyInPhoto = candidate.personId in alreadyTaggedPersonIdsInSingle
+                            items(filteredCandidates, key = { "move_${it.person.personId}" }) { item ->
+                                val candidate = item.person
+                                val alreadyInPhoto = item.alreadyInPhoto || candidate.personId in alreadyTaggedPersonIdsInSingle
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
@@ -1894,22 +1943,28 @@ fun PersonDetailScreen(
                                         contentDescription = candidate.displayTitle,
                                         size = 64.dp,
                                         isFavorite = candidate.isFavorite,
-                                        isPet = candidate.isPet
+                                        isPet = candidate.isPet,
+                                        borderColor = if (item.isLikelyMatch) MaterialTheme.colorScheme.primary else null
                                     )
                                     Spacer(Modifier.height(5.dp))
                                     Text(
                                         text = candidate.displayTitle,
                                         fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        fontWeight = if (item.isLikelyMatch) FontWeight.SemiBold else FontWeight.Medium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         textAlign = TextAlign.Center
                                     )
+                                    val sub = when {
+                                        alreadyInPhoto -> "In photo"
+                                        item.isLikelyMatch && item.similarityPercent >= 25 -> "${item.similarityPercent}% match"
+                                        else -> "${candidate.photoCount}"
+                                    }
                                     Text(
-                                        text = if (alreadyInPhoto) "In photo" else "${candidate.photoCount}",
+                                        text = sub,
                                         fontSize = 10.sp,
-                                        fontWeight = if (alreadyInPhoto) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (alreadyInPhoto) MaterialTheme.colorScheme.primary
+                                        fontWeight = if (alreadyInPhoto || item.isLikelyMatch) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (alreadyInPhoto || item.isLikelyMatch) MaterialTheme.colorScheme.primary
                                         else MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1
                                     )
@@ -2021,6 +2076,7 @@ fun PersonDetailScreen(
                                 cropPath = face.cropPath,
                                 contentDescription = null,
                                 size = 72.dp,
+                                isPet = person.isPet,
                                 isSelected = isCurrent
                             )
                         }
@@ -2068,6 +2124,194 @@ internal data class FittedFaceRect(
     val width: Float,
     val height: Float
 )
+
+internal data class FaceZoomTransform(
+    val scale: Float,
+    val panX: Float,
+    val panY: Float
+)
+
+/**
+ * Computes the exact `(scale, panX, panY)` transform that frames [faceRect] smoothly in the
+ * center of a `(containerW x containerH)` viewport at comfortable close-up magnification
+ * (`1.85x..3.8x`), clamped cleanly so the image never detaches from the viewport borders.
+ */
+internal fun computeFocusFaceTransform(
+    containerW: Float,
+    containerH: Float,
+    faceRect: FittedFaceRect
+): FaceZoomTransform {
+    if (containerW <= 1f || containerH <= 1f) return FaceZoomTransform(1f, 0f, 0f)
+    val targetFrac = 0.42f
+    val rawScale = min(
+        (containerW * targetFrac) / faceRect.width.coerceAtLeast(12f),
+        (containerH * targetFrac) / faceRect.height.coerceAtLeast(12f)
+    )
+    val scale = rawScale.coerceIn(1.85f, 3.8f)
+    val faceCx = faceRect.left + faceRect.width * 0.5f
+    val faceCy = faceRect.top + faceRect.height * 0.5f
+    val maxPanX = (containerW * (scale - 1f)) * 0.5f
+    val maxPanY = (containerH * (scale - 1f)) * 0.5f
+    val panX = ((containerW * 0.5f - faceCx) * scale).coerceIn(-maxPanX, maxPanX)
+    val panY = ((containerH * 0.5f - faceCy) * scale).coerceIn(-maxPanY, maxPanY)
+    return FaceZoomTransform(scale = scale, panX = panX, panY = panY)
+}
+
+@Composable
+private fun CombineCandidateRowCard(
+    cand: CombineCandidateUi,
+    picked: Boolean,
+    onTogglePick: () -> Unit,
+    onPreview: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = if (picked) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLowest
+        },
+        border = BorderStroke(
+            width = if (picked) 1.5.dp else if (cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG) 1.1.dp else 1.dp,
+            color = when {
+                picked -> MaterialTheme.colorScheme.primary
+                cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onTogglePick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onPreview)
+            ) {
+                PersonAvatar(
+                    cropPath = cand.person.coverCropPath,
+                    contentDescription = "Preview ${cand.person.displayTitle}",
+                    size = 54.dp,
+                    isSelected = picked,
+                    isPet = cand.person.isPet,
+                    borderColor = if (cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                    } else null
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = cand.person.displayTitle,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    when {
+                        cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG -> {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primary
+                            ) {
+                                Text(
+                                    text = if (cand.similarityPercent >= 20) "Best · ${cand.similarityPercent}%" else "Best match",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        cand.tier == FaceClusteringEngine.CombineMatchTier.LIKELY -> {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Text(
+                                    text = if (cand.similarityPercent >= 20) "${cand.similarityPercent}% match" else "Likely",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        cand.tier == FaceClusteringEngine.CombineMatchTier.EARLIER_ERA -> {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f)
+                            ) {
+                                Text(
+                                    text = if (cand.person.isInfantOrToddler) "Baby" else "Earlier",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        !cand.sharesPhoto && cand.similarityPercent >= 18 -> {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest
+                            ) {
+                                Text(
+                                    text = "${cand.similarityPercent}%",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Text(
+                    text = cand.subtitleHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            IconButton(
+                onClick = onPreview,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ZoomIn,
+                    contentDescription = "Inspect full photos",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+
+            Icon(
+                imageVector = if (picked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = if (picked) "Selected" else "Not selected",
+                tint = if (picked) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                },
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
 
 /**
  * Projects a normalized `[0..1]` face bounding box onto the exact pixel rectangle of a
@@ -2417,17 +2661,109 @@ private fun FaceBoxPhotoInspectorDialog(
         ) {
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .blockSystemEdgeBackHorizontalScroll()
             ) { page ->
                 val info = photos[page]
-                FaceHighlightedPhotoOverlay(
-                    info = info,
-                    currentPersonName = currentPersonName,
-                    compactLabels = false,
+                val pageScope = rememberCoroutineScope()
+                val scaleAnim = remember(info.photo.id) { Animatable(1f) }
+                val panXAnim = remember(info.photo.id) { Animatable(0f) }
+                val panYAnim = remember(info.photo.id) { Animatable(0f) }
+                var boxSize by remember { mutableStateOf(IntSize.Zero) }
+                val zoomSpring = remember { spring<Float>(dampingRatio = 0.84f, stiffness = 440f) }
+
+                fun animateFocusOrReset() {
+                    if (scaleAnim.value > 1.08f) {
+                        pageScope.launch { scaleAnim.animateTo(1f, zoomSpring) }
+                        pageScope.launch { panXAnim.animateTo(0f, zoomSpring) }
+                        pageScope.launch { panYAnim.animateTo(0f, zoomSpring) }
+                    } else {
+                        val primary = info.primaryDetectedFace
+                        val imgW = (info.photo.effectiveWidth ?: 0).toFloat()
+                        val imgH = (info.photo.effectiveHeight ?: 0).toFloat()
+                        val fitted = if (primary != null && imgW > 0f && imgH > 0f && boxSize.width > 0 && boxSize.height > 0) {
+                            computeFittedFaceRect(
+                                containerW = boxSize.width.toFloat(),
+                                containerH = boxSize.height.toFloat(),
+                                imageW = imgW,
+                                imageH = imgH,
+                                bboxLeft = primary.bboxLeft,
+                                bboxTop = primary.bboxTop,
+                                bboxRight = primary.bboxRight,
+                                bboxBottom = primary.bboxBottom
+                            )
+                        } else null
+                        val tf = if (fitted != null) {
+                            computeFocusFaceTransform(boxSize.width.toFloat(), boxSize.height.toFloat(), fitted)
+                        } else {
+                            FaceZoomTransform(2.5f, 0f, 0f)
+                        }
+                        pageScope.launch { scaleAnim.animateTo(tf.scale, zoomSpring) }
+                        pageScope.launch { panXAnim.animateTo(tf.panX, zoomSpring) }
+                        pageScope.launch { panYAnim.animateTo(tf.panY, zoomSpring) }
+                    }
+                }
+
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(top = 84.dp, bottom = 112.dp, start = 8.dp, end = 8.dp)
-                )
+                        .onSizeChanged { boxSize = it }
+                        .pointerInput(info.photo.id) {
+                            detectTapGestures(onDoubleTap = { animateFocusOrReset() })
+                        }
+                        .pointerInput(info.photo.id) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                var curScale = scaleAnim.value
+                                var curPanX = panXAnim.value
+                                var curPanY = panYAnim.value
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    if (pressedCount == 0) break
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                    val isPinching = pressedCount >= 2 && (zoomChange != 1f || centroidSize > 0f)
+                                    if (isPinching || curScale > 1.02f) {
+                                        curScale = (curScale * zoomChange).coerceIn(1f, 5f)
+                                        val maxX = (boxSize.width * (curScale - 1f)) * 0.5f
+                                        val maxY = (boxSize.height * (curScale - 1f)) * 0.5f
+                                        if (curScale <= 1.02f) {
+                                            curPanX = 0f
+                                            curPanY = 0f
+                                        } else {
+                                            curPanX = (curPanX + panChange.x).coerceIn(-maxX, maxX)
+                                            curPanY = (curPanY + panChange.y).coerceIn(-maxY, maxY)
+                                        }
+                                        val ts = curScale; val tx = curPanX; val ty = curPanY
+                                        pageScope.launch {
+                                            scaleAnim.snapTo(ts)
+                                            panXAnim.snapTo(tx)
+                                            panYAnim.snapTo(ty)
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                        }
+                ) {
+                    FaceHighlightedPhotoOverlay(
+                        info = info,
+                        currentPersonName = currentPersonName,
+                        compactLabels = false,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = scaleAnim.value
+                                scaleY = scaleAnim.value
+                                translationX = panXAnim.value
+                                translationY = panYAnim.value
+                            }
+                    )
+                }
             }
 
             // Top bar
@@ -2620,10 +2956,10 @@ private fun PossibleMatchesReviewSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val context = LocalContext.current
-    val imageLoader = LocalGalleryImageLoader.current
+    val haptic = LocalHapticFeedback.current
     val active = matches.firstOrNull() ?: return
     val displayName = person.displayTitle
+    var showZoomInspector by remember(active.faceId) { mutableStateOf(false) }
     var firstFaceId by remember { mutableStateOf<String?>(null) }
     val activeShownAtMs = remember(active.faceId) {
         if (firstFaceId == null) {
@@ -2636,7 +2972,7 @@ private fun PossibleMatchesReviewSheet(
     var tappedFaceId by remember(active.faceId) { mutableStateOf<String?>(null) }
     fun guardMatchTap(action: () -> Unit) {
         if (tappedFaceId == active.faceId) return
-        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < 420L) return
+        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < 360L) return
         tappedFaceId = active.faceId
         action()
     }
@@ -2644,6 +2980,7 @@ private fun PossibleMatchesReviewSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { LuminaSheetHandle() },
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
     ) {
@@ -2678,10 +3015,17 @@ private fun PossibleMatchesReviewSheet(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val matchPct = (active.similarity * 100f).roundToInt().coerceIn(1, 99)
+                        val datePart = active.item.fullDateLabel.takeIf { it.isNotBlank() }
                         Text(
-                            text = "${matches.size} remaining · ${(active.similarity * 100f).roundToInt().coerceIn(1, 99)}% match",
+                            text = buildString {
+                                append("${matches.size} remaining · $matchPct% match")
+                                if (datePart != null) append(" · $datePart")
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -2690,61 +3034,40 @@ private fun PossibleMatchesReviewSheet(
                 }
             }
 
-            // Full photo context preview with highlighted target face box + crisp avatar badge
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(280.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center
-            ) {
-                val model: Any? = when {
-                    active.item.isLocal && !active.item.localContentUri.isNullOrBlank() ->
-                        Uri.parse(active.item.localContentUri)
-                    !active.item.isLocal ->
-                        DriveThumbnailRequest(
-                            fileId = active.item.id,
-                            thumbnailLink = active.item.thumbnailLink,
-                            isUnmeteredWifi = isUnmeteredWifi,
-                            isVideo = active.item.isVideo,
-                            sizeBytes = active.item.sizeBytes,
-                            requestedMaxPx = if (isUnmeteredWifi) 960 else 640
-                        )
-                    else -> null
-                }
-                val request = remember(model) {
-                    ImageRequest.Builder(context)
-                        .data(model)
-                        .crossfade(true)
-                        .build()
-                }
-                AsyncImage(
-                    model = request,
-                    imageLoader = imageLoader,
-                    contentDescription = active.item.name,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
+            AnimatedContent(
+                targetState = active,
+                contentKey = { it.faceId },
+                transitionSpec = {
+                    (fadeIn(tween(200, easing = FastOutSlowInEasing)) +
+                        slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { (it * 0.12f).toInt() }) togetherWith
+                        (fadeOut(tween(150)) + slideOutHorizontally(tween(170)) { -(it * 0.12f).toInt() })
+                },
+                label = "PossibleMatchCard"
+            ) { displayed ->
+                ReviewPhotoFacePreviewBox(
+                    item = displayed.item,
+                    targetFaceId = displayed.faceId,
+                    targetLabel = if (person.isPet) "This pet?" else "This face?",
+                    bboxLeft = displayed.bboxLeft,
+                    bboxTop = displayed.bboxTop,
+                    bboxRight = displayed.bboxRight,
+                    bboxBottom = displayed.bboxBottom,
+                    cropPath = displayed.cropPath,
+                    isPet = person.isPet,
+                    isUnmeteredWifi = isUnmeteredWifi,
+                    accentColor = Color(0xFF3B8BFF),
+                    onOpenZoom = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showZoomInspector = true
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(280.dp)
                 )
-                if (!active.cropPath.isNullOrBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(12.dp)
-                    ) {
-                        PersonAvatar(
-                            cropPath = active.cropPath,
-                            contentDescription = null,
-                            size = 64.dp,
-                            isPet = person.isPet,
-                            borderColor = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
             }
 
             Text(
-                text = "Confirming adds new appearances & finds more photos. Rejecting teaches the AI to repel look-alikes.",
+                text = "Tap the photo to zoom in on the highlighted ${if (person.isPet) "pet" else "face"}. Confirming teaches AI new looks; rejecting repels look-alikes.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -2757,17 +3080,15 @@ private fun PossibleMatchesReviewSheet(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { guardMatchTap { onReject(active) } }
+                        .height(48.dp)
+                        .oneUiClickable(pressedScale = 0.95f) { guardMatchTap { onReject(active) } }
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 14.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2786,26 +3107,72 @@ private fun PossibleMatchesReviewSheet(
                         )
                     }
                 }
-                Button(
-                    onClick = { guardMatchTap { onConfirm(active) } },
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f)
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .oneUiClickable(pressedScale = 0.95f) { guardMatchTap { onConfirm(active) } }
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Yes, it's $displayName",
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Yes, it's $displayName",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
+    }
+
+    if (showZoomInspector) {
+        val matchPct = (active.similarity * 100f).roundToInt().coerceIn(1, 99)
+        ReviewFaceZoomInspectorDialog(
+            item = active.item,
+            targetFaceId = active.faceId,
+            title = "Is this $displayName?",
+            subtitle = buildString {
+                append("$matchPct% match")
+                active.item.fullDateLabel.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+            },
+            targetLabel = if (person.isPet) "This pet?" else "This face?",
+            bboxLeft = active.bboxLeft,
+            bboxTop = active.bboxTop,
+            bboxRight = active.bboxRight,
+            bboxBottom = active.bboxBottom,
+            cropPath = active.cropPath,
+            isPet = person.isPet,
+            isUnmeteredWifi = isUnmeteredWifi,
+            accentColor = Color(0xFF3B8BFF),
+            negativeLabel = if (person.isPet) "Not this pet" else "Not $displayName",
+            positiveLabel = "Yes",
+            onNegative = {
+                showZoomInspector = false
+                guardMatchTap { onReject(active) }
+            },
+            onPositive = {
+                showZoomInspector = false
+                guardMatchTap { onConfirm(active) }
+            },
+            onDismiss = { showZoomInspector = false }
+        )
     }
 }
 
@@ -3012,16 +3379,21 @@ private fun UncertainFacesBannerCard(
 private fun UncertainFacesReviewSheet(
     person: PersonSummary,
     matches: List<UncertainFaceMatchUi>,
+    sameKindOtherPersons: List<PersonSummary>,
     isUnmeteredWifi: Boolean,
+    loadRankedReassignTargets: suspend (faceId: String, itemId: String) -> List<ReassignCandidateUi>,
     onKeep: (UncertainFaceMatchUi) -> Unit,
     onRemove: (UncertainFaceMatchUi) -> Unit,
+    onReassign: (UncertainFaceMatchUi, targetPersonId: String?, newPersonName: String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val context = LocalContext.current
-    val imageLoader = LocalGalleryImageLoader.current
+    val haptic = LocalHapticFeedback.current
     val active = matches.firstOrNull() ?: return
     val displayName = person.displayTitle
+    var showZoomInspector by remember(active.faceId) { mutableStateOf(false) }
+    var showMovePicker by remember(active.faceId) { mutableStateOf(false) }
+    var rankedReassignTargets by remember(active.faceId) { mutableStateOf<List<ReassignCandidateUi>>(emptyList()) }
     var firstFaceId by remember { mutableStateOf<String?>(null) }
     val activeShownAtMs = remember(active.faceId) {
         if (firstFaceId == null) {
@@ -3034,14 +3406,21 @@ private fun UncertainFacesReviewSheet(
     var tappedFaceId by remember(active.faceId) { mutableStateOf<String?>(null) }
     fun guardMatchTap(action: () -> Unit) {
         if (tappedFaceId == active.faceId) return
-        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < 420L) return
+        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < 360L) return
         tappedFaceId = active.faceId
         action()
+    }
+
+    LaunchedEffect(active.faceId, showMovePicker) {
+        if (showMovePicker && rankedReassignTargets.isEmpty() && sameKindOtherPersons.isNotEmpty()) {
+            rankedReassignTargets = loadRankedReassignTargets(active.faceId, active.item.id)
+        }
     }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { LuminaSheetHandle() },
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
     ) {
@@ -3051,7 +3430,7 @@ private fun UncertainFacesReviewSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -3076,10 +3455,17 @@ private fun UncertainFacesReviewSheet(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val matchPct = (active.similarity * 100f).roundToInt().coerceIn(1, 99)
+                        val datePart = active.item.fullDateLabel.takeIf { it.isNotBlank() }
                         Text(
-                            text = "${matches.size} to check · low confidence (${(active.similarity * 100f).roundToInt().coerceIn(1, 99)}%)",
+                            text = buildString {
+                                append("${matches.size} to check · $matchPct% confidence")
+                                if (datePart != null) append(" · $datePart")
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -3088,60 +3474,157 @@ private fun UncertainFacesReviewSheet(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(280.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center
-            ) {
-                val model: Any? = when {
-                    active.item.isLocal && !active.item.localContentUri.isNullOrBlank() ->
-                        Uri.parse(active.item.localContentUri)
-                    !active.item.isLocal ->
-                        DriveThumbnailRequest(
-                            fileId = active.item.id,
-                            thumbnailLink = active.item.thumbnailLink,
-                            isUnmeteredWifi = isUnmeteredWifi,
-                            isVideo = active.item.isVideo,
-                            sizeBytes = active.item.sizeBytes,
-                            requestedMaxPx = if (isUnmeteredWifi) 960 else 640
-                        )
-                    else -> null
-                }
-                val request = remember(model) {
-                    ImageRequest.Builder(context)
-                        .data(model)
-                        .crossfade(true)
-                        .build()
-                }
-                AsyncImage(
-                    model = request,
-                    imageLoader = imageLoader,
-                    contentDescription = active.item.name,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
+            AnimatedContent(
+                targetState = active,
+                contentKey = { it.faceId },
+                transitionSpec = {
+                    (fadeIn(tween(200, easing = FastOutSlowInEasing)) +
+                        slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { (it * 0.12f).toInt() }) togetherWith
+                        (fadeOut(tween(150)) + slideOutHorizontally(tween(170)) { -(it * 0.12f).toInt() })
+                },
+                label = "UncertainFaceCard"
+            ) { displayed ->
+                ReviewPhotoFacePreviewBox(
+                    item = displayed.item,
+                    targetFaceId = displayed.faceId,
+                    targetLabel = if (person.isPet) "Tagged as $displayName" else "Tagged as $displayName",
+                    bboxLeft = displayed.bboxLeft,
+                    bboxTop = displayed.bboxTop,
+                    bboxRight = displayed.bboxRight,
+                    bboxBottom = displayed.bboxBottom,
+                    cropPath = displayed.cropPath,
+                    isPet = person.isPet,
+                    isUnmeteredWifi = isUnmeteredWifi,
+                    accentColor = Color(0xFF3B8BFF),
+                    onOpenZoom = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showZoomInspector = true
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(280.dp)
                 )
-                if (!active.cropPath.isNullOrBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(12.dp)
+            }
+
+            // Quick "Move to someone else…" strip so misattributed faces can be reassigned in 1 tap!
+            if (sameKindOtherPersons.isNotEmpty()) {
+                val moveCandidates = remember(rankedReassignTargets, sameKindOtherPersons) {
+                    if (rankedReassignTargets.isNotEmpty()) {
+                        rankedReassignTargets
+                    } else {
+                        sameKindOtherPersons.map {
+                            ReassignCandidateUi(it, 0f, 0, isLikelyMatch = false, alreadyInPhoto = false)
+                        }
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(
+                        width = if (showMovePicker) 1.dp else 0.7.dp,
+                        color = if (showMovePicker) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        PersonAvatar(
-                            cropPath = active.cropPath,
-                            contentDescription = null,
-                            size = 64.dp,
-                            isPet = person.isPet,
-                            borderColor = MaterialTheme.colorScheme.secondary
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showMovePicker = !showMovePicker
+                                }
+                                .padding(vertical = 2.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (person.isPet) "Actually another pet? Move to…" else "Actually someone else? Move to…",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Text(
+                                text = if (showMovePicker) "Hide" else "Pick",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        AnimatedVisibility(
+                            visible = showMovePicker,
+                            enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(200, easing = OneUiMotion.FluidEasing)),
+                            exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(150))
+                        ) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp)
+                            ) {
+                                lazyRowItems(
+                                    items = moveCandidates.take(18),
+                                    key = { "mv_unc_${it.person.personId}" }
+                                ) { cand ->
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier
+                                            .width(62.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                showMovePicker = false
+                                                guardMatchTap {
+                                                    onReassign(active, cand.person.personId, "")
+                                                }
+                                            }
+                                            .padding(vertical = 3.dp, horizontal = 2.dp)
+                                    ) {
+                                        PersonAvatar(
+                                            cropPath = cand.person.coverCropPath,
+                                            contentDescription = cand.person.displayTitle,
+                                            size = 46.dp,
+                                            isPet = cand.person.isPet,
+                                            borderColor = if (cand.isLikelyMatch) MaterialTheme.colorScheme.primary else null
+                                        )
+                                        Spacer(Modifier.height(3.dp))
+                                        Text(
+                                            text = cand.person.displayTitle,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = if (cand.isLikelyMatch) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        if (cand.isLikelyMatch && cand.similarityPercent >= 25) {
+                                            Text(
+                                                text = "${cand.similarityPercent}%",
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
 
             Text(
-                text = "Removing trains the AI to repel similar look-alikes. Keeping locks this photo into $displayName permanently.",
+                text = "Tap the photo to zoom into the highlighted ${if (person.isPet) "pet" else "face"}. Removing repels look-alikes; keeping locks this photo in $displayName.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -3154,17 +3637,15 @@ private fun UncertainFacesReviewSheet(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { guardMatchTap { onRemove(active) } }
+                        .height(48.dp)
+                        .oneUiClickable(pressedScale = 0.95f) { guardMatchTap { onRemove(active) } }
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 14.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -3183,23 +3664,820 @@ private fun UncertainFacesReviewSheet(
                         )
                     }
                 }
-                Button(
-                    onClick = { guardMatchTap { onKeep(active) } },
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f)
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .oneUiClickable(pressedScale = 0.95f) { guardMatchTap { onKeep(active) } }
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Keep",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showZoomInspector) {
+        val matchPct = (active.similarity * 100f).roundToInt().coerceIn(1, 99)
+        ReviewFaceZoomInspectorDialog(
+            item = active.item,
+            targetFaceId = active.faceId,
+            title = "Still $displayName?",
+            subtitle = buildString {
+                append("$matchPct% confidence")
+                active.item.fullDateLabel.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+            },
+            targetLabel = "Tagged as $displayName",
+            bboxLeft = active.bboxLeft,
+            bboxTop = active.bboxTop,
+            bboxRight = active.bboxRight,
+            bboxBottom = active.bboxBottom,
+            cropPath = active.cropPath,
+            isPet = person.isPet,
+            isUnmeteredWifi = isUnmeteredWifi,
+            accentColor = Color(0xFF3B8BFF),
+            negativeLabel = if (person.isPet) "Not this pet" else "Not $displayName",
+            positiveLabel = "Keep",
+            onNegative = {
+                showZoomInspector = false
+                guardMatchTap { onRemove(active) }
+            },
+            onPositive = {
+                showZoomInspector = false
+                guardMatchTap { onKeep(active) }
+            },
+            onDismiss = { showZoomInspector = false }
+        )
+    }
+}
+
+/**
+ * Shared interactive photo preview box for all People & Pets review/audit sheets:
+ *  - Highlights the exact audited face/pet with crisp Option A camera focus brackets (and subtle
+ *    muted brackets on other faces in group photos so you instantly see WHICH face AI means!).
+ *  - Shows the circular face crop badge + `"Tap to zoom"` indicator.
+ *  - Tapping anywhere opens [ReviewFaceZoomInspectorDialog] for full-screen pinch & focus zoom.
+ */
+@Composable
+internal fun ReviewPhotoFacePreviewBox(
+    item: MediaItem,
+    targetFaceId: String,
+    targetLabel: String,
+    bboxLeft: Float,
+    bboxTop: Float,
+    bboxRight: Float,
+    bboxBottom: Float,
+    cropPath: String?,
+    isPet: Boolean,
+    isUnmeteredWifi: Boolean,
+    accentColor: Color,
+    onOpenZoom: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val container = LocalAppContainer.current
+    val imageLoader = LocalGalleryImageLoader.current
+    val density = LocalDensity.current
+
+    val photoFaces by remember(item.id) {
+        container.smartRecognitionManager.observeFacesForPhoto(item.id)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val imageModel = remember(item.id, item.localContentUri, item.thumbnailLink, item.isVideo, isUnmeteredWifi) {
+        val data: Any? = when {
+            item.isLocal && !item.localContentUri.isNullOrBlank() && !item.isVideo ->
+                Uri.parse(item.localContentUri)
+            item.isLocal && !item.localContentUri.isNullOrBlank() ->
+                LocalThumbnailRequest(item.localContentUri, isVideo = true)
+            else -> {
+                val offlinePath = if (!item.isVideo) container.offlineMediaManager.getOfflineFilePath(item.id) else null
+                val offlineFile = offlinePath?.let(::File)?.takeIf { it.exists() }
+                offlineFile ?: DriveThumbnailRequest(
+                    fileId = item.id,
+                    thumbnailLink = item.thumbnailLink,
+                    isUnmeteredWifi = isUnmeteredWifi,
+                    isVideo = item.isVideo,
+                    sizeBytes = item.sizeBytes,
+                    requestedMaxPx = if (isUnmeteredWifi) 1080 else 720
+                )
+            }
+        }
+        ImageRequest.Builder(context)
+            .data(data)
+            .crossfade(true)
+            .build()
+    }
+
+    var intrinsicSize by remember(item.id) {
+        val fw = (item.effectiveWidth ?: 0).toFloat()
+        val fh = (item.effectiveHeight ?: 0).toFloat()
+        mutableStateOf(if (fw > 0f && fh > 0f) Size(fw, fh) else Size.Unspecified)
+    }
+
+    val resolvedTargetBox = remember(targetFaceId, bboxLeft, bboxTop, bboxRight, bboxBottom, photoFaces) {
+        val explicit = PersonMemoryEngine.FaceBox(bboxLeft, bboxTop, bboxRight, bboxBottom)
+        if (explicit.isValidBox && !explicit.isLegacyWholePhotoPlaceholder) {
+            explicit
+        } else {
+            photoFaces.firstOrNull { it.faceId == targetFaceId }?.let { f ->
+                PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                    .takeIf { it.isValidBox && !it.isLegacyWholePhotoPlaceholder }
+            }
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color.Black)
+            .clickable(onClick = onOpenZoom),
+        contentAlignment = Alignment.Center
+    ) {
+        val containerW = constraints.maxWidth.toFloat()
+        val containerH = constraints.maxHeight.toFloat()
+
+        AsyncImage(
+            model = imageModel,
+            imageLoader = imageLoader,
+            contentDescription = item.name,
+            contentScale = ContentScale.Fit,
+            onSuccess = { success ->
+                val s = success.painter.intrinsicSize
+                if (s.width.isFinite() && s.height.isFinite() && s.width > 0f && s.height > 0f) {
+                    intrinsicSize = s
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        if (intrinsicSize != Size.Unspecified && intrinsicSize.width > 0f && intrinsicSize.height > 0f) {
+            val fittedImageRect = remember(containerW, containerH, intrinsicSize) {
+                val scale = min(containerW / intrinsicSize.width, containerH / intrinsicSize.height)
+                val drawnW = intrinsicSize.width * scale
+                val drawnH = intrinsicSize.height * scale
+                val ox = (containerW - drawnW) * 0.5f
+                val oy = (containerH - drawnH) * 0.5f
+                androidx.compose.ui.geometry.Rect(ox, oy, ox + drawnW, oy + drawnH)
+            }
+
+            val otherFaceRects = remember(photoFaces, targetFaceId, containerW, containerH, intrinsicSize) {
+                photoFaces
+                    .filter { it.faceId != targetFaceId && !it.isExcludedByUser }
+                    .mapNotNull { f ->
+                        val b = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                        if (!b.isValidBox || b.isLegacyWholePhotoPlaceholder) return@mapNotNull null
+                        computeFittedFaceRect(
+                            containerW, containerH, intrinsicSize.width, intrinsicSize.height,
+                            b.left, b.top, b.right, b.bottom
+                        )?.let { f to it }
+                    }
+            }
+
+            val targetRect = remember(resolvedTargetBox, containerW, containerH, intrinsicSize) {
+                resolvedTargetBox?.let { b ->
+                    computeFittedFaceRect(
+                        containerW, containerH, intrinsicSize.width, intrinsicSize.height,
+                        b.left, b.top, b.right, b.bottom
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Keep",
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                }
+            }
+
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                for ((f, r) in otherFaceRects) {
+                    drawCameraFocusBrackets(
+                        rect = androidx.compose.ui.geometry.Rect(r.left, r.top, r.left + r.width, r.top + r.height),
+                        isAccent = false,
+                        isPet = f.faceId.contains("_pet"),
+                        bounds = fittedImageRect
                     )
+                }
+                if (targetRect != null) {
+                    drawCameraFocusBrackets(
+                        rect = androidx.compose.ui.geometry.Rect(
+                            targetRect.left,
+                            targetRect.top,
+                            targetRect.left + targetRect.width,
+                            targetRect.top + targetRect.height
+                        ),
+                        isAccent = true,
+                        isPet = isPet,
+                        bounds = fittedImageRect
+                    )
+                }
+            }
+
+            // Show floating pill directly next to the audited face whenever multiple faces exist in the frame
+            if (targetRect != null && otherFaceRects.isNotEmpty()) {
+                val pillMarginPx = with(density) { 5.dp.toPx() }
+                val estW = with(density) { (targetLabel.length.coerceIn(6, 18) * 6.2f + 16f).dp.toPx() }
+                val estH = with(density) { 21.dp.toPx() }
+                val px = (targetRect.left + targetRect.width * 0.5f - estW * 0.5f)
+                    .coerceIn(pillMarginPx, (containerW - estW - pillMarginPx).coerceAtLeast(pillMarginPx))
+                val belowY = targetRect.top + targetRect.height + pillMarginPx
+                val py = if (belowY + estH <= containerH - with(density) { 40.dp.toPx() }) {
+                    belowY
+                } else {
+                    (targetRect.top - estH - pillMarginPx).coerceAtLeast(pillMarginPx)
+                }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = accentColor,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.offset { IntOffset(px.roundToInt(), py.roundToInt()) }
+                    ) {
+                        Text(
+                            text = targetLabel,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Bottom-left "Tap to zoom" cue (plus group face count when 2+ faces exist)
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = Color(0xB8000000),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(10.dp)
+                .border(0.6.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ZoomIn,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp)
+                )
+                val totalFaces = photoFaces.count { !it.isExcludedByUser }
+                Text(
+                    text = if (totalFaces >= 2) "Tap to zoom · $totalFaces faces" else "Tap to zoom",
+                    color = Color.White,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
+        if (!cropPath.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+            ) {
+                PersonAvatar(
+                    cropPath = cropPath,
+                    contentDescription = null,
+                    size = 60.dp,
+                    isPet = isPet,
+                    borderColor = accentColor
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Full-screen pinch-zoomable & double-tap-focusable lightbox opened when tapping a photo inside
+ * "Check uncertain photos", "Review possible matches", or "Teach AI".
+ *  - Highlights the exact audited face/pet with Option A camera focus brackets + shows muted name
+ *    pills on any other recognized people in the same group photo.
+ *  - Offers a 1-tap **"Focus face" / "Fit photo"** pill in the top bar that smoothly springs the
+ *    camera right onto the audited face at `1.85×..3.8×` magnification!
+ *  - Includes direct bottom-bar decision buttons so you can decide right while zoomed in.
+ */
+@Composable
+internal fun ReviewFaceZoomInspectorDialog(
+    item: MediaItem,
+    targetFaceId: String,
+    title: String,
+    subtitle: String,
+    targetLabel: String,
+    bboxLeft: Float,
+    bboxTop: Float,
+    bboxRight: Float,
+    bboxBottom: Float,
+    cropPath: String?,
+    isPet: Boolean,
+    isUnmeteredWifi: Boolean,
+    accentColor: Color,
+    negativeLabel: String,
+    positiveLabel: String,
+    onNegative: () -> Unit,
+    onPositive: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val container = LocalAppContainer.current
+    val imageLoader = LocalGalleryImageLoader.current
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+
+    val dialogReveal = remember { Animatable(0f) }
+    var isDismissing by remember { mutableStateOf(false) }
+    val scaleAnim = remember(item.id, targetFaceId) { Animatable(1f) }
+    val panXAnim = remember(item.id, targetFaceId) { Animatable(0f) }
+    val panYAnim = remember(item.id, targetFaceId) { Animatable(0f) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    val zoomSpring = remember { spring<Float>(dampingRatio = 0.84f, stiffness = 440f) }
+
+    val allPersons by container.smartRecognitionManager.allPersonsFlow
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val personNameMap = remember(allPersons) {
+        allPersons.associate { it.personId to it.name }
+    }
+    val photoFaces by remember(item.id) {
+        container.smartRecognitionManager.observeFacesForPhoto(item.id)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val resolvedTargetBox = remember(targetFaceId, bboxLeft, bboxTop, bboxRight, bboxBottom, photoFaces) {
+        val explicit = PersonMemoryEngine.FaceBox(bboxLeft, bboxTop, bboxRight, bboxBottom)
+        if (explicit.isValidBox && !explicit.isLegacyWholePhotoPlaceholder) {
+            explicit
+        } else {
+            photoFaces.firstOrNull { it.faceId == targetFaceId }?.let { f ->
+                PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                    .takeIf { it.isValidBox && !it.isLegacyWholePhotoPlaceholder }
+            }
+        }
+    }
+
+    var intrinsicSize by remember(item.id) {
+        val fw = (item.effectiveWidth ?: 0).toFloat()
+        val fh = (item.effectiveHeight ?: 0).toFloat()
+        mutableStateOf(if (fw > 0f && fh > 0f) Size(fw, fh) else Size.Unspecified)
+    }
+
+    val highResModel = remember(item.id, item.localContentUri, item.thumbnailLink, item.isVideo, isUnmeteredWifi) {
+        val data: Any? = when {
+            item.isLocal && !item.localContentUri.isNullOrBlank() && !item.isVideo ->
+                Uri.parse(item.localContentUri)
+            item.isLocal && !item.localContentUri.isNullOrBlank() ->
+                LocalThumbnailRequest(item.localContentUri, isVideo = true)
+            else -> {
+                val offlinePath = if (!item.isVideo) container.offlineMediaManager.getOfflineFilePath(item.id) else null
+                val offlineFile = offlinePath?.let(::File)?.takeIf { it.exists() }
+                offlineFile ?: DriveThumbnailRequest(
+                    fileId = item.id,
+                    thumbnailLink = item.thumbnailLink,
+                    isUnmeteredWifi = isUnmeteredWifi,
+                    isVideo = item.isVideo,
+                    sizeBytes = item.sizeBytes,
+                    requestedMaxPx = 1600
+                )
+            }
+        }
+        ImageRequest.Builder(context)
+            .data(data)
+            .size(1600)
+            .crossfade(true)
+            .build()
+    }
+
+    LaunchedEffect(Unit) {
+        dialogReveal.animateTo(1f, tween(210, easing = OneUiMotion.FluidEasing))
+    }
+
+    fun dismissSmooth() {
+        if (isDismissing) return
+        isDismissing = true
+        scope.launch {
+            dialogReveal.animateTo(0f, tween(160, easing = OneUiMotion.FluidEasing))
+            onDismiss()
+        }
+    }
+
+    fun focusTargetFaceOrReset() {
+        if (scaleAnim.value > 1.08f) {
+            scope.launch { scaleAnim.animateTo(1f, zoomSpring) }
+            scope.launch { panXAnim.animateTo(0f, zoomSpring) }
+            scope.launch { panYAnim.animateTo(0f, zoomSpring) }
+        } else {
+            val box = resolvedTargetBox
+            val fitted = if (box != null && intrinsicSize != Size.Unspecified &&
+                intrinsicSize.width > 0f && intrinsicSize.height > 0f &&
+                boxSize.width > 0 && boxSize.height > 0
+            ) {
+                computeFittedFaceRect(
+                    boxSize.width.toFloat(), boxSize.height.toFloat(),
+                    intrinsicSize.width, intrinsicSize.height,
+                    box.left, box.top, box.right, box.bottom
+                )
+            } else null
+            val tf = if (fitted != null) {
+                computeFocusFaceTransform(boxSize.width.toFloat(), boxSize.height.toFloat(), fitted)
+            } else {
+                FaceZoomTransform(2.6f, 0f, 0f)
+            }
+            scope.launch { scaleAnim.animateTo(tf.scale, zoomSpring) }
+            scope.launch { panXAnim.animateTo(tf.panX, zoomSpring) }
+            scope.launch { panYAnim.animateTo(tf.panY, zoomSpring) }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = ::dismissSmooth,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = false
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val v = dialogReveal.value.coerceIn(0f, 1f)
+                    alpha = v
+                    val s = 0.94f + 0.06f * v
+                    scaleX = s
+                    scaleY = s
+                }
+                .background(Color.Black)
+        ) {
+            // Pinch-to-zoom, pan & double-tap focusable photo viewport
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { boxSize = it }
+                    .pointerInput(item.id, targetFaceId) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                focusTargetFaceOrReset()
+                            }
+                        )
+                    }
+                    .pointerInput(item.id, targetFaceId) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var curScale = scaleAnim.value
+                            var curPanX = panXAnim.value
+                            var curPanY = panYAnim.value
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount == 0) break
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                val isPinching = pressedCount >= 2 && (zoomChange != 1f || centroidSize > 0f)
+                                if (isPinching || curScale > 1.02f) {
+                                    curScale = (curScale * zoomChange).coerceIn(1f, 5f)
+                                    val maxX = (boxSize.width * (curScale - 1f)) * 0.5f
+                                    val maxY = (boxSize.height * (curScale - 1f)) * 0.5f
+                                    if (curScale <= 1.02f) {
+                                        curPanX = 0f
+                                        curPanY = 0f
+                                    } else {
+                                        curPanX = (curPanX + panChange.x).coerceIn(-maxX, maxX)
+                                        curPanY = (curPanY + panChange.y).coerceIn(-maxY, maxY)
+                                    }
+                                    val ts = curScale; val tx = curPanX; val ty = curPanY
+                                    scope.launch {
+                                        scaleAnim.snapTo(ts)
+                                        panXAnim.snapTo(tx)
+                                        panYAnim.snapTo(ty)
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                val containerW = constraints.maxWidth.toFloat()
+                val containerH = constraints.maxHeight.toFloat()
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scaleAnim.value
+                            scaleY = scaleAnim.value
+                            translationX = panXAnim.value
+                            translationY = panYAnim.value
+                        }
+                ) {
+                    AsyncImage(
+                        model = highResModel,
+                        imageLoader = imageLoader,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Fit,
+                        onSuccess = { success ->
+                            val s = success.painter.intrinsicSize
+                            if (s.width.isFinite() && s.height.isFinite() && s.width > 0f && s.height > 0f) {
+                                intrinsicSize = s
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    if (intrinsicSize != Size.Unspecified && intrinsicSize.width > 0f && intrinsicSize.height > 0f) {
+                        val fittedImageRect = remember(containerW, containerH, intrinsicSize) {
+                            val scale = min(containerW / intrinsicSize.width, containerH / intrinsicSize.height)
+                            val drawnW = intrinsicSize.width * scale
+                            val drawnH = intrinsicSize.height * scale
+                            val ox = (containerW - drawnW) * 0.5f
+                            val oy = (containerH - drawnH) * 0.5f
+                            androidx.compose.ui.geometry.Rect(ox, oy, ox + drawnW, oy + drawnH)
+                        }
+                        val otherFaceRects = remember(photoFaces, targetFaceId, containerW, containerH, intrinsicSize) {
+                            photoFaces
+                                .filter { it.faceId != targetFaceId && !it.isExcludedByUser }
+                                .mapNotNull { f ->
+                                    val b = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                                    if (!b.isValidBox || b.isLegacyWholePhotoPlaceholder) return@mapNotNull null
+                                    computeFittedFaceRect(
+                                        containerW, containerH, intrinsicSize.width, intrinsicSize.height,
+                                        b.left, b.top, b.right, b.bottom
+                                    )?.let { f to it }
+                                }
+                        }
+                        val targetRect = remember(resolvedTargetBox, containerW, containerH, intrinsicSize) {
+                            resolvedTargetBox?.let { b ->
+                                computeFittedFaceRect(
+                                    containerW, containerH, intrinsicSize.width, intrinsicSize.height,
+                                    b.left, b.top, b.right, b.bottom
+                                )
+                            }
+                        }
+
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            for ((f, r) in otherFaceRects) {
+                                drawCameraFocusBrackets(
+                                    rect = androidx.compose.ui.geometry.Rect(r.left, r.top, r.left + r.width, r.top + r.height),
+                                    isAccent = false,
+                                    isPet = f.faceId.contains("_pet"),
+                                    bounds = fittedImageRect
+                                )
+                            }
+                            if (targetRect != null) {
+                                drawCameraFocusBrackets(
+                                    rect = androidx.compose.ui.geometry.Rect(
+                                        targetRect.left,
+                                        targetRect.top,
+                                        targetRect.left + targetRect.width,
+                                        targetRect.top + targetRect.height
+                                    ),
+                                    isAccent = true,
+                                    isPet = isPet,
+                                    bounds = fittedImageRect
+                                )
+                            }
+                        }
+
+                        val pillGapPx = with(density) { 6.dp.toPx() }
+                        val pillH = with(density) { 24.dp.toPx() }
+                        val topSafe = with(density) { 92.dp.toPx() }
+                        val bottomSafe = with(density) { 126.dp.toPx() }
+
+                        for ((f, r) in otherFaceRects) {
+                            val name = f.personId?.let { personNameMap[it] }?.takeIf { it.isNotBlank() } ?: continue
+                            val estW = with(density) { (name.length.coerceIn(4, 15) * 7f + 20f).dp.toPx() }
+                            val px = (r.left + r.width * 0.5f - estW * 0.5f)
+                                .coerceIn(pillGapPx, (containerW - estW - pillGapPx).coerceAtLeast(pillGapPx))
+                            val belowY = r.top + r.height + pillGapPx
+                            val py = if (belowY + pillH <= containerH - bottomSafe) {
+                                belowY
+                            } else {
+                                (r.top - pillH - pillGapPx).coerceAtLeast(topSafe)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xCC242830),
+                                modifier = Modifier
+                                    .offset { IntOffset(px.roundToInt(), py.roundToInt()) }
+                                    .border(0.7.dp, Color(0xFFA8B0BC).copy(alpha = 0.45f), RoundedCornerShape(50))
+                            ) {
+                                Text(
+                                    text = name,
+                                    color = Color(0xFFD5DAE2),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        if (targetRect != null) {
+                            val estW = with(density) { (targetLabel.length.coerceIn(6, 20) * 7.2f + 22f).dp.toPx() }
+                            val px = (targetRect.left + targetRect.width * 0.5f - estW * 0.5f)
+                                .coerceIn(pillGapPx, (containerW - estW - pillGapPx).coerceAtLeast(pillGapPx))
+                            val belowY = targetRect.top + targetRect.height + pillGapPx
+                            val py = if (belowY + pillH <= containerH - bottomSafe) {
+                                belowY
+                            } else {
+                                (targetRect.top - pillH - pillGapPx).coerceAtLeast(topSafe)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = accentColor,
+                                shadowElevation = 5.dp,
+                                modifier = Modifier
+                                    .offset { IntOffset(px.roundToInt(), py.roundToInt()) }
+                                    .border(1.dp, Color.White.copy(alpha = 0.55f), RoundedCornerShape(50))
+                            ) {
+                                Text(
+                                    text = targetLabel,
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Top bar with Back, info, and 1-tap "Focus face / Fit photo" toggle
+            val isZoomedIn = scaleAnim.value > 1.08f
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .background(
+                        Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent))
+                    )
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    IconButton(onClick = ::dismissSmooth) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = Color.White
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isZoomedIn) accentColor else Color.White.copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .border(0.7.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(999.dp))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                focusTargetFaceOrReset()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isZoomedIn) Icons.Rounded.FullscreenExit else Icons.Rounded.CenterFocusStrong,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (isZoomedIn) "Fit" else if (isPet) "Focus pet" else "Focus face",
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Bottom action bar: face crop + direct 1-tap decision buttons
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f)))
+                    )
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (!cropPath.isNullOrBlank()) {
+                        PersonAvatar(
+                            cropPath = cropPath,
+                            contentDescription = null,
+                            size = 44.dp,
+                            isPet = isPet,
+                            borderColor = accentColor
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color.White.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(0.7.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+                            .clickable(onClick = onNegative)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp, horizontal = 10.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = null,
+                                tint = Color(0xFFFF8A80),
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = negativeLabel,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = onPositive,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = positiveLabel,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

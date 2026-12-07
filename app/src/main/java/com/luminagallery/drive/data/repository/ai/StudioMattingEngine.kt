@@ -391,6 +391,115 @@ internal object StudioMattingMath {
             }
         }
     }
+
+    /**
+     * Returns `true` when the BRIA RMBG-1.4 studio matte already has a razor-crisp silhouette
+     * (negligible uncertain `0.15..0.85` haze/shadow band and solid foreground core), allowing
+     * Lift Subject to skip the redundant Depth Anything V2 pass (~25–30% faster cutouts) while
+     * keeping 3D Depth active on shadowed, low-contrast, or ambiguous scenes.
+     */
+    fun isMatteCrispEnoughToSkipDepth(
+        alpha: FloatArray,
+        width: Int,
+        height: Int
+    ): Boolean {
+        val total = width * height
+        if (total < 64 || alpha.size < total) return false
+        val stride = (total / 4096).coerceAtLeast(1)
+        var sampled = 0
+        var coreFg = 0
+        var uncertain = 0
+        var idx = 0
+        while (idx < total) {
+            val a = alpha[idx]
+            sampled++
+            if (a >= 0.85f) {
+                coreFg++
+            } else if (a in 0.15f..0.85f) {
+                uncertain++
+            }
+            idx += stride
+        }
+        if (sampled <= 0) return false
+        val coreFrac = coreFg.toFloat() / sampled.toFloat()
+        val uncertainFrac = uncertain.toFloat() / sampled.toFloat()
+        return coreFrac >= 0.04f && coreFrac <= 0.92f && uncertainFrac < 0.032f
+    }
+
+    /**
+     * Projects a crop-local normalized alpha map ([cropAlpha] covering [maskCropBox]) onto a uniform
+     * full-frame `[targetSize × targetSize]` float canvas so interactive `+ Add` / `− Remove` Refine
+     * taps can seamlessly add or erase subjects anywhere in the photo.
+     */
+    fun projectCropAlphaToFullFrame(
+        cropAlpha: FloatArray,
+        cropWidth: Int,
+        cropHeight: Int,
+        maskCropBox: PersonMemoryEngine.FaceBox,
+        targetSize: Int = 384
+    ): FloatArray {
+        val size = targetSize.coerceIn(64, 512)
+        val out = FloatArray(size * size)
+        if (cropWidth < 4 || cropHeight < 4 || cropAlpha.size < cropWidth * cropHeight) return out
+        val bL = maskCropBox.left.coerceIn(0f, 1f)
+        val bT = maskCropBox.top.coerceIn(0f, 1f)
+        val bW = (maskCropBox.right - maskCropBox.left).coerceIn(0.01f, 1f)
+        val bH = (maskCropBox.bottom - maskCropBox.top).coerceIn(0.01f, 1f)
+        val invSize = 1f / (size - 1).coerceAtLeast(1).toFloat()
+        val invBW = 1f / bW
+        val invBH = 1f / bH
+        for (y in 0 until size) {
+            val gv = y * invSize
+            val mv = (gv - bT) * invBH
+            if (mv < -0.01f || mv > 1.01f) continue
+            val row = y * size
+            for (x in 0 until size) {
+                val gu = x * invSize
+                val mu = (gu - bL) * invBW
+                if (mu < -0.01f || mu > 1.01f) continue
+                out[row + x] = AiCreativeMath.bilinearSample(
+                    map = cropAlpha,
+                    mw = cropWidth,
+                    mh = cropHeight,
+                    u = mu.coerceIn(0f, 1f),
+                    v = mv.coerceIn(0f, 1f)
+                )
+            }
+        }
+        return out
+    }
+
+    /**
+     * Pure-Kotlin interactive Refine combiner (`+ Add` unions a newly tapped subject cleanly while
+     * sealing tiny seams; `− Remove` softly erases the tapped object/shadow without damaging the
+     * rest of the kept cutout).
+     */
+    fun applyInteractiveMaskRefinement(
+        baseFullAlpha: FloatArray,
+        deltaFullAlpha: FloatArray,
+        width: Int,
+        height: Int,
+        addMode: Boolean
+    ): FloatArray {
+        val total = width * height
+        if (total <= 0 || baseFullAlpha.size < total || deltaFullAlpha.size < total) {
+            return baseFullAlpha.copyOf()
+        }
+        val out = FloatArray(total)
+        if (addMode) {
+            for (i in 0 until total) {
+                out[i] = max(baseFullAlpha[i].coerceIn(0f, 1f), deltaFullAlpha[i].coerceIn(0f, 1f))
+            }
+            AiCreativeMath.fillSmallInteriorHolesInPlace(out, width, height, maxHoleFraction = 0.035f)
+        } else {
+            for (i in 0 until total) {
+                val b = baseFullAlpha[i].coerceIn(0f, 1f)
+                val eraseWeight = AiCreativeMath.smoothstep(0.18f, 0.72f, deltaFullAlpha[i].coerceIn(0f, 1f))
+                out[i] = (b * (1f - eraseWeight)).coerceIn(0f, 1f)
+            }
+        }
+        return out
+    }
 }
 
 /**

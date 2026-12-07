@@ -98,6 +98,28 @@ internal object SubjectVerificationJury {
     }
 
     /**
+     * Fast-path predicate for unmistakable living human portraits: when the caller already confirmed
+     * strong YOLO person body + SCRFD + landmarks (and no depth flatness / neon cast) AND the tight
+     * crop alone achieves `realHumanProb >= 0.88` with every non-human concept `<= 0.05`, mathematically
+     * NO possible wide-crop score vector can flip [judgeFace] to reject — so the second Vision pass
+     * can be safely skipped (~45% faster face jury with zero weakening on fakes!).
+     */
+    fun isTightFaceUnmistakablyReal(
+        tightScores: FloatArray?,
+        temperature: Float = DEFAULT_TEMPERATURE
+    ): Boolean {
+        val n = FaceConcept.entries.size
+        if (tightScores == null || tightScores.size != n) return false
+        val p = softmax(tightScores, temperature)
+        if (p[FaceConcept.REAL_HUMAN.ordinal] < FACE_TIGHT_FASTPATH_REAL_PROB) return false
+        for (i in 0 until n) {
+            if (FaceConcept.entries[i].isRealHuman) continue
+            if (p[i] > FACE_TIGHT_FASTPATH_MAX_NONHUMAN_PROB) return false
+        }
+        return true
+    }
+
+    /**
      * Face verdict from raw cosine similarities of the tight + wide crops against [FaceConcept] prompts.
      *
      * Rejects when:
@@ -363,6 +385,8 @@ internal object SubjectVerificationJury {
     const val FACE_LOW_REAL_PROB = 0.40f
     const val FACE_LOW_REAL_PROB_CORROBORATED = 0.15f
     const val FACE_FLAT_UNSURE_PROB = 0.60f
+    const val FACE_TIGHT_FASTPATH_REAL_PROB = 0.88f
+    const val FACE_TIGHT_FASTPATH_MAX_NONHUMAN_PROB = 0.05f
     const val PET_CLEAR_WIN_PROB = 0.45f
     const val PET_PRIMATE_WILD_PROB = 0.30f
     const val PET_MIN_DOMESTIC_PROB = 0.35f

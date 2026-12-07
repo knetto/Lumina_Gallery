@@ -11,9 +11,14 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
+import com.luminagallery.drive.ui.components.BackNavigationGuard
+import com.luminagallery.drive.ui.components.EdgeBackTouchGuardState
+import com.luminagallery.drive.ui.components.HyperOsDepthStackMath
+import com.luminagallery.drive.ui.components.LuminaControlMath
 import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PopTransitionMode
 import com.luminagallery.drive.ui.components.PredictiveSeekHandoff
+import com.luminagallery.drive.ui.components.isInSystemEdgeBackZone
 import com.luminagallery.drive.ui.components.morphClipRect
 import com.luminagallery.drive.ui.components.morphScale
 import com.luminagallery.drive.ui.components.returnMorphScrollDelta
@@ -21,6 +26,7 @@ import com.luminagallery.drive.ui.screens.stories.StoryMorphMath
 import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
 import com.luminagallery.drive.ui.screens.viewer.LiveTextGeometry
 import com.luminagallery.drive.ui.screens.viewer.OverlayFaceItem
+import com.luminagallery.drive.ui.screens.viewer.SubjectLiftOverlayGeometry
 import com.luminagallery.drive.ui.screens.viewer.ViewerDismissDrag
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -865,5 +871,220 @@ class MotionPolishTest {
             normalizedBox = PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)
         )
         assertTrue("Legacy manual whole-photo tag stays a bottom chip", legacyManualTag.isFullFrameManualTag)
+    }
+
+    @Test
+    fun liftSubjectLongPress_combinesSecondHeldObjectAndProtectsActiveSelection() {
+        // Holding an unselected 2nd person/object while cutout 1 is lifted combines them into 1 cutout
+        assertEquals(
+            SubjectLiftOverlayGeometry.LiftLongPressAction.COMBINE_INTO_ACTIVE,
+            SubjectLiftOverlayGeometry.resolveLongPressAction(
+                hasActiveCutout = true,
+                canRefineActiveCutout = true,
+                isRefineMode = false,
+                isBusy = false,
+                isTapOnAlreadySelectedPixel = false
+            )
+        )
+        // Holding on an already-selected pixel of the lifted cutout does not wipe or re-lift it
+        assertEquals(
+            SubjectLiftOverlayGeometry.LiftLongPressAction.IGNORE,
+            SubjectLiftOverlayGeometry.resolveLongPressAction(
+                hasActiveCutout = true,
+                canRefineActiveCutout = true,
+                isRefineMode = false,
+                isBusy = false,
+                isTapOnAlreadySelectedPixel = true
+            )
+        )
+        // Inside Refine mode, long-press behaves identically to tapping in Refine mode
+        assertEquals(
+            SubjectLiftOverlayGeometry.LiftLongPressAction.REFINE_IN_MODE,
+            SubjectLiftOverlayGeometry.resolveLongPressAction(
+                hasActiveCutout = true,
+                canRefineActiveCutout = true,
+                isRefineMode = true,
+                isBusy = false,
+                isTapOnAlreadySelectedPixel = false
+            )
+        )
+        // When no full-frame refine mask is available, falls back to lifting a new subject
+        assertEquals(
+            SubjectLiftOverlayGeometry.LiftLongPressAction.LIFT_NEW_SUBJECT,
+            SubjectLiftOverlayGeometry.resolveLongPressAction(
+                hasActiveCutout = true,
+                canRefineActiveCutout = false,
+                isRefineMode = false,
+                isBusy = false,
+                isTapOnAlreadySelectedPixel = false
+            )
+        )
+        // Busy / dismissing state ignores holds cleanly
+        assertEquals(
+            SubjectLiftOverlayGeometry.LiftLongPressAction.IGNORE,
+            SubjectLiftOverlayGeometry.resolveLongPressAction(
+                hasActiveCutout = true,
+                canRefineActiveCutout = true,
+                isRefineMode = false,
+                isBusy = true,
+                isTapOnAlreadySelectedPixel = false
+            )
+        )
+    }
+
+    @Test
+    fun backNavigationGuard_popsImmediatelyWithoutDoublePoppingOrQueueing() {
+        val guard = BackNavigationGuard(sameEntryCooldownMs = 350L, minInterPopMs = 140L)
+
+        // Cannot pop root route with no previous entry
+        assertFalse(guard.tryPop(currentEntryId = "home", hasPrevious = false, nowUptimeMs = 1_000L))
+
+        // First deliberate back pop on Viewer succeeds immediately (0 ms wait)
+        assertTrue(
+            guard.tryPop(
+                currentEntryId = "viewer_1",
+                hasPrevious = true,
+                nowUptimeMs = 1_000L,
+                expectedEntryId = "viewer_1"
+            )
+        )
+
+        // Accidental rapid 2nd tap on Viewer's own back button while Folder is now current is rejected!
+        assertFalse(
+            guard.tryPop(
+                currentEntryId = "folder_1",
+                hasPrevious = true,
+                nowUptimeMs = 1_200L,
+                expectedEntryId = "viewer_1"
+            )
+        )
+
+        // Accidental duplicate tap on the exact same entry within cooldown is rejected
+        assertFalse(
+            guard.tryPop(
+                currentEntryId = "viewer_1",
+                hasPrevious = true,
+                nowUptimeMs = 1_180L,
+                expectedEntryId = "viewer_1"
+            )
+        )
+
+        // Accidental sub-140ms double-bounce on the parent screen right after pop is rejected
+        assertFalse(
+            guard.tryPop(
+                currentEntryId = "folder_1",
+                hasPrevious = true,
+                nowUptimeMs = 1_080L,
+                expectedEntryId = "folder_1"
+            )
+        )
+
+        // Deliberate next back press after 140ms pops Folder immediately!
+        assertTrue(
+            guard.tryPop(
+                currentEntryId = "folder_1",
+                hasPrevious = true,
+                nowUptimeMs = 1_160L,
+                expectedEntryId = "folder_1"
+            )
+        )
+
+        // External pop via system back gesture also sets only the brief 140ms bounce guard
+        guard.recordExternalPop(poppedEntryId = "people_1", nowUptimeMs = 2_000L)
+        assertFalse(guard.tryPop(currentEntryId = "home", hasPrevious = true, nowUptimeMs = 2_060L))
+        assertTrue(guard.tryPop(currentEntryId = "home", hasPrevious = true, nowUptimeMs = 2_160L))
+    }
+
+    @Test
+    fun systemEdgeBackGuard_blocksEdgeStripSwipesAndNeverBlocksInteriorSwipes() {
+        val widthPx = 1080f
+        val edgePx = 84f // 28dp @ 3x density
+
+        assertTrue(isInSystemEdgeBackZone(touchX = 0f, viewportWidthPx = widthPx, edgeWidthPx = edgePx))
+        assertTrue(isInSystemEdgeBackZone(touchX = 72f, viewportWidthPx = widthPx, edgeWidthPx = edgePx))
+        assertTrue(isInSystemEdgeBackZone(touchX = 1010f, viewportWidthPx = widthPx, edgeWidthPx = edgePx))
+        assertFalse(isInSystemEdgeBackZone(touchX = 150f, viewportWidthPx = widthPx, edgeWidthPx = edgePx))
+        assertFalse(isInSystemEdgeBackZone(touchX = 540f, viewportWidthPx = widthPx, edgeWidthPx = edgePx))
+        assertFalse(isInSystemEdgeBackZone(touchX = 960f, viewportWidthPx = widthPx, edgeWidthPx = edgePx))
+
+        val state = EdgeBackTouchGuardState(releaseGraceMs = 120L)
+        assertFalse(state.isBlockingHorizontal(nowUptimeMs = 100L))
+
+        // Edge touch blocks scroll during drag + brief release grace so fling doesn't slip through
+        state.onEdgeDown()
+        assertTrue(state.isBlockingHorizontal(nowUptimeMs = 120L))
+        state.onEdgeEnd(nowUptimeMs = 200L)
+        assertTrue(state.isBlockingHorizontal(nowUptimeMs = 240L))
+        assertFalse(state.isBlockingHorizontal(nowUptimeMs = 350L))
+
+        // Touching the interior immediately clears the release grace window for zero-latency paging
+        state.onEdgeDown()
+        state.onEdgeEnd(nowUptimeMs = 500L)
+        assertTrue(state.isBlockingHorizontal(nowUptimeMs = 520L))
+        state.onInteriorDown()
+        assertFalse(state.isBlockingHorizontal(nowUptimeMs = 525L))
+    }
+
+    @Test
+    fun hyperOsDepthStackMath_scalesAndRoundsSmoothlyWithoutEndpointSnaps() {
+        // Underlying page: uncovered = 1.0x & 0px corners, fully covered = 0.958x & max corners
+        assertEquals(1f, HyperOsDepthStackMath.backgroundScale(0f), 0.0001f)
+        assertEquals(HyperOsDepthStackMath.BACKGROUND_MIN_SCALE, HyperOsDepthStackMath.backgroundScale(1f), 0.0001f)
+        assertEquals(0f, HyperOsDepthStackMath.backgroundCornerPx(0f, 54f), 0.0001f)
+        assertEquals(54f, HyperOsDepthStackMath.backgroundCornerPx(1f, 54f), 0.0001f)
+
+        // Monotonic recession from 0 -> 1
+        var prevScale = 1.1f
+        for (i in 0..10) {
+            val s = HyperOsDepthStackMath.backgroundScale(i / 10f)
+            assertTrue("Background scale must monotonically decrease (step $i)", s <= prevScale)
+            prevScale = s
+        }
+
+        // Foreground leading corner bell: 0px at both start & settled end, smooth peak mid-flight
+        assertEquals(0f, HyperOsDepthStackMath.foregroundCornerPx(0f, 72f), 0.001f)
+        assertEquals(72f, HyperOsDepthStackMath.foregroundCornerPx(0.5f, 72f), 0.01f)
+        assertEquals(0f, HyperOsDepthStackMath.foregroundCornerPx(1f, 72f), 0.001f)
+    }
+
+    @Test
+    fun luminaControlMath_computesExactSlidingPillGeometryAndConfidenceTiers() {
+        // 5-segment Editor mode dock (total 358dp, 4dp horizontal inset -> 350dp inner -> 70dp per slot)
+        val (left0, width0) = LuminaControlMath.computeSlidingPillOffsetDp(
+            totalWidthDp = 358f,
+            horizontalInsetDp = 4f,
+            segmentCount = 5,
+            selectedIndex = 0
+        )
+        assertEquals(4f, left0, 0.001f)
+        assertEquals(70f, width0, 0.001f)
+
+        val (left2, width2) = LuminaControlMath.computeSlidingPillOffsetDp(
+            totalWidthDp = 358f,
+            horizontalInsetDp = 4f,
+            segmentCount = 5,
+            selectedIndex = 2
+        )
+        assertEquals(144f, left2, 0.001f)
+        assertEquals(70f, width2, 0.001f)
+
+        // Out-of-range selectedIndex clamps safely to first/last slot
+        val (leftHigh, _) = LuminaControlMath.computeSlidingPillOffsetDp(358f, 4f, 5, 99)
+        assertEquals(284f, leftHigh, 0.001f)
+        val (leftNeg, _) = LuminaControlMath.computeSlidingPillOffsetDp(358f, 4f, 5, -3)
+        assertEquals(4f, leftNeg, 0.001f)
+
+        // Degenerate container widths / segment counts guard cleanly to (0, 0)
+        assertEquals(0f to 0f, LuminaControlMath.computeSlidingPillOffsetDp(8f, 4f, 5, 0))
+        assertEquals(0f to 0f, LuminaControlMath.computeSlidingPillOffsetDp(300f, 4f, 0, 0))
+
+        // Match confidence tiers classify cleanly across boundaries and out-of-range floats
+        assertEquals(LuminaControlMath.MatchConfidenceTier.HIGH, LuminaControlMath.classifyMatchConfidence(0.95f))
+        assertEquals(LuminaControlMath.MatchConfidenceTier.HIGH, LuminaControlMath.classifyMatchConfidence(0.72f))
+        assertEquals(LuminaControlMath.MatchConfidenceTier.HIGH, LuminaControlMath.classifyMatchConfidence(1.40f))
+        assertEquals(LuminaControlMath.MatchConfidenceTier.MEDIUM, LuminaControlMath.classifyMatchConfidence(0.719f))
+        assertEquals(LuminaControlMath.MatchConfidenceTier.MEDIUM, LuminaControlMath.classifyMatchConfidence(0.56f))
+        assertEquals(LuminaControlMath.MatchConfidenceTier.LOW, LuminaControlMath.classifyMatchConfidence(0.559f))
+        assertEquals(LuminaControlMath.MatchConfidenceTier.LOW, LuminaControlMath.classifyMatchConfidence(-0.20f))
     }
 }

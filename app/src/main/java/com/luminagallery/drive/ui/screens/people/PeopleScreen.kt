@@ -16,10 +16,12 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -90,6 +92,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -181,10 +184,16 @@ import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
 import com.luminagallery.drive.ui.components.LocalNavScopeId
 import com.luminagallery.drive.ui.components.LocalScreenRootCoords
+import com.luminagallery.drive.ui.components.LuminaControlMath
+import com.luminagallery.drive.ui.components.LuminaDialogActionRow
+import com.luminagallery.drive.ui.components.LuminaHyperModalDialog
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
+import com.luminagallery.drive.ui.components.LuminaSwitch
 import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PersonAvatar
+import com.luminagallery.drive.ui.components.blockSystemEdgeBackHorizontalScroll
 import com.luminagallery.drive.ui.components.computeSettledScreenBounds
+import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.ui.components.revealItemForReturnMorph
 import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
 import com.luminagallery.drive.ui.screens.viewer.drawCameraFocusBrackets
@@ -235,6 +244,8 @@ fun PeopleScreen(
     var showHideSingleUnnamedDialog by remember { mutableStateOf<List<String>?>(null) }
     var fullPhotoPreview by remember { mutableStateOf<PersonPhotoPreviewRequest?>(null) }
     var categoryFilter by remember { mutableStateOf(0) } // 0 = All, 1 = People, 2 = Pets
+    var isPeopleSearchActive by remember { mutableStateOf(false) }
+    var peopleSearchQuery by remember { mutableStateOf("") }
 
     // Drag-to-combine state (hold & drag any person circle onto another person circle)
     var draggedPerson by remember { mutableStateOf<PersonSummary?>(null) }
@@ -243,13 +254,16 @@ fun PeopleScreen(
     var pendingDragCombinePair by remember { mutableStateOf<Pair<PersonSummary, PersonSummary>?>(null) }
     var autoScrollSpeed by remember { mutableFloatStateOf(0f) }
 
-    BackHandler(enabled = uiState.isSelectionMode || draggedPerson != null) {
+    BackHandler(enabled = uiState.isSelectionMode || draggedPerson != null || isPeopleSearchActive) {
         if (draggedPerson != null) {
             draggedPerson = null
             hoveredMergeTargetId = null
             autoScrollSpeed = 0f
-        } else {
+        } else if (uiState.isSelectionMode) {
             viewModel.clearSelection()
+        } else {
+            isPeopleSearchActive = false
+            peopleSearchQuery = ""
         }
     }
 
@@ -264,11 +278,28 @@ fun PeopleScreen(
     val petCount = remember(rawActiveList) { rawActiveList.count { it.isPet } }
     val showCategoryChips = !uiState.showHiddenSection && humanCount > 0 && petCount > 0
     val effectiveFilter = if (showCategoryChips) categoryFilter else 0
-    val activeList = remember(rawActiveList, effectiveFilter) {
+    val filteredMergeSuggestions = remember(uiState.mergeSuggestions, effectiveFilter) {
         when (effectiveFilter) {
+            1 -> uiState.mergeSuggestions.filterNot { it.target.isPet }
+            2 -> uiState.mergeSuggestions.filter { it.target.isPet }
+            else -> uiState.mergeSuggestions
+        }
+    }
+    val activeList = remember(rawActiveList, effectiveFilter, peopleSearchQuery) {
+        val byKind = when (effectiveFilter) {
             1 -> rawActiveList.filterNot { it.isPet }
             2 -> rawActiveList.filter { it.isPet }
             else -> rawActiveList
+        }
+        val q = peopleSearchQuery.trim()
+        if (q.isEmpty()) {
+            byKind
+        } else {
+            byKind.filter { p ->
+                p.displayTitle.contains(q, ignoreCase = true) ||
+                    (p.petSpeciesLabel?.contains(q, ignoreCase = true) == true) ||
+                    (p.yearSpanLabel?.contains(q, ignoreCase = true) == true)
+            }
         }
     }
     val activeById = remember(activeList) { activeList.associateBy { it.personId } }
@@ -321,13 +352,19 @@ fun PeopleScreen(
     val floatingLiftUpPx = remember(density) { with(density) { 18.dp.toPx() } }
     val gridHorizontalPaddingPx = remember(density) { with(density) { 16.dp.toPx() } }
 
-    fun findPersonAt(offset: Offset, excludePersonId: String? = null): PersonSummary? {
+    fun findPersonAt(
+        offset: Offset,
+        excludePersonId: String? = null,
+        expectedEntityKind: String? = null
+    ): PersonSummary? {
         val layoutInfo = gridState.layoutInfo
         val adjustedX = offset.x - gridHorizontalPaddingPx
         val adjustedY = offset.y - layoutInfo.beforeContentPadding
         val hit = layoutInfo.visibleItemsInfo.firstOrNull { itemInfo ->
             val personId = itemInfo.key as? String ?: return@firstOrNull false
-            if (personId == excludePersonId || personId !in latestActiveById) return@firstOrNull false
+            if (personId == excludePersonId) return@firstOrNull false
+            val cand = latestActiveById[personId] ?: return@firstOrNull false
+            if (expectedEntityKind != null && cand.entityKind != expectedEntityKind) return@firstOrNull false
             val left = itemInfo.offset.x.toFloat()
             val top = itemInfo.offset.y.toFloat()
             val right = left + itemInfo.size.width
@@ -337,9 +374,17 @@ fun PeopleScreen(
         return latestActiveById[hit.key as? String]
     }
 
-    fun findDropTargetPerson(pointerPos: Offset, excludePersonId: String): PersonSummary? =
-        findPersonAt(pointerPos, excludePersonId = excludePersonId)
-            ?: findPersonAt(Offset(pointerPos.x, pointerPos.y - floatingLiftUpPx), excludePersonId = excludePersonId)
+    fun findDropTargetPerson(
+        pointerPos: Offset,
+        excludePersonId: String,
+        expectedEntityKind: String
+    ): PersonSummary? =
+        findPersonAt(pointerPos, excludePersonId = excludePersonId, expectedEntityKind = expectedEntityKind)
+            ?: findPersonAt(
+                Offset(pointerPos.x, pointerPos.y - floatingLiftUpPx),
+                excludePersonId = excludePersonId,
+                expectedEntityKind = expectedEntityKind
+            )
 
     LaunchedEffect(autoScrollSpeed) {
         if (autoScrollSpeed == 0f) return@LaunchedEffect
@@ -347,7 +392,11 @@ fun PeopleScreen(
             gridState.scrollBy(autoScrollSpeed)
             val activeDrag = draggedPerson
             if (activeDrag != null) {
-                val targetId = findDropTargetPerson(dragPointerOffset, excludePersonId = activeDrag.personId)?.personId
+                val targetId = findDropTargetPerson(
+                    pointerPos = dragPointerOffset,
+                    excludePersonId = activeDrag.personId,
+                    expectedEntityKind = activeDrag.entityKind
+                )?.personId
                 if (targetId != hoveredMergeTargetId) {
                     hoveredMergeTargetId = targetId
                     if (targetId != null) {
@@ -365,29 +414,49 @@ fun PeopleScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = when {
-                                uiState.isSelectionMode -> "${uiState.selectedPersonIds.size} selected"
-                                uiState.showHiddenSection -> "Hidden people & pets"
-                                else -> "People & pets"
-                            },
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
-                        )
-                        val subtitle = when {
-                            uiState.isSelectionMode -> "Tap people to combine or manage"
-                            uiState.showHiddenSection -> "${uiState.hiddenPersons.size} hidden"
-                            uiState.visiblePersons.size >= 2 -> "${uiState.visiblePersons.size} groups · Drag onto another to combine"
-                            uiState.visiblePersons.size == 1 -> "1 group · Local & Drive"
-                            else -> "Local & Drive"
+                    val modeKey = when {
+                        uiState.isSelectionMode -> 2
+                        uiState.showHiddenSection -> 1
+                        else -> 0
+                    }
+                    val titleStr = when (modeKey) {
+                        2 -> "${uiState.selectedPersonIds.size} selected"
+                        1 -> "Hidden people & pets"
+                        else -> "People & pets"
+                    }
+                    val subtitleStr = when {
+                        uiState.isSelectionMode -> "Tap people to combine or manage"
+                        uiState.showHiddenSection -> "${uiState.hiddenPersons.size} hidden"
+                        uiState.visiblePersons.size >= 2 -> "${uiState.visiblePersons.size} groups · Drag onto another to combine"
+                        uiState.visiblePersons.size == 1 -> "1 group · Local & Drive"
+                        else -> "Local & Drive"
+                    }
+                    AnimatedContent(
+                        targetState = modeKey,
+                        transitionSpec = {
+                            val dir = if (targetState >= initialState) 1 else -1
+                            (slideInVertically(tween(220, easing = OneUiMotion.FluidEasing)) { dir * 16 } +
+                                fadeIn(tween(180)))
+                                .togetherWith(
+                                    slideOutVertically(tween(160, easing = OneUiMotion.FluidEasing)) { -dir * 12 } +
+                                        fadeOut(tween(120))
+                                )
+                        },
+                        label = "peopleTitleModeTransition"
+                    ) { _ ->
+                        Column {
+                            Text(
+                                text = titleStr,
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Text(
+                                text = subtitleStr,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
                 },
                 navigationIcon = {
@@ -409,6 +478,19 @@ fun PeopleScreen(
                     }
                 },
                 actions = {
+                    if (!uiState.isSelectionMode && rawActiveList.size >= 6) {
+                        IconButton(
+                            onClick = {
+                                isPeopleSearchActive = !isPeopleSearchActive
+                                if (!isPeopleSearchActive) peopleSearchQuery = ""
+                            }
+                        ) {
+                            Icon(
+                                imageVector = if (isPeopleSearchActive) Icons.Rounded.Close else Icons.Rounded.Search,
+                                contentDescription = if (isPeopleSearchActive) "Close search" else "Search people & pets"
+                            )
+                        }
+                    }
                     if (!uiState.isSelectionMode && activeList.size >= 2) {
                         TextButton(onClick = { viewModel.enterSelectionMode() }) {
                             Icon(
@@ -609,7 +691,11 @@ fun PeopleScreen(
                                         lastPos = pos
                                         dragPointerOffset = pos
 
-                                        val nextTargetId = findDropTargetPerson(pos, excludePersonId = hitPerson.personId)?.personId
+                                        val nextTargetId = findDropTargetPerson(
+                                            pointerPos = pos,
+                                            excludePersonId = hitPerson.personId,
+                                            expectedEntityKind = hitPerson.entityKind
+                                        )?.personId
                                         if (nextTargetId != hoveredMergeTargetId) {
                                             hoveredMergeTargetId = nextTargetId
                                             if (nextTargetId != null) {
@@ -640,6 +726,40 @@ fun PeopleScreen(
                         }
                     }
             ) {
+                // Inline quick-search field for jumping straight to any named person or pet
+                if (isPeopleSearchActive && !uiState.isSelectionMode) {
+                    item(key = "people_search_bar", span = { GridItemSpan(maxLineSpan) }) {
+                        OutlinedTextField(
+                            value = peopleSearchQuery,
+                            onValueChange = { peopleSearchQuery = it },
+                            placeholder = { Text("Search name, dog, cat, or year…") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            trailingIcon = if (peopleSearchQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { peopleSearchQuery = "" }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            } else null,
+                            singleLine = true,
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem(
+                                    fadeInSpec = tween(190, easing = OneUiMotion.FluidEasing),
+                                    fadeOutSpec = tween(140),
+                                    placementSpec = OneUiMotion.smoothPlacementSpring()
+                                )
+                        )
+                    }
+                }
+
                 // Live scan status banner (shown while scanning, paused by user, or if remaining unindexed items exist)
                 val prog = uiState.progress
                 if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0 || prog.isPausedByUser) {
@@ -707,29 +827,37 @@ fun PeopleScreen(
                     }
                 }
 
-                // Clean merge suggestion card (core Combine workflow — no extra Teach AI clutter)
-                val topSuggestion = uiState.mergeSuggestions.firstOrNull()
-                if (!uiState.showHiddenSection && !uiState.isSelectionMode && topSuggestion != null) {
+                // Clean merge suggestion card (filtered automatically to match People / Pets tab!)
+                val topSuggestion = filteredMergeSuggestions.firstOrNull()
+                if (!uiState.showHiddenSection && !uiState.isSelectionMode && peopleSearchQuery.isBlank() && topSuggestion != null) {
                     item(key = "merge_suggestion_card", span = { GridItemSpan(maxLineSpan) }) {
-                        MergeSuggestionCard(
-                            suggestion = topSuggestion,
-                            totalCount = uiState.mergeSuggestions.size,
-                            onInspectPerson = { displayed, pickedIdx ->
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                fullPhotoPreview = PersonPhotoPreviewRequest(
-                                    people = listOf(displayed.target, displayed.source),
-                                    initialIndex = pickedIdx
-                                )
-                            },
-                            onCombine = { displayed ->
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                viewModel.acceptMergeSuggestion(displayed)
-                            },
-                            onDismiss = { displayed ->
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.dismissMergeSuggestion(displayed)
-                            }
-                        )
+                        Box(
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = tween(200, easing = OneUiMotion.FluidEasing),
+                                fadeOutSpec = tween(160),
+                                placementSpec = OneUiMotion.smoothPlacementSpring()
+                            )
+                        ) {
+                            MergeSuggestionCard(
+                                suggestion = topSuggestion,
+                                totalCount = filteredMergeSuggestions.size,
+                                onInspectPerson = { displayed, pickedIdx ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    fullPhotoPreview = PersonPhotoPreviewRequest(
+                                        people = listOf(displayed.target, displayed.source),
+                                        initialIndex = pickedIdx
+                                    )
+                                },
+                                onCombine = { displayed ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    viewModel.acceptMergeSuggestion(displayed)
+                                },
+                                onDismiss = { displayed ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.dismissMergeSuggestion(displayed)
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -776,7 +904,11 @@ fun PeopleScreen(
                                     onOpenPerson(person.personId)
                                 }
                             },
-                            modifier = Modifier.animateItem()
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                fadeOutSpec = tween(140),
+                                placementSpec = OneUiMotion.smoothPlacementSpring()
+                            )
                         )
                     }
 
@@ -852,7 +984,11 @@ fun PeopleScreen(
                                         onOpenPerson(person.personId)
                                     }
                                 },
-                                modifier = Modifier.animateItem()
+                                modifier = Modifier.animateItem(
+                                fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                fadeOutSpec = tween(140),
+                                placementSpec = OneUiMotion.smoothPlacementSpring()
+                            )
                             )
                         }
                     }
@@ -903,10 +1039,12 @@ fun PeopleScreen(
                             },
                             modifier = Modifier.size(16.dp)
                         )
+                        val draggedIsPet = draggedPerson?.isPet == true
                         Text(
                             text = when {
-                                targetPerson == null -> "Drag onto another person to combine"
+                                targetPerson == null -> if (draggedIsPet) "Drag onto another pet to combine" else "Drag onto another person to combine"
                                 targetPerson.isNamed -> "Release to combine with ${targetPerson.name}"
+                                draggedIsPet -> "Release to combine into 1 pet"
                                 else -> "Release to combine into 1 person"
                             },
                             fontSize = 12.5.sp,
@@ -1054,7 +1192,7 @@ fun PeopleScreen(
         }
     }
 
-    // Drag-to-Combine confirmation dialog (dropping one person circle onto another)
+    // Drag-to-Combine HyperOS spring modal (dropping one person/pet circle onto another)
     pendingDragCombinePair?.let { (dragged, target) ->
         val (primary, secondary) = remember(dragged.personId, target.personId) {
             PeopleViewModel.resolveCombineOrder(dragged = dragged, target = target)
@@ -1066,165 +1204,178 @@ fun PeopleScreen(
             mutableStateOf(defaultName)
         }
 
-        AlertDialog(
-            onDismissRequest = { pendingDragCombinePair = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(28.dp),
-            title = {
+        val isPetPair = primary.isPet
+        val pairKindWord = if (isPetPair) "pet" else "person"
+        LuminaHyperModalDialog(onDismissRequest = { pendingDragCombinePair = null }) { dismissSmooth ->
+            Column(
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Text(
-                    text = if (defaultName.isNotBlank()) "Combine into $defaultName?" else "Combine into 1 person?",
-                    fontWeight = FontWeight.SemiBold
+                    text = if (defaultName.isNotBlank()) "Combine into $defaultName?" else "Combine into 1 $pairKindWord?",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center
                 )
-            },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .oneUiClickable(pressedScale = 0.93f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                fullPhotoPreview = PersonPhotoPreviewRequest(
+                                    people = listOf(primary, secondary),
+                                    initialIndex = 0
+                                )
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    fullPhotoPreview = PersonPhotoPreviewRequest(
-                                        people = listOf(primary, secondary),
-                                        initialIndex = 0
-                                    )
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            PersonAvatar(
-                                cropPath = primary.coverCropPath,
-                                contentDescription = primary.displayTitle,
-                                size = 66.dp,
-                                isPet = primary.isPet,
-                                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = primary.displayTitle,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    fullPhotoPreview = PersonPhotoPreviewRequest(
-                                        people = listOf(primary, secondary),
-                                        initialIndex = 1
-                                    )
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            PersonAvatar(
-                                cropPath = secondary.coverCropPath,
-                                contentDescription = secondary.displayTitle,
-                                size = 66.dp,
-                                isPet = secondary.isPet,
-                                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = secondary.displayTitle,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Text(
-                        text = "Tap either photo to inspect full images before combining.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        textAlign = TextAlign.Center
-                    )
-                    Text(
-                        text = "All photos from both circles will be merged into one person, improving future recognition automatically.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                    OutlinedTextField(
-                        value = combinedName,
-                        onValueChange = { combinedName = it },
-                        label = { Text("Person's name (optional)") },
-                        placeholder = { Text("e.g. Alex, Mom…") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingDragCombinePair = null
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.combineTwoPersons(
-                            draggedPersonId = dragged.personId,
-                            targetPersonId = target.personId,
-                            combinedName = combinedName
+                        PersonAvatar(
+                            cropPath = primary.coverCropPath,
+                            contentDescription = primary.displayTitle,
+                            size = 66.dp,
+                            isPet = primary.isPet,
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
                         )
-                    },
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Rounded.Merge, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Combine", fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = primary.displayTitle,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${primary.photoCount} items",
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Merge,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .oneUiClickable(pressedScale = 0.93f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                fullPhotoPreview = PersonPhotoPreviewRequest(
+                                    people = listOf(primary, secondary),
+                                    initialIndex = 1
+                                )
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        PersonAvatar(
+                            cropPath = secondary.coverCropPath,
+                            contentDescription = secondary.displayTitle,
+                            size = 66.dp,
+                            isPet = secondary.isPet,
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = secondary.displayTitle,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${secondary.photoCount} items",
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDragCombinePair = null }) { Text("Cancel") }
+                Text(
+                    text = "Tap either circle to inspect full photos · All items merge into one $pairKindWord.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                OutlinedTextField(
+                    value = combinedName,
+                    onValueChange = { combinedName = it },
+                    label = { Text(if (isPetPair) "Pet's name (optional)" else "Person's name (optional)") },
+                    placeholder = { Text(if (isPetPair) "e.g. Bella, Milo…" else "e.g. Alex, Mom…") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
-        )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = "Combine",
+                primaryIcon = Icons.Rounded.Merge,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    dismissSmooth()
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    viewModel.combineTwoPersons(
+                        draggedPersonId = dragged.personId,
+                        targetPersonId = target.personId,
+                        combinedName = combinedName
+                    )
+                }
+            )
+        }
     }
 
     showHideSingleUnnamedDialog?.let { targetIds ->
-        AlertDialog(
-            onDismissRequest = { showHideSingleUnnamedDialog = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text("Hide ${targetIds.size} unnamed faces?", fontWeight = FontWeight.SemiBold)
-            },
-            text = {
-                Text(
-                    text = "Moves these one-photo unnamed faces out of your People tab so it stays focused on friends, family, and pets. Named people, favorites, and pets are never touched, and you can restore hidden faces anytime.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showHideSingleUnnamedDialog = null
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.hideSinglePhotoUnnamedFaces(targetIds)
-                    },
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Text("Hide all", fontWeight = FontWeight.SemiBold)
+        LuminaHyperModalDialog(onDismissRequest = { showHideSingleUnnamedDialog = null }) { dismissSmooth ->
+            Text(
+                text = "Hide ${targetIds.size} unnamed faces?",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "Moves these one-photo unnamed faces out of your People tab so it stays focused on friends, family, and pets. Named people, favorites, and pets are never touched, and you can restore them anytime.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = "Hide all",
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    dismissSmooth()
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    viewModel.hideSinglePhotoUnnamedFaces(targetIds)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showHideSingleUnnamedDialog = null }) { Text("Cancel") }
-            }
-        )
+            )
+        }
     }
 
-    // Combine Selected People Dialog
+    // Combine Selected People HyperOS Spring Modal
     if (showCombineDialog) {
         val selectedPeople = remember(activeList, uiState.selectedPersonIds) {
             activeList.filter { it.personId in uiState.selectedPersonIds }
@@ -1234,97 +1385,84 @@ fun PeopleScreen(
         }
         var combinedName by remember(defaultName) { mutableStateOf(defaultName) }
 
-        AlertDialog(
-            onDismissRequest = { showCombineDialog = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text("Combine ${selectedPeople.size} people?", fontWeight = FontWeight.SemiBold)
-            },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+        val allPets = remember(selectedPeople) { selectedPeople.isNotEmpty() && selectedPeople.all { it.isPet } }
+        val kindPlural = if (allPets) "pets" else "people"
+        val kindSingular = if (allPets) "pet" else "person"
+
+        LuminaHyperModalDialog(onDismissRequest = { showCombineDialog = false }) { dismissSmooth ->
+            Column(
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Combine ${selectedPeople.size} $kindPlural?",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center
+                )
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    // Tappable avatar preview row so you can inspect full photos before combining
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        itemsIndexed(selectedPeople, key = { _, p -> "comb_${p.personId}" }) { idx, p ->
-                            PersonAvatar(
-                                cropPath = p.coverCropPath,
-                                contentDescription = p.displayTitle,
-                                size = 56.dp,
-                                isPet = p.isPet,
-                                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        fullPhotoPreview = PersonPhotoPreviewRequest(
-                                            people = selectedPeople,
-                                            initialIndex = idx
-                                        )
-                                    }
-                            )
-                        }
+                    itemsIndexed(selectedPeople, key = { _, p -> "comb_${p.personId}" }) { idx, p ->
+                        PersonAvatar(
+                            cropPath = p.coverCropPath,
+                            contentDescription = p.displayTitle,
+                            size = 56.dp,
+                            isPet = p.isPet,
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .oneUiClickable(pressedScale = 0.90f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    fullPhotoPreview = PersonPhotoPreviewRequest(
+                                        people = selectedPeople,
+                                        initialIndex = idx
+                                    )
+                                }
+                        )
                     }
-                    Text(
-                        text = "Tap any photo to inspect full images before combining.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        textAlign = TextAlign.Center
-                    )
-                    Text(
-                        text = "All photos from these groups will be merged into one person, improving future face recognition automatically.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                    OutlinedTextField(
-                        value = combinedName,
-                        onValueChange = { combinedName = it },
-                        label = { Text("Person's name (optional)") },
-                        placeholder = { Text("e.g. Alex, Mom…") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showCombineDialog = false
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.combineSelectedPersons(combinedName)
-                    },
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Text("Combine", fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCombineDialog = false }) { Text("Cancel") }
+                Text(
+                    text = "Tap any circle to inspect full photos · All groups merge into one $kindSingular.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                OutlinedTextField(
+                    value = combinedName,
+                    onValueChange = { combinedName = it },
+                    label = { Text(if (allPets) "Pet's name (optional)" else "Person's name (optional)") },
+                    placeholder = { Text(if (allPets) "e.g. Bella, Milo…" else "e.g. Alex, Mom…") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
-        )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = "Combine",
+                primaryIcon = Icons.Rounded.Merge,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    dismissSmooth()
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    viewModel.combineSelectedPersons(combinedName)
+                }
+            )
+        }
     }
 
-    // Combine Single Selected Person via searchable avatar dropdown
+    // Combine Single Selected Person via AI-ranked high-to-low avatar picker (HyperOS Spring Modal)
     combineSingleSourcePerson?.let { source ->
         val candidates = remember(uiState.visiblePersons, source.personId, source.entityKind) {
-            uiState.visiblePersons
-                .filter { it.personId != source.personId && it.entityKind == source.entityKind }
-                .sortedWith(
-                    compareByDescending<PersonSummary> { it.isNamed }
-                        .thenByDescending { it.isFavorite }
-                        .thenByDescending { it.photoCount }
-                        .thenBy { it.name.lowercase() }
-                )
+            viewModel.rankCombineCandidatesForPerson(source.personId)
         }
-        var selectedTarget by remember(source.personId) { mutableStateOf<PersonSummary?>(null) }
+        var selectedTarget by remember(source.personId) { mutableStateOf<CombineCandidateUi?>(null) }
         var dropdownExpanded by remember(source.personId) { mutableStateOf(true) }
         var searchQuery by remember(source.personId) { mutableStateOf("") }
         var combinedName by remember(source.personId) { mutableStateOf(source.name) }
@@ -1332,469 +1470,548 @@ fun PeopleScreen(
         val filteredCandidates = remember(candidates, searchQuery) {
             val q = searchQuery.trim()
             if (q.isEmpty()) candidates
-            else candidates.filter { it.displayTitle.contains(q, ignoreCase = true) }
+            else candidates.filter {
+                it.person.displayTitle.contains(q, ignoreCase = true) ||
+                    it.subtitleHint.contains(q, ignoreCase = true)
+            }
         }
         val kindWord = if (source.isPet) "pet" else "person"
 
-        AlertDialog(
+        LuminaHyperModalDialog(
             onDismissRequest = { combineSingleSourcePerson = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    text = if (source.isNamed) "Combine ${source.name} with…" else "Combine $kindWord with…",
+            maxWidth = 420.dp
+        ) { dismissSmooth ->
+            Text(
+                text = if (source.isNamed) "Combine ${source.name} with…" else "Combine $kindWord with…",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
+                ),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            // Tappable side-by-side avatar preview
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .oneUiClickable(pressedScale = 0.93f) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val peopleForPreview = listOfNotNull(source, selectedTarget?.person)
+                            fullPhotoPreview = PersonPhotoPreviewRequest(
+                                people = peopleForPreview,
+                                initialIndex = 0
+                            )
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                ) {
+                    PersonAvatar(
+                        cropPath = source.coverCropPath,
+                        contentDescription = source.displayTitle,
+                        size = 56.dp,
+                        isPet = source.isPet,
+                        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = source.displayTitle,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Merge,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+
+                val chosen = selectedTarget?.person
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .oneUiClickable(enabled = chosen != null, pressedScale = 0.93f) {
+                            if (chosen != null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                fullPhotoPreview = PersonPhotoPreviewRequest(
+                                    people = listOf(source, chosen),
+                                    initialIndex = 1
+                                )
+                            }
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                ) {
+                    if (chosen != null) {
+                        PersonAvatar(
+                            cropPath = chosen.coverCropPath,
+                            contentDescription = chosen.displayTitle,
+                            size = 56.dp,
+                            isPet = chosen.isPet,
+                            borderColor = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (source.isPet) Icons.Rounded.Pets else Icons.Rounded.Face,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = chosen?.displayTitle ?: "Pick match",
+                        fontSize = 11.5.sp,
+                        fontWeight = if (chosen != null) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (chosen != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Sleek selector header showing chosen avatar + name
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(
+                    width = if (dropdownExpanded) 1.2.dp else 0.75.dp,
+                    color = if (dropdownExpanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable { dropdownExpanded = !dropdownExpanded }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val chosen = selectedTarget
+                    if (chosen != null) {
+                        PersonAvatar(
+                            cropPath = chosen.person.coverCropPath,
+                            contentDescription = chosen.person.displayTitle,
+                            size = 34.dp,
+                            isPet = chosen.person.isPet
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = chosen.person.displayTitle,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = chosen.subtitleHint,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Ranked highest to lowest match…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Icon(
+                        imageVector = if (dropdownExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (dropdownExpanded) "Collapse list" else "Expand list",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Spring-animated expandable dropdown panel with search + AI-ranked avatar rows
+            AnimatedVisibility(
+                visible = dropdownExpanded,
+                enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(200, easing = OneUiMotion.FluidEasing)),
+                exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(150))
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    // Tappable side-by-side avatar preview (tap either to inspect full photos)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    val peopleForPreview = listOfNotNull(source, selectedTarget)
-                                    fullPhotoPreview = PersonPhotoPreviewRequest(
-                                        people = peopleForPreview,
-                                        initialIndex = 0
-                                    )
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            PersonAvatar(
-                                cropPath = source.coverCropPath,
-                                contentDescription = source.displayTitle,
-                                size = 56.dp,
-                                isPet = source.isPet,
-                                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                        if (candidates.size >= 5) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = { Text("Search name…") },
+                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
                             )
-                            Spacer(Modifier.height(4.dp))
+                        }
+                        if (filteredCandidates.isEmpty()) {
                             Text(
-                                text = source.displayTitle,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = "No matching ${if (source.isPet) "pets" else "people"} found.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp)
                             )
-                        }
-
-                        Icon(
-                            imageVector = Icons.Rounded.Merge,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-
-                        val chosen = selectedTarget
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable(enabled = chosen != null) {
-                                    if (chosen != null) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        fullPhotoPreview = PersonPhotoPreviewRequest(
-                                            people = listOf(source, chosen),
-                                            initialIndex = 1
-                                        )
-                                    }
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            if (chosen != null) {
-                                PersonAvatar(
-                                    cropPath = chosen.coverCropPath,
-                                    contentDescription = chosen.displayTitle,
-                                    size = 56.dp,
-                                    isPet = chosen.isPet,
-                                    borderColor = MaterialTheme.colorScheme.primary
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(56.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                                        .border(1.2.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Face,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(24.dp)
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = chosen?.displayTitle ?: "Choose below",
-                                fontSize = 11.sp,
-                                fontWeight = if (chosen != null) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (chosen != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    // Sleek dropdown selector header showing chosen avatar + name
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(
-                            width = if (dropdownExpanded) 1.3.dp else 0.9.dp,
-                            color = if (dropdownExpanded) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { dropdownExpanded = !dropdownExpanded }
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            val chosen = selectedTarget
-                            if (chosen != null) {
-                                PersonAvatar(
-                                    cropPath = chosen.coverCropPath,
-                                    contentDescription = chosen.displayTitle,
-                                    size = 34.dp,
-                                    isPet = chosen.isPet
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = chosen.displayTitle,
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = if (chosen.photoCount == 1) "1 photo" else "${chosen.photoCount} photos",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            } else {
-                                Text(
-                                    text = "Select a $kindWord…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            Icon(
-                                imageVector = if (dropdownExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = if (dropdownExpanded) "Collapse list" else "Expand list",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    // Expandable dropdown panel with search + avatar rows
-                    AnimatedVisibility(visible = dropdownExpanded) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                        } else {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp)
                             ) {
-                                if (candidates.size >= 5) {
-                                    OutlinedTextField(
-                                        value = searchQuery,
-                                        onValueChange = { searchQuery = it },
-                                        placeholder = { Text("Search name…") },
-                                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                }
-                                if (filteredCandidates.isEmpty()) {
-                                    Text(
-                                        text = "No matching ${if (source.isPet) "pets" else "people"} found.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        textAlign = TextAlign.Center,
+                                lazyItems(filteredCandidates, key = { "drop_${it.person.personId}" }) { cand ->
+                                    val candidate = cand.person
+                                    val isPicked = selectedTarget?.person?.personId == candidate.personId
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(vertical = 12.dp)
-                                    )
-                                } else {
-                                    LazyColumn(
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(max = 220.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(
+                                                if (isPicked) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                                else Color.Transparent
+                                            )
+                                            .oneUiClickable(pressedScale = 0.98f) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                selectedTarget = cand
+                                                combinedName = candidate.name.ifBlank { source.name }
+                                                dropdownExpanded = false
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
                                     ) {
-                                        lazyItems(filteredCandidates, key = { "drop_${it.personId}" }) { candidate ->
-                                            val isPicked = selectedTarget?.personId == candidate.personId
+                                        PersonAvatar(
+                                            cropPath = candidate.coverCropPath,
+                                            contentDescription = candidate.displayTitle,
+                                            size = 42.dp,
+                                            isSelected = isPicked,
+                                            isFavorite = candidate.isFavorite,
+                                            isPet = candidate.isPet,
+                                            borderColor = if (cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else null,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .oneUiClickable(pressedScale = 0.90f) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    fullPhotoPreview = PersonPhotoPreviewRequest(
+                                                        people = listOf(source, candidate),
+                                                        initialIndex = 1
+                                                    )
+                                                }
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(12.dp))
-                                                    .background(
-                                                        if (isPicked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                                        else Color.Transparent
-                                                    )
-                                                    .clickable {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        selectedTarget = candidate
-                                                        combinedName = candidate.name.ifBlank { source.name }
-                                                        dropdownExpanded = false
-                                                    }
-                                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                                             ) {
-                                                PersonAvatar(
-                                                    cropPath = candidate.coverCropPath,
-                                                    contentDescription = candidate.displayTitle,
-                                                    size = 42.dp,
-                                                    isSelected = isPicked,
-                                                    isFavorite = candidate.isFavorite,
-                                                    isPet = candidate.isPet,
-                                                    modifier = Modifier
-                                                        .clip(CircleShape)
-                                                        .clickable {
-                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            fullPhotoPreview = PersonPhotoPreviewRequest(
-                                                                people = listOf(source, candidate),
-                                                                initialIndex = 1
-                                                            )
-                                                        }
+                                                Text(
+                                                    text = candidate.displayTitle,
+                                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                                        fontWeight = if (candidate.isNamed || isPicked || cand.isSuggested) FontWeight.SemiBold else FontWeight.Normal
+                                                    ),
+                                                    color = if (candidate.isNamed || isPicked || cand.isSuggested) {
+                                                        MaterialTheme.colorScheme.onSurface
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
                                                 )
-                                                Column(modifier = Modifier.weight(1f)) {
+                                                if (cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    ) {
+                                                        Text(
+                                                            text = if (cand.similarityPercent >= 20) "${cand.similarityPercent}%" else "Best",
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MaterialTheme.colorScheme.onPrimary,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                        )
+                                                    }
+                                                } else if (cand.tier == FaceClusteringEngine.CombineMatchTier.LIKELY) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = MaterialTheme.colorScheme.primaryContainer
+                                                    ) {
+                                                        Text(
+                                                            text = if (cand.similarityPercent >= 20) "${cand.similarityPercent}%" else "Likely",
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                        )
+                                                    }
+                                                } else if (!cand.sharesPhoto && cand.similarityPercent >= 18) {
                                                     Text(
-                                                        text = candidate.displayTitle,
-                                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                                            fontWeight = if (candidate.isNamed || isPicked) FontWeight.SemiBold else FontWeight.Normal
-                                                        ),
-                                                        color = if (candidate.isNamed || isPicked) {
-                                                            MaterialTheme.colorScheme.onSurface
-                                                        } else {
-                                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                                        },
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Text(
-                                                        text = if (candidate.photoCount == 1) "1 photo" else "${candidate.photoCount} photos",
-                                                        style = MaterialTheme.typography.labelSmall,
+                                                        text = "${cand.similarityPercent}%",
+                                                        fontSize = 10.sp,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
                                                 }
-                                                if (isPicked) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Check,
-                                                        contentDescription = "Selected",
-                                                        tint = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
                                             }
+                                            Text(
+                                                text = cand.subtitleHint,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                fullPhotoPreview = PersonPhotoPreviewRequest(
+                                                    people = listOf(source, candidate),
+                                                    initialIndex = 1
+                                                )
+                                            },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ZoomIn,
+                                                contentDescription = "Inspect photos",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+                                        if (isPicked) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "Selected",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
                                         }
                                     }
                                 }
                             }
                         }
                     }
-
-                    if (selectedTarget != null) {
-                        OutlinedTextField(
-                            value = combinedName,
-                            onValueChange = { combinedName = it },
-                            label = { Text("Combined name (optional)") },
-                            placeholder = { Text("e.g. Alex, Mom…") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
                 }
-            },
-            confirmButton = {
-                Button(
-                    enabled = selectedTarget != null,
-                    onClick = {
-                        val target = selectedTarget ?: return@Button
-                        combineSingleSourcePerson = null
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.combineTwoPersons(
-                            draggedPersonId = source.personId,
-                            targetPersonId = target.personId,
-                            combinedName = combinedName
-                        )
-                    },
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Rounded.Merge, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Combine", fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { combineSingleSourcePerson = null }) { Text("Cancel") }
             }
-        )
+
+            if (selectedTarget != null) {
+                OutlinedTextField(
+                    value = combinedName,
+                    onValueChange = { combinedName = it },
+                    label = { Text("Combined name (optional)") },
+                    placeholder = { Text(if (source.isPet) "e.g. Bella, Milo…" else "e.g. Alex, Mom…") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = "Combine",
+                primaryIcon = Icons.Rounded.Merge,
+                primaryEnabled = selectedTarget != null,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    val target = selectedTarget?.person ?: return@LuminaDialogActionRow
+                    dismissSmooth()
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    viewModel.combineTwoPersons(
+                        draggedPersonId = source.personId,
+                        targetPersonId = target.personId,
+                        combinedName = combinedName
+                    )
+                }
+            )
+        }
     }
 
-    // Rename single selected person dialog (with automatic duplicate-name merge check)
+    // Rename single selected person/pet HyperOS spring modal (with automatic duplicate-name merge check)
     renameTargetPerson?.let { person ->
         var draft by remember(person.personId) { mutableStateOf(person.name) }
         var duplicatePromptName by remember(person.personId) { mutableStateOf<String?>(null) }
+        val kindWord = if (person.isPet) "pet" else "person"
 
-        AlertDialog(
-            onDismissRequest = { renameTargetPerson = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(26.dp),
-            title = { Text(if (person.isNamed) "Rename person" else "Name this person") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = {
-                            draft = it
-                            duplicatePromptName = null
-                        },
-                        label = { Text("Name") },
-                        placeholder = { Text("Enter name…") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
+        LuminaHyperModalDialog(onDismissRequest = { renameTargetPerson = null }) { dismissSmooth ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                PersonAvatar(
+                    cropPath = person.coverCropPath,
+                    contentDescription = person.displayTitle,
+                    size = 44.dp,
+                    isPet = person.isPet
+                )
+                Text(
+                    text = if (person.isNamed) "Rename $kindWord" else "Name this $kindWord",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            OutlinedTextField(
+                value = draft,
+                onValueChange = {
+                    draft = it
+                    duplicatePromptName = null
+                },
+                label = { Text("Name") },
+                placeholder = { Text(if (person.isPet) "e.g. Bella, Milo…" else "Enter name…") },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (duplicatePromptName != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "\"$duplicatePromptName\" already exists — tap Combine to merge both into one $kindWord.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                     )
-                    if (duplicatePromptName != null) {
-                        Text(
-                            text = "\"$duplicatePromptName\" already exists — tap Combine to merge both into one person.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
                 }
-            },
-            confirmButton = {
-                if (duplicatePromptName != null) {
-                    Button(
-                        onClick = {
-                            renameTargetPerson = null
-                            viewModel.renamePerson(person.personId, draft, mergeIfDuplicate = true)
-                        }
-                    ) { Text("Combine") }
-                } else {
-                    TextButton(
-                        onClick = {
-                            scope.launch {
-                                val dup = viewModel.findDuplicateNameTarget(draft, person.personId)
-                                if (dup != null) {
-                                    duplicatePromptName = dup
-                                } else {
-                                    renameTargetPerson = null
-                                    viewModel.renamePerson(person.personId, draft, mergeIfDuplicate = false)
-                                }
+            }
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = if (duplicatePromptName != null) "Combine" else "Save",
+                primaryIcon = if (duplicatePromptName != null) Icons.Rounded.Merge else null,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    if (duplicatePromptName != null) {
+                        dismissSmooth()
+                        viewModel.renamePerson(person.personId, draft, mergeIfDuplicate = true)
+                    } else {
+                        scope.launch {
+                            val dup = viewModel.findDuplicateNameTarget(draft, person.personId)
+                            if (dup != null) {
+                                duplicatePromptName = dup
+                            } else {
+                                dismissSmooth()
+                                viewModel.renamePerson(person.personId, draft, mergeIfDuplicate = false)
                             }
                         }
-                    ) { Text("Save", fontWeight = FontWeight.SemiBold) }
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTargetPerson = null }) { Text("Cancel") }
-            }
-        )
+            )
+        }
     }
 
     if (showRebuildConfirmDialog) {
         var alsoResetGoogleMemory by remember { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { showRebuildConfirmDialog = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(26.dp),
-            title = {
-                Text(if (alsoResetGoogleMemory) "Reset People & Google Memory?" else "Rebuild People & Objects?")
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        text = if (alsoResetGoogleMemory) {
-                            "Starts 100% fresh: wipes all saved names, combined groups, anchors, and clears saved People & Pets memory from your Google account backup. Your photos, albums, favorites, and settings stay untouched."
-                        } else {
-                            "This re-analyzes your local & Google Drive photos and videos cleanly on-device while automatically keeping your saved names and pinned people (locked folders are always skipped)."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (alsoResetGoogleMemory) {
-                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { alsoResetGoogleMemory = !alsoResetGoogleMemory }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Also reset saved names & Google backup",
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Clears old People memory so every person & pet starts fresh",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = alsoResetGoogleMemory,
-                                onCheckedChange = { alsoResetGoogleMemory = it }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showRebuildConfirmDialog = false
-                        viewModel.rebuildAllSmartIndex(clearSavedPeopleMemory = alsoResetGoogleMemory)
-                    },
-                    shape = RoundedCornerShape(16.dp)
+        LuminaHyperModalDialog(onDismissRequest = { showRebuildConfirmDialog = false }) { dismissSmooth ->
+            Text(
+                text = if (alsoResetGoogleMemory) "Reset People & Google Memory?" else "Rebuild People & Objects?",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = if (alsoResetGoogleMemory) {
+                    "Starts 100% fresh: wipes all saved names, combined groups, anchors, and clears saved People & Pets memory from your Google account backup. Your photos, albums, favorites, and settings stay untouched."
+                } else {
+                    "This re-analyzes your local & Google Drive photos and videos cleanly on-device while automatically keeping your saved names and pinned people (locked folders are always skipped)."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (alsoResetGoogleMemory) {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable { alsoResetGoogleMemory = !alsoResetGoogleMemory }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(
-                        if (alsoResetGoogleMemory) "Reset & Rescan" else "Rebuild",
-                        fontWeight = FontWeight.SemiBold
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Also reset saved names & Google backup",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Clears old People memory so every person & pet starts fresh",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    LuminaSwitch(
+                        checked = alsoResetGoogleMemory,
+                        activeTrackColor = MaterialTheme.colorScheme.error,
+                        onCheckedChange = { alsoResetGoogleMemory = it }
                     )
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRebuildConfirmDialog = false }) { Text("Cancel") }
             }
-        )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = if (alsoResetGoogleMemory) "Reset & Rescan" else "Rebuild",
+                primaryDestructive = alsoResetGoogleMemory,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    dismissSmooth()
+                    viewModel.rebuildAllSmartIndex(clearSavedPeopleMemory = alsoResetGoogleMemory)
+                }
+            )
+        }
     }
 
     // Full-screen photo preview overlay on top of "Same person?" / Combine popups:
@@ -2078,23 +2295,53 @@ private fun MergeSuggestionCard(
                         Text(
                             text = cardSubtitle,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (totalCount > 1) {
-                        AnimatedContent(
-                            targetState = totalCount,
-                            transitionSpec = {
-                                (fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 }) togetherWith
-                                    (fadeOut(tween(140)) + slideOutVertically(tween(160)) { -it / 2 })
-                            },
-                            label = "MergeQueueCount"
-                        ) { count ->
-                            Text(
-                                text = "1 of $count",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val tier = LuminaControlMath.classifyMatchConfidence(displayed.similarity)
+                        if (matchPercent >= 20) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = when (tier) {
+                                    LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                    else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                }
+                            ) {
+                                Text(
+                                    text = "$matchPercent%",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = when (tier) {
+                                        LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        if (totalCount > 1) {
+                            AnimatedContent(
+                                targetState = totalCount,
+                                transitionSpec = {
+                                    (fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 }) togetherWith
+                                        (fadeOut(tween(140)) + slideOutVertically(tween(160)) { -it / 2 })
+                                },
+                                label = "MergeQueueCount"
+                            ) { count ->
+                                Text(
+                                    text = "1/$count",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
@@ -2109,7 +2356,7 @@ private fun MergeSuggestionCard(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(16.dp))
-                            .clickable { onInspectPerson(displayed, 0) }
+                            .oneUiClickable(pressedScale = 0.94f) { onInspectPerson(displayed, 0) }
                             .padding(vertical = 4.dp)
                     ) {
                         PersonAvatar(
@@ -2143,9 +2390,9 @@ private fun MergeSuggestionCard(
 
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(34.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)),
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -2161,7 +2408,7 @@ private fun MergeSuggestionCard(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(16.dp))
-                            .clickable { onInspectPerson(displayed, 1) }
+                            .oneUiClickable(pressedScale = 0.94f) { onInspectPerson(displayed, 1) }
                             .padding(vertical = 4.dp)
                     ) {
                         PersonAvatar(
@@ -2194,31 +2441,13 @@ private fun MergeSuggestionCard(
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = { guardTap(-1) { onDismiss(displayed) } },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Not the same", fontSize = 13.sp)
-                    }
-                    Button(
-                        onClick = { guardTap(+1) { onCombine(displayed) } },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Rounded.Merge, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = if (isAgeBridge) "Link ages" else "Combine",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
+                LuminaDialogActionRow(
+                    secondaryLabel = "Not the same",
+                    primaryLabel = if (isAgeBridge) "Link ages" else "Combine",
+                    primaryIcon = Icons.Rounded.Merge,
+                    onSecondaryClick = { guardTap(-1) { onDismiss(displayed) } },
+                    onPrimaryClick = { guardTap(+1) { onCombine(displayed) } }
+                )
             }
         }
     }
@@ -2559,7 +2788,9 @@ internal fun PersonFullPhotoPreviewDialog(
                 HorizontalPager(
                     state = pagerState,
                     key = { idx -> "${activePerson.personId}_${photos[idx].id}" },
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .blockSystemEdgeBackHorizontalScroll()
                 ) { pageIdx ->
                     val item = photos[pageIdx]
                     val pageScope = rememberCoroutineScope()
@@ -3079,9 +3310,9 @@ private fun TeachAiReviewSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val context = LocalContext.current
-    val imageLoader = LocalGalleryImageLoader.current
+    val haptic = LocalHapticFeedback.current
     val active = items.firstOrNull() ?: return
+    var showZoomInspector by remember(active.id) { mutableStateOf(false) }
 
     val titleText = when (active) {
         is TeachAiReviewItemUi.MergePair -> if (active.suggestion.target.isPet) "Same pet?" else "Same person?"
@@ -3214,77 +3445,57 @@ private fun TeachAiReviewSheet(
                 }
             } else {
                 val previewItem: MediaItem
+                val targetFaceId: String
                 val cropPath: String?
                 val isPet: Boolean
+                val bL: Float
+                val bT: Float
+                val bR: Float
+                val bB: Float
                 when (active) {
                     is TeachAiReviewItemUi.PossibleMatch -> {
                         previewItem = active.item
+                        targetFaceId = active.faceId
                         cropPath = active.cropPath
                         isPet = active.targetPerson.isPet
+                        bL = active.bboxLeft; bT = active.bboxTop; bR = active.bboxRight; bB = active.bboxBottom
                     }
                     is TeachAiReviewItemUi.UncertainOutlier -> {
                         previewItem = active.item
+                        targetFaceId = active.faceId
                         cropPath = active.cropPath
                         isPet = active.ownerPerson.isPet
+                        bL = active.bboxLeft; bT = active.bboxTop; bR = active.bboxRight; bB = active.bboxBottom
                     }
                     is TeachAiReviewItemUi.SuspiciousUnnamed -> {
                         previewItem = active.item
+                        targetFaceId = active.faceId
                         cropPath = active.cropPath
                         isPet = active.person.isPet
+                        bL = active.bboxLeft; bT = active.bboxTop; bR = active.bboxRight; bB = active.bboxBottom
                     }
                     is TeachAiReviewItemUi.MergePair -> return@Column
                 }
-                Box(
+                ReviewPhotoFacePreviewBox(
+                    item = previewItem,
+                    targetFaceId = targetFaceId,
+                    targetLabel = if (isPet) "This pet" else "This face",
+                    bboxLeft = bL,
+                    bboxTop = bT,
+                    bboxRight = bR,
+                    bboxBottom = bB,
+                    cropPath = cropPath,
+                    isPet = isPet,
+                    isUnmeteredWifi = isUnmeteredWifi,
+                    accentColor = Color(0xFF3B8BFF),
+                    onOpenZoom = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showZoomInspector = true
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(265.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val model: Any? = when {
-                        previewItem.isLocal && !previewItem.localContentUri.isNullOrBlank() ->
-                            Uri.parse(previewItem.localContentUri)
-                        !previewItem.isLocal ->
-                            DriveThumbnailRequest(
-                                fileId = previewItem.id,
-                                thumbnailLink = previewItem.thumbnailLink,
-                                isUnmeteredWifi = isUnmeteredWifi,
-                                isVideo = previewItem.isVideo,
-                                sizeBytes = previewItem.sizeBytes,
-                                requestedMaxPx = if (isUnmeteredWifi) 960 else 640
-                            )
-                        else -> null
-                    }
-                    val request = remember(model) {
-                        ImageRequest.Builder(context)
-                            .data(model)
-                            .crossfade(true)
-                            .build()
-                    }
-                    AsyncImage(
-                        model = request,
-                        imageLoader = imageLoader,
-                        contentDescription = previewItem.name,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    if (!cropPath.isNullOrBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(12.dp)
-                        ) {
-                            PersonAvatar(
-                                cropPath = cropPath,
-                                contentDescription = null,
-                                size = 64.dp,
-                                isPet = isPet,
-                                borderColor = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                }
+                )
             }
 
             Text(
@@ -3350,5 +3561,66 @@ private fun TeachAiReviewSheet(
                 }
             }
         }
+    }
+
+    if (showZoomInspector && active !is TeachAiReviewItemUi.MergePair) {
+        val zoomItem: MediaItem
+        val zoomFaceId: String
+        val zoomCrop: String?
+        val zoomIsPet: Boolean
+        val zbL: Float
+        val zbT: Float
+        val zbR: Float
+        val zbB: Float
+        when (active) {
+            is TeachAiReviewItemUi.PossibleMatch -> {
+                zoomItem = active.item
+                zoomFaceId = active.faceId
+                zoomCrop = active.cropPath
+                zoomIsPet = active.targetPerson.isPet
+                zbL = active.bboxLeft; zbT = active.bboxTop; zbR = active.bboxRight; zbB = active.bboxBottom
+            }
+            is TeachAiReviewItemUi.UncertainOutlier -> {
+                zoomItem = active.item
+                zoomFaceId = active.faceId
+                zoomCrop = active.cropPath
+                zoomIsPet = active.ownerPerson.isPet
+                zbL = active.bboxLeft; zbT = active.bboxTop; zbR = active.bboxRight; zbB = active.bboxBottom
+            }
+            is TeachAiReviewItemUi.SuspiciousUnnamed -> {
+                zoomItem = active.item
+                zoomFaceId = active.faceId
+                zoomCrop = active.cropPath
+                zoomIsPet = active.person.isPet
+                zbL = active.bboxLeft; zbT = active.bboxTop; zbR = active.bboxRight; zbB = active.bboxBottom
+            }
+            is TeachAiReviewItemUi.MergePair -> return
+        }
+        ReviewFaceZoomInspectorDialog(
+            item = zoomItem,
+            targetFaceId = zoomFaceId,
+            title = titleText,
+            subtitle = subText,
+            targetLabel = if (zoomIsPet) "This pet" else "This face",
+            bboxLeft = zbL,
+            bboxTop = zbT,
+            bboxRight = zbR,
+            bboxBottom = zbB,
+            cropPath = zoomCrop,
+            isPet = zoomIsPet,
+            isUnmeteredWifi = isUnmeteredWifi,
+            accentColor = Color(0xFF3B8BFF),
+            negativeLabel = negativeLabel,
+            positiveLabel = positiveLabel,
+            onNegative = {
+                showZoomInspector = false
+                onNegative(active)
+            },
+            onPositive = {
+                showZoomInspector = false
+                onPositive(active)
+            },
+            onDismiss = { showZoomInspector = false }
+        )
     }
 }

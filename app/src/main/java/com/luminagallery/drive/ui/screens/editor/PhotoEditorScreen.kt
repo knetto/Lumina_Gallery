@@ -19,7 +19,10 @@ import android.provider.MediaStore
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -141,10 +144,14 @@ import com.luminagallery.drive.data.repository.ai.AiCreativeBitmapRenderer
 import com.luminagallery.drive.data.repository.ai.DepthSubjectEngine
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.luminagallery.drive.LocalAppContainer
+import com.luminagallery.drive.ui.components.LuminaDialogActionRow
+import com.luminagallery.drive.ui.components.LuminaHyperModalDialog
+import com.luminagallery.drive.ui.components.LuminaSlidingSegmentBar
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.SecureWindowEffect
 import com.luminagallery.drive.ui.components.findActivity
+import com.luminagallery.drive.ui.components.oneUiClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -958,20 +965,21 @@ fun PhotoEditorScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Close glass button
+                // Close frosted darkroom button
                 Box(
                     modifier = Modifier
                         .size(38.dp)
                         .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .clickable(enabled = !isSaving, onClick = ::requestClose),
+                        .background(Color.White.copy(alpha = 0.09f))
+                        .border(0.7.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+                        .oneUiClickable(enabled = !isSaving, pressedScale = 0.86f, onClick = ::requestClose),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Cancel",
                         tint = Color.White,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
 
@@ -985,47 +993,71 @@ fun PhotoEditorScreen(
                             modifier = Modifier
                                 .size(34.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = if (undoStack.isNotEmpty()) 0.12f else 0.05f))
-                                .clickable(enabled = !isSaving && undoStack.isNotEmpty(), onClick = ::performUndo),
+                                .background(Color.White.copy(alpha = if (undoStack.isNotEmpty()) 0.11f else 0.045f))
+                                .border(
+                                    0.65.dp,
+                                    Color.White.copy(alpha = if (undoStack.isNotEmpty()) 0.14f else 0.06f),
+                                    CircleShape
+                                )
+                                .oneUiClickable(
+                                    enabled = !isSaving && undoStack.isNotEmpty(),
+                                    pressedScale = 0.86f,
+                                    onClick = ::performUndo
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.Undo,
                                 contentDescription = "Undo",
-                                tint = Color.White.copy(alpha = if (undoStack.isNotEmpty()) 0.92f else 0.30f),
-                                modifier = Modifier.size(18.dp)
+                                tint = Color.White.copy(alpha = if (undoStack.isNotEmpty()) 0.92f else 0.28f),
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = if (redoStack.isNotEmpty()) 0.12f else 0.05f))
-                                .clickable(enabled = !isSaving && redoStack.isNotEmpty(), onClick = ::performRedo),
+                                .background(Color.White.copy(alpha = if (redoStack.isNotEmpty()) 0.11f else 0.045f))
+                                .border(
+                                    0.65.dp,
+                                    Color.White.copy(alpha = if (redoStack.isNotEmpty()) 0.14f else 0.06f),
+                                    CircleShape
+                                )
+                                .oneUiClickable(
+                                    enabled = !isSaving && redoStack.isNotEmpty(),
+                                    pressedScale = 0.86f,
+                                    onClick = ::performRedo
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.Redo,
                                 contentDescription = "Redo",
-                                tint = Color.White.copy(alpha = if (redoStack.isNotEmpty()) 0.92f else 0.30f),
-                                modifier = Modifier.size(18.dp)
+                                tint = Color.White.copy(alpha = if (redoStack.isNotEmpty()) 0.92f else 0.28f),
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                     }
 
                     AnimatedVisibility(
                         visible = hasAnyEdits,
-                        enter = fadeIn(tween(180)),
-                        exit = fadeOut(tween(150))
+                        enter = fadeIn(tween(180, easing = OneUiMotion.FluidEasing)),
+                        exit = fadeOut(tween(140))
                     ) {
+                        val compareBg by animateColorAsState(
+                            targetValue = if (isComparingOriginal) accentColor else Color.White.copy(alpha = 0.10f),
+                            animationSpec = tween(160),
+                            label = "comparePillBg"
+                        )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(50),
-                                color = if (isComparingOriginal) accentColor else Color.White.copy(alpha = 0.11f),
+                                color = compareBg,
                                 modifier = Modifier
+                                    .border(0.7.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
                                     .clip(RoundedCornerShape(50))
                                     .pointerInput(Unit) {
                                         detectTapGestures(
@@ -1062,28 +1094,36 @@ fun PhotoEditorScreen(
                                 modifier = Modifier
                                     .size(34.dp)
                                     .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.11f))
-                                    .clickable(enabled = !isSaving, onClick = ::resetAll),
+                                    .background(Color.White.copy(alpha = 0.10f))
+                                    .border(0.7.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+                                    .oneUiClickable(enabled = !isSaving, pressedScale = 0.86f, onClick = ::resetAll),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Refresh,
                                     contentDescription = "Reset all",
                                     tint = Color.White.copy(alpha = 0.88f),
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                         }
                     }
                 }
 
-                // Right: Sleek Save Copy pill
+                // Right: Sleek animated Save Copy pill
+                val savePillColor by animateColorAsState(
+                    targetValue = if (hasAnyEdits) accentColor else Color.White.copy(alpha = 0.12f),
+                    animationSpec = tween(220, easing = OneUiMotion.FluidEasing),
+                    label = "savePillColor"
+                )
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = if (hasAnyEdits) accentColor else Color.White.copy(alpha = 0.14f),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable(enabled = !isSaving && transformedBitmap != null, onClick = ::saveCopy)
+                    color = savePillColor,
+                    modifier = Modifier.oneUiClickable(
+                        enabled = !isSaving && transformedBitmap != null,
+                        pressedScale = 0.92f,
+                        onClick = ::saveCopy
+                    )
                 ) {
                     Box(
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
@@ -2106,20 +2146,32 @@ fun PhotoEditorScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                         swatches.forEach { swatch ->
                                             val chosen = markupColor == swatch
+                                            val swatchScale by animateFloatAsState(
+                                                targetValue = if (chosen) 1.18f else 1f,
+                                                animationSpec = spring(dampingRatio = 0.65f, stiffness = 520f),
+                                                label = "swatchScale"
+                                            )
                                             Box(
                                                 modifier = Modifier
                                                     .size(26.dp)
+                                                    .graphicsLayer {
+                                                        scaleX = swatchScale
+                                                        scaleY = swatchScale
+                                                    }
                                                     .clip(CircleShape)
                                                     .background(swatch)
                                                     .border(
-                                                        width = if (chosen) 2.5.dp else 1.dp,
-                                                        color = if (chosen) accentColor else Color.White.copy(alpha = 0.35f),
+                                                        width = if (chosen) 2.2.dp else 1.dp,
+                                                        color = if (chosen) Color.White else Color.White.copy(alpha = 0.30f),
                                                         shape = CircleShape
                                                     )
-                                                    .clickable { markupColor = swatch }
+                                                    .oneUiClickable(pressedScale = 0.86f) {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        markupColor = swatch
+                                                    }
                                             )
                                         }
                                     }
@@ -2132,10 +2184,11 @@ fun PhotoEditorScreen(
                                     }
                                     Surface(
                                         shape = RoundedCornerShape(50),
-                                        color = Color(0xFF22222A),
+                                        color = Color(0xFF1F212A),
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(50))
-                                            .clickable {
+                                            .border(0.7.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
+                                            .oneUiClickable(pressedScale = 0.92f) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 markupBrushNorm = when {
                                                     markupBrushNorm < 0.011f -> 0.016f
                                                     markupBrushNorm < 0.022f -> 0.030f
@@ -2144,7 +2197,7 @@ fun PhotoEditorScreen(
                                             }
                                     ) {
                                         Text(
-                                            text = "Size: $sizeLabel",
+                                            text = "Size · $sizeLabel",
                                             color = Color.White,
                                             fontSize = 11.5.sp,
                                             fontWeight = FontWeight.Medium,
@@ -2157,61 +2210,16 @@ fun PhotoEditorScreen(
                     }
                 }
 
-                // 4. Clean Floating Studio Mode Switcher Pill (Adjust | Filters | Depth | Crop | Markup)
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = Color(0xFF16161C),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                        .border(0.7.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(50))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        EditorTab.entries.forEach { tab ->
-                            val selected = activeTab == tab
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = if (selected) Color(0xFF282832) else Color.Transparent,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(50))
-                                    .clickable {
-                                        if (activeTab != tab) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            activeTab = tab
-                                        }
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(vertical = 9.dp, horizontal = 2.dp),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = tab.icon,
-                                        contentDescription = null,
-                                        tint = if (selected) accentColor else Color.White.copy(alpha = 0.62f),
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(Modifier.width(3.dp))
-                                    Text(
-                                        text = tab.label,
-                                        color = if (selected) Color.White else Color.White.copy(alpha = 0.62f),
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                // 4. Spring-Gliding Floating Studio Mode Switcher Pill (Adjust | Filters | Depth | Crop | Markup)
+                LuminaSlidingSegmentBar(
+                    items = EditorTab.entries,
+                    selectedItem = activeTab,
+                    onSelect = { activeTab = it },
+                    labelOf = { it.label },
+                    iconOf = { it.icon },
+                    activeIconTint = accentColor,
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
             }
         }
 
@@ -2226,85 +2234,91 @@ fun PhotoEditorScreen(
 
     if (showAddTextDialog) {
         var textInput by remember { mutableStateOf("") }
-        AlertDialog(
+        LuminaHyperModalDialog(
             onDismissRequest = { showAddTextDialog = false },
-            containerColor = Color(0xFF232328),
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("Add text label", color = Color.White) },
-            text = {
-                OutlinedTextField(
-                    value = textInput,
-                    onValueChange = { textInput = it },
-                    placeholder = {
-                        Text(
-                            text = "Type caption (drag to move on photo)",
-                            color = Color.White.copy(alpha = 0.55f)
-                        )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        cursorColor = accentColor,
-                        focusedBorderColor = accentColor,
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.35f)
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = textInput.isNotBlank(),
-                    onClick = {
-                        pushUndoCheckpoint()
-                        markupTexts = markupTexts + MarkupTextOverlay(
-                            id = System.currentTimeMillis(),
-                            text = textInput.trim(),
-                            colorArgb = markupColor.toArgb(),
-                            normX = 0.5f,
-                            normY = 0.5f
-                        )
-                        showAddTextDialog = false
-                    }
-                ) { Text("Add", color = accentColor, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAddTextDialog = false }) {
-                    Text("Cancel", color = Color.White.copy(alpha = 0.8f))
+            containerColor = Color(0xFF181A22),
+            borderColor = Color.White.copy(alpha = 0.13f)
+        ) { dismissSmooth ->
+            Text(
+                text = "Add text label",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = Color.White
+            )
+            OutlinedTextField(
+                value = textInput,
+                onValueChange = { textInput = it },
+                placeholder = {
+                    Text(
+                        text = "Type caption (drag to move on photo)",
+                        color = Color.White.copy(alpha = 0.50f)
+                    )
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    cursorColor = accentColor,
+                    focusedBorderColor = accentColor,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.25f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = "Add",
+                primaryEnabled = textInput.isNotBlank(),
+                darkroomStyle = true,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    pushUndoCheckpoint()
+                    markupTexts = markupTexts + MarkupTextOverlay(
+                        id = System.currentTimeMillis(),
+                        text = textInput.trim(),
+                        colorArgb = markupColor.toArgb(),
+                        normX = 0.5f,
+                        normY = 0.5f
+                    )
+                    dismissSmooth()
                 }
-            }
-        )
+            )
+        }
     }
 
     if (showDiscardDialog) {
-        AlertDialog(
+        LuminaHyperModalDialog(
             onDismissRequest = { showDiscardDialog = false },
-            containerColor = Color(0xFF232328),
-            shape = RoundedCornerShape(24.dp),
-            title = { Text("Discard changes?", color = Color.White) },
-            text = {
-                Text(
-                    text = "Your edits haven't been saved yet.",
-                    color = Color.White.copy(alpha = 0.78f)
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDiscardDialog = false
-                        onDismiss()
-                    }
-                ) {
-                    Text("Discard", color = Color(0xFFFF6B6B), fontWeight = FontWeight.SemiBold)
+            containerColor = Color(0xFF181A22),
+            borderColor = Color.White.copy(alpha = 0.13f)
+        ) { dismissSmooth ->
+            Text(
+                text = "Discard changes?",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = Color.White
+            )
+            Text(
+                text = "Your edits haven't been saved yet.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.72f)
+            )
+            LuminaDialogActionRow(
+                secondaryLabel = "Keep editing",
+                primaryLabel = "Discard",
+                primaryDestructive = true,
+                darkroomStyle = true,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    dismissSmooth()
+                    onDismiss()
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDiscardDialog = false }) {
-                    Text("Keep editing", color = Color.White.copy(alpha = 0.85f))
-                }
-            }
-        )
+            )
+        }
     }
 }
 
@@ -2446,6 +2460,21 @@ private fun ProRulerSlider(
         else -> "$pct"
     }
     val activeTint = if (value >= 0f) accentColor else Color(0xFFFFB74D)
+    var isDragging by remember { mutableStateOf(false) }
+    val needleHeightDp by animateDpAsState(
+        targetValue = if (isDragging) 28.dp else 23.dp,
+        animationSpec = OneUiMotion.snappySpring(),
+        label = "rulerNeedleH"
+    )
+    val valueChipBg by animateColorAsState(
+        targetValue = when {
+            isDragging -> activeTint.copy(alpha = 0.22f)
+            abs(value) > 0.01f -> activeTint.copy(alpha = 0.14f)
+            else -> Color.White.copy(alpha = 0.06f)
+        },
+        animationSpec = tween(160),
+        label = "rulerValueChipBg"
+    )
 
     Column(
         modifier = modifier,
@@ -2462,23 +2491,29 @@ private fun ProRulerSlider(
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium
                 ),
-                color = Color.White.copy(alpha = 0.85f)
+                color = Color.White.copy(alpha = if (isDragging) 0.98f else 0.82f)
             )
-            Text(
-                text = valueText,
-                style = TextStyle(
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFeatureSettings = "tnum",
-                    color = if (abs(value) > 0.01f) activeTint else Color.White.copy(alpha = 0.55f)
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = valueChipBg
+            ) {
+                Text(
+                    text = valueText,
+                    style = TextStyle(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                        color = if (abs(value) > 0.01f || isDragging) activeTint else Color.White.copy(alpha = 0.56f)
+                    ),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                 )
-            )
+            }
         }
 
         ComposeCanvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp)
+                .height(36.dp)
                 .pointerInput(minValue, maxValue) {
                     detectTapGestures(
                         onTap = { tap ->
@@ -2493,7 +2528,12 @@ private fun ProRulerSlider(
                 }
                 .pointerInput(minValue, maxValue) {
                     detectHorizontalDragGestures(
-                        onDragStart = { latestOnDragStart() }
+                        onDragStart = {
+                            isDragging = true
+                            latestOnDragStart()
+                        },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false }
                     ) { change, dragAmount ->
                         change.consume()
                         val span = maxValue - minValue
@@ -2518,13 +2558,15 @@ private fun ProRulerSlider(
             val valX = normVal * w
             val zeroX = zeroNorm * w
 
-            // Subtle ticks across full width (41 ticks)
+            // Precision Leica / Apple ticks with gentle edge attenuation
             val tickCount = 40
             for (i in 0..tickCount) {
                 val frac = i.toFloat() / tickCount.toFloat()
                 val x = frac * w
                 val isMajor = i % 5 == 0
                 val isCenter = minValue < 0f && i == tickCount / 2
+                val edgeDist = min(frac, 1f - frac)
+                val edgeFade = (edgeDist / 0.14f).coerceIn(0.28f, 1f)
                 val tickH = when {
                     isCenter -> 16.dp.toPx()
                     isMajor -> 11.dp.toPx()
@@ -2533,10 +2575,10 @@ private fun ProRulerSlider(
                 val inActiveSpan = (x >= min(zeroX, valX) && x <= maxOf(zeroX, valX))
                 drawLine(
                     color = when {
-                        isCenter -> Color.White.copy(alpha = 0.72f)
-                        inActiveSpan -> activeTint.copy(alpha = 0.92f)
-                        isMajor -> Color.White.copy(alpha = 0.34f)
-                        else -> Color.White.copy(alpha = 0.16f)
+                        isCenter -> Color.White.copy(alpha = 0.80f)
+                        inActiveSpan -> activeTint.copy(alpha = 0.94f * edgeFade)
+                        isMajor -> Color.White.copy(alpha = 0.36f * edgeFade)
+                        else -> Color.White.copy(alpha = 0.17f * edgeFade)
                     },
                     start = Offset(x, midY - tickH / 2f),
                     end = Offset(x, midY + tickH / 2f),
@@ -2545,12 +2587,21 @@ private fun ProRulerSlider(
                 )
             }
 
-            // Crisp glowing vertical indicator needle at current position
+            // Soft luminous halo behind needle while scrubbing
             val needleW = 3.2.dp.toPx()
-            val needleH = 24.dp.toPx()
+            val needleH = needleHeightDp.toPx()
+            val needleLeft = (valX - needleW / 2f).coerceIn(0f, w - needleW)
+            if (isDragging) {
+                drawRoundRect(
+                    color = activeTint.copy(alpha = 0.32f),
+                    topLeft = Offset((needleLeft - 3.dp.toPx()).coerceAtLeast(0f), midY - needleH / 2f - 2.dp.toPx()),
+                    size = Size(needleW + 6.dp.toPx(), needleH + 4.dp.toPx()),
+                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                )
+            }
             drawRoundRect(
                 color = Color.White,
-                topLeft = Offset((valX - needleW / 2f).coerceIn(0f, w - needleW), midY - needleH / 2f),
+                topLeft = Offset(needleLeft, midY - needleH / 2f),
                 size = Size(needleW, needleH),
                 cornerRadius = CornerRadius(needleW / 2f, needleW / 2f)
             )
@@ -2565,22 +2616,24 @@ private fun StudioTransformButton(
     active: Boolean,
     onClick: () -> Unit
 ) {
+    val bgColor by animateColorAsState(
+        targetValue = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color(0xFF1A1B23),
+        animationSpec = tween(180),
+        label = "transformBtnBg"
+    )
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
         modifier = Modifier
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
+            .oneUiClickable(pressedScale = 0.88f, hoveredScale = 1.05f, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp)
     ) {
         Box(
             modifier = Modifier
                 .size(44.dp)
                 .clip(CircleShape)
-                .background(
-                    if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
-                    else Color(0xFF1A1A22)
-                )
+                .background(bgColor)
                 .border(
                     width = 0.8.dp,
                     color = if (active) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.12f),

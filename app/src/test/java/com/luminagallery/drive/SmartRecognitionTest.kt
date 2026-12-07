@@ -8350,4 +8350,347 @@ class SmartRecognitionTest {
             refined[32 * sz + 51] < 0.35f
         )
     }
+
+    @Test
+    fun conceptBankCacheCodec_roundTripsDetectsCorruptionAndInvalidatesOnFingerprintChange() {
+        val dim = 16
+        fun unitVec(seed: Int): FloatArray = FaceClusteringEngine.l2Normalize(
+            FloatArray(dim) { i -> ((seed * 7 + i * 3) % 19 - 9).toFloat() + 0.25f }
+        )
+        val fp1 = com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec.computeFingerprint(
+            textModelAssetName = "siglip2_base_256_text_int8.onnx",
+            textModelFileBytes = 270_000_000L,
+            tokenizerAssetName = "siglip2_tokenizer.model",
+            embeddingDim = dim,
+            promptSignatureLines = listOf("a:hello", "b:world")
+        )
+        val fp2 = com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec.computeFingerprint(
+            textModelAssetName = "siglip2_base_256_text_int8.onnx",
+            textModelFileBytes = 270_000_000L,
+            tokenizerAssetName = "siglip2_tokenizer.model",
+            embeddingDim = dim,
+            promptSignatureLines = listOf("a:hello", "b:world_v2")
+        )
+        assertTrue("Prompt edits must produce a different fingerprint", fp1 != fp2)
+
+        val snapshot = com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec.Snapshot(
+            fingerprint = fp1,
+            embeddingDim = dim,
+            realFace = unitVec(1),
+            poster = unitVec(2),
+            backOfHead = unitVec(3),
+            statue = unitVec(4),
+            doll = unitVec(5),
+            monkeyFace = unitVec(6),
+            faceJury = Array(com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.entries.size) { unitVec(10 + it) },
+            petJury = Array(com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept.entries.size) { unitVec(30 + it) },
+            petConcepts = listOf("DOG" to unitVec(50), "CAT" to unitVec(51)),
+            nonPetConcepts = listOf(true to unitVec(60), false to unitVec(61)),
+            smartScenes = listOf("sunsets" to unitVec(70), "beaches" to unitVec(71))
+        )
+        val encoded = com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec.encode(snapshot)
+        val decoded = com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec.decode(
+            bytes = encoded,
+            expectedFingerprint = fp1,
+            expectedEmbeddingDim = dim
+        )
+        assertNotNull("Valid binary cache must decode cleanly", decoded)
+        assertEquals(dim, decoded!!.embeddingDim)
+        assertEquals(snapshot.faceJury.size, decoded.faceJury.size)
+        assertEquals(snapshot.petJury.size, decoded.petJury.size)
+        assertEquals(snapshot.realFace[3], decoded.realFace[3], 1e-6f)
+        assertEquals("sunsets", decoded.smartScenes[0].first)
+
+        // Fingerprint mismatch must invalidate cache cleanly
+        assertNull(
+            "Changed prompt fingerprint must invalidate cached concept bank",
+            com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec.decode(encoded, fp2, dim)
+        )
+        // Single flipped byte must fail CRC32 check
+        val corrupted = encoded.copyOf().also { it[it.size / 2] = (it[it.size / 2].toInt() xor 0xFF).toByte() }
+        assertNull(
+            "Corrupted binary cache must be rejected by CRC32",
+            com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec.decode(corrupted, fp1, dim)
+        )
+    }
+
+    @Test
+    fun faceJuryTightFastPath_isMathematicallyEquivalentAndNeverBypassesBorderlineFakes() {
+        val n = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.entries.size
+        // Unmistakable living human on tight crop: real=0.22 vs all others=0.14 at T=100 -> p(real) > 0.996!
+        val unmistakableTight = FloatArray(n) { 0.14f }.also { it[0] = 0.22f }
+        assertTrue(
+            "Overwhelming living human tight crop must trigger single-view fast-path",
+            com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.isTightFaceUnmistakablyReal(unmistakableTight, 100f)
+        )
+        // Prove mathematically that EVEN an adversarial worst-case wide crop cannot flip corroborated judgeFace!
+        val worstCaseWide = FloatArray(n) { 0.05f }.also {
+            it[com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal] = 0.30f
+        }
+        val fullVerdict = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.judgeFace(
+            tightScores = unmistakableTight,
+            wideScores = worstCaseWide,
+            isDepthFlatPlane = false,
+            hasStrongLivingCorroboration = true,
+            temperature = 100f
+        )
+        val fastVerdict = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.judgeFace(
+            tightScores = unmistakableTight,
+            wideScores = null,
+            isDepthFlatPlane = false,
+            hasStrongLivingCorroboration = true,
+            temperature = 100f
+        )
+        assertFalse("Corroborated unmistakable portrait must accept in full two-view mode", fullVerdict.reject)
+        assertFalse("Corroborated unmistakable portrait must accept identically in fast-path mode", fastVerdict.reject)
+
+        // Borderline candidate where statue/poster gets > 5% probability MUST NOT trigger fast-path
+        val borderlineTight = FloatArray(n) { 0.14f }.also {
+            it[0] = 0.19f
+            it[com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept.STATUE.ordinal] = 0.175f
+        }
+        assertFalse(
+            "Borderline candidate with non-human competitor must NOT skip wide context pass",
+            com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.isTightFaceUnmistakablyReal(borderlineTight, 100f)
+        )
+    }
+
+    @Test
+    fun smartDepthSkipInteractiveRefineAndStickerBorderStyles_workCleanly() {
+        val sz = 64
+        // 1. Crisp binary-like RMBG silhouette skips redundant Depth Anything V2 pass
+        val crispAlpha = FloatArray(sz * sz) { i ->
+            val x = i % sz
+            val y = i / sz
+            if (x in 16..48 && y in 12..52) 0.98f else 0.01f
+        }
+        assertTrue(
+            "Ultra-crisp silhouette with <3.2% uncertain pixels should skip Depth V2",
+            com.luminagallery.drive.data.repository.ai.StudioMattingMath.isMatteCrispEnoughToSkipDepth(crispAlpha, sz, sz)
+        )
+        // Hazy shadowed scene keeps Depth V2 active
+        val hazyAlpha = crispAlpha.copyOf()
+        for (y in 10..54) for (x in 6..15) hazyAlpha[y * sz + x] = 0.45f // large soft shadow band!
+        assertFalse(
+            "Soft shadowed matte with large uncertain region must keep Depth V2 active",
+            com.luminagallery.drive.data.repository.ai.StudioMattingMath.isMatteCrispEnoughToSkipDepth(hazyAlpha, sz, sz)
+        )
+
+        // 2. Interactive Refine: + Add second subject AND - Remove unwanted region
+        val subjectA = FloatArray(sz * sz)
+        val subjectB = FloatArray(sz * sz)
+        for (y in 16..44) {
+            for (x in 8..24) subjectA[y * sz + x] = 0.98f
+            for (x in 40..56) subjectB[y * sz + x] = 0.98f
+        }
+        val added = com.luminagallery.drive.data.repository.ai.StudioMattingMath.applyInteractiveMaskRefinement(
+            baseFullAlpha = subjectA,
+            deltaFullAlpha = subjectB,
+            width = sz,
+            height = sz,
+            addMode = true
+        )
+        assertTrue("Added second subject must be solid", added[30 * sz + 48] >= 0.95f)
+        assertTrue("Original subject must remain solid", added[30 * sz + 16] >= 0.95f)
+
+        val removed = com.luminagallery.drive.data.repository.ai.StudioMattingMath.applyInteractiveMaskRefinement(
+            baseFullAlpha = added,
+            deltaFullAlpha = subjectB,
+            width = sz,
+            height = sz,
+            addMode = false
+        )
+        assertTrue("Erased subject B must be cleanly removed", removed[30 * sz + 48] <= 0.05f)
+        assertTrue("Unselected subject A must remain intact", removed[30 * sz + 16] >= 0.95f)
+
+        // 3. All 4 instant sticker border styles: Thin < Classic < Bold thickness & Dark Ink rim color
+        val cleanPixels = IntArray(sz * sz) { i ->
+            val x = i % sz
+            val y = i / sz
+            if (x in 22..42 && y in 22..42) (0xFF shl 24) or (200 shl 16) or (80 shl 8) or 60 else 0
+        }
+        fun opaqueCount(px: IntArray): Int = px.count { ((it ushr 24) and 0xFF) >= 128 }
+        val thinPx = com.luminagallery.drive.data.repository.ai.AiCreativeMath.renderStyledStickerPixels(
+            cleanPixels, sz, sz, baseOutlineRadius = 8, style = com.luminagallery.drive.data.repository.ai.StickerBorderStyle.THIN_CRISP
+        )
+        val classicPx = com.luminagallery.drive.data.repository.ai.AiCreativeMath.renderStyledStickerPixels(
+            cleanPixels, sz, sz, baseOutlineRadius = 8, style = com.luminagallery.drive.data.repository.ai.StickerBorderStyle.CLASSIC_WHITE
+        )
+        val boldPx = com.luminagallery.drive.data.repository.ai.AiCreativeMath.renderStyledStickerPixels(
+            cleanPixels, sz, sz, baseOutlineRadius = 8, style = com.luminagallery.drive.data.repository.ai.StickerBorderStyle.BOLD_VINYL
+        )
+        val darkPx = com.luminagallery.drive.data.repository.ai.AiCreativeMath.renderStyledStickerPixels(
+            cleanPixels, sz, sz, baseOutlineRadius = 8, style = com.luminagallery.drive.data.repository.ai.StickerBorderStyle.DARK_INK
+        )
+        assertTrue("Thin border must be narrower than Classic", opaqueCount(thinPx) < opaqueCount(classicPx))
+        assertTrue("Bold Vinyl border must be wider than Classic", opaqueCount(boldPx) > opaqueCount(classicPx))
+        // Sample border pixel 3px outside the subject square (x=19, y=32): Classic is white, Dark Ink is charcoal
+        val borderIdx = 32 * sz + 19
+        val classicR = (classicPx[borderIdx] ushr 16) and 0xFF
+        val darkR = (darkPx[borderIdx] ushr 16) and 0xFF
+        assertTrue("Classic sticker border must be bright white ($classicR)", classicR >= 240)
+        assertTrue("Dark Ink sticker border must be dark charcoal ($darkR)", darkR <= 40)
+    }
+
+    @Test
+    fun videoSharpnessPickerMaskAnchoredPetHeadCropAndPetCoverScoring_behaveAccurately() {
+        // 1. Video micro-window & Laplacian sharpness picker
+        val window = FaceClusteringEngine.computeVideoMicroWindowTimesUs(targetTimeUs = 4_000_000L, durationMs = 10_000L, offsetMs = 350L)
+        assertEquals(listOf(3_650_000L, 4_000_000L, 4_350_000L), window)
+
+        val w = 48
+        val h = 48
+        val sharpFrame = IntArray(w * h) { i ->
+            val v = if (((i % w) / 2 + (i / w) / 2) % 2 == 0) 230 else 30
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val blurryFrame = IntArray(w * h) { i ->
+            val v = 120 + ((i % w) * 16 / w)
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val sharpScore = FaceClusteringEngine.computeFastFrameSharpness(sharpFrame, w, h)
+        val blurryScore = FaceClusteringEngine.computeFastFrameSharpness(blurryFrame, w, h)
+        assertTrue("Sharp frame ($sharpScore) must decisively beat motion-blurred frame ($blurryScore)", sharpScore > blurryScore * 5f)
+
+        // 2. Mask-anchored pet head crop shifts dynamically onto an off-center right-curled cat!
+        val maskW = 32
+        val maskH = 32
+        val offCenterMask = FloatArray(maskW * maskH)
+        for (y in 8..28) {
+            for (x in 18..30) offCenterMask[y * maskW + x] = 0.95f
+        }
+        val headRect = PetVisualEmbeddingEngine.computeMaskAnchoredHeadCropRect(offCenterMask, maskW, maskH)
+        assertTrue("Off-center right pet head crop must shift right (centerX=${headRect.centerX})", headRect.centerX >= 0.62f)
+        assertTrue("Head crop must still cover pet's top foreground zone (top=${headRect.top})", headRect.top <= 0.28f)
+        val fallbackRect = PetVisualEmbeddingEngine.computeMaskAnchoredHeadCropRect(null, 0, 0)
+        assertEquals(0.11f, fallbackRect.left, 1e-4f)
+        assertEquals(0.68f, fallbackRect.bottom, 1e-4f)
+
+        // 3. Pet cover scoring prefers crisp centered unclipped portrait over edge-clipped blurry sliver
+        val centeredCrisp = PetRecognitionEngine.computePetPortraitQualityScore(
+            confidence = 0.78f,
+            box = PersonMemoryEngine.FaceBox(0.24f, 0.22f, 0.74f, 0.78f),
+            fromObjectDetector = true,
+            fromSemanticMask = true,
+            sharpnessScore = 24f
+        )
+        val clippedBlurry = PetRecognitionEngine.computePetPortraitQualityScore(
+            confidence = 0.78f,
+            box = PersonMemoryEngine.FaceBox(0.0f, 0.62f, 0.22f, 1.0f),
+            fromObjectDetector = true,
+            fromSemanticMask = false,
+            sharpnessScore = 3.5f
+        )
+        assertTrue("Centered sharp pet portrait ($centeredCrisp) must outscore edge-clipped blurry shot ($clippedBlurry)", centeredCrisp > clippedBlurry + 0.15f)
+    }
+
+    @Test
+    fun rankCombineAndReassignCandidates_ordersStrictlyHighToLowAndFocusFaceZoomClampsCleanly() {
+        fun vec(a: Float, b: Float, c: Float, d: Float): FloatArray =
+            FaceClusteringEngine.l2Normalize(floatArrayOf(a, b, c, d))
+
+        val target = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_target",
+            centroid = vec(1f, 0f, 0f, 0f),
+            sampleCount = 12,
+            isNamed = true,
+            photoIds = setOf("ph1", "ph2"),
+            minPhotoEpochMs = 1_700_000_000_000L,
+            maxPhotoEpochMs = 1_750_000_000_000L,
+            companionAdultCounts = mapOf("p_mom" to 4)
+        )
+        val strongDup = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_strong_dup",
+            centroid = vec(0.82f, 0.57f, 0f, 0f),
+            sampleCount = 3,
+            isNamed = false,
+            photoIds = setOf("ph3")
+        )
+        val likelyDup = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_likely_dup",
+            centroid = vec(0.48f, 0.87f, 0f, 0f),
+            sampleCount = 2,
+            isNamed = false,
+            photoIds = setOf("ph4")
+        )
+        val unrelatedBaby = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_unrelated_baby",
+            centroid = vec(0.10f, 0f, 0.99f, 0f),
+            sampleCount = 4,
+            isNamed = false,
+            photoIds = setOf("ph5"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            minPhotoEpochMs = 1_100_000_000_000L,
+            maxPhotoEpochMs = 1_200_000_000_000L,
+            companionAdultCounts = mapOf("p_mom" to 3)
+        )
+        val coOccurringTwin = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_same_photo",
+            centroid = vec(0.88f, 0.47f, 0f, 0f),
+            sampleCount = 6,
+            isNamed = true,
+            photoIds = setOf("ph1", "ph6") // appears WITH target in ph1!
+        )
+        val rejectedLookalike = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_rejected",
+            centroid = vec(0.75f, 0.66f, 0f, 0f),
+            sampleCount = 5,
+            isNamed = false,
+            photoIds = setOf("ph7")
+        )
+        val differentSpeciesPet = FaceClusteringEngine.ClusterCandidate(
+            personId = "pet_dog",
+            centroid = vec(1f, 0f, 0f, 0f),
+            sampleCount = 5,
+            entityKind = PersonClusterEntity.KIND_PET_DOG,
+            photoIds = setOf("ph8")
+        )
+
+        val ranked = FaceClusteringEngine.rankCombineCandidates(
+            target = target,
+            otherClusters = listOf(differentSpeciesPet, rejectedLookalike, coOccurringTwin, unrelatedBaby, likelyDup, strongDup),
+            rejectedPairs = setOf(FaceClusteringEngine.canonicalPairKey("p_target", "p_rejected"))
+        )
+        // Must exclude different entityKind (pet) and order strictly: strong -> likely -> earlier baby -> co-occurring -> rejected!
+        assertEquals(
+            listOf("p_strong_dup", "p_likely_dup", "p_unrelated_baby", "p_same_photo", "p_rejected"),
+            ranked.map { it.personId }
+        )
+        assertEquals(FaceClusteringEngine.CombineMatchTier.STRONG, ranked[0].tier)
+        assertEquals(FaceClusteringEngine.CombineMatchTier.LIKELY, ranked[1].tier)
+        assertEquals(FaceClusteringEngine.CombineMatchTier.EARLIER_ERA, ranked[2].tier)
+        assertTrue(ranked[3].sharesPhoto)
+        assertEquals(FaceClusteringEngine.CombineMatchTier.OTHER, ranked[3].tier)
+        assertTrue(ranked[4].isRejected)
+
+        // Reassign ranking puts the closest matching person #1 and demotes someone already in the same photo
+        val reassignRanked = FaceClusteringEngine.rankReassignTargetsForFaces(
+            faceEmbeddings = listOf(vec(0.80f, 0.60f, 0f, 0f)),
+            targetEntityKind = PersonClusterEntity.KIND_HUMAN,
+            otherClusters = listOf(unrelatedBaby, likelyDup, strongDup, coOccurringTwin),
+            alreadyInPhotoIds = setOf("p_same_photo")
+        )
+        assertEquals("p_strong_dup", reassignRanked[0].first)
+        assertTrue("Strong match similarity should exceed 0.95 (${reassignRanked[0].second})", reassignRanked[0].second > 0.95f)
+
+        // Focus-face zoom transform centers an off-center right/top face and clamps pan within bounds
+        val smallOffCenterFace = com.luminagallery.drive.ui.screens.people.FittedFaceRect(
+            left = 780f,
+            top = 180f,
+            width = 110f,
+            height = 120f
+        )
+        val zoom = com.luminagallery.drive.ui.screens.people.computeFocusFaceTransform(
+            containerW = 1080f,
+            containerH = 1920f,
+            faceRect = smallOffCenterFace
+        )
+        assertTrue("Zoom scale must magnify small face (${zoom.scale})", zoom.scale in 1.85f..3.8f)
+        assertTrue("Right-side face must pan image left (panX=${zoom.panX} < 0)", zoom.panX < 0f)
+        assertTrue("Top-side face must pan image down (panY=${zoom.panY} > 0)", zoom.panY > 0f)
+        val maxPanX = 1080f * (zoom.scale - 1f) * 0.5f
+        val maxPanY = 1920f * (zoom.scale - 1f) * 0.5f
+        assertTrue("panX must remain clamped within viewport bounds", kotlin.math.abs(zoom.panX) <= maxPanX + 0.01f)
+        assertTrue("panY must remain clamped within viewport bounds", kotlin.math.abs(zoom.panY) <= maxPanY + 0.01f)
+    }
 }

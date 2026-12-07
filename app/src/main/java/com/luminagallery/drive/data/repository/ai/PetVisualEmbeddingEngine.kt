@@ -244,14 +244,20 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 val targetDim = expectedDinoDim
                 if (bodyVec != null && (bodyVec.size == targetDim || bodyVec.size == DINOV2_BASE_DIM || bodyVec.size == DINOV2_DIM)) {
                     val actualDim = bodyVec.size
-                    // Dual-crop Head/Upper-Body + Whole-Body DINOv2 Fusion (benchmarked +3.6% body<->closeup
-                    // recall and +2.2% same-breed margin on Oxford cats & dogs!)
+                    // Dual-crop Mask-Anchored Head/Upper-Body + Whole-Body DINOv2 Fusion (anchors dynamically
+                    // onto the upper foreground silhouette so off-center curled pets get a crisp head lock!)
                     val fused = if (petCrop.width >= 120 && petCrop.height >= 120) {
-                        val hx0 = (petCrop.width * 0.11f).toInt().coerceIn(0, petCrop.width - 16)
-                        val hx1 = (petCrop.width * 0.89f).toInt().coerceIn(hx0 + 16, petCrop.width)
-                        val hy1 = (petCrop.height * 0.68f).toInt().coerceIn(16, petCrop.height)
+                        val headBox = computeMaskAnchoredHeadCropRect(
+                            mask = foregroundMask,
+                            maskWidth = maskWidth,
+                            maskHeight = maskHeight
+                        )
+                        val hx0 = (petCrop.width * headBox.left).toInt().coerceIn(0, petCrop.width - 16)
+                        val hy0 = (petCrop.height * headBox.top).toInt().coerceIn(0, petCrop.height - 16)
+                        val hx1 = (petCrop.width * headBox.right).toInt().coerceIn(hx0 + 16, petCrop.width)
+                        val hy1 = (petCrop.height * headBox.bottom).toInt().coerceIn(hy0 + 16, petCrop.height)
                         val headRaw = runCatching {
-                            Bitmap.createBitmap(petCrop, hx0, 0, hx1 - hx0, hy1)
+                            Bitmap.createBitmap(petCrop, hx0, hy0, hx1 - hx0, hy1 - hy0)
                         }.getOrNull()
                         val headScaled = if (headRaw != null) {
                             try {
@@ -273,10 +279,10 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                                         mask = foregroundMask,
                                         maskWidth = maskWidth,
                                         maskHeight = maskHeight,
-                                        normLeft = 0.11f,
-                                        normTop = 0f,
-                                        normRight = 0.89f,
-                                        normBottom = 0.68f
+                                        normLeft = headBox.left,
+                                        normTop = headBox.top,
+                                        normRight = headBox.right,
+                                        normBottom = headBox.bottom
                                     )
                                 }
                                 runDinoSinglePass(dino, pixels, w, h, flipHorizontal = false)
@@ -515,6 +521,95 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     pixels[pxRow + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                 }
             }
+        }
+
+        /**
+         * Pure-Kotlin dynamic head/upper-body crop anchor for dual-crop DINOv2 pet Re-ID:
+         * locates the pet's upper-62% foreground silhouette inside [mask] so curled or off-center
+         * pets get a crisp head/face zoom rather than slicing off ears or capturing empty background.
+         * Falls back to the calibrated default `(0.11, 0.0, 0.89, 0.68)` when no valid mask exists.
+         */
+        internal fun computeMaskAnchoredHeadCropRect(
+            mask: FloatArray?,
+            maskWidth: Int,
+            maskHeight: Int
+        ): PersonMemoryEngine.FaceBox {
+            val defaultBox = PersonMemoryEngine.FaceBox(0.11f, 0f, 0.89f, 0.68f)
+            if (mask == null || maskWidth < 8 || maskHeight < 8 || mask.size < maskWidth * maskHeight) {
+                return defaultBox
+            }
+            var fgCount = 0
+            var minX = maskWidth
+            var maxX = -1
+            var minY = maskHeight
+            var maxY = -1
+            for (y in 0 until maskHeight) {
+                val row = y * maskWidth
+                for (x in 0 until maskWidth) {
+                    if (mask[row + x] >= 0.35f) {
+                        fgCount++
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            val total = maskWidth * maskHeight
+            if (fgCount < (total * 0.06f).toInt().coerceAtLeast(8) || maxX <= minX || maxY <= minY) {
+                return defaultBox
+            }
+            val fgSpanX = (maxX - minX + 1).toFloat() / maskWidth.toFloat()
+            val fgSpanY = (maxY - minY + 1).toFloat() / maskHeight.toFloat()
+            if (fgSpanX < 0.14f || fgSpanY < 0.14f) return defaultBox
+
+            // Lock horizontally onto the upper 62% of the foreground pet silhouette (head + ears + chest)
+            val upperEndY = (minY + ((maxY - minY) * 0.62f)).toInt().coerceIn(minY, maxY)
+            var headMinX = maskWidth
+            var headMaxX = -1
+            var upperCount = 0
+            for (y in minY..upperEndY) {
+                val row = y * maskWidth
+                for (x in minX..maxX) {
+                    if (mask[row + x] >= 0.35f) {
+                        upperCount++
+                        if (x < headMinX) headMinX = x
+                        if (x > headMaxX) headMaxX = x
+                    }
+                }
+            }
+            if (upperCount < 6 || headMaxX <= headMinX) {
+                headMinX = minX
+                headMaxX = maxX
+            }
+
+            val invW = 1f / maskWidth.toFloat()
+            val invH = 1f / maskHeight.toFloat()
+            val rawL = headMinX * invW
+            val rawR = (headMaxX + 1) * invW
+            val rawT = minY * invH
+            val rawB = (upperEndY + 1) * invH
+
+            val padX = (rawR - rawL) * 0.12f
+            val padY = (rawB - rawT) * 0.10f
+            var left = (rawL - padX).coerceIn(0f, 1f)
+            var right = (rawR + padX).coerceIn(0f, 1f)
+            var top = (rawT - padY).coerceIn(0f, 1f)
+            var bottom = (rawB + padY).coerceIn(0f, 1f)
+
+            // Guarantee a safe minimum crop size (>= 42% each axis) so we never over-zoom onto one ear tip
+            val minSpan = 0.42f
+            if (right - left < minSpan) {
+                val cx = (left + right) * 0.5f
+                left = (cx - minSpan * 0.5f).coerceIn(0f, 1f - minSpan)
+                right = (left + minSpan).coerceAtMost(1f)
+            }
+            if (bottom - top < minSpan) {
+                val cy = (top + bottom) * 0.5f
+                top = (cy - minSpan * 0.5f).coerceIn(0f, 1f - minSpan)
+                bottom = (top + minSpan).coerceAtMost(1f)
+            }
+            return PersonMemoryEngine.FaceBox(left, top, right, bottom)
         }
 
         /**

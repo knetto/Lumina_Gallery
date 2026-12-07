@@ -16,6 +16,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.unit.dp
+import com.luminagallery.drive.ui.components.SYSTEM_EDGE_BACK_GUARD_DP
+import com.luminagallery.drive.ui.components.isInSystemEdgeBackZone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -105,9 +107,13 @@ internal fun Modifier.viewerVerticalGestures(
     onDismiss: () -> Unit,
     onDetails: () -> Unit
 ): Modifier = pointerInput(drag) {
+    val edgeGuardPx = SYSTEM_EDGE_BACK_GUARD_DP.dp.toPx()
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         if (!canStart()) return@awaitEachGesture
+        if (isInSystemEdgeBackZone(down.position.x, size.width.toFloat(), edgeGuardPx)) {
+            return@awaitEachGesture
+        }
 
         val velocity = VelocityTracker().apply { addPointerInputChange(down) }
         var direction = 0

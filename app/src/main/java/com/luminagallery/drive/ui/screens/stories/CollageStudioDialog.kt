@@ -1,8 +1,10 @@
 package com.luminagallery.drive.ui.screens.stories
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -57,6 +59,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,19 +71,37 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.data.repository.CollageLayoutMath
 import com.luminagallery.drive.data.repository.CollageLayoutMode
@@ -173,12 +195,15 @@ internal fun CollageStudioDialog(
     dayBuckets: List<StoryDayBucket>,
     trips: List<GalleryStory>,
     isUnmeteredWifi: Boolean,
+    originBoundsInScreen: Rect? = null,
+    originCornerRadius: Dp = 20.dp,
     onCompletedMessage: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val container = LocalAppContainer.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
     var items by remember(request) {
@@ -200,6 +225,52 @@ internal fun CollageStudioDialog(
     var swapIndex by remember { mutableStateOf<Int?>(null) }
     var showPhotoPicker by remember(request) { mutableStateOf(request.openPickerImmediately || items.size < 2) }
     var isExporting by remember { mutableStateOf(false) }
+
+    // HyperOS rect-to-rect card morph open & return animation
+    val openMorphAnim = remember(request) { Animatable(0f) }
+    val closeMorphAnim = remember(request) { Animatable(0f) }
+    var isDismissing by remember(request) { mutableStateOf(false) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var dialogOriginInScreen by remember { mutableStateOf(Offset.Zero) }
+    val originCornerPx = with(density) { originCornerRadius.toPx() }
+    val hasMeasuredContainer = containerSize.width > 0 && containerSize.height > 0
+    val localOriginRect = remember(originBoundsInScreen, dialogOriginInScreen) {
+        originBoundsInScreen?.let { r ->
+            if (r.width > 4f && r.height > 4f) {
+                Rect(
+                    left = r.left - dialogOriginInScreen.x,
+                    top = r.top - dialogOriginInScreen.y,
+                    right = r.right - dialogOriginInScreen.x,
+                    bottom = r.bottom - dialogOriginInScreen.y
+                )
+            } else null
+        }
+    }
+    LaunchedEffect(request) {
+        openMorphAnim.snapTo(0f)
+        openMorphAnim.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(
+                durationMillis = OneUiMotion.MORPH_OPEN_MS,
+                easing = OneUiMotion.MorphOpenEasing
+            )
+        )
+    }
+    fun dismissSmooth() {
+        if (isExporting || isDismissing) return
+        isDismissing = true
+        scope.launch {
+            closeMorphAnim.snapTo(0f)
+            closeMorphAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = OneUiMotion.MORPH_CLOSE_MS,
+                    easing = OneUiMotion.MorphCloseEasing
+                )
+            )
+            onDismiss()
+        }
+    }
 
     val ambientGlowColor by animateColorAsState(
         targetValue = Color(backdrop.endArgb).copy(alpha = 0.45f),
@@ -243,7 +314,7 @@ internal fun CollageStudioDialog(
                 if (saveToGallery) {
                     container.localMediaRepository.notifyPermissionChanged()
                     onCompletedMessage("Saved collage to Pictures/LuminaGallery")
-                    onDismiss()
+                    dismissSmooth()
                 } else {
                     shareSingleUri(context, uri, "image/jpeg")
                 }
@@ -283,7 +354,7 @@ internal fun CollageStudioDialog(
     }
 
     Dialog(
-        onDismissRequest = { if (!isExporting) onDismiss() },
+        onDismissRequest = { dismissSmooth() },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -291,37 +362,126 @@ internal fun CollageStudioDialog(
             dismissOnClickOutside = false
         )
     ) {
+        val dialogView = LocalView.current
+        SideEffect {
+            (dialogView.parent as? DialogWindowProvider)?.window?.setDimAmount(0f)
+        }
+        BackHandler(enabled = !isExporting && !isDismissing) {
+            dismissSmooth()
+        }
+        val dialogLocBuf = remember { IntArray(2) }
+        val cw = containerSize.width.toFloat().coerceAtLeast(1f)
+        val ch = containerSize.height.toFloat().coerceAtLeast(1f)
+        val fullRect = Rect(0f, 0f, cw, ch)
+        val fallbackCardRect = remember(cw, ch) {
+            val w = cw * 0.88f
+            val h = ch * 0.88f
+            Rect((cw - w) * 0.5f, (ch - h) * 0.5f, (cw + w) * 0.5f, (ch + h) * 0.5f)
+        }
+        val hasOrigin = localOriginRect != null
+        val targetCardRect = localOriginRect ?: fallbackCardRect
+        val morphTransform = if (isDismissing) {
+            StoryMorphMath.computeRectMorphTransform(
+                containerW = cw,
+                containerH = ch,
+                fromRect = fullRect,
+                toRect = targetCardRect,
+                fromCornerPx = 0f,
+                toCornerPx = originCornerPx,
+                progress = closeMorphAnim.value,
+                isClosing = true,
+                hasOrigin = hasOrigin
+            )
+        } else {
+            StoryMorphMath.computeRectMorphTransform(
+                containerW = cw,
+                containerH = ch,
+                fromRect = targetCardRect,
+                toRect = fullRect,
+                fromCornerPx = originCornerPx,
+                toCornerPx = 0f,
+                progress = openMorphAnim.value,
+                isClosing = false,
+                hasOrigin = hasOrigin
+            )
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF07070A))
+                .onSizeChanged { containerSize = it }
+                .onGloballyPositioned {
+                    dialogView.getLocationOnScreen(dialogLocBuf)
+                    val ox = dialogLocBuf[0].toFloat()
+                    val oy = dialogLocBuf[1].toFloat()
+                    if (dialogOriginInScreen.x != ox || dialogOriginInScreen.y != oy) {
+                        dialogOriginInScreen = Offset(ox, oy)
+                    }
+                }
+                .background(Color.Black.copy(alpha = if (hasMeasuredContainer) morphTransform.backdropAlpha else 0f))
         ) {
-            // Soft radial ambient darkroom halo reacting to backdrop choice
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(420.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(ambientGlowColor, Color.Transparent)
-                        )
-                    )
-            )
-
-            Column(
-                modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        scaleX = morphTransform.scale
+                        scaleY = morphTransform.scale
+                        translationX = morphTransform.translationX
+                        translationY = morphTransform.translationY
+                        alpha = if (hasMeasuredContainer) morphTransform.contentAlpha else 0f
+                        if (morphTransform.needsClip) {
+                            clip = true
+                            val r = morphTransform.localCornerRadiusPx
+                            val cl = morphTransform.clipLeft
+                            val ct = morphTransform.clipTop
+                            val cr = morphTransform.clipRight
+                            val cb = morphTransform.clipBottom
+                            shape = object : Shape {
+                                override fun createOutline(
+                                    size: Size,
+                                    layoutDirection: LayoutDirection,
+                                    density: Density
+                                ): Outline = Outline.Rounded(
+                                    RoundRect(
+                                        left = cl,
+                                        top = ct,
+                                        right = cr,
+                                        bottom = cb,
+                                        cornerRadius = CornerRadius(r, r)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    .background(Color(0xFF07070A))
             ) {
-                // Top Studio Toolbar
-                Row(
+                // Soft radial ambient darkroom halo reacting to backdrop choice
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .height(420.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(ambientGlowColor, Color.Transparent)
+                            )
+                        )
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
                 ) {
-                    IconButton(onClick = { if (!isExporting) onDismiss() }) {
+                    // Top Studio Toolbar
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { dismissSmooth() }) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -921,6 +1081,7 @@ internal fun CollageStudioDialog(
                 }
             }
         }
+        }
     }
 
     if (showPhotoPicker) {
@@ -944,7 +1105,7 @@ internal fun CollageStudioDialog(
             },
             onDismiss = {
                 showPhotoPicker = false
-                if (items.size < 2) onDismiss()
+                if (items.size < 2) dismissSmooth()
             }
         )
     }
