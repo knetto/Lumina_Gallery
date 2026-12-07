@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -112,6 +113,8 @@ import com.luminagallery.drive.ui.components.LocalScreenRootCoords
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.TrashConfirmMode
 import com.luminagallery.drive.ui.components.computeSettledScreenBounds
+import com.luminagallery.drive.ui.components.luminaStaggeredReveal
+import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -449,6 +452,7 @@ fun CleanOutScreen(
                 }
             }
         } else {
+            val cleanOutStagger = rememberLuminaStaggerState(uiState.isScanning)
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -461,7 +465,18 @@ fun CleanOutScreen(
                     Surface(
                         shape = RoundedCornerShape(26.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .luminaStaggeredReveal(
+                                key = "cleanout_hero",
+                                index = 0,
+                                state = cleanOutStagger,
+                                stepMs = 24L,
+                                maxSteps = 5,
+                                slideY = 10.dp,
+                                startScale = 0.985f,
+                                durationMs = 240
+                            )
                     ) {
                         Column(
                             modifier = Modifier.padding(22.dp),
@@ -541,13 +556,23 @@ fun CleanOutScreen(
                 }
 
                 // Smart Suggestion Categories
-                items(
+                itemsIndexed(
                     items = uiState.groups,
-                    key = { it.category.name }
-                ) { group ->
+                    key = { _, it -> it.category.name }
+                ) { idx, group ->
                     CleanOutCategoryCard(
                         group = group,
-                        onReviewClick = { reviewingCategory = group.category }
+                        onReviewClick = { reviewingCategory = group.category },
+                        modifier = Modifier.luminaStaggeredReveal(
+                            key = group.category.name,
+                            index = idx + 1,
+                            state = cleanOutStagger,
+                            stepMs = 26L,
+                            maxSteps = 5,
+                            slideY = 12.dp,
+                            startScale = 0.98f,
+                            durationMs = 240
+                        )
                     )
                 }
 
@@ -665,7 +690,8 @@ fun CleanOutScreen(
 @Composable
 private fun CleanOutCategoryCard(
     group: CleanOutGroup,
-    onReviewClick: () -> Unit
+    onReviewClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val imageLoader = LocalGalleryImageLoader.current
@@ -680,7 +706,7 @@ private fun CleanOutCategoryCard(
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(24.dp))
             .clickable(onClick = onReviewClick)

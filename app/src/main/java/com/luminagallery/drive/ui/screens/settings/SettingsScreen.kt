@@ -112,7 +112,9 @@ import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.LuminaSwitch
 import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PersonAvatar
+import com.luminagallery.drive.ui.components.luminaStaggeredReveal
 import com.luminagallery.drive.ui.components.oneUiClickable
+import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 import com.luminagallery.drive.widget.LuminaPhotoWidgetProvider
 import com.luminagallery.drive.widget.WidgetManagerSheetContent
 import com.luminagallery.drive.widget.listPlacedWidgets
@@ -333,6 +335,7 @@ fun SettingsScreen(
             )
         }
     ) { innerPadding ->
+        val settingsStagger = rememberLuminaStaggerState()
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -342,7 +345,19 @@ fun SettingsScreen(
         ) {
             // 1. CLOUD & SYNC (Samsung "Cloud sync" style top card — NO JSON Import)
             item(key = "section_cloud") {
-                OneUiSettingsSection(title = "Cloud sync") {
+                OneUiSettingsSection(
+                    title = "Cloud sync",
+                    modifier = Modifier.luminaStaggeredReveal(
+                        key = "section_cloud",
+                        index = 0,
+                        state = settingsStagger,
+                        stepMs = 26L,
+                        maxSteps = 5,
+                        slideY = 10.dp,
+                        startScale = 0.985f,
+                        durationMs = 240
+                    )
+                ) {
                     OneUiAccountRow(
                         account = configuredAccount,
                         onSignInClick = { startGoogleSignIn(appDataUpgradeOnly = false) },
@@ -445,7 +460,19 @@ fun SettingsScreen(
 
             // 1B. PRIVACY & SECURITY
             item(key = "section_privacy") {
-                OneUiSettingsSection(title = "Privacy & security") {
+                OneUiSettingsSection(
+                    title = "Privacy & security",
+                    modifier = Modifier.luminaStaggeredReveal(
+                        key = "section_privacy",
+                        index = 1,
+                        state = settingsStagger,
+                        stepMs = 26L,
+                        maxSteps = 5,
+                        slideY = 10.dp,
+                        startScale = 0.985f,
+                        durationMs = 240
+                    )
+                ) {
                     OneUiToggleRow(
                         title = "Lock hidden albums",
                         subtitle = "Require fingerprint, face, or screen PIN to view or unhide private albums (blocks screenshots)",
@@ -513,7 +540,19 @@ fun SettingsScreen(
             item(key = "section_smart_recognition") {
                 val smartProg = uiState.smartProgress
                 val ocrProg = uiState.ocrProgress
-                OneUiSettingsSection(title = "Smart recognition") {
+                OneUiSettingsSection(
+                    title = "Smart recognition",
+                    modifier = Modifier.luminaStaggeredReveal(
+                        key = "section_ai",
+                        index = 2,
+                        state = settingsStagger,
+                        stepMs = 26L,
+                        maxSteps = 5,
+                        slideY = 10.dp,
+                        startScale = 0.985f,
+                        durationMs = 240
+                    )
+                ) {
                     OneUiSmartRecognitionMeterBlock(
                         progress = smartProg,
                         peopleCount = uiState.recognizedPeopleCount,
@@ -784,7 +823,19 @@ fun SettingsScreen(
 
             // 2. DISPLAY & LAYOUT
             item(key = "section_display") {
-                OneUiSettingsSection(title = "View & layout") {
+                OneUiSettingsSection(
+                    title = "View & layout",
+                    modifier = Modifier.luminaStaggeredReveal(
+                        key = "section_display",
+                        index = 3,
+                        state = settingsStagger,
+                        stepMs = 26L,
+                        maxSteps = 5,
+                        slideY = 10.dp,
+                        startScale = 0.985f,
+                        durationMs = 240
+                    )
+                ) {
                     OneUiValueRow(
                         title = "Theme",
                         value = themeModeLabel(prefs.themeMode),
@@ -866,7 +917,19 @@ fun SettingsScreen(
             item(key = "section_widgets") {
                 val placedWidgets = remember(resumeTick) { listPlacedWidgets(context) }
                 val widgetScope = rememberCoroutineScope()
-                OneUiSettingsSection(title = "Home screen widgets") {
+                OneUiSettingsSection(
+                    title = "Home screen widgets",
+                    modifier = Modifier.luminaStaggeredReveal(
+                        key = "section_widgets",
+                        index = 4,
+                        state = settingsStagger,
+                        stepMs = 26L,
+                        maxSteps = 5,
+                        slideY = 10.dp,
+                        startScale = 0.985f,
+                        durationMs = 240
+                    )
+                ) {
                     OneUiActionRow(
                         title = "Manage & customize widgets",
                         subtitle = if (placedWidgets.isEmpty()) {
@@ -896,7 +959,19 @@ fun SettingsScreen(
 
             // 3. VIEWER & VIDEO PLAYBACK (Signature Samsung Gallery viewer controls)
             item(key = "section_viewer") {
-                OneUiSettingsSection(title = "Viewer & video playback") {
+                OneUiSettingsSection(
+                    title = "Viewer & video playback",
+                    modifier = Modifier.luminaStaggeredReveal(
+                        key = "section_viewer",
+                        index = 5,
+                        state = settingsStagger,
+                        stepMs = 26L,
+                        maxSteps = 5,
+                        slideY = 10.dp,
+                        startScale = 0.985f,
+                        durationMs = 240
+                    )
+                ) {
                     OneUiToggleRow(
                         title = "Auto-play videos",
                         subtitle = "Start playing videos automatically when opened",
@@ -979,7 +1054,19 @@ fun SettingsScreen(
 
             // 4. STORAGE & DATA
             item(key = "section_storage") {
-                OneUiSettingsSection(title = "Storage & cache") {
+                OneUiSettingsSection(
+                    title = "Storage & cache",
+                    modifier = Modifier.luminaStaggeredReveal(
+                        key = "section_storage",
+                        index = 6,
+                        state = settingsStagger,
+                        stepMs = 26L,
+                        maxSteps = 5,
+                        slideY = 10.dp,
+                        startScale = 0.985f,
+                        durationMs = 240
+                    )
+                ) {
                     OneUiStorageMeterBlock(
                         usedBytes = uiState.storageStats.diskCacheUsedBytes,
                         maxCacheMb = uiState.storageStats.maxCacheLimitMb,
@@ -1053,7 +1140,19 @@ fun SettingsScreen(
 
             // 5. GENERAL & ABOUT
             item(key = "section_about") {
-                OneUiSettingsSection(title = "General") {
+                OneUiSettingsSection(
+                    title = "General",
+                    modifier = Modifier.luminaStaggeredReveal(
+                        key = "section_about",
+                        index = 7,
+                        state = settingsStagger,
+                        stepMs = 26L,
+                        maxSteps = 5,
+                        slideY = 10.dp,
+                        startScale = 0.985f,
+                        durationMs = 240
+                    )
+                ) {
                     OneUiToggleRow(
                         title = "Auto-check for updates",
                         subtitle = "Show a popup when a newer build is pushed to GitHub",
@@ -1635,9 +1734,10 @@ fun SettingsScreen(
 @Composable
 private fun OneUiSettingsSection(
     title: String,
+    modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(modifier = modifier.fillMaxWidth()) {
         Text(
             text = title,
             style = MaterialTheme.typography.labelMedium.copy(

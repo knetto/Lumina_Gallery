@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -109,6 +110,8 @@ import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.MapPhotoCluster
 import com.luminagallery.drive.ui.components.MediaGridItem
 import com.luminagallery.drive.ui.components.OneUiMotion
+import com.luminagallery.drive.ui.components.luminaStaggeredReveal
+import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 import com.luminagallery.drive.ui.components.SamsungPhotoMap
 import com.luminagallery.drive.ui.components.TrashConfirmMode
 import com.luminagallery.drive.ui.components.oneUiClickable
@@ -1158,6 +1161,8 @@ fun LocationsScreen(
                                             }
                                         } else {
                                             // Country-grouped 3-column Samsung Location Folders
+                                            val locationsStagger = rememberLuminaStaggerState()
+                                            var cityCardIdx = 0
                                             LazyVerticalGrid(
                                                 columns = GridCells.Fixed(3),
                                                 contentPadding = PaddingValues(
@@ -1173,6 +1178,8 @@ fun LocationsScreen(
                                                     .fillMaxWidth()
                                             ) {
                                                 countrySections.forEach { (country, cities) ->
+                                                    val sectionStartIdx = cityCardIdx
+                                                    cityCardIdx += cities.size
                                                     item(
                                                         key = "country_$country",
                                                         span = { GridItemSpan(maxLineSpan) }
@@ -1187,14 +1194,25 @@ fun LocationsScreen(
                                                         )
                                                     }
 
-                                                    items(
+                                                    gridItemsIndexed(
                                                         items = cities,
-                                                        key = { it.locationKey }
-                                                    ) { group ->
+                                                        key = { _, it -> it.locationKey }
+                                                    ) { localIdx, group ->
                                                         Column(
                                                             horizontalAlignment = Alignment.CenterHorizontally,
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
+                                                                .luminaStaggeredReveal(
+                                                                    key = group.locationKey,
+                                                                    index = sectionStartIdx + localIdx,
+                                                                    state = locationsStagger,
+                                                                    stepMs = 22L,
+                                                                    maxSteps = 8,
+                                                                    maxAnimatedIndex = 11,
+                                                                    slideY = 12.dp,
+                                                                    startScale = 0.96f,
+                                                                    durationMs = 240
+                                                                )
                                                                 .oneUiClickable(
                                                                     pressedScale = 0.94f,
                                                                     hoveredScale = 1.025f,

@@ -9,12 +9,23 @@ import com.luminagallery.drive.data.repository.LiveTextStyleAnalyzer
 import com.luminagallery.drive.data.repository.LiveTextWord
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
+import com.luminagallery.drive.domain.model.AlbumGridItem
+import com.luminagallery.drive.domain.model.DriveFolder
+import com.luminagallery.drive.domain.model.ExifMetadata
+import com.luminagallery.drive.domain.model.GeoTaggedMediaItem
+import com.luminagallery.drive.domain.model.MediaItem
+import com.luminagallery.drive.domain.model.MediaType
+import com.luminagallery.drive.domain.model.SidebarAlbumNode
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
 import com.luminagallery.drive.ui.components.BackNavigationGuard
 import com.luminagallery.drive.ui.components.EdgeBackTouchGuardState
 import com.luminagallery.drive.ui.components.HyperOsDepthStackMath
 import com.luminagallery.drive.ui.components.LuminaControlMath
+import com.luminagallery.drive.ui.components.LuminaStaggerMath
+import com.luminagallery.drive.ui.components.LuminaStaggerState
+import com.luminagallery.drive.ui.components.MapPhotoCluster
+import com.luminagallery.drive.ui.components.MapPinHitTest
 import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PopTransitionMode
 import com.luminagallery.drive.ui.components.PredictiveSeekHandoff
@@ -22,6 +33,7 @@ import com.luminagallery.drive.ui.components.isInSystemEdgeBackZone
 import com.luminagallery.drive.ui.components.morphClipRect
 import com.luminagallery.drive.ui.components.morphScale
 import com.luminagallery.drive.ui.components.returnMorphScrollDelta
+import com.luminagallery.drive.ui.screens.folder.SidebarNavigationMath
 import com.luminagallery.drive.ui.screens.stories.StoryMorphMath
 import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
 import com.luminagallery.drive.ui.screens.viewer.LiveTextGeometry
@@ -1086,5 +1098,194 @@ class MotionPolishTest {
         assertEquals(LuminaControlMath.MatchConfidenceTier.MEDIUM, LuminaControlMath.classifyMatchConfidence(0.56f))
         assertEquals(LuminaControlMath.MatchConfidenceTier.LOW, LuminaControlMath.classifyMatchConfidence(0.559f))
         assertEquals(LuminaControlMath.MatchConfidenceTier.LOW, LuminaControlMath.classifyMatchConfidence(-0.20f))
+    }
+
+    @Test
+    fun sidebarNavigationMath_drillsCleanlyWithoutNestedBoxesAndHandlesWrappersAndMixedFolders() {
+        fun albumNode(
+            id: String,
+            name: String,
+            mediaCount: Int,
+            isLocal: Boolean = true,
+            children: List<SidebarAlbumNode> = emptyList()
+        ) = SidebarAlbumNode(
+            gridItem = AlbumGridItem.AlbumEntry(
+                folder = DriveFolder(
+                    id = id,
+                    parentId = null,
+                    name = name,
+                    subfolderCount = children.size,
+                    mediaCount = mediaCount,
+                    coverThumbnailLink = null,
+                    coverItemId = null,
+                    modifiedTimeEpochMs = 0L,
+                    isLocal = isLocal
+                ),
+                sortOrder = 0
+            ),
+            children = children
+        )
+
+        fun collectionNode(
+            id: String,
+            name: String,
+            children: List<SidebarAlbumNode>
+        ) = SidebarAlbumNode(
+            gridItem = AlbumGridItem.CollectionEntry(
+                id = id,
+                name = name,
+                parentCollectionId = null,
+                childCount = children.size,
+                totalMediaCount = children.sumOf { SidebarNavigationMath.totalMediaCountOf(it) },
+                previewCovers = emptyList(),
+                hasDriveChild = false,
+                sortOrder = 0
+            ),
+            children = children
+        )
+
+        val camera = albumNode("camera", "Camera", 120)
+        val italy = albumNode("italy", "Italy", 45)
+        val spain = albumNode("spain", "Spain", 30)
+        val europe = collectionNode("europe", "Europe", listOf(italy, spain))
+        val japan = albumNode("japan", "Japan", 60)
+        val travel = collectionNode("travel", "Travel", listOf(europe, japan))
+
+        // Pure single-child Drive wrapper chain: XT5 (0 direct) -> fotos xt5 (0 direct) -> [Day 1, Day 2]
+        val day1 = albumNode("day1", "Day 1", 20, isLocal = false)
+        val day2 = albumNode("day2", "Day 2", 15, isLocal = false)
+        val fotosXt5 = albumNode("fotos_xt5", "fotos xt5", 35, isLocal = false, children = listOf(day1, day2))
+        val xt5 = albumNode("xt5", "XT5", 35, isLocal = false, children = listOf(fotosXt5))
+
+        // Mixed Drive parent folder with BOTH 12 direct photos AND 2 subfolders (50 + 30 = 80; total 92)
+        val subA = albumNode("sub_a", "Sub A", 50, isLocal = false)
+        val subB = albumNode("sub_b", "Sub B", 30, isLocal = false)
+        val mixedDrive = albumNode("mixed", "Holiday", 92, isLocal = false, children = listOf(subA, subB))
+
+        val tree = listOf(camera, travel, xt5, mixedDrive)
+
+        // 1. Root & deeply nested active album path resolution
+        assertEquals(emptyList<String>(), SidebarNavigationMath.findBrowsePathForAlbum(tree, "camera"))
+        assertEquals(listOf("travel", "europe"), SidebarNavigationMath.findBrowsePathForAlbum(tree, "italy"))
+        assertEquals(listOf("mixed"), SidebarNavigationMath.findBrowsePathForAlbum(tree, "mixed"))
+
+        // 2. Resolving a 2-level nested folder shows ONLY siblings at that level (zero nested boxes)
+        val europeLevel = SidebarNavigationMath.resolveLevel(tree, listOf("travel", "europe"), "italy")
+        assertEquals("Europe", europeLevel.parentNode?.gridItem?.displayName)
+        assertEquals(listOf("italy", "spain"), europeLevel.items.map { it.gridItem.itemId })
+        assertNull(europeLevel.parentSelfAlbum)
+
+        // 3. Stepping up from Europe lands in Travel, then stepping up from Travel lands in Root
+        val upToTravel = SidebarNavigationMath.stepUpPath(tree, listOf("travel", "europe"))
+        assertEquals(listOf("travel"), upToTravel)
+        val upToRoot = SidebarNavigationMath.stepUpPath(tree, upToTravel)
+        assertEquals(emptyList<String>(), upToRoot)
+
+        // 4. Pure wrapper chain auto-unwraps on drill-in AND skips back cleanly on step-up!
+        val drilledXt5 = SidebarNavigationMath.drillIntoPath(tree, emptyList(), "xt5")
+        assertEquals(listOf("xt5", "fotos_xt5"), drilledXt5)
+        assertEquals(emptyList<String>(), SidebarNavigationMath.stepUpPath(tree, drilledXt5))
+
+        // 5. Mixed Drive folder exposes its 12 direct photos cleanly alongside subfolders; pure wrapper does not
+        assertEquals(12, SidebarNavigationMath.directMediaCountOf(mixedDrive))
+        assertEquals(0, SidebarNavigationMath.directMediaCountOf(fotosXt5))
+        val mixedLevel = SidebarNavigationMath.resolveLevel(tree, listOf("mixed"), "sub_a")
+        assertEquals("mixed", mixedLevel.parentSelfAlbum?.folder?.id)
+        assertEquals(12, mixedLevel.parentSelfDirectCount)
+        val xt5Level = SidebarNavigationMath.resolveLevel(tree, listOf("xt5", "fotos_xt5"), "day1")
+        assertNull(xt5Level.parentSelfAlbum)
+
+        // 6. Active ancestor detection works at root after stepping up out of Travel
+        assertTrue(SidebarNavigationMath.nodeContainsAlbum(travel, "italy"))
+        assertFalse(SidebarNavigationMath.nodeContainsAlbum(camera, "italy"))
+
+        // 7. Stale IDs in browsePathIds degrade safely to valid prefix
+        val staleResolved = SidebarNavigationMath.resolveLevel(tree, listOf("travel", "deleted_group"), "italy")
+        assertEquals(listOf("travel"), staleResolved.pathNodes.map { it.gridItem.itemId })
+    }
+
+    @Test
+    fun mapPinHitTest_respectsZOrderSelectedPriorityAndTouchSlopWithoutBlockingGestures() {
+        fun dummyGeo(id: String, lat: Double, lon: Double) = GeoTaggedMediaItem(
+            item = MediaItem(
+                id = id,
+                parentId = "p",
+                name = "$id.jpg",
+                mimeType = "image/jpeg",
+                mediaType = MediaType.PHOTO,
+                sizeBytes = 1000L,
+                createdTimeEpochMs = 1L,
+                monthYearLabel = "Dec 2026",
+                fullDateLabel = "Dec 7, 2026",
+                thumbnailLink = null,
+                width = 1000,
+                height = 1000,
+                rotation = 0,
+                durationMillis = null,
+                exif = ExifMetadata(null, null, null, null, null, null, null, null),
+                isLocal = true
+            ),
+            latitude = lat,
+            longitude = lon
+        )
+
+        val clusterA = MapPhotoCluster("pin_a", 52.37, 4.89, listOf(dummyGeo("a1", 52.37, 4.89)))
+        val clusterB = MapPhotoCluster("pin_b", 52.38, 4.90, listOf(dummyGeo("b1", 52.38, 4.90)))
+        // Pin A centered horizontally at x=200, bottom anchor at y=400 (covers x=[146..254], y=[276..400])
+        // Pin B overlaps Pin A on the right: anchor at x=230, y=400 (drawn after A -> front-most when unselected)
+        val pins = listOf(
+            MapPinHitTest.ProjectedPin(clusterA, anchorX = 200f, anchorY = 400f),
+            MapPinHitTest.ProjectedPin(clusterB, anchorX = 230f, anchorY = 400f)
+        )
+        val pinW = 108f
+        val pinH = 124f
+
+        // Empty map miss returns null
+        assertNull(MapPinHitTest.findTappedCluster(50f, 50f, pins, pinW, pinH, selectedClusterId = null, slopPx = 12f))
+
+        // Touch slop just outside Pin A's left edge still resolves Pin A cleanly
+        assertEquals(
+            "pin_a",
+            MapPinHitTest.findTappedCluster(138f, 340f, pins, pinW, pinH, selectedClusterId = null, slopPx = 12f)?.id
+        )
+
+        // In the overlap zone (x=215, y=340): front-most painted pin B wins when neither is selected
+        assertEquals(
+            "pin_b",
+            MapPinHitTest.findTappedCluster(215f, 340f, pins, pinW, pinH, selectedClusterId = null, slopPx = 12f)?.id
+        )
+
+        // When Pin A is selected (zIndex = 10f), Pin A wins inside the overlap zone!
+        assertEquals(
+            "pin_a",
+            MapPinHitTest.findTappedCluster(215f, 340f, pins, pinW, pinH, selectedClusterId = "pin_a", slopPx = 12f)?.id
+        )
+    }
+
+    @Test
+    fun luminaStaggerMathAndState_staggerInitialWaveOnceAndNeverLagOnScrollOrReturn() {
+        // Delays stay crisp and strictly bounded by maxSteps
+        assertEquals(0L, LuminaStaggerMath.computeDelayMs(-2, stepMs = 22L, maxSteps = 6))
+        assertEquals(0L, LuminaStaggerMath.computeDelayMs(0, stepMs = 22L, maxSteps = 6))
+        assertEquals(66L, LuminaStaggerMath.computeDelayMs(3, stepMs = 22L, maxSteps = 6))
+        assertEquals(132L, LuminaStaggerMath.computeDelayMs(6, stepMs = 22L, maxSteps = 6))
+        assertEquals(132L, LuminaStaggerMath.computeDelayMs(25, stepMs = 22L, maxSteps = 6))
+
+        val state = LuminaStaggerState(windowMs = 500L)
+
+        // Initial visible batch (t = 1000ms..1120ms) claims entrance cleanly
+        assertTrue(state.claimEntrance(key = "item_0", index = 0, maxAnimatedIndex = 8, nowUptimeMs = 1_000L))
+        assertTrue(state.claimEntrance(key = "item_1", index = 1, maxAnimatedIndex = 8, nowUptimeMs = 1_020L))
+        assertTrue(state.claimEntrance(key = "item_5", index = 5, maxAnimatedIndex = 8, nowUptimeMs = 1_120L))
+
+        // Re-claiming already-revealed keys (scroll recycle or return from detail morph) NEVER re-animates
+        assertFalse(state.claimEntrance(key = "item_0", index = 0, maxAnimatedIndex = 8, nowUptimeMs = 1_150L))
+        assertFalse(state.claimEntrance(key = "item_1", index = 1, maxAnimatedIndex = 8, nowUptimeMs = 2_500L))
+
+        // Items beyond maxAnimatedIndex never animate
+        assertFalse(state.claimEntrance(key = "item_9", index = 9, maxAnimatedIndex = 8, nowUptimeMs = 1_050L))
+
+        // After the 500ms initial reveal window expires, newly scrolled-in items appear immediately at alpha=1
+        assertFalse(state.claimEntrance(key = "item_6", index = 6, maxAnimatedIndex = 8, nowUptimeMs = 1_650L))
     }
 }

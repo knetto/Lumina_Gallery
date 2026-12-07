@@ -60,9 +60,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -106,6 +108,57 @@ data class MapPhotoCluster(
     val count get() = items.size
 }
 
+/**
+ * Pure-Kotlin screen-space hit-testing for touch-transparent map photo pins so MapLibre receives
+ * 100% of raw multi-touch pinch/zoom/pan gestures even when fingers start directly on photo pins!
+ */
+internal object MapPinHitTest {
+    data class ProjectedPin(
+        val cluster: MapPhotoCluster,
+        val anchorX: Float,
+        val anchorY: Float
+    )
+
+    /**
+     * Resolves which photo pin (if any) sits beneath a screen tap at ([tapX], [tapY]), matching
+     * exact visual Z-order: selected pin first (`zIndex = 10f`), then remaining pins in reverse
+     * draw order (topmost painted pin wins) with a comfortable [slopPx] touch margin.
+     */
+    fun findTappedCluster(
+        tapX: Float,
+        tapY: Float,
+        pins: List<ProjectedPin>,
+        pinWidthPx: Float,
+        pinTotalHeightPx: Float,
+        selectedClusterId: String?,
+        slopPx: Float = 0f
+    ): MapPhotoCluster? {
+        if (pins.isEmpty()) return null
+        val halfW = pinWidthPx * 0.5f + slopPx
+        fun hits(pin: ProjectedPin): Boolean {
+            val left = pin.anchorX - halfW
+            val right = pin.anchorX + halfW
+            val top = pin.anchorY - pinTotalHeightPx - slopPx
+            val bottom = pin.anchorY + slopPx
+            return tapX in left..right && tapY in top..bottom
+        }
+
+        // 1. Selected pin is rendered on top (`zIndex = 10f`), so test it first.
+        if (selectedClusterId != null) {
+            pins.firstOrNull { it.cluster.id == selectedClusterId }?.let { selectedPin ->
+                if (hits(selectedPin)) return selectedPin.cluster
+            }
+        }
+        // 2. Otherwise check in reverse paint order so the visually front-most pin always wins.
+        for (i in pins.lastIndex downTo 0) {
+            val pin = pins[i]
+            if (pin.cluster.id == selectedClusterId) continue
+            if (hits(pin)) return pin.cluster
+        }
+        return null
+    }
+}
+
 private const val STYLE_OPENFREEMAP_LIBERTY = "https://tiles.openfreemap.org/styles/liberty"
 private const val STYLE_OPENFREEMAP_DARK = "https://tiles.openfreemap.org/styles/dark"
 
@@ -137,6 +190,7 @@ fun SamsungPhotoMap(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
 
     // Initialize MapLibre native library once cleanly
     remember(context) {
@@ -152,6 +206,7 @@ fun SamsungPhotoMap(
     var lastSyncUptimeMs by remember { mutableLongStateOf(0L) }
     var currentZoom by remember { mutableDoubleStateOf(7.0) }
     var hasFittedInitial by remember(initialFocusItems) { mutableStateOf(false) }
+    var pressedClusterId by remember { mutableStateOf<String?>(null) }
 
     // Camera fingerprint to avoid idle recompositions while guaranteeing zero missed frames
     var lastProjCenterLat by remember { mutableDoubleStateOf(Double.NaN) }
@@ -160,10 +215,46 @@ fun SamsungPhotoMap(
     var lastProjBearing by remember { mutableDoubleStateOf(Double.NaN) }
     var lastProjTilt by remember { mutableDoubleStateOf(Double.NaN) }
 
+    val pinWidthPx = with(density) { 54.dp.toPx() }
+    val pinTotalHeightPx = with(density) { 62.dp.toPx() }
+    val pinTapSlopPx = with(density) { 6.dp.toPx() }
+    val zoomBucket = (currentZoom * 2.0).roundToInt() / 2.0
+    val clusterCellPx = with(density) { 58.dp.toPx() }.toDouble()
+    val clusters = remember(geoItems, zoomBucket) {
+        buildVectorClusters(
+            items = geoItems,
+            zoom = zoomBucket,
+            density = density.density.toDouble(),
+            cellSizePx = clusterCellPx
+        )
+    }
+
+    val latestClusters by rememberUpdatedState(clusters)
+    val latestSelectedClusterId by rememberUpdatedState(selectedClusterId)
     val latestOnSelectCluster by rememberUpdatedState(onSelectCluster)
     val latestOnUserInteract by rememberUpdatedState(onUserInteractMap)
     val latestFocusItems by rememberUpdatedState(initialFocusItems.ifEmpty { geoItems })
     val latestCameraPaddingBottomPx by rememberUpdatedState(cameraPaddingBottomPx)
+
+    fun hitTestPinAtScreenPoint(map: MapLibreMap, sx: Float, sy: Float): MapPhotoCluster? {
+        val current = latestClusters
+        if (current.isEmpty()) return null
+        val projection = map.projection
+        val projected = ArrayList<MapPinHitTest.ProjectedPin>(current.size)
+        for (cluster in current) {
+            val pt = projection.toScreenLocation(LatLng(cluster.latitude, cluster.longitude))
+            projected.add(MapPinHitTest.ProjectedPin(cluster, pt.x, pt.y))
+        }
+        return MapPinHitTest.findTappedCluster(
+            tapX = sx,
+            tapY = sy,
+            pins = projected,
+            pinWidthPx = pinWidthPx,
+            pinTotalHeightPx = pinTotalHeightPx,
+            selectedClusterId = latestSelectedClusterId,
+            slopPx = pinTapSlopPx
+        )
+    }
 
     val mapView = remember {
         val options = MapLibreMapOptions.createFromAttributes(context)
@@ -173,12 +264,23 @@ fun SamsungPhotoMap(
             .compassEnabled(false)
         MapView(context, options).apply {
             onCreate(null)
-            // Ensure map touch gestures (pan/pinch/zoom) never get hijacked by parent containers
-            // AND notify parent so the Locations folder sheet hides cleanly when focusing on the map!
+            // Keep ALL multi-touch gestures (pinch-zoom, pan, rotate, tilt) inside MapView even when
+            // fingers start directly over photo pins! Never consume events here (always return false).
             setOnTouchListener { v, event ->
                 v.parent?.requestDisallowInterceptTouchEvent(true)
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    latestOnUserInteract?.invoke()
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        val hit = mapLibreRef?.let { hitTestPinAtScreenPoint(it, event.x, event.y) }
+                        pressedClusterId = hit?.id
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        // Second finger touched down for pinch-zoom -> clear pin press & focus map
+                        pressedClusterId = null
+                        latestOnUserInteract?.invoke()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        pressedClusterId = null
+                    }
                 }
                 false
             }
@@ -313,16 +415,31 @@ fun SamsungPhotoMap(
                 mapLoadFailed = false
                 syncCameraFromMap(map, force = true)
             }
+            map.addOnCameraMoveStartedListener { reason ->
+                if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                    pressedClusterId = null
+                    latestOnUserInteract?.invoke()
+                }
+            }
             map.addOnCameraMoveListener {
                 syncCameraFromMap(map)
             }
             map.addOnCameraIdleListener {
                 syncCameraFromMap(map, force = true)
             }
-            map.addOnMapClickListener {
-                latestOnSelectCluster(null)
-                latestOnUserInteract?.invoke()
-                false
+            map.addOnMapClickListener { latLng ->
+                pressedClusterId = null
+                val tapPt = map.projection.toScreenLocation(latLng)
+                val tappedCluster = hitTestPinAtScreenPoint(map, tapPt.x, tapPt.y)
+                if (tappedCluster != null) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    latestOnSelectCluster(tappedCluster)
+                    true
+                } else {
+                    latestOnSelectCluster(null)
+                    latestOnUserInteract?.invoke()
+                    false
+                }
             }
         }
     }
@@ -400,23 +517,12 @@ fun SamsungPhotoMap(
         )
 
         // 2. Dynamic Screen-Space Clustered Samsung Speech-Bubble Photo Pins
+        //    Pins are 100% touch-transparent so MapLibre natively handles pinch-zoom/pan anywhere!
         val map = mapLibreRef
-        val zoomBucket = (currentZoom * 2.0).roundToInt() / 2.0
-        val clusterCellPx = with(density) { 58.dp.toPx() }.toDouble()
-        val clusters = remember(geoItems, zoomBucket) {
-            buildVectorClusters(
-                items = geoItems,
-                zoom = zoomBucket,
-                density = density.density.toDouble(),
-                cellSizePx = clusterCellPx
-            )
-        }
 
         // Read `cameraTick` so pins re-project smoothly on EVERY camera & render frame!
         val activeTick = cameraTick
         if (map != null && activeTick >= 0) {
-            val pinWidthPx = with(density) { 54.dp.toPx() }
-            val pinTotalHeightPx = with(density) { 62.dp.toPx() }
             val projection = map.projection
 
             for (cluster in clusters) {
@@ -427,11 +533,12 @@ fun SamsungPhotoMap(
                     continue
                 }
                 val isSelected = cluster.id == selectedClusterId
+                val isPressed = cluster.id == pressedClusterId
                 key(cluster.id) {
                     SamsungPhotoPinMarker(
                         cluster = cluster,
                         isSelected = isSelected,
-                        onClick = { onSelectCluster(cluster) },
+                        isPressed = isPressed,
                         modifier = Modifier
                             .zIndex(if (isSelected) 10f else 1f)
                             .offset {
@@ -501,7 +608,7 @@ fun SamsungPhotoMap(
 private fun SamsungPhotoPinMarker(
     cluster: MapPhotoCluster,
     isSelected: Boolean,
-    onClick: () -> Unit,
+    isPressed: Boolean,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -509,8 +616,12 @@ private fun SamsungPhotoPinMarker(
     val frameColor = if (isSelected) Color(0xFF2B7CFF) else Color.White
 
     val scale by animateFloatAsState(
-        targetValue = if (isSelected) 1.14f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        targetValue = when {
+            isPressed -> 0.91f
+            isSelected -> 1.14f
+            else -> 1.0f
+        },
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 480f),
         label = "pinScale"
     )
 
@@ -522,14 +633,13 @@ private fun SamsungPhotoPinMarker(
             .build()
     }
 
+    // Touch-transparent visual marker — taps & pinch-zooms are handled directly by MapLibre!
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .oneUiClickable(pressedScale = 0.90f, hoveredScale = 1.06f, onClick = onClick)
+        modifier = modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
     ) {
         Box(
             modifier = Modifier

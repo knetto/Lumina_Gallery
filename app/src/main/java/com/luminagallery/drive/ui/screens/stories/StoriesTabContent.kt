@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -86,7 +87,9 @@ import com.luminagallery.drive.ui.components.AnimatedFavoriteIcon
 import com.luminagallery.drive.ui.components.blockSystemEdgeBackHorizontalScroll
 import com.luminagallery.drive.ui.components.AnimatedStoriesNavIcon
 import com.luminagallery.drive.ui.components.ShimmerBox
+import com.luminagallery.drive.ui.components.luminaStaggeredReveal
 import com.luminagallery.drive.ui.components.oneUiClickable
+import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 import java.io.File
 import kotlin.math.abs
 
@@ -416,6 +419,7 @@ fun StoriesTabContent(
             // 2. TRIPS & DAY TRIPS
             if (tripsAndDayTrips.isNotEmpty()) {
                 item(key = "trips_and_day_trips_section") {
+                    val rowStagger = rememberLuminaStaggerState("trips_row")
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         CleanSectionHeader(
                             title = "Trips & day trips",
@@ -427,10 +431,10 @@ fun StoriesTabContent(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(
+                            itemsIndexed(
                                 items = tripsAndDayTrips,
-                                key = { it.id }
-                            ) { story ->
+                                key = { _, it -> it.id }
+                            ) { idx, story ->
                                 CleanMemoryPortraitCard(
                                     story = story,
                                     width = 164.dp,
@@ -445,7 +449,19 @@ fun StoriesTabContent(
                                     hostView = hostView,
                                     locBuf = locBuf,
                                     onClick = { launchStory(story) },
-                                    onToggleFavorite = { onToggleFavoriteStory(story) }
+                                    onToggleFavorite = { onToggleFavoriteStory(story) },
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = story.id,
+                                        index = idx,
+                                        state = rowStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 4,
+                                        maxAnimatedIndex = 5,
+                                        slideY = 10.dp,
+                                        slideX = 8.dp,
+                                        startScale = 0.97f,
+                                        durationMs = 260
+                                    )
                                 )
                             }
                         }
@@ -456,6 +472,7 @@ fun StoriesTabContent(
             // 3. PEOPLE
             if (peopleStories.isNotEmpty()) {
                 item(key = "people_stories_section") {
+                    val rowStagger = rememberLuminaStaggerState("people_row")
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         CleanSectionHeader(
                             title = "People",
@@ -467,10 +484,10 @@ fun StoriesTabContent(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(
+                            itemsIndexed(
                                 items = peopleStories,
-                                key = { it.id }
-                            ) { story ->
+                                key = { _, it -> it.id }
+                            ) { idx, story ->
                                 CleanMemoryPortraitCard(
                                     story = story,
                                     width = 152.dp,
@@ -485,7 +502,19 @@ fun StoriesTabContent(
                                     hostView = hostView,
                                     locBuf = locBuf,
                                     onClick = { launchStory(story) },
-                                    onToggleFavorite = { onToggleFavoriteStory(story) }
+                                    onToggleFavorite = { onToggleFavoriteStory(story) },
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = story.id,
+                                        index = idx,
+                                        state = rowStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 4,
+                                        maxAnimatedIndex = 5,
+                                        slideY = 10.dp,
+                                        slideX = 8.dp,
+                                        startScale = 0.97f,
+                                        durationMs = 260
+                                    )
                                 )
                             }
                         }
@@ -496,6 +525,7 @@ fun StoriesTabContent(
             // 4. PETS
             if (petStories.isNotEmpty()) {
                 item(key = "pet_stories_section") {
+                    val rowStagger = rememberLuminaStaggerState("pets_row")
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         CleanSectionHeader(
                             title = "Pets",
@@ -507,10 +537,10 @@ fun StoriesTabContent(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(
+                            itemsIndexed(
                                 items = petStories,
-                                key = { it.id }
-                            ) { story ->
+                                key = { _, it -> it.id }
+                            ) { idx, story ->
                                 CleanMemoryPortraitCard(
                                     story = story,
                                     width = 152.dp,
@@ -525,7 +555,19 @@ fun StoriesTabContent(
                                     hostView = hostView,
                                     locBuf = locBuf,
                                     onClick = { launchStory(story) },
-                                    onToggleFavorite = { onToggleFavoriteStory(story) }
+                                    onToggleFavorite = { onToggleFavoriteStory(story) },
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = story.id,
+                                        index = idx,
+                                        state = rowStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 4,
+                                        maxAnimatedIndex = 5,
+                                        slideY = 10.dp,
+                                        slideX = 8.dp,
+                                        startScale = 0.97f,
+                                        durationMs = 260
+                                    )
                                 )
                             }
                         }
@@ -536,6 +578,7 @@ fun StoriesTabContent(
             // 5. SMART HIGHLIGHTS (on-device AI visual echoes & curated visual themes)
             if (aiHighlightStories.isNotEmpty()) {
                 item(key = "ai_highlights_section") {
+                    val rowStagger = rememberLuminaStaggerState("ai_row")
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         CleanSectionHeader(title = "Smart highlights")
 
@@ -543,10 +586,10 @@ fun StoriesTabContent(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(
+                            itemsIndexed(
                                 items = aiHighlightStories,
-                                key = { it.id }
-                            ) { story ->
+                                key = { _, it -> it.id }
+                            ) { idx, story ->
                                 CleanMemoryPortraitCard(
                                     story = story,
                                     width = 160.dp,
@@ -561,7 +604,19 @@ fun StoriesTabContent(
                                     hostView = hostView,
                                     locBuf = locBuf,
                                     onClick = { launchStory(story) },
-                                    onToggleFavorite = { onToggleFavoriteStory(story) }
+                                    onToggleFavorite = { onToggleFavoriteStory(story) },
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = story.id,
+                                        index = idx,
+                                        state = rowStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 4,
+                                        maxAnimatedIndex = 5,
+                                        slideY = 10.dp,
+                                        slideX = 8.dp,
+                                        startScale = 0.97f,
+                                        durationMs = 260
+                                    )
                                 )
                             }
                         }
@@ -572,6 +627,7 @@ fun StoriesTabContent(
             // 6. COLLAGES (clean edge-to-edge photo grids from trips, AI visual match, people & pets)
             if (feed.premadeCollages.isNotEmpty()) {
                 item(key = "collages_section") {
+                    val rowStagger = rememberLuminaStaggerState("collages_row")
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         CleanSectionHeader(
                             title = "Collages",
@@ -594,10 +650,10 @@ fun StoriesTabContent(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(
+                            itemsIndexed(
                                 items = feed.premadeCollages,
-                                key = { it.id }
-                            ) { collage ->
+                                key = { _, it -> it.id }
+                            ) { idx, collage ->
                                 val collageKey = "collage_${collage.id}"
                                 CleanCollageCard(
                                     collage = collage,
@@ -613,7 +669,19 @@ fun StoriesTabContent(
                                         activeCollageCardId = collage.id
                                         activeCollageOrigin = cardOrigins[collageKey]
                                         collageStudioRequest = CollageStudioRequest.fromPremade(collage)
-                                    }
+                                    },
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = collageKey,
+                                        index = idx,
+                                        state = rowStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 4,
+                                        maxAnimatedIndex = 5,
+                                        slideY = 10.dp,
+                                        slideX = 8.dp,
+                                        startScale = 0.97f,
+                                        durationMs = 260
+                                    )
                                 )
                             }
                         }
@@ -823,7 +891,8 @@ private fun CleanMemoryPortraitCard(
     hostView: android.view.View,
     locBuf: IntArray,
     onClick: () -> Unit,
-    onToggleFavorite: () -> Unit
+    onToggleFavorite: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val imageLoader = LocalGalleryImageLoader.current
@@ -832,7 +901,7 @@ private fun CleanMemoryPortraitCard(
     }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .width(width)
             .height(height)
             .onGloballyPositioned { coords ->
@@ -943,7 +1012,8 @@ private fun CleanCollageCard(
     onBoundsChanged: (Rect) -> Unit,
     hostView: android.view.View,
     locBuf: IntArray,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val layout = remember(collage.layoutName) { resolveCollageLayout(collage.layoutName) }
     val photos = remember(collage.items) { collage.items.take(4) }
@@ -951,7 +1021,7 @@ private fun CleanCollageCard(
     val gap = 2.dp
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .width(168.dp)
             .oneUiClickable(pressedScale = 0.95f, onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(7.dp)

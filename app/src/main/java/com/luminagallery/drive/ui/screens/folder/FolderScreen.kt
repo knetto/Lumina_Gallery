@@ -21,7 +21,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
@@ -66,7 +68,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MoveUp
 import androidx.compose.material.icons.rounded.Search
@@ -118,6 +119,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -170,7 +172,9 @@ import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
 import com.luminagallery.drive.ui.components.SecureWindowEffect
 import com.luminagallery.drive.ui.components.TrashConfirmMode
+import com.luminagallery.drive.ui.components.luminaStaggeredReveal
 import com.luminagallery.drive.ui.components.oneUiClickable
+import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 import com.luminagallery.drive.ui.components.photoGridDragSelect
 import com.luminagallery.drive.ui.components.prefetchAlbumThumbnails
 import com.luminagallery.drive.ui.screens.stories.StorySlideshowDialog
@@ -239,7 +243,8 @@ fun FolderScreen(
     val sidebarCollapsedGroupRects = remember { mutableStateMapOf<String, Rect>() }
     var hoveredPhotoDropTargetKey by remember { mutableStateOf<String?>(null) }
     var hoveredCollapsedGroupId by remember { mutableStateOf<String?>(null) }
-    var springLoadedExpandGroupId by remember { mutableStateOf<String?>(null) }
+    var springLoadedNavNonce by remember { mutableStateOf(0L) }
+    var springLoadedNavEvent by remember { mutableStateOf<Pair<Long, String>?>(null) }
 
     fun executeLocalPhotoMoveNow(
         items: List<MediaItem>,
@@ -442,12 +447,13 @@ fun FolderScreen(
         )
     }
 
-    // Spring-loaded folder auto-expand when hovering dragged photo(s) over a collapsed group in sidebar
+    // Spring-loaded folder drill-in / step-up when hovering dragged photo(s) over a sidebar folder or Back pill
     LaunchedEffect(hoveredCollapsedGroupId, activePhotoDrag != null) {
         val groupId = hoveredCollapsedGroupId
         if (groupId != null && activePhotoDrag != null) {
             delay(420L)
-            springLoadedExpandGroupId = groupId
+            springLoadedNavNonce += 1L
+            springLoadedNavEvent = springLoadedNavNonce to groupId
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
@@ -812,7 +818,7 @@ fun FolderScreen(
             activePhotoDrag = null
             hoveredPhotoDropTargetKey = null
             hoveredCollapsedGroupId = null
-            springLoadedExpandGroupId = null
+            springLoadedNavEvent = null
             sidebarAutoOpenedByDrag = false
 
             if (wasAutoOpened && !effectiveShowSidebar) {
@@ -995,7 +1001,8 @@ fun FolderScreen(
                                 isUnmeteredWifi = uiState.isUnmeteredWifi,
                                 isPhotoDragActive = activePhotoDrag != null,
                                 hoveredDropFolderId = hoveredPhotoDropTargetKey,
-                                externalExpandGroupId = springLoadedExpandGroupId,
+                                hoveredGroupId = hoveredCollapsedGroupId,
+                                externalNavEvent = springLoadedNavEvent,
                                 onRegisterAlbumDropTarget = { folder, rect ->
                                     if (folder.isLocal && !folder.isLocked) {
                                         sidebarAlbumDropTargets[folder.id] = SidebarDropTarget(folder, rect)
@@ -1976,12 +1983,192 @@ private fun FloatingPhotoDragStack(
 }
 
 /**
- * Clean, consistent Samsung One UI–inspired left Album & Group Quick-Switch Sidebar Rail:
- *  - Calm tonal rail surface with hairline edge divider & compact top header + 1-tap collapse.
- *  - Uniform centered 64.dp rounded-square covers across every top-level album and collapsed group.
- *  - Clean active indicator pill + crisp ring without overflow jitter.
- *  - Expanded groups display a clear tappable header (to collapse back) and evenly aligned child albums.
- *  - Acts as a live drag-and-drop destination (with spring-loaded group expansion) when dragging photos.
+ * Pure-Kotlin navigation & hierarchy math for Lumina's Samsung One UI–style single-level
+ * drill-down album sidebar (100% deterministic & JVM unit-testable).
+ */
+internal object SidebarNavigationMath {
+    const val SPRING_LOAD_STEP_UP_KEY = "__sidebar_step_up__"
+
+    data class ResolvedSidebarLevel(
+        val pathNodes: List<SidebarAlbumNode>,
+        val items: List<SidebarAlbumNode>,
+        val parentSelfAlbum: AlbumGridItem.AlbumEntry? = null,
+        val parentSelfDirectCount: Int = 0
+    ) {
+        val parentNode: SidebarAlbumNode? get() = pathNodes.lastOrNull()
+        val depth: Int get() = pathNodes.size
+    }
+
+    fun totalMediaCountOf(node: SidebarAlbumNode): Int = when (val g = node.gridItem) {
+        is AlbumGridItem.CollectionEntry -> g.totalMediaCount
+        is AlbumGridItem.AlbumEntry -> g.folder.mediaCount
+    }
+
+    fun directMediaCountOf(node: SidebarAlbumNode): Int {
+        val entry = node.gridItem as? AlbumGridItem.AlbumEntry ?: return 0
+        if (node.children.isEmpty()) return entry.folder.mediaCount.coerceAtLeast(0)
+        val childrenTotal = node.children.sumOf { totalMediaCountOf(it) }
+        return (entry.folder.mediaCount - childrenTotal).coerceAtLeast(0)
+    }
+
+    fun isPureWrapperFolder(node: SidebarAlbumNode): Boolean =
+        node.children.size == 1 &&
+            node.children[0].children.isNotEmpty() &&
+            directMediaCountOf(node) == 0
+
+    fun nodeContainsAlbum(node: SidebarAlbumNode, folderId: String): Boolean {
+        if (node.gridItem.itemId == folderId) return true
+        return node.children.any { nodeContainsAlbum(it, folderId) }
+    }
+
+    /**
+     * Returns the exact ordered drill-down path of container IDs from root to the level
+     * displaying [activeFolderId]. If [activeFolderId] itself is a mixed Drive folder
+     * containing both direct photos and subfolders, includes it so the user sees its
+     * direct photos tile alongside its subfolders.
+     */
+    fun findBrowsePathForAlbum(
+        nodes: List<SidebarAlbumNode>,
+        activeFolderId: String
+    ): List<String> {
+        if (activeFolderId.isBlank()) return emptyList()
+        val path = ArrayList<String>()
+
+        fun dfs(list: List<SidebarAlbumNode>): Boolean {
+            for (node in list) {
+                val id = node.gridItem.itemId
+                if (id == activeFolderId) {
+                    if (node.children.isNotEmpty() && node.gridItem is AlbumGridItem.AlbumEntry) {
+                        path.add(id)
+                    }
+                    return true
+                }
+                if (node.children.isNotEmpty()) {
+                    path.add(id)
+                    if (dfs(node.children)) return true
+                    path.removeAt(path.lastIndex)
+                }
+            }
+            return false
+        }
+
+        return if (dfs(nodes)) path else emptyList()
+    }
+
+    fun resolveLevel(
+        nodes: List<SidebarAlbumNode>,
+        browsePathIds: List<String>,
+        activeFolderId: String
+    ): ResolvedSidebarLevel {
+        val resolvedPath = ArrayList<SidebarAlbumNode>(browsePathIds.size)
+        var currentItems = nodes
+        for (id in browsePathIds) {
+            val match = currentItems.firstOrNull { it.gridItem.itemId == id && it.children.isNotEmpty() }
+                ?: break
+            resolvedPath.add(match)
+            currentItems = match.children
+        }
+        val parent = resolvedPath.lastOrNull()
+        val parentEntry = parent?.gridItem as? AlbumGridItem.AlbumEntry
+        val directCount = if (parent != null) directMediaCountOf(parent) else 0
+        val showSelfAlbum = parentEntry != null && (directCount > 0 || parentEntry.folder.id == activeFolderId)
+        return ResolvedSidebarLevel(
+            pathNodes = resolvedPath,
+            items = currentItems,
+            parentSelfAlbum = if (showSelfAlbum) parentEntry else null,
+            parentSelfDirectCount = directCount
+        )
+    }
+
+    /**
+     * Drills into [tappedGroupId], cleanly auto-unwrapping pure single-child wrapper chains
+     * (e.g. `XT5 -> fotos xt5 -> [Day 1, Day 2]`) so 1 tap lands directly on meaningful folders.
+     */
+    fun drillIntoPath(
+        nodes: List<SidebarAlbumNode>,
+        currentPathIds: List<String>,
+        tappedGroupId: String
+    ): List<String> {
+        val currentLevel = resolveLevel(nodes, currentPathIds, activeFolderId = "")
+        val directMatch = currentLevel.items.firstOrNull {
+            it.gridItem.itemId == tappedGroupId && it.children.isNotEmpty()
+        }
+        val basePath = if (directMatch != null) {
+            currentLevel.pathNodes.map { it.gridItem.itemId } + tappedGroupId
+        } else {
+            findPathToContainer(nodes, tappedGroupId) ?: return currentPathIds
+        }
+
+        val expanded = ArrayList(basePath)
+        var tail = resolveLevel(nodes, expanded, activeFolderId = "").parentNode
+        var guard = 0
+        while (tail != null && isPureWrapperFolder(tail) && guard++ < 16) {
+            val onlyChild = tail.children[0]
+            expanded.add(onlyChild.gridItem.itemId)
+            tail = onlyChild
+        }
+        return expanded
+    }
+
+    /**
+     * Steps up one level from [currentPathIds], skipping back over pure single-child wrapper
+     * folders that were auto-unwrapped on drill-in so navigation never bounces on a 1-item shell.
+     */
+    fun stepUpPath(
+        nodes: List<SidebarAlbumNode>,
+        currentPathIds: List<String>
+    ): List<String> {
+        if (currentPathIds.isEmpty()) return emptyList()
+        val next = ArrayList(currentPathIds)
+        var poppedId = next.removeAt(next.lastIndex)
+        var guard = 0
+        while (next.isNotEmpty() && guard++ < 16) {
+            val parent = resolveLevel(nodes, next, activeFolderId = "").parentNode ?: break
+            if (isPureWrapperFolder(parent) && parent.children[0].gridItem.itemId == poppedId) {
+                poppedId = next.removeAt(next.lastIndex)
+            } else {
+                break
+            }
+        }
+        return next
+    }
+
+    private fun findPathToContainer(
+        nodes: List<SidebarAlbumNode>,
+        targetId: String
+    ): List<String>? {
+        val path = ArrayList<String>()
+        fun dfs(list: List<SidebarAlbumNode>): Boolean {
+            for (node in list) {
+                val id = node.gridItem.itemId
+                if (node.children.isEmpty()) continue
+                path.add(id)
+                if (id == targetId) return true
+                if (dfs(node.children)) return true
+                path.removeAt(path.lastIndex)
+            }
+            return false
+        }
+        return if (dfs(nodes)) path else null
+    }
+}
+
+private val SidebarCoverSlotSize = 68.dp
+private val SidebarCoverBaseSize = 62.dp
+private val SidebarCoverActiveSize = 58.dp
+private val SidebarTabularStyle = TextStyle(fontFeatureSettings = "tnum")
+
+/**
+ * Samsung One UI Gallery–faithful left Album & Group Quick-Switch Sidebar Rail:
+ *  - Calm unified OLED/surface canvas with a razor-thin vertical edge divider.
+ *  - Single-level drill-down navigation for nested folders/groups (ZERO boxes-inside-boxes or
+ *    shrinking thumbnails, even 4+ folders deep!) with directional horizontal slide transitions
+ *    and a sticky `‹ Parent` back pill at the top.
+ *  - Unmistakable, clutter-free active album focus ring (concentric accent ring + breathing gap
+ *    around the cover + bold accent label — zero tinted card box or colliding gutter bar).
+ *  - Subtle stacked-folder cap on group/subfolder tiles + soft ancestor highlight when browsing
+ *    above the active album's level.
+ *  - Full live drag-and-drop support with spring-loaded folder drill-in and `‹ Back` step-up.
  */
 @Composable
 private fun SamsungAlbumSidebarRail(
@@ -1990,7 +2177,8 @@ private fun SamsungAlbumSidebarRail(
     isUnmeteredWifi: Boolean,
     isPhotoDragActive: Boolean,
     hoveredDropFolderId: String?,
-    externalExpandGroupId: String?,
+    hoveredGroupId: String?,
+    externalNavEvent: Pair<Long, String>?,
     onRegisterAlbumDropTarget: (DriveFolder, Rect) -> Unit,
     onClearAlbumDropTarget: (String) -> Unit,
     onRegisterCollapsedGroup: (String, Rect) -> Unit,
@@ -1998,108 +2186,377 @@ private fun SamsungAlbumSidebarRail(
     onCollapseSidebar: () -> Unit,
     onSelectAlbum: (folderId: String, folderName: String) -> Unit
 ) {
-    val railListState = rememberLazyListState()
-    var expandedNodeIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val haptic = LocalHapticFeedback.current
+    var browsePathIds by remember {
+        mutableStateOf(SidebarNavigationMath.findBrowsePathForAlbum(nodes, activeFolderId))
+    }
 
-    // Automatically expand ONLY the ancestor group chain of the currently active album
+    // Sync sidebar level automatically when the active album changes (keeps rail steady if
+    // already viewing the active album's level so sibling switches never jump!)
     LaunchedEffect(activeFolderId, nodes) {
-        val ancestorIds = findAncestorNodeIds(nodes, activeFolderId)
-        expandedNodeIds = ancestorIds
-        val topIdx = nodes.indexOfFirst { nodeContainsAlbum(it, activeFolderId) }
-        if (topIdx >= 0) {
-            val visible = railListState.layoutInfo.visibleItemsInfo.map { it.index }
-            if (topIdx !in visible) {
-                railListState.animateScrollToItem((topIdx - 1).coerceAtLeast(0))
-            }
+        val targetPath = SidebarNavigationMath.findBrowsePathForAlbum(nodes, activeFolderId)
+        val resolvedCurrent = SidebarNavigationMath.resolveLevel(nodes, browsePathIds, activeFolderId)
+        val alreadyShowingActive = resolvedCurrent.parentSelfAlbum?.folder?.id == activeFolderId ||
+            resolvedCurrent.items.any { it.gridItem.itemId == activeFolderId && it.children.isEmpty() }
+        if (!alreadyShowingActive) {
+            browsePathIds = targetPath
+        } else {
+            // Trim any stale IDs if tree changed underneath while keeping current valid path
+            browsePathIds = resolvedCurrent.pathNodes.map { it.gridItem.itemId }
         }
     }
 
-    // Spring-loaded expand when dragging photos over a collapsed group
-    LaunchedEffect(externalExpandGroupId) {
-        val targetId = externalExpandGroupId ?: return@LaunchedEffect
-        val targetNode = findNodeById(nodes, targetId) ?: return@LaunchedEffect
-        val path = findAncestorNodeIds(nodes, targetId)
-        expandedNodeIds = expandedNodeIds + path + collectAutoExpandIds(targetNode)
+    // Spring-loaded drill-in / step-up while hovering dragged photo(s) over a folder or Back pill
+    LaunchedEffect(externalNavEvent) {
+        val (_, targetId) = externalNavEvent ?: return@LaunchedEffect
+        browsePathIds = if (targetId == SidebarNavigationMath.SPRING_LOAD_STEP_UP_KEY) {
+            SidebarNavigationMath.stepUpPath(nodes, browsePathIds)
+        } else {
+            SidebarNavigationMath.drillIntoPath(nodes, browsePathIds, targetId)
+        }
+    }
+
+    val resolvedLevel = remember(nodes, browsePathIds, activeFolderId) {
+        SidebarNavigationMath.resolveLevel(nodes, browsePathIds, activeFolderId)
+    }
+    val pathKey = remember(resolvedLevel.pathNodes) {
+        resolvedLevel.pathNodes.map { it.gridItem.itemId }
     }
 
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.52f))
+            .background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.34f))
     ) {
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
         ) {
-            // Minimal, clean rail header with subtle collapse button
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Albums",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.2.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
-                )
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
-                        .clickable(onClick = onCollapseSidebar),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ChevronLeft,
-                        contentDescription = "Hide album sidebar",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
-                    )
+            // Adaptive Samsung-style rail header: clean "Albums" at root, or sticky "‹ Parent" back pill inside groups
+            AnimatedContent(
+                targetState = resolvedLevel.pathNodes.map { it.gridItem.itemId to it.gridItem.displayName },
+                transitionSpec = {
+                    val deeper = targetState.size > initialState.size
+                    val dir = if (deeper) 1 else -1
+                    (fadeIn(tween(180, easing = OneUiMotion.FluidEasing)) +
+                        slideInHorizontally(tween(220, easing = OneUiMotion.FluidEasing)) { (it * 0.18f * dir).roundToInt() })
+                        .togetherWith(
+                            fadeOut(tween(120)) +
+                                slideOutHorizontally(tween(180, easing = OneUiMotion.FluidEasing)) { -(it * 0.14f * dir).roundToInt() }
+                        )
+                },
+                label = "sidebarHeaderTransition",
+                modifier = Modifier.fillMaxWidth()
+            ) { headerChain ->
+                if (headerChain.isEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Albums",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.15.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
+                                .oneUiClickable(pressedScale = 0.88f, onClick = onCollapseSidebar),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronLeft,
+                                contentDescription = "Hide album sidebar",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                } else {
+                    val currentParentTitle = headerChain.last().second
+                    val isStepUpDragHovered = isPhotoDragActive &&
+                        hoveredGroupId == SidebarNavigationMath.SPRING_LOAD_STEP_UP_KEY
+
+                    DisposableEffect(headerChain) {
+                        onDispose {
+                            onClearCollapsedGroup(SidebarNavigationMath.SPRING_LOAD_STEP_UP_KEY)
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        // When stepping up still lands inside another parent folder, offer a 1-tap "All" root shortcut
+                        val stepUpTarget = remember(nodes, headerChain) {
+                            SidebarNavigationMath.stepUpPath(nodes, headerChain.map { it.first })
+                        }
+                        if (stepUpTarget.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "All",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .oneUiClickable(pressedScale = 0.92f) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            browsePathIds = emptyList()
+                                        }
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(21.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
+                                        .oneUiClickable(pressedScale = 0.88f, onClick = onCollapseSidebar),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ChevronLeft,
+                                        contentDescription = "Hide album sidebar",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // Sticky Samsung-style `‹ Parent` back pill (also spring-loaded step-up target on photo drag)
+                        val backBg by animateColorAsState(
+                            targetValue = if (isStepUpDragHovered) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.82f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f)
+                            },
+                            label = "sidebarBackPillBg"
+                        )
+                        val backBorder by animateColorAsState(
+                            targetValue = if (isStepUpDragHovered) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.36f)
+                            },
+                            label = "sidebarBackPillBorder"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    if (isPhotoDragActive) {
+                                        onRegisterCollapsedGroup(
+                                            SidebarNavigationMath.SPRING_LOAD_STEP_UP_KEY,
+                                            coords.boundsInRoot()
+                                        )
+                                    }
+                                }
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(backBg)
+                                .border(
+                                    width = if (isStepUpDragHovered) 1.5.dp else 0.6.dp,
+                                    color = backBorder,
+                                    shape = RoundedCornerShape(13.dp)
+                                )
+                                .oneUiClickable(pressedScale = 0.94f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    browsePathIds = SidebarNavigationMath.stepUpPath(nodes, browsePathIds)
+                                }
+                                .padding(start = 4.dp, end = 7.dp, top = 7.dp, bottom = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronLeft,
+                                contentDescription = "Back to parent folder",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = currentParentTitle,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                 }
             }
 
-            LazyColumn(
-                state = railListState,
-                contentPadding = PaddingValues(start = 6.dp, end = 6.dp, top = 2.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(
-                    items = nodes,
-                    key = { it.gridItem.itemId }
-                ) { node ->
-                    SidebarNodeView(
-                        node = node,
-                        depth = 0,
-                        activeFolderId = activeFolderId,
-                        isUnmeteredWifi = isUnmeteredWifi,
-                        expandedIds = expandedNodeIds,
-                        isPhotoDragActive = isPhotoDragActive,
-                        hoveredDropFolderId = hoveredDropFolderId,
-                        onRegisterAlbumDropTarget = onRegisterAlbumDropTarget,
-                        onClearAlbumDropTarget = onClearAlbumDropTarget,
-                        onRegisterCollapsedGroup = onRegisterCollapsedGroup,
-                        onClearCollapsedGroup = onClearCollapsedGroup,
-                        onToggleGroup = { tappedNode ->
-                            val tappedId = tappedNode.gridItem.itemId
-                            if (tappedId in expandedNodeIds) {
-                                expandedNodeIds = expandedNodeIds - tappedId
-                            } else {
-                                val toExpand = collectAutoExpandIds(tappedNode)
-                                val pathToTapped = findAncestorNodeIds(nodes, tappedId)
-                                expandedNodeIds = pathToTapped + toExpand
+            // Subtle hairline separating sticky header from scrolling album level
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp)
+                    .height(0.5.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.24f))
+            )
+
+            // Single-level album rail with smooth directional horizontal slide between nested folders
+            AnimatedContent(
+                targetState = pathKey,
+                transitionSpec = {
+                    val deeper = targetState.size > initialState.size
+                    val dir = if (deeper) 1 else -1
+                    (slideInHorizontally(tween(240, easing = OneUiMotion.FluidEasing)) { (it * 0.28f * dir).roundToInt() } +
+                        fadeIn(tween(190, easing = OneUiMotion.FluidEasing)))
+                        .togetherWith(
+                            slideOutHorizontally(tween(200, easing = OneUiMotion.FluidEasing)) { -(it * 0.20f * dir).roundToInt() } +
+                                fadeOut(tween(130))
+                        )
+                },
+                label = "sidebarLevelTransition",
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) { animatedPath ->
+                val levelData = remember(nodes, animatedPath, activeFolderId) {
+                    SidebarNavigationMath.resolveLevel(nodes, animatedPath, activeFolderId)
+                }
+                val levelListState = rememberLazyListState()
+                val levelStagger = rememberLuminaStaggerState(animatedPath)
+
+                // Auto-scroll active album (or active ancestor folder) into view inside this level
+                LaunchedEffect(activeFolderId, animatedPath, levelData.items.size) {
+                    val selfOffset = if (levelData.parentSelfAlbum != null) 1 else 0
+                    val targetIdx = when {
+                        levelData.parentSelfAlbum?.folder?.id == activeFolderId -> 0
+                        else -> {
+                            val childIdx = levelData.items.indexOfFirst {
+                                SidebarNavigationMath.nodeContainsAlbum(it, activeFolderId)
                             }
-                        },
-                        onSelectAlbum = onSelectAlbum
-                    )
+                            if (childIdx >= 0) childIdx + selfOffset else -1
+                        }
+                    }
+                    if (targetIdx >= 0) {
+                        val visible = levelListState.layoutInfo.visibleItemsInfo.map { it.index }
+                        if (targetIdx !in visible) {
+                            levelListState.animateScrollToItem((targetIdx - 1).coerceAtLeast(0))
+                        }
+                    }
+                }
+
+                LazyColumn(
+                    state = levelListState,
+                    contentPadding = PaddingValues(start = 6.dp, end = 6.dp, top = 8.dp, bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    // Mixed Drive parent folder with direct photos: cleanly shown as first selectable album
+                    val selfOffset = if (levelData.parentSelfAlbum != null) 1 else 0
+                    levelData.parentSelfAlbum?.let { selfEntry ->
+                        item(key = "self_${selfEntry.folder.id}") {
+                            SidebarAlbumTile(
+                                folder = selfEntry.folder,
+                                displayCount = levelData.parentSelfDirectCount.takeIf { it > 0 }
+                                    ?: selfEntry.folder.mediaCount,
+                                isActive = selfEntry.folder.id == activeFolderId,
+                                isUnmeteredWifi = isUnmeteredWifi,
+                                isPhotoDragActive = isPhotoDragActive,
+                                isDropHovered = isPhotoDragActive &&
+                                    selfEntry.folder.isLocal &&
+                                    !selfEntry.folder.isLocked &&
+                                    selfEntry.folder.id != activeFolderId &&
+                                    hoveredDropFolderId == selfEntry.folder.id,
+                                onRegisterAlbumDropTarget = onRegisterAlbumDropTarget,
+                                onClearAlbumDropTarget = onClearAlbumDropTarget,
+                                onClick = { onSelectAlbum(selfEntry.folder.id, selfEntry.folder.name) },
+                                modifier = Modifier.luminaStaggeredReveal(
+                                    key = "self_${selfEntry.folder.id}",
+                                    index = 0,
+                                    state = levelStagger,
+                                    stepMs = 16L,
+                                    maxSteps = 6,
+                                    maxAnimatedIndex = 7,
+                                    slideY = 8.dp,
+                                    startScale = 0.97f,
+                                    durationMs = 210
+                                )
+                            )
+                        }
+                    }
+
+                    itemsIndexed(
+                        items = levelData.items,
+                        key = { _, it -> it.gridItem.itemId }
+                    ) { idx, node ->
+                        val staggerMod = Modifier.luminaStaggeredReveal(
+                            key = node.gridItem.itemId,
+                            index = idx + selfOffset,
+                            state = levelStagger,
+                            stepMs = 16L,
+                            maxSteps = 6,
+                            maxAnimatedIndex = 7,
+                            slideY = 8.dp,
+                            startScale = 0.97f,
+                            durationMs = 210
+                        )
+                        if (node.children.isEmpty()) {
+                            val entry = node.gridItem as? AlbumGridItem.AlbumEntry ?: return@itemsIndexed
+                            val isActive = entry.folder.id == activeFolderId
+                            val isDropEligible = isPhotoDragActive &&
+                                entry.folder.isLocal &&
+                                !entry.folder.isLocked &&
+                                !isActive
+                            SidebarAlbumTile(
+                                folder = entry.folder,
+                                displayCount = entry.folder.mediaCount,
+                                isActive = isActive,
+                                isUnmeteredWifi = isUnmeteredWifi,
+                                isPhotoDragActive = isPhotoDragActive,
+                                isDropHovered = isDropEligible && hoveredDropFolderId == entry.folder.id,
+                                onRegisterAlbumDropTarget = onRegisterAlbumDropTarget,
+                                onClearAlbumDropTarget = onClearAlbumDropTarget,
+                                onClick = { onSelectAlbum(entry.folder.id, entry.folder.name) },
+                                modifier = staggerMod
+                            )
+                        } else {
+                            val nodeId = node.gridItem.itemId
+                            val containsActive = remember(node, activeFolderId) {
+                                SidebarNavigationMath.nodeContainsAlbum(node, activeFolderId)
+                            }
+                            SidebarGroupTile(
+                                node = node,
+                                containsActive = containsActive,
+                                isUnmeteredWifi = isUnmeteredWifi,
+                                isDragHovered = isPhotoDragActive && hoveredGroupId == nodeId,
+                                onRegisterGroupRect = { rect -> onRegisterCollapsedGroup(nodeId, rect) },
+                                onClearGroupRect = { onClearCollapsedGroup(nodeId) },
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    browsePathIds = SidebarNavigationMath.drillIntoPath(
+                                        nodes = nodes,
+                                        currentPathIds = browsePathIds,
+                                        tappedGroupId = nodeId
+                                    )
+                                },
+                                modifier = staggerMod
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2109,409 +2566,379 @@ private fun SamsungAlbumSidebarRail(
             modifier = Modifier
                 .width(0.5.dp)
                 .fillMaxHeight()
-                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.32f))
+                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.30f))
         )
     }
 }
 
+/**
+ * Clean Samsung One UI single-album tile in the sidebar rail:
+ *  - Fixed symmetrical `68.dp` cover frame so active/inactive switches never jitter neighbors.
+ *  - Active album gets a crisp concentric `2.25.dp` accent ring with a breathing gap around the
+ *    thumbnail + bold accent label (zero muddy box background, zero colliding side pill).
+ */
 @Composable
-private fun SidebarNodeView(
-    node: SidebarAlbumNode,
-    depth: Int,
-    activeFolderId: String,
+private fun SidebarAlbumTile(
+    folder: DriveFolder,
+    displayCount: Int,
+    isActive: Boolean,
     isUnmeteredWifi: Boolean,
-    expandedIds: Set<String>,
     isPhotoDragActive: Boolean,
-    hoveredDropFolderId: String?,
+    isDropHovered: Boolean,
     onRegisterAlbumDropTarget: (DriveFolder, Rect) -> Unit,
     onClearAlbumDropTarget: (String) -> Unit,
-    onRegisterCollapsedGroup: (String, Rect) -> Unit,
-    onClearCollapsedGroup: (String) -> Unit,
-    onToggleGroup: (SidebarAlbumNode) -> Unit,
-    onSelectAlbum: (String, String) -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val isGroup = node.children.isNotEmpty()
-    val nodeId = node.gridItem.itemId
-    val coverSizeDp = if (depth == 0) 64.dp else 54.dp
-    val coverCornerDp = if (depth == 0) 16.dp else 13.dp
+    val isDropEligible = isPhotoDragActive && folder.isLocal && !folder.isLocked && !isActive
 
-    if (!isGroup) {
-        val entry = node.gridItem as? AlbumGridItem.AlbumEntry ?: return
-        val isActive = entry.folder.id == activeFolderId
-        val isDropEligible = isPhotoDragActive && entry.folder.isLocal && !entry.folder.isLocked && !isActive
-        val isDropHovered = isDropEligible && hoveredDropFolderId == entry.folder.id
+    DisposableEffect(folder.id) {
+        onDispose { onClearAlbumDropTarget(folder.id) }
+    }
 
-        DisposableEffect(entry.folder.id) {
-            onDispose { onClearAlbumDropTarget(entry.folder.id) }
+    val tileScale by animateFloatAsState(
+        targetValue = if (isDropHovered) 1.07f else 1.0f,
+        animationSpec = OneUiMotion.fluidSpring(),
+        label = "sidebarAlbumScale"
+    )
+    val coverSize by animateDpAsState(
+        targetValue = if (isActive || isDropHovered) SidebarCoverActiveSize else SidebarCoverBaseSize,
+        animationSpec = OneUiMotion.fluidSpring(),
+        label = "sidebarAlbumCoverSize"
+    )
+    val coverCorner by animateDpAsState(
+        targetValue = if (isActive || isDropHovered) 14.dp else 16.dp,
+        animationSpec = OneUiMotion.fluidSpring(),
+        label = "sidebarAlbumCoverCorner"
+    )
+    val ringColor by animateColorAsState(
+        targetValue = when {
+            isDropHovered -> MaterialTheme.colorScheme.primary
+            isActive -> MaterialTheme.colorScheme.primary
+            isDropEligible -> MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
+            else -> Color.Transparent
+        },
+        label = "sidebarAlbumRingColor"
+    )
+    val labelColor by animateColorAsState(
+        targetValue = when {
+            isActive || isDropHovered -> MaterialTheme.colorScheme.primary
+            else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+        },
+        label = "sidebarAlbumLabelColor"
+    )
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                onRegisterAlbumDropTarget(folder, coords.boundsInRoot())
+            }
+            .graphicsLayer {
+                scaleX = tileScale
+                scaleY = tileScale
+            }
+            .clip(RoundedCornerShape(16.dp))
+            .oneUiClickable(
+                pressedScale = 0.93f,
+                hoveredScale = 1.02f,
+                onClick = onClick
+            )
+            .padding(vertical = 2.dp, horizontal = 2.dp)
+    ) {
+        // Fixed 68.dp symmetrical frame: active ring sits cleanly outside with a breathing gap
+        Box(
+            modifier = Modifier
+                .size(SidebarCoverSlotSize)
+                .then(
+                    if (ringColor.alpha > 0.01f) {
+                        Modifier.border(
+                            width = if (isActive || isDropHovered) 2.25.dp else 1.dp,
+                            color = ringColor,
+                            shape = RoundedCornerShape(19.dp)
+                        )
+                    } else {
+                        Modifier
+                    }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            val safeCoverSize = coverSize.coerceAtLeast(48.dp)
+            val safeCorner = coverCorner.coerceAtLeast(8.dp)
+            Box(
+                modifier = Modifier
+                    .size(safeCoverSize)
+                    .clip(RoundedCornerShape(safeCorner))
+                    .border(
+                        width = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f),
+                        shape = RoundedCornerShape(safeCorner)
+                    )
+            ) {
+                FolderCoverArtwork(
+                    folder = folder,
+                    isUnmeteredWifi = isUnmeteredWifi,
+                    showDriveBadge = !folder.isLocal,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (isDropHovered) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
+                    )
+                }
+            }
         }
 
-        val tileScale by animateFloatAsState(
-            targetValue = if (isDropHovered) 1.07f else 1.0f,
-            animationSpec = OneUiMotion.fluidSpring(),
-            label = "sidebarTileScale"
+        Spacer(Modifier.height(4.dp))
+
+        Text(
+            text = folder.name,
+            fontSize = 11.sp,
+            lineHeight = 13.sp,
+            fontWeight = if (isActive || isDropHovered) FontWeight.Bold else FontWeight.Medium,
+            color = labelColor,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp)
         )
-        val tileBgColor by animateColorAsState(
-            targetValue = when {
-                isDropHovered -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-                isActive -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.30f)
-                else -> Color.Transparent
+        Text(
+            text = displayCount.toString(),
+            style = SidebarTabularStyle,
+            fontSize = 10.sp,
+            lineHeight = 12.sp,
+            color = if (isActive) {
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f)
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
             },
-            label = "sidebarTileBg"
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            modifier = Modifier.padding(top = 1.dp)
         )
-        val indicatorHeight by animateDpAsState(
-            targetValue = if (isActive) 22.dp else 0.dp,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = 440f
-            ),
-            label = "sidebarPillHeight"
+    }
+}
+
+/**
+ * Clean Samsung One UI folder-of-folders tile (Album Group / nested Google Drive folder):
+ *  - Identical `62.dp` cover geometry to single albums — never draws cramped nested boxes!
+ *  - Subtle stacked-folder cap behind the top edge + crisp inline subfolder count & chevron below.
+ *  - Shows a soft concentric ancestor ring + indicator dot whenever the currently open album
+ *    lives inside this group while browsing a parent level.
+ */
+@Composable
+private fun SidebarGroupTile(
+    node: SidebarAlbumNode,
+    containsActive: Boolean,
+    isUnmeteredWifi: Boolean,
+    isDragHovered: Boolean,
+    onRegisterGroupRect: (Rect) -> Unit,
+    onClearGroupRect: () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val nodeId = node.gridItem.itemId
+    val groupTitle = node.gridItem.displayName
+
+    DisposableEffect(nodeId) {
+        onDispose { onClearGroupRect() }
+    }
+
+    val tileScale by animateFloatAsState(
+        targetValue = if (isDragHovered) 1.06f else 1.0f,
+        animationSpec = OneUiMotion.fluidSpring(),
+        label = "sidebarGroupScale"
+    )
+    val coverSize by animateDpAsState(
+        targetValue = if (containsActive || isDragHovered) SidebarCoverActiveSize else SidebarCoverBaseSize,
+        animationSpec = OneUiMotion.fluidSpring(),
+        label = "sidebarGroupCoverSize"
+    )
+    val coverCorner by animateDpAsState(
+        targetValue = if (containsActive || isDragHovered) 14.dp else 16.dp,
+        animationSpec = OneUiMotion.fluidSpring(),
+        label = "sidebarGroupCoverCorner"
+    )
+    val ringColor by animateColorAsState(
+        targetValue = when {
+            isDragHovered -> MaterialTheme.colorScheme.primary
+            containsActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.56f)
+            else -> Color.Transparent
+        },
+        label = "sidebarGroupRingColor"
+    )
+    val tabColor by animateColorAsState(
+        targetValue = when {
+            isDragHovered -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+            containsActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
+            else -> MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f)
+        },
+        label = "sidebarGroupTabColor"
+    )
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                onRegisterGroupRect(coords.boundsInRoot())
+            }
+            .graphicsLayer {
+                scaleX = tileScale
+                scaleY = tileScale
+            }
+            .clip(RoundedCornerShape(16.dp))
+            .oneUiClickable(
+                pressedScale = 0.93f,
+                hoveredScale = 1.02f,
+                onClick = onClick
+            )
+            .padding(vertical = 2.dp, horizontal = 2.dp)
+    ) {
+        // Subtle Samsung stacked-folder cap sitting snugly above the cover edge (or outer ancestor ring)
+        val tabDropOffset by animateDpAsState(
+            targetValue = if (containsActive || isDragHovered) 0.dp else 2.5.dp,
+            animationSpec = OneUiMotion.fluidSpring(),
+            label = "sidebarGroupTabOffset"
         )
+        Box(
+            modifier = Modifier
+                .offset(y = tabDropOffset)
+                .width(42.dp)
+                .height(3.5.dp)
+                .clip(RoundedCornerShape(topStart = 7.dp, topEnd = 7.dp))
+                .background(tabColor)
+        )
+        Spacer(Modifier.height(1.dp))
 
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .onGloballyPositioned { coords ->
-                    onRegisterAlbumDropTarget(entry.folder, coords.boundsInRoot())
-                }
-                .clip(RoundedCornerShape(14.dp))
-                .background(tileBgColor)
-                .graphicsLayer {
-                    scaleX = tileScale
-                    scaleY = tileScale
-                }
-                .oneUiClickable(
-                    pressedScale = 0.94f,
-                    hoveredScale = 1.02f,
-                    onClick = { onSelectAlbum(entry.folder.id, entry.folder.name) }
-                )
-                .padding(vertical = 4.dp, horizontal = 3.dp)
+                .size(SidebarCoverSlotSize)
+                .then(
+                    if (ringColor.alpha > 0.01f) {
+                        Modifier.border(
+                            width = if (isDragHovered) 2.25.dp else 1.5.dp,
+                            color = ringColor,
+                            shape = RoundedCornerShape(19.dp)
+                        )
+                    } else {
+                        Modifier
+                    }
+                ),
+            contentAlignment = Alignment.Center
         ) {
-            // Crisp left-edge active indicator bar cleanly in the gutter
-            val safePillHeight = indicatorHeight.coerceAtLeast(0.dp)
-            if (safePillHeight > 0.5.dp) {
+            val safeCoverSize = coverSize.coerceAtLeast(48.dp)
+            val safeCorner = coverCorner.coerceAtLeast(8.dp)
+            Box(
+                modifier = Modifier
+                    .size(safeCoverSize)
+                    .clip(RoundedCornerShape(safeCorner))
+                    .border(
+                        width = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.32f),
+                        shape = RoundedCornerShape(safeCorner)
+                    )
+            ) {
+                when (val g = node.gridItem) {
+                    is AlbumGridItem.CollectionEntry -> {
+                        CollectionCoverArtwork(
+                            previewCovers = g.previewCovers,
+                            hasDriveChild = g.hasDriveChild,
+                            isUnmeteredWifi = isUnmeteredWifi,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    is AlbumGridItem.AlbumEntry -> {
+                        FolderCoverArtwork(
+                            folder = g.folder,
+                            isUnmeteredWifi = isUnmeteredWifi,
+                            showDriveBadge = !g.folder.isLocal,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+                if (isDragHovered) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp)
+        ) {
+            if (containsActive) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(top = (coverSizeDp - safePillHeight) / 2)
-                        .width(3.dp)
-                        .height(safePillHeight)
-                        .clip(RoundedCornerShape(50))
+                        .padding(end = 3.dp)
+                        .size(4.5.dp)
+                        .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.primary)
                 )
             }
+            Text(
+                text = groupTitle,
+                fontSize = 11.sp,
+                lineHeight = 13.sp,
+                fontWeight = if (containsActive || isDragHovered) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (containsActive || isDragHovered) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+                },
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
 
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(coverSizeDp)
-                        .clip(RoundedCornerShape(coverCornerDp))
-                ) {
-                    FolderCoverArtwork(
-                        folder = entry.folder,
-                        isUnmeteredWifi = isUnmeteredWifi,
-                        showDriveBadge = !entry.folder.isLocal,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    when {
-                        isDropHovered -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
-                                    .border(
-                                        width = 2.5.dp,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        shape = RoundedCornerShape(coverCornerDp)
-                                    )
-                            )
-                        }
-                        isActive -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .border(
-                                        width = 2.dp,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        shape = RoundedCornerShape(coverCornerDp)
-                                    )
-                            )
-                        }
-                        isDropEligible -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .border(
-                                        width = 1.dp,
-                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
-                                        shape = RoundedCornerShape(coverCornerDp)
-                                    )
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(5.dp))
-                Text(
-                    text = entry.folder.name,
-                    fontSize = if (depth == 0) 11.sp else 10.5.sp,
-                    lineHeight = 13.sp,
-                    fontWeight = if (isActive || isDropHovered) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (isActive || isDropHovered) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.90f)
-                    },
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 2.dp)
-                )
-                Text(
-                    text = entry.folder.mediaCount.toString(),
-                    fontSize = if (depth == 0) 10.sp else 9.5.sp,
-                    lineHeight = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    modifier = Modifier.padding(top = 1.dp)
-                )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(top = 1.dp)
+        ) {
+            val metaTint = if (containsActive || isDragHovered) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.82f)
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
             }
-        }
-        return
-    }
-
-    // Expandable Group: Local Collection OR Google Drive folder containing subfolders
-    val isExpanded = nodeId in expandedIds
-    val containsActive = remember(node, activeFolderId) { nodeContainsAlbum(node, activeFolderId) }
-    val groupTitle = node.gridItem.displayName
-    val groupCount = when (val g = node.gridItem) {
-        is AlbumGridItem.CollectionEntry -> g.totalMediaCount
-        is AlbumGridItem.AlbumEntry -> g.folder.mediaCount
-    }
-
-    AnimatedContent(
-        targetState = isExpanded,
-        transitionSpec = {
-            (fadeIn(tween(220, easing = OneUiMotion.FluidEasing)) +
-                expandVertically(tween(260, easing = OneUiMotion.FluidEasing)))
-                .togetherWith(
-                    fadeOut(tween(140)) +
-                        shrinkVertically(tween(200, easing = OneUiMotion.FluidEasing))
-                )
-        },
-        label = "sidebarGroupExpand_$nodeId",
-        modifier = Modifier.fillMaxWidth()
-    ) { expanded ->
-        if (!expanded) {
-            DisposableEffect(nodeId) {
-                onDispose { onClearCollapsedGroup(nodeId) }
-            }
-            // Collapsed Group: EXACT same clean 64.dp centered geometry as single albums + subtle child count pill
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .onGloballyPositioned { coords ->
-                        onRegisterCollapsedGroup(nodeId, coords.boundsInRoot())
-                    }
-                    .clip(RoundedCornerShape(14.dp))
-                    .oneUiClickable(
-                        pressedScale = 0.94f,
-                        hoveredScale = 1.02f,
-                        onClick = { onToggleGroup(node) }
-                    )
-                    .padding(vertical = 4.dp, horizontal = 3.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(coverSizeDp)
-                        .clip(RoundedCornerShape(coverCornerDp))
-                ) {
-                    when (val g = node.gridItem) {
-                        is AlbumGridItem.CollectionEntry -> {
-                            CollectionCoverArtwork(
-                                previewCovers = g.previewCovers,
-                                hasDriveChild = g.hasDriveChild,
-                                isUnmeteredWifi = isUnmeteredWifi,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                        is AlbumGridItem.AlbumEntry -> {
-                            FolderCoverArtwork(
-                                folder = g.folder,
-                                isUnmeteredWifi = isUnmeteredWifi,
-                                showDriveBadge = !g.folder.isLocal,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                    }
-                    // Subtle glass badge indicating this tile is a group containing N albums
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(4.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(Color.Black.copy(alpha = 0.62f))
-                            .padding(horizontal = 4.5.dp, vertical = 1.5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Folder,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.92f),
-                            modifier = Modifier.size(9.dp)
-                        )
-                        Text(
-                            text = node.children.size.toString(),
-                            fontSize = 9.sp,
-                            lineHeight = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White
-                        )
-                    }
-                }
-                Spacer(Modifier.height(5.dp))
-                Text(
-                    text = groupTitle,
-                    fontSize = if (depth == 0) 11.sp else 10.5.sp,
-                    lineHeight = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.90f),
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 2.dp)
-                )
-                Text(
-                    text = groupCount.toString(),
-                    fontSize = if (depth == 0) 10.sp else 9.5.sp,
-                    lineHeight = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    modifier = Modifier.padding(top = 1.dp)
-                )
-            }
-        } else {
-            // Expanded Group: clean rounded tonal tray with tappable collapse header & aligned child albums
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.82f))
-                    .border(
-                        width = if (containsActive) 1.dp else 0.6.dp,
-                        color = if (containsActive) {
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
-                        } else {
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f)
-                        },
-                        shape = RoundedCornerShape(18.dp)
-                    )
-                    .padding(horizontal = 4.dp, vertical = 6.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onToggleGroup(node) }
-                        .padding(horizontal = 5.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = groupTitle,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (containsActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowUp,
-                        contentDescription = "Collapse group",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-
-                node.children.forEach { child ->
-                    SidebarNodeView(
-                        node = child,
-                        depth = depth + 1,
-                        activeFolderId = activeFolderId,
-                        isUnmeteredWifi = isUnmeteredWifi,
-                        expandedIds = expandedIds,
-                        isPhotoDragActive = isPhotoDragActive,
-                        hoveredDropFolderId = hoveredDropFolderId,
-                        onRegisterAlbumDropTarget = onRegisterAlbumDropTarget,
-                        onClearAlbumDropTarget = onClearAlbumDropTarget,
-                        onRegisterCollapsedGroup = onRegisterCollapsedGroup,
-                        onClearCollapsedGroup = onClearCollapsedGroup,
-                        onToggleGroup = onToggleGroup,
-                        onSelectAlbum = onSelectAlbum
-                    )
-                }
-            }
+            Icon(
+                imageVector = Icons.Rounded.Folder,
+                contentDescription = null,
+                tint = metaTint,
+                modifier = Modifier.size(10.dp)
+            )
+            Spacer(Modifier.width(2.5.dp))
+            Text(
+                text = node.children.size.toString(),
+                style = SidebarTabularStyle,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                color = metaTint,
+                maxLines = 1
+            )
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = metaTint,
+                modifier = Modifier.size(11.dp)
+            )
         }
     }
-}
-
-private fun findNodeById(nodes: List<SidebarAlbumNode>, targetId: String): SidebarAlbumNode? {
-    for (node in nodes) {
-        if (node.gridItem.itemId == targetId) return node
-        val found = findNodeById(node.children, targetId)
-        if (found != null) return found
-    }
-    return null
-}
-
-private fun nodeContainsAlbum(node: SidebarAlbumNode, folderId: String): Boolean {
-    if (node.gridItem.itemId == folderId) return true
-    return node.children.any { nodeContainsAlbum(it, folderId) }
-}
-
-private fun findAncestorNodeIds(nodes: List<SidebarAlbumNode>, targetId: String): Set<String> {
-    val result = HashSet<String>()
-    fun dfs(node: SidebarAlbumNode): Boolean {
-        if (node.gridItem.itemId == targetId) return true
-        var found = false
-        for (child in node.children) {
-            if (dfs(child)) found = true
-        }
-        if (found && node.children.isNotEmpty()) {
-            result.add(node.gridItem.itemId)
-        }
-        return found
-    }
-    nodes.forEach { dfs(it) }
-    return result
-}
-
-private fun collectAutoExpandIds(startNode: SidebarAlbumNode): Set<String> {
-    val ids = HashSet<String>()
-    var cur: SidebarAlbumNode? = startNode
-    var guard = 0
-    while (cur != null && cur.children.isNotEmpty() && guard++ < 16) {
-        ids.add(cur.gridItem.itemId)
-        // Auto-unwrap single-child folder chains (e.g. XT5 -> fotos xt5 -> subfolders)
-        cur = if (cur.children.size == 1 && cur.children[0].children.isNotEmpty()) {
-            cur.children[0]
-        } else {
-            null
-        }
-    }
-    return ids
 }
 
 private fun flattenSidebarAlbumOrder(nodes: List<SidebarAlbumNode>): List<String> {
@@ -2521,6 +2948,9 @@ private fun flattenSidebarAlbumOrder(nodes: List<SidebarAlbumNode>): List<String
             if (node.children.isEmpty()) {
                 result.add(node.gridItem.itemId)
             } else {
+                if (node.gridItem is AlbumGridItem.AlbumEntry && SidebarNavigationMath.directMediaCountOf(node) > 0) {
+                    result.add(node.gridItem.itemId)
+                }
                 visit(node.children)
             }
         }

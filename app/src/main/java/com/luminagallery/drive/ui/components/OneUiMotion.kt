@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Transition
@@ -2066,5 +2067,126 @@ internal class BackNavigationGuard(
         lastPoppedEntryId = currentEntryId
         lastPopUptimeMs = nowUptimeMs
         return true
+    }
+}
+
+/**
+ * Pure-Kotlin timing and gating math for subtle, HyperOS / Apple Photos–grade staggered entrances.
+ * Designed to feel crisp and editorial while NEVER blocking navigation, touch input, or scrolling.
+ */
+internal object LuminaStaggerMath {
+    const val DEFAULT_STEP_MS = 22L
+    const val DEFAULT_MAX_STEPS = 7
+    const val DEFAULT_REVEAL_WINDOW_MS = 520L
+
+    fun computeDelayMs(
+        index: Int,
+        stepMs: Long = DEFAULT_STEP_MS,
+        maxSteps: Int = DEFAULT_MAX_STEPS
+    ): Long {
+        val safeStep = stepMs.coerceAtLeast(0L)
+        val safeMax = maxSteps.coerceAtLeast(0)
+        val clampedIndex = index.coerceIn(0, safeMax)
+        return clampedIndex * safeStep
+    }
+
+    fun isWithinRevealWindow(
+        firstRevealUptimeMs: Long,
+        nowUptimeMs: Long,
+        windowMs: Long = DEFAULT_REVEAL_WINDOW_MS
+    ): Boolean {
+        if (firstRevealUptimeMs == Long.MIN_VALUE) return true
+        val elapsed = nowUptimeMs - firstRevealUptimeMs
+        return elapsed in 0L..windowMs.coerceAtLeast(0L)
+    }
+}
+
+/**
+ * One-shot entrance memory for a screen, tab, or folder level:
+ *  - Animates only the initial above-the-fold wave once on first appearance.
+ *  - Never re-animates items when scrolling back/forth or returning from detail screens via morphs.
+ *  - Automatically disables entrance animation once [windowMs] has elapsed so fast scrolling stays
+ *    100% instant with zero pop-in lag.
+ */
+@Stable
+class LuminaStaggerState(
+    private val windowMs: Long = LuminaStaggerMath.DEFAULT_REVEAL_WINDOW_MS
+) {
+    private val revealedKeys = HashSet<Any>()
+    private var firstRevealUptimeMs: Long = Long.MIN_VALUE
+
+    fun claimEntrance(
+        key: Any,
+        index: Int,
+        maxAnimatedIndex: Int,
+        nowUptimeMs: Long
+    ): Boolean {
+        if (!revealedKeys.add(key)) return false
+        if (index < 0 || index > maxAnimatedIndex) return false
+        if (firstRevealUptimeMs == Long.MIN_VALUE) {
+            firstRevealUptimeMs = nowUptimeMs
+            return true
+        }
+        return LuminaStaggerMath.isWithinRevealWindow(firstRevealUptimeMs, nowUptimeMs, windowMs)
+    }
+}
+
+@Composable
+fun rememberLuminaStaggerState(
+    vararg keys: Any?,
+    windowMs: Long = LuminaStaggerMath.DEFAULT_REVEAL_WINDOW_MS
+): LuminaStaggerState = remember(*keys) { LuminaStaggerState(windowMs = windowMs) }
+
+/**
+ * Restrained, GPU-only staggered reveal modifier:
+ *  - Subtle fade + gentle slide (`10–14.dp`) + micro scale (`0.97f -> 1f`) on `FluidEasing`.
+ *  - Zero pointer interception or layout shift — items are immediately interactive at frame 0.
+ *  - Plays once per initial reveal via [state]; never re-runs on scroll recycling or back navigation.
+ */
+fun Modifier.luminaStaggeredReveal(
+    key: Any,
+    index: Int,
+    state: LuminaStaggerState,
+    stepMs: Long = LuminaStaggerMath.DEFAULT_STEP_MS,
+    maxSteps: Int = LuminaStaggerMath.DEFAULT_MAX_STEPS,
+    maxAnimatedIndex: Int = maxSteps + 3,
+    slideY: Dp = 12.dp,
+    slideX: Dp = 0.dp,
+    startScale: Float = 0.97f,
+    durationMs: Int = 250
+): Modifier = composed {
+    val shouldAnimate = remember(state, key) {
+        state.claimEntrance(
+            key = key,
+            index = index,
+            maxAnimatedIndex = maxAnimatedIndex,
+            nowUptimeMs = SystemClock.uptimeMillis()
+        )
+    }
+    if (!shouldAnimate) return@composed this
+
+    val progress = remember(state, key) { Animatable(0f) }
+    val density = LocalDensity.current
+    val slideYPx = with(density) { slideY.toPx() }
+    val slideXPx = with(density) { slideX.toPx() }
+
+    LaunchedEffect(state, key) {
+        val delayMs = LuminaStaggerMath.computeDelayMs(index, stepMs = stepMs, maxSteps = maxSteps)
+        if (delayMs > 0L) delay(delayMs)
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = durationMs, easing = OneUiMotion.FluidEasing)
+        )
+    }
+
+    this.graphicsLayer {
+        val p = progress.value.coerceIn(0f, 1f)
+        val inv = 1f - p
+        alpha = p
+        translationY = slideYPx * inv
+        translationX = slideXPx * inv
+        val s = startScale + (1f - startScale) * p
+        scaleX = s
+        scaleY = s
     }
 }

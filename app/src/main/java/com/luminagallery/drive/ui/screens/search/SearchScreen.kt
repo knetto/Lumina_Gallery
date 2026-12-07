@@ -109,7 +109,9 @@ import com.luminagallery.drive.ui.components.PersonAvatar
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
 import com.luminagallery.drive.ui.components.computeSettledScreenBounds
 import com.luminagallery.drive.ui.components.iconForObjectCategory
+import com.luminagallery.drive.ui.components.luminaStaggeredReveal
 import com.luminagallery.drive.ui.components.photoGridDragSelect
+import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -642,6 +644,8 @@ fun SearchScreen(
                         )
                     }
                 } else {
+                    val discoveryStagger = rememberLuminaStaggerState()
+                    var sectionIdx = 0
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 36.dp),
@@ -649,11 +653,22 @@ fun SearchScreen(
                     ) {
                         // 1. People & Pets card
                         if (uiState.suggestedPeople.isNotEmpty()) {
+                            val idx = sectionIdx++
                             item(key = "disc_people") {
                                 SearchDiscoveryCard(
                                     title = "People & pets",
                                     actionLabel = "See all",
-                                    onActionClick = onOpenPeople
+                                    onActionClick = onOpenPeople,
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = "disc_people",
+                                        index = idx,
+                                        state = discoveryStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 5,
+                                        slideY = 12.dp,
+                                        startScale = 0.98f,
+                                        durationMs = 240
+                                    )
                                 ) {
                                     LazyRow(
                                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -758,8 +773,21 @@ fun SearchScreen(
 
                         // 2. Recent searches (compact, borderless pills)
                         if (uiState.recentSearches.isNotEmpty()) {
+                            val idx = sectionIdx++
                             item(key = "disc_recent") {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = "disc_recent",
+                                        index = idx,
+                                        state = discoveryStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 5,
+                                        slideY = 10.dp,
+                                        startScale = 0.98f,
+                                        durationMs = 240
+                                    )
+                                ) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -826,8 +854,21 @@ fun SearchScreen(
 
                         // 2.5 Gemini-style Open-Vocabulary Smart Scenes (powered by MobileCLIP2-S0)
                         if (uiState.smartScenes.isNotEmpty()) {
+                            val idx = sectionIdx++
                             item(key = "disc_smart_scenes") {
-                                SearchDiscoveryCard(title = "Smart scenes") {
+                                SearchDiscoveryCard(
+                                    title = "Smart scenes",
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = "disc_smart_scenes",
+                                        index = idx,
+                                        state = discoveryStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 5,
+                                        slideY = 12.dp,
+                                        startScale = 0.98f,
+                                        durationMs = 240
+                                    )
+                                ) {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         for (rowItems in uiState.smartScenes.take(8).chunked(2)) {
                                             Row(
@@ -888,11 +929,24 @@ fun SearchScreen(
 
                         // 3. Explore Categories (clean 2-column tonal grid — much calmer than noisy outlined chips)
                         if (uiState.suggestedObjects.isNotEmpty()) {
+                            val idx = sectionIdx++
                             item(key = "disc_explore") {
                                 val topEight = remember(uiState.suggestedObjects) {
                                     uiState.suggestedObjects.take(8)
                                 }
-                                SearchDiscoveryCard(title = "Explore") {
+                                SearchDiscoveryCard(
+                                    title = "Explore",
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = "disc_explore",
+                                        index = idx,
+                                        state = discoveryStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 5,
+                                        slideY = 12.dp,
+                                        startScale = 0.98f,
+                                        durationMs = 240
+                                    )
+                                ) {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         for (rowItems in topEight.chunked(2)) {
                                             Row(
@@ -952,8 +1006,21 @@ fun SearchScreen(
 
                         // 4. Places & tags card (clean borderless tonal pills)
                         if (uiState.suggestedCities.isNotEmpty() || uiState.suggestedTags.isNotEmpty()) {
+                            val idx = sectionIdx++
                             item(key = "disc_places_tags") {
-                                SearchDiscoveryCard(title = "Places & tags") {
+                                SearchDiscoveryCard(
+                                    title = "Places & tags",
+                                    modifier = Modifier.luminaStaggeredReveal(
+                                        key = "disc_places_tags",
+                                        index = idx,
+                                        state = discoveryStagger,
+                                        stepMs = 26L,
+                                        maxSteps = 5,
+                                        slideY = 12.dp,
+                                        startScale = 0.98f,
+                                        durationMs = 240
+                                    )
+                                ) {
                                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         items(uiState.suggestedCities, key = { "city_$it" }) { city ->
                                             SearchTonalPill(
@@ -1290,6 +1357,7 @@ fun SearchScreen(
 @Composable
 private fun SearchDiscoveryCard(
     title: String,
+    modifier: Modifier = Modifier,
     actionLabel: String? = null,
     onActionClick: (() -> Unit)? = null,
     content: @Composable () -> Unit
@@ -1297,7 +1365,7 @@ private fun SearchDiscoveryCard(
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier

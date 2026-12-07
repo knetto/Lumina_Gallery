@@ -65,6 +65,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
@@ -190,6 +191,8 @@ import com.luminagallery.drive.ui.components.LuminaHyperModalDialog
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.LuminaSwitch
 import com.luminagallery.drive.ui.components.OneUiMotion
+import com.luminagallery.drive.ui.components.luminaStaggeredReveal
+import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 import com.luminagallery.drive.ui.components.PersonAvatar
 import com.luminagallery.drive.ui.components.blockSystemEdgeBackHorizontalScroll
 import com.luminagallery.drive.ui.components.computeSettledScreenBounds
@@ -604,6 +607,7 @@ fun PeopleScreen(
             )
         }
     ) { innerPadding ->
+        val peopleGridStagger = rememberLuminaStaggerState(uiState.showHiddenSection)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -885,10 +889,10 @@ fun PeopleScreen(
                         activeList.filterNot { it.isNamed || it.isFavorite || it.photoCount >= 2 }
                     }
 
-                    items(
+                    gridItemsIndexed(
                         items = recurringPeople,
-                        key = { it.personId }
-                    ) { person ->
+                        key = { _, person -> person.personId }
+                    ) { index, person ->
                         val isSelected = person.personId in uiState.selectedPersonIds
                         PersonGridCard(
                             person = person,
@@ -904,11 +908,23 @@ fun PeopleScreen(
                                     onOpenPerson(person.personId)
                                 }
                             },
-                            modifier = Modifier.animateItem(
-                                fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
-                                fadeOutSpec = tween(140),
-                                placementSpec = OneUiMotion.smoothPlacementSpring()
-                            )
+                            modifier = Modifier
+                                .luminaStaggeredReveal(
+                                    key = person.personId,
+                                    index = index,
+                                    state = peopleGridStagger,
+                                    stepMs = 20L,
+                                    maxSteps = 8,
+                                    maxAnimatedIndex = 11,
+                                    slideY = 12.dp,
+                                    startScale = 0.95f,
+                                    durationMs = 240
+                                )
+                                .animateItem(
+                                    fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
+                                    fadeOutSpec = tween(140),
+                                    placementSpec = OneUiMotion.smoothPlacementSpring()
+                                )
                         )
                     }
 
