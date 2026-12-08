@@ -10666,4 +10666,184 @@ class SmartRecognitionTest {
         burst.record(burstItem, PersonMemoryEngine.FaceBox(0.60f, 0.20f, 0.72f, 0.36f))
         assertEquals("ChildPhotoBurst must retain both siblings from the same burst frame", 2, burst.nearbyBoxes(nextItem).size)
     }
+
+    @Test
+    fun wide16x9MultiRowFamilyGroupAndThreeQuarterSelfieMember_keepAllPosedMembersWhileBlockingCrowds() {
+        // 1. Exact measured geometry of 15-person 16:9 hotel steps family group photo (1024x576):
+        //    Previously ONLY face #0 (front-left hoodie, relW=0.055) survived while all 14 other
+        //    posed family members (relW=0.025..0.041, relH=0.058..0.090) were wiped out!
+        val hotelImgW = 1024f
+        val hotelImgH = 576f
+        val hotelBoxes = listOf(
+            PersonMemoryEngine.FaceBox(0.230f, 0.398f, 0.285f, 0.502f), // 0: front-left hoodie (salient)
+            PersonMemoryEngine.FaceBox(0.335f, 0.440f, 0.376f, 0.530f), // 1: front black
+            PersonMemoryEngine.FaceBox(0.396f, 0.438f, 0.432f, 0.515f), // 2: front glasses
+            PersonMemoryEngine.FaceBox(0.488f, 0.422f, 0.526f, 0.504f), // 3: front cap man
+            PersonMemoryEngine.FaceBox(0.554f, 0.468f, 0.585f, 0.542f), // 4: front cap boy
+            PersonMemoryEngine.FaceBox(0.610f, 0.452f, 0.642f, 0.522f), // 5: front white cap
+            PersonMemoryEngine.FaceBox(0.320f, 0.368f, 0.352f, 0.435f), // 6: mid left girl
+            PersonMemoryEngine.FaceBox(0.421f, 0.362f, 0.453f, 0.428f), // 7: mid peace guy
+            PersonMemoryEngine.FaceBox(0.548f, 0.408f, 0.575f, 0.470f), // 8: mid white man
+            PersonMemoryEngine.FaceBox(0.585f, 0.395f, 0.613f, 0.460f), // 9: mid curly
+            PersonMemoryEngine.FaceBox(0.360f, 0.264f, 0.386f, 0.322f), // 10: top left
+            PersonMemoryEngine.FaceBox(0.400f, 0.252f, 0.425f, 0.312f), // 11: top green
+            PersonMemoryEngine.FaceBox(0.445f, 0.262f, 0.472f, 0.322f), // 12: top blue
+            PersonMemoryEngine.FaceBox(0.510f, 0.264f, 0.536f, 0.324f), // 13: top red man
+            PersonMemoryEngine.FaceBox(0.567f, 0.288f, 0.594f, 0.350f)  // 14: top striped
+        )
+        // Plus an un-huddled far-right hotel door passerby who MUST remain BACKGROUND_PASSERBY!
+        val doorPasserby = FaceClusteringEngine.FaceSalienceInput(
+            index = 99,
+            box = PersonMemoryEngine.FaceBox(0.870f, 0.400f, 0.896f, 0.452f),
+            sharpnessScore = 14f,
+            edgeAcuityScore = 30f,
+            absEulerY = 40f,
+            aiSubjectSaliency = 0.08f,
+            relMaxDim = 0.028f,
+            scenePersonCount = 16,
+            aiDepthScore = 0.25f
+        )
+        val hotelInputs = hotelBoxes.mapIndexed { idx, box ->
+            val sal = when {
+                idx == 0 -> 0.82f
+                idx < 6 -> 0.52f
+                else -> 0.18f // Back rows behind seated front row get low U2-Net-P saliency!
+            }
+            val depth = when {
+                idx == 0 -> 0.82f
+                idx < 6 -> 0.64f
+                else -> 0.36f // Back rows sit behind front-row depth plane!
+            }
+            FaceClusteringEngine.FaceSalienceInput(
+                index = idx,
+                box = box,
+                sharpnessScore = 34f,
+                edgeAcuityScore = 52f,
+                absEulerY = if (idx == 4) 18f else 8f,
+                aiSubjectSaliency = sal,
+                relMaxDim = ((box.width * hotelImgW + box.height * hotelImgH) * 0.5f) / hotelImgW,
+                scenePersonCount = 16,
+                aiDepthScore = depth
+            )
+        } + doorPasserby
+
+        val hotelSalience = FaceClusteringEngine.classifyFaceSalienceDetailed(hotelInputs)
+        for (i in hotelBoxes.indices) {
+            assertEquals(
+                "Posed hotel family member #$i (${hotelBoxes[i]}) must stay PRIMARY_SUBJECT",
+                FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+                hotelSalience[i]?.tier
+            )
+            assertTrue("Posed hotel family member #$i must be flagged isPosedGroupMember", hotelSalience[i]?.isPosedGroupMember == true)
+            // Verify every single top/mid/front row face passes Gate 1 with SCRFD 4-landmark confirmation
+            val b = hotelBoxes[i]
+            val l = b.left * hotelImgW; val t = b.top * hotelImgH
+            val r = b.right * hotelImgW; val bot = b.bottom * hotelImgH
+            val w = r - l; val h = bot - t
+            assertTrue(
+                "Hotel family member #$i (${w.toInt()}x${h.toInt()}px) must pass Gate 1 in group mode",
+                FaceClusteringEngine.isHumanFaceGeometryValid(
+                    bboxLeft = l, bboxTop = t, bboxRight = r, bboxBottom = bot,
+                    imageWidthPx = hotelImgW, eulerY = 8f, eulerX = 4f,
+                    eyeA = FaceClusteringEngine.Point2D(l + w * 0.32f, t + h * 0.38f),
+                    eyeB = FaceClusteringEngine.Point2D(l + w * 0.68f, t + h * 0.38f),
+                    nose = FaceClusteringEngine.Point2D(l + w * 0.50f, t + h * 0.58f),
+                    mouth = FaceClusteringEngine.Point2D(l + w * 0.50f, t + h * 0.78f),
+                    hasClassification = true,
+                    minFacePx = 24f,
+                    minRelSizeOverride = 0.022f,
+                    isGroupPhoto = true,
+                    imageHeightPx = hotelImgH
+                )
+            )
+        }
+        assertEquals(
+            "Far-right un-huddled hotel door passerby must remain BACKGROUND_PASSERBY",
+            FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+            hotelSalience[99]?.tier
+        )
+        // Neighbor-band tile around front-left hoodie woman must reach upward to include the standing top row!
+        val hotelBand = FaceClusteringEngine.computeNeighborBandTileRegion(1024, 576, listOf(hotelBoxes[0]))
+        assertNotNull(hotelBand)
+        assertTrue("Neighbor-band tile must extend upward over standing top row (top=${hotelBand!!.top})", hotelBand.top <= 140)
+
+        // 2. Exact measured geometry of 8-person family beach walk selfie (aspect 4:3, 1280x960):
+        //    Face #5 (silver-haired woman in red jacket at ~48 deg 3/4 profile with glasses, relW=0.065)
+        //    MUST be PRIMARY_SUBJECT and MUST promote out of side-profile attach-only mode!
+        val walkFaces = listOf(
+            FaceClusteringEngine.FaceSalienceInput(0, PersonMemoryEngine.FaceBox(0.085f, 0.220f, 0.315f, 0.575f), sharpnessScore = 34f, edgeAcuityScore = 68f, absEulerY = 4f, aiSubjectSaliency = 0.94f, aiDepthScore = 0.92f, relMaxDim = 0.25f),
+            FaceClusteringEngine.FaceSalienceInput(1, PersonMemoryEngine.FaceBox(0.440f, 0.490f, 0.700f, 0.905f), sharpnessScore = 29f, edgeAcuityScore = 58f, absEulerY = 2f, aiSubjectSaliency = 0.96f, aiDepthScore = 0.95f, relMaxDim = 0.29f),
+            FaceClusteringEngine.FaceSalienceInput(2, PersonMemoryEngine.FaceBox(0.475f, 0.365f, 0.535f, 0.455f), sharpnessScore = 44f, edgeAcuityScore = 59f, absEulerY = 5f, aiSubjectSaliency = 0.20f, aiDepthScore = 0.38f, relMaxDim = 0.064f),
+            FaceClusteringEngine.FaceSalienceInput(3, PersonMemoryEngine.FaceBox(0.558f, 0.370f, 0.612f, 0.445f), sharpnessScore = 44f, edgeAcuityScore = 84f, absEulerY = 6f, aiSubjectSaliency = 0.18f, aiDepthScore = 0.36f, relMaxDim = 0.056f),
+            FaceClusteringEngine.FaceSalienceInput(4, PersonMemoryEngine.FaceBox(0.628f, 0.320f, 0.684f, 0.415f), sharpnessScore = 48f, edgeAcuityScore = 83f, absEulerY = 5f, aiSubjectSaliency = 0.22f, aiDepthScore = 0.37f, relMaxDim = 0.063f),
+            FaceClusteringEngine.FaceSalienceInput(5, PersonMemoryEngine.FaceBox(0.655f, 0.405f, 0.720f, 0.505f), sharpnessScore = 25.5f, edgeAcuityScore = 50f, absEulerY = 48f, aiSubjectSaliency = 0.20f, aiDepthScore = 0.40f, relMaxDim = 0.070f),
+            FaceClusteringEngine.FaceSalienceInput(6, PersonMemoryEngine.FaceBox(0.825f, 0.370f, 0.910f, 0.495f), sharpnessScore = 27f, edgeAcuityScore = 59f, absEulerY = 4f, aiSubjectSaliency = 0.68f, aiDepthScore = 0.64f, relMaxDim = 0.090f),
+            FaceClusteringEngine.FaceSalienceInput(7, PersonMemoryEngine.FaceBox(0.855f, 0.745f, 0.955f, 0.895f), sharpnessScore = 28f, edgeAcuityScore = 73f, absEulerY = 6f, aiSubjectSaliency = 0.72f, aiDepthScore = 0.70f, relMaxDim = 0.106f)
+        )
+        val walkSalience = FaceClusteringEngine.classifyFaceSalienceDetailed(walkFaces)
+        assertEquals(
+            "3/4 turned silver-haired family member in red jacket MUST stay PRIMARY_SUBJECT",
+            FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+            walkSalience[5]?.tier
+        )
+        assertTrue(walkSalience[5]?.isPosedGroupMember == true)
+        assertTrue(
+            "Confirmed 3/4 family member in posed group (even with torso occluded behind front selfie) must promote out of attach-only",
+            FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                absEulerY = 48f,
+                relWidth = 0.065f,
+                maxRelWidth = 0.260f,
+                minSidePx = 68f,
+                yoloPersonScore = 0.42f,
+                confirmedFace = true,
+                aiSubjectSaliency = 0.20f,
+                juryRealHumanProb = 0.82f,
+                rawFeatureNorm = 16.4f,
+                isFlagshipR50OrR100 = true,
+                isBackgroundPasserby = false,
+                isPosedGroupMember = true
+            )
+        )
+        assertFalse(
+            "Crisp 3/4 glasses family member (sharp=25.5, edge=50, norm=16.4) must NOT be treated as blurry attach-only",
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 83f,
+                faceHeightPx = 96f,
+                imageWidthPx = 1280f,
+                sharpnessScore = 25.5f,
+                contrastScore = 27.8f,
+                edgeAcuityScore = 50.1f,
+                meanLuma = 111.6f,
+                rawFeatureNorm = 16.4f,
+                isFlagshipR50OrR100 = true,
+                isFlagshipR100 = true,
+                scrfdConfidence = 0.82f,
+                hasClassification = false,
+                isMessengerMedia = true
+            )
+        )
+
+        // 3. Negative anti-crowd control: genuine wide zero-subject street/stadium crowd MUST still be 100% PASSERBY!
+        val crowdInputs = (0 until 10).map { i ->
+            val x = 0.04f + i * 0.092f
+            val y = 0.30f + (i % 3) * 0.08f
+            FaceClusteringEngine.FaceSalienceInput(
+                index = i,
+                box = PersonMemoryEngine.FaceBox(x, y, x + 0.032f, y + 0.040f),
+                sharpnessScore = 14f,
+                edgeAcuityScore = 26f,
+                absEulerY = if (i % 2 == 0) 35f else 18f,
+                aiSubjectSaliency = 0.14f,
+                relMaxDim = 0.034f,
+                hasNoForegroundSubject = true,
+                scenePersonCount = 14,
+                aiDepthScore = 0.28f
+            )
+        }
+        val crowdSalience = FaceClusteringEngine.classifyFaceSalience(crowdInputs)
+        assertTrue(
+            "Wide zero-subject tourist/street crowd must remain 100% BACKGROUND_PASSERBY",
+            crowdSalience.values.all { it == FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY }
+        )
+    }
 }

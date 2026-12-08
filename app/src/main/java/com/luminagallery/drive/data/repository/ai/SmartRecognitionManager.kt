@@ -5079,7 +5079,7 @@ class SmartRecognitionManager(
                     )
                 }
                 // Give distant group members a higher effective resolution on the existing tiles.
-                val tileScrfdMinScore = if (scaledPass1.size >= 4) 0.58f else 0.64f
+                val tileScrfdMinScore = if (scaledPass1.size >= 3 || hasGroupLabel || hasMultipleScenePersons) 0.56f else 0.64f
                 val tileHits = scrfdDetector.detect(tileBmp, minScore = tileScrfdMinScore, sourceTileScale = tileScale)
                     ?: yuNetDetector.detect(tileBmp)?.map { it.copy(sourceTileScale = tileScale) }
                     ?: blazeFaceDetector.detectCandidates(tileBmp, minScore = 0.62f, sourceTileScale = tileScale)
@@ -5370,7 +5370,7 @@ class SmartRecognitionManager(
                 existingFaceBoxes = merged.map { it.toNormalizedBox(imgW, imgH) },
                 imageWidth = workBitmap.width,
                 imageHeight = workBitmap.height,
-                maxTiles = 6
+                maxTiles = if (sceneOverview.persons.size >= 6) 12 else 6
             )
             if (headTiles.isNotEmpty()) {
                 val headRescued = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(headTiles.size * 2)
@@ -5532,7 +5532,18 @@ class SmartRecognitionManager(
                         .map { FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(it) }
                 }.getOrNull()
             }
-            val confirmed = matchesCenter(hits)
+            var confirmed = matchesCenter(hits)
+            // When YuNet misses a real glasses or 3/4 back-row face on the zoomed upright crop,
+            // give ML Kit one confirmation pass on the same 256×256 crop before rejecting.
+            if (confirmed == false && candidate.yuNetConfidence == null && candidate.scrfdConfidence >= ScrfdFaceDecoder.DEFAULT_MIN_SCORE) {
+                val mlFallback = runCatching {
+                    Tasks.await(faceDetector.process(InputImage.fromBitmap(crop, 0)), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                        .map { FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(it) }
+                }.getOrNull()
+                if (matchesCenter(mlFallback) == true) {
+                    confirmed = true
+                }
+            }
             confirmed?.let {
                 it || faceOutlineDetector.contour(bitmap, candidate.toNormalizedBox(
                     bitmap.width.toFloat(), bitmap.height.toFloat()
@@ -5710,9 +5721,14 @@ class SmartRecognitionManager(
         val gate1Passed = ArrayList<Triple<Int, FaceEmbeddingEngine.DetectedFaceCandidate, Boolean>>(candidates.size)
         for ((idx, cand) in candidates.withIndex()) {
             val isLargeRoll = kotlin.math.abs(cand.eulerZ) > 42f
-            // In a group, two independent detectors can resolve a small face even
-            // when it occupies less than the usual fraction of a panoramic image.
-            val confirmedGroupCandidate = isGroupPhoto && cand.hasStrongNeuralDetector && cand.corroborated
+            // In a group, two independent detectors OR a high-confidence 4-landmark SCRFD hit in a
+            // 4+ face group can resolve a small back-row face cleanly even in wide 16:9 photos.
+            val confirmedGroupCandidate = isGroupPhoto && cand.hasStrongNeuralDetector && (
+                cand.corroborated ||
+                    ((candidates.size + existingHumanCount) >= 4 &&
+                        (cand.scrfdConfidence ?: 0f) >= 0.68f &&
+                        cand.landmarkCompletenessCount >= 4)
+                )
             val allowNeuralProfileGeometry = FaceClusteringEngine.shouldAllowNeuralProfileGeometry(
                 scrfdConfidence = cand.scrfdConfidence,
                 faceWidthPx = cand.width,
@@ -5732,8 +5748,8 @@ class SmartRecognitionManager(
                 nose = cand.nose,
                 mouth = cand.primaryMouthPoint,
                 hasClassification = cand.hasClassification || cand.faceConfidence >= 0.72f,
-                minFacePx = if (confirmedGroupCandidate) 26f else minFacePx,
-                minRelSizeOverride = if (confirmedGroupCandidate) 0.024f else null,
+                minFacePx = if (confirmedGroupCandidate) 24f else minFacePx,
+                minRelSizeOverride = if (confirmedGroupCandidate) 0.022f else null,
                 isGroupPhoto = isGroupPhoto,
                 allowPartialForegroundLandmarks = allowPartialForeground,
                 allowLargeRoll = isLargeRoll,
@@ -5762,8 +5778,13 @@ class SmartRecognitionManager(
                     eyeB = cand.rightEye,
                     nose = cand.nose,
                     mouth = cand.primaryMouthPoint,
-                    minFacePx = maxOf(44f, refDimPx * FaceClusteringEngine.MIN_RELATIVE_MAX_DIM_SIZE),
+                    minFacePx = if (isGroupPhoto) {
+                        maxOf(34f, refDimPx * FaceClusteringEngine.GROUP_MIN_RELATIVE_MAX_DIM_SIZE)
+                    } else {
+                        maxOf(44f, refDimPx * FaceClusteringEngine.MIN_RELATIVE_MAX_DIM_SIZE)
+                    },
                     imageHeightPx = imgH,
+                    minRelSizeOverride = if (isGroupPhoto) FaceClusteringEngine.GROUP_MIN_RELATIVE_FACE_SIZE else null,
                     allowLargeRoll = isLargeRoll
                 )
             ) {
@@ -6163,8 +6184,8 @@ class SmartRecognitionManager(
                         if (!confirmedFace &&
                             cand.hasStrongNeuralDetector &&
                             (cand.scrfdConfidence ?: 0f) >= 0.64f &&
-                            yoloPersonScore >= 0.60f &&
-                            verdict.realHumanProb >= 0.68f
+                            verdict.realHumanProb >= 0.68f &&
+                            (yoloPersonScore >= 0.48f || (confirmedHumanGroupScene && verdict.realHumanProb >= 0.72f))
                         ) {
                             confirmedFace = true
                         }
@@ -6492,11 +6513,17 @@ class SmartRecognitionManager(
         // U2-Net-P AI Subject Saliency map + geometric & focus cues: background passersby STILL
         // attach cleanly to an ALREADY KNOWN person at high ArcFace similarity (0 centroid drift),
         // but NEVER spawn unknown stranger clusters or "Unnamed" viewer tags!
+        // Include already-preserved human faces in salience analysis (with negative sentinel
+        // indices) so interactive Rescan and backfill see the full posed group geometry instead of
+        // mistaking a lone newly-rescued group member for a solo/stray face!
         val maskFgCoverage = subjectSaliencyMap?.foregroundCoverage ?: -1f
         val hasNoForegroundSubject = subjectSaliencyMap?.hasNoForegroundSubject == true
         val scenePersonCount = activeScene?.persons?.size ?: 0
-        val salienceByFaceIdx = FaceClusteringEngine.classifyFaceSalience(
-            dedupedPrepared.map { pf ->
+        val salienceInputs = ArrayList<FaceClusteringEngine.FaceSalienceInput>(
+            dedupedPrepared.size + preservedHumanFaces.size
+        )
+        for (pf in dedupedPrepared) {
+            salienceInputs.add(
                 FaceClusteringEngine.FaceSalienceInput(
                     index = pf.faceIndex,
                     box = pf.box,
@@ -6512,14 +6539,48 @@ class SmartRecognitionManager(
                     scenePersonCount = scenePersonCount,
                     aiDepthScore = pf.aiDepthScore
                 )
+            )
+        }
+        var preservedRelMaxW = 0f
+        preservedHumanFaces.forEachIndexed { pIdx, existing ->
+            val eBox = PersonMemoryEngine.FaceBox(existing.bboxLeft, existing.bboxTop, existing.bboxRight, existing.bboxBottom)
+            if (eBox.isValidBox && !eBox.isLegacyWholePhotoPlaceholder) {
+                if (eBox.width > preservedRelMaxW) preservedRelMaxW = eBox.width
+                val eMatchedH = if (activeScene != null) {
+                    SemanticSegmentationEngine.matchedPersonHeightForFace(eBox, activeScene.persons)
+                } else 0f
+                val eSal = subjectSaliencyMap?.scoreFace(eBox) ?: -1f
+                val eDepth = depthSubjectMap?.scoreFace(eBox) ?: -1f
+                val eRelMaxDim = ((eBox.width * imgW + eBox.height * imgH) * 0.5f) / maxDimPx
+                salienceInputs.add(
+                    FaceClusteringEngine.FaceSalienceInput(
+                        index = -(pIdx + 1),
+                        box = eBox,
+                        sharpnessScore = 0f,
+                        ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(existing.ageBand),
+                        matchedPersonHeight = eMatchedH,
+                        absEulerY = 0f,
+                        aiSubjectSaliency = eSal,
+                        maskForegroundFraction = maskFgCoverage,
+                        relMaxDim = eRelMaxDim,
+                        hasNoForegroundSubject = hasNoForegroundSubject,
+                        scenePersonCount = scenePersonCount,
+                        aiDepthScore = eDepth
+                    )
+                )
             }
-        )
+        }
+        val salienceByFaceIdx = FaceClusteringEngine.classifyFaceSalienceDetailed(salienceInputs)
         val isNonCameraClutterPhoto = mediaProvenance == FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER
-        val maxPreparedRelWidth = dedupedPrepared.maxOfOrNull { it.box.width } ?: 0f
+        val maxPreparedRelWidth = maxOf(
+            dedupedPrepared.maxOfOrNull { it.box.width } ?: 0f,
+            preservedRelMaxW
+        )
         val prepared = dedupedPrepared.map { pf ->
             val userExplicit = pf.positiveAnchor?.isUserAssigned == true
+            val decision = salienceByFaceIdx[pf.faceIndex]
             val isPasserby = !userExplicit &&
-                (isNonCameraClutterPhoto || salienceByFaceIdx[pf.faceIndex] == FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY)
+                (isNonCameraClutterPhoto || decision?.tier == FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY)
             val promoteThreeQuarter = pf.isSideProfileOnly &&
                 FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
                     absEulerY = pf.absEulerY,
@@ -6532,7 +6593,8 @@ class SmartRecognitionManager(
                     juryRealHumanProb = pf.juryRealHumanProb,
                     rawFeatureNorm = pf.rawFeatureNorm,
                     isFlagshipR50OrR100 = pf.isFlagshipR50OrR100,
-                    isBackgroundPasserby = isPasserby
+                    isBackgroundPasserby = isPasserby,
+                    isPosedGroupMember = decision?.isPosedGroupMember == true
                 )
             pf.copy(
                 isBackgroundPasserby = isPasserby,
@@ -16724,7 +16786,7 @@ class SmartRecognitionManager(
         ): Boolean = !forceDeepRescue &&
             !isVideo &&
             scenePersonCount >= 7 &&
-            maxScenePersonHeight in 0.01f..0.449f &&
+            maxScenePersonHeight in 0.01f..0.369f &&
             maxPass1FaceRelWidth < 0.085f
 
         /**
