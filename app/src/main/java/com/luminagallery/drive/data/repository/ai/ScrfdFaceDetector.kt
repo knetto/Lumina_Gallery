@@ -190,6 +190,7 @@ internal object ScrfdFaceDecoder {
         a: FaceEmbeddingEngine.DetectedFaceCandidate,
         b: FaceEmbeddingEngine.DetectedFaceCandidate
     ): FaceEmbeddingEngine.DetectedFaceCandidate? {
+        if (!a.hasScrfdGeometry || !b.hasScrfdGeometry) return null
         val confA = a.scrfdConfidence ?: return null
         val confB = b.scrfdConfidence ?: return null
         if (confA < 0.52f || confB < 0.52f) return null
@@ -209,7 +210,12 @@ internal object ScrfdFaceDecoder {
         val maxDrift = eyeDist * 0.25f
         fun dist(p1: FaceClusteringEngine.Point2D, p2: FaceClusteringEngine.Point2D): Float =
             hypot(p1.x - p2.x, p1.y - p2.y)
-        if (dist(leA, leB) > maxDrift || dist(reA, reB) > maxDrift || dist(nA, nB) > maxDrift) {
+        if (dist(leA, leB) > maxDrift ||
+            dist(reA, reB) > maxDrift ||
+            dist(nA, nB) > maxDrift ||
+            dist(mlA, mlB) > maxDrift * 1.4f ||
+            dist(mrA, mrB) > maxDrift * 1.4f
+        ) {
             return null
         }
 
@@ -249,7 +255,8 @@ internal object ScrfdFaceDecoder {
             mouthLeft = fMl,
             mouthRight = fMr,
             sourceTileScale = maxOf(a.sourceTileScale, b.sourceTileScale),
-            scrfdConfidence = maxOf(confA, confB)
+            scrfdConfidence = maxOf(confA, confB),
+            hasScrfdGeometry = true
         )
     }
 }
@@ -456,7 +463,9 @@ internal class ScrfdFaceDetector(private val context: Context) {
         minScore: Float = ScrfdFaceDecoder.DEFAULT_MIN_SCORE
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
         val full = detect(source, minScore = minScore, contentSize = SIZE) ?: return null
-        if (full.isNotEmpty() && full.none { it.width >= source.width * 0.22f }) return full
+        val hasStrongFullHit = full.any { (it.scrfdConfidence ?: 0f) >= ScrfdFaceDecoder.DEFAULT_MIN_SCORE }
+        val hasMidRangeSubject = full.any { it.width >= source.width * 0.14f && it.width < source.width * 0.22f }
+        if (hasStrongFullHit && hasMidRangeSubject && full.none { it.width >= source.width * 0.22f }) return full
         val portraits = detect(source, minScore = minScore, contentSize = SIZE / 2, sourceTileScale = 0.5f) ?: return full
         val w = source.width.toFloat().coerceAtLeast(1f)
         val h = source.height.toFloat().coerceAtLeast(1f)

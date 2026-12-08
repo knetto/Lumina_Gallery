@@ -87,6 +87,7 @@ data class PersonClusterEntity(
         const val KIND_PET_DOG = "PET_DOG"
         const val KIND_PET_CAT = "PET_CAT"
         const val KIND_PET_RABBIT = "PET_RABBIT"
+        const val KIND_PET_GUINEA_PIG = "PET_GUINEA_PIG"
         const val KIND_PET_SMALL = "PET_SMALL"
         const val KIND_PET_BIRD = "PET_BIRD"
         const val AGE_STANDARD = "STANDARD"
@@ -121,7 +122,9 @@ data class DetectedFaceEntity(
     val isExcludedByUser: Boolean = false,
     val detectedAtEpochMs: Long,
     val ageBand: String = PersonClusterEntity.AGE_STANDARD,
-    val photoEpochMs: Long = 0L
+    val photoEpochMs: Long = 0L,
+    val isUserConfirmed: Boolean = false,
+    val isNoDrift: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -139,7 +142,9 @@ data class DetectedFaceEntity(
             isExcludedByUser == other.isExcludedByUser &&
             detectedAtEpochMs == other.detectedAtEpochMs &&
             ageBand == other.ageBand &&
-            photoEpochMs == other.photoEpochMs
+            photoEpochMs == other.photoEpochMs &&
+            isUserConfirmed == other.isUserConfirmed &&
+            isNoDrift == other.isNoDrift
     }
 
     override fun hashCode(): Int {
@@ -157,6 +162,8 @@ data class DetectedFaceEntity(
         result = 31 * result + detectedAtEpochMs.hashCode()
         result = 31 * result + ageBand.hashCode()
         result = 31 * result + photoEpochMs.hashCode()
+        result = 31 * result + isUserConfirmed.hashCode()
+        result = 31 * result + isNoDrift.hashCode()
         return result
     }
 }

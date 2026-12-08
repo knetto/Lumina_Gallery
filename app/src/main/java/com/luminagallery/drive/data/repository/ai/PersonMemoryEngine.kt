@@ -35,7 +35,7 @@ object PersonMemoryEngine {
         val centerY: Float get() = (top + bottom) * 0.5f
         val isValidBox: Boolean get() = right > left && bottom > top
         val isLegacyWholePhotoPlaceholder: Boolean
-            get() = !isValidBox || (left <= 0.001f && top <= 0.001f && right >= 0.999f && bottom >= 0.999f)
+            get() = !isValidBox || (left <= 0.06f && top <= 0.06f && right >= 0.94f && bottom >= 0.94f)
     }
 
     data class ActiveFaceSnapshot(
@@ -336,13 +336,25 @@ object PersonMemoryEngine {
             }
         }
 
-        // 2. Pin user-reassigned faces next
-        val userAssigned = anchors
-            .filter { it.isUserAssigned && it.anchorId !in selected }
-            .sortedByDescending { it.updatedAtEpochMs }
-        for (a in userAssigned) {
-            if (selected.size >= limit) break
-            selected[a.anchorId] = a
+        // 2. Pin user-reassigned faces next, round-robin across originGroupId so bulk-reassigned
+        //    clusters from one merged source never crowd out user-assigned anchors from another!
+        val userAssigned = anchors.filter { it.isUserAssigned && it.anchorId !in selected }
+        if (userAssigned.isNotEmpty() && selected.size < limit) {
+            val userQueues = userAssigned
+                .groupBy { it.originGroupId }
+                .entries
+                .sortedByDescending { (_, list) -> list.maxOfOrNull { it.updatedAtEpochMs } ?: 0L }
+                .map { (_, list) -> ArrayDeque(list.sortedByDescending { it.updatedAtEpochMs }) }
+            var userProgress = true
+            while (selected.size < limit && userProgress) {
+                userProgress = false
+                for (queue in userQueues) {
+                    if (selected.size >= limit) break
+                    val next = queue.removeFirstOrNull() ?: continue
+                    selected[next.anchorId] = next
+                    userProgress = true
+                }
+            }
         }
 
         if (selected.size >= limit) return selected.values.toList()
@@ -390,7 +402,7 @@ object PersonMemoryEngine {
             val keptForItem = ArrayList<SavedPersonAnchorEntity>(sorted.size)
             for (candidate in sorted) {
                 val candBox = candidate.toFaceBox()
-                val duplicate = keptForItem.any { existing ->
+                val dupIdx = keptForItem.indexOfFirst { existing ->
                     val existingBox = existing.toFaceBox()
                     when {
                         candBox.isLegacyWholePhotoPlaceholder && existingBox.isLegacyWholePhotoPlaceholder -> true
@@ -399,8 +411,16 @@ object PersonMemoryEngine {
                         else -> isSameFaceLocation(candBox, existingBox, singleFaceInPhoto = false)
                     }
                 }
-                if (!duplicate) {
+                if (dupIdx < 0) {
                     keptForItem.add(candidate)
+                } else {
+                    val existing = keptForItem[dupIdx]
+                    if (existing.originGroupId == LEGACY_ORIGIN_GROUP &&
+                        candidate.originGroupId.isNotBlank() &&
+                        candidate.originGroupId != LEGACY_ORIGIN_GROUP
+                    ) {
+                        keptForItem[dupIdx] = existing.copy(originGroupId = candidate.originGroupId)
+                    }
                 }
             }
             result.addAll(keptForItem)
@@ -443,8 +463,9 @@ object PersonMemoryEngine {
             }
             val clusterFaces = facesByPerson[cluster.personId].orEmpty()
             if (clusterFaces.isEmpty()) continue
+            val clusterIsPet = cluster.entityKind != PersonClusterEntity.KIND_HUMAN
             val validIdsForKind = memoryById.values
-                .filter { it.entityKind == cluster.entityKind }
+                .filter { (it.entityKind != PersonClusterEntity.KIND_HUMAN) == clusterIsPet }
                 .mapTo(HashSet()) { it.memoryId }
             if (validIdsForKind.isEmpty()) continue
             val voteCounts = HashMap<String, Int>()
@@ -473,6 +494,7 @@ object PersonMemoryEngine {
         }
 
         // Step B: Legacy whole-photo fallback for memories without any matched cluster yet
+        //         (partitioned by isPet so a human legacy memory never links to an unnamed pet cluster)
         val matchedMemories = clusterToMemory.values.toHashSet()
         val legacyMemories = memories.filter { mem ->
             mem.memoryId !in matchedMemories && (mem.name.isNotBlank() || mem.isFavorite || mem.isHidden)
@@ -481,41 +503,51 @@ object PersonMemoryEngine {
             val legacyAnchorsByMemory = anchors
                 .filter { !it.isExcluded && it.toFaceBox().isLegacyWholePhotoPlaceholder }
                 .groupBy { it.memoryId }
-            val preservedProfiles = mutableListOf<FaceClusteringEngine.PreservedPersonProfile>()
-            val profileIndexToMemoryId = mutableListOf<String>()
-            for (mem in legacyMemories) {
-                val photoIds = legacyAnchorsByMemory[mem.memoryId]
-                    .orEmpty()
-                    .mapTo(HashSet()) { it.itemId }
-                if (photoIds.isNotEmpty()) {
-                    preservedProfiles.add(
-                        FaceClusteringEngine.PreservedPersonProfile(
-                            name = mem.name,
-                            isFavorite = mem.isFavorite,
-                            photoIds = photoIds
-                        )
-                    )
-                    profileIndexToMemoryId.add(mem.memoryId)
+            for (targetIsPet in listOf(false, true)) {
+                val kindLegacyMemories = legacyMemories.filter {
+                    (it.entityKind != PersonClusterEntity.KIND_HUMAN) == targetIsPet
                 }
-            }
-            if (preservedProfiles.isNotEmpty()) {
-                val unlinkedCandidates = clusters
-                    .filter { it.personId !in clusterToMemory && it.name.isBlank() }
-                    .map { c ->
-                        FaceClusteringEngine.ClusterCandidate(
-                            personId = c.personId,
-                            centroid = FloatArray(0),
-                            sampleCount = c.sampleCount,
-                            isNamed = false,
-                            photoIds = c.photoIds
+                if (kindLegacyMemories.isEmpty()) continue
+                val preservedProfiles = mutableListOf<FaceClusteringEngine.PreservedPersonProfile>()
+                val profileIndexToMemoryId = mutableListOf<String>()
+                for (mem in kindLegacyMemories) {
+                    val photoIds = legacyAnchorsByMemory[mem.memoryId]
+                        .orEmpty()
+                        .mapTo(HashSet()) { it.itemId }
+                    if (photoIds.isNotEmpty()) {
+                        preservedProfiles.add(
+                            FaceClusteringEngine.PreservedPersonProfile(
+                                name = mem.name,
+                                isFavorite = mem.isFavorite,
+                                photoIds = photoIds
+                            )
                         )
+                        profileIndexToMemoryId.add(mem.memoryId)
                     }
-                val legacyMatches = FaceClusteringEngine.matchPreservedProfiles(preservedProfiles, unlinkedCandidates)
-                for (m in legacyMatches) {
-                    val idx = preservedProfiles.indexOf(m.profile)
-                    val memId = profileIndexToMemoryId.getOrNull(idx) ?: continue
-                    if (m.personId !in clusterToMemory) {
-                        clusterToMemory[m.personId] = memId
+                }
+                if (preservedProfiles.isNotEmpty()) {
+                    val unlinkedCandidates = clusters
+                        .filter {
+                            it.personId !in clusterToMemory &&
+                                it.name.isBlank() &&
+                                (it.entityKind != PersonClusterEntity.KIND_HUMAN) == targetIsPet
+                        }
+                        .map { c ->
+                            FaceClusteringEngine.ClusterCandidate(
+                                personId = c.personId,
+                                centroid = FloatArray(0),
+                                sampleCount = c.sampleCount,
+                                isNamed = false,
+                                photoIds = c.photoIds
+                            )
+                        }
+                    val legacyMatches = FaceClusteringEngine.matchPreservedProfiles(preservedProfiles, unlinkedCandidates)
+                    for (m in legacyMatches) {
+                        val idx = preservedProfiles.indexOf(m.profile)
+                        val memId = profileIndexToMemoryId.getOrNull(idx) ?: continue
+                        if (m.personId !in clusterToMemory) {
+                            clusterToMemory[m.personId] = memId
+                        }
                     }
                 }
             }
@@ -537,15 +569,19 @@ object PersonMemoryEngine {
             val memory = memoryById[memId] ?: continue
             val sorted = group.sortedWith(
                 compareByDescending<ActiveClusterSnapshot> { it.memoryId == memId }
+                    .thenByDescending { it.entityKind == memory.entityKind }
                     .thenByDescending { it.name.isNotBlank() }
                     .thenByDescending { it.sampleCount }
                     .thenBy { it.personId }
             )
             val primary = sorted.first()
+            val primaryIsPet = primary.entityKind != PersonClusterEntity.KIND_HUMAN
+            val memoryIsPet = memory.entityKind != PersonClusterEntity.KIND_HUMAN
             val needsLinkOrMetadata = primary.memoryId != memId ||
                 (memory.name.isNotBlank() && primary.name != memory.name) ||
                 (memory.isFavorite && !primary.isFavorite) ||
-                (memory.isHidden && !primary.isHidden)
+                (memory.isHidden && !primary.isHidden) ||
+                (primaryIsPet == memoryIsPet && primary.entityKind != memory.entityKind)
             if (needsLinkOrMetadata) {
                 links.add(MemoryLinkAction(personId = primary.personId, memory = memory))
             }
@@ -554,10 +590,10 @@ object PersonMemoryEngine {
             val allPrimaryAndMergedFaces = ArrayList(facesByPerson[primary.personId].orEmpty())
             for (i in 1 until sorted.size) {
                 val secondary = sorted[i]
-                // Never merge different entity kinds (e.g. human vs pet).
-                // Allow merging two clusters that ALREADY hold the exact same saved memoryId even if
-                // a duplicate detection collided on one photo (mergePersons deduplicates same-photo faces!).
-                if (secondary.entityKind != primary.entityKind) continue
+                // Never merge humans with pets, while allowing cross-species pet re-combines
+                // (e.g., a Cat photo misclassified as Dog that the user previously linked to their Cat!).
+                val secondaryIsPet = secondary.entityKind != PersonClusterEntity.KIND_HUMAN
+                if (secondaryIsPet != primaryIsPet) continue
                 val bothExplicitlySameMemory = primary.memoryId == memId && secondary.memoryId == memId
                 if (!bothExplicitlySameMemory && secondary.photoIds.any { it in accumulatedPhotoIds }) continue
                 merges.add(
@@ -639,11 +675,12 @@ object PersonMemoryEngine {
             }
         }
 
-        // Pass 1: Same (entityKind, memoryId)
-        val byMemory = LinkedHashMap<Pair<String, String>, MutableList<ActiveClusterSnapshot>>()
+        // Pass 1: Same (isPet, memoryId) so cross-species corrected pets sharing one memoryId still unify
+        val byMemory = LinkedHashMap<Pair<Boolean, String>, MutableList<ActiveClusterSnapshot>>()
         for (c in clusters) {
             val mem = c.memoryId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            byMemory.getOrPut(c.entityKind to mem) { mutableListOf() }.add(c)
+            val isPet = c.entityKind != PersonClusterEntity.KIND_HUMAN
+            byMemory.getOrPut(isPet to mem) { mutableListOf() }.add(c)
         }
         for (group in byMemory.values) {
             emitGroupMerges(group)
@@ -671,12 +708,15 @@ object PersonMemoryEngine {
     fun hasMeaningfulUserState(
         memory: SavedPersonMemoryEntity,
         hasExcludedAnchors: Boolean,
-        hasRejectedMerges: Boolean
+        hasRejectedMerges: Boolean,
+        hasUserAssignedAnchors: Boolean = false
     ): Boolean = memory.name.isNotBlank() ||
         memory.isFavorite ||
         memory.isHidden ||
         memory.isUserMerged ||
         !memory.coverItemId.isNullOrBlank() ||
         hasExcludedAnchors ||
-        hasRejectedMerges
+        hasRejectedMerges ||
+        hasUserAssignedAnchors ||
+        memory.negativePrototypesBlob.isNotEmpty()
 }

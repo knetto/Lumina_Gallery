@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -958,7 +959,7 @@ class PeopleViewModel(
     fun rankCombineCandidatesForPerson(sourcePersonId: String): List<CombineCandidateUi> {
         val visible = uiState.value.visiblePersons
         val source = visible.firstOrNull { it.personId == sourcePersonId } ?: return emptyList()
-        val others = visible.filter { it.personId != sourcePersonId && it.entityKind == source.entityKind }
+        val others = visible.filter { it.personId != sourcePersonId && it.isPet == source.isPet }
         if (others.isEmpty()) return emptyList()
         return buildRankedCombineCandidates(
             current = source,
@@ -1251,7 +1252,7 @@ class PersonDetailViewModel(
             }
 
             val currentCand = toClusterCandidate(current)
-            val sameKindById = others.filter { it.entityKind == current.entityKind }.associateBy { it.personId }
+            val sameKindById = others.filter { it.isPet == current.isPet }.associateBy { it.personId }
             val otherCands = sameKindById.values.mapNotNull(::toClusterCandidate)
             if (currentCand != null && otherCands.isNotEmpty()) {
                 FaceClusteringEngine.rankLinkableEarlierCandidates(
@@ -1295,7 +1296,7 @@ class PersonDetailViewModel(
         val combineCandidates = if (current != null) {
             buildRankedCombineCandidates(
                 current = current,
-                sameKindOthers = others.filter { it.entityKind == current.entityKind },
+                sameKindOthers = others.filter { it.isPet == current.isPet },
                 rawPersons = rawPersons,
                 allFaces = allFaces,
                 rejectedPairs = rejectedPairs
@@ -1325,14 +1326,14 @@ class PersonDetailViewModel(
         val personById = rawPersons.associateBy { it.personId }
         val sameKindPersonsByItem = HashMap<String, HashSet<String>>()
         val peopleNamesByItem = HashMap<String, MutableList<String>>()
-        val targetKind = current?.entityKind ?: PersonClusterEntity.KIND_HUMAN
+        val targetIsPet = current?.isPet == true
         val currentPhotoIdSet = current?.photoIds.orEmpty()
         for (f in allFaces) {
             if (f.itemId !in currentPhotoIdSet) continue
             val pid = f.personId ?: continue
             val owner = personById[pid] ?: continue
             if (owner.isHidden) continue
-            if (owner.entityKind == targetKind) {
+            if (owner.isPet == targetIsPet) {
                 sameKindPersonsByItem.getOrPut(f.itemId) { HashSet(4) }.add(pid)
             }
             if (owner.name.isNotBlank()) {
@@ -1924,7 +1925,39 @@ class PersonDetailViewModel(
                 if (added > 0) {
                     snackbarFlow.value = if (added == 1) "Found 1 more photo of $label" else "Found $added more photos of $label"
                 } else {
-                    delay(180L)
+                    // Refresh possible matches synchronously instead of racing the 700ms flow debounce!
+                    val mediaById = runCatching { visibleMediaIndexFlow.first() }.getOrDefault(emptyMap())
+                    if (mediaById.isNotEmpty()) {
+                        val raw = runCatching {
+                            smartRecognitionManager.getPossibleMatchesForPerson(
+                                personId = personId,
+                                visibleItemIds = mediaById.keys,
+                                maxResults = 20
+                            )
+                        }.getOrDefault(emptyList())
+                        val freshUi = raw.mapNotNull { m ->
+                            val item = mediaById[m.itemId] ?: return@mapNotNull null
+                            PossibleFaceMatchUi(
+                                faceId = m.faceId,
+                                item = item,
+                                cropPath = m.cropPath,
+                                similarity = m.similarity,
+                                bboxLeft = m.bboxLeft,
+                                bboxTop = m.bboxTop,
+                                bboxRight = m.bboxRight,
+                                bboxBottom = m.bboxBottom
+                            )
+                        }
+                        possibleMatchesFlow.update { current ->
+                            PeopleReviewQueueStabilizer.stabilizeQueue(
+                                fresh = freshUi,
+                                previousOrderKeys = current.map { it.faceId },
+                                pinnedKey = current.firstOrNull()?.faceId,
+                                handledKeys = handledPossibleFaceIdsFlow.value,
+                                keyOf = { it.faceId }
+                            )
+                        }
+                    }
                     if (possibleMatchesFlow.value.isNotEmpty()) {
                         onHasPossibleMatchesToReview()
                     } else {
@@ -2029,7 +2062,7 @@ class PersonDetailViewModel(
         embeddings: List<FloatArray>,
         alreadyInPhotoIds: Set<String>
     ): List<ReassignCandidateUi> {
-        val sameKindOthers = uiState.value.otherPersons.filter { it.entityKind == current.entityKind }
+        val sameKindOthers = uiState.value.otherPersons.filter { it.isPet == current.isPet }
         if (sameKindOthers.isEmpty()) return emptyList()
         val entityById = smartRecognitionManager.allPersonsFlow.value.associateBy { it.personId }
         val otherById = sameKindOthers.associateBy { it.personId }
@@ -2236,11 +2269,16 @@ class PersonDetailViewModel(
         val selectedSummaries = uiState.value.otherPersons.filter { it.personId in otherPersonIds }
         val isCrossAgeMerge = current != null && selectedSummaries.any { it.ageBand != current.ageBand }
         viewModelScope.launch {
-            // If viewing an unnamed baby/child and combining with a single named adult, merge the
-            // child cluster INTO the named adult so the adult keeps their cover & name while
-            // preserving separate multi-age prototypes for both eras!
+            // If viewing an unnamed baby/child (or unnamed misclassified pet) and combining with a
+            // single named adult/pet (or a larger named/distinct-species pet), merge INTO that
+            // target so it preserves the real name, species, and cover cleanly!
             val singleNamedAdultTarget = if (current != null && current.isYouth && !current.isNamed && selectedSummaries.size == 1) {
                 selectedSummaries.first().takeIf { !it.isYouth && it.isNamed }
+            } else null
+            val singleBetterPetTarget = if (current != null && current.isPet && !current.isNamed && selectedSummaries.size == 1) {
+                selectedSummaries.first().takeIf { other ->
+                    other.isPet && (other.isNamed || (other.entityKind != current.entityKind && other.photoCount > current.photoCount))
+                }
             } else null
 
             if (singleNamedAdultTarget != null) {
@@ -2250,6 +2288,14 @@ class PersonDetailViewModel(
                     isUserInitiated = true
                 )
                 snackbarFlow.value = "Combined into ${singleNamedAdultTarget.displayTitle} · age templates kept"
+                mergedAwayFlow.value = true
+            } else if (singleBetterPetTarget != null) {
+                smartRecognitionManager.mergePersons(
+                    targetPersonId = singleBetterPetTarget.personId,
+                    sourcePersonIds = listOf(personId),
+                    isUserInitiated = true
+                )
+                snackbarFlow.value = "Combined into ${singleBetterPetTarget.displayTitle}"
                 mergedAwayFlow.value = true
             } else {
                 smartRecognitionManager.mergePersons(
@@ -2287,7 +2333,11 @@ class PersonDetailViewModel(
         }
     }
 
-    fun reassignSelectedToPerson(targetPersonId: String?, newPersonName: String = "") {
+    fun reassignSelectedToPerson(
+        targetPersonId: String?,
+        newPersonName: String = "",
+        newEntityKind: String? = null
+    ) {
         val ids = selectedIdsFlow.value
         if (ids.isEmpty()) return
         viewModelScope.launch {
@@ -2295,7 +2345,8 @@ class PersonDetailViewModel(
                 sourcePersonId = personId,
                 photoIds = ids,
                 targetPersonId = targetPersonId,
-                newPersonName = newPersonName
+                newPersonName = newPersonName,
+                newEntityKind = newEntityKind
             )
             selectedIdsFlow.value = emptySet()
             if (result.movedFaceCount > 0) {

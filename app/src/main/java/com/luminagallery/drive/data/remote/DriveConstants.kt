@@ -102,15 +102,18 @@ object DriveConstants {
         return buildFullMediaUrl(fileId)
     }
 
-    fun resizeThumbnailLink(thumbnailLink: String, targetSize: String): String = when {
-        THUMB_SIZE_REGEX.containsMatchIn(thumbnailLink) ->
-            thumbnailLink.replace(THUMB_SIZE_REGEX, targetSize)
-        THUMB_WH_REGEX.containsMatchIn(thumbnailLink) ->
-            thumbnailLink.replace(THUMB_WH_REGEX, targetSize)
-        thumbnailLink.contains("googleusercontent.com", ignoreCase = true) &&
-            !thumbnailLink.contains("=") ->
-            "$thumbnailLink$targetSize"
-        else -> thumbnailLink
+    fun resizeThumbnailLink(thumbnailLink: String, targetSize: String): String {
+        val normalized = if (targetSize.startsWith("=")) targetSize else "=$targetSize"
+        return when {
+            THUMB_SIZE_REGEX.containsMatchIn(thumbnailLink) ->
+                thumbnailLink.replace(THUMB_SIZE_REGEX, normalized)
+            THUMB_WH_REGEX.containsMatchIn(thumbnailLink) ->
+                thumbnailLink.replace(THUMB_WH_REGEX, normalized)
+            thumbnailLink.contains("googleusercontent.com", ignoreCase = true) &&
+                !thumbnailLink.contains("=") ->
+                "$thumbnailLink$normalized"
+            else -> thumbnailLink
+        }
     }
 
     /**

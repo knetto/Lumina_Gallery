@@ -26,7 +26,8 @@ data class ClusterFaceRow(
     val qualityScore: Float,
     val photoEpochMs: Long,
     val ageBand: String,
-    val embeddingSize: Int
+    val embeddingSize: Int,
+    val isNoDrift: Boolean = false
 )
 
 data class FaceEmbeddingRow(val faceId: String, val embeddingBlob: ByteArray)
@@ -144,10 +145,13 @@ interface SmartRecognitionDao {
         SELECT f.itemId, f.photoEpochMs, f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom
         FROM detected_faces f JOIN person_clusters p ON p.personId = f.personId
         WHERE f.isExcludedByUser = 0 AND p.isHidden = 0 AND p.entityKind = 'HUMAN'
-          AND f.ageBand = 'INFANT_OR_TODDLER' AND f.photoEpochMs BETWEEN :start AND :end
+          AND f.ageBand IN ('INFANT_OR_TODDLER', 'YOUNG_CHILD') AND f.photoEpochMs BETWEEN :start AND :end
         ORDER BY f.itemId, f.qualityScore DESC, f.faceId
     """)
     suspend fun getChildFaceLocations(start: Long = 1L, end: Long = Long.MAX_VALUE): List<ChildFaceLocation>
+
+    @Query("UPDATE detected_faces SET ageBand = :ageBand WHERE personId = :personId AND isExcludedByUser = 0")
+    suspend fun updateFacesAgeBandForPerson(personId: String, ageBand: String)
 
     @Query("SELECT * FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveFacesSync(): List<DetectedFaceEntity>
@@ -171,7 +175,7 @@ interface SmartRecognitionDao {
     suspend fun getFacesForPersons(personIds: List<String>): List<DetectedFaceEntity>
 
     @Query("""
-        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize
+        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift
         FROM detected_faces WHERE personId IN (:personIds) AND isExcludedByUser = 0
     """)
     suspend fun getClusterFaceRows(personIds: List<String>): List<ClusterFaceRow>
@@ -205,6 +209,9 @@ interface SmartRecognitionDao {
 
     @Query("UPDATE detected_faces SET personId = :newPersonId, isExcludedByUser = 0 WHERE faceId = :faceId")
     suspend fun reassignSingleFace(faceId: String, newPersonId: String)
+
+    @Query("UPDATE detected_faces SET isUserConfirmed = 1 WHERE faceId IN (:faceIds)")
+    suspend fun markFacesUserConfirmed(faceIds: List<String>)
 
     @Query("UPDATE detected_faces SET personId = NULL, isExcludedByUser = 1 WHERE faceId = :faceId")
     suspend fun excludeFaceFromPerson(faceId: String)
@@ -386,7 +393,7 @@ interface SmartRecognitionDao {
     @Query("DELETE FROM background_face_memory WHERE itemId IN (:itemIds)")
     suspend fun deleteBackgroundFaceMemoriesForPhotos(itemIds: List<String>)
 
-    @Query("DELETE FROM background_face_memory WHERE bgFaceId IN (SELECT bgFaceId FROM background_face_memory ORDER BY detectedAtEpochMs ASC LIMIT :trimCount)")
+    @Query("DELETE FROM background_face_memory WHERE bgFaceId IN (SELECT bgFaceId FROM background_face_memory ORDER BY CASE WHEN photoEpochMs > 0 THEN photoEpochMs ELSE detectedAtEpochMs END ASC, qualityScore ASC LIMIT :trimCount)")
     suspend fun trimOldestBackgroundFaceMemories(trimCount: Int)
 
     @Query("DELETE FROM background_face_memory")

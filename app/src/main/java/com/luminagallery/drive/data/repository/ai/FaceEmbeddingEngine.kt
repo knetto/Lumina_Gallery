@@ -177,7 +177,8 @@ class FaceEmbeddingEngine(private val context: Context) {
         val detectedByMlKit: Boolean = false,
         val yuNetConfidence: Float? = null,
         val scrfdConfidence: Float? = null,
-        val meshConfirmed: Boolean = false
+        val meshConfirmed: Boolean = false,
+        val hasScrfdGeometry: Boolean = scrfdConfidence != null
     ) {
         val width: Float get() = (right - left).coerceAtLeast(0f)
         val height: Float get() = (bottom - top).coerceAtLeast(0f)
@@ -205,11 +206,11 @@ class FaceEmbeddingEngine(private val context: Context) {
 
         val primaryMouthPoint: FaceClusteringEngine.Point2D?
             get() = when {
-                mouthBottom != null -> mouthBottom
                 mouthLeft != null && mouthRight != null -> FaceClusteringEngine.Point2D(
                     (mouthLeft.x + mouthRight.x) * 0.5f,
                     (mouthLeft.y + mouthRight.y) * 0.5f
                 )
+                mouthBottom != null -> mouthBottom
                 mouthLeft != null -> mouthLeft
                 mouthRight != null -> mouthRight
                 else -> null
@@ -394,7 +395,11 @@ class FaceEmbeddingEngine(private val context: Context) {
             }
         }
 
-        val fallbackPadding = if (templateScaleFactor < 1.0f) 1.15f else 1.08f
+        val fallbackPadding = when {
+            templateScaleFactor < 1.0f -> 1.15f
+            templateScaleFactor > 1.0f -> 0.98f
+            else -> 1.08f
+        }
         extractUprightFaceCrop(source, candidate, paddingFactor = fallbackPadding, outputSize = outputSize)
     }.getOrNull()
 
@@ -447,8 +452,11 @@ class FaceEmbeddingEngine(private val context: Context) {
         val canvas = Canvas(out)
         val scale = outputSize.toFloat() / cropSpan
         val matrix = Matrix().apply {
-            postTranslate(-cx, -(cy + verticalBiasPx))
+            postTranslate(-cx, -cy)
             postRotate(-rollDegrees)
+            // Apply forehead/hair vertical framing bias in upright (post-rotation) coordinates
+            // so rotated/lying-down heads lift anatomically upward instead of sideways!
+            if (verticalBiasPx != 0f) postTranslate(0f, -verticalBiasPx)
             postScale(scale, scale)
             postTranslate(outputSize * 0.5f, outputSize * 0.5f)
         }
@@ -560,25 +568,34 @@ class FaceEmbeddingEngine(private val context: Context) {
     fun computeEmbedding(
         source: Bitmap,
         candidate: DetectedFaceCandidate,
-        enhancedMultiScaleTta: Boolean = false
+        enhancedMultiScaleTta: Boolean = false,
+        innerFaceFocus: Boolean = false
     ): FloatArray? = computeEmbeddingWithNorm(
         source = source,
         candidate = candidate,
-        enhancedMultiScaleTta = enhancedMultiScaleTta
+        enhancedMultiScaleTta = enhancedMultiScaleTta,
+        innerFaceFocus = innerFaceFocus
     )?.embedding
 
     /**
      * Computes the L2-normalized ArcFace embedding alongside its average pre-normalized feature
      * norm (`||z||`) at zero extra compute cost — serving as a built-in neural Face Image Quality
      * Assessment (FIQA) score on Flagship `w600k_r50` (`19–27` real faces vs `8–14.5` non-faces).
+     *
+     * When [innerFaceFocus] is enabled (babies, toddlers/peuters, preschoolers/kleuters, young
+     * kids), the secondary TTA scale zooms IN (`1.09×`) onto eyes, brows, nose bridge, and mouth
+     * rather than zooming out (`0.94×`), stripping peripheral hair/bangs/pigtails/ears so GlintR100
+     * relies on facial geometry instead of shared hair color or hairstyle.
      */
     fun computeEmbeddingWithNorm(
         source: Bitmap,
         candidate: DetectedFaceCandidate,
-        enhancedMultiScaleTta: Boolean = false
+        enhancedMultiScaleTta: Boolean = false,
+        innerFaceFocus: Boolean = false
     ): EmbeddingWithNorm? {
         if (ensureSession() == null) return null
         val useMultiScaleTta = enhancedMultiScaleTta ||
+            innerFaceFocus ||
             kotlin.math.abs(candidate.eulerY) >= 20f ||
             kotlin.math.abs(candidate.eulerZ) >= 18f
         val weightedRawEmbeddings = ArrayList<Pair<FloatArray, Float>>(if (useMultiScaleTta) 4 else 2)
@@ -597,17 +614,20 @@ class FaceEmbeddingEngine(private val context: Context) {
         }
 
         if (useMultiScaleTta && weightedRawEmbeddings.isNotEmpty()) {
-            val wideCrop = extractCanonicalRecognitionCrop(
+            val (secondaryScale, secondaryWeight) = FaceClusteringEngine.secondaryTtaScaleFor(innerFaceFocus)
+            val secondaryCrop = extractCanonicalRecognitionCrop(
                 source = source,
                 candidate = candidate,
                 outputSize = inputWidth,
-                templateScaleFactor = 0.94f
+                templateScaleFactor = secondaryScale
             )
-            if (wideCrop != null) {
+            if (secondaryCrop != null) {
                 try {
-                    runInferenceFlippedPairRaw(wideCrop, scaleWeight = 0.65f, weightedRawEmbeddings, rawNorms)
+                    // Do not mix off-scale secondary TTA views into FIQA rawFeatureNorm (keep norm
+                    // calibrated to the canonical 1.00x primary pair so youth 1.09x zoom never depresses FIQA!)
+                    runInferenceFlippedPairRaw(secondaryCrop, scaleWeight = secondaryWeight, weightedRawEmbeddings, null)
                 } finally {
-                    wideCrop.recycle()
+                    secondaryCrop.recycle()
                 }
             }
         }
@@ -632,7 +652,21 @@ class FaceEmbeddingEngine(private val context: Context) {
     fun computeEmbeddingFromCrop(faceCrop: Bitmap): FloatArray? {
         if (ensureSession() == null) return null
         val weightedRaw = ArrayList<Pair<FloatArray, Float>>(2)
-        runInferenceFlippedPairRaw(faceCrop, scaleWeight = 1.0f, weightedRaw, null)
+        // Center-square non-square user-drawn crops before scaling to 112x112 to avoid anisotropic
+        // facial distortion when a user taps/draws a tall or wide rectangle.
+        val side = min(faceCrop.width, faceCrop.height)
+        val squared = if (side >= 16 && faceCrop.width != faceCrop.height) {
+            val sx = ((faceCrop.width - side) / 2).coerceAtLeast(0)
+            val sy = ((faceCrop.height - side) / 2).coerceAtLeast(0)
+            runCatching { Bitmap.createBitmap(faceCrop, sx, sy, side, side) }.getOrNull() ?: faceCrop
+        } else {
+            faceCrop
+        }
+        try {
+            runInferenceFlippedPairRaw(squared, scaleWeight = 1.0f, weightedRaw, null)
+        } finally {
+            if (squared !== faceCrop) squared.recycle()
+        }
         if (weightedRaw.isEmpty()) return null
         return fusePreL2NormWeightedEmbeddings(weightedRaw)
     }
@@ -925,14 +959,7 @@ class FaceEmbeddingEngine(private val context: Context) {
             val maxC = max(meanR, max(meanG, meanB)).coerceAtLeast(1f)
             val minC = minOf(meanR, minOf(meanG, meanB))
             val ratio = minC / maxC
-            // Never trigger monochrome on natural warm skin tones (R > G > B under tungsten/sunset or
-            // melanin-rich skin)! Only trigger on non-skin neon channels (blue/green/purple LED) or
-            // extreme single-channel collapse (< 0.22).
-            val isNaturalWarmSkinOrder = meanR >= meanG * 1.02f && meanG >= meanB * 1.02f && ratio >= 0.22f
-            val extremeColorCast = maxC >= 35f && !isNaturalWarmSkinOrder && (
-                ratio < 0.22f ||
-                    ((meanB > meanR * 1.15f || meanG > meanR * 1.15f) && ratio < 0.45f)
-                )
+            val extremeColorCast = FaceClusteringEngine.isExtremeColorCast(meanR, meanG, meanB)
             if (extremeColorCast) {
                 val severity = ((0.45f - ratio) / 0.27f).coerceIn(0.35f, 1.0f)
                 val monoBlend = (0.55f + 0.35f * severity).coerceIn(0.55f, 0.90f)
@@ -945,6 +972,10 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val out = IntArray(pixels.size)
                 for (i in pixels.indices) {
                     val px = pixels[i]
+                    if ((px ushr 24) < 16) {
+                        out[i] = px
+                        continue
+                    }
                     val a = px and 0xFF000000.toInt()
                     val r = (px shr 16) and 0xFF
                     val g = (px shr 8) and 0xFF
@@ -991,6 +1022,10 @@ class FaceEmbeddingEngine(private val context: Context) {
             val out = IntArray(pixels.size)
             for (i in pixels.indices) {
                 val px = pixels[i]
+                if ((px ushr 24) < 16) {
+                    out[i] = px
+                    continue
+                }
                 val a = px and 0xFF000000.toInt()
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF

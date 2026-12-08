@@ -142,8 +142,7 @@ data class OverlayFaceItem(
      * bottom chips; real close-up pets & close-up portraits always keep their on-photo mask outline!
      */
     val isFullFrameManualTag: Boolean
-        get() = normalizedBox.isLegacyWholePhotoPlaceholder ||
-            (!isPet && normalizedBox == PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)) ||
+        get() = (!isPet && normalizedBox.isLegacyWholePhotoPlaceholder) ||
             (faceId.contains("_manual") && normalizedBox.width >= 0.85f && normalizedBox.height >= 0.85f)
 }
 
@@ -2505,6 +2504,7 @@ internal fun FaceRescanLinkBottomSheet(
                     PersonClusterEntity.KIND_PET_DOG to "Dog",
                     PersonClusterEntity.KIND_PET_CAT to "Cat",
                     PersonClusterEntity.KIND_PET_RABBIT to "Rabbit",
+                    PersonClusterEntity.KIND_PET_GUINEA_PIG to "Guinea Pig",
                     PersonClusterEntity.KIND_PET_SMALL to "Small pet",
                     PersonClusterEntity.KIND_PET_BIRD to "Bird"
                 )

@@ -1256,22 +1256,32 @@ fun ExifMetadataBottomSheet(
 
     // Move Face to Another Person Picker
     moveFaceIdAndCurrentPerson?.let { (faceId, currentPersonId) ->
-        val sourceKind = remember(allPersons, currentPersonId) {
-            allPersons.firstOrNull { it.personId == currentPersonId }?.entityKind
+        val sourcePerson = remember(allPersons, currentPersonId) {
+            allPersons.firstOrNull { it.personId == currentPersonId }
         }
-        val candidates = remember(allPersons, currentPersonId, sourceKind) {
+        val candidates = remember(allPersons, currentPersonId, sourcePerson) {
             allPersons.filter {
                 it.personId != currentPersonId &&
                     !it.isHidden &&
-                    (sourceKind == null || it.entityKind == sourceKind)
-            }
+                    (sourcePerson == null || it.isPet == sourcePerson.isPet)
+            }.sortedWith(
+                compareBy<PersonClusterEntity> { if (sourcePerson != null && it.entityKind == sourcePerson.entityKind) 0 else 1 }
+                    .thenByDescending { it.isFavorite }
+                    .thenBy { if (it.name.isNotBlank()) 0 else 1 }
+                    .thenByDescending { it.sampleCount }
+            )
         }
         var newNameDraft by remember(faceId) { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { moveFaceIdAndCurrentPerson = null },
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(26.dp),
-            title = { Text("It's this person instead", fontWeight = FontWeight.SemiBold) },
+            title = {
+                Text(
+                    text = if (sourcePerson?.isPet == true) "It's this pet instead" else "It's this person instead",
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (candidates.isNotEmpty()) {
@@ -1284,6 +1294,9 @@ fun ExifMetadataBottomSheet(
                                 .heightIn(max = 260.dp)
                         ) {
                             gridItems(candidates, key = { it.personId }) { dest ->
+                                val destLabel = dest.name.ifBlank {
+                                    if (dest.isPet) PetRecognitionEngine.PetSpecies.labelForEntityKind(dest.entityKind) else "Unnamed"
+                                }
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
@@ -1292,20 +1305,20 @@ fun ExifMetadataBottomSheet(
                                             moveFaceIdAndCurrentPerson = null
                                             scope.launch {
                                                 container.smartRecognitionManager.reassignFaceToPerson(faceId, dest.personId)
-                                                onCopiedMessage("Moved to ${dest.name.ifBlank { "person" }}")
+                                                onCopiedMessage("Moved to $destLabel")
                                             }
                                         }
                                         .padding(4.dp)
                                 ) {
                                     PersonAvatar(
                                         cropPath = dest.coverCropPath,
-                                        contentDescription = dest.name.ifBlank { "Unnamed" },
+                                        contentDescription = destLabel,
                                         size = 56.dp,
                                         isPet = dest.isPet
                                     )
                                     Spacer(Modifier.height(4.dp))
                                     Text(
-                                        text = dest.name.ifBlank { "Unnamed" },
+                                        text = destLabel,
                                         style = MaterialTheme.typography.labelSmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -1384,6 +1397,7 @@ fun ExifMetadataBottomSheet(
                 PersonClusterEntity.KIND_PET_DOG to "Dog",
                 PersonClusterEntity.KIND_PET_CAT to "Cat",
                 PersonClusterEntity.KIND_PET_RABBIT to "Rabbit",
+                PersonClusterEntity.KIND_PET_GUINEA_PIG to "Guinea Pig",
                 PersonClusterEntity.KIND_PET_SMALL to "Small Pet",
                 PersonClusterEntity.KIND_PET_BIRD to "Pet Bird"
             )

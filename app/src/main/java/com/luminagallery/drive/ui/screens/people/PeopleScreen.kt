@@ -367,7 +367,10 @@ fun PeopleScreen(
             val personId = itemInfo.key as? String ?: return@firstOrNull false
             if (personId == excludePersonId) return@firstOrNull false
             val cand = latestActiveById[personId] ?: return@firstOrNull false
-            if (expectedEntityKind != null && cand.entityKind != expectedEntityKind) return@firstOrNull false
+            if (expectedEntityKind != null) {
+                val expectedIsPet = expectedEntityKind != com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_HUMAN
+                if (cand.isPet != expectedIsPet) return@firstOrNull false
+            }
             val left = itemInfo.offset.x.toFloat()
             val top = itemInfo.offset.y.toFloat()
             val right = left + itemInfo.size.width
@@ -1153,7 +1156,7 @@ fun PeopleScreen(
                             val single = activeList.firstOrNull { it.personId in uiState.selectedPersonIds }
                             val hasCombineTargets = remember(single, uiState.visiblePersons) {
                                 single != null && uiState.visiblePersons.any {
-                                    it.personId != single.personId && it.entityKind == single.entityKind
+                                    it.personId != single.personId && it.isPet == single.isPet
                                 }
                             }
                             FilledTonalButton(

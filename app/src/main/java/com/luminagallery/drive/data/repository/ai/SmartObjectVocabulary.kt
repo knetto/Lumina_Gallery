@@ -310,28 +310,56 @@ object SmartObjectVocabulary {
             lower.contains("sweatshirt") ||
             lower.contains("cardigan")
 
+    private val CONFECTION_OR_FOOD_LABELS = setOf(
+        "food", "cake", "icing", "cookie", "chocolate",
+        "chocolate sauce", "candy", "confectionery", "dessert"
+    )
+
     internal fun isPrintedObjectOrConfectionCrop(
         cropMlKitLabels: List<Pair<String, Float>>,
         cropImageNetLabels: List<Pair<String, Float>>,
-        wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList()
+        wholePhotoMlKitLabels: List<Pair<String, Float>> = emptyList(),
+        neuralFaceConfidence: Float = 0f,
+        yoloPersonScore: Float = -1f
     ): Boolean {
+        val yoloConfirmedLivingHuman = yoloPersonScore >= 0.58f && neuralFaceConfidence >= 0.72f
         var objectMl = 0f
+        var nonFoodObjectMl = 0f
         var cropLivingHuman = 0f
         for ((label, score) in cropMlKitLabels) {
             val lower = label.trim().lowercase(Locale.US)
             if (lower in PORTRAIT_SUBJECT_LABELS && score >= 0.55f) return false
             if (lower in LIVING_HUMAN_SUBJECT_LABELS && score > cropLivingHuman) cropLivingHuman = score
-            if (lower in PRINT_OR_CONFECTION_LABELS) objectMl = maxOf(objectMl, score)
+            if (lower in PRINT_OR_CONFECTION_LABELS) {
+                objectMl = maxOf(objectMl, score)
+                if (lower !in CONFECTION_OR_FOOD_LABELS) {
+                    nonFoodObjectMl = maxOf(nonFoodObjectMl, score)
+                }
+            }
         }
-        val objectImageNet = cropImageNetLabels.maxOfOrNull { (label, score) ->
-            if (label.trim().lowercase(Locale.US) in PRINT_OR_CONFECTION_LABELS) score else 0f
-        } ?: 0f
-        if (objectMl >= 0.72f || objectImageNet >= 0.65f || (objectMl >= 0.48f && objectImageNet >= 0.25f)) {
+        var objectImageNet = 0f
+        var nonFoodObjectImageNet = 0f
+        for ((label, score) in cropImageNetLabels) {
+            val lower = label.trim().lowercase(Locale.US)
+            if (lower in PRINT_OR_CONFECTION_LABELS) {
+                objectImageNet = maxOf(objectImageNet, score)
+                if (lower !in CONFECTION_OR_FOOD_LABELS) {
+                    nonFoodObjectImageNet = maxOf(nonFoodObjectImageNet, score)
+                }
+            }
+        }
+        // Real person eating birthday cake/chocolate/cookies (YOLO-confirmed living body + high neural
+        // face, or living-human crop label like Person/Baby/Child/Face/Skin — NOT generic "Smile" or
+        // "Eye" which smiley-face cookies & drawings trigger!): never veto on food labels alone!
+        val confirmedHumanEating = yoloConfirmedLivingHuman || cropLivingHuman >= 0.52f
+        val effObjectMl = if (confirmedHumanEating) nonFoodObjectMl else objectMl
+        val effObjectImageNet = if (confirmedHumanEating) nonFoodObjectImageNet else objectImageNet
+        if (effObjectMl >= 0.72f || effObjectImageNet >= 0.65f || (effObjectMl >= 0.48f && effObjectImageNet >= 0.25f)) {
             return true
         }
         // Whole-photo billboard / street-sign / typography scene with zero humans in the scene
         // and no living-human anatomy on the crop (stops letters like "FAIR PLAY" becoming faces!)
-        if (wholePhotoMlKitLabels.isNotEmpty() && cropLivingHuman < 0.52f) {
+        if (wholePhotoMlKitLabels.isNotEmpty() && cropLivingHuman < 0.52f && !yoloConfirmedLivingHuman) {
             var wholeSign = 0f
             var wholeHuman = 0f
             for ((label, score) in wholePhotoMlKitLabels) {
@@ -493,11 +521,19 @@ object SmartObjectVocabulary {
      * anime statues, and shelf collectibles are strictly vetoed even when BlazeFace sees 4 landmarks!
      */
     private val SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS: Set<String> = setOf(
-        "poster", "book jacket", "comic", "comics", "comic book", "cartoon", "anime", "manga",
-        "fictional character", "animation", "illustration", "drawing", "painting", "sketch",
+        "poster", "book jacket", "comic", "comics", "comic book", "cartoon", "animated cartoon",
+        "anime", "manga", "fictional character", "animation", "illustration", "drawing", "painting",
+        "portrait painting", "artwork", "modern art", "watercolor", "oil paint", "sketch",
         "graffiti", "visual arts", "craft", "balloon", "tableware",
         "kitchenware", "lampshade", "table lamp", "pot", "vase", "coffee mug"
     )
+    private val SOFT_BACKGROUND_OR_COSPLAY_VETO_LIST: List<String> =
+        SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS.toList()
+    private val MLKIT_NOISY_ON_HUMAN_FACE_LIST: List<String> =
+        MLKIT_NOISY_ON_HUMAN_FACE_LABELS.toList()
+    private val COSPLAY_DOLL_OR_TOY_SOFT_LIST: List<String> =
+        listOf("doll", "toy", "mask", "plush", "puppet", "statue", "sculpture")
+    private val HARD_FACE_COVERING_MASKS: Set<String> = setOf("gasmask", "ski mask", "oxygen mask")
 
     /**
      * Checks ML Kit + EfficientNet-Lite2 classifications run directly on a `160x160` candidate
@@ -525,7 +561,14 @@ object SmartObjectVocabulary {
         var maxHumanConfirm = 0f
         var maxInanimateNoHumanConf = 0f
         var inanimateNoHumanCount = 0
-        if (isPrintedObjectOrConfectionCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels)) return true
+        if (isPrintedObjectOrConfectionCrop(
+                cropMlKitLabels = cropMlKitLabels,
+                cropImageNetLabels = cropImageNetLabels,
+                wholePhotoMlKitLabels = wholePhotoMlKitLabels,
+                neuralFaceConfidence = neuralFaceConfidence,
+                yoloPersonScore = yoloPersonScore
+            )
+        ) return true
         if (isArtworkOrDrawingCrop(cropMlKitLabels, cropImageNetLabels, wholePhotoMlKitLabels, neuralFaceConfidence, yoloPersonScore)) return true
 
         val yoloSawNoPerson = yoloPersonScore in 0f..0.44f
@@ -539,7 +582,9 @@ object SmartObjectVocabulary {
             val lower = raw.trim().lowercase(Locale.US)
             // Exempt human winter outerwear ("bearskin", "fur coat") so fur-trimmed coats/hoods never veto real people
             if (lower !in HUMAN_FUR_CLOTHING_EXEMPTIONS && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
-                if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS) {
+                if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS ||
+                    matchesAnyKeyword(lower, SOFT_BACKGROUND_OR_COSPLAY_VETO_LIST)
+                ) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
                 } else {
                     if (conf > maxHardVeto) maxHardVeto = conf
@@ -582,10 +627,16 @@ object SmartObjectVocabulary {
                 val cosplayDollOrToyOnRealPerson = yoloConfirmedPerson &&
                     neuralFaceConfidence >= 0.74f &&
                     (mlKitHasAnyHuman || maxStrongHumanOnlyConf >= 0.45f || tripleConfirmedForegroundHuman) &&
-                    lower in setOf("doll", "toy", "mask", "plush", "puppet", "statue", "sculpture")
-                if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS || cosplayDollOrToyOnRealPerson) {
+                    lower !in HARD_FACE_COVERING_MASKS &&
+                    matchesAnyKeyword(lower, COSPLAY_DOLL_OR_TOY_SOFT_LIST)
+                if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS ||
+                    matchesAnyKeyword(lower, SOFT_BACKGROUND_OR_COSPLAY_VETO_LIST) ||
+                    cosplayDollOrToyOnRealPerson
+                ) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
-                } else if (lower in MLKIT_NOISY_ON_HUMAN_FACE_LABELS) {
+                } else if (lower in MLKIT_NOISY_ON_HUMAN_FACE_LABELS ||
+                    matchesAnyKeyword(lower, MLKIT_NOISY_ON_HUMAN_FACE_LIST)
+                ) {
                     // ML Kit VisionIca routinely emits "Dog"/"Cat"/"Fur"/"Helmet"/"Goggles" (0.45..0.87)
                     // on tight human face crops with curly hair, glasses, beards, or fur-trimmed hoods.
                     // When YOLO + SCRFD already confirmed a standing human body & face, require genuinely
@@ -694,13 +745,27 @@ object SmartObjectVocabulary {
         return false
     }
 
+    private fun containsWholeKeyword(lowerText: String, kw: String): Boolean {
+        if (lowerText == kw) return true
+        if (kw.isEmpty() || kw.length > lowerText.length) return false
+        var start = 0
+        while (start <= lowerText.length - kw.length) {
+            val idx = lowerText.indexOf(kw, start)
+            if (idx < 0) return false
+            val beforeOk = idx == 0 || !lowerText[idx - 1].isLetterOrDigit()
+            val afterIdx = idx + kw.length
+            val afterOk = afterIdx >= lowerText.length ||
+                !lowerText[afterIdx].isLetterOrDigit() ||
+                (lowerText[afterIdx] == 's' && (afterIdx + 1 >= lowerText.length || !lowerText[afterIdx + 1].isLetterOrDigit()))
+            if (beforeOk && afterOk) return true
+            start = idx + 1
+        }
+        return false
+    }
+
     private fun matchesAnyKeyword(lowerText: String, keywords: List<String>): Boolean {
         for (kw in keywords) {
-            if (lowerText == kw) return true
-            if (kw.length >= 4 && lowerText.contains(kw)) return true
-            if (kw.length == 3 && (lowerText.startsWith("$kw ") || lowerText.endsWith(" $kw") || lowerText.contains(" $kw "))) {
-                return true
-            }
+            if (containsWholeKeyword(lowerText, kw)) return true
         }
         return false
     }
@@ -890,7 +955,7 @@ object SmartObjectVocabulary {
         "cottontail" to listOf("Rabbit", "Animal"),
         "angora" to listOf("Rabbit", "Animal"),
         "hamster" to listOf("Hamster", "Pet"),
-        "guinea pig" to listOf("Pet", "Animal"),
+        "guinea pig" to listOf("Guinea Pig", "Pet", "Animal"),
         "sorrel" to listOf("Horse", "Animal"),
         "goldfish" to listOf("Fish", "Animal"),
         "great white shark" to listOf("Shark", "Fish"),
@@ -998,7 +1063,7 @@ object SmartObjectVocabulary {
                 "Parrot", "Pet", "Animal", "Owl", "Eagle", "Flamingo", "Peacock", "Toucan", "Penguin",
                 "Hummingbird", "Swan", "Duck", "Goose", "Pelican", "Ostrich", "Chicken", "Rooster", "Stork",
                 "Heron", "Lion", "Tiger", "Elephant", "Zebra", "Panda", "Bear", "Fox", "Wolf", "Squirrel",
-                "Rabbit", "Hamster", "Horse", "Shark", "Whale", "Butterfly", "Turtle", "Frog", "Lizard"
+                "Rabbit", "Guinea Pig", "Hamster", "Horse", "Shark", "Whale", "Butterfly", "Turtle", "Frog", "Lizard"
             )
         )
         remove("Nature")
@@ -1083,6 +1148,8 @@ object SmartObjectVocabulary {
         "wolf" to listOf("wolf", "wolven", "animal", "dier", "wildlife"),
         "squirrel" to listOf("eekhoorn", "animal", "dier", "nature", "natuur"),
         "rabbit" to listOf("konijn", "konijnen", "bunny", "pet", "huisdier", "animal", "dier"),
+        "guinea pig" to listOf("cavia", "cavia's", "cavias", "cavy", "guinea", "pet", "huisdier", "animal", "dier"),
+        "hamster" to listOf("hamster", "hamsters", "pet", "huisdier", "animal", "dier"),
         "butterfly" to listOf("vlinder", "vlinders", "insect", "nature", "natuur"),
         "turtle" to listOf("schildpad", "animal", "dier", "reptile"),
         "frog" to listOf("kikker", "animal", "dier", "nature"),
@@ -1204,6 +1271,7 @@ object SmartObjectVocabulary {
         "wolf" to ObjectCategory.PETS,
         "squirrel" to ObjectCategory.PETS,
         "rabbit" to ObjectCategory.PETS,
+        "guinea pig" to ObjectCategory.PETS,
         "hamster" to ObjectCategory.PETS,
         "turtle" to ObjectCategory.PETS,
         "frog" to ObjectCategory.PETS,

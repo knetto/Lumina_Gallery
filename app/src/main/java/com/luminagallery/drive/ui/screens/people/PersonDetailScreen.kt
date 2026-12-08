@@ -251,7 +251,14 @@ fun PersonDetailScreen(
     val person = uiState.person
     val sameKindOtherPersons = remember(uiState.otherPersons, person) {
         if (person == null) emptyList()
-        else uiState.otherPersons.filter { it.entityKind == person.entityKind }
+        else uiState.otherPersons
+            .filter { it.isPet == person.isPet }
+            .sortedWith(
+                compareBy<PersonSummary> { if (it.entityKind == person.entityKind) 0 else 1 }
+                    .thenByDescending { it.isFavorite }
+                    .thenBy { if (it.isNamed) 0 else 1 }
+                    .thenByDescending { it.photoCount }
+            )
     }
 
     Scaffold(
@@ -1923,32 +1930,62 @@ fun PersonDetailScreen(
                             }
                         }
 
+                        var selectedNewPetSpecies by remember(person.entityKind) {
+                            mutableStateOf(PetRecognitionEngine.PetSpecies.fromEntityKind(person.entityKind))
+                        }
                         AnimatedVisibility(visible = showCreateNewField) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                OutlinedTextField(
-                                    value = newPersonName,
-                                    onValueChange = { newPersonName = it },
-                                    placeholder = { Text("Name (optional)…") },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Button(
-                                    onClick = {
-                                        showWrongPersonSheet = false
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        viewModel.reassignSelectedToPerson(
-                                            targetPersonId = null,
-                                            newPersonName = newPersonName
-                                        )
-                                    },
-                                    shape = RoundedCornerShape(14.dp)
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (person.isPet) {
+                                    val newPetRowState = rememberLazyListState()
+                                    LazyRow(
+                                        state = newPetRowState,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScrollEdgeFade(newPetRowState),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        lazyRowItems(
+                                            items = PetRecognitionEngine.PetSpecies.entries,
+                                            key = { "new_pet_sp_${it.entityKind}" }
+                                        ) { sp ->
+                                            FilterChip(
+                                                selected = selectedNewPetSpecies == sp,
+                                                onClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    selectedNewPetSpecies = sp
+                                                },
+                                                label = { Text(sp.displayLabel, fontSize = 12.sp) }
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("Move", fontWeight = FontWeight.SemiBold)
+                                    OutlinedTextField(
+                                        value = newPersonName,
+                                        onValueChange = { newPersonName = it },
+                                        placeholder = { Text("Name (optional)…") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            showWrongPersonSheet = false
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            viewModel.reassignSelectedToPerson(
+                                                targetPersonId = null,
+                                                newPersonName = newPersonName,
+                                                newEntityKind = if (person.isPet) selectedNewPetSpecies?.entityKind else null
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(14.dp)
+                                    ) {
+                                        Text("Move", fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                             }
                         }
@@ -2025,6 +2062,8 @@ fun PersonDetailScreen(
                                     val sub = when {
                                         alreadyInPhoto -> "In photo"
                                         item.isLikelyMatch && item.similarityPercent >= 25 -> "${item.similarityPercent}% match"
+                                        candidate.isPet && candidate.isNamed && !candidate.petSpeciesLabel.isNullOrBlank() ->
+                                            "${candidate.petSpeciesLabel} · ${candidate.photoCount}"
                                         else -> "${candidate.photoCount}"
                                     }
                                     Text(
@@ -3398,9 +3437,9 @@ private fun UncertainFacesBannerCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = if (matches.size == 1) {
-                        "Check 1 uncertain photo"
+                        "Check 1 auto-grouped photo"
                     } else {
-                        "Check ${matches.size} uncertain photos"
+                        "Check ${matches.size} auto-grouped photos"
                     },
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurface,
@@ -3408,7 +3447,7 @@ private fun UncertainFacesBannerCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Confirm or remove stray detections in $personName",
+                    text = "Verify uncertain auto-matches in $personName",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

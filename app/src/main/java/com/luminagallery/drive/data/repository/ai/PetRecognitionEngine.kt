@@ -116,16 +116,19 @@ object PetRecognitionEngine {
     fun singletonThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
         isDinoBasePetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_BASE_CAT_SINGLETON_MATCH_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DINOV2_BASE_SINGLETON_MATCH_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DINOV2_BASE_BIRD_SINGLETON_MATCH_THRESHOLD
             else -> PET_DINOV2_BASE_SINGLETON_MATCH_THRESHOLD
         }
         isDinoPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DINOV2_SINGLETON_MATCH_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DINOV2_BIRD_SINGLETON_MATCH_THRESHOLD
             else -> PET_DINOV2_SINGLETON_MATCH_THRESHOLD
         }
         isDeepPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DEEP_CAT_SINGLETON_MATCH_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DEEP_SINGLETON_MATCH_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DEEP_BIRD_SINGLETON_MATCH_THRESHOLD
             else -> PET_DEEP_SINGLETON_MATCH_THRESHOLD
         }
@@ -135,16 +138,19 @@ object PetRecognitionEngine {
     fun clusterThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
         isDinoBasePetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_BASE_CAT_CLUSTER_MATCH_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DINOV2_BASE_CLUSTER_MATCH_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DINOV2_BASE_BIRD_CLUSTER_MATCH_THRESHOLD
             else -> PET_DINOV2_BASE_CLUSTER_MATCH_THRESHOLD
         }
         isDinoPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DINOV2_CLUSTER_MATCH_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DINOV2_BIRD_CLUSTER_MATCH_THRESHOLD
             else -> PET_DINOV2_CLUSTER_MATCH_THRESHOLD
         }
         isDeepPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DEEP_CAT_CLUSTER_MATCH_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DEEP_CLUSTER_MATCH_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DEEP_BIRD_CLUSTER_MATCH_THRESHOLD
             else -> PET_DEEP_CLUSTER_MATCH_THRESHOLD
         }
@@ -154,16 +160,19 @@ object PetRecognitionEngine {
     fun autoConsolidateThresholdFor(dim: Int, species: PetSpecies? = null): Float = when {
         isDinoBasePetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_BASE_CAT_AUTO_CONSOLIDATE_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DINOV2_BASE_AUTO_CONSOLIDATE_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DINOV2_BASE_BIRD_AUTO_CONSOLIDATE_THRESHOLD
             else -> PET_DINOV2_BASE_AUTO_CONSOLIDATE_THRESHOLD
         }
         isDinoPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DINOV2_BIRD_AUTO_CONSOLIDATE_THRESHOLD
             else -> PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD
         }
         isDeepPetEmbedding(dim) -> when (species) {
             PetSpecies.CAT -> PET_DEEP_CAT_AUTO_CONSOLIDATE_THRESHOLD
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> PET_DEEP_AUTO_CONSOLIDATE_THRESHOLD + 0.03f
             PetSpecies.BIRD -> PET_DEEP_BIRD_AUTO_CONSOLIDATE_THRESHOLD
             else -> PET_DEEP_AUTO_CONSOLIDATE_THRESHOLD
         }
@@ -198,7 +207,9 @@ object PetRecognitionEngine {
     private const val CAT_INDEX_END = 285 // 5 domestic house-cat classes
     private const val RABBIT_INDEX_START = 330
     private const val RABBIT_INDEX_END = 332 // wood rabbit, hare, Angora
-    private val SMALL_PET_INDICES = intArrayOf(333 /* hamster */, 338 /* guinea pig */)
+    private const val HAMSTER_INDEX = 333
+    private const val GUINEA_PIG_INDEX = 338
+    private val SMALL_PET_INDICES = intArrayOf(HAMSTER_INDEX /* hamster */, GUINEA_PIG_INDEX /* guinea pig */)
     private val WILD_RODENT_INDICES = intArrayOf(334 /* porcupine */, 335 /* fox squirrel */, 336 /* marmot */, 337 /* beaver */)
     private const val PARROT_INDEX_START = 87
     private const val PARROT_INDEX_END = 90 // African grey, macaw, sulphur-crested cockatoo, lorikeet
@@ -235,6 +246,7 @@ object PetRecognitionEngine {
     private val DOG_CONFIRM_MLKIT_LABELS: Set<String> = setOf("dog", "puppy", "dog breed", "pet", "hound", "terrier", "retriever")
     private val CAT_CONFIRM_MLKIT_LABELS: Set<String> = setOf("cat", "kitten", "pet", "feline")
     private val RABBIT_CONFIRM_MLKIT_LABELS: Set<String> = setOf("rabbit", "bunny", "hare", "rabbits and hares", "pet", "mammal", "fur")
+    private val GUINEA_PIG_CONFIRM_MLKIT_LABELS: Set<String> = setOf("guinea pig", "cavy", "rodent", "pet", "mammal", "fur")
     private val SMALL_PET_CONFIRM_MLKIT_LABELS: Set<String> = setOf("hamster", "guinea pig", "rodent", "pet", "mammal", "fur")
     private val BIRD_CONFIRM_MLKIT_LABELS: Set<String> = setOf("parrot", "macaw", "cockatoo", "parakeet", "budgie", "cockatiel", "lovebird", "pet", "bird")
 
@@ -242,6 +254,7 @@ object PetRecognitionEngine {
         DOG(PersonClusterEntity.KIND_PET_DOG, "Dog"),
         CAT(PersonClusterEntity.KIND_PET_CAT, "Cat"),
         RABBIT(PersonClusterEntity.KIND_PET_RABBIT, "Rabbit"),
+        GUINEA_PIG(PersonClusterEntity.KIND_PET_GUINEA_PIG, "Guinea Pig"),
         SMALL_PET(PersonClusterEntity.KIND_PET_SMALL, "Small Pet"),
         BIRD(PersonClusterEntity.KIND_PET_BIRD, "Pet Bird");
 
@@ -274,7 +287,8 @@ object PetRecognitionEngine {
         val species: PetSpecies,
         val embedding: FloatArray,
         val qualityScore: Float = 0.7f,
-        val context: FaceClusteringEngine.PhotoMatchContext = FaceClusteringEngine.PhotoMatchContext()
+        val context: FaceClusteringEngine.PhotoMatchContext = FaceClusteringEngine.PhotoMatchContext(),
+        val forbiddenPersonIds: Set<String> = emptySet()
     )
 
     /**
@@ -388,10 +402,17 @@ object PetRecognitionEngine {
         }
 
         // 2. When <= 1 tight object box was found (e.g., two cuddling cats/bunnies merged into one box,
-        //    or ML Kit missed a pet beside a person), add smart overlapping halves/quadrants!
+        //    or ML Kit missed a pet beside a person), OR when non-COCO domestic pets (rabbits / guinea
+        //    pigs / hamsters, which have no YOLO COCO class!) are present in the scene, add smart
+        //    overlapping halves/quadrants + portrait center focus so center-frame bunnies never get missed!
         val hasMixedAnimalMass = wholeAnimal != null && wholeAnimal.runnerUpMass >= 0.07f
+        val hasNonCocoPetCue = wholeAnimal != null && (
+            wholeAnimal.massOf(AnimalTaxonomy.Group.RABBIT) >= 0.08f ||
+                wholeAnimal.massOf(AnimalTaxonomy.Group.RODENT) >= 0.08f
+            )
         val needSplitRegions = (proposals.size <= 1 && semanticAnimalBoxes.isEmpty()) ||
             hasMixedAnimalMass ||
+            hasNonCocoPetCue ||
             (humanFaceBoxes.isNotEmpty() && semanticAnimalBoxes.isEmpty())
         if (needSplitRegions) {
             val aspect = imageWidth.toFloat() / imageHeight.toFloat().coerceAtLeast(1f)
@@ -401,13 +422,16 @@ object PetRecognitionEngine {
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.42f, 0.04f, 1f, 0.98f)))
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.20f, 0.08f, 0.80f, 0.96f)))
             } else if (aspect <= 0.87f) {
-                // Portrait: top/mid/bottom overlapping regions (pets often sit in the lower half beside owners!)
+                // Portrait: center focus (catches center-frame rabbits/pets straddling y=0.5!) +
+                // top/bottom/quadrant overlapping regions
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.14f, 0.16f, 0.86f, 0.76f)))
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.03f, 0f, 0.97f, 0.58f)))
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.03f, 0.42f, 0.97f, 1f)))
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0f, 0.35f, 0.56f, 0.98f)))
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.44f, 0.35f, 1f, 0.98f)))
             } else {
-                // Near-square: left/right + bottom-left/bottom-right
+                // Near-square: left/right + center + lower half
+                addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.16f, 0.14f, 0.84f, 0.82f)))
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0f, 0.08f, 0.56f, 0.96f)))
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.44f, 0.08f, 1f, 0.96f)))
                 addIfNovel(PetProposalRegion(PersonMemoryEngine.FaceBox(0.10f, 0.40f, 0.90f, 1f)))
@@ -495,14 +519,20 @@ object PetRecognitionEngine {
                 if (maskIou != null) {
                     return@any maskIou >= 0.45f || iou >= 0.78f
                 }
-                if (iou >= 0.40f) return@any true
+                val existingSpecies = speciesOf(existing)
+                val confusablePair = existingSpecies == candSpecies ||
+                    (existingSpecies in setOf(PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET) &&
+                        candSpecies in setOf(PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET)) ||
+                    (existingSpecies in setOf(PetSpecies.CAT, PetSpecies.DOG) &&
+                        candSpecies in setOf(PetSpecies.CAT, PetSpecies.DOG))
+                if (iou >= 0.40f || (confusablePair && iou >= 0.32f)) return@any true
                 val inter = computeIntersectionArea(candBox, exBox)
                 val minArea = min(candArea, exBox.area.coerceAtLeast(1e-6f))
                 val containment = inter / minArea
-                // Same-species high containment means one box is just a looser crop around the same pet;
-                // different species require stricter overlap so a cat curled next to a dog stays separate!
-                if (speciesOf(existing) == candSpecies) {
-                    containment >= 0.65f
+                // Same or confusable species (e.g. Guinea Pig vs Rabbit, Cat vs Dog) with high
+                // containment means two overlapping boxes on the EXACT same animal!
+                if (confusablePair) {
+                    containment >= 0.62f
                 } else {
                     containment >= 0.80f
                 }
@@ -656,8 +686,8 @@ object PetRecognitionEngine {
 
         // High-confidence YOLO11s-seg dark/rear-facing/curled household pet rescue:
         // When YOLO11s-seg is confident (>= 0.62) this localized instance is a COCO cat or dog,
-        // wildlife/livestock/toy/human vetoes are completely clean, and EfficientNet or ML Kit corroborates
-        // domestic cat/dog presence (even weakly on dark silhouettes or rear-facing pets), accept it!
+        // wildlife/livestock/toy/human/rabbit/rodent vetoes are completely clean, and EfficientNet or
+        // genuine ML Kit corroborates domestic cat/dog presence, accept it!
         if (isLocalizedCrop &&
             (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
                 semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG) &&
@@ -665,8 +695,8 @@ object PetRecognitionEngine {
             analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) < 0.06f &&
             analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) < 0.06f &&
             analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.04f &&
-            analysis.massOf(AnimalTaxonomy.Group.RABBIT) < 0.12f &&
-            analysis.massOf(AnimalTaxonomy.Group.RODENT) < 0.10f &&
+            analysis.massOf(AnimalTaxonomy.Group.RABBIT) < 0.08f &&
+            analysis.massOf(AnimalTaxonomy.Group.RODENT) < 0.08f &&
             birdMass < 0.08f &&
             analysis.humanCueMass < 0.30f &&
             lowerMl.none { (lbl, conf) ->
@@ -675,11 +705,11 @@ object PetRecognitionEngine {
         ) {
             val domesticMass = catMass + dogMass
             // Require species-specific cat/dog ML Kit labels (excluding generic "pet") so rabbits
-            // and small pets flow cleanly into the RABBIT/SMALL_PET branch instead of hijacking CAT/DOG!
+            // and guinea pigs flow cleanly into the RABBIT/GUINEA_PIG branch instead of hijacking CAT/DOG!
             val mlSpecificCatOrDog = lowerMl.any { (lbl, conf) ->
                 conf >= 0.45f && lbl != "pet" && (lbl in DOG_CONFIRM_MLKIT_LABELS || lbl in CAT_CONFIRM_MLKIT_LABELS)
             }
-            if (domesticMass >= 0.08f || mlSpecificCatOrDog) {
+            if (domesticMass >= 0.10f || mlSpecificCatOrDog) {
                 val resolvedSpecies = when {
                     catMass >= 0.10f && catMass >= dogMass * 1.4f -> PetSpecies.CAT
                     dogMass >= 0.14f && dogMass >= catMass * 1.4f -> PetSpecies.DOG
@@ -774,15 +804,17 @@ object PetRecognitionEngine {
             AnimalTaxonomy.Group.RABBIT -> {
                 if (analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) >= 0.06f) return null
                 if (analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.06f) return null
-                if (analysis.massOf(AnimalTaxonomy.Group.RODENT) >= 0.12f) return null
-                if (analysis.massOf(AnimalTaxonomy.Group.DOG) >= 0.10f) return null
-                if (analysis.massOf(AnimalTaxonomy.Group.CAT) >= 0.10f) return null
+                // Tolerate moderate co-occurring guinea pig / cat / dog tail mass (e.g. a bunny
+                // sitting right behind guinea pigs in hay!) since line 737 already verifies >= 2.2× lead.
+                if (analysis.massOf(AnimalTaxonomy.Group.RODENT) >= 0.22f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.DOG) >= 0.18f) return null
+                if (analysis.massOf(AnimalTaxonomy.Group.CAT) >= 0.18f) return null
                 val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.48f && lbl in RABBIT_CONFIRM_MLKIT_LABELS }
                 val minRequired = when {
-                    isLocalizedCrop && mlConfirmed -> 0.46f
-                    mlConfirmed -> 0.50f
-                    isLocalizedCrop -> 0.58f
-                    else -> 0.64f
+                    isLocalizedCrop && mlConfirmed -> 0.44f
+                    mlConfirmed -> 0.48f
+                    isLocalizedCrop -> 0.56f
+                    else -> 0.62f
                 }
                 if (analysis.dominantMass < minRequired) null
                 else PetDetection(PetSpecies.RABBIT, analysis.dominantMass)
@@ -791,22 +823,35 @@ object PetRecognitionEngine {
             AnimalTaxonomy.Group.RODENT -> {
                 // ONLY accept unmistakably domestic hamsters (333) & guinea pigs (338);
                 // strictly reject squirrels (335), beavers (337), marmots (336), and porcupines (334)!
-                var domesticMass = 0f
-                for (idx in SMALL_PET_INDICES) domesticMass += probs[idx].coerceAtLeast(0f)
+                val hamsterMass = probs[HAMSTER_INDEX].coerceAtLeast(0f)
+                val guineaPigMass = probs[GUINEA_PIG_INDEX].coerceAtLeast(0f)
+                val domesticMass = hamsterMass + guineaPigMass
                 var wildRodentMass = 0f
                 for (idx in WILD_RODENT_INDICES) wildRodentMass += probs[idx].coerceAtLeast(0f)
                 if (wildRodentMass >= 0.08f || (wildRodentMass > 0f && domesticMass < wildRodentMass * 3.5f)) {
                     return null
                 }
-                val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.48f && lbl in SMALL_PET_CONFIRM_MLKIT_LABELS }
+                val mlGuineaPigExplicit = lowerMl.any { (lbl, conf) ->
+                    conf >= 0.48f && (lbl == "guinea pig" || lbl == "cavy")
+                }
+                val mlConfirmed = lowerMl.any { (lbl, conf) ->
+                    conf >= 0.48f && (lbl in SMALL_PET_CONFIRM_MLKIT_LABELS || lbl in GUINEA_PIG_CONFIRM_MLKIT_LABELS)
+                }
                 val minRequired = when {
-                    isLocalizedCrop && mlConfirmed -> 0.48f
-                    mlConfirmed -> 0.52f
-                    isLocalizedCrop -> 0.60f
-                    else -> 0.66f
+                    isLocalizedCrop && mlConfirmed -> 0.46f
+                    mlConfirmed -> 0.50f
+                    isLocalizedCrop -> 0.58f
+                    else -> 0.64f
                 }
                 if (domesticMass < minRequired) null
-                else PetDetection(PetSpecies.SMALL_PET, domesticMass)
+                else {
+                    val species = if (guineaPigMass > hamsterMass || (mlGuineaPigExplicit && guineaPigMass >= hamsterMass * 0.75f)) {
+                        PetSpecies.GUINEA_PIG
+                    } else {
+                        PetSpecies.SMALL_PET
+                    }
+                    PetDetection(species, domesticMass)
+                }
             }
 
             AnimalTaxonomy.Group.BIRD -> {
@@ -1698,7 +1743,7 @@ object PetRecognitionEngine {
                     breedRaw[idx - RABBIT_INDEX_START] = sqrt(probs[idx].coerceAtLeast(0f))
                 }
             }
-            PetSpecies.SMALL_PET -> {
+            PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> {
                 for (i in SMALL_PET_INDICES.indices) {
                     val idx = SMALL_PET_INDICES[i]
                     if (idx <= probs.lastIndex) {
@@ -1731,7 +1776,7 @@ object PetRecognitionEngine {
             when (species) {
                 PetSpecies.DOG -> Triple(0.54f, 0.22f, 0.24f)
                 PetSpecies.CAT -> Triple(0.22f, 0.32f, 0.46f)
-                PetSpecies.RABBIT, PetSpecies.SMALL_PET -> Triple(0.15f, 0.30f, 0.50f)
+                PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> Triple(0.15f, 0.30f, 0.50f)
                 PetSpecies.BIRD -> Triple(0.34f, 0.34f, 0.32f)
             }
         } else {
@@ -1866,7 +1911,7 @@ object PetRecognitionEngine {
                     breedRaw[idx - RABBIT_INDEX_START] = sqrt(probs[idx].coerceAtLeast(0f))
                 }
             }
-            PetSpecies.SMALL_PET -> {
+            PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> {
                 for (i in SMALL_PET_INDICES.indices) {
                     val idx = SMALL_PET_INDICES[i]
                     if (idx <= probs.lastIndex) breedRaw[i] = sqrt(probs[idx].coerceAtLeast(0f))
@@ -1909,21 +1954,21 @@ object PetRecognitionEngine {
                 // Give masked CIELAB fur color + spatial face/body markings stronger weight (~23% energy)
                 // for cats so two indoor cats sharing the same room/table (e.g. tuxedo vs tabby-white) separate cleanly!
                 PetSpecies.CAT -> { wVisual = 0.875f; wBreed = 0.080f; wCoat = 0.325f; wSpatial = 0.350f }
-                PetSpecies.RABBIT, PetSpecies.SMALL_PET -> { wVisual = 0.900f; wBreed = 0.100f; wCoat = 0.283f; wSpatial = 0.316f }
+                PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> { wVisual = 0.880f; wBreed = 0.080f; wCoat = 0.315f; wSpatial = 0.345f }
                 PetSpecies.BIRD -> { wVisual = 0.894f; wBreed = 0.173f; wCoat = 0.300f; wSpatial = 0.283f }
             }
         } else if (hasVisual) {
             when (species) {
                 PetSpecies.DOG -> { wVisual = 0.860f; wBreed = 0.346f; wCoat = 0.265f; wSpatial = 0.265f }
                 PetSpecies.CAT -> { wVisual = 0.883f; wBreed = 0.100f; wCoat = 0.300f; wSpatial = 0.346f }
-                PetSpecies.RABBIT, PetSpecies.SMALL_PET -> { wVisual = 0.848f; wBreed = 0.141f; wCoat = 0.346f; wSpatial = 0.374f }
+                PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> { wVisual = 0.848f; wBreed = 0.120f; wCoat = 0.350f; wSpatial = 0.380f }
                 PetSpecies.BIRD -> { wVisual = 0.825f; wBreed = 0.245f; wCoat = 0.360f; wSpatial = 0.360f }
             }
         } else {
             when (species) {
                 PetSpecies.DOG -> { wVisual = 0f; wBreed = 0.680f; wCoat = 0.460f; wSpatial = 0.570f }
                 PetSpecies.CAT -> { wVisual = 0f; wBreed = 0.280f; wCoat = 0.590f; wSpatial = 0.757f }
-                PetSpecies.RABBIT, PetSpecies.SMALL_PET -> { wVisual = 0f; wBreed = 0.300f; wCoat = 0.550f; wSpatial = 0.779f }
+                PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> { wVisual = 0f; wBreed = 0.280f; wCoat = 0.560f; wSpatial = 0.780f }
                 PetSpecies.BIRD -> { wVisual = 0f; wBreed = 0.550f; wCoat = 0.590f; wSpatial = 0.590f }
             }
         }
@@ -2076,8 +2121,15 @@ object PetRecognitionEngine {
                 if (coat != null && spatial != null && coat < 0.36f && spatial < 0.32f && vis < 0.88f) return false
                 true
             }
-            PetSpecies.DOG, PetSpecies.RABBIT, PetSpecies.SMALL_PET -> {
-                if (coat != null && app != null && coat < 0.14f && app < 0.18f && vis < 0.90f) return false
+            PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> {
+                // Like cats, ImageNet has only 1–3 classes for bunnies/guinea pigs so fur markings carry identity.
+                if (coat != null && coat < 0.20f && !(vis >= 0.90f && coat >= 0.10f)) return false
+                if (app != null && app < 0.24f && vis < 0.89f) return false
+                true
+            }
+            PetSpecies.DOG -> {
+                if (coat != null && coat < 0.16f && vis < 0.89f) return false
+                if (app != null && app < 0.22f && vis < 0.88f) return false
                 true
             }
             PetSpecies.BIRD -> true
@@ -2526,7 +2578,7 @@ object PetRecognitionEngine {
                 species = pet.species,
                 embedding = pet.embedding,
                 candidates = candidates,
-                forbiddenPersonIds = alreadyUsedPersonIds,
+                forbiddenPersonIds = alreadyUsedPersonIds + pet.forbiddenPersonIds,
                 context = pet.context,
                 requireAmbiguityMargin = true,
                 calibrations = calibrations,
@@ -2547,6 +2599,7 @@ object PetRecognitionEngine {
             for (candidate in candidates) {
                 if (candidate.entityKind != pet.species.entityKind) continue
                 if (candidate.personId in alreadyUsedPersonIds) continue
+                if (candidate.personId in pet.forbiddenPersonIds) continue
                 val eval = evaluatePetAgainstCandidate(
                     embedding = pet.embedding,
                     context = pet.context,
@@ -2570,6 +2623,13 @@ object PetRecognitionEngine {
 
         val totalCols = mCols + pCount
         val negInf = -1e4
+        // Use per-row minimum eligible threshold minus 0.01 as unmatched dummy baseline (instead of 0.0)
+        // so two weak pet matches can NEVER hijack a stronger 1-to-1 match by sheer cardinality!
+        val dummyBaseline = DoubleArray(pCount) { r ->
+            val pet = pets[r]
+            val minReq = clusterThresholdFor(pet.embedding.size, pet.species).toDouble()
+            (minReq - 0.01).coerceAtLeast(0.40)
+        }
         val profits = Array(pCount) { r ->
             DoubleArray(totalCols) { c ->
                 when {
@@ -2577,7 +2637,7 @@ object PetRecognitionEngine {
                         val eval = evalMatrix[r][colIds[c]]
                         if (eval != null) eval.effectiveSim.toDouble().coerceAtLeast(1e-4) else negInf
                     }
-                    c == mCols + r -> 0.0
+                    c == mCols + r -> dummyBaseline[r]
                     else -> negInf
                 }
             }
@@ -2589,40 +2649,69 @@ object PetRecognitionEngine {
             if (ac in 0 until totalCols) optWeight += profits[r][ac]
         }
 
+        // Fixed-point Murty ambiguity pruning so dropping an ambiguous pet cannot leave another pet
+        // matched only via a phantom alibi.
+        val acceptedRows = BooleanArray(pCount) { r -> optAssign[r] in 0 until mCols }
+        var prunedAny = true
+        while (prunedAny) {
+            prunedAny = false
+            for (r in 0 until pCount) {
+                if (!acceptedRows[r]) continue
+                val col = optAssign[r]
+                val pid = colIds[col]
+                val eval = evalMatrix[r][pid] ?: run {
+                    acceptedRows[r] = false
+                    prunedAny = true
+                    continue
+                }
+                val pet = pets[r]
+                val baseMargin = when {
+                    isDinoPetEmbedding(pet.embedding.size) -> PET_DINOV2_AMBIGUITY_MARGIN
+                    isDeepPetEmbedding(pet.embedding.size) -> PET_DEEP_AMBIGUITY_MARGIN
+                    else -> PET_AMBIGUITY_MARGIN
+                }
+                val bypassRaw = when {
+                    isDinoPetEmbedding(pet.embedding.size) -> PET_DINOV2_AMBIGUITY_BYPASS_RAW_SIM
+                    isDeepPetEmbedding(pet.embedding.size) -> PET_DEEP_AMBIGUITY_BYPASS_RAW_SIM
+                    else -> PET_AMBIGUITY_BYPASS_RAW_SIM
+                }
+                val extraMargin = calibrations[pid]?.extraAmbiguityMargin ?: 0f
+                val reqMargin = baseMargin + extraMargin
+                val colContended = (0 until pCount).any { k -> k != r && pid in evalMatrix[k] }
+                val allowBypass = !colContended && extraMargin <= 0f && eval.rawSim >= bypassRaw
+                if (!allowBypass) {
+                    if (nonEligRunnerUp[r] > 0f && (eval.effectiveSim - nonEligRunnerUp[r]) < reqMargin) {
+                        acceptedRows[r] = false
+                        prunedAny = true
+                        continue
+                    }
+                    val saved = profits[r][col]
+                    profits[r][col] = negInf
+                    val altAssign = FaceClusteringEngine.solveMaxWeightBipartiteAssignment(profits)
+                    profits[r][col] = saved
+                    var altWeight = 0.0
+                    for (k in 0 until pCount) {
+                        val ac = altAssign[k]
+                        if (ac in 0 until totalCols) altWeight += profits[k][ac]
+                    }
+                    val altMatched = altAssign[r] in 0 until mCols ||
+                        (0 until pCount).any { k -> k != r && altAssign[k] == col }
+                    if (altMatched && (optWeight - altWeight) < reqMargin.toDouble()) {
+                        acceptedRows[r] = false
+                        prunedAny = true
+                    }
+                }
+            }
+        }
+
         val assigned = LinkedHashMap<Int, FaceClusteringEngine.MatchResult>(pCount)
         for (r in 0 until pCount) {
+            if (!acceptedRows[r]) continue
             val col = optAssign[r]
             if (col !in 0 until mCols) continue
             val pid = colIds[col]
             val eval = evalMatrix[r][pid] ?: continue
             val pet = pets[r]
-            val baseMargin = when {
-                isDinoPetEmbedding(pet.embedding.size) -> PET_DINOV2_AMBIGUITY_MARGIN
-                isDeepPetEmbedding(pet.embedding.size) -> PET_DEEP_AMBIGUITY_MARGIN
-                else -> PET_AMBIGUITY_MARGIN
-            }
-            val bypassRaw = when {
-                isDinoPetEmbedding(pet.embedding.size) -> PET_DINOV2_AMBIGUITY_BYPASS_RAW_SIM
-                isDeepPetEmbedding(pet.embedding.size) -> PET_DEEP_AMBIGUITY_BYPASS_RAW_SIM
-                else -> PET_AMBIGUITY_BYPASS_RAW_SIM
-            }
-            val extraMargin = calibrations[pid]?.extraAmbiguityMargin ?: 0f
-            val reqMargin = baseMargin + extraMargin
-            if (eval.rawSim < bypassRaw) {
-                if (nonEligRunnerUp[r] > 0f && (eval.effectiveSim - nonEligRunnerUp[r]) < reqMargin) continue
-                val saved = profits[r][col]
-                profits[r][col] = negInf
-                val altAssign = FaceClusteringEngine.solveMaxWeightBipartiteAssignment(profits)
-                profits[r][col] = saved
-                var altWeight = 0.0
-                for (k in 0 until pCount) {
-                    val ac = altAssign[k]
-                    if (ac in 0 until totalCols) altWeight += profits[k][ac]
-                }
-                val altMatched = altAssign[r] in 0 until mCols ||
-                    (0 until pCount).any { k -> k != r && altAssign[k] == col }
-                if (altMatched && (optWeight - altWeight) < reqMargin.toDouble()) continue
-            }
             assigned[pet.petIndex] = FaceClusteringEngine.MatchResult(
                 personId = pid,
                 similarity = eval.effectiveSim,

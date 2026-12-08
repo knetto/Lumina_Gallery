@@ -32,11 +32,33 @@ internal object SubjectVerificationJury {
         CARTOON(false)
     }
 
-    /** Pet concepts: the first four are real domestic pets. */
+    /** Zero-shot human developmental age brackets scored on the already-encoded tight face crop. */
+    enum class FaceAgeConcept {
+        INFANT_BABY,
+        TODDLER_PRESCHOOL,
+        YOUNG_CHILD,
+        TEEN_OR_ADULT
+    }
+
+    data class FaceAgeAssessment(
+        val infantProb: Float,
+        val toddlerPreschoolProb: Float,
+        val youngChildProb: Float,
+        val adultProb: Float
+    ) {
+        val totalYouthProb: Float
+            get() = (infantProb + toddlerPreschoolProb + youngChildProb).coerceIn(0f, 1f)
+        val earlyChildhoodProb: Float
+            get() = (infantProb + toddlerPreschoolProb).coerceIn(0f, 1f)
+    }
+
+    /** Pet concepts: the first six are real domestic pets (rabbit, guinea pig & small pet separated!). */
     enum class PetConcept(val isDomesticPet: Boolean) {
         DOG(true),
         CAT(true),
-        RABBIT_SMALL_PET(true),
+        RABBIT(true),
+        GUINEA_PIG(true),
+        SMALL_PET(true),
         PET_BIRD(true),
         MONKEY(false),
         FARM_ANIMAL(false),
@@ -174,6 +196,60 @@ internal object SubjectVerificationJury {
             if (p[i] > FACE_TIGHT_FASTPATH_MAX_NONHUMAN_PROB) return false
         }
         return true
+    }
+
+    /**
+     * Converts raw cosine scores against [FaceAgeConcept] prompts on the tight face crop into
+     * calibrated age-bracket probabilities (~0 ms extra vision inference when reusing `tightVec`).
+     */
+    fun judgeFaceAge(
+        tightAgeScores: FloatArray?,
+        temperature: Float = DEFAULT_TEMPERATURE
+    ): FaceAgeAssessment? {
+        val n = FaceAgeConcept.entries.size
+        if (tightAgeScores == null || tightAgeScores.size != n) return null
+        val calibratedTemp = min(temperature, FACE_AGE_MAX_TEMPERATURE)
+        val p = softmax(tightAgeScores, calibratedTemp)
+        return FaceAgeAssessment(
+            infantProb = p[FaceAgeConcept.INFANT_BABY.ordinal],
+            toddlerPreschoolProb = p[FaceAgeConcept.TODDLER_PRESCHOOL.ordinal],
+            youngChildProb = p[FaceAgeConcept.YOUNG_CHILD.ordinal],
+            adultProb = p[FaceAgeConcept.TEEN_OR_ADULT.ordinal]
+        )
+    }
+
+    /**
+     * Conservative multi-crop vote used by the one-time background repair pass to upgrade existing
+     * misclassified `STANDARD` toddler/preschooler/child clusters to their true youth age band
+     * without ever misclassifying a teen or adult cluster.
+     */
+    fun classifyAvatarAgeBandForUpgrade(
+        assessments: List<FaceAgeAssessment>
+    ): FaceClusteringEngine.FaceAgeBand? {
+        if (assessments.isEmpty()) return null
+        var infantVotes = 0
+        var childVotes = 0
+        var adultVotes = 0
+        for (a in assessments) {
+            if (a.adultProb >= 0.50f) {
+                adultVotes++
+                continue
+            }
+            if (a.infantProb >= 0.60f && a.adultProb <= 0.16f) {
+                infantVotes++
+            } else if (a.totalYouthProb >= 0.72f && a.adultProb <= 0.22f) {
+                childVotes++
+            }
+        }
+        if (adultVotes > 0) return null
+        val evaluated = assessments.size
+        val totalYouthVotes = infantVotes + childVotes
+        if (totalYouthVotes * 2 < evaluated || (evaluated >= 2 && totalYouthVotes < 2)) return null
+        return if (infantVotes * 2 >= totalYouthVotes && infantVotes >= 1 && (evaluated == 1 || infantVotes >= 2)) {
+            FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER
+        } else {
+            FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD
+        }
     }
 
     fun judgeFace(
@@ -333,7 +409,7 @@ internal object SubjectVerificationJury {
             // furniture, combine view-level probabilities (preserving softmax shift-invariance!)
             // keeping domestic/person/no-animal from tight while checking wildlife/livestock/monkey/toy
             // across tight+wide so stuffed plush toys on a couch are still caught!
-            if (tightDomestic >= 0.52f && wideClutter >= 0.45f) {
+            if (tightDomestic >= 0.44f && wideClutter >= 0.40f) {
                 val blended = FloatArray(n)
                 var sum = 0f
                 for (i in 0 until n) {
@@ -402,9 +478,11 @@ internal object SubjectVerificationJury {
     }
 
     /**
-     * Corrects obvious detector species mix-ups (especially cats curled up or seen from above
-     * that YOLO/ImageNet mislabeled as `DOG` due to 118 dog classes vs 5 cat classes) when
-     * SigLIP 2 overwhelmingly favors another domestic pet species!
+     * Corrects obvious detector species mix-ups (cats curled up or seen from behind that
+     * YOLO/ImageNet mislabeled as `DOG`, guinea pigs mislabeled as `RABBIT`/`DOG`/`SMALL_PET`,
+     * or rabbits mislabeled as `DOG`/`GUINEA_PIG`) when SigLIP 2 decisively favors another domestic
+     * pet species — using domestic-normalized probability share so human/room clutter in the wide
+     * crop never blocks a clear species correction!
      */
     fun resolveCorrectedPetSpecies(
         claimed: PetRecognitionEngine.PetSpecies,
@@ -414,33 +492,52 @@ internal object SubjectVerificationJury {
         val winner = verdict.resolvedDomesticConcept ?: return claimed
         val claimedConcept = petConceptFor(claimed)
         if (winner == claimedConcept) return claimed
+        val domesticTotal = verdict.domesticPetProb.coerceAtLeast(1e-4f)
         val winnerP = verdict.resolvedDomesticProb
         val claimedP = verdict.claimedSpeciesProb
-        val margin = winnerP - claimedP
+        val winnerShare = (winnerP / domesticTotal).coerceIn(0f, 1f)
+        val claimedShare = (claimedP / domesticTotal).coerceIn(0f, 1f)
+        val shareMargin = winnerShare - claimedShare
 
         return when (winner) {
             PetConcept.CAT -> {
-                // Cats are frequently misclassified as DOG by ImageNet/YOLO from loaf or overhead angles.
-                if (winnerP >= 0.48f && margin >= 0.18f && winnerP >= claimedP * 1.65f) {
+                // Cats are frequently misclassified as DOG by ImageNet/YOLO from loaf, dark, or rear angles.
+                val ratioFloor = if (claimed == PetRecognitionEngine.PetSpecies.DOG) 1.65f else 1.85f
+                if (winnerP >= 0.28f && winnerShare >= 0.62f && shareMargin >= 0.26f && winnerP >= claimedP * ratioFloor) {
                     PetRecognitionEngine.PetSpecies.CAT
                 } else claimed
             }
             PetConcept.DOG -> {
-                if (winnerP >= 0.54f && margin >= 0.22f && winnerP >= claimedP * 2.0f) {
+                if (winnerP >= 0.34f && winnerShare >= 0.68f && shareMargin >= 0.32f && winnerP >= claimedP * 2.0f) {
                     PetRecognitionEngine.PetSpecies.DOG
                 } else claimed
             }
-            PetConcept.PET_BIRD -> {
-                if (winnerP >= 0.62f && margin >= 0.28f && winnerP >= claimedP * 2.4f) {
-                    PetRecognitionEngine.PetSpecies.BIRD
+            PetConcept.GUINEA_PIG -> {
+                // Guinea pigs are commonly misclassified as RABBIT, SMALL_PET, or DOG (especially from rear/side).
+                val ratioFloor = if (claimed == PetRecognitionEngine.PetSpecies.SMALL_PET || claimed == PetRecognitionEngine.PetSpecies.RABBIT) {
+                    1.55f
+                } else {
+                    1.80f
+                }
+                if (winnerP >= 0.28f && winnerShare >= 0.60f && shareMargin >= 0.24f && winnerP >= claimedP * ratioFloor) {
+                    PetRecognitionEngine.PetSpecies.GUINEA_PIG
                 } else claimed
             }
-            PetConcept.RABBIT_SMALL_PET -> {
-                if (claimed != PetRecognitionEngine.PetSpecies.RABBIT &&
-                    claimed != PetRecognitionEngine.PetSpecies.SMALL_PET &&
-                    winnerP >= 0.62f && margin >= 0.28f && winnerP >= claimedP * 2.4f
-                ) {
+            PetConcept.RABBIT -> {
+                if (winnerP >= 0.30f && winnerShare >= 0.64f && shareMargin >= 0.28f && winnerP >= claimedP * 1.85f) {
                     PetRecognitionEngine.PetSpecies.RABBIT
+                } else claimed
+            }
+            PetConcept.SMALL_PET -> {
+                if (claimed != PetRecognitionEngine.PetSpecies.GUINEA_PIG &&
+                    winnerP >= 0.34f && winnerShare >= 0.68f && shareMargin >= 0.32f && winnerP >= claimedP * 2.1f
+                ) {
+                    PetRecognitionEngine.PetSpecies.SMALL_PET
+                } else claimed
+            }
+            PetConcept.PET_BIRD -> {
+                if (winnerP >= 0.32f && winnerShare >= 0.68f && shareMargin >= 0.32f && winnerP >= claimedP * 2.2f) {
+                    PetRecognitionEngine.PetSpecies.BIRD
                 } else claimed
             }
             else -> claimed
@@ -450,8 +547,9 @@ internal object SubjectVerificationJury {
     fun petConceptFor(species: PetRecognitionEngine.PetSpecies): PetConcept = when (species) {
         PetRecognitionEngine.PetSpecies.DOG -> PetConcept.DOG
         PetRecognitionEngine.PetSpecies.CAT -> PetConcept.CAT
-        PetRecognitionEngine.PetSpecies.RABBIT,
-        PetRecognitionEngine.PetSpecies.SMALL_PET -> PetConcept.RABBIT_SMALL_PET
+        PetRecognitionEngine.PetSpecies.RABBIT -> PetConcept.RABBIT
+        PetRecognitionEngine.PetSpecies.GUINEA_PIG -> PetConcept.GUINEA_PIG
+        PetRecognitionEngine.PetSpecies.SMALL_PET -> PetConcept.SMALL_PET
         PetRecognitionEngine.PetSpecies.BIRD -> PetConcept.PET_BIRD
     }
 
@@ -581,6 +679,7 @@ internal object SubjectVerificationJury {
     const val PET_MIN_DOMESTIC_PROB_WILD_SCENE = 0.55f
     const val PET_MIN_SIGLIP_DOMESTIC_COSINE = 0.045f
     const val FACE_MIN_SIGLIP_REAL_COSINE = 0.042f
+    const val FACE_AGE_MAX_TEMPERATURE = 95f
     const val SIGLIP2_OPENSET_OOD_COSINE = 0.042f
     const val SAME_FACE_MIN_EMBEDDING_SIM = 0.45f
 }

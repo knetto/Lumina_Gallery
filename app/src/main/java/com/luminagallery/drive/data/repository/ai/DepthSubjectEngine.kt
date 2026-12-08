@@ -121,7 +121,8 @@ internal object DepthSubjectScorer {
         val planeR2: Float = 0f,
         val centerConvexity: Float = 1f,
         val protrusionAboveWallPlane: Float = depthJump,
-        val minBoxDimPx: Int = 24
+        val minBoxDimPx: Int = 24,
+        val minRelDim: Float = 0.25f
     ) {
         val isLikelyFlatPrintedPlane: Boolean
             get() = innerMedian >= 0.20f && (
@@ -129,8 +130,10 @@ internal object DepthSubjectScorer {
                     // Slanted flat poster/billboard/TV screen: linear depth ramp absorbed by OLS plane!
                     (planeResidualRms <= 0.0085f && planeR2 >= 0.84f && protrusionAboveWallPlane <= 0.010f) ||
                     // Handheld phone/tablet/printed photo held forward of a wall: flat interior + zero nose-dome!
-                    // Gated on minBoxDimPx >= 18 (~1.3+ ViT patches) so tiny distant 6–15px real heads aren't misflagged!
-                    (minBoxDimPx >= 18 && planeResidualRms <= 0.0065f && centerConvexity <= 0.0030f && innerStdDev <= 0.024f)
+                    // Gated on minBoxDimPx >= 36 (~2.5+ ViT patches) for mid-distance faces so real 3D heads
+                    // aren't misflagged, while large foreground flat screens (>= 25% of frame) trigger at >= 18px!
+                    ((minBoxDimPx >= 36 || (minBoxDimPx >= 18 && minRelDim >= 0.25f)) &&
+                        planeResidualRms <= 0.0065f && centerConvexity <= 0.0030f && innerStdDev <= 0.024f)
                 )
 
         /**
@@ -335,7 +338,8 @@ internal object DepthSubjectScorer {
             planeR2 = planeR2,
             centerConvexity = centerConvexity,
             protrusionAboveWallPlane = wallProtrusion,
-            minBoxDimPx = minOf(bw, bh)
+            minBoxDimPx = minOf(bw, bh),
+            minRelDim = minOf(box.width, box.height)
         )
     }
 

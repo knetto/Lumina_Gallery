@@ -745,6 +745,28 @@ internal object SubjectMaskMath {
         val targetCoverage = inTargetFg.toFloat() / targetAreaPx.toFloat()
         if (targetCoverage < 0.18f) return false
 
+        // Reject hollow / partial-fur-patch pet masks (e.g. dark tabby patches outlined around a
+        // white cat's face & chest in dim light, slicing straight through the eyes) by verifying
+        // the inner center core of the target box isn't completely hollowed out!
+        val coreW = (tx1 - tx0)
+        val coreH = (ty1 - ty0)
+        if (coreW >= 8 && coreH >= 8) {
+            val cx0 = tx0 + (coreW * 0.25f).toInt()
+            val cx1 = (tx1 - (coreW * 0.25f).toInt()).coerceAtLeast(cx0 + 1)
+            val cy0 = ty0 + (coreH * 0.25f).toInt()
+            val cy1 = (ty1 - (coreH * 0.25f).toInt()).coerceAtLeast(cy0 + 1)
+            var coreFg = 0
+            val coreArea = ((cx1 - cx0) * (cy1 - cy0)).coerceAtLeast(1)
+            for (y in cy0 until cy1) {
+                val row = y * width
+                for (x in cx0 until cx1) {
+                    if (alpha[row + x] >= 0.45f) coreFg++
+                }
+            }
+            val coreCoverage = coreFg.toFloat() / coreArea.toFloat()
+            if (coreCoverage < 0.30f && targetCoverage < 0.58f) return false
+        }
+
         val invW = 1f / width.toFloat()
         val invH = 1f / height.toFloat()
         val maskBox = PersonMemoryEngine.FaceBox(

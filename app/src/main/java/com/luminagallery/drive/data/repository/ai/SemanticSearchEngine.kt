@@ -1187,7 +1187,7 @@ data class SmartStorySceneAnalysis(
  */
 internal object ConceptBankCacheCodec {
     private val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
-    private const val FORMAT_VERSION = 3
+    private const val FORMAT_VERSION = 4
 
     data class Snapshot(
         val fingerprint: String,
@@ -1205,7 +1205,9 @@ internal object ConceptBankCacheCodec {
         val smartScenes: List<Pair<String, FloatArray>>,
         val petBreeds: List<Triple<String, String, FloatArray>> = emptyList(),
         val faceJurySubVecs: List<Array<FloatArray>> = emptyList(),
-        val petJurySubVecs: List<Array<FloatArray>> = emptyList()
+        val petJurySubVecs: List<Array<FloatArray>> = emptyList(),
+        val faceAgeJury: Array<FloatArray> = emptyArray(),
+        val faceAgeJurySubVecs: List<Array<FloatArray>> = emptyList()
     )
 
     fun computeFingerprint(
@@ -1295,6 +1297,15 @@ internal object ConceptBankCacheCodec {
 
             dos.writeInt(snapshot.petJurySubVecs.size)
             for (group in snapshot.petJurySubVecs) {
+                dos.writeInt(group.size)
+                for (v in group) writeVec(v)
+            }
+
+            dos.writeInt(snapshot.faceAgeJury.size)
+            for (v in snapshot.faceAgeJury) writeVec(v)
+
+            dos.writeInt(snapshot.faceAgeJurySubVecs.size)
+            for (group in snapshot.faceAgeJurySubVecs) {
                 dos.writeInt(group.size)
                 for (v in group) writeVec(v)
             }
@@ -1416,6 +1427,19 @@ internal object ConceptBankCacheCodec {
                     petJurySubVecs.add(Array(k) { readVec() ?: return null })
                 }
 
+                val faceAgeCount = dis.readInt()
+                if (faceAgeCount < 0 || faceAgeCount > 32) return null
+                val faceAgeJury = Array(faceAgeCount) { readVec() ?: return null }
+
+                val faceAgeSubCount = dis.readInt()
+                if (faceAgeSubCount < 0 || faceAgeSubCount > 32) return null
+                val faceAgeJurySubVecs = ArrayList<Array<FloatArray>>(faceAgeSubCount)
+                repeat(faceAgeSubCount) {
+                    val k = dis.readInt()
+                    if (k <= 0 || k > 16) return null
+                    faceAgeJurySubVecs.add(Array(k) { readVec() ?: return null })
+                }
+
                 Snapshot(
                     fingerprint = fp,
                     embeddingDim = dim,
@@ -1432,7 +1456,9 @@ internal object ConceptBankCacheCodec {
                     smartScenes = smartScenes,
                     petBreeds = petBreeds,
                     faceJurySubVecs = faceJurySubVecs,
-                    petJurySubVecs = petJurySubVecs
+                    petJurySubVecs = petJurySubVecs,
+                    faceAgeJury = faceAgeJury,
+                    faceAgeJurySubVecs = faceAgeJurySubVecs
                 )
             }
         }.getOrNull()
@@ -1474,6 +1500,8 @@ internal class SemanticSearchEngine(private val context: Context) {
     @Volatile private var cachedPetJuryVecs: Array<FloatArray>? = null
     @Volatile private var cachedFaceJurySubVecs: List<Array<FloatArray>>? = null
     @Volatile private var cachedPetJurySubVecs: List<Array<FloatArray>>? = null
+    @Volatile private var cachedFaceAgeVecs: Array<FloatArray>? = null
+    @Volatile private var cachedFaceAgeSubVecs: List<Array<FloatArray>>? = null
     @Volatile private var cachedPetConceptVecs: Map<PetRecognitionEngine.PetSpecies, FloatArray>? = null
     @Volatile private var cachedNonPetConceptVecs: List<Pair<Boolean, FloatArray>>? = null // Pair(isWildOrFarm, vec)
     @Volatile private var cachedSmartSceneVecs: List<SmartSceneSpecVec>? = null
@@ -1586,6 +1614,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedPetJuryVecs = null
             cachedFaceJurySubVecs = null
             cachedPetJurySubVecs = null
+            cachedFaceAgeVecs = null
+            cachedFaceAgeSubVecs = null
             cachedPetConceptVecs = null
             cachedNonPetConceptVecs = null
             cachedSmartSceneVecs = null
@@ -1938,7 +1968,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         val verdict: SubjectVerificationJury.FaceVerdict,
         val tightScores: FloatArray?,
         val wideScores: FloatArray?,
-        val temperature: Float
+        val temperature: Float,
+        val ageAssessment: SubjectVerificationJury.FaceAgeAssessment? = null
     ) {
         fun reevaluateWithDepth(
             isDepthFlatPlane: Boolean,
@@ -2009,6 +2040,13 @@ internal class SemanticSearchEngine(private val context: Context) {
         val temp = juryTemperature
         val tightVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.15f)
         val tightScores = tightVec?.let { scoreConceptBank(it, bank, subBanks) }
+        val ageBank = cachedFaceAgeVecs
+        val ageAssessment = if (tightVec != null && ageBank != null) {
+            val ageScores = scoreConceptBank(tightVec, ageBank, cachedFaceAgeSubVecs)
+            SubjectVerificationJury.judgeFaceAge(ageScores, temp)
+        } else {
+            null
+        }
         val skipWideCrop = allowTightFastPath &&
             !isDepthFlatPlane &&
             hasStrongLivingCorroboration &&
@@ -2027,7 +2065,36 @@ internal class SemanticSearchEngine(private val context: Context) {
             hasStrongLivingCorroboration = hasStrongLivingCorroboration,
             temperature = temp
         )
-        return FaceJuryEvaluation(verdict, tightScores, wideScores, temp)
+        return FaceJuryEvaluation(verdict, tightScores, wideScores, temp, ageAssessment)
+    }
+
+    /**
+     * Zero-shot SigLIP 2 developmental age classifier on a single face box (used by interactive
+     * tap-to-scan when [evaluateFaceWithJury] was not already invoked).
+     */
+    fun classifyFaceAgeCrop(
+        source: Bitmap,
+        faceBox: PersonMemoryEngine.FaceBox
+    ): SubjectVerificationJury.FaceAgeAssessment? {
+        if (!isAvailable || !faceBox.isValidBox) return null
+        ensureAllStaticPromptVectors()
+        val ageBank = cachedFaceAgeVecs ?: return null
+        val tightVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.15f) ?: return null
+        val ageScores = scoreConceptBank(tightVec, ageBank, cachedFaceAgeSubVecs)
+        return SubjectVerificationJury.judgeFaceAge(ageScores, juryTemperature)
+    }
+
+    /**
+     * Zero-shot SigLIP 2 developmental age classifier on a saved avatar crop (used by the one-time
+     * background upgrade pass to restore true youth age bands on already-scanned kid clusters).
+     */
+    fun classifyFaceAgeFromAvatarCrop(avatarCrop: Bitmap): SubjectVerificationJury.FaceAgeAssessment? {
+        if (!isAvailable || avatarCrop.width < 32 || avatarCrop.height < 32) return null
+        ensureAllStaticPromptVectors()
+        val ageBank = cachedFaceAgeVecs ?: return null
+        val cropVec = encodeRectCropFloat(avatarCrop, Rect(0, 0, avatarCrop.width, avatarCrop.height)) ?: return null
+        val ageScores = scoreConceptBank(cropVec, ageBank, cachedFaceAgeSubVecs)
+        return SubjectVerificationJury.judgeFaceAge(ageScores, juryTemperature)
     }
 
     /**
@@ -2202,7 +2269,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             val s = FaceClusteringEngine.cosineSimilarity(cropVec, vec)
             if (s > bestPetScore) bestPetScore = s
             val matchesClaimed = sp == claimedSpecies ||
-                (claimedSpecies == PetRecognitionEngine.PetSpecies.SMALL_PET && sp == PetRecognitionEngine.PetSpecies.RABBIT)
+                (claimedSpecies == PetRecognitionEngine.PetSpecies.SMALL_PET &&
+                    (sp == PetRecognitionEngine.PetSpecies.GUINEA_PIG || sp == PetRecognitionEngine.PetSpecies.RABBIT))
             if (matchesClaimed && s > claimedSpeciesScore) claimedSpeciesScore = s
         }
         if (claimedSpeciesScore < 0f) claimedSpeciesScore = bestPetScore
@@ -2366,6 +2434,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedPetJuryVecs != null &&
             cachedFaceJurySubVecs != null &&
             cachedPetJurySubVecs != null &&
+            cachedFaceAgeVecs != null &&
+            cachedFaceAgeSubVecs != null &&
             cachedPetConceptVecs != null &&
             cachedNonPetConceptVecs != null &&
             cachedSmartSceneVecs != null &&
@@ -2398,6 +2468,7 @@ internal class SemanticSearchEngine(private val context: Context) {
 
         if (snap.faceJury.size != SubjectVerificationJury.FaceConcept.entries.size) return false
         if (snap.petJury.size != SubjectVerificationJury.PetConcept.entries.size) return false
+        if (snap.faceAgeJury.size != SubjectVerificationJury.FaceAgeConcept.entries.size) return false
         if (snap.nonPetConcepts.size != NON_PET_CONCEPT_PROMPT_SPECS.size) return false
 
         val petMap = HashMap<PetRecognitionEngine.PetSpecies, FloatArray>(snap.petConcepts.size)
@@ -2433,6 +2504,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         cachedPetJuryVecs = snap.petJury
         cachedFaceJurySubVecs = snap.faceJurySubVecs.takeIf { it.size == snap.faceJury.size }
         cachedPetJurySubVecs = snap.petJurySubVecs.takeIf { it.size == snap.petJury.size }
+        cachedFaceAgeVecs = snap.faceAgeJury
+        cachedFaceAgeSubVecs = snap.faceAgeJurySubVecs.takeIf { it.size == snap.faceAgeJury.size }
         cachedPetConceptVecs = petMap
         cachedNonPetConceptVecs = snap.nonPetConcepts
         cachedSmartSceneVecs = hydratedScenes
@@ -2453,6 +2526,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         val monkeyFace = cachedMonkeyFacePromptVec ?: return
         val faceJury = cachedFaceJuryVecs ?: return
         val petJury = cachedPetJuryVecs ?: return
+        val faceAgeJury = cachedFaceAgeVecs ?: return
         val petConcepts = cachedPetConceptVecs ?: return
         val nonPetConcepts = cachedNonPetConceptVecs ?: return
         val smartScenes = cachedSmartSceneVecs ?: return
@@ -2481,7 +2555,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                 smartScenes = smartScenes.map { it.spec.id to it.vec },
                 petBreeds = petBreedsFlat,
                 faceJurySubVecs = cachedFaceJurySubVecs.orEmpty(),
-                petJurySubVecs = cachedPetJurySubVecs.orEmpty()
+                petJurySubVecs = cachedPetJurySubVecs.orEmpty(),
+                faceAgeJury = faceAgeJury,
+                faceAgeJurySubVecs = cachedFaceAgeSubVecs.orEmpty()
             )
             val encoded = ConceptBankCacheCodec.encode(snapshot)
             val target = conceptBankCacheFile
@@ -2543,6 +2619,21 @@ internal class SemanticSearchEngine(private val context: Context) {
                     if (built.size == SubjectVerificationJury.FaceConcept.entries.size) {
                         cachedFaceJuryVecs = built.toTypedArray()
                         cachedFaceJurySubVecs = builtSubs
+                    }
+                }
+                if (cachedFaceAgeVecs == null) {
+                    val built = ArrayList<FloatArray>(SubjectVerificationJury.FaceAgeConcept.entries.size)
+                    val builtSubs = ArrayList<Array<FloatArray>>(SubjectVerificationJury.FaceAgeConcept.entries.size)
+                    for (concept in SubjectVerificationJury.FaceAgeConcept.entries) {
+                        val subVecs = encodePromptGroupVectors(FACE_AGE_PROMPT_SPECS.getValue(concept)) ?: break
+                        val avg = FaceClusteringEngine.averageNormalizedEmbeddings(subVecs)
+                            .takeIf { it.size == embeddingDim } ?: break
+                        built.add(avg)
+                        builtSubs.add(subVecs.toTypedArray())
+                    }
+                    if (built.size == SubjectVerificationJury.FaceAgeConcept.entries.size) {
+                        cachedFaceAgeVecs = built.toTypedArray()
+                        cachedFaceAgeSubVecs = builtSubs
                     }
                 }
                 if (cachedPetJuryVecs == null) {
@@ -3013,6 +3104,32 @@ internal class SemanticSearchEngine(private val context: Context) {
             )
         )
 
+        // Strictly parallel developmental age prompts ("this is a photo of ...") scored on the
+        // already-encoded 1.15x tight face crop so babies, toddlers (peuters), preschoolers
+        // (kleuters), and young children are never misclassified as adults by ML Kit's 440-class gap!
+        private val FACE_AGE_PROMPT_SPECS: Map<SubjectVerificationJury.FaceAgeConcept, List<String>> = mapOf(
+            SubjectVerificationJury.FaceAgeConcept.INFANT_BABY to listOf(
+                "this is a photo of a baby or newborn infant face",
+                "this is a photo of a close-up portrait of a baby under two years old",
+                "this is a photo of a chubby-cheeked infant or young toddler face"
+            ),
+            SubjectVerificationJury.FaceAgeConcept.TODDLER_PRESCHOOL to listOf(
+                "this is a photo of a toddler or preschooler child face",
+                "this is a photo of a close-up portrait of a three or four year old young child",
+                "this is a photo of a preschool boy or girl face"
+            ),
+            SubjectVerificationJury.FaceAgeConcept.YOUNG_CHILD to listOf(
+                "this is a photo of a young elementary school child face",
+                "this is a photo of a close-up portrait of a six to nine year old kid",
+                "this is a photo of a young child boy or girl portrait"
+            ),
+            SubjectVerificationJury.FaceAgeConcept.TEEN_OR_ADULT to listOf(
+                "this is a photo of a teenager or young adult face",
+                "this is a photo of a close-up portrait of an adult man or woman",
+                "this is a photo of a middle-aged or older adult person face"
+            )
+        )
+
         private val PET_JURY_PROMPT_SPECS: Map<SubjectVerificationJury.PetConcept, List<String>> = mapOf(
             SubjectVerificationJury.PetConcept.DOG to listOf(
                 "this is a photo of a domestic pet dog or puppy",
@@ -3022,9 +3139,17 @@ internal class SemanticSearchEngine(private val context: Context) {
                 "this is a photo of a domestic house cat or kitten",
                 "this is a photo of a pet cat"
             ),
-            SubjectVerificationJury.PetConcept.RABBIT_SMALL_PET to listOf(
-                "this is a photo of a pet rabbit, bunny, hamster, or guinea pig",
-                "this is a photo of a domestic small furry bunny"
+            SubjectVerificationJury.PetConcept.RABBIT to listOf(
+                "this is a photo of a domestic pet rabbit or bunny with long upright or floppy ears",
+                "this is a photo of a cute pet bunny rabbit"
+            ),
+            SubjectVerificationJury.PetConcept.GUINEA_PIG to listOf(
+                "this is a photo of a domestic pet guinea pig cavy with small rounded ears and plump body",
+                "this is a photo of a furry pet guinea pig"
+            ),
+            SubjectVerificationJury.PetConcept.SMALL_PET to listOf(
+                "this is a photo of a tiny pet hamster, gerbil, or domestic mouse",
+                "this is a photo of a domestic pet hamster"
             ),
             SubjectVerificationJury.PetConcept.PET_BIRD to listOf(
                 "this is a photo of a colorful pet parrot, parakeet, cockatiel, or lorikeet",
@@ -3060,7 +3185,9 @@ internal class SemanticSearchEngine(private val context: Context) {
             PetRecognitionEngine.PetSpecies.DOG to listOf("this is a photo of a real living pet dog or puppy", "this is a photo of a domestic dog"),
             PetRecognitionEngine.PetSpecies.CAT to listOf("this is a photo of a real living pet cat or kitten", "this is a photo of a domestic house cat"),
             PetRecognitionEngine.PetSpecies.BIRD to listOf("this is a photo of a real living bird, parrot, parakeet, cockatiel, or lorikeet", "this is a photo of a colorful bird perched on a branch or hand"),
-            PetRecognitionEngine.PetSpecies.RABBIT to listOf("this is a photo of a real living pet rabbit, bunny, hamster, or guinea pig", "this is a photo of a domestic rabbit or small furry pet")
+            PetRecognitionEngine.PetSpecies.RABBIT to listOf("this is a photo of a real living pet rabbit or bunny with long ears", "this is a photo of a domestic bunny rabbit"),
+            PetRecognitionEngine.PetSpecies.GUINEA_PIG to listOf("this is a photo of a real living pet guinea pig cavy", "this is a photo of a domestic furry guinea pig"),
+            PetRecognitionEngine.PetSpecies.SMALL_PET to listOf("this is a photo of a real living pet hamster or small furry rodent", "this is a photo of a domestic pet hamster")
         )
 
         private val NON_PET_CONCEPT_PROMPT_SPECS: List<Pair<Boolean, List<String>>> = listOf(
@@ -3116,6 +3243,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                 add("monkey:" + MONKEY_FACE_PROMPTS.joinToString("|"))
                 for (c in SubjectVerificationJury.FaceConcept.entries) {
                     add("fj:${c.name}:" + FACE_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
+                }
+                for (c in SubjectVerificationJury.FaceAgeConcept.entries) {
+                    add("fa:${c.name}:" + FACE_AGE_PROMPT_SPECS.getValue(c).joinToString("|"))
                 }
                 for (c in SubjectVerificationJury.PetConcept.entries) {
                     add("pj:${c.name}:" + PET_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
@@ -3174,6 +3304,12 @@ internal class SemanticSearchEngine(private val context: Context) {
                 "White Rabbit" to "this is a photo of a white pet rabbit bunny",
                 "Dutch Rabbit" to "this is a photo of a black and white bicolor dutch rabbit",
                 "Brown Rabbit" to "this is a photo of a brown or grey pet rabbit bunny"
+            ),
+            PetRecognitionEngine.PetSpecies.GUINEA_PIG to listOf(
+                "Tricolor Guinea Pig" to "this is a photo of a tricolor white brown and black guinea pig",
+                "Bicolor Guinea Pig" to "this is a photo of a black and white or brown and white guinea pig",
+                "Fluffy Guinea Pig" to "this is a photo of a fluffy long-haired rosette abyssinian guinea pig",
+                "Smooth Guinea Pig" to "this is a photo of a smooth short-haired domestic guinea pig"
             )
         )
     }
