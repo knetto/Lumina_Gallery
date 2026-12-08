@@ -576,7 +576,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         private const val IMAGENET_ZERO_G = 116
         private const val IMAGENET_ZERO_B = 104
         internal const val HEAD_CROP_FUSION_WEIGHT = 0.38f
-        internal const val MASKED_PATCH_POOL_WEIGHT = 0.45f
+        internal const val MASKED_PATCH_POOL_WEIGHT = 0.08f
         private const val MEAN_R = 0.485f
         private const val MEAN_G = 0.456f
         private const val MEAN_B = 0.406f
@@ -754,8 +754,9 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             }
             if (cleanFg.isEmpty()) return clsNorm
 
-            // 3. Per-patch L2 normalization + fast Signed-GeM pooling (p = 2.5 via x^2 * sqrt(x), ~15x faster than pow!)
-            val invGemP = 1.0 / 2.5
+            // 3. Per-patch L2 normalization + linear weighted foreground patch pooling (removing
+            //    Signed-GeM + SSR alpha=0.72 power compression which shifted unrelated inter-pet
+            //    cosines upward by +0.052 and caused multi-dog cluster collapse on DINOv2-Base!)
             val acc = DoubleArray(dim)
             var weightSum = 0.0
             for (p in cleanFg) {
@@ -763,41 +764,18 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 val invNorm = 1.0 / allNorms[p].toDouble()
                 val off = (patchStartToken + p) * dim
                 for (d in 0 until dim) {
-                    val u = allTokens[off + d].toDouble() * invNorm
-                    val absU = kotlin.math.abs(u)
-                    if (absU > 1e-9) {
-                        val mag = absU * absU * kotlin.math.sqrt(absU)
-                        acc[d] += if (u >= 0.0) w * mag else -w * mag
-                    }
+                    acc[d] += w * (allTokens[off + d].toDouble() * invNorm)
                 }
                 weightSum += w
             }
             if (weightSum <= 1e-5) return clsNorm
 
             val invW = 1.0 / weightSum
-            val pooled = FloatArray(dim) { d ->
-                val s = acc[d] * invW
-                val absS = kotlin.math.abs(s)
-                if (absS <= 1e-12) 0f
-                else {
-                    val g = Math.pow(absS, invGemP).toFloat()
-                    if (s >= 0.0) g else -g
-                }
-            }
+            val pooled = FloatArray(dim) { d -> (acc[d] * invW).toFloat() }
             val patchNorm = zeroCenterAndNormalizeStatic(pooled)
             val pw = patchBlendWeight.coerceIn(0f, 0.7f)
             val cw = 1f - pw
-            // 4. Mild Signed Square Root (SSR, alpha = 0.72) burstiness suppression before final L2-norm
-            val ssrAlpha = 0.72
-            val fused = FloatArray(dim) { d ->
-                val raw = (clsNorm[d] * cw + patchNorm[d] * pw).toDouble()
-                val absR = kotlin.math.abs(raw)
-                if (absR <= 1e-12) 0f
-                else {
-                    val v = Math.pow(absR, ssrAlpha).toFloat()
-                    if (raw >= 0.0) v else -v
-                }
-            }
+            val fused = FloatArray(dim) { d -> clsNorm[d] * cw + patchNorm[d] * pw }
             return FaceClusteringEngine.l2Normalize(fused)
         }
 

@@ -98,11 +98,7 @@ internal object ScrfdFaceDecoder {
                 val roll = FaceClusteringEngine.computeUprightEyeRollDegrees(
                     rightEye, leftEye, nose, mouth, maxAbsDegrees = 180f
                 )
-                val dx = leftEye.x - rightEye.x
-                val dy = leftEye.y - rightEye.y
-                val span = hypot(dx, dy).coerceAtLeast(1f)
-                val yaw = ((nose.x - (leftEye.x + rightEye.x) * 0.5f) * dx +
-                    (nose.y - (leftEye.y + rightEye.y) * 0.5f) * dy) / (span * span)
+                val estYaw = estimateYawFromFivePoints(rightEye, leftEye, nose, mouth)
                 val estPitch = estimatePitchFromFivePoints(rightEye, leftEye, nose, mouth)
 
                 raw.add(
@@ -112,7 +108,7 @@ internal object ScrfdFaceDecoder {
                         right = r,
                         bottom = b,
                         eulerX = estPitch,
-                        eulerY = (yaw * 96f).coerceIn(-65f, 65f),
+                        eulerY = estYaw,
                         eulerZ = -roll,
                         leftEye = leftEye,
                         rightEye = rightEye,
@@ -178,7 +174,36 @@ internal object ScrfdFaceDecoder {
         if (dEn <= 0.5f) return 45f
         if (dNm <= 0.5f) return -45f
         val ratio = dEn / total
-        return (-140f * (ratio - 0.495f)).coerceIn(-45f, 45f)
+        val excess = ratio - 0.495f
+        // Damp upper-ratio negative pitch above +0.065 (where wide smiles lift mouth corners
+        // toward the nose tip) so frontal smiling selfies don't falsely saturate past -42 deg!
+        val scaled = if (excess > 0.065f) 0.065f + (excess - 0.065f) * 0.55f else excess
+        return (-140f * scaled).coerceIn(-45f, 45f)
+    }
+
+    /**
+     * Bounded projective `atan` yaw estimator anchored by BOTH inter-ocular span and yaw-invariant
+     * eye-to-mouth vertical span. Prevents normal 35–48 deg 3/4 turns (whose horizontal eye span
+     * foreshortens by `cos(theta)`) from blowing up linearly and saturating at `±65 deg`, while
+     * still mapping genuine ear-only steep profiles cleanly into `60..68 deg`!
+     */
+    internal fun estimateYawFromFivePoints(
+        eyeA: FaceClusteringEngine.Point2D,
+        eyeB: FaceClusteringEngine.Point2D,
+        nose: FaceClusteringEngine.Point2D,
+        mouthMid: FaceClusteringEngine.Point2D
+    ): Float {
+        val midEyeX = (eyeA.x + eyeB.x) * 0.5f
+        val midEyeY = (eyeA.y + eyeB.y) * 0.5f
+        val ex = eyeB.x - eyeA.x
+        val ey = eyeB.y - eyeA.y
+        val eyeSpan = hypot(ex, ey).coerceAtLeast(1f)
+        val ux = ex / eyeSpan
+        val uy = ey / eyeSpan
+        val vSpan = hypot(mouthMid.x - midEyeX, mouthMid.y - midEyeY).coerceAtLeast(1f)
+        val noseProj = (nose.x - midEyeX) * ux + (nose.y - midEyeY) * uy
+        val denom = maxOf(eyeSpan * 0.55f, vSpan * 0.24f).coerceAtLeast(1f)
+        return Math.toDegrees(kotlin.math.atan((noseProj / denom).toDouble())).toFloat().coerceIn(-68f, 68f)
     }
 
     /**
@@ -235,10 +260,7 @@ internal object ScrfdFaceDecoder {
         val fMr = blend(mrA, mrB)
         val fMouth = FaceClusteringEngine.Point2D((fMl.x + fMr.x) * 0.5f, (fMl.y + fMr.y) * 0.5f)
         val roll = FaceClusteringEngine.computeUprightEyeRollDegrees(fRe, fLe, fNose, fMouth, maxAbsDegrees = 180f)
-        val dx = fLe.x - fRe.x
-        val dy = fLe.y - fRe.y
-        val span = hypot(dx, dy).coerceAtLeast(1f)
-        val yaw = ((fNose.x - (fLe.x + fRe.x) * 0.5f) * dx + (fNose.y - (fLe.y + fRe.y) * 0.5f) * dy) / (span * span)
+        val estYaw = estimateYawFromFivePoints(fRe, fLe, fNose, fMouth)
         val pitch = estimatePitchFromFivePoints(fRe, fLe, fNose, fMouth)
         val base = if (wB > wA) b else a
         return base.copy(
@@ -247,7 +269,7 @@ internal object ScrfdFaceDecoder {
             right = (a.right * wA + b.right * wB) * invW,
             bottom = (a.bottom * wA + b.bottom * wB) * invW,
             eulerX = pitch,
-            eulerY = (yaw * 96f).coerceIn(-65f, 65f),
+            eulerY = estYaw,
             eulerZ = -roll,
             leftEye = fLe,
             rightEye = fRe,

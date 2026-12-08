@@ -1187,7 +1187,7 @@ data class SmartStorySceneAnalysis(
  */
 internal object ConceptBankCacheCodec {
     private val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
-    private const val FORMAT_VERSION = 5
+    private const val FORMAT_VERSION = 6
 
     data class Snapshot(
         val fingerprint: String,
@@ -2043,14 +2043,16 @@ internal class SemanticSearchEngine(private val context: Context) {
         faceBox: PersonMemoryEngine.FaceBox,
         isDepthFlatPlane: Boolean = false,
         hasStrongLivingCorroboration: Boolean = false,
-        allowTightFastPath: Boolean = false
+        allowTightFastPath: Boolean = false,
+        rollDegrees: Float = 0f
     ): FaceJuryEvaluation? {
         if (!isAvailable || !faceBox.isValidBox) return null
         ensureAllStaticPromptVectors()
         val bank = cachedFaceJuryVecs ?: return null
         val subBanks = cachedFaceJurySubVecs
         val temp = juryTemperature
-        val tightVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.15f)
+        val uprightRoll = if (kotlin.math.abs(rollDegrees) >= 25f) rollDegrees else 0f
+        val tightVec = encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.15f, rollDegrees = uprightRoll)
         val tightScores = tightVec?.let { scoreConceptBank(it, bank, subBanks) }
         val ageBank = cachedFaceAgeVecs
         val ageAssessment = if (tightVec != null && ageBank != null) {
@@ -2066,7 +2068,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         val wideVec = if (skipWideCrop) {
             null
         } else {
-            encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.85f)
+            encodeFaceContextCropFloat(source, faceBox, padHalfMultiplier = 1.85f, rollDegrees = uprightRoll)
         }
         val wideScores = wideVec?.let { scoreConceptBank(it, bank, subBanks) }
         if (tightScores == null && wideScores == null) return null
@@ -2936,7 +2938,8 @@ internal class SemanticSearchEngine(private val context: Context) {
     private fun encodeFaceContextCropFloat(
         source: Bitmap,
         faceBox: PersonMemoryEngine.FaceBox,
-        padHalfMultiplier: Float
+        padHalfMultiplier: Float,
+        rollDegrees: Float = 0f
     ): FloatArray? {
         val imgW = source.width
         val imgH = source.height
@@ -2950,12 +2953,13 @@ internal class SemanticSearchEngine(private val context: Context) {
         val top = (cy - half).toInt().coerceIn(0, imgH - 2)
         val right = (cx + half).toInt().coerceIn(left + 2, imgW)
         val bottom = (cy + half).toInt().coerceIn(top + 2, imgH)
-        return encodeRectCropFloat(source, Rect(left, top, right, bottom))
+        return encodeRectCropFloat(source, Rect(left, top, right, bottom), rollDegrees = rollDegrees)
     }
 
     private fun encodeRectCropFloat(
         source: Bitmap,
-        srcRect: Rect
+        srcRect: Rect,
+        rollDegrees: Float = 0f
     ): FloatArray? = synchronized(visionLock) {
         val sess = ensureVisionSession() ?: return null
         return try {
@@ -2964,10 +2968,17 @@ internal class SemanticSearchEngine(private val context: Context) {
             val cropH = srcRect.height().coerceAtLeast(1).toFloat()
             val aspect = maxOf(cropW / cropH, cropH / cropW)
             val canvas = Canvas(work.bitmap)
+            val applyRotation = kotlin.math.abs(rollDegrees) >= 25f
+            if (aspect > 1.45f || applyRotation) {
+                canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
+            }
+            if (applyRotation) {
+                canvas.save()
+                canvas.rotate(rollDegrees, IMAGE_SIZE * 0.5f, IMAGE_SIZE * 0.5f)
+            }
             if (aspect > 1.45f) {
                 // Aspect-preserving letterbox on extreme rectangular pet/edge crops so SigLIP 2
                 // sees undistorted ears/snouts/faces instead of 2x-squashed geometry!
-                canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
                 val scale = IMAGE_SIZE.toFloat() / maxOf(cropW, cropH)
                 val dw = (cropW * scale).toInt().coerceIn(2, IMAGE_SIZE)
                 val dh = (cropH * scale).toInt().coerceIn(2, IMAGE_SIZE)
@@ -2976,6 +2987,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                 canvas.drawBitmap(source, srcRect, Rect(dx, dy, dx + dw, dy + dh), work.paint)
             } else {
                 canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
+            }
+            if (applyRotation) {
+                canvas.restore()
             }
             work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
             writePixelsToVisionBuffer(work)
@@ -3188,7 +3202,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             ),
             SubjectVerificationJury.PetConcept.PERSON to listOf(
                 "this is a photo of a human person wearing clothes",
-                "this is a photo of a portrait of a human person"
+                "this is a photo of a human man, woman, or child"
             ),
             SubjectVerificationJury.PetConcept.NO_ANIMAL to listOf(
                 "this is a photo of furniture, walls, buildings, or empty room scenery",

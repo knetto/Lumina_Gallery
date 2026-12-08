@@ -280,7 +280,8 @@ object AnimalTaxonomy {
         hasMlKitCropLabels: Boolean = false,
         isConfirmedHumanGroupScene: Boolean = false,
         neuralFaceConfidence: Float = 0f,
-        yoloPersonScore: Float = -1f
+        yoloPersonScore: Float = -1f,
+        deferAmbiguousToJury: Boolean = false
     ): Boolean {
         val mlKitBoost = if (mlKitHumanConfidence >= 0.50f) mlKitHumanConfidence * 0.40f else 0f
         val neuralBoost = if (neuralFaceConfidence >= 0.68f) neuralFaceConfidence * 0.36f else 0f
@@ -289,8 +290,16 @@ object AnimalTaxonomy {
         val yoloSawNoPerson = yoloPersonScore in 0f..0.44f
         val yoloConfirmedPerson = yoloPersonScore >= 0.55f
 
-        // Monkeys / apes are by far the most common false positive for a human face detector.
-        if (crop.primateMass >= 0.10f && crop.primateMass > humanEvidence * 0.8f) return true
+        // Monkeys / apes are by far the most common false positive for a human face detector,
+        // EXCEPT EfficientNet-Lite2 can emit biased 0.15..0.40 primate mass on real darker-skinned
+        // humans! When YOLO + SCRFD strongly confirm a standing human AND SigLIP 2 Jury is active,
+        // defer < 0.65 primate mass to SigLIP 2's dedicated REAL_HUMAN vs MONKEY judge!
+        val minPrimateVeto = if (deferAmbiguousToJury && yoloPersonScore >= 0.65f && neuralFaceConfidence >= 0.72f) {
+            0.65f
+        } else {
+            0.10f
+        }
+        if (crop.primateMass >= minPrimateVeto && crop.primateMass > humanEvidence * 0.8f) return true
         // Any clearly animal crop (dogs, cats, birds ... summed over all breeds / species).
         // When YOLO + SCRFD already confirmed a standing human body & strong human face, curly hair
         // or fur-trimmed coats can leak 0.25..0.38 dog/fur mass — require >= 0.45f before vetoing!
@@ -298,8 +307,16 @@ object AnimalTaxonomy {
         val minAnimalMass = if (confirmedStandingHuman) 0.45f else 0.30f
         if (crop.animalMass >= minAnimalMass && crop.animalMass > humanEvidence * 1.5f) return true
         if (yoloSawNoPerson && crop.animalMass >= 0.22f && crop.animalMass > semanticHumanEvidence * 1.3f) return true
-        // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles
-        if (crop.fakeFaceMass >= 0.22f && crop.fakeFaceMass > humanEvidence) return true
+        // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles:
+        // when YOLO + SCRFD confirm a real living human AND SigLIP 2 Jury is active, defer moderate
+        // fakeFaceMass (0.22..0.62 — e.g. football helmets or overexposed pale selfies triggering
+        // ImageNet "mask") to SigLIP 2 Jury!
+        val minFakeFaceVeto = if (deferAmbiguousToJury && yoloPersonScore >= 0.65f && neuralFaceConfidence >= 0.75f) {
+            0.62f
+        } else {
+            0.22f
+        }
+        if (crop.fakeFaceMass >= minFakeFaceVeto && crop.fakeFaceMass > humanEvidence) return true
         if (yoloSawNoPerson && crop.fakeFaceMass >= 0.18f && crop.fakeFaceMass > semanticHumanEvidence) return true
         // Purely inanimate object crop where ML Kit ran and saw zero strong human portrait cues
         // (or saw zero labels at all on a dim/monochrome object while YOLOv8n-seg confirmed no person!).

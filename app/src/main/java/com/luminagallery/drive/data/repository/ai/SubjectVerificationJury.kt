@@ -618,8 +618,32 @@ internal object SubjectVerificationJury {
                 } else if (claimed == PetRecognitionEngine.PetSpecies.CAT ||
                     claimed == PetRecognitionEngine.PetSpecies.DOG
                 ) {
-                    if (!bothViewsAgreeWithWinner) return claimed
-                    if (detectorCorroboratesClaimed) {
+                    val bothViewsSmallMammal = tightTop == null || wideTop == null ||
+                        ((tightTop == PetConcept.GUINEA_PIG || tightTop == PetConcept.SMALL_PET) &&
+                            (wideTop == PetConcept.GUINEA_PIG || wideTop == PetConcept.SMALL_PET))
+                    // When YOLO/EffNet mislabeled a real guinea pig as DOG (since COCO has no guinea pig
+                    // class), SMALL_PET ("hamster or guinea pig") directly shares prompt wording with
+                    // GUINEA_PIG and splits probability mass 50/40 while DOG sits near 1%. Evaluate
+                    // combined small-mammal share vs DOG instead of requiring GP to beat its own synonym!
+                    val runnerIsSmallPetSibling = verdict.runnerUpDomesticConcept == PetConcept.SMALL_PET ||
+                        verdict.runnerUpDomesticConcept == PetConcept.RABBIT
+                    val gpAndSmallShare = (((verdict.probOf(PetConcept.GUINEA_PIG) ?: 0f) +
+                        (verdict.probOf(PetConcept.SMALL_PET) ?: 0f)) / domesticTotal).coerceIn(0f, 1f)
+                    val pairwiseVsClaimed = winnerP / (winnerP + claimedP).coerceAtLeast(1e-4f)
+                    val clearDogToGuineaPig = claimed == PetRecognitionEngine.PetSpecies.DOG &&
+                        bothViewsSmallMammal &&
+                        winnerP >= 0.35f &&
+                        (winnerShare >= 0.68f || (runnerIsSmallPetSibling && gpAndSmallShare >= 0.72f)) &&
+                        pairwiseVsClaimed >= 0.90f &&
+                        winnerP >= claimedP * 8.0f &&
+                        (runnerIsSmallPetSibling || winnerP >= rivalP * 2.8f) &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= 0.016f) &&
+                        (runnerIsSmallPetSibling || rawRunnerMargin == null || rawRunnerMargin >= 0.010f)
+                    if (clearDogToGuineaPig) {
+                        PetRecognitionEngine.PetSpecies.GUINEA_PIG
+                    } else if (!bothViewsAgreeWithWinner) {
+                        claimed
+                    } else if (detectorCorroboratesClaimed) {
                         if (winnerP >= 0.65f && winnerShare >= 0.86f && effectiveMargin >= 0.60f &&
                             winnerP >= rivalP * 6.0f &&
                             (rawRunnerMargin == null || rawRunnerMargin >= 0.018f) &&
@@ -677,19 +701,36 @@ internal object SubjectVerificationJury {
                 if (claimed == PetRecognitionEngine.PetSpecies.CAT ||
                     claimed == PetRecognitionEngine.PetSpecies.DOG
                 ) {
-                    if (!bothViewsAgreeWithWinner) return claimed
-                    val minP = if (detectorCorroboratesClaimed) 0.65f else 0.54f
-                    val minShare = if (detectorCorroboratesClaimed) 0.86f else 0.80f
-                    val minMargin = if (detectorCorroboratesClaimed) 0.60f else 0.50f
-                    val ratioFloor = if (detectorCorroboratesClaimed) 6.0f else 4.0f
-                    val minRaw = if (detectorCorroboratesClaimed) 0.018f else 0.014f
-                    if (winnerP >= minP && winnerShare >= minShare && effectiveMargin >= minMargin &&
-                        winnerP >= rivalP * ratioFloor &&
-                        (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
-                        (rawClaimedMargin == null || rawClaimedMargin >= minRaw)
+                    val gpProb = verdict.probOf(PetConcept.GUINEA_PIG) ?: 0f
+                    val gpAndSmallProb = gpProb + winnerP
+                    val gpAndSmallShare = (gpAndSmallProb / domesticTotal).coerceIn(0f, 1f)
+                    val bothViewsSmallMammal = tightTop == null || wideTop == null ||
+                        ((tightTop == PetConcept.GUINEA_PIG || tightTop == PetConcept.SMALL_PET) &&
+                            (wideTop == PetConcept.GUINEA_PIG || wideTop == PetConcept.SMALL_PET))
+                    if (claimed == PetRecognitionEngine.PetSpecies.DOG &&
+                        bothViewsSmallMammal &&
+                        gpAndSmallShare >= 0.72f &&
+                        gpAndSmallProb >= claimedP * 10.0f &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= 0.016f)
                     ) {
-                        PetRecognitionEngine.PetSpecies.SMALL_PET
-                    } else claimed
+                        if (gpProb >= winnerP * 0.65f) PetRecognitionEngine.PetSpecies.GUINEA_PIG
+                        else PetRecognitionEngine.PetSpecies.SMALL_PET
+                    } else if (!bothViewsAgreeWithWinner) {
+                        claimed
+                    } else {
+                        val minP = if (detectorCorroboratesClaimed) 0.65f else 0.54f
+                        val minShare = if (detectorCorroboratesClaimed) 0.86f else 0.80f
+                        val minMargin = if (detectorCorroboratesClaimed) 0.60f else 0.50f
+                        val ratioFloor = if (detectorCorroboratesClaimed) 6.0f else 4.0f
+                        val minRaw = if (detectorCorroboratesClaimed) 0.018f else 0.014f
+                        if (winnerP >= minP && winnerShare >= minShare && effectiveMargin >= minMargin &&
+                            winnerP >= rivalP * ratioFloor &&
+                            (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
+                            (rawClaimedMargin == null || rawClaimedMargin >= minRaw)
+                        ) {
+                            PetRecognitionEngine.PetSpecies.SMALL_PET
+                        } else claimed
+                    }
                 } else if (winnerP >= 0.34f && winnerShare >= 0.68f && effectiveMargin >= 0.32f &&
                     winnerP >= rivalP * 2.1f &&
                     (rawRunnerMargin == null || rawRunnerMargin >= 0.009f)

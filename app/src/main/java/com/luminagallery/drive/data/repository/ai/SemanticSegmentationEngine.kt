@@ -483,7 +483,7 @@ class SemanticSegmentationEngine(private val context: Context) {
             inSize = inW,
             maxKeep = 8
         )
-        val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 14)
+        val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 24)
         val keptTeddys = nmsInstances(rawTeddys, iouThreshold = 0.48f, maxKeep = 4)
 
         val snap = InferenceSnapshot(
@@ -1901,7 +1901,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     val isDisembodiedSmallFragment = p.box.height < 0.14f && p.score < 0.60f
                     !isDisembodiedSmallFragment &&
                         p.score >= 0.40f &&
-                        minorDim >= 0.055f &&
+                        (minorDim >= 0.055f || (p.box.height >= 0.22f && p.score >= 0.50f && minorDim >= 0.038f)) &&
                         majorDim >= 0.09f &&
                         (majorDim >= maxPersonDim * 0.32f || p.box.width >= 0.09f)
                 }

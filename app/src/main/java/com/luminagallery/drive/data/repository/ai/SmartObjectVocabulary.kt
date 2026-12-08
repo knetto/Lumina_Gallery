@@ -306,6 +306,8 @@ object SmartObjectVocabulary {
             lower.contains("bow tie") ||
             lower.contains("windsor tie") ||
             lower.contains("neck brace") ||
+            lower.contains("abaya") ||
+            lower.contains("cloak") ||
             lower.contains("jersey") ||
             lower.contains("sweatshirt") ||
             lower.contains("cardigan")
@@ -532,7 +534,8 @@ object SmartObjectVocabulary {
     private val MLKIT_NOISY_ON_HUMAN_FACE_LIST: List<String> =
         MLKIT_NOISY_ON_HUMAN_FACE_LABELS.toList()
     private val COSPLAY_DOLL_OR_TOY_SOFT_LIST: List<String> =
-        listOf("doll", "toy", "mask", "plush", "puppet", "statue", "sculpture")
+        listOf("doll", "toy", "mask", "plush", "puppet", "statue", "sculpture", "monument", "bust")
+    private val SPORTS_HELMET_SOFT_FOR_LIVING: Set<String> = setOf("football helmet", "crash helmet")
     private val HARD_FACE_COVERING_MASKS: Set<String> = setOf("gasmask", "ski mask", "oxygen mask")
 
     /**
@@ -575,15 +578,19 @@ object SmartObjectVocabulary {
         val yoloConfirmedPerson = yoloPersonScore >= 0.58f
         val tripleConfirmedForegroundHuman = yoloPersonScore >= 0.65f &&
             neuralFaceConfidence >= 0.78f &&
-            aiSubjectSaliency >= 0.65f &&
+            (aiSubjectSaliency < 0f || aiSubjectSaliency >= 0.65f) &&
             cropAnimalMass < 0.45f
 
         for ((raw, conf) in cropImageNetLabels) {
             val lower = raw.trim().lowercase(Locale.US)
             // Exempt human winter outerwear ("bearskin", "fur coat") so fur-trimmed coats/hoods never veto real people
             if (lower !in HUMAN_FUR_CLOTHING_EXEMPTIONS && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
+                val sportsHelmetOnLivingHuman = yoloConfirmedPerson &&
+                    neuralFaceConfidence >= 0.75f &&
+                    lower in SPORTS_HELMET_SOFT_FOR_LIVING
                 if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS ||
-                    matchesAnyKeyword(lower, SOFT_BACKGROUND_OR_COSPLAY_VETO_LIST)
+                    matchesAnyKeyword(lower, SOFT_BACKGROUND_OR_COSPLAY_VETO_LIST) ||
+                    sportsHelmetOnLivingHuman
                 ) {
                     if (conf > maxSoftVeto) maxSoftVeto = conf
                 } else {

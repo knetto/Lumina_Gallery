@@ -124,15 +124,20 @@ internal object DepthSubjectScorer {
         val minBoxDimPx: Int = 24,
         val minRelDim: Float = 0.25f
     ) {
+        // Depth Anything V2 ViT-S/14 runs on a 518×518 grid (14px patches): faces smaller than ~3.6%
+        // of the frame span < 1.3 patches where bilinear upsampling washes out genuine 3D nose relief!
+        private val hasEnoughDepthResolution: Boolean
+            get() = minRelDim >= 0.036f && minBoxDimPx >= 4
+
         val isLikelyFlatPrintedPlane: Boolean
-            get() = innerMedian >= 0.20f && (
+            get() = hasEnoughDepthResolution && innerMedian >= 0.20f && (
                 (depthJump <= 0.008f && innerStdDev <= 0.012f) ||
                     // Slanted flat poster/billboard/TV screen: linear depth ramp absorbed by OLS plane!
                     (planeResidualRms <= 0.0085f && planeR2 >= 0.84f && protrusionAboveWallPlane <= 0.010f) ||
                     // Handheld phone/tablet/printed photo held forward of a wall: flat interior + zero nose-dome!
-                    // Gated on minBoxDimPx >= 36 (~2.5+ ViT patches) for mid-distance faces so real 3D heads
-                    // aren't misflagged, while large foreground flat screens (>= 25% of frame) trigger at >= 18px!
-                    ((minBoxDimPx >= 36 || (minBoxDimPx >= 18 && minRelDim >= 0.25f)) &&
+                    // Gated on >= 7% (>= 2.5 ViT patches at 518px) for mid-distance faces so real 3D heads
+                    // aren't misflagged, while large foreground flat screens (>= 25% of frame) always trigger!
+                    (((minBoxDimPx >= 36 && minRelDim >= 0.070f) || minRelDim >= 0.25f) &&
                         planeResidualRms <= 0.0065f && centerConvexity <= 0.0030f && innerStdDev <= 0.024f)
                 )
 
@@ -143,7 +148,7 @@ internal object DepthSubjectScorer {
          * unlike a real 3D human head which protrudes forward (`depthJump >> 0.02`, `centerConvexity > 0.006`).
          */
         val isFlushOrRecessedInWall: Boolean
-            get() = innerMedian >= 0.15f && (
+            get() = hasEnoughDepthResolution && innerMedian >= 0.15f && (
                 (depthJump <= 0.006f && innerStdDev <= 0.040f) ||
                     (protrusionAboveWallPlane <= 0.007f && planeResidualRms <= 0.014f && centerConvexity <= 0.0045f)
                 )

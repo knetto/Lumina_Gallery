@@ -11177,4 +11177,193 @@ class SmartRecognitionTest {
             crossSuggestions.size
         )
     }
+
+    @Test
+    fun v2312_megaBenchmarkFixes_groupsAngledDistantSelfiesPetsAndDinoCalibration() {
+        // 1. Bounded projective atan yaw & damped smiling pitch in ScrfdFaceDetector
+        //    Previously linear yaw * 96f blew up 40-deg 3/4 turns past 65 deg!
+        val threeQuarterYaw = com.luminagallery.drive.data.repository.ai.ScrfdFaceDecoder.estimateYawFromFivePoints(
+            eyeA = FaceClusteringEngine.Point2D(100f, 100f),
+            eyeB = FaceClusteringEngine.Point2D(126f, 100f),
+            nose = FaceClusteringEngine.Point2D(127f, 118f),
+            mouthMid = FaceClusteringEngine.Point2D(120f, 134f)
+        )
+        assertTrue(
+            "3/4 turn yaw must stay realistic (~35..52 deg, not saturated 65+ deg), got $threeQuarterYaw",
+            threeQuarterYaw in 32f..54f
+        )
+        val wideSmilePitch = com.luminagallery.drive.data.repository.ai.ScrfdFaceDecoder.estimatePitchFromFivePoints(
+            eyeA = FaceClusteringEngine.Point2D(100f, 100f),
+            eyeB = FaceClusteringEngine.Point2D(140f, 100f),
+            nose = FaceClusteringEngine.Point2D(120f, 126f),
+            mouthMid = FaceClusteringEngine.Point2D(120f, 134f)
+        )
+        assertTrue(
+            "Wide smiling selfie pitch must stay damped inside [-40..0], got $wideSmilePitch",
+            wideSmilePitch > -40f
+        )
+
+        // 2. DepthAnythingV2 sub-patch guard: tiny < 3.6% distant faces must NEVER trigger flat-poster veto,
+        //    while genuine 30% storefront posters still flag!
+        val fullDepthW = 518; val fullDepthH = 518
+        val uniformDepth = FloatArray(fullDepthW * fullDepthH) { 0.55f }
+        val tinyDistantBox = PersonMemoryEngine.FaceBox(0.40f, 0.30f, 0.43f, 0.33f) // 3.0% (~15px < 1.3 patches)
+        val tinyMetrics = com.luminagallery.drive.data.repository.ai.DepthSubjectScorer.measureFaceFlatness(
+            uniformDepth, fullDepthW, fullDepthH, tinyDistantBox
+        )
+        assertNotNull(tinyMetrics)
+        assertFalse("Tiny < 3.6% distant face must NOT flag as flat printed plane", tinyMetrics!!.isLikelyFlatPrintedPlane)
+        assertFalse("Tiny < 3.6% distant face must NOT flag as flush-in-wall poster", tinyMetrics.isFlushOrRecessedInWall)
+
+        // 3. Edge-clipped border selfie landmark tolerance: giant close-up touching left border with
+        //    off-frame predicted left eye + in-frame right eye, nose, mouth survives Gate 1!
+        assertTrue(
+            "Edge-clipped close-up selfie with in-frame right eye + nose + mouth must pass Gate 1",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 0f, bboxTop = 80f, bboxRight = 140f, bboxBottom = 280f,
+                imageWidthPx = 400f, imageHeightPx = 400f,
+                eulerY = 18f, eulerX = 4f,
+                eyeA = FaceClusteringEngine.Point2D(-18f, 155f),
+                eyeB = FaceClusteringEngine.Point2D(68f, 156f),
+                nose = FaceClusteringEngine.Point2D(36f, 200f),
+                mouth = FaceClusteringEngine.Point2D(34f, 240f),
+                hasClassification = true,
+                minFacePx = 40f,
+                allowPartialForegroundLandmarks = true,
+                allowNeuralProfileGeometry = true
+            )
+        )
+
+        // 4. High-confidence 55..68 deg driver/group profile promotion requires SCRFD >= 0.65 + YOLO >= 0.70 + GlintR100 norm >= 17.2
+        assertTrue(
+            "Corroborated 60 deg driver with SCRFD=0.82, YOLO=0.88, R100 norm=20.4 must promote",
+            FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                absEulerY = 60f, relWidth = 0.085f, maxRelWidth = 0.085f, minSidePx = 56f,
+                yoloPersonScore = 0.88f, confirmedFace = true, aiSubjectSaliency = 0.75f,
+                juryRealHumanProb = 0.92f, rawFeatureNorm = 20.4f, isFlagshipR50OrR100 = true,
+                isBackgroundPasserby = false, isPosedGroupMember = false, scrfdConfidence = 0.82f
+            )
+        )
+        assertFalse(
+            "60 deg ear-only low-norm blob (norm=12.5) must NEVER promote",
+            FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                absEulerY = 60f, relWidth = 0.085f, maxRelWidth = 0.085f, minSidePx = 56f,
+                yoloPersonScore = 0.88f, confirmedFace = true, aiSubjectSaliency = 0.75f,
+                juryRealHumanProb = 0.92f, rawFeatureNorm = 12.5f, isFlagshipR50OrR100 = true,
+                isBackgroundPasserby = false, isPosedGroupMember = false, scrfdConfidence = 0.82f
+            )
+        )
+
+        // 5. Racial-bias primate guard & football helmet deferral when SigLIP 2 Jury is active
+        val biasedPrimateProbs = FloatArray(1000).apply { this[370] = 0.28f /* guenon */; this[834] = 0.12f /* suit */ }
+        val biasedAnalysis = AnimalTaxonomy.analyze(biasedPrimateProbs)
+        assertFalse(
+            "Strong YOLO+SCRFD human with 0.28 biased primate mass must defer to SigLIP 2 Jury",
+            AnimalTaxonomy.isNonHumanFace(
+                crop = biasedAnalysis, wholePhoto = null, mlKitHumanConfidence = 0.30f,
+                hasMlKitCropLabels = true, neuralFaceConfidence = 0.85f, yoloPersonScore = 0.82f,
+                deferAmbiguousToJury = true
+            )
+        )
+        assertTrue(
+            "Actual monkey with 0.78 primate mass must STILL be hard-vetoed even with deferAmbiguousToJury",
+            AnimalTaxonomy.isNonHumanFace(
+                crop = AnimalTaxonomy.analyze(FloatArray(1000).apply { this[370] = 0.78f }),
+                wholePhoto = null, mlKitHumanConfidence = 0.20f, hasMlKitCropLabels = true,
+                neuralFaceConfidence = 0.82f, yoloPersonScore = 0.75f, deferAmbiguousToJury = true
+            )
+        )
+
+        // 6. Salience: 14-person hotel-steps posed group & wide-angle beach selfie companions stay PRIMARY_SUBJECT!
+        val beachWalkSelfie = listOf(
+            // 2 giant foreground selfie subjects
+            FaceClusteringEngine.FaceSalienceInput(0, PersonMemoryEngine.FaceBox(0.08f, 0.30f, 0.34f, 0.54f), sharpnessScore = 26f, edgeAcuityScore = 48f, matchedPersonHeight = 0.65f, aiSubjectSaliency = 0.95f),
+            FaceClusteringEngine.FaceSalienceInput(1, PersonMemoryEngine.FaceBox(0.42f, 0.40f, 0.68f, 0.66f), sharpnessScore = 25f, edgeAcuityScore = 46f, matchedPersonHeight = 0.58f, aiSubjectSaliency = 0.96f),
+            // 4 crisp smiling family companions huddled right behind them
+            FaceClusteringEngine.FaceSalienceInput(2, PersonMemoryEngine.FaceBox(0.46f, 0.34f, 0.52f, 0.42f), sharpnessScore = 24f, edgeAcuityScore = 45f, absEulerY = 8f, aiSubjectSaliency = 0.08f),
+            FaceClusteringEngine.FaceSalienceInput(3, PersonMemoryEngine.FaceBox(0.54f, 0.34f, 0.595f, 0.415f), sharpnessScore = 23f, edgeAcuityScore = 44f, absEulerY = 10f, aiSubjectSaliency = 0.06f),
+            FaceClusteringEngine.FaceSalienceInput(4, PersonMemoryEngine.FaceBox(0.61f, 0.32f, 0.665f, 0.40f), sharpnessScore = 24f, edgeAcuityScore = 46f, absEulerY = 6f, aiSubjectSaliency = 0.09f),
+            FaceClusteringEngine.FaceSalienceInput(5, PersonMemoryEngine.FaceBox(0.67f, 0.37f, 0.73f, 0.45f), sharpnessScore = 21f, edgeAcuityScore = 41f, absEulerY = 18f, aiSubjectSaliency = 0.12f)
+        )
+        val beachTiers = FaceClusteringEngine.classifyFaceSalience(beachWalkSelfie)
+        for (idx in 0..5) {
+            assertEquals("Beach walk family member #$idx must stay PRIMARY_SUBJECT", FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, beachTiers[idx])
+        }
+
+        // 7. Prominent full-body outdoor subject (runner/fisherman in 1-person shot) stays PRIMARY even if boat/dog takes U2-Net saliency!
+        val soleRunner = listOf(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 0, box = PersonMemoryEngine.FaceBox(0.46f, 0.05f, 0.505f, 0.115f),
+                sharpnessScore = 15f, edgeAcuityScore = 30f, matchedPersonHeight = 0.48f,
+                absEulerY = 12f, aiSubjectSaliency = 0.08f, maskForegroundFraction = 0.18f,
+                relMaxDim = 0.055f, scenePersonCount = 1
+            )
+        )
+        assertEquals(
+            "Sole full-body outdoor subject with head near top border must stay PRIMARY_SUBJECT",
+            FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+            FaceClusteringEngine.classifyFaceSalience(soleRunner)[0]
+        )
+
+        // 8. Pet fixes: Teddy bear class-850 veto, Sphynx triceratops & Ragdoll lynx deferral, DOG -> GUINEA_PIG clear override
+        val teddyProbs = FloatArray(1000).apply { this[850] = 0.34f /* teddy */; this[250] = 0.35f /* dog */ }
+        assertNull(
+            "Plush teddy bear (ImageNet class 850 >= 0.25) must be rejected by detectDomesticPet",
+            PetRecognitionEngine.detectDomesticPet(
+                probs = teddyProbs, analysis = AnimalTaxonomy.analyze(teddyProbs),
+                isLocalizedCrop = true, deferWildToJury = true
+            )
+        )
+        val sphynxProbs = FloatArray(1000).apply { this[285] = 0.44f /* Egyptian cat */; this[51] = 0.22f /* triceratops */ }
+        val sphynxDet = PetRecognitionEngine.detectDomesticPet(
+            probs = sphynxProbs, analysis = AnimalTaxonomy.analyze(sphynxProbs),
+            isLocalizedCrop = true, semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.85f, deferWildToJury = true
+        )
+        assertEquals("Sphynx cat with triceratops dinosaur bleed must still detect as CAT", PetRecognitionEngine.PetSpecies.CAT, sphynxDet?.species)
+
+        val dogClaimedGpVerdict = SubjectVerificationJury.PetVerdict(
+            domesticPetProb = 0.96f,
+            claimedSpeciesProb = 0.02f,
+            topNonPet = SubjectVerificationJury.PetConcept.NO_ANIMAL,
+            topNonPetProb = 0.01f,
+            reject = false,
+            reason = "accept",
+            resolvedDomesticConcept = SubjectVerificationJury.PetConcept.GUINEA_PIG,
+            resolvedDomesticProb = 0.72f,
+            runnerUpDomesticConcept = SubjectVerificationJury.PetConcept.SMALL_PET,
+            runnerUpDomesticProb = 0.20f,
+            winnerVsRunnerUpRawMargin = 0.019f,
+            winnerVsClaimedRawMargin = 0.055f,
+            tightTopDomesticConcept = SubjectVerificationJury.PetConcept.GUINEA_PIG,
+            wideTopDomesticConcept = SubjectVerificationJury.PetConcept.GUINEA_PIG,
+            domesticConceptProbs = mapOf(
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.72f,
+                SubjectVerificationJury.PetConcept.SMALL_PET to 0.20f,
+                SubjectVerificationJury.PetConcept.DOG to 0.02f
+            )
+        )
+        assertEquals(
+            "YOLO-misclassified DOG that both SigLIP views overwhelmingly call GUINEA_PIG (72% vs 2% DOG) must correct to GUINEA_PIG",
+            PetRecognitionEngine.PetSpecies.GUINEA_PIG,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(
+                claimed = PetRecognitionEngine.PetSpecies.DOG,
+                verdict = dogClaimedGpVerdict,
+                detectorCorroboratesClaimed = true
+            )
+        )
+
+        // 9. Calibrated DINOv2-Base 992-dim thresholds & linear patch pooling weight (0.08f, no SSR inflation)
+        assertEquals(0.08f, com.luminagallery.drive.data.repository.ai.PetVisualEmbeddingEngine.MASKED_PATCH_POOL_WEIGHT, 1e-4f)
+        assertEquals(
+            0.835f,
+            PetRecognitionEngine.singletonThresholdFor(PetRecognitionEngine.PET_DINOV2_BASE_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.DOG),
+            1e-4f
+        )
+        assertEquals(
+            0.795f,
+            PetRecognitionEngine.clusterThresholdFor(PetRecognitionEngine.PET_DINOV2_BASE_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.DOG),
+            1e-4f
+        )
+    }
 }

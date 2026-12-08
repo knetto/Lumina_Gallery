@@ -158,6 +158,9 @@ class RecognitionBenchmark : Instrumentation() {
         } finally {
             manager.releaseHeavyAiModelsIfIdle()
             db.close()
+            // CRITICAL: unlink the models symlink BEFORE deleteRecursively(), because Kotlin's
+            // File.deleteRecursively() follows directory symlinks and would wipe no_backup/models!
+            runCatching { Files.deleteIfExists(File(workDir, "models").toPath()) }
             workDir.deleteRecursively()
         }
         return fixtures.size
