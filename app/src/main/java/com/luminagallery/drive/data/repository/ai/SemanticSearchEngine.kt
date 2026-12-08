@@ -1187,7 +1187,7 @@ data class SmartStorySceneAnalysis(
  */
 internal object ConceptBankCacheCodec {
     private val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
-    private const val FORMAT_VERSION = 4
+    private const val FORMAT_VERSION = 5
 
     data class Snapshot(
         val fingerprint: String,
@@ -1989,30 +1989,42 @@ internal class SemanticSearchEngine(private val context: Context) {
     private fun scoreConceptBank(
         imageVec: FloatArray,
         bank: Array<FloatArray>,
-        subBanks: List<Array<FloatArray>>? = null
+        subBanks: List<Array<FloatArray>>? = null,
+        useMeanForPrefixCount: Int = 0
     ): FloatArray {
         val out = FloatArray(bank.size)
         val validSubBanks = subBanks?.takeIf { it.size == bank.size }
         // Smooth LogSumExp across atomic sub-prototypes eliminates 15–25% bag-of-words dilution
         // when one jury category spans multiple disjoint visual types (e.g. cow/horse/sheep/pig)!
+        // For single-species domestic pet concepts (`i < useMeanForPrefixCount`), use pure mean
+        // cosine across sub-prompts so no single adjective outlier or L2-renormalized centroid
+        // norm difference (`1/sqrt((1+rho)/2)`) can bias one pet species over another!
         val gamma = if (isSigLip2Active) 28.0 else 18.0
         for (i in bank.indices) {
             val subs = validSubBanks?.get(i)
             val validSubs = subs?.filter { it.size == imageVec.size }
             if (validSubs != null && validSubs.size >= 2) {
-                var maxS = Float.NEGATIVE_INFINITY
-                val sims = FloatArray(validSubs.size)
-                for (k in validSubs.indices) {
-                    val s = FaceClusteringEngine.cosineSimilarity(imageVec, validSubs[k])
-                    sims[k] = s
-                    if (s > maxS) maxS = s
+                if (i < useMeanForPrefixCount) {
+                    var sum = 0f
+                    for (k in validSubs.indices) {
+                        sum += FaceClusteringEngine.cosineSimilarity(imageVec, validSubs[k])
+                    }
+                    out[i] = sum / validSubs.size.toFloat()
+                } else {
+                    var maxS = Float.NEGATIVE_INFINITY
+                    val sims = FloatArray(validSubs.size)
+                    for (k in validSubs.indices) {
+                        val s = FaceClusteringEngine.cosineSimilarity(imageVec, validSubs[k])
+                        sims[k] = s
+                        if (s > maxS) maxS = s
+                    }
+                    var sumExp = 0.0
+                    for (s in sims) sumExp += kotlin.math.exp((s - maxS) * gamma)
+                    val lse = maxS + (kotlin.math.ln(sumExp / validSubs.size.toDouble()) / gamma).toFloat()
+                    // Blend 65% atomic LogSumExp + 35% centroid for sharp recall + low noise variance
+                    val cent = FaceClusteringEngine.cosineSimilarity(imageVec, bank[i])
+                    out[i] = 0.65f * lse + 0.35f * cent
                 }
-                var sumExp = 0.0
-                for (s in sims) sumExp += kotlin.math.exp((s - maxS) * gamma)
-                val lse = maxS + (kotlin.math.ln(sumExp / validSubs.size.toDouble()) / gamma).toFloat()
-                // Blend 65% atomic LogSumExp + 35% centroid for sharp recall + low noise variance
-                val cent = FaceClusteringEngine.cosineSimilarity(imageVec, bank[i])
-                out[i] = 0.65f * lse + 0.35f * cent
             } else {
                 out[i] = FaceClusteringEngine.cosineSimilarity(imageVec, bank[i])
             }
@@ -2133,8 +2145,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         val subBanks = cachedPetJurySubVecs
         val tightVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.14f)
         val wideVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.85f)
-        val tightScores = tightVec?.let { scoreConceptBank(it, bank, subBanks) }
-        val wideScores = wideVec?.let { scoreConceptBank(it, bank, subBanks) }
+        val tightScores = tightVec?.let { scoreConceptBank(it, bank, subBanks, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT) }
+        val wideScores = wideVec?.let { scoreConceptBank(it, bank, subBanks, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT) }
         if (tightScores == null && wideScores == null) return null
         return SubjectVerificationJury.judgePet(
             tightScores = tightScores,
@@ -2154,7 +2166,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         ensureAllStaticPromptVectors()
         val bank = cachedPetJuryVecs ?: return null
         val cropVec = encodeRectCropFloat(avatarCrop, Rect(0, 0, avatarCrop.width, avatarCrop.height)) ?: return null
-        val scores = scoreConceptBank(cropVec, bank, cachedPetJurySubVecs)
+        val scores = scoreConceptBank(cropVec, bank, cachedPetJurySubVecs, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT)
         return SubjectVerificationJury.judgePet(
             tightScores = scores,
             wideScores = null,
@@ -3130,6 +3142,9 @@ internal class SemanticSearchEngine(private val context: Context) {
             )
         )
 
+        private val DOMESTIC_PET_CONCEPT_COUNT: Int =
+            SubjectVerificationJury.PetConcept.entries.takeWhile { it.isDomesticPet }.size
+
         private val PET_JURY_PROMPT_SPECS: Map<SubjectVerificationJury.PetConcept, List<String>> = mapOf(
             SubjectVerificationJury.PetConcept.DOG to listOf(
                 "this is a photo of a domestic pet dog or puppy",
@@ -3137,15 +3152,15 @@ internal class SemanticSearchEngine(private val context: Context) {
             ),
             SubjectVerificationJury.PetConcept.CAT to listOf(
                 "this is a photo of a domestic house cat or kitten",
-                "this is a photo of a pet cat"
+                "this is a photo of a pet cat or feline"
             ),
             SubjectVerificationJury.PetConcept.RABBIT to listOf(
-                "this is a photo of a domestic pet rabbit or bunny with long upright or floppy ears",
-                "this is a photo of a cute pet bunny rabbit"
+                "this is a photo of a domestic pet rabbit or bunny with long ears",
+                "this is a photo of a pet bunny rabbit"
             ),
             SubjectVerificationJury.PetConcept.GUINEA_PIG to listOf(
-                "this is a photo of a domestic pet guinea pig cavy with small rounded ears and plump body",
-                "this is a photo of a furry pet guinea pig"
+                "this is a photo of a domestic pet guinea pig cavy",
+                "this is a photo of a pet guinea pig"
             ),
             SubjectVerificationJury.PetConcept.SMALL_PET to listOf(
                 "this is a photo of a tiny pet hamster, gerbil, or domestic mouse",
@@ -3186,8 +3201,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             PetRecognitionEngine.PetSpecies.CAT to listOf("this is a photo of a real living pet cat or kitten", "this is a photo of a domestic house cat"),
             PetRecognitionEngine.PetSpecies.BIRD to listOf("this is a photo of a real living bird, parrot, parakeet, cockatiel, or lorikeet", "this is a photo of a colorful bird perched on a branch or hand"),
             PetRecognitionEngine.PetSpecies.RABBIT to listOf("this is a photo of a real living pet rabbit or bunny with long ears", "this is a photo of a domestic bunny rabbit"),
-            PetRecognitionEngine.PetSpecies.GUINEA_PIG to listOf("this is a photo of a real living pet guinea pig cavy", "this is a photo of a domestic furry guinea pig"),
-            PetRecognitionEngine.PetSpecies.SMALL_PET to listOf("this is a photo of a real living pet hamster or small furry rodent", "this is a photo of a domestic pet hamster")
+            PetRecognitionEngine.PetSpecies.GUINEA_PIG to listOf("this is a photo of a real living pet guinea pig cavy", "this is a photo of a domestic pet guinea pig"),
+            PetRecognitionEngine.PetSpecies.SMALL_PET to listOf("this is a photo of a real living tiny pet hamster or gerbil", "this is a photo of a domestic pet hamster")
         )
 
         private val NON_PET_CONCEPT_PROMPT_SPECS: List<Pair<Boolean, List<String>>> = listOf(

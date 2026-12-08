@@ -5330,18 +5330,31 @@ object FaceClusteringEngine {
         embedding: FloatArray,
         candidates: List<ClusterCandidate>,
         forbiddenPersonIds: Set<String> = emptySet(),
-        limit: Int = 8
+        limit: Int = 8,
+        sourceEntityKind: String? = null
     ): List<MatchResult> {
         if (embedding.isEmpty() || candidates.isEmpty() || limit <= 0) return emptyList()
+        val isPetProbe = sourceEntityKind != null &&
+            sourceEntityKind != PersonClusterEntity.KIND_HUMAN &&
+            PetRecognitionEngine.isValidPetEmbeddingDim(embedding.size)
+        val zeroedProbe: FloatArray? = if (isPetProbe) {
+            PetRecognitionEngine.zeroMismatchedBreedSlice(embedding)
+        } else null
         val scored = ArrayList<MatchResult>(candidates.size)
         for (c in candidates) {
             if (c.personId in forbiddenPersonIds) continue
-            var bestSim = if (c.centroid.size == embedding.size) {
-                cosineSimilarity(embedding, c.centroid)
+            val crossPetSpecies = isPetProbe &&
+                c.entityKind != PersonClusterEntity.KIND_HUMAN &&
+                c.entityKind != sourceEntityKind
+            val probeVec = if (crossPetSpecies && zeroedProbe != null) zeroedProbe else embedding
+            var bestSim = if (c.centroid.size == probeVec.size) {
+                val centVec = if (crossPetSpecies) PetRecognitionEngine.zeroMismatchedBreedSlice(c.centroid) else c.centroid
+                cosineSimilarity(probeVec, centVec)
             } else -1f
             for (p in c.prototypes) {
-                if (p.embedding.size == embedding.size) {
-                    val s = cosineSimilarity(embedding, p.embedding)
+                if (p.embedding.size == probeVec.size) {
+                    val protoVec = if (crossPetSpecies) PetRecognitionEngine.zeroMismatchedBreedSlice(p.embedding) else p.embedding
+                    val s = cosineSimilarity(probeVec, protoVec)
                     if (s > bestSim) bestSim = s
                 }
             }
@@ -5817,7 +5830,7 @@ object FaceClusteringEngine {
         return false
     }
 
-    private fun isRejectedPair(
+    internal fun isRejectedPair(
         a: ClusterCandidate,
         b: ClusterCandidate,
         rejectedPairs: Set<String>
@@ -6214,7 +6227,16 @@ object FaceClusteringEngine {
             val a = sorted[i]
             for (j in (i + 1) until sorted.size) {
                 val b = sorted[j]
-                if (a.entityKind != b.entityKind) continue
+                val crossMammalPets = a.entityKind != b.entityKind &&
+                    a.entityKind != PersonClusterEntity.KIND_HUMAN &&
+                    b.entityKind != PersonClusterEntity.KIND_HUMAN &&
+                    a.entityKind != PersonClusterEntity.KIND_PET_BIRD &&
+                    b.entityKind != PersonClusterEntity.KIND_PET_BIRD &&
+                    PetRecognitionEngine.isDinoPetEmbedding(a.centroid.size) &&
+                    a.centroid.size == b.centroid.size &&
+                    ((!a.isNamed && a.sampleCount <= 3 && (b.isNamed || b.sampleCount >= 5)) ||
+                        (!b.isNamed && b.sampleCount <= 3 && (a.isNamed || a.sampleCount >= 5)))
+                if (a.entityKind != b.entityKind && !crossMammalPets) continue
                 if (a.isNamed && b.isNamed) continue
                 if (isRejectedPair(a, b, rejectedPairs)) continue
                 if (a.centroid.size != b.centroid.size) continue
@@ -6222,15 +6244,29 @@ object FaceClusteringEngine {
 
                 val isHuman = a.entityKind == PersonClusterEntity.KIND_HUMAN
                 val arcFace = isHuman && isArcFace512(a.centroid.size)
-                val sim = bestPrototypePairSimilarity(a, b)
+                val effA = if (crossMammalPets) {
+                    a.copy(
+                        centroid = PetRecognitionEngine.zeroMismatchedBreedSlice(a.centroid),
+                        prototypes = a.prototypes.map { it.copy(embedding = PetRecognitionEngine.zeroMismatchedBreedSlice(it.embedding)) },
+                        negativePrototypes = a.negativePrototypes.map { PetRecognitionEngine.zeroMismatchedBreedSlice(it) }
+                    )
+                } else a
+                val effB = if (crossMammalPets) {
+                    b.copy(
+                        centroid = PetRecognitionEngine.zeroMismatchedBreedSlice(b.centroid),
+                        prototypes = b.prototypes.map { it.copy(embedding = PetRecognitionEngine.zeroMismatchedBreedSlice(it.embedding)) },
+                        negativePrototypes = b.negativePrototypes.map { PetRecognitionEngine.zeroMismatchedBreedSlice(it) }
+                    )
+                } else b
+                val sim = bestPrototypePairSimilarity(effA, effB)
                 if (sim < 0f) continue
-                if (evaluateNegativeRepulsion(b.centroid, sim, a.negativePrototypes, isPet = !isHuman).isHardVeto ||
-                    evaluateNegativeRepulsion(a.centroid, sim, b.negativePrototypes, isPet = !isHuman).isHardVeto ||
-                    (a.negativePrototypes.isNotEmpty() && b.prototypes.any {
-                        evaluateNegativeRepulsion(it.embedding, sim, a.negativePrototypes, isPet = !isHuman).isHardVeto
+                if (evaluateNegativeRepulsion(effB.centroid, sim, effA.negativePrototypes, isPet = !isHuman).isHardVeto ||
+                    evaluateNegativeRepulsion(effA.centroid, sim, effB.negativePrototypes, isPet = !isHuman).isHardVeto ||
+                    (effA.negativePrototypes.isNotEmpty() && effB.prototypes.any {
+                        evaluateNegativeRepulsion(it.embedding, sim, effA.negativePrototypes, isPet = !isHuman).isHardVeto
                     }) ||
-                    (b.negativePrototypes.isNotEmpty() && a.prototypes.any {
-                        evaluateNegativeRepulsion(it.embedding, sim, b.negativePrototypes, isPet = !isHuman).isHardVeto
+                    (effB.negativePrototypes.isNotEmpty() && effA.prototypes.any {
+                        evaluateNegativeRepulsion(it.embedding, sim, effB.negativePrototypes, isPet = !isHuman).isHardVeto
                     })
                 ) {
                     continue
@@ -6246,9 +6282,23 @@ object FaceClusteringEngine {
                 }
 
                 if (!isHuman) {
-                    val petSpecies = PetRecognitionEngine.PetSpecies.fromEntityKind(a.entityKind)
-                    if (sim >= PetRecognitionEngine.suggestMergeMinThresholdFor(a.centroid.size, petSpecies) &&
-                        PetRecognitionEngine.passesCoatAndMarkingCompatibility(petSpecies, a.centroid, b.centroid, sim)
+                    val dominantSpecies = if (b.isNamed || b.sampleCount > a.sampleCount) {
+                        PetRecognitionEngine.PetSpecies.fromEntityKind(b.entityKind)
+                    } else {
+                        PetRecognitionEngine.PetSpecies.fromEntityKind(a.entityKind)
+                    }
+                    val minSuggestFloor = if (crossMammalPets) {
+                        when {
+                            PetRecognitionEngine.isDinoBasePetEmbedding(effA.centroid.size) -> 0.855f
+                            PetRecognitionEngine.isDinoPetEmbedding(effA.centroid.size) -> 0.835f
+                            PetRecognitionEngine.isDeepPetEmbedding(effA.centroid.size) -> 0.760f
+                            else -> 0.840f
+                        }
+                    } else {
+                        PetRecognitionEngine.suggestMergeMinThresholdFor(effA.centroid.size, dominantSpecies)
+                    }
+                    if (sim >= minSuggestFloor &&
+                        PetRecognitionEngine.passesCoatAndMarkingCompatibility(dominantSpecies, effA.centroid, effB.centroid, sim)
                     ) {
                         rawPairs.add(MergeSuggestion(a.personId, b.personId, sim, MergeSuggestionReason.SIMILAR_FACE))
                     }

@@ -10846,4 +10846,335 @@ class SmartRecognitionTest {
             crowdSalience.values.all { it == FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY }
         )
     }
+
+    @Test
+    fun v2311_petSpeciesHardeningAndCrossSpeciesEstablishedRescue_areWaterproof() {
+        // 1. PetRecognitionEngine.detectDomesticPet: calico/fluffy cat with minor guinea-pig class-338
+        //    spillover MUST stay CAT (never GUINEA_PIG!), while genuine guinea pigs/rabbits/hamsters keep full recall!
+        val catWithRodentNoiseProbs = FloatArray(1000).apply {
+            this[281] = 0.28f // tabby cat
+            this[283] = 0.14f // Persian cat (total cat = 0.42)
+            this[338] = 0.14f // stray guinea pig spillover!
+        }
+        val catWithNoiseDet = PetRecognitionEngine.detectDomesticPet(
+            probs = catWithRodentNoiseProbs,
+            analysis = AnimalTaxonomy.analyze(catWithRodentNoiseProbs),
+            mlKitLabels = listOf("Cat" to 0.94f, "Pet" to 0.91f, "Mammal" to 0.88f, "Fur" to 0.82f),
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.82f
+        )
+        assertEquals(
+            "YOLO COCO_CLASS_CAT + catMass=0.42 must stay CAT even with 0.14 stray guinea pig mass",
+            PetRecognitionEngine.PetSpecies.CAT,
+            catWithNoiseDet?.species
+        )
+
+        // Calico/curled cat where class 338 spikes to 0.52 while catMass is 0.18: must NOT output GUINEA_PIG!
+        val catSpilledTo338 = FloatArray(1000).apply {
+            this[338] = 0.52f // guinea pig misfire
+            this[281] = 0.18f // tabby cat
+        }
+        val spilledDet = PetRecognitionEngine.detectDomesticPet(
+            probs = catSpilledTo338,
+            analysis = AnimalTaxonomy.analyze(catSpilledTo338),
+            mlKitLabels = listOf("Cat" to 0.88f, "Pet" to 0.92f, "Mammal" to 0.86f, "Fur" to 0.80f),
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.74f
+        )
+        assertTrue(
+            "Cat with 0.18 catMass + ML Kit Cat must NEVER be labeled GUINEA_PIG, got ${spilledDet?.species}",
+            spilledDet?.species != PetRecognitionEngine.PetSpecies.GUINEA_PIG
+        )
+
+        // Cat where YOLO COCO_CLASS_CAT (0.76) + ML Kit Cat (0.85) strongly contradict a 0.62 class-338 spike
+        val strongConflict338 = FloatArray(1000).apply {
+            this[338] = 0.62f
+            this[281] = 0.05f
+        }
+        assertNull(
+            "Strong YOLO Cat + ML Kit Cat conflict must block borderline 0.62 RODENT classification",
+            PetRecognitionEngine.detectDomesticPet(
+                probs = strongConflict338,
+                analysis = AnimalTaxonomy.analyze(strongConflict338),
+                mlKitLabels = listOf("Cat" to 0.85f, "Pet" to 0.90f, "Mammal" to 0.85f),
+                isLocalizedCrop = true,
+                semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.76f
+            )
+        )
+
+        // Zero regression on genuine guinea pigs, rabbits, and hamsters (even with only generic ML Kit labels!)
+        val realGpProbs = FloatArray(1000).apply {
+            this[338] = 0.56f
+            this[281] = 0.02f
+        }
+        assertEquals(
+            "Genuine guinea pig with generic Pet/Mammal/Fur labels must still be GUINEA_PIG",
+            PetRecognitionEngine.PetSpecies.GUINEA_PIG,
+            PetRecognitionEngine.detectDomesticPet(
+                probs = realGpProbs,
+                analysis = AnimalTaxonomy.analyze(realGpProbs),
+                mlKitLabels = listOf("Pet" to 0.85f, "Mammal" to 0.82f, "Fur" to 0.78f),
+                isLocalizedCrop = true
+            )?.species
+        )
+        val realRabbitProbs = FloatArray(1000).apply { this[330] = 0.52f }
+        assertEquals(
+            "Genuine rabbit must still be RABBIT",
+            PetRecognitionEngine.PetSpecies.RABBIT,
+            PetRecognitionEngine.detectDomesticPet(
+                probs = realRabbitProbs,
+                analysis = AnimalTaxonomy.analyze(realRabbitProbs),
+                mlKitLabels = listOf("Pet" to 0.85f, "Mammal" to 0.82f),
+                isLocalizedCrop = true
+            )?.species
+        )
+        val realHamsterProbs = FloatArray(1000).apply { this[333] = 0.54f }
+        assertEquals(
+            "Genuine hamster must still be SMALL_PET",
+            PetRecognitionEngine.PetSpecies.SMALL_PET,
+            PetRecognitionEngine.detectDomesticPet(
+                probs = realHamsterProbs,
+                analysis = AnimalTaxonomy.analyze(realHamsterProbs),
+                mlKitLabels = listOf("Pet" to 0.82f),
+                isLocalizedCrop = true
+            )?.species
+        )
+
+        // 2. SubjectVerificationJury: prevent T=112.8 tiny cosine jitter, view disagreement, or missing
+        //    runner-up margin from turning a Cat into a Guinea Pig, while preserving valid fixes!
+        fun petScores(vararg pairs: Pair<SubjectVerificationJury.PetConcept, Float>): FloatArray {
+            val arr = FloatArray(SubjectVerificationJury.PetConcept.entries.size) { 0.045f }
+            for ((c, s) in pairs) arr[c.ordinal] = s
+            return arr
+        }
+
+        // Trace A: +0.006 cosine jitter at T=112.8 must NEVER flip CAT -> GUINEA_PIG!
+        val jitterScores = petScores(
+            SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.095f,
+            SubjectVerificationJury.PetConcept.CAT to 0.089f,
+            SubjectVerificationJury.PetConcept.PERSON to 0.082f
+        )
+        val jitterVerdict = SubjectVerificationJury.judgePet(
+            tightScores = jitterScores,
+            wideScores = jitterScores,
+            claimed = SubjectVerificationJury.PetConcept.CAT,
+            temperature = 112.8f
+        )
+        assertEquals(
+            "Small +0.006 SigLIP 2 jitter must NOT flip CAT -> GUINEA_PIG (uncorroborated)",
+            PetRecognitionEngine.PetSpecies.CAT,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(
+                PetRecognitionEngine.PetSpecies.CAT, jitterVerdict, detectorCorroboratesClaimed = false
+            )
+        )
+        assertEquals(
+            "Small +0.006 SigLIP 2 jitter must NOT flip CAT -> GUINEA_PIG (corroborated)",
+            PetRecognitionEngine.PetSpecies.CAT,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(
+                PetRecognitionEngine.PetSpecies.CAT, jitterVerdict, detectorCorroboratesClaimed = true
+            )
+        )
+
+        // View disagreement: tight crop looks fuzzy/round (GP), wide crop reveals a cat -> MUST stay CAT!
+        val viewConflictVerdict = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.125f,
+                SubjectVerificationJury.PetConcept.CAT to 0.088f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.CAT to 0.105f,
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.098f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.CAT,
+            temperature = 112.8f
+        )
+        assertEquals(
+            "Tight/wide disagreement (wide sees CAT) must NEVER flip CAT -> GUINEA_PIG",
+            PetRecognitionEngine.PetSpecies.CAT,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(
+                PetRecognitionEngine.PetSpecies.CAT, viewConflictVerdict, detectorCorroboratesClaimed = false
+            )
+        )
+
+        // Trace B: Curled cat initially claimed as DOG with GP=0.095 vs runner-up CAT=0.090 must NOT flip to GUINEA_PIG!
+        val runnerUpScores = petScores(
+            SubjectVerificationJury.PetConcept.DOG to 0.068f,
+            SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.095f,
+            SubjectVerificationJury.PetConcept.CAT to 0.090f
+        )
+        val runnerUpVerdict = SubjectVerificationJury.judgePet(
+            tightScores = runnerUpScores,
+            wideScores = runnerUpScores,
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 112.8f
+        )
+        assertEquals(
+            "Close GP vs runner-up CAT race must NOT flip DOG-claimed pet into GUINEA_PIG",
+            PetRecognitionEngine.PetSpecies.DOG,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(
+                PetRecognitionEngine.PetSpecies.DOG, runnerUpVerdict, detectorCorroboratesClaimed = false
+            )
+        )
+
+        // Legitimate overrides STILL work cleanly:
+        val clearGpFromSmall = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.115f,
+                SubjectVerificationJury.PetConcept.SMALL_PET to 0.092f,
+                SubjectVerificationJury.PetConcept.RABBIT to 0.086f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.112f,
+                SubjectVerificationJury.PetConcept.SMALL_PET to 0.090f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.SMALL_PET,
+            temperature = 112.8f
+        )
+        assertEquals(
+            "Genuine guinea pig mislabeled as SMALL_PET must still correct to GUINEA_PIG",
+            PetRecognitionEngine.PetSpecies.GUINEA_PIG,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.SMALL_PET, clearGpFromSmall)
+        )
+        val clearCatFromGp = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.CAT to 0.116f,
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.088f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.CAT to 0.114f,
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.086f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.GUINEA_PIG,
+            temperature = 112.8f
+        )
+        assertEquals(
+            "Cat mislabeled as GUINEA_PIG must rescue cleanly back to CAT",
+            PetRecognitionEngine.PetSpecies.CAT,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.GUINEA_PIG, clearCatFromGp)
+        )
+
+        // 3. Deduplication collapses an overlapping unmasked split-tile GUINEA_PIG sitting inside a CAT box!
+        data class DummyPet(val species: PetRecognitionEngine.PetSpecies, val box: PersonMemoryEngine.FaceBox, val score: Float)
+        val dedupedPets = PetRecognitionEngine.deduplicatePetDetections(
+            items = listOf(
+                DummyPet(PetRecognitionEngine.PetSpecies.CAT, PersonMemoryEngine.FaceBox(0.20f, 0.25f, 0.70f, 0.80f), 0.92f),
+                DummyPet(PetRecognitionEngine.PetSpecies.GUINEA_PIG, PersonMemoryEngine.FaceBox(0.26f, 0.34f, 0.64f, 0.72f), 0.62f)
+            ),
+            boxOf = { it.box },
+            speciesOf = { it.species },
+            scoreOf = { it.score }
+        )
+        assertEquals("Overlapping unmasked GUINEA_PIG inside a CAT must collapse into 1 detection", 1, dedupedPets.size)
+        assertEquals(PetRecognitionEngine.PetSpecies.CAT, dedupedPets[0].species)
+
+        // 4. Established-Pet Cross-Species Visual Rescue (the exact 93%-match Cat misclassified as Guinea Pig!)
+        val rng = java.util.Random(2311L)
+        fun build992PetVec(
+            breedSlot: Int,
+            coatBase: FloatArray,
+            spatialBase: FloatArray,
+            dinoBase: FloatArray,
+            noiseScale: Float
+        ): FloatArray {
+            val raw = FloatArray(PetRecognitionEngine.PET_DINOV2_BASE_EMBEDDING_DIM)
+            raw[breedSlot] = 0.080f
+            for (i in 0 until 42) raw[118 + i] = (coatBase[i] + rng.nextGaussian().toFloat() * noiseScale) * 0.32f
+            for (i in 0 until 64) raw[160 + i] = (spatialBase[i] + rng.nextGaussian().toFloat() * noiseScale) * 0.34f
+            for (i in 0 until 768) raw[224 + i] = (dinoBase[i] + rng.nextGaussian().toFloat() * noiseScale) * 0.88f
+            return FaceClusteringEngine.l2Normalize(raw)
+        }
+        val catCoat = FaceClusteringEngine.l2Normalize(FloatArray(42) { rng.nextGaussian().toFloat() })
+        val catSpatial = FaceClusteringEngine.l2Normalize(FloatArray(64) { rng.nextGaussian().toFloat() })
+        val catDino = FaceClusteringEngine.l2Normalize(FloatArray(768) { rng.nextGaussian().toFloat() })
+
+        val existingCatEmb = build992PetVec(breedSlot = 0, coatBase = catCoat, spatialBase = catSpatial, dinoBase = catDino, noiseScale = 0.002f)
+        val mislabeledGpEmb = build992PetVec(breedSlot = 1, coatBase = catCoat, spatialBase = catSpatial, dinoBase = catDino, noiseScale = 0.014f)
+        val simAfterZero = FaceClusteringEngine.cosineSimilarity(
+            PetRecognitionEngine.zeroMismatchedBreedSlice(existingCatEmb),
+            PetRecognitionEngine.zeroMismatchedBreedSlice(mislabeledGpEmb)
+        )
+        assertTrue("Synthetic test probe should mirror user's ~93% match, got $simAfterZero", simAfterZero >= 0.91f)
+
+        val establishedCatCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "cat_milo",
+            centroid = existingCatEmb,
+            sampleCount = 12,
+            isNamed = true,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(existingCatEmb, FaceClusteringEngine.FaceAgeBand.STANDARD, 1000L, 1000L))
+        )
+        val rescued = PetRecognitionEngine.findCrossSpeciesEstablishedPetRescue(
+            detectedSpecies = PetRecognitionEngine.PetSpecies.GUINEA_PIG,
+            embedding = mislabeledGpEmb,
+            candidates = listOf(establishedCatCluster),
+            juryVerdict = jitterVerdict
+        )
+        assertNotNull("93%-matching Cat misclassified as GUINEA_PIG MUST be rescued into cat_milo", rescued)
+        assertEquals("cat_milo", rescued?.personId)
+        assertEquals(PetRecognitionEngine.PetSpecies.CAT, rescued?.targetSpecies)
+        assertTrue("Aligned embedding must zero breed slot [0..117]", rescued!!.alignedEmbedding[1] == 0f)
+
+        // Safety guard 1: opposite coat color MUST NOT rescue even with similar pose!
+        val oppositeCoat = FloatArray(42) { -catCoat[it] }
+        val diffCoatProbe = build992PetVec(breedSlot = 1, coatBase = oppositeCoat, spatialBase = catSpatial, dinoBase = catDino, noiseScale = 0.004f)
+        assertNull(
+            "Different-coat animal must NEVER be rescued across species",
+            PetRecognitionEngine.findCrossSpeciesEstablishedPetRescue(
+                detectedSpecies = PetRecognitionEngine.PetSpecies.GUINEA_PIG,
+                embedding = diffCoatProbe,
+                candidates = listOf(establishedCatCluster)
+            )
+        )
+
+        // Safety guard 2: BIRD never rescues into mammal pet cluster!
+        assertNull(
+            "BIRD must NEVER rescue into a mammal pet cluster",
+            PetRecognitionEngine.findCrossSpeciesEstablishedPetRescue(
+                detectedSpecies = PetRecognitionEngine.PetSpecies.BIRD,
+                embedding = mislabeledGpEmb,
+                candidates = listOf(establishedCatCluster)
+            )
+        )
+
+        // Safety guard 3: Hard negative prototype vetoes rescue!
+        val repelledCatCluster = establishedCatCluster.copy(negativePrototypes = listOf(mislabeledGpEmb))
+        assertNull(
+            "Hard negative prototype must veto cross-species rescue",
+            PetRecognitionEngine.findCrossSpeciesEstablishedPetRescue(
+                detectedSpecies = PetRecognitionEngine.PetSpecies.GUINEA_PIG,
+                embedding = mislabeledGpEmb,
+                candidates = listOf(repelledCatCluster)
+            )
+        )
+
+        // 5. Cross-species interactive merge suggestions & Viewer candidate ranking
+        val rankedViewer = FaceClusteringEngine.rankCandidateClustersForFace(
+            embedding = mislabeledGpEmb,
+            candidates = listOf(establishedCatCluster),
+            sourceEntityKind = PersonClusterEntity.KIND_PET_GUINEA_PIG
+        )
+        assertEquals(1, rankedViewer.size)
+        assertEquals("cat_milo", rankedViewer[0].personId)
+        assertTrue("Viewer cross-species ranking must reflect ~93% breed-zeroed similarity", rankedViewer[0].similarity >= 0.91f)
+
+        val orphanGpCluster = FaceClusteringEngine.ClusterCandidate(
+            personId = "gp_orphan",
+            centroid = mislabeledGpEmb,
+            sampleCount = 1,
+            isNamed = false,
+            entityKind = PersonClusterEntity.KIND_PET_GUINEA_PIG,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(mislabeledGpEmb, FaceClusteringEngine.FaceAgeBand.STANDARD, 2000L, 2000L))
+        )
+        val crossSuggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(
+            clusters = listOf(establishedCatCluster, orphanGpCluster)
+        )
+        assertEquals(
+            "Small unnamed misclassified GUINEA_PIG matching established CAT at 93% must appear as merge suggestion",
+            1,
+            crossSuggestions.size
+        )
+    }
 }

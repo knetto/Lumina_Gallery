@@ -337,8 +337,8 @@ object AnimalTaxonomy {
 
     /** ML Kit label text -> taxonomy group, used to cross-check ML Kit's scene labels. */
     fun groupForMlKitLabel(lower: String): Group? = when (lower) {
-        "dog", "puppy", "dog breed" -> Group.DOG
-        "cat", "kitten" -> Group.CAT
+        "dog", "puppy", "dog breed", "canine" -> Group.DOG
+        "cat", "kitten", "feline" -> Group.CAT
         "bird", "parrot", "duck", "chicken", "owl", "eagle", "penguin", "swan", "goose", "seabird" -> Group.BIRD
         "monkey", "primate", "ape" -> Group.PRIMATE
         "horse" -> Group.HORSE
@@ -346,7 +346,8 @@ object AnimalTaxonomy {
         "butterfly" -> Group.BUTTERFLY
         "insect", "bee", "spider" -> Group.INSECT
         "bear" -> Group.BEAR
-        "rabbit" -> Group.RABBIT
+        "rabbit", "bunny", "hare", "rabbits and hares" -> Group.RABBIT
+        "rodent", "guinea pig", "cavy", "hamster" -> Group.RODENT
         "turtle", "reptile", "lizard", "snake" -> Group.REPTILE
         else -> null
     }

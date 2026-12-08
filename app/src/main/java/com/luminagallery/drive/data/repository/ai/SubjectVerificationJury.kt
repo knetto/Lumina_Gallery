@@ -87,8 +87,17 @@ internal object SubjectVerificationJury {
         val reject: Boolean,
         val reason: String,
         val resolvedDomesticConcept: PetConcept? = null,
-        val resolvedDomesticProb: Float = 0f
-    )
+        val resolvedDomesticProb: Float = 0f,
+        val runnerUpDomesticConcept: PetConcept? = null,
+        val runnerUpDomesticProb: Float = 0f,
+        val winnerVsRunnerUpRawMargin: Float? = null,
+        val winnerVsClaimedRawMargin: Float? = null,
+        val tightTopDomesticConcept: PetConcept? = null,
+        val wideTopDomesticConcept: PetConcept? = null,
+        val domesticConceptProbs: Map<PetConcept, Float> = emptyMap()
+    ) {
+        fun probOf(concept: PetConcept): Float? = domesticConceptProbs[concept]
+    }
 
     fun softmax(scores: FloatArray, temperature: Float = DEFAULT_TEMPERATURE): FloatArray {
         if (scores.isEmpty()) return FloatArray(0)
@@ -400,18 +409,38 @@ internal object SubjectVerificationJury {
 
         val pTight = if (tightScores != null && tightScores.size == n) openSetSoftmax(tightScores, temperature) else null
         val pWide = if (wideScores != null && wideScores.size == n) openSetSoftmax(wideScores, temperature) else null
+        fun topDomesticFrom(probs: FloatArray?): PetConcept? {
+            if (probs == null || probs.size != n) return null
+            var bestIdx = -1
+            var bestP = -1f
+            for (i in 0 until n) {
+                if (PetConcept.entries[i].isDomesticPet && probs[i] > bestP) {
+                    bestP = probs[i]
+                    bestIdx = i
+                }
+            }
+            return if (bestIdx >= 0) PetConcept.entries[bestIdx] else null
+        }
+        val tightTopDom = topDomesticFrom(pTight)
+        val wideTopDom = topDomesticFrom(pWide)
+        var usedTightOnlyForDomestic = false
         val p = if (pTight != null && pWide != null && tightScores != null && wideScores != null) {
             var tightDomestic = 0f
             for (i in 0 until n) if (PetConcept.entries[i].isDomesticPet) tightDomestic += pTight[i]
             val wideClutter = pWide[PetConcept.PERSON.ordinal] + pWide[PetConcept.NO_ANIMAL.ordinal]
             // Held / shoulder / lap / couch pet guard: when the tight crop clearly shows a real
             // domestic pet while the 7.3x wide crop is filled with the human owner or living-room
-            // furniture, combine view-level probabilities (preserving softmax shift-invariance!)
-            // keeping domestic/person/no-animal from tight while checking wildlife/livestock/monkey/toy
-            // across tight+wide so stuffed plush toys on a couch are still caught!
+            // furniture, combine view-level probabilities (preserving softmax shift-invariance AND
+            // open-set OOD null-class probability!) keeping domestic/person/no-animal from tight
+            // while checking wildlife/livestock/monkey/toy across tight+wide so stuffed plush toys
+            // on a couch are still caught!
             if (tightDomestic >= 0.44f && wideClutter >= 0.40f) {
+                usedTightOnlyForDomestic = true
                 val blended = FloatArray(n)
                 var sum = 0f
+                var tightSum = 0f
+                for (i in 0 until n) tightSum += pTight[i]
+                val tightOod = (1f - tightSum).coerceAtLeast(0f)
                 for (i in 0 until n) {
                     val v = when (PetConcept.entries[i]) {
                         PetConcept.MONKEY, PetConcept.FARM_ANIMAL, PetConcept.WILD_ZOO_ANIMAL, PetConcept.TOY_OR_STATUE ->
@@ -421,8 +450,9 @@ internal object SubjectVerificationJury {
                     blended[i] = v
                     sum += v
                 }
-                if (sum > 1e-6f) {
-                    val inv = 1f / sum
+                val denom = sum + tightOod
+                if (denom > 1e-6f) {
+                    val inv = 1f / denom
                     for (i in 0 until n) blended[i] *= inv
                 }
                 blended
@@ -432,18 +462,35 @@ internal object SubjectVerificationJury {
         } else {
             fuseViewProbabilities(tightScores, wideScores, n, temperature)
         }
+        val effectiveRawScores: FloatArray? = when {
+            usedTightOnlyForDomestic && tightScores != null && tightScores.size == n -> tightScores
+            tightScores != null && tightScores.size == n && wideScores != null && wideScores.size == n ->
+                FloatArray(n) { i -> (tightScores[i] + wideScores[i]) * 0.5f }
+            tightScores != null && tightScores.size == n -> tightScores
+            wideScores != null && wideScores.size == n -> wideScores
+            else -> null
+        }
         var domestic = 0f
         var topDomIdx = -1
         var topDomP = 0f
+        var runnerDomIdx = -1
+        var runnerDomP = 0f
         var topIdx = -1
         var topP = 0f
+        val domProbMap = LinkedHashMap<PetConcept, Float>(6)
         for (i in 0 until n) {
             val c = PetConcept.entries[i]
             if (c.isDomesticPet) {
                 domestic += p[i]
+                domProbMap[c] = p[i]
                 if (p[i] > topDomP) {
+                    runnerDomIdx = topDomIdx
+                    runnerDomP = topDomP
                     topDomP = p[i]
                     topDomIdx = i
+                } else if (p[i] > runnerDomP) {
+                    runnerDomP = p[i]
+                    runnerDomIdx = i
                 }
             } else if (p[i] > topP) {
                 topP = p[i]
@@ -453,6 +500,13 @@ internal object SubjectVerificationJury {
         val claimedP = p[claimed.ordinal]
         val top = if (topIdx >= 0) PetConcept.entries[topIdx] else null
         val topDom = if (topDomIdx >= 0) PetConcept.entries[topDomIdx] else null
+        val runnerDom = if (runnerDomIdx >= 0) PetConcept.entries[runnerDomIdx] else null
+        val rawVsRunner = if (effectiveRawScores != null && topDomIdx >= 0 && runnerDomIdx >= 0) {
+            effectiveRawScores[topDomIdx] - effectiveRawScores[runnerDomIdx]
+        } else null
+        val rawVsClaimed = if (effectiveRawScores != null && topDomIdx >= 0) {
+            effectiveRawScores[topDomIdx] - effectiveRawScores[claimed.ordinal]
+        } else null
         val minDomestic = if (hasLivestockOrZooInScene) PET_MIN_DOMESTIC_PROB_WILD_SCENE else PET_MIN_DOMESTIC_PROB
         val clearNonPet = topP >= PET_CLEAR_WIN_PROB && topP > domestic
         val primateOrWild = (top == PetConcept.MONKEY || top == PetConcept.WILD_ZOO_ANIMAL || top == PetConcept.FARM_ANIMAL) &&
@@ -473,7 +527,14 @@ internal object SubjectVerificationJury {
             reject = reject,
             reason = reason,
             resolvedDomesticConcept = topDom,
-            resolvedDomesticProb = topDomP
+            resolvedDomesticProb = topDomP,
+            runnerUpDomesticConcept = runnerDom,
+            runnerUpDomesticProb = runnerDomP,
+            winnerVsRunnerUpRawMargin = rawVsRunner,
+            winnerVsClaimedRawMargin = rawVsClaimed,
+            tightTopDomesticConcept = tightTopDom,
+            wideTopDomesticConcept = wideTopDom,
+            domesticConceptProbs = domProbMap
         )
     }
 
@@ -481,12 +542,15 @@ internal object SubjectVerificationJury {
      * Corrects obvious detector species mix-ups (cats curled up or seen from behind that
      * YOLO/ImageNet mislabeled as `DOG`, guinea pigs mislabeled as `RABBIT`/`DOG`/`SMALL_PET`,
      * or rabbits mislabeled as `DOG`/`GUINEA_PIG`) when SigLIP 2 decisively favors another domestic
-     * pet species — using domestic-normalized probability share so human/room clutter in the wide
-     * crop never blocks a clear species correction!
+     * pet species — using domestic-normalized share vs BOTH `claimed` and the `runnerUp` species,
+     * raw cosine separation (preventing `T=112.8` logit jitter flips!), tight+wide view agreement
+     * for unlikely cross-family overrides (`CAT`/`DOG` -> `GUINEA_PIG`/`SMALL_PET`/`RABBIT`),
+     * and upstream detector corroboration awareness!
      */
     fun resolveCorrectedPetSpecies(
         claimed: PetRecognitionEngine.PetSpecies,
-        verdict: PetVerdict
+        verdict: PetVerdict,
+        detectorCorroboratesClaimed: Boolean = false
     ): PetRecognitionEngine.PetSpecies {
         if (verdict.reject) return claimed
         val winner = verdict.resolvedDomesticConcept ?: return claimed
@@ -495,48 +559,149 @@ internal object SubjectVerificationJury {
         val domesticTotal = verdict.domesticPetProb.coerceAtLeast(1e-4f)
         val winnerP = verdict.resolvedDomesticProb
         val claimedP = verdict.claimedSpeciesProb
+        val runnerP = verdict.runnerUpDomesticProb
+        val rivalP = max(claimedP, runnerP)
         val winnerShare = (winnerP / domesticTotal).coerceIn(0f, 1f)
-        val claimedShare = (claimedP / domesticTotal).coerceIn(0f, 1f)
-        val shareMargin = winnerShare - claimedShare
+        val rivalShare = (rivalP / domesticTotal).coerceIn(0f, 1f)
+        val effectiveMargin = winnerShare - rivalShare
+        val rawRunnerMargin = verdict.winnerVsRunnerUpRawMargin
+        val rawClaimedMargin = verdict.winnerVsClaimedRawMargin
+        val tightTop = verdict.tightTopDomesticConcept
+        val wideTop = verdict.wideTopDomesticConcept
+        // When both tight and wide views ran, require view consensus before overriding an
+        // established feline/canine into a rodent/rabbit (wide view reveals cat body/tail/scale!)
+        val bothViewsAgreeWithWinner = tightTop == null || wideTop == null ||
+            (tightTop == winner && wideTop == winner)
 
         return when (winner) {
             PetConcept.CAT -> {
-                // Cats are frequently misclassified as DOG by ImageNet/YOLO from loaf, dark, or rear angles.
-                val ratioFloor = if (claimed == PetRecognitionEngine.PetSpecies.DOG) 1.65f else 1.85f
-                if (winnerP >= 0.28f && winnerShare >= 0.62f && shareMargin >= 0.26f && winnerP >= claimedP * ratioFloor) {
+                // Cats are frequently misclassified as DOG/GUINEA_PIG from loaf, dark, or rear angles.
+                val ratioFloor = when (claimed) {
+                    PetRecognitionEngine.PetSpecies.DOG,
+                    PetRecognitionEngine.PetSpecies.GUINEA_PIG -> 1.65f
+                    else -> 1.85f
+                }
+                val minRaw = if (detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.DOG) 0.011f else 0.007f
+                if (winnerP >= 0.28f && winnerShare >= 0.62f && effectiveMargin >= 0.26f &&
+                    winnerP >= rivalP * ratioFloor &&
+                    (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
+                    (rawClaimedMargin == null || rawClaimedMargin >= minRaw)
+                ) {
                     PetRecognitionEngine.PetSpecies.CAT
                 } else claimed
             }
             PetConcept.DOG -> {
-                if (winnerP >= 0.34f && winnerShare >= 0.68f && shareMargin >= 0.32f && winnerP >= claimedP * 2.0f) {
+                val minRaw = if (detectorCorroboratesClaimed) 0.014f else 0.009f
+                val ratioFloor = if (detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.CAT) 2.8f else 2.0f
+                val minShare = if (detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.CAT) 0.75f else 0.68f
+                if (winnerP >= 0.34f && winnerShare >= minShare && effectiveMargin >= 0.32f &&
+                    winnerP >= rivalP * ratioFloor &&
+                    (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
+                    (rawClaimedMargin == null || rawClaimedMargin >= minRaw)
+                ) {
                     PetRecognitionEngine.PetSpecies.DOG
                 } else claimed
             }
             PetConcept.GUINEA_PIG -> {
-                // Guinea pigs are commonly misclassified as RABBIT, SMALL_PET, or DOG (especially from rear/side).
-                val ratioFloor = if (claimed == PetRecognitionEngine.PetSpecies.SMALL_PET || claimed == PetRecognitionEngine.PetSpecies.RABBIT) {
-                    1.55f
+                // Guinea pigs are commonly misclassified as SMALL_PET or RABBIT, but flipping an
+                // obvious CAT or DOG into GUINEA_PIG requires overwhelming multi-view evidence!
+                if (claimed == PetRecognitionEngine.PetSpecies.SMALL_PET ||
+                    claimed == PetRecognitionEngine.PetSpecies.RABBIT
+                ) {
+                    if (winnerP >= 0.30f && winnerShare >= 0.64f && effectiveMargin >= 0.28f &&
+                        winnerP >= rivalP * 1.65f &&
+                        (rawRunnerMargin == null || rawRunnerMargin >= 0.007f) &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= 0.007f)
+                    ) {
+                        PetRecognitionEngine.PetSpecies.GUINEA_PIG
+                    } else claimed
+                } else if (claimed == PetRecognitionEngine.PetSpecies.CAT ||
+                    claimed == PetRecognitionEngine.PetSpecies.DOG
+                ) {
+                    if (!bothViewsAgreeWithWinner) return claimed
+                    if (detectorCorroboratesClaimed) {
+                        if (winnerP >= 0.65f && winnerShare >= 0.86f && effectiveMargin >= 0.60f &&
+                            winnerP >= rivalP * 6.0f &&
+                            (rawRunnerMargin == null || rawRunnerMargin >= 0.018f) &&
+                            (rawClaimedMargin == null || rawClaimedMargin >= 0.018f)
+                        ) {
+                            PetRecognitionEngine.PetSpecies.GUINEA_PIG
+                        } else claimed
+                    } else {
+                        if (winnerP >= 0.52f && winnerShare >= 0.80f && effectiveMargin >= 0.50f &&
+                            winnerP >= rivalP * 4.0f &&
+                            (rawRunnerMargin == null || rawRunnerMargin >= 0.014f) &&
+                            (rawClaimedMargin == null || rawClaimedMargin >= 0.014f)
+                        ) {
+                            PetRecognitionEngine.PetSpecies.GUINEA_PIG
+                        } else claimed
+                    }
                 } else {
-                    1.80f
+                    if (winnerP >= 0.48f && winnerShare >= 0.78f && effectiveMargin >= 0.45f &&
+                        winnerP >= rivalP * 3.5f &&
+                        (rawRunnerMargin == null || rawRunnerMargin >= 0.013f)
+                    ) {
+                        PetRecognitionEngine.PetSpecies.GUINEA_PIG
+                    } else claimed
                 }
-                if (winnerP >= 0.28f && winnerShare >= 0.60f && shareMargin >= 0.24f && winnerP >= claimedP * ratioFloor) {
-                    PetRecognitionEngine.PetSpecies.GUINEA_PIG
-                } else claimed
             }
             PetConcept.RABBIT -> {
-                if (winnerP >= 0.30f && winnerShare >= 0.64f && shareMargin >= 0.28f && winnerP >= claimedP * 1.85f) {
-                    PetRecognitionEngine.PetSpecies.RABBIT
-                } else claimed
+                if (claimed == PetRecognitionEngine.PetSpecies.CAT ||
+                    claimed == PetRecognitionEngine.PetSpecies.DOG
+                ) {
+                    if (!bothViewsAgreeWithWinner) return claimed
+                    val minP = if (detectorCorroboratesClaimed) 0.62f else 0.50f
+                    val minShare = if (detectorCorroboratesClaimed) 0.85f else 0.78f
+                    val minMargin = if (detectorCorroboratesClaimed) 0.56f else 0.46f
+                    val ratioFloor = if (detectorCorroboratesClaimed) 5.5f else 3.5f
+                    val minRaw = if (detectorCorroboratesClaimed) 0.017f else 0.013f
+                    if (winnerP >= minP && winnerShare >= minShare && effectiveMargin >= minMargin &&
+                        winnerP >= rivalP * ratioFloor &&
+                        (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= minRaw)
+                    ) {
+                        PetRecognitionEngine.PetSpecies.RABBIT
+                    } else claimed
+                } else {
+                    if (winnerP >= 0.30f && winnerShare >= 0.64f && effectiveMargin >= 0.28f &&
+                        winnerP >= rivalP * 1.85f &&
+                        (rawRunnerMargin == null || rawRunnerMargin >= 0.008f) &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= 0.008f)
+                    ) {
+                        PetRecognitionEngine.PetSpecies.RABBIT
+                    } else claimed
+                }
             }
             PetConcept.SMALL_PET -> {
-                if (claimed != PetRecognitionEngine.PetSpecies.GUINEA_PIG &&
-                    winnerP >= 0.34f && winnerShare >= 0.68f && shareMargin >= 0.32f && winnerP >= claimedP * 2.1f
+                if (claimed == PetRecognitionEngine.PetSpecies.GUINEA_PIG) return claimed
+                if (claimed == PetRecognitionEngine.PetSpecies.CAT ||
+                    claimed == PetRecognitionEngine.PetSpecies.DOG
+                ) {
+                    if (!bothViewsAgreeWithWinner) return claimed
+                    val minP = if (detectorCorroboratesClaimed) 0.65f else 0.54f
+                    val minShare = if (detectorCorroboratesClaimed) 0.86f else 0.80f
+                    val minMargin = if (detectorCorroboratesClaimed) 0.60f else 0.50f
+                    val ratioFloor = if (detectorCorroboratesClaimed) 6.0f else 4.0f
+                    val minRaw = if (detectorCorroboratesClaimed) 0.018f else 0.014f
+                    if (winnerP >= minP && winnerShare >= minShare && effectiveMargin >= minMargin &&
+                        winnerP >= rivalP * ratioFloor &&
+                        (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= minRaw)
+                    ) {
+                        PetRecognitionEngine.PetSpecies.SMALL_PET
+                    } else claimed
+                } else if (winnerP >= 0.34f && winnerShare >= 0.68f && effectiveMargin >= 0.32f &&
+                    winnerP >= rivalP * 2.1f &&
+                    (rawRunnerMargin == null || rawRunnerMargin >= 0.009f)
                 ) {
                     PetRecognitionEngine.PetSpecies.SMALL_PET
                 } else claimed
             }
             PetConcept.PET_BIRD -> {
-                if (winnerP >= 0.32f && winnerShare >= 0.68f && shareMargin >= 0.32f && winnerP >= claimedP * 2.2f) {
+                if (winnerP >= 0.32f && winnerShare >= 0.68f && effectiveMargin >= 0.32f &&
+                    winnerP >= rivalP * 2.2f &&
+                    (rawRunnerMargin == null || rawRunnerMargin >= 0.010f)
+                ) {
                     PetRecognitionEngine.PetSpecies.BIRD
                 } else claimed
             }
