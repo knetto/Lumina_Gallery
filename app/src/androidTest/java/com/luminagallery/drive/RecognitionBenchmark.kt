@@ -12,6 +12,12 @@ import android.os.Bundle
 import androidx.core.content.FileProvider
 import androidx.room.Room
 import com.luminagallery.drive.data.local.GalleryDatabase
+import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
+import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
+import com.luminagallery.drive.data.local.entity.SavedPersonMemoryEntity
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.domain.model.ExifMetadata
@@ -46,10 +52,124 @@ class RecognitionBenchmark : Instrumentation() {
 
     override fun onStart() {
         waitForIdleSync()
-        val result = runCatching { runBlocking { scanFixtures() } }
+        val result = runCatching {
+            when (mode) {
+                "petCrop" -> checkPetAvatarOwnership()
+                "semanticCache" -> runBlocking { checkSemanticCacheWrites() }
+                "confirmation" -> runBlocking { checkConfirmationLearning() }
+                else -> runBlocking { scanFixtures() }
+            }
+        }
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle().apply {
             putString("stream", result.fold({ "Scored $it fixtures" }, { it.stackTraceToString() }))
         })
+    }
+
+    private fun checkPetAvatarOwnership(): Int {
+        val sizes = listOf(32, 96, 192)
+        for (size in sizes) {
+            val mutable = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val source = try {
+                mutable.eraseColor(Color.MAGENTA)
+                checkNotNull(mutable.copy(Bitmap.Config.ARGB_8888, false))
+            } finally {
+                mutable.recycle()
+            }
+            try {
+                val avatar = SmartRecognitionManager.createPetAvatarBitmap(source, FaceBox(0f, 0f, 1f, 1f))
+                try {
+                    check(avatar !== source && avatar.width == 192 && avatar.height == 192)
+                } finally {
+                    avatar.recycle()
+                }
+                check(!source.isRecycled && source.getPixel(0, 0) == Color.MAGENTA)
+            } finally {
+                source.recycle()
+            }
+        }
+        return sizes.size
+    }
+
+    private suspend fun checkSemanticCacheWrites(): Int {
+        val app = targetContext.applicationContext
+        val db = Room.inMemoryDatabaseBuilder(app, GalleryDatabase::class.java).build()
+        try {
+            val dao = db.smartRecognitionDao()
+            val initial = PhotoSmartIndexEntity("photo", 5, 1, "Portrait", "portrait", false, 10)
+            val rescan = initial.copy(faceCount = 3, labelsCsv = "Family", labelSearchTokens = "family", indexedAtEpochMs = 20)
+            val embedding = byteArrayOf(2, 4, 6)
+            dao.upsertSmartIndex(listOf(initial))
+            dao.upsertSmartIndex(listOf(rescan))
+            check(dao.cacheSemanticEmbeddingForScan("photo", initial.indexedAtEpochMs, embedding) == 0)
+            check(dao.getSmartIndexForPhoto("photo") == rescan)
+            check(dao.cacheSemanticEmbeddingForScan("photo", rescan.indexedAtEpochMs, embedding) == 1)
+            check(dao.cacheSemanticEmbeddingForScan("photo", rescan.indexedAtEpochMs, byteArrayOf(1, 1, 1)) == 0)
+            check(dao.getSmartIndexForPhoto("photo") == rescan.copy(semanticEmbeddingBlob = embedding))
+            check(dao.cacheSemanticEmbeddingForScan("missing", rescan.indexedAtEpochMs, embedding) == 0)
+            check(dao.getSmartIndexForPhoto("missing") == null)
+        } finally {
+            db.close()
+        }
+        return 3
+    }
+
+    private suspend fun checkConfirmationLearning(): Int {
+        val app = targetContext.applicationContext as LuminaApplication
+        val db = Room.inMemoryDatabaseBuilder(app, GalleryDatabase::class.java).build()
+        val c = app.container
+        val manager = SmartRecognitionManager(app, db, c.localMediaRepository, c.offlineMediaManager,
+            c.preferencesManager, c.okHttpClient, c.driveApiService, c.networkMonitor)
+        try {
+            val dao = db.smartRecognitionDao()
+            val cases = listOf(PersonClusterEntity.KIND_HUMAN to 512, PersonClusterEntity.KIND_PET_DOG to 608)
+            for ((kind, dimension) in cases) {
+                val memoryId = "$kind-memory"
+                val core = FloatArray(dimension).apply { this[0] = 1f }
+                val confirmed = FloatArray(dimension).apply {
+                    this[0] = 0.6f
+                    this[1] = 0.8f
+                }
+                val unrelated = FloatArray(dimension).apply { this[2] = 1f }
+                val negatives = FaceClusteringEngine.encodeNegativePrototypes(listOf(confirmed, unrelated))
+                val oldPrototypes = FaceClusteringEngine.encodePrototypes(listOf(FaceClusteringEngine.FacePrototype(core)))
+                dao.upsertPerson(PersonClusterEntity(kind, name = kind, centroidBlob = FaceClusteringEngine.encodeEmbedding(core),
+                    updatedAtEpochMs = 1, memoryId = memoryId, entityKind = kind, prototypesBlob = oldPrototypes,
+                    negativePrototypesBlob = negatives))
+                dao.upsertSavedPersonMemory(SavedPersonMemoryEntity(memoryId, name = kind, updatedAtEpochMs = 1,
+                    entityKind = kind, negativePrototypesBlob = negatives))
+                val face = DetectedFaceEntity("$kind-face", "$kind-photo", kind, FaceClusteringEngine.encodeEmbedding(confirmed),
+                    0.1f, 0.1f, 0.3f, 0.3f, 0.85f, null, detectedAtEpochMs = 1)
+                val blurry = face.copy(faceId = "$kind-blurry", itemId = "$kind-blurry-photo", isNoDrift = true)
+                dao.upsertFaces(listOf(face, blurry))
+                val oldExclusion = SavedPersonAnchorEntity("$kind-previous-exclusion", memoryId, face.itemId,
+                    0.1f, 0.1f, 0.3f, 0.3f, kind, isUserAssigned = true, isExcluded = true, qualityScore = 0.85f,
+                    updatedAtEpochMs = 1)
+                val otherExclusion = oldExclusion.copy(anchorId = "$kind-other-exclusion", bboxLeft = 0.7f, bboxRight = 0.9f)
+                dao.upsertSavedPersonAnchors(listOf(oldExclusion, otherExclusion))
+
+                manager.confirmUncertainFaceForPerson(kind, face.faceId)
+                val learned = checkNotNull(dao.getPersonById(kind))
+                check(dao.getFaceById(face.faceId)?.isUserConfirmed == true)
+                check(learned.centroidBlob.contentEquals(FaceClusteringEngine.encodeEmbedding(core)))
+                val positiveBank = FaceClusteringEngine.decodePrototypes(learned.prototypesBlob)
+                check(positiveBank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, confirmed) > 0.98f })
+                check(FaceClusteringEngine.decodeNegativePrototypes(learned.negativePrototypesBlob).single().contentEquals(unrelated))
+                val memory = checkNotNull(dao.getSavedPersonMemoryById(memoryId))
+                check(memory.negativePrototypesBlob.contentEquals(learned.negativePrototypesBlob))
+                val anchors = dao.getAnchorsForMemory(memoryId)
+                check(anchors.any { it.itemId == face.itemId && it.isUserAssigned && !it.isExcluded })
+                check(anchors.filter { it.isExcluded }.single().anchorId == otherExclusion.anchorId)
+
+                manager.confirmUncertainFaceForPerson(kind, face.faceId)
+                manager.confirmUncertainFaceForPerson(kind, blurry.faceId)
+                check(dao.getFaceById(blurry.faceId)?.isUserConfirmed == true)
+                check(dao.getAnchorsForMemory(memoryId).any { it.itemId == blurry.itemId && it.isUserAssigned && !it.isExcluded })
+                check(checkNotNull(dao.getPersonById(kind)).prototypesBlob.contentEquals(learned.prototypesBlob))
+            }
+            return cases.size
+        } finally {
+            db.close()
+        }
     }
 
     private suspend fun scanFixtures(): Int {
@@ -74,6 +194,7 @@ class RecognitionBenchmark : Instrumentation() {
         val c = app.container
         val manager = SmartRecognitionManager(isolated, db, c.localMediaRepository, c.offlineMediaManager,
             c.preferencesManager, c.okHttpClient, c.driveApiService, c.networkMonitor)
+        var knownPrintReference: PersonClusterEntity? = null
         try {
             File(root, resultsName).bufferedWriter().use { out ->
                 for (file in fixtures) {
@@ -128,8 +249,14 @@ class RecognitionBenchmark : Instrumentation() {
                     }
                     val traceLines = if (enableTrace) ArrayList<String>(32) else null
                     manager.diagnosticTraceSink = if (traceLines != null) { line -> traceLines.add(line) } else null
+                    var initialFaceCount: Int? = null
                     val labels = try {
-                        manager.analyzePhotoOnDemand(item)
+                        val initialLabels = manager.analyzePhotoOnDemand(item)
+                        if (mode == "rescan") {
+                            initialFaceCount = manager.getActiveFacesForPhotos(listOf(item.id)).size
+                            manager.rescanPhotoDeep(item)
+                        }
+                        initialLabels
                     } finally {
                         manager.diagnosticTraceSink = null
                     }
@@ -137,6 +264,22 @@ class RecognitionBenchmark : Instrumentation() {
                         "No index entry for ${file.name} (${file.length()} bytes)."
                     }
                     val faces = manager.getActiveFacesForPhotos(listOf(item.id))
+                    if (mode == "knownPrint") {
+                        val dao = db.smartRecognitionDao()
+                        val personId = checkNotNull(faces.single().personId)
+                        val person = checkNotNull(dao.getPersonById(personId))
+                        if (file.name.startsWith("00-reference")) {
+                            val named = person.copy(name = "Fixture reference")
+                            dao.upsertPerson(named)
+                            knownPrintReference = named
+                        } else {
+                            val reference = checkNotNull(knownPrintReference)
+                            check(personId == reference.personId && faces.single().isNoDrift)
+                            check(person.centroidBlob.contentEquals(reference.centroidBlob))
+                            check(person.prototypesBlob.contentEquals(reference.prototypesBlob))
+                            check(person.coverFaceId == reference.coverFaceId)
+                        }
+                    }
                     val boxes = faces.associate { it.faceId to FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom) }
                     val faceById = faces.associateBy { it.faceId }
                     val petIds = boxes.keys.filterTo(HashSet()) { it.contains("_pet") }
@@ -155,6 +298,7 @@ class RecognitionBenchmark : Instrumentation() {
                     }
                     val rowObj = JSONObject().put("file", file.name).put("labels", JSONArray(labels))
                         .put("subjects", subjects)
+                    if (initialFaceCount != null) rowObj.put("initialFaceCount", initialFaceCount)
                     if (traceLines != null) rowObj.put("trace", JSONArray(traceLines))
                     out.appendLine(rowObj.toString())
                     out.flush()

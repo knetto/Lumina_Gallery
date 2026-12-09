@@ -1222,6 +1222,31 @@ object FaceClusteringEngine {
         return true
     }
 
+    /** A blurred group crop can reach the embedding check if its edges still carry detail. */
+    internal fun hasReadableGroupFaceDetail(
+        minSidePx: Float,
+        sharpness: Float,
+        contrast: Float,
+        edgeAcuity: Float,
+        minAxisEdgeAcuity: Float,
+        maxAxisEdgeAcuity: Float
+    ): Boolean = minSidePx >= 28f && sharpness >= 7.5f && contrast >= 14f && edgeAcuity >= 22f &&
+        minAxisEdgeAcuity >= 10f && maxAxisEdgeAcuity >= minAxisEdgeAcuity &&
+        minAxisEdgeAcuity >= maxAxisEdgeAcuity * 0.42f
+
+    /** Low contrast can come from exposure. Require actual detail in both directions. */
+    internal fun hasReadableShadowDetail(
+        meanLuma: Float,
+        sharpness: Float,
+        contrast: Float,
+        edgeAcuity: Float,
+        minAxisEdgeAcuity: Float,
+        maxAxisEdgeAcuity: Float
+    ): Boolean = meanLuma in 12f..92f && contrast in 6f..16f && sharpness >= 4.8f &&
+        edgeAcuity >= max(9f, contrast * 0.85f) && sharpness >= edgeAcuity * 0.42f &&
+        minAxisEdgeAcuity >= 5.5f && maxAxisEdgeAcuity >= minAxisEdgeAcuity &&
+        minAxisEdgeAcuity >= maxAxisEdgeAcuity * 0.60f
+
     /**
      * Detects when a photo's subjects are predominantly oriented sideways (`±90°`) or upside down
      * (`180°`) from pre-tile candidate roll angles (`eulerZ`) so tiled group detection can rotate
@@ -1926,6 +1951,61 @@ object FaceClusteringEngine {
      */
     fun classifyFaceSalience(faces: List<FaceSalienceInput>): Map<Int, FaceSalienceTier> =
         classifyFaceSalienceDetailed(faces).mapValues { it.value.tier }
+
+    internal fun hasDiningSceneCue(photoLabels: List<Pair<String, Float>>): Boolean =
+        photoLabels.any { (label, score) ->
+            score >= 0.72f && when (label.trim().lowercase(Locale.ROOT)) {
+                "tableware", "meal", "dinner", "dining" -> true
+                else -> false
+            }
+        }
+
+    /** A near-camera face can dominate whole-photo saliency while the seated group forms its own row. */
+    internal fun seatedGroupPeerIndices(faces: List<FaceSalienceInput>): Set<Int> {
+        val candidates = faces.filter {
+            it.box.width in 0.032f..0.15f && it.absEulerY <= 58f && it.aiDepthScore >= 0f &&
+                it.matchedPersonHeight >= 0.28f && it.yoloPersonScore >= 0.68f && it.rawFeatureNorm >= 20f
+        }
+        if (candidates.size < 3) return emptySet()
+        val peers = HashSet<Int>()
+        for (center in candidates) {
+            if (center.absEulerY > 32f || center.sharpnessScore < 8.5f || center.edgeAcuityScore < 16f) continue
+            val nearby = candidates.filter { other ->
+                other.index != center.index &&
+                    abs(other.box.centerX - center.box.centerX) in 0.025f..0.28f &&
+                    abs(other.box.centerY - center.box.centerY) <= 0.12f &&
+                    abs(other.aiDepthScore - center.aiDepthScore) <= 0.24f &&
+                    other.box.width in (center.box.width * 0.50f)..(center.box.width * 2f)
+            }
+            if (nearby.size >= 2 &&
+                (nearby.maxOf { it.box.centerX } - nearby.minOf { it.box.centerX }) >= 0.07f
+            ) {
+                peers.add(center.index)
+                nearby.mapTo(peers) { it.index }
+            }
+        }
+        return peers
+    }
+
+    /** A page of small printed portraits can trigger both the face and person detectors. */
+    internal fun isPrintedPortraitLayout(
+        photoLabels: List<Pair<String, Float>>,
+        faces: List<FaceSalienceInput>
+    ): Boolean {
+        val hasPosterCue = photoLabels.any { (label, score) -> score >= 0.80f && label.trim().equals("Poster", true) }
+        if (faces.size < 3 || !hasPosterCue) return false
+        val hasPageLayoutCue = photoLabels.any { (label, score) ->
+            score >= 0.55f && when (label.trim().lowercase(Locale.ROOT)) {
+                "news", "text", "document", "flyer" -> true
+                else -> false
+            }
+        }
+        if (!hasPageLayoutCue) return false
+        val smallPortraitCount = faces.count { it.box.width <= 0.075f && it.matchedPersonHeight <= 0.25f }
+        return smallPortraitCount * 4 >= faces.size * 3 && faces.none {
+            it.box.width >= 0.085f && (it.aiSubjectSaliency >= 0.50f || it.matchedPersonHeight >= 0.35f)
+        }
+    }
 
     fun classifyFaceSalienceDetailed(faces: List<FaceSalienceInput>): Map<Int, FaceSalienceDecision> {
         if (faces.isEmpty()) return emptyMap()

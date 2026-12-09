@@ -11528,4 +11528,68 @@ class SmartRecognitionTest {
             SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.CAT, tightGpWideDogVerdict, true)
         )
     }
+    @Test
+    fun `group blur recovery requires readable detail on both axes`() {
+        assertTrue(FaceClusteringEngine.hasReadableGroupFaceDetail(41f, 9f, 25.1f, 30.8f, 14f, 28.7f))
+        assertTrue(FaceClusteringEngine.hasReadableGroupFaceDetail(44f, 8.7f, 22.5f, 28.9f, 13.9f, 26.4f))
+        assertFalse(FaceClusteringEngine.hasReadableGroupFaceDetail(44f, 8.7f, 22.5f, 28.9f, 11f, 36f))
+        assertFalse(FaceClusteringEngine.hasReadableGroupFaceDetail(27f, 9f, 25.1f, 30.8f, 14f, 28.7f))
+        assertFalse(FaceClusteringEngine.hasReadableGroupFaceDetail(44f, 5f, 25.1f, 30.8f, 14f, 28.7f))
+    }
+
+    @Test
+    fun `poster layout suppression needs a page cue and small portraits without a foreground subject`() {
+        val printedFaces = List(8) { index ->
+            val x = 0.1f + index * 0.10f
+            FaceClusteringEngine.FaceSalienceInput(
+                index = index,
+                box = PersonMemoryEngine.FaceBox(x, 0.20f, x + 0.05f, 0.28f),
+                matchedPersonHeight = 0.19f,
+                aiSubjectSaliency = 0.03f
+            )
+        }
+        val poster = listOf("Poster" to 0.83f, "News" to 0.62f)
+        assertTrue(FaceClusteringEngine.isPrintedPortraitLayout(poster, printedFaces))
+        assertFalse(FaceClusteringEngine.isPrintedPortraitLayout(poster.take(1), printedFaces))
+        val foreground = printedFaces.first().copy(
+            box = PersonMemoryEngine.FaceBox(0.39f, 0.30f, 0.52f, 0.51f),
+            matchedPersonHeight = 0.70f,
+            aiSubjectSaliency = 0.81f
+        )
+        assertFalse(FaceClusteringEngine.isPrintedPortraitLayout(poster, printedFaces + foreground))
+    }
+
+    @Test
+    fun `seated guests can form a group behind a close face`() {
+        fun guest(index: Int, x: Float, y: Float, width: Float, depth: Float, yaw: Float = 12f) =
+            FaceClusteringEngine.FaceSalienceInput(
+                index = index,
+                box = PersonMemoryEngine.FaceBox(x, y, x + width, y + width * 1.6f),
+                sharpnessScore = 13f,
+                edgeAcuityScore = 26f,
+                matchedPersonHeight = 0.60f,
+                aiDepthScore = depth,
+                absEulerY = yaw,
+                rawFeatureNorm = 23f,
+                yoloPersonScore = 0.89f
+            )
+        val nearFace = guest(0, 0.79f, 0.25f, 0.20f, 0.96f)
+        val guests = listOf(
+            guest(1, 0.02f, 0.41f, 0.08f, 0.29f, yaw = 55f),
+            guest(2, 0.21f, 0.47f, 0.07f, 0.20f),
+            guest(3, 0.43f, 0.48f, 0.04f, 0.03f)
+        )
+        val distantBystander = guest(4, 0.38f, 0.28f, 0.035f, 0.01f)
+        assertEquals(setOf(1, 2, 3), FaceClusteringEngine.seatedGroupPeerIndices(guests + nearFace + distantBystander))
+        assertTrue(FaceClusteringEngine.seatedGroupPeerIndices(guests.take(2) + nearFace).isEmpty())
+        assertTrue(FaceClusteringEngine.hasDiningSceneCue(listOf("Tableware" to 0.89f)))
+        assertFalse(FaceClusteringEngine.hasDiningSceneCue(listOf("Crowd" to 0.99f, "Meal" to 0.40f)))
+    }
+
+    @Test
+    fun `shadow recovery distinguishes bilateral detail from a smeared dark crop`() {
+        assertTrue(FaceClusteringEngine.hasReadableShadowDetail(48f, 5.3f, 7.4f, 10.4f, 6.4f, 8.3f))
+        assertFalse(FaceClusteringEngine.hasReadableShadowDetail(48f, 5.3f, 7.4f, 10.4f, 4f, 12f))
+        assertFalse(FaceClusteringEngine.hasReadableShadowDetail(48f, 2f, 7.4f, 10.4f, 6.4f, 8.3f))
+    }
 }

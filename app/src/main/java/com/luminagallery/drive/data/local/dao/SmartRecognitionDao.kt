@@ -250,6 +250,13 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM photo_smart_index WHERE itemId = :itemId LIMIT 1")
     fun observeSmartIndexForPhoto(itemId: String): Flow<PhotoSmartIndexEntity?>
 
+    @Query("""
+        UPDATE photo_smart_index SET semanticEmbeddingBlob = :embedding
+        WHERE itemId = :itemId AND indexedAtEpochMs = :indexedAtEpochMs
+          AND length(semanticEmbeddingBlob) != length(:embedding)
+    """)
+    suspend fun cacheSemanticEmbeddingForScan(itemId: String, indexedAtEpochMs: Long, embedding: ByteArray): Int
+
     @Query("SELECT * FROM photo_smart_index WHERE itemId = :itemId LIMIT 1")
     suspend fun getSmartIndexForPhoto(itemId: String): PhotoSmartIndexEntity?
 
