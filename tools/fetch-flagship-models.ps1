@@ -34,10 +34,10 @@ $models = @(
         MinBytes = 20000000
     },
     @{
-        Name = 'pet_embedder_dinov2_base_int8.onnx'
-        Cache = Join-Path $cacheDir 'dinov2_base_uint8.onnx'
-        Url = 'https://huggingface.co/onnx-community/dinov2-base-ONNX/resolve/main/onnx/model_uint8.onnx'
-        MinBytes = 82000000
+        Name = 'pet_embedder_dinov2_small_int8.onnx'
+        Cache = Join-Path $cacheDir 'dinov2_small_int8.onnx'
+        Url = 'https://huggingface.co/onnx-community/dinov2-small-ONNX/resolve/main/onnx/model_int8.onnx'
+        MinBytes = 20000000
     },
     @{
         Name = 'siglip2_base_256_vision_int8.onnx'

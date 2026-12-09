@@ -183,7 +183,9 @@ object AnimalTaxonomy {
         /** Most likely specific class index inside the dominant group (for search, e.g. "macaque"). */
         val dominantTopIndex: Int,
         /** Summed probability across ImageNet infant-gear classes (`bib`, `diaper`, `crib`, etc.). */
-        val infantCueMass: Float = 0f
+        val infantCueMass: Float = 0f,
+        /** Summed probability across ImageNet sports/motorcycle helmet classes (`518`, `560`). */
+        val sportsHelmetMass: Float = 0f
     ) {
         fun massOf(group: Group): Float = masses[group] ?: 0f
         val primateMass: Float get() = massOf(Group.PRIMATE)
@@ -214,6 +216,8 @@ object AnimalTaxonomy {
         }
         var fake = 0f
         for (i in FAKE_FACE_INDICES) if (i < probs.size) fake += probs[i]
+        val sportsHelmet = (if (518 < probs.size) probs[518].coerceAtLeast(0f) else 0f) +
+            (if (560 < probs.size) probs[560].coerceAtLeast(0f) else 0f)
         var infant = 0f
         for (i in INFANT_CUE_INDICES) if (i < probs.size) infant += probs[i]
 
@@ -234,7 +238,8 @@ object AnimalTaxonomy {
             runnerUpMass = second,
             parrotShareOfBirds = if (birdMass > 0f) parrot / birdMass else 0f,
             dominantTopIndex = top?.key?.let { bestIndex[it] } ?: -1,
-            infantCueMass = infant
+            infantCueMass = infant,
+            sportsHelmetMass = sportsHelmet
         )
     }
 
@@ -292,32 +297,51 @@ object AnimalTaxonomy {
 
         // Monkeys / apes are by far the most common false positive for a human face detector,
         // EXCEPT EfficientNet-Lite2 can emit biased 0.15..0.40 primate mass on real darker-skinned
-        // humans! When YOLO + SCRFD strongly confirm a standing human AND SigLIP 2 Jury is active,
-        // defer < 0.65 primate mass to SigLIP 2's dedicated REAL_HUMAN vs MONKEY judge!
-        val minPrimateVeto = if (deferAmbiguousToJury && yoloPersonScore >= 0.65f && neuralFaceConfidence >= 0.72f) {
-            0.65f
-        } else {
-            0.10f
+        // humans AND smears 0.50..0.80 noisy animal mass across 398 animal classes on tiny 18-34px
+        // group faces! When SigLIP 2 Jury is active on a non-animal confirmed human group photo,
+        // defer ambiguous crops to SigLIP 2's REAL_HUMAN >= 0.72 backstop instead of hard-dropping!
+        val wholePhotoIsNonAnimal = wholePhoto != null &&
+            wholePhoto.animalMass < 0.25f &&
+            wholePhoto.primateMass < 0.10f
+        val deferGroupAnimalToJury = deferAmbiguousToJury &&
+            isConfirmedHumanGroupScene &&
+            wholePhotoIsNonAnimal &&
+            (yoloPersonScore >= 0.35f || (neuralFaceConfidence >= 0.70f && crop.dominantMass < 0.45f))
+
+        val minPrimateVeto = when {
+            deferAmbiguousToJury && yoloPersonScore >= 0.65f && neuralFaceConfidence >= 0.72f -> 0.65f
+            deferGroupAnimalToJury -> 0.40f
+            else -> 0.10f
         }
         if (crop.primateMass >= minPrimateVeto && crop.primateMass > humanEvidence * 0.8f) return true
         // Any clearly animal crop (dogs, cats, birds ... summed over all breeds / species).
-        // When YOLO + SCRFD already confirmed a standing human body & strong human face, curly hair
-        // or fur-trimmed coats can leak 0.25..0.38 dog/fur mass — require >= 0.45f before vetoing!
         val confirmedStandingHuman = yoloPersonScore >= 0.62f && neuralFaceConfidence >= 0.78f
-        val minAnimalMass = if (confirmedStandingHuman) 0.45f else 0.30f
+        val minAnimalMass = when {
+            deferGroupAnimalToJury && (crop.dominantMass < 0.55f || yoloPersonScore >= 0.45f) -> 0.85f
+            deferGroupAnimalToJury -> 0.65f
+            confirmedStandingHuman -> 0.45f
+            else -> 0.30f
+        }
         if (crop.animalMass >= minAnimalMass && crop.animalMass > humanEvidence * 1.5f) return true
-        if (yoloSawNoPerson && crop.animalMass >= 0.22f && crop.animalMass > semanticHumanEvidence * 1.3f) return true
+        if (yoloSawNoPerson && !deferGroupAnimalToJury && crop.animalMass >= 0.22f && crop.animalMass > semanticHumanEvidence * 1.3f) return true
         // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles:
-        // when YOLO + SCRFD confirm a real living human AND SigLIP 2 Jury is active, defer moderate
-        // fakeFaceMass (0.22..0.62 — e.g. football helmets or overexposed pale selfies triggering
-        // ImageNet "mask") to SigLIP 2 Jury!
-        val minFakeFaceVeto = if (deferAmbiguousToJury && yoloPersonScore >= 0.65f && neuralFaceConfidence >= 0.75f) {
-            0.62f
+        // when YOLO + SCRFD or a confirmed human group confirm a living athlete wearing a football/crash
+        // helmet AND SigLIP 2 Jury is active, exclude sports helmets from pre-Jury hard veto!
+        val allowSportsHelmetDeferral = deferAmbiguousToJury &&
+            (yoloPersonScore >= 0.45f || isConfirmedHumanGroupScene) &&
+            neuralFaceConfidence >= 0.58f
+        val effectiveFakeFaceMass = if (allowSportsHelmetDeferral) {
+            (crop.fakeFaceMass - crop.sportsHelmetMass).coerceAtLeast(0f)
+        } else {
+            crop.fakeFaceMass
+        }
+        val minFakeFaceVeto = if (deferAmbiguousToJury && yoloPersonScore >= 0.55f && neuralFaceConfidence >= 0.68f) {
+            0.65f
         } else {
             0.22f
         }
-        if (crop.fakeFaceMass >= minFakeFaceVeto && crop.fakeFaceMass > humanEvidence) return true
-        if (yoloSawNoPerson && crop.fakeFaceMass >= 0.18f && crop.fakeFaceMass > semanticHumanEvidence) return true
+        if (effectiveFakeFaceMass >= minFakeFaceVeto && effectiveFakeFaceMass > humanEvidence) return true
+        if (yoloSawNoPerson && effectiveFakeFaceMass >= 0.18f && effectiveFakeFaceMass > semanticHumanEvidence) return true
         // Purely inanimate object crop where ML Kit ran and saw zero strong human portrait cues
         // (or saw zero labels at all on a dim/monochrome object while YOLOv8n-seg confirmed no person!).
         if (!isConfirmedHumanGroupScene &&

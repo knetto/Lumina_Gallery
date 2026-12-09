@@ -124,10 +124,10 @@ internal object DepthSubjectScorer {
         val minBoxDimPx: Int = 24,
         val minRelDim: Float = 0.25f
     ) {
-        // Depth Anything V2 ViT-S/14 runs on a 518×518 grid (14px patches): faces smaller than ~3.6%
-        // of the frame span < 1.3 patches where bilinear upsampling washes out genuine 3D nose relief!
+        // Depth Anything V2 ViT-S/14 runs on a 252×252 grid (14px patches = 5.56% of width): faces
+        // smaller than ~5.2% or 10px span < 1 ViT patch where bilinear upsampling flattens real 3D noses!
         private val hasEnoughDepthResolution: Boolean
-            get() = minRelDim >= 0.036f && minBoxDimPx >= 4
+            get() = minRelDim >= 0.052f && minBoxDimPx >= 10
 
         val isLikelyFlatPrintedPlane: Boolean
             get() = hasEnoughDepthResolution && innerMedian >= 0.20f && (

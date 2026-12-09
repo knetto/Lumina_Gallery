@@ -55,8 +55,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
 
     val activeModelAssetName: String
         get() = when {
-            AiModelStorage.hasModel(context, DINOV2_BASE_ASSET_NAME, minBytes = 5_000_000L) -> DINOV2_BASE_ASSET_NAME
             AiModelStorage.hasModel(context, DINOV2_ASSET_NAME, minBytes = 5_000_000L) -> DINOV2_ASSET_NAME
+            AiModelStorage.hasModel(context, DINOV2_BASE_ASSET_NAME, minBytes = 5_000_000L) -> DINOV2_BASE_ASSET_NAME
             else -> MODEL_ASSET_NAME
         }
 

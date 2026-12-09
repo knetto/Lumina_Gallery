@@ -61,10 +61,10 @@ object PetRecognitionEngine {
     const val PET_DEEP_BIRD_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.46f
 
     /** Cosine similarity thresholds for 608-dim DINOv2-Small-INT8 + zero-centered coat pet embeddings. */
-    const val PET_DINOV2_SINGLETON_MATCH_THRESHOLD: Float = 0.75f
-    const val PET_DINOV2_CLUSTER_MATCH_THRESHOLD: Float = 0.71f
-    const val PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.78f
-    const val PET_DINOV2_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.64f
+    const val PET_DINOV2_SINGLETON_MATCH_THRESHOLD: Float = 0.735f
+    const val PET_DINOV2_CLUSTER_MATCH_THRESHOLD: Float = 0.695f
+    const val PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.765f
+    const val PET_DINOV2_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.635f
     /** Cat-specific 608-dim dual-crop DINOv2 thresholds calibrated above same-breed different-cat p95/p99 (0.779/0.817) so every individual cat stays separate! */
     const val PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.815f
     const val PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.785f
@@ -383,9 +383,8 @@ object PetRecognitionEngine {
             proposals.add(region)
         }
 
-        // 0. Pixel-tight semantic animal masks FIRST (allow full-frame close-up pet portraits up to 98.5%!)
+        // 0. Pixel-tight semantic animal masks FIRST (allow full-frame close-up pet portraits up to 100%!)
         for (semBox in semanticAnimalBoxes) {
-            if (semBox.area > 0.985f) continue
             addIfNovel(PetProposalRegion(semBox, fromObjectDetector = true, fromSemanticMask = true))
         }
 
@@ -652,10 +651,22 @@ object PetRecognitionEngine {
         val nonLynxBigCatMass = (bigCatMass - probs[287].coerceAtLeast(0f)).coerceAtLeast(0f)
         // ImageNet class 51 = triceratops dinosaur (frequently misfires on pink wrinkled Sphynx cats!)
         val nonDinoReptileMass = (analysis.massOf(AnimalTaxonomy.Group.REPTILE) - probs[51].coerceAtLeast(0f)).coerceAtLeast(0f)
+        val hamsterMass = probs[HAMSTER_INDEX].coerceAtLeast(0f)
+        val guineaPigMass = probs[GUINEA_PIG_INDEX].coerceAtLeast(0f)
+        val domesticRodentMass = hamsterMass + guineaPigMass
+        var wildRodentMass = 0f
+        for (idx in WILD_RODENT_INDICES) wildRodentMass += probs[idx].coerceAtLeast(0f)
+
+        val semIsCat = semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT && semanticScore >= 0.38f
+        val semIsDog = semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG && semanticScore >= 0.42f
+        val semIsDomesticMammal = (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
+            semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG) && semanticScore >= 0.32f
+        val semIsBird = semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD && semanticScore >= 0.22f
 
         // Veto if ML Kit explicitly detects wildlife / zoo / big cats / wild canines / primates / wild birds
-        // (allow ambiguous wolf/fox/lynx/wildlife labels through on strong localized COCO cat/dog crops so
-        // Huskies, Shibas, Corgis, and Maine Coons are judged accurately by SigLIP 2 PetJury!)
+        // (when SigLIP 2 PetJury will verify this exact localized crop, defer whole-photo ML Kit wildlife
+        // tags — e.g. "Pasture"/"Bear"/"Wildlife" on grass rabbit/guinea-pig pens or "Lion"/"Owl" on fluffy
+        // Persian cats — and minor <=25% ratio spillover <0.20 to SigLIP 2 PetJury!)
         val lowerMl = mlKitLabels.map { it.first.trim().lowercase(Locale.US) to it.second }
         val strongCocoDomestic = isLocalizedCrop &&
             (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
@@ -668,8 +679,33 @@ object PetRecognitionEngine {
             (catMass >= 0.50f || dogMass >= 0.50f) &&
             bigCatMass < 0.04f && wildCanineMass < 0.04f && bearMass < 0.04f &&
             analysis.primateMass < 0.03f && analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.04f
-        if (lowerMl.any { (lbl, conf) ->
-                (conf >= 0.48f && !strongCocoDomestic && lbl in SOFT_WILDLIFE_MLKIT_LABELS) ||
+        val strongDomCatOrDogMass = max(catMass, dogMass)
+        val minorSpilloverCap = min(0.20f, strongDomCatOrDogMass * 0.25f)
+        val juryVerifiedStrongDomesticCatOrDog = deferWildToJury && isLocalizedCrop &&
+            ((catMass >= 0.55f && (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT || catMass >= 0.70f)) ||
+                (dogMass >= 0.55f && (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG || dogMass >= 0.70f))) &&
+            bigCatMass < 0.05f &&
+            wildCanineMass < 0.05f &&
+            analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.05f &&
+            bearMass < minorSpilloverCap &&
+            analysis.primateMass < minorSpilloverCap &&
+            analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) < minorSpilloverCap &&
+            analysis.massOf(AnimalTaxonomy.Group.ZEBRA) < minorSpilloverCap
+        val juryVerifiedStrongRabbitOrGuineaPig = deferWildToJury && isLocalizedCrop &&
+            bigCatMass < 0.05f && wildCanineMass < 0.05f && bearMass < 0.05f &&
+            analysis.primateMass < 0.05f && analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.05f &&
+            analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) < 0.05f && analysis.massOf(AnimalTaxonomy.Group.ZEBRA) < 0.05f &&
+            ((rabbitMass >= 0.42f && rabbitMass >= analysis.runnerUpMass * 2.0f && catMass < 0.18f && dogMass < 0.18f) ||
+                (domesticRodentMass >= 0.44f && rodentMass >= analysis.runnerUpMass * 2.0f &&
+                    wildRodentMass < 0.18f && domesticRodentMass >= wildRodentMass * 2.5f &&
+                    catMass < 0.16f && dogMass < 0.18f))
+        val deferMlWildlifeToJury = juryVerifiedStrongDomesticCatOrDog || juryVerifiedStrongRabbitOrGuineaPig
+        val deferSoftMlWildlife = strongCocoDomestic ||
+            (deferWildToJury && isLocalizedCrop && semIsDomesticMammal && (catMass + dogMass) >= 0.28f &&
+                bigCatMass < 0.05f && wildCanineMass < 0.05f && bearMass < 0.05f &&
+                analysis.primateMass < 0.05f && analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.05f)
+        if (!deferMlWildlifeToJury && lowerMl.any { (lbl, conf) ->
+                (conf >= 0.48f && !deferSoftMlWildlife && lbl in SOFT_WILDLIFE_MLKIT_LABELS) ||
                     (lbl in WILDLIFE_VETO_MLKIT_LABELS && conf >= if (overwhelmingDomesticCrop) 0.72f else 0.48f)
             }
         ) {
@@ -686,30 +722,32 @@ object PetRecognitionEngine {
             semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_GIRAFFE
         ) return null
         if (probs.size > 850 && probs[850] >= 0.25f) return null
-        if (analysis.primateMass >= 0.05f) return null
+        val minorWildCeil = if (juryVerifiedStrongDomesticCatOrDog) minorSpilloverCap else 0.05f
+        val minorReptileBirdCeil = if (juryVerifiedStrongDomesticCatOrDog) minorSpilloverCap else 0.08f
+        val primateVetoCeil = when {
+            deferWildToJury && isLocalizedCrop && (semIsDog || semIsCat) && semanticScore >= 0.60f &&
+                (dogMass >= 0.25f || catMass >= 0.25f) -> 0.28f
+            else -> minorWildCeil
+        }
+        if (analysis.primateMass >= primateVetoCeil) return null
         if (analysis.massOf(AnimalTaxonomy.Group.HOOFED) >= 0.05f) return null
-        if (bearMass >= 0.05f) return null
-        if (analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) >= 0.05f) return null
-        if (analysis.massOf(AnimalTaxonomy.Group.ZEBRA) >= 0.05f) return null
+        if (bearMass >= minorWildCeil) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) >= minorWildCeil) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.ZEBRA) >= minorWildCeil) return null
         val effectiveReptileMass = if (isLocalizedCrop &&
             (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
                 semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG) &&
-            semanticScore >= 0.75f
+            (semanticScore >= 0.75f || (deferWildToJury && semanticScore >= 0.32f))
         ) nonDinoReptileMass else analysis.massOf(AnimalTaxonomy.Group.REPTILE)
-        if (effectiveReptileMass >= 0.08f) return null
+        if (effectiveReptileMass >= minorReptileBirdCeil) return null
 
-        val semIsCat = semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT && semanticScore >= 0.38f
-        val semIsDog = semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG && semanticScore >= 0.42f
-        val semIsDomesticMammal = (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
-            semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG) && semanticScore >= 0.32f
-        val semIsBird = semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD && semanticScore >= 0.22f
         val mlExplicitCat = lowerMl.any { (lbl, conf) -> conf >= 0.55f && lbl in EXPLICIT_CAT_MLKIT_LABELS }
         val mlExplicitDog = lowerMl.any { (lbl, conf) -> conf >= 0.55f && lbl in EXPLICIT_DOG_MLKIT_LABELS }
-        // When SigLIP 2 PetJury is active and YOLO strongly confirms a localized domestic dog/cat (>= 0.70),
+        // When SigLIP 2 PetJury is active and YOLO strongly confirms a localized domestic dog/cat,
         // defer wolf/dingo spillover on Shiba/Husky/Shepherds and lynx spillover on Ragdoll/Maine Coon cats
         // to SigLIP 2 PetJury instead of hard-killing them pre-Jury!
-        val effectiveWildCanineForDog = if (deferWildToJury && isLocalizedCrop && semIsDog && semanticScore >= 0.70f && dogMass >= 0.10f) {
-            if (wildCanineMass < 0.55f) 0f else wildCanineMass
+        val effectiveWildCanineForDog = if (deferWildToJury && isLocalizedCrop && semIsDog && semanticScore >= 0.60f && dogMass >= 0.10f) {
+            if (wildCanineMass < 0.65f) 0f else wildCanineMass
         } else {
             wildCanineMass
         }
@@ -761,7 +799,7 @@ object PetRecognitionEngine {
             analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.04f &&
             rabbitMass < 0.08f &&
             !rodentBlocksHighConfRescue &&
-            birdMass < 0.08f &&
+            birdMass < minorReptileBirdCeil &&
             analysis.humanCueMass < 0.30f &&
             lowerMl.none { (lbl, conf) ->
                 conf >= 0.45f && lbl in setOf("toy", "stuffed toy", "plush", "teddy", "doll", "figurine", "statue", "sculpture")
@@ -777,7 +815,8 @@ object PetRecognitionEngine {
                 val strongYoloCatProtectsAgainstWeakDogTail =
                     semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT &&
                         semanticScore >= 0.85f &&
-                        dogMass < 0.40f
+                        dogMass < 0.40f &&
+                        (catMass >= 0.03f || dogMass < 0.28f)
                 val resolvedSpecies = when {
                     strongYoloCatProtectsAgainstWeakDogTail -> PetSpecies.CAT
                     catMass >= 0.10f && catMass >= dogMass * 1.4f -> PetSpecies.CAT
@@ -812,7 +851,7 @@ object PetRecognitionEngine {
             wildCanineMass < 0.06f &&
             rabbitMass < 0.12f &&
             !rodentBlocksCatRescue &&
-            birdMass < 0.08f
+            birdMass < minorReptileBirdCeil
         ) {
             val explicitMlDog = lowerMl.any { (lbl, conf) -> conf >= 0.65f && (lbl == "dog" || lbl == "puppy" || lbl == "dog breed") }
             val combinedFelineEvidence = catMass + (if (semanticScore >= 0.50f) 0.22f else 0.12f)
@@ -822,6 +861,33 @@ object PetRecognitionEngine {
             ) {
                 return PetDetection(PetSpecies.CAT, max(catMass, min(0.88f, combinedFelineEvidence)))
             }
+        }
+
+        // 2B. SigLIP 2 Jury-backed domestic cat/dog disambiguator (e.g. hairless Sphynx cat where
+        //     YOLO sees COCO_CLASS_CAT 0.35 while EfficientNet mistakes skin for hairless dog 0.31):
+        //     pass clean localized YOLO cat/dog crops (combined >= 0.28f) to SigLIP 2 PetJury!
+        val combinedCatDogMass = catMass + dogMass
+        if (deferWildToJury && isLocalizedCrop && semIsDomesticMammal &&
+            combinedCatDogMass >= 0.28f &&
+            bigCatMass < 0.06f &&
+            wildCanineMass < 0.06f &&
+            analysis.massOf(AnimalTaxonomy.Group.HOOFED) < 0.04f &&
+            rabbitMass < 0.10f &&
+            !rodentBlocksHighConfRescue &&
+            birdMass < minorReptileBirdCeil &&
+            analysis.humanCueMass < 0.30f &&
+            analysis.fakeFaceMass < 0.22f &&
+            lowerMl.none { (lbl, conf) ->
+                conf >= 0.45f && lbl in setOf("toy", "stuffed toy", "plush", "teddy", "doll", "figurine", "statue", "sculpture")
+            }
+        ) {
+            val claimedSpecies = when {
+                semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT && dogMass < 0.45f -> PetSpecies.CAT
+                semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG && catMass < 0.45f -> PetSpecies.DOG
+                catMass >= dogMass -> PetSpecies.CAT
+                else -> PetSpecies.DOG
+            }
+            return PetDetection(claimedSpecies, max(combinedCatDogMass, semanticScore))
         }
 
         val dom = analysis.dominant ?: return null
@@ -841,7 +907,7 @@ object PetRecognitionEngine {
             AnimalTaxonomy.Group.DOG -> {
                 if (effectiveWildCanineForDog >= 0.08f) return null
                 if (bigCatMass >= 0.06f) return null
-                if (birdMass >= 0.08f) return null
+                if (birdMass >= minorReptileBirdCeil) return null
                 val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.52f && lbl in DOG_CONFIRM_MLKIT_LABELS }
                 val minRequired = when {
                     isLocalizedCrop && (semIsDog || semIsDomesticMammal) -> 0.40f
@@ -857,7 +923,7 @@ object PetRecognitionEngine {
             AnimalTaxonomy.Group.CAT -> {
                 if (effectiveBigCatForCat >= 0.08f) return null
                 if (wildCanineMass >= 0.06f) return null
-                if (birdMass >= 0.08f) return null
+                if (birdMass >= minorReptileBirdCeil) return null
                 val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.52f && lbl in CAT_CONFIRM_MLKIT_LABELS }
                 val minRequired = when {
                     isLocalizedCrop && (semIsCat || semIsDomesticMammal) -> 0.36f
@@ -874,7 +940,7 @@ object PetRecognitionEngine {
                 if (analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) >= 0.06f) return null
                 if (analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.06f) return null
                 // Tolerate moderate co-occurring guinea pig / cat / dog tail mass (e.g. a bunny
-                // sitting right behind guinea pigs in hay!) since line 737 already verifies >= 2.2× lead.
+                // sitting right behind guinea pigs in hay!) since line 836 already verifies >= 2.2× lead.
                 if (rodentMass >= 0.22f) return null
                 if (dogMass >= 0.18f) return null
                 if (catMass >= 0.18f) return null
@@ -884,7 +950,7 @@ object PetRecognitionEngine {
                 val mlConfirmed = mlRabbitSpecific || mlGenericAssist
                 val minRequired = when {
                     (semIsCat && semanticScore >= 0.55f && !mlRabbitSpecific) -> 0.74f
-                    isLocalizedCrop && mlConfirmed -> 0.44f
+                    isLocalizedCrop && (mlConfirmed || deferWildToJury) -> 0.42f
                     mlConfirmed -> 0.48f
                     isLocalizedCrop -> 0.56f
                     else -> 0.62f
@@ -902,12 +968,11 @@ object PetRecognitionEngine {
                 if (birdMass >= 0.08f) return null
                 if (catMass >= 0.16f) return null
                 if (dogMass >= 0.18f) return null
-                val hamsterMass = probs[HAMSTER_INDEX].coerceAtLeast(0f)
-                val guineaPigMass = probs[GUINEA_PIG_INDEX].coerceAtLeast(0f)
-                val domesticMass = hamsterMass + guineaPigMass
-                var wildRodentMass = 0f
-                for (idx in WILD_RODENT_INDICES) wildRodentMass += probs[idx].coerceAtLeast(0f)
-                if (wildRodentMass >= 0.08f || (wildRodentMass > 0f && domesticMass < wildRodentMass * 3.5f)) {
+                val maxWildRodent = if (deferWildToJury && isLocalizedCrop) 0.18f else 0.08f
+                val minDomToWildRatio = if (deferWildToJury && isLocalizedCrop) 2.5f else 3.5f
+                if (wildRodentMass >= maxWildRodent ||
+                    (wildRodentMass > 0f && domesticRodentMass < wildRodentMass * minDomToWildRatio)
+                ) {
                     return null
                 }
                 val mlGuineaPigExplicit = lowerMl.any { (lbl, conf) ->
@@ -925,23 +990,24 @@ object PetRecognitionEngine {
                 val strongCatOrDogConflict = !mlGuineaPigExplicit && (
                     (semIsCat && semanticScore >= 0.55f) ||
                         (semIsDog && semanticScore >= 0.62f) ||
-                        lowerMl.any { (lbl, conf) -> conf >= 0.65f && lbl in EXPLICIT_CAT_MLKIT_LABELS }
+                        (lowerMl.any { (lbl, conf) -> conf >= 0.65f && lbl in EXPLICIT_CAT_MLKIT_LABELS } &&
+                            (!deferWildToJury || catMass >= 0.05f || semIsCat))
                     )
                 val minRequired = when {
                     strongCatOrDogConflict -> 0.78f
-                    isLocalizedCrop && mlConfirmed -> 0.46f
+                    isLocalizedCrop && (mlConfirmed || deferWildToJury) -> 0.44f
                     mlConfirmed -> 0.50f
                     isLocalizedCrop -> 0.58f
                     else -> 0.64f
                 }
-                if (domesticMass < minRequired) null
+                if (domesticRodentMass < minRequired) null
                 else {
                     val species = if (guineaPigMass > hamsterMass || (mlGuineaPigExplicit && guineaPigMass >= hamsterMass * 0.75f)) {
                         PetSpecies.GUINEA_PIG
                     } else {
                         PetSpecies.SMALL_PET
                     }
-                    PetDetection(species, domesticMass)
+                    PetDetection(species, domesticRodentMass)
                 }
             }
 
@@ -2409,7 +2475,7 @@ object PetRecognitionEngine {
         if (!protoCoatOk) {
             return FaceClusteringEngine.CandidateEval(false, bestCandRaw, bestCandRaw, FaceClusteringEngine.FaceAgeBand.STANDARD, bestCandRaw)
         }
-        if (species == PetSpecies.CAT && candidate.sampleCount >= 3) {
+        if (species != PetSpecies.BIRD && candidate.sampleCount >= 3) {
             val baseProtoReq = clusterThresholdFor(embedding.size, species) - 0.02f
             for (p in protos) {
                 val ps = FaceClusteringEngine.cosineSimilarity(embedding, p.embedding)
@@ -2420,8 +2486,8 @@ object PetRecognitionEngine {
             if (!centroidCoatOk && compatibleProtoMatches < 2) {
                 return FaceClusteringEngine.CandidateEval(false, bestCandRaw, bestCandRaw, FaceClusteringEngine.FaceAgeBand.STANDARD, bestCandRaw)
             }
-            // Anti-chaining anchor: a single outlier prototype inside a multi-photo cat cluster
-            // cannot pull in photos that diverge sharply from the cluster's core centroid.
+            // Anti-chaining anchor: a single outlier prototype inside a multi-photo mammal cluster
+            // (cat, dog, rabbit, guinea pig) cannot pull in photos diverging sharply from the core centroid!
             if (centroidSim >= 0f && centroidSim < bestCandRaw - 0.11f && compatibleProtoMatches < 2) {
                 return FaceClusteringEngine.CandidateEval(false, bestCandRaw, bestCandRaw, FaceClusteringEngine.FaceAgeBand.STANDARD, bestCandRaw)
             }

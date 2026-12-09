@@ -31,6 +31,7 @@ class RecognitionBenchmark : Instrumentation() {
     private var mode = "recognition"
     private var tapXArg = 0.5f
     private var tapYArg = 0.5f
+    private var enableTrace = false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         selected = arguments?.getString("fixtures").orEmpty().split(',').filter { it.isNotBlank() }.toSet()
@@ -39,6 +40,7 @@ class RecognitionBenchmark : Instrumentation() {
         mode = arguments?.getString("mode")?.takeIf { it.isNotBlank() } ?: "recognition"
         tapXArg = arguments?.getString("tapX")?.toFloatOrNull() ?: 0.5f
         tapYArg = arguments?.getString("tapY")?.toFloatOrNull() ?: 0.5f
+        enableTrace = arguments?.getString("trace") == "true"
         start()
     }
 
@@ -124,7 +126,13 @@ class RecognitionBenchmark : Instrumentation() {
                         out.flush()
                         continue
                     }
-                    val labels = manager.analyzePhotoOnDemand(item)
+                    val traceLines = if (enableTrace) ArrayList<String>(32) else null
+                    manager.diagnosticTraceSink = if (traceLines != null) { line -> traceLines.add(line) } else null
+                    val labels = try {
+                        manager.analyzePhotoOnDemand(item)
+                    } finally {
+                        manager.diagnosticTraceSink = null
+                    }
                     check(db.smartRecognitionDao().getSmartIndexForPhoto(item.id) != null) {
                         "No index entry for ${file.name} (${file.length()} bytes)."
                     }
@@ -145,8 +153,10 @@ class RecognitionBenchmark : Instrumentation() {
                             .put("box", JSONArray(listOf(box.left, box.top, box.right, box.bottom)))
                             .put("outline", JSONArray(outlines[id].orEmpty().map { listOf(it.x, it.y) })))
                     }
-                    out.appendLine(JSONObject().put("file", file.name).put("labels", JSONArray(labels))
-                        .put("subjects", subjects).toString())
+                    val rowObj = JSONObject().put("file", file.name).put("labels", JSONArray(labels))
+                        .put("subjects", subjects)
+                    if (traceLines != null) rowObj.put("trace", JSONArray(traceLines))
+                    out.appendLine(rowObj.toString())
                     out.flush()
                   } catch (t: Throwable) {
                     out.appendLine(JSONObject().put("file", file.name).put("error", t.toString())

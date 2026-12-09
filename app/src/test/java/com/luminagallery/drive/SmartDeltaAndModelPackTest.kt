@@ -187,11 +187,11 @@ class SmartDeltaAndModelPackTest {
 
         // Simulate single model upgrade: only that 1 changed model should be flagged
         val allInstalledExceptOneChanged = specs.associate { s ->
-            val sha = if (s.fileName == "pet_embedder_dinov2_base_int8.onnx") "0".repeat(64) else s.sha256
+            val sha = if (s.fileName == "pet_embedder_dinov2_small_int8.onnx") "0".repeat(64) else s.sha256
             s.fileName to (s.sizeBytes to sha)
         }
         val upgraded = AiModelPackManager.computeMissingOrChanged(specs, allInstalledExceptOneChanged)
-        assertEquals(listOf("pet_embedder_dinov2_base_int8.onnx"), upgraded.map { it.fileName })
+        assertEquals(listOf("pet_embedder_dinov2_small_int8.onnx"), upgraded.map { it.fileName })
 
         // Manifest parser accepts valid model and blocks path traversal / http / bad sha
         val manifestJson = """

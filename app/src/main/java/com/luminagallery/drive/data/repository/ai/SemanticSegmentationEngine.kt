@@ -1772,7 +1772,8 @@ class SemanticSegmentationEngine(private val context: Context) {
 
         private fun faceMatchesPersonHeadZone(
             faceBox: PersonMemoryEngine.FaceBox,
-            personBox: PersonMemoryEngine.FaceBox
+            personBox: PersonMemoryEngine.FaceBox,
+            isUpsideDown: Boolean = false
         ): Boolean {
             if (!faceBox.isValidBox || !personBox.isValidBox) return false
             val pw = personBox.width
@@ -1783,8 +1784,12 @@ class SemanticSegmentationEngine(private val context: Context) {
             val isHorizontalBody = pw > ph * 1.15f
             val headL = (personBox.left - pw * 0.10f).coerceIn(0f, 1f)
             val headR = (personBox.right + pw * 0.10f).coerceIn(0f, 1f)
-            val headT = (personBox.top - ph * 0.10f).coerceIn(0f, 1f)
-            val headB = if (isCloseupPerson || isHorizontalBody) {
+            val headT = if (isUpsideDown && !isCloseupPerson && !isHorizontalBody) {
+                (personBox.bottom - ph * 0.56f).coerceIn(0f, 1f)
+            } else {
+                (personBox.top - ph * 0.10f).coerceIn(0f, 1f)
+            }
+            val headB = if (isCloseupPerson || isHorizontalBody || isUpsideDown) {
                 (personBox.bottom + ph * 0.10f).coerceIn(0f, 1f)
             } else {
                 (personBox.top + ph * 0.56f).coerceIn(0f, 1f)
@@ -1802,11 +1807,12 @@ class SemanticSegmentationEngine(private val context: Context) {
          */
         internal fun bestPersonScoreForFace(
             faceBox: PersonMemoryEngine.FaceBox,
-            persons: List<ScenePerson>
+            persons: List<ScenePerson>,
+            isUpsideDown: Boolean = false
         ): Float {
             var best = 0f
             for (p in persons) {
-                if (p.score > best && faceMatchesPersonHeadZone(faceBox, p.box)) {
+                if (p.score > best && faceMatchesPersonHeadZone(faceBox, p.box, isUpsideDown)) {
                     best = p.score
                 }
             }
@@ -1820,12 +1826,13 @@ class SemanticSegmentationEngine(private val context: Context) {
          */
         internal fun matchedPersonHeightForFace(
             faceBox: PersonMemoryEngine.FaceBox,
-            persons: List<ScenePerson>
+            persons: List<ScenePerson>,
+            isUpsideDown: Boolean = false
         ): Float {
             var bestScore = 0f
             var bestHeight = 0f
             for (p in persons) {
-                if (faceMatchesPersonHeadZone(faceBox, p.box)) {
+                if (faceMatchesPersonHeadZone(faceBox, p.box, isUpsideDown)) {
                     val rank = p.score * (0.6f + p.box.height)
                     if (rank > bestScore) {
                         bestScore = rank
@@ -1848,10 +1855,11 @@ class SemanticSegmentationEngine(private val context: Context) {
             persons: List<ScenePerson>,
             teddyBears: List<ScenePerson> = emptyList(),
             meshConfirmed: Boolean = false,
-            faceCount: Int = 1
+            faceCount: Int = 1,
+            isUpsideDown: Boolean = false
         ): Boolean {
             if (!faceBox.isValidBox) return false
-            val personScore = bestPersonScoreForFace(faceBox, persons)
+            val personScore = bestPersonScoreForFace(faceBox, persons, isUpsideDown)
             val faceArea = faceBox.area.coerceAtLeast(1e-6f)
 
             for (animal in animals) {

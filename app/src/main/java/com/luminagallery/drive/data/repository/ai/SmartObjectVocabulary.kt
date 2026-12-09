@@ -585,8 +585,8 @@ object SmartObjectVocabulary {
             val lower = raw.trim().lowercase(Locale.US)
             // Exempt human winter outerwear ("bearskin", "fur coat") so fur-trimmed coats/hoods never veto real people
             if (lower !in HUMAN_FUR_CLOTHING_EXEMPTIONS && matchesAnyKeyword(lower, NON_HUMAN_VETO_KEYWORDS)) {
-                val sportsHelmetOnLivingHuman = yoloConfirmedPerson &&
-                    neuralFaceConfidence >= 0.75f &&
+                val sportsHelmetOnLivingHuman = (yoloConfirmedPerson || (isConfirmedHumanGroupScene && yoloPersonScore >= 0.45f)) &&
+                    neuralFaceConfidence >= 0.58f &&
                     lower in SPORTS_HELMET_SOFT_FOR_LIVING
                 if (lower in SOFT_BACKGROUND_OR_COSPLAY_VETO_KEYWORDS ||
                     matchesAnyKeyword(lower, SOFT_BACKGROUND_OR_COSPLAY_VETO_LIST) ||
@@ -648,7 +648,10 @@ object SmartObjectVocabulary {
                     // on tight human face crops with curly hair, glasses, beards, or fur-trimmed hoods.
                     // When YOLO + SCRFD already confirmed a standing human body & face, require genuinely
                     // high EfficientNet animal probability (>= 0.48) before vetoing!
-                    val animalCorroborationFloor = if (yoloPersonScore >= 0.62f && neuralFaceConfidence >= 0.78f) 0.48f else 0.30f
+                    val animalCorroborationFloor = if (
+                        (yoloPersonScore >= 0.62f && neuralFaceConfidence >= 0.78f) ||
+                        (isConfirmedHumanGroupScene && maxLivingHumanConf >= 0.80f && maxStrongHumanOnlyConf >= 0.85f && !yoloSawNoPerson)
+                    ) 0.48f else 0.30f
                     val corroboratedByImageNet = cropAnimalMass >= animalCorroborationFloor ||
                         (yoloSawNoPerson && cropAnimalMass >= 0.16f)
                     val overwhelmingWithWeakHuman = conf >= 0.90f && maxStrongHumanOnlyConf < 0.65f && neuralFaceConfidence < 0.72f

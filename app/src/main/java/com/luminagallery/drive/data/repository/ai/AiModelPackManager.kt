@@ -642,11 +642,11 @@ class AiModelPackManager(
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/rmbg_1_4_uint8.onnx"
             ),
             AiModelFileSpec(
-                fileName = "pet_embedder_dinov2_base_int8.onnx",
-                displayName = "DINOv2-Base Pet Re-ID",
-                sizeBytes = 90_948_899L,
-                sha256 = "553e226967f5a58344a9f5abbe4355acd8316ea96edff09b1cd478b0831d7ebd",
-                downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_dinov2_base_int8.onnx"
+                fileName = "pet_embedder_dinov2_small_int8.onnx",
+                displayName = "DINOv2-Small Pet Re-ID",
+                sizeBytes = 24_427_763L,
+                sha256 = "e48d69984ee26d089e5c690cb39a727e38b95e2a525d7269f5ac366b02a6c22a",
+                downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_dinov2_small_int8.onnx"
             ),
             AiModelFileSpec(
                 fileName = "siglip2_base_256_vision_int8.onnx",

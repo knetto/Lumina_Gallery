@@ -11366,4 +11366,166 @@ class SmartRecognitionTest {
             1e-4f
         )
     }
+
+    @Test
+    fun v2313ForensicAudit_rescuesGroupsProfilesPetsAndPreservesBystanderAndHardNegativeGuards() {
+        // 1. Seated birthday-party table group (`grp-036`): closest depth kids + 3rd table kid + clown profile survive PB3
+        val grp036Faces = listOf(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 0, box = PersonMemoryEngine.FaceBox(0.02f, 0.60f, 0.085f, 0.74f),
+                sharpnessScore = 10.1f, edgeAcuityScore = 21.3f, matchedPersonHeight = 0.34f,
+                absEulerY = 46.6f, aiSubjectSaliency = 0.00f, relMaxDim = 0.080f,
+                scenePersonCount = 17, aiDepthScore = 0.84f, rawFeatureNorm = 26.0f, yoloPersonScore = 0.88f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 1, box = PersonMemoryEngine.FaceBox(0.12f, 0.60f, 0.18f, 0.69f),
+                sharpnessScore = 12.5f, edgeAcuityScore = 25.0f, matchedPersonHeight = 0.25f,
+                absEulerY = 42.5f, aiSubjectSaliency = 0.00f, relMaxDim = 0.068f,
+                scenePersonCount = 17, aiDepthScore = 0.70f, rawFeatureNorm = 23.7f, yoloPersonScore = 0.80f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 2, box = PersonMemoryEngine.FaceBox(0.24f, 0.49f, 0.298f, 0.58f),
+                sharpnessScore = 20.4f, edgeAcuityScore = 22.8f, matchedPersonHeight = 0.28f,
+                absEulerY = 50.2f, aiSubjectSaliency = 0.04f, relMaxDim = 0.064f,
+                scenePersonCount = 17, aiDepthScore = 0.47f, rawFeatureNorm = 26.2f, yoloPersonScore = 0.86f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 3, box = PersonMemoryEngine.FaceBox(0.17f, 0.15f, 0.214f, 0.23f),
+                sharpnessScore = 16.3f, edgeAcuityScore = 27.6f, matchedPersonHeight = 0.49f,
+                absEulerY = 57.5f, aiSubjectSaliency = 0.00f, relMaxDim = 0.052f,
+                scenePersonCount = 17, aiDepthScore = 0.30f, rawFeatureNorm = 21.5f, yoloPersonScore = 0.86f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 4, box = PersonMemoryEngine.FaceBox(0.60f, 0.25f, 0.665f, 0.36f),
+                sharpnessScore = 22.0f, edgeAcuityScore = 44.0f, matchedPersonHeight = 0.48f,
+                absEulerY = 8.0f, aiSubjectSaliency = 0.82f, relMaxDim = 0.072f,
+                scenePersonCount = 17, aiDepthScore = 0.52f, rawFeatureNorm = 25.0f, yoloPersonScore = 0.90f
+            )
+        )
+        val grp036Tiers = FaceClusteringEngine.classifyFaceSalience(grp036Faces)
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, grp036Tiers[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, grp036Tiers[1])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, grp036Tiers[2])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, grp036Tiers[3])
+
+        // 2. Adversarial bystander control: small stranger behind a huge close-up selfie stays BACKGROUND_PASSERBY
+        val selfiePlusStranger = listOf(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 0, box = PersonMemoryEngine.FaceBox(0.25f, 0.15f, 0.50f, 0.52f),
+                sharpnessScore = 28.0f, edgeAcuityScore = 54.0f, matchedPersonHeight = 0.85f,
+                absEulerY = 5.0f, aiSubjectSaliency = 0.96f, relMaxDim = 0.31f,
+                scenePersonCount = 2, aiDepthScore = 0.92f, rawFeatureNorm = 28.0f, yoloPersonScore = 0.96f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 1, box = PersonMemoryEngine.FaceBox(0.76f, 0.30f, 0.815f, 0.38f),
+                sharpnessScore = 22.0f, edgeAcuityScore = 44.0f, matchedPersonHeight = 0.40f,
+                absEulerY = 12.0f, aiSubjectSaliency = 0.01f, relMaxDim = 0.064f,
+                scenePersonCount = 2, aiDepthScore = 0.15f, rawFeatureNorm = 24.0f, yoloPersonScore = 0.85f
+            )
+        )
+        assertEquals(
+            "Small low-saliency distant stranger behind a 25% selfie must stay BACKGROUND_PASSERBY",
+            FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+            FaceClusteringEngine.classifyFaceSalience(selfiePlusStranger)[1]
+        )
+
+        // 3. `ang-018` foreground driver (sal=1.0, dep=0.90, pH=0.54, norm=23.4, sharp=7.4) is NOT dropped as tinyStray
+        val ang018Faces = listOf(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 0, box = PersonMemoryEngine.FaceBox(0.29f, 0.32f, 0.33f, 0.41f),
+                sharpnessScore = 7.4f, edgeAcuityScore = 17.5f, matchedPersonHeight = 0.54f,
+                absEulerY = 55.3f, aiSubjectSaliency = 1.00f, relMaxDim = 0.056f,
+                scenePersonCount = 2, aiDepthScore = 0.90f, rawFeatureNorm = 23.4f, yoloPersonScore = 0.92f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 1, box = PersonMemoryEngine.FaceBox(0.60f, 0.25f, 0.65f, 0.35f),
+                sharpnessScore = 24.0f, edgeAcuityScore = 48.0f, matchedPersonHeight = 0.60f,
+                absEulerY = 10.0f, aiSubjectSaliency = 0.95f, relMaxDim = 0.068f,
+                scenePersonCount = 2, aiDepthScore = 0.85f, rawFeatureNorm = 26.0f, yoloPersonScore = 0.95f
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, FaceClusteringEngine.classifyFaceSalience(ang018Faces)[0])
+
+        // 4. Crisp 15x20 corroborated large-group back-row face (`hotel14`) & crisp side-profile driver (`ang-001`) pass blur gate
+        assertFalse(
+            "Razor-sharp 15x20 confirmed large-group face (sharp=87.4, edge=91.8) must pass blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 15f, faceHeightPx = 20f, imageWidthPx = 1024f, imageHeightPx = 576f,
+                sharpnessScore = 87.4f, contrastScore = 35.3f, edgeAcuityScore = 91.8f,
+                isGroupPhoto = true, isConfirmedForegroundSubject = true
+            )
+        )
+        assertFalse(
+            "Crisp foreground side-profile driver (`ang-001`, sharp=13.1, c=40.8, edge=26.0, minAx=8.4) must pass directional smear guard",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 84f, faceHeightPx = 145f, imageWidthPx = 1024f, imageHeightPx = 714f,
+                sharpnessScore = 13.1f, contrastScore = 40.8f, edgeAcuityScore = 26.0f,
+                minAxisEdgeAcuity = 8.4f, maxAxisEdgeAcuity = 24.3f,
+                isGroupPhoto = true, isConfirmedForegroundSubject = true
+            )
+        )
+
+        // 5. Full-body 55-64 deg profiles (`grp-022[5], grp-033[0], grp-036[3]`) promote cleanly while ear-only blobs stay blocked
+        assertTrue(
+            FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                absEulerY = 64.1f, relWidth = 0.040f, maxRelWidth = 0.070f, minSidePx = 36f,
+                yoloPersonScore = 0.95f, confirmedFace = true, aiSubjectSaliency = 1.00f,
+                juryRealHumanProb = 0.72f, rawFeatureNorm = 19.1f, isFlagshipR50OrR100 = true,
+                isBackgroundPasserby = false, isPosedGroupMember = true, scrfdConfidence = 0.76f,
+                relHeight = 0.110f, matchedPersonHeight = 0.90f
+            )
+        )
+
+        // 6. Pets: Persian cat w/ ML Kit wildlife noise, rabbit & guinea pig in hay pen, tight-confirmed DOG->GUINEA_PIG (w=DOG), and CAT->GUINEA_PIG locked
+        val persianProbs = FloatArray(1000).apply { this[283] = 0.81f /* Persian cat */; this[24] = 0.12f /* great grey owl bleed */ }
+        val persianDet = PetRecognitionEngine.detectDomesticPet(
+            probs = persianProbs, analysis = AnimalTaxonomy.analyze(persianProbs),
+            mlKitLabels = listOf("Lion" to 0.80f, "Cat" to 0.95f),
+            isLocalizedCrop = true, semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.77f, deferWildToJury = true
+        )
+        assertEquals(PetRecognitionEngine.PetSpecies.CAT, persianDet?.species)
+
+        val rabbitProbs = FloatArray(1000).apply { this[330] = 0.50f /* wood rabbit */ }
+        val rabbitDet = PetRecognitionEngine.detectDomesticPet(
+            probs = rabbitProbs, analysis = AnimalTaxonomy.analyze(rabbitProbs),
+            mlKitLabels = listOf("Pasture" to 0.70f, "Cat" to 0.90f),
+            isLocalizedCrop = true, deferWildToJury = true
+        )
+        assertEquals(PetRecognitionEngine.PetSpecies.RABBIT, rabbitDet?.species)
+
+        val gpProbs = FloatArray(1000).apply { this[338] = 0.59f /* guinea pig */ }
+        val gpDet = PetRecognitionEngine.detectDomesticPet(
+            probs = gpProbs, analysis = AnimalTaxonomy.analyze(gpProbs),
+            mlKitLabels = listOf("Cat" to 0.96f, "Pet" to 0.85f),
+            isLocalizedCrop = true, deferWildToJury = true
+        )
+        assertEquals(PetRecognitionEngine.PetSpecies.GUINEA_PIG, gpDet?.species)
+
+        val tightGpWideDogVerdict = SubjectVerificationJury.PetVerdict(
+            domesticPetProb = 0.93f, claimedSpeciesProb = 0.02f,
+            topNonPet = SubjectVerificationJury.PetConcept.FARM_ANIMAL, topNonPetProb = 0.02f,
+            reject = false, reason = "accept",
+            resolvedDomesticConcept = SubjectVerificationJury.PetConcept.GUINEA_PIG, resolvedDomesticProb = 0.87f,
+            runnerUpDomesticConcept = SubjectVerificationJury.PetConcept.SMALL_PET, runnerUpDomesticProb = 0.03f,
+            winnerVsRunnerUpRawMargin = 0.030f, winnerVsClaimedRawMargin = 0.035f,
+            tightTopDomesticConcept = SubjectVerificationJury.PetConcept.GUINEA_PIG,
+            wideTopDomesticConcept = SubjectVerificationJury.PetConcept.DOG,
+            domesticConceptProbs = mapOf(
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.87f,
+                SubjectVerificationJury.PetConcept.SMALL_PET to 0.03f,
+                SubjectVerificationJury.PetConcept.DOG to 0.02f
+            )
+        )
+        assertEquals(
+            "Overwhelming tight-confirmed 87% GUINEA_PIG (w=DOG from cluttered hutch) must correct DOG -> GUINEA_PIG",
+            PetRecognitionEngine.PetSpecies.GUINEA_PIG,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.DOG, tightGpWideDogVerdict, true)
+        )
+        assertEquals(
+            "CAT -> GUINEA_PIG must stay strictly locked when wide view disagrees!",
+            PetRecognitionEngine.PetSpecies.CAT,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.CAT, tightGpWideDogVerdict, true)
+        )
+    }
 }

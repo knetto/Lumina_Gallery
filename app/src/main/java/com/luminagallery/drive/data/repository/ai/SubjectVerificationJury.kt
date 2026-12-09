@@ -331,7 +331,10 @@ internal object SubjectVerificationJury {
                     wideContextWin = c
                     wideContextWinProb = cp
                 }
-                if (isDepthFlatPlane && !hasStrongLivingCorroboration && cp >= FACE_WIDE_FLAT_WIN_PROB && cp > wideReal) {
+                if (isDepthFlatPlane && !hasStrongLivingCorroboration &&
+                    cp >= FACE_WIDE_FLAT_WIN_PROB && cp > wideReal &&
+                    (real < 0.68f || (cp >= 0.52f && (cp - wideReal) >= 0.18f))
+                ) {
                     if (wideFlatPosterWin == null || cp > pWide[wideFlatPosterWin.ordinal]) {
                         wideFlatPosterWin = c
                     }
@@ -639,7 +642,18 @@ internal object SubjectVerificationJury {
                         (runnerIsSmallPetSibling || winnerP >= rivalP * 2.8f) &&
                         (rawClaimedMargin == null || rawClaimedMargin >= 0.016f) &&
                         (runnerIsSmallPetSibling || rawRunnerMargin == null || rawRunnerMargin >= 0.010f)
-                    if (clearDogToGuineaPig) {
+                    val overwhelmingTightDogToGuineaPig = claimed == PetRecognitionEngine.PetSpecies.DOG &&
+                        tightTop == PetConcept.GUINEA_PIG &&
+                        wideTop != PetConcept.CAT &&
+                        verdict.runnerUpDomesticConcept != PetConcept.CAT &&
+                        winnerP >= 0.78f &&
+                        winnerShare >= 0.85f &&
+                        pairwiseVsClaimed >= 0.92f &&
+                        winnerP >= claimedP * 12.0f &&
+                        (runnerIsSmallPetSibling || winnerP >= rivalP * 4.0f) &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= 0.020f) &&
+                        (runnerIsSmallPetSibling || rawRunnerMargin == null || rawRunnerMargin >= 0.015f)
+                    if (clearDogToGuineaPig || overwhelmingTightDogToGuineaPig) {
                         PetRecognitionEngine.PetSpecies.GUINEA_PIG
                     } else if (!bothViewsAgreeWithWinner) {
                         claimed
@@ -673,6 +687,21 @@ internal object SubjectVerificationJury {
                 if (claimed == PetRecognitionEngine.PetSpecies.CAT ||
                     claimed == PetRecognitionEngine.PetSpecies.DOG
                 ) {
+                    val pairwiseVsClaimed = winnerP / (winnerP + claimedP).coerceAtLeast(1e-4f)
+                    if (claimed == PetRecognitionEngine.PetSpecies.DOG &&
+                        tightTop == PetConcept.RABBIT &&
+                        wideTop != PetConcept.CAT &&
+                        verdict.runnerUpDomesticConcept != PetConcept.CAT &&
+                        winnerP >= 0.78f &&
+                        winnerShare >= 0.85f &&
+                        pairwiseVsClaimed >= 0.92f &&
+                        winnerP >= claimedP * 12.0f &&
+                        winnerP >= rivalP * 4.0f &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= 0.020f) &&
+                        (rawRunnerMargin == null || rawRunnerMargin >= 0.015f)
+                    ) {
+                        return PetRecognitionEngine.PetSpecies.RABBIT
+                    }
                     if (!bothViewsAgreeWithWinner) return claimed
                     val minP = if (detectorCorroboratesClaimed) 0.62f else 0.50f
                     val minShare = if (detectorCorroboratesClaimed) 0.85f else 0.78f
@@ -707,11 +736,24 @@ internal object SubjectVerificationJury {
                     val bothViewsSmallMammal = tightTop == null || wideTop == null ||
                         ((tightTop == PetConcept.GUINEA_PIG || tightTop == PetConcept.SMALL_PET) &&
                             (wideTop == PetConcept.GUINEA_PIG || wideTop == PetConcept.SMALL_PET))
-                    if (claimed == PetRecognitionEngine.PetSpecies.DOG &&
+                    val pairwiseVsClaimed = winnerP / (winnerP + claimedP).coerceAtLeast(1e-4f)
+                    val overwhelmingTightDogToSmallPet = claimed == PetRecognitionEngine.PetSpecies.DOG &&
+                        (tightTop == PetConcept.SMALL_PET || tightTop == PetConcept.GUINEA_PIG) &&
+                        wideTop != PetConcept.CAT &&
+                        verdict.runnerUpDomesticConcept != PetConcept.CAT &&
+                        winnerP >= 0.78f &&
+                        winnerShare >= 0.85f &&
+                        pairwiseVsClaimed >= 0.92f &&
+                        winnerP >= claimedP * 12.0f &&
+                        (verdict.runnerUpDomesticConcept == PetConcept.GUINEA_PIG || winnerP >= rivalP * 4.0f) &&
+                        (rawClaimedMargin == null || rawClaimedMargin >= 0.020f) &&
+                        (verdict.runnerUpDomesticConcept == PetConcept.GUINEA_PIG || rawRunnerMargin == null || rawRunnerMargin >= 0.015f)
+                    if ((claimed == PetRecognitionEngine.PetSpecies.DOG &&
                         bothViewsSmallMammal &&
                         gpAndSmallShare >= 0.72f &&
                         gpAndSmallProb >= claimedP * 10.0f &&
-                        (rawClaimedMargin == null || rawClaimedMargin >= 0.016f)
+                        (rawClaimedMargin == null || rawClaimedMargin >= 0.016f)) ||
+                        overwhelmingTightDogToSmallPet
                     ) {
                         if (gpProb >= winnerP * 0.65f) PetRecognitionEngine.PetSpecies.GUINEA_PIG
                         else PetRecognitionEngine.PetSpecies.SMALL_PET
