@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -93,6 +94,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.luminagallery.drive.BuildConfig
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.R
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.remote.auth.GoogleAuthHelper
 import com.luminagallery.drive.data.repository.AppUpdateState
 import com.luminagallery.drive.data.repository.InstalledGalleryApp
@@ -120,6 +122,8 @@ import com.luminagallery.drive.widget.WidgetManagerSheetContent
 import com.luminagallery.drive.widget.listPlacedWidgets
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
+import java.text.DateFormat
+import java.util.Date
 import java.util.Locale
 
 private enum class SettingsPickerSheet {
@@ -170,6 +174,7 @@ fun SettingsScreen(
     var showCloudProfileDialog by remember { mutableStateOf(false) }
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showRebuildAiDialog by remember { mutableStateOf(false) }
+    var showIgnoredDetections by remember { mutableStateOf(false) }
     var showResetDefaultsDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
 
@@ -812,6 +817,15 @@ fun SettingsScreen(
                     )
 
                     OneUiDivider()
+
+                    if (uiState.ignoredSignatures.isNotEmpty()) {
+                        OneUiActionRow(
+                            title = "Ignored detections",
+                            subtitle = "Review the faces and animals you've taught Lumina to ignore",
+                            onClick = { showIgnoredDetections = true }
+                        )
+                        OneUiDivider()
+                    }
 
                     OneUiActionRow(
                         title = "Rebuild People, Pets & Objects",
@@ -1548,6 +1562,45 @@ fun SettingsScreen(
                 }
             )
         }
+    }
+
+    if (showIgnoredDetections) {
+        AlertDialog(
+            onDismissRequest = { showIgnoredDetections = false },
+            title = { Text("Ignored detections") },
+            text = {
+                if (uiState.ignoredSignatures.isEmpty()) {
+                    Text("There are no ignore rules.")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                        items(uiState.ignoredSignatures, key = { it.signatureId }) { rule ->
+                            val isPet = rule.entityKind != PersonClusterEntity.KIND_HUMAN
+                            val title = rule.label.ifBlank { if (isPet) "Ignored non-pet" else "Ignored non-face" }
+                            val created = remember(rule.createdAtEpochMs) {
+                                DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                                    .format(Date(rule.createdAtEpochMs))
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(title)
+                                    Text(created, style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton(onClick = { viewModel.removeIgnoredSignature(rule.signatureId) }) {
+                                    Text("Remove rule")
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showIgnoredDetections = false }) { Text("Done") }
+            }
+        )
     }
 
     if (showRebuildAiDialog) {

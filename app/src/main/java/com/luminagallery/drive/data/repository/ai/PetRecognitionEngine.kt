@@ -620,6 +620,45 @@ object PetRecognitionEngine {
         return (ix2 - ix1) * (iy2 - iy1)
     }
 
+    internal fun passesPrimateScenePetCheck(
+        species: PetSpecies,
+        scene: AnimalTaxonomy.Analysis?,
+        crop: AnimalTaxonomy.Analysis,
+        semanticCocoClassId: Int?,
+        semanticScore: Float,
+        verdict: SubjectVerificationJury.PetVerdict?
+    ): Boolean {
+        if (scene == null) return true
+        val isPrimateScene = (scene.dominant == AnimalTaxonomy.Group.PRIMATE && scene.primateMass >= 0.18f) ||
+            scene.primateMass >= 0.22f
+        if (!isPrimateScene) return true
+        val (group, cocoClass, concept) = when (species) {
+            PetSpecies.DOG -> Triple(AnimalTaxonomy.Group.DOG, SemanticSegmentationEngine.COCO_CLASS_DOG, SubjectVerificationJury.PetConcept.DOG)
+            PetSpecies.CAT -> Triple(AnimalTaxonomy.Group.CAT, SemanticSegmentationEngine.COCO_CLASS_CAT, SubjectVerificationJury.PetConcept.CAT)
+            PetSpecies.RABBIT -> Triple(AnimalTaxonomy.Group.RABBIT, null, SubjectVerificationJury.PetConcept.RABBIT)
+            PetSpecies.GUINEA_PIG -> Triple(AnimalTaxonomy.Group.RODENT, null, SubjectVerificationJury.PetConcept.GUINEA_PIG)
+            PetSpecies.SMALL_PET -> Triple(AnimalTaxonomy.Group.RODENT, null, SubjectVerificationJury.PetConcept.SMALL_PET)
+            PetSpecies.BIRD -> return true
+        }
+        // A monkey's limbs or back can resemble a dog/cat/small mammal when cropped. Require strong
+        // independent crop species evidence + clean SigLIP 2 verdict so real pets can still coexist.
+        if (cocoClass != null && semanticCocoClassId != cocoClass) return false
+        if (crop.primateMass >= 0.03f) return false
+        val domesticMass = crop.massOf(group)
+        val strongLocalEvidence = if (cocoClass != null) {
+            (semanticScore >= 0.78f && domesticMass >= 0.52f) ||
+                (semanticScore >= 0.70f && domesticMass >= 0.65f)
+        } else {
+            crop.primateMass < 0.02f && domesticMass >= 0.65f
+        }
+        if (verdict == null) return strongLocalEvidence
+        if (verdict.reject || verdict.topNonPetProb >= 0.30f) return false
+        val cropOk = if (cocoClass != null) semanticScore >= 0.60f && domesticMass >= 0.35f else domesticMass >= 0.42f
+        return strongLocalEvidence || (cropOk &&
+            verdict.resolvedDomesticConcept == concept && verdict.resolvedDomesticProb >= 0.60f &&
+            verdict.topNonPetProb < 0.20f)
+    }
+
     /**
      * Strict domestic-pet gate. Returns `DOG`, `CAT`, `RABBIT`, `SMALL_PET` (hamster / guinea pig),
      * or `BIRD` (pet parrot) ONLY when ImageNet-1k overwhelmingly identifies a domestic household pet
@@ -647,6 +686,14 @@ object PetRecognitionEngine {
         val rabbitMass = analysis.massOf(AnimalTaxonomy.Group.RABBIT)
         val rodentMass = analysis.massOf(AnimalTaxonomy.Group.RODENT)
         val birdMass = analysis.massOf(AnimalTaxonomy.Group.BIRD)
+        var topDogClassProb = 0f
+        val dogEndIdx = minOf(DOG_INDEX_END, probs.lastIndex)
+        for (idx in DOG_INDEX_START..dogEndIdx) {
+            val p = probs[idx]
+            if (p > topDogClassProb) topDogClassProb = p
+        }
+        val hairlessDogConf = if (probs.size > 268) probs[268].coerceAtLeast(0f) else 0f
+        val nonHairlessDogMass = (dogMass - hairlessDogConf).coerceAtLeast(0f)
         // ImageNet class 287 = lynx (frequently misfires on pointed Ragdoll/Maine Coon cats)
         val nonLynxBigCatMass = (bigCatMass - probs[287].coerceAtLeast(0f)).coerceAtLeast(0f)
         // ImageNet class 51 = triceratops dinosaur (frequently misfires on pink wrinkled Sphynx cats!)
@@ -731,6 +778,10 @@ object PetRecognitionEngine {
         }
         if (analysis.primateMass >= primateVetoCeil) return null
         if (analysis.massOf(AnimalTaxonomy.Group.HOOFED) >= 0.05f) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) >= 0.06f) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.PANDA) >= minorWildCeil) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.HORSE) >= minorWildCeil) return null
+        if (analysis.massOf(AnimalTaxonomy.Group.MARINE_MAMMAL) >= minorWildCeil) return null
         if (bearMass >= minorWildCeil) return null
         if (analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) >= minorWildCeil) return null
         if (analysis.massOf(AnimalTaxonomy.Group.ZEBRA) >= minorWildCeil) return null
@@ -743,15 +794,22 @@ object PetRecognitionEngine {
 
         val mlExplicitCat = lowerMl.any { (lbl, conf) -> conf >= 0.55f && lbl in EXPLICIT_CAT_MLKIT_LABELS }
         val mlExplicitDog = lowerMl.any { (lbl, conf) -> conf >= 0.55f && lbl in EXPLICIT_DOG_MLKIT_LABELS }
+        // Guard against primates / wild animals smearing weak mass across ImageNet's 118 dog classes
+        // with no single breed peak (`topDogClassProb < 0.075f`) and weak YOLO confirmation.
+        val isDiffuseDogSmear = dogMass > 0f &&
+            topDogClassProb < 0.075f &&
+            dogMass < 0.65f &&
+            semanticScore < 0.62f &&
+            !mlExplicitDog
         // When SigLIP 2 PetJury is active and YOLO strongly confirms a localized domestic dog/cat,
-        // defer wolf/dingo spillover on Shiba/Husky/Shepherds and lynx spillover on Ragdoll/Maine Coon cats
+        // defer wolf/dingo spillover on Shiba/Husky/Shepherds and lynx/spotted spillover on Ragdoll/Bengal cats
         // to SigLIP 2 PetJury instead of hard-killing them pre-Jury!
         val effectiveWildCanineForDog = if (deferWildToJury && isLocalizedCrop && semIsDog && semanticScore >= 0.60f && dogMass >= 0.10f) {
             if (wildCanineMass < 0.65f) 0f else wildCanineMass
         } else {
             wildCanineMass
         }
-        val effectiveBigCatForCat = if (deferWildToJury && isLocalizedCrop && semIsCat && semanticScore >= 0.70f && catMass >= 0.15f) {
+        val effectiveBigCatForCat = if (deferWildToJury && isLocalizedCrop && semIsCat && semanticScore >= 0.60f && catMass >= 0.10f) {
             nonLynxBigCatMass
         } else {
             bigCatMass
@@ -765,7 +823,7 @@ object PetRecognitionEngine {
             if (semIsCat && effectiveBigCatForCat < 0.08f && wildCanineMass < 0.08f && !rodentBlocksCatRescue && dogMass < 0.50f) {
                 return PetDetection(PetSpecies.CAT, semanticScore)
             }
-            if (semIsDog && bigCatMass < 0.08f && effectiveWildCanineForDog < 0.08f && !rodentBlocksDogRescue && catMass < 0.50f) {
+            if (semIsDog && !isDiffuseDogSmear && bigCatMass < 0.08f && effectiveWildCanineForDog < 0.08f && !rodentBlocksDogRescue && catMass < 0.50f) {
                 return PetDetection(PetSpecies.DOG, semanticScore)
             }
         }
@@ -822,7 +880,8 @@ object PetRecognitionEngine {
                     catMass >= 0.10f && catMass >= dogMass * 1.4f -> PetSpecies.CAT
                     dogMass >= 0.14f && dogMass >= catMass * 1.4f -> PetSpecies.DOG
                     semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT -> PetSpecies.CAT
-                    else -> PetSpecies.DOG
+                    !isDiffuseDogSmear -> PetSpecies.DOG
+                    else -> return null
                 }
                 return PetDetection(resolvedSpecies, max(domesticMass, semanticScore * 0.85f))
             }
@@ -882,10 +941,12 @@ object PetRecognitionEngine {
             }
         ) {
             val claimedSpecies = when {
-                semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT && dogMass < 0.45f -> PetSpecies.CAT
-                semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG && catMass < 0.45f -> PetSpecies.DOG
+                semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT &&
+                    (dogMass < 0.45f || (hairlessDogConf >= 0.20f && nonHairlessDogMass < 0.45f)) -> PetSpecies.CAT
+                semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG && catMass < 0.45f && !isDiffuseDogSmear -> PetSpecies.DOG
                 catMass >= dogMass -> PetSpecies.CAT
-                else -> PetSpecies.DOG
+                !isDiffuseDogSmear -> PetSpecies.DOG
+                else -> return null
             }
             return PetDetection(claimedSpecies, max(combinedCatDogMass, semanticScore))
         }
@@ -905,6 +966,7 @@ object PetRecognitionEngine {
 
         return when (dom) {
             AnimalTaxonomy.Group.DOG -> {
+                if (isDiffuseDogSmear) return null
                 if (effectiveWildCanineForDog >= 0.08f) return null
                 if (bigCatMass >= 0.06f) return null
                 if (birdMass >= minorReptileBirdCeil) return null
@@ -1827,9 +1889,9 @@ object PetRecognitionEngine {
             }
         }
 
-        // Canonicalize outer zones (0 = darker end, 2 = lighter end) so upright sitting, lying-left,
-        // lying-right, and belly-up photos of the same bi-color pet never flip feature sign!
-        if (zLum[2] < zLum[0]) {
+        // Canonicalize outer zones (0 = darker end, 2 = lighter end) with 0.04 hysteresis so
+        // uniform coats don't flip orientation continuously across small lighting shifts.
+        if (zLum[2] + 0.04f < zLum[0]) {
             for (k in 0 until 16) {
                 val tmp = out[k]
                 out[k] = out[32 + k]
@@ -2273,18 +2335,21 @@ object PetRecognitionEngine {
 
         return when (species) {
             PetSpecies.CAT -> {
+                if (vis >= 0.84f && (coat == null || coat >= 0.12f) && (app == null || app >= 0.20f)) return true
                 if (coat != null && coat < 0.24f && !(vis >= 0.89f && coat >= 0.12f)) return false
                 if (app != null && app < 0.28f && vis < 0.89f) return false
                 if (coat != null && spatial != null && coat < 0.36f && spatial < 0.32f && vis < 0.88f) return false
                 true
             }
             PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> {
+                if (vis >= 0.84f && (coat == null || coat >= 0.10f) && (app == null || app >= 0.18f)) return true
                 // Like cats, ImageNet has only 1–3 classes for bunnies/guinea pigs so fur markings carry identity.
                 if (coat != null && coat < 0.20f && !(vis >= 0.90f && coat >= 0.10f)) return false
                 if (app != null && app < 0.24f && vis < 0.89f) return false
                 true
             }
             PetSpecies.DOG -> {
+                if (vis >= 0.84f && (coat == null || coat >= 0.12f) && (app == null || app >= 0.18f)) return true
                 if (coat != null && coat < 0.16f && vis < 0.89f) return false
                 if (app != null && app < 0.22f && vis < 0.88f) return false
                 true
@@ -2436,8 +2501,12 @@ object PetRecognitionEngine {
         embedding: FloatArray,
         context: FaceClusteringEngine.PhotoMatchContext,
         candidate: FaceClusteringEngine.ClusterCandidate,
-        calibration: FaceClusteringEngine.ClusterCalibration? = null
+        calibrations: ((FaceClusteringEngine.ClusterCandidate) -> FaceClusteringEngine.ClusterCalibration?)? = null
     ): FaceClusteringEngine.CandidateEval {
+        val qInv = FaceClusteringEngine.computeInvNorm(embedding)
+        if (qInv <= 0f) {
+            return FaceClusteringEngine.CandidateEval(false, -1f, -1f, FaceClusteringEngine.FaceAgeBand.STANDARD, -1f)
+        }
         val species = PetSpecies.fromEntityKind(candidate.entityKind)
         val protos = candidate.prototypes.filter { it.embedding.size == embedding.size }
         val protoSims = ArrayList<Float>(protos.size.coerceAtLeast(1))
@@ -2445,12 +2514,12 @@ object PetRecognitionEngine {
         var bestMatchingProto: FloatArray? = null
         var compatibleProtoMatches = 0
         val centroidSim = if (candidate.centroid.size == embedding.size) {
-            FaceClusteringEngine.cosineSimilarity(embedding, candidate.centroid)
+            FaceClusteringEngine.fastCosineSimilarity(embedding, qInv, candidate.centroid, candidate.centroidInvNorm)
         } else -1f
 
         if (protos.isNotEmpty()) {
             for (p in protos) {
-                val s = FaceClusteringEngine.cosineSimilarity(embedding, p.embedding)
+                val s = FaceClusteringEngine.fastCosineSimilarity(embedding, qInv, p.embedding, p.invNorm)
                 protoSims.add(s)
                 if (s > bestCandRaw) {
                     bestCandRaw = s
@@ -2477,9 +2546,9 @@ object PetRecognitionEngine {
         }
         if (species != PetSpecies.BIRD && candidate.sampleCount >= 3) {
             val baseProtoReq = clusterThresholdFor(embedding.size, species) - 0.02f
-            for (p in protos) {
-                val ps = FaceClusteringEngine.cosineSimilarity(embedding, p.embedding)
-                if (ps >= baseProtoReq && passesCoatAndMarkingCompatibility(species, embedding, p.embedding, ps)) {
+            for (i in protos.indices) {
+                val ps = protoSims[i]
+                if (ps >= baseProtoReq && passesCoatAndMarkingCompatibility(species, embedding, protos[i].embedding, ps)) {
                     compatibleProtoMatches++
                 }
             }
@@ -2544,6 +2613,8 @@ object PetRecognitionEngine {
             }
             else -> 0.71f
         }
+        val lowestRequired = (baseRequired - FaceClusteringEngine.MAX_CALIBRATION_RELAXATION).coerceIn(minAllowed, 0.90f)
+        val calibration = if (effSim >= lowestRequired) calibrations?.invoke(candidate) else null
         val adjustedRequired = (baseRequired + (calibration?.thresholdDelta ?: 0f)).coerceIn(minAllowed, 0.90f)
         return FaceClusteringEngine.CandidateEval(
             eligible = effSim >= adjustedRequired,
@@ -2628,16 +2699,16 @@ object PetRecognitionEngine {
         forbiddenPersonIds: Set<String> = emptySet(),
         context: FaceClusteringEngine.PhotoMatchContext = FaceClusteringEngine.PhotoMatchContext(),
         requireAmbiguityMargin: Boolean = true,
-        calibrations: Map<String, FaceClusteringEngine.ClusterCalibration>? = null,
+        calibrations: ((FaceClusteringEngine.ClusterCandidate) -> FaceClusteringEngine.ClusterCalibration?)? = null,
         rejectedPairs: Set<String> = emptySet()
     ): FaceClusteringEngine.MatchResult? {
         if (!isValidPetEmbeddingDim(embedding.size) || candidates.isEmpty()) return null
         val effectiveCalibrations = calibrations ?: if (candidates.size >= 2 ||
             candidates.any { it.sampleCount >= 8 && it.prototypes.size >= 3 }
         ) {
-            FaceClusteringEngine.computeClusterCalibrations(candidates, rejectedPairs)
+            FaceClusteringEngine.onDemandClusterCalibrations(candidates, rejectedPairs)
         } else {
-            emptyMap()
+            null
         }
 
         var bestCandidate: FaceClusteringEngine.ClusterCandidate? = null
@@ -2654,7 +2725,7 @@ object PetRecognitionEngine {
                 embedding = embedding,
                 context = context,
                 candidate = candidate,
-                calibration = effectiveCalibrations[candidate.personId]
+                calibrations = effectiveCalibrations
             )
             if (eval.rawSim < 0f) continue
 
@@ -2678,8 +2749,19 @@ object PetRecognitionEngine {
         }
 
         val winner = bestCandidate ?: return null
-        val winnerId = winner.personId
+        // Fisher Linear Discriminant safety veto against close confirmed household rivals
+        val rivalForSafety = runnerUpCandidate
+        if (rivalForSafety != null && runnerUpEffSim >= 0.65f) {
+            val confirmedRivals = (winner.isNamed && rivalForSafety.isNamed) ||
+                rivalForSafety.personId in winner.cannotLinkPersonIds ||
+                winner.personId in rivalForSafety.cannotLinkPersonIds ||
+                (winner.photoIds.isNotEmpty() && rivalForSafety.photoIds.any { it in winner.photoIds })
+            if (confirmedRivals && computeRivalFisherPreference(embedding, winner, rivalForSafety) < -0.25f) {
+                return null
+            }
+        }
         if (requireAmbiguityMargin && runnerUpEffSim > 0f) {
+            if (runnerUpEffSim >= bestEffSim) return null
             val baseMargin = when {
                 isDinoPetEmbedding(embedding.size) -> PET_DINOV2_AMBIGUITY_MARGIN
                 isDeepPetEmbedding(embedding.size) -> PET_DEEP_AMBIGUITY_MARGIN
@@ -2690,8 +2772,8 @@ object PetRecognitionEngine {
                 isDeepPetEmbedding(embedding.size) -> PET_DEEP_AMBIGUITY_BYPASS_RAW_SIM
                 else -> PET_AMBIGUITY_BYPASS_RAW_SIM
             }
-            val extraMargin = effectiveCalibrations[winnerId]?.extraAmbiguityMargin ?: 0f
-            if (bestRawSim < bypassRaw && (bestEffSim - runnerUpEffSim) < (baseMargin + extraMargin)) {
+            val extraMargin = effectiveCalibrations?.invoke(winner)?.extraAmbiguityMargin ?: 0f
+            if ((bestRawSim < bypassRaw || extraMargin > 0f) && (bestEffSim - runnerUpEffSim) < baseMargin + extraMargin) {
                 // Confirmed multi-pet household rival Fisher discriminant tie-breaker!
                 val rival = runnerUpCandidate
                 val confirmedRivals = rival != null && (
@@ -2711,7 +2793,7 @@ object PetRecognitionEngine {
             }
         }
         return FaceClusteringEngine.MatchResult(
-            personId = winnerId,
+            personId = winner.personId,
             similarity = bestEffSim,
             rawVisualSimilarity = bestRawSim.coerceIn(0f, 1f)
         )
@@ -2728,7 +2810,7 @@ object PetRecognitionEngine {
         rejectedPairs: Set<String> = emptySet()
     ): Map<Int, FaceClusteringEngine.MatchResult> {
         if (pets.isEmpty() || candidates.isEmpty()) return emptyMap()
-        val calibrations = FaceClusteringEngine.computeClusterCalibrations(candidates, rejectedPairs)
+        val calibrations = FaceClusteringEngine.onDemandClusterCalibrations(candidates, rejectedPairs)
         if (pets.size == 1) {
             val pet = pets[0]
             val match = findBestMatchingPetCluster(
@@ -2744,6 +2826,7 @@ object PetRecognitionEngine {
             return mapOf(pet.petIndex to match)
         }
 
+        val candidatesById = candidates.associateBy { it.personId }
         val pCount = pets.size
         val colIds = ArrayList<String>()
         val colIndexById = HashMap<String, Int>()
@@ -2761,7 +2844,7 @@ object PetRecognitionEngine {
                     embedding = pet.embedding,
                     context = pet.context,
                     candidate = candidate,
-                    calibration = calibrations[candidate.personId]
+                    calibrations = calibrations
                 )
                 if (eval.rawSim < 0f) continue
                 if (eval.eligible) {
@@ -2799,28 +2882,18 @@ object PetRecognitionEngine {
                 }
             }
         }
-        val optAssign = FaceClusteringEngine.solveMaxWeightBipartiteAssignment(profits)
-        var optWeight = 0.0
-        for (r in 0 until pCount) {
-            val ac = optAssign[r]
-            if (ac in 0 until totalCols) optWeight += profits[r][ac]
-        }
-
-        // Fixed-point Murty ambiguity pruning so dropping an ambiguous pet cannot leave another pet
-        // matched only via a phantom alibi.
-        val acceptedRows = BooleanArray(pCount) { r -> optAssign[r] in 0 until mCols }
-        var prunedAny = true
-        while (prunedAny) {
-            prunedAny = false
+        val rejectedRows = BooleanArray(pCount)
+        val activeProfits = Array(pCount) { profits[it].copyOf() }
+        var finalAssignment: IntArray
+        while (true) {
+            finalAssignment = FaceClusteringEngine.solveMaxWeightBipartiteAssignment(activeProfits)
+            val bestWeight = finalAssignment.indices.sumOf { r -> activeProfits[r][finalAssignment[r]] }
+            val newlyRejected = ArrayList<Int>()
             for (r in 0 until pCount) {
-                if (!acceptedRows[r]) continue
-                val col = optAssign[r]
+                val col = finalAssignment[r]
+                if (rejectedRows[r] || col !in 0 until mCols) continue
                 val pid = colIds[col]
-                val eval = evalMatrix[r][pid] ?: run {
-                    acceptedRows[r] = false
-                    prunedAny = true
-                    continue
-                }
+                val eval = evalMatrix[r].getValue(pid)
                 val pet = pets[r]
                 val baseMargin = when {
                     isDinoPetEmbedding(pet.embedding.size) -> PET_DINOV2_AMBIGUITY_MARGIN
@@ -2832,39 +2905,37 @@ object PetRecognitionEngine {
                     isDeepPetEmbedding(pet.embedding.size) -> PET_DEEP_AMBIGUITY_BYPASS_RAW_SIM
                     else -> PET_AMBIGUITY_BYPASS_RAW_SIM
                 }
-                val extraMargin = calibrations[pid]?.extraAmbiguityMargin ?: 0f
+                val extraMargin = calibrations(candidatesById.getValue(pid)).extraAmbiguityMargin
                 val reqMargin = baseMargin + extraMargin
-                val colContended = (0 until pCount).any { k -> k != r && pid in evalMatrix[k] }
-                val allowBypass = !colContended && extraMargin <= 0f && eval.rawSim >= bypassRaw
-                if (!allowBypass) {
-                    if (nonEligRunnerUp[r] > 0f && (eval.effectiveSim - nonEligRunnerUp[r]) < reqMargin) {
-                        acceptedRows[r] = false
-                        prunedAny = true
-                        continue
-                    }
-                    val saved = profits[r][col]
-                    profits[r][col] = negInf
-                    val altAssign = FaceClusteringEngine.solveMaxWeightBipartiteAssignment(profits)
-                    profits[r][col] = saved
-                    var altWeight = 0.0
-                    for (k in 0 until pCount) {
-                        val ac = altAssign[k]
-                        if (ac in 0 until totalCols) altWeight += profits[k][ac]
-                    }
-                    val altMatched = altAssign[r] in 0 until mCols ||
-                        (0 until pCount).any { k -> k != r && altAssign[k] == col }
-                    if (altMatched && (optWeight - altWeight) < reqMargin.toDouble()) {
-                        acceptedRows[r] = false
-                        prunedAny = true
-                    }
+                if (nonEligRunnerUp[r] >= eval.effectiveSim) {
+                    newlyRejected.add(r)
+                    continue
                 }
+                val colContended = (0 until pCount).any { k -> k != r && !rejectedRows[k] && pid in evalMatrix[k] }
+                if (!colContended && extraMargin <= 0f && eval.rawSim >= bypassRaw) continue
+                if (nonEligRunnerUp[r] > 0f && eval.effectiveSim - nonEligRunnerUp[r] < reqMargin) {
+                    newlyRejected.add(r)
+                    continue
+                }
+                activeProfits[r][col] = negInf
+                val alternate = FaceClusteringEngine.solveMaxWeightBipartiteAssignment(activeProfits)
+                val alternateWeight = alternate.indices.sumOf { k -> activeProfits[k][alternate[k]] }
+                activeProfits[r][col] = eval.effectiveSim.toDouble().coerceAtLeast(1e-4)
+                val hasAlternative = alternate[r] in 0 until mCols ||
+                    alternate.indices.any { k -> k != r && alternate[k] == col }
+                if (hasAlternative && bestWeight - alternateWeight < reqMargin) newlyRejected.add(r)
+            }
+            if (newlyRejected.isEmpty()) break
+            // A rejected pet must release its tentative claim before evaluating the others.
+            for (r in newlyRejected) {
+                rejectedRows[r] = true
+                activeProfits[r].fill(negInf, toIndex = mCols)
             }
         }
 
         val assigned = LinkedHashMap<Int, FaceClusteringEngine.MatchResult>(pCount)
         for (r in 0 until pCount) {
-            if (!acceptedRows[r]) continue
-            val col = optAssign[r]
+            val col = finalAssignment[r]
             if (col !in 0 until mCols) continue
             val pid = colIds[col]
             val eval = evalMatrix[r][pid] ?: continue

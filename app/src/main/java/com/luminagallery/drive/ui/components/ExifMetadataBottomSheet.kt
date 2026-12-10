@@ -1237,7 +1237,7 @@ fun ExifMetadataBottomSheet(
                             .clickable {
                                 actionTargetFace = null
                                 scope.launch {
-                                    container.smartRecognitionManager.removePhotosFromPerson(personId, listOf(item.id))
+                                    container.smartRecognitionManager.excludeSingleFaceDetection(faceId)
                                     onCopiedMessage("Removed from $displayTitle")
                                 }
                             }

@@ -14,6 +14,8 @@ import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceLandmark
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -48,8 +50,9 @@ class FaceEmbeddingEngine(private val context: Context) {
     private var initAttempted: Boolean = false
     private var loadedModelName: String? = null
     private var reusablePixels: IntArray? = null
-    private var reusableNchw1: FloatArray? = null
-    private var reusableNchw2: FloatArray? = null
+    private var reusableNchw1: FloatBuffer? = null
+    private var reusableNchw2: FloatBuffer? = null
+    private var reusableNchw4: FloatBuffer? = null
 
     val activeModelAssetName: String
         get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
@@ -607,29 +610,38 @@ class FaceEmbeddingEngine(private val context: Context) {
             outputSize = inputWidth,
             templateScaleFactor = 1.0f
         ) ?: return null
-        try {
-            runInferenceFlippedPairRaw(primaryCrop, scaleWeight = 1.0f, weightedRawEmbeddings, rawNorms)
-        } finally {
-            primaryCrop.recycle()
-        }
-
-        if (useMultiScaleTta && weightedRawEmbeddings.isNotEmpty()) {
-            val (secondaryScale, secondaryWeight) = FaceClusteringEngine.secondaryTtaScaleFor(innerFaceFocus)
-            val secondaryCrop = extractCanonicalRecognitionCrop(
+        val secondaryScaleSpec = if (useMultiScaleTta) {
+            FaceClusteringEngine.secondaryTtaScaleFor(innerFaceFocus)
+        } else null
+        val secondaryCrop = if (secondaryScaleSpec != null) {
+            extractCanonicalRecognitionCrop(
                 source = source,
                 candidate = candidate,
                 outputSize = inputWidth,
-                templateScaleFactor = secondaryScale
+                templateScaleFactor = secondaryScaleSpec.first
             )
-            if (secondaryCrop != null) {
-                try {
+        } else null
+        try {
+            if (secondaryCrop != null && secondaryScaleSpec != null && supportsDynamicBatch) {
+                runInferenceQuadBatchRaw(
+                    primary = primaryCrop,
+                    secondary = secondaryCrop,
+                    primaryWeight = 1.0f,
+                    secondaryWeight = secondaryScaleSpec.second,
+                    outWeightedRaw = weightedRawEmbeddings,
+                    outRawNorms = rawNorms
+                )
+            } else {
+                runInferenceFlippedPairRaw(primaryCrop, scaleWeight = 1.0f, weightedRawEmbeddings, rawNorms)
+                if (secondaryCrop != null && secondaryScaleSpec != null && weightedRawEmbeddings.isNotEmpty()) {
                     // Do not mix off-scale secondary TTA views into FIQA rawFeatureNorm (keep norm
                     // calibrated to the canonical 1.00x primary pair so youth 1.09x zoom never depresses FIQA!)
-                    runInferenceFlippedPairRaw(secondaryCrop, scaleWeight = secondaryWeight, weightedRawEmbeddings, null)
-                } finally {
-                    secondaryCrop.recycle()
+                    runInferenceFlippedPairRaw(secondaryCrop, scaleWeight = secondaryScaleSpec.second, weightedRawEmbeddings, null)
                 }
             }
+        } finally {
+            primaryCrop.recycle()
+            secondaryCrop?.recycle()
         }
 
         if (weightedRawEmbeddings.isEmpty()) return null
@@ -677,9 +689,123 @@ class FaceEmbeddingEngine(private val context: Context) {
         return kotlin.math.sqrt(sumSq).toFloat()
     }
 
+    private fun ensureDirectFloatBuffer(existing: FloatBuffer?, floatCount: Int): FloatBuffer =
+        if (existing != null && existing.capacity() == floatCount) {
+            existing.apply { clear() }
+        } else {
+            ByteBuffer.allocateDirect(floatCount * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+        }
+
+    private fun extractAndFillNchw(
+        bitmap: Bitmap,
+        dstBuf: FloatBuffer,
+        batchIndex: Int,
+        includeFlip: Boolean
+    ) {
+        val w = inputWidth
+        val h = inputHeight
+        val resized = if (bitmap.width == w && bitmap.height == h) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, w, h, true)
+        }
+        try {
+            val planeSize = w * h
+            val singleSize = 3 * planeSize
+            val rawPixels = reusablePixels?.takeIf { it.size == planeSize }
+                ?: IntArray(planeSize).also { reusablePixels = it }
+            resized.getPixels(rawPixels, 0, w, 0, 0, w, h)
+            val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
+            val invStd = 1f / 127.5f
+
+            val base0 = batchIndex * singleSize
+            for (y in 0 until h) {
+                val rowStart = y * w
+                for (x in 0 until w) {
+                    val px = pixels[rowStart + x]
+                    val dst = base0 + rowStart + x
+                    dstBuf.put(dst, (((px shr 16) and 0xFF) - 127.5f) * invStd)
+                    dstBuf.put(dst + planeSize, (((px shr 8) and 0xFF) - 127.5f) * invStd)
+                    dstBuf.put(dst + 2 * planeSize, ((px and 0xFF) - 127.5f) * invStd)
+                }
+            }
+            if (includeFlip) {
+                val base1 = (batchIndex + 1) * singleSize
+                for (y in 0 until h) {
+                    val rowStart = y * w
+                    for (x in 0 until w) {
+                        val px = pixels[rowStart + (w - 1 - x)]
+                        val dst = base1 + rowStart + x
+                        dstBuf.put(dst, (((px shr 16) and 0xFF) - 127.5f) * invStd)
+                        dstBuf.put(dst + planeSize, (((px shr 8) and 0xFF) - 127.5f) * invStd)
+                        dstBuf.put(dst + 2 * planeSize, ((px and 0xFF) - 127.5f) * invStd)
+                    }
+                }
+            }
+        } finally {
+            if (resized !== bitmap) resized.recycle()
+        }
+    }
+
+    /**
+     * Batches primary (normal + flip) and secondary (normal + flip) crops in a single
+     * `[4, 3, 112, 112]` direct-ByteBuffer ONNX inference call when dynamic batching is supported,
+     * falling back cleanly to 2-pair inference if the runtime declines batch size 4.
+     */
+    private fun runInferenceQuadBatchRaw(
+        primary: Bitmap,
+        secondary: Bitmap,
+        primaryWeight: Float,
+        secondaryWeight: Float,
+        outWeightedRaw: MutableList<Pair<FloatArray, Float>>,
+        outRawNorms: MutableList<Float>?
+    ) {
+        val quadOk = synchronized(inferenceLock) {
+            val session = ensureSession() ?: return@synchronized false
+            val env = ortEnv ?: return@synchronized false
+            if (!supportsDynamicBatch) return@synchronized false
+            runCatching {
+                val w = inputWidth
+                val h = inputHeight
+                val singleSize = 3 * w * h
+                val buf4 = ensureDirectFloatBuffer(reusableNchw4, 4 * singleSize).also { reusableNchw4 = it }
+                extractAndFillNchw(primary, buf4, batchIndex = 0, includeFlip = true)
+                extractAndFillNchw(secondary, buf4, batchIndex = 2, includeFlip = true)
+                buf4.position(0)
+                val shape = longArrayOf(4L, 3L, h.toLong(), w.toLong())
+                OnnxTensor.createTensor(env, buf4, shape).use { tensor ->
+                    session.run(mapOf(inputName to tensor)).use { result ->
+                        val rows = result[0].value as? Array<*> ?: return@runCatching false
+                        if (rows.size < 4) return@runCatching false
+                        val v0 = rows[0] as? FloatArray ?: return@runCatching false
+                        val v1 = rows[1] as? FloatArray ?: return@runCatching false
+                        val v2 = rows[2] as? FloatArray ?: return@runCatching false
+                        val v3 = rows[3] as? FloatArray ?: return@runCatching false
+                        if (v0.size < 32 || v1.size < 32 || v2.size < 32 || v3.size < 32) return@runCatching false
+                        outRawNorms?.add(vectorL2Norm(v0))
+                        outRawNorms?.add(vectorL2Norm(v1))
+                        outWeightedRaw.add(v0.copyOf() to primaryWeight)
+                        outWeightedRaw.add(v1.copyOf() to primaryWeight)
+                        outWeightedRaw.add(v2.copyOf() to secondaryWeight)
+                        outWeightedRaw.add(v3.copyOf() to secondaryWeight)
+                        true
+                    }
+                }
+            }.getOrDefault(false)
+        }
+        if (!quadOk) {
+            runInferenceFlippedPairRaw(primary, scaleWeight = primaryWeight, outWeightedRaw, outRawNorms)
+            if (outWeightedRaw.isNotEmpty()) {
+                runInferenceFlippedPairRaw(secondary, scaleWeight = secondaryWeight, outWeightedRaw, null)
+            }
+        }
+    }
+
     /**
      * Runs horizontal-flip TTA (normal + mirrored) with ONCE-only pixel extraction & stabilization,
-     * zero per-face buffer churn, pre-L2 raw output retention (for norm-weighted TTA), and true
+     * zero per-face buffer churn, direct ByteBuffer NCHW input, pre-L2 raw output retention, and
      * batched `[2, 3, 112, 112]` ONNX inference when the model supports dynamic batching.
      */
     private fun runInferenceFlippedPairRaw(
@@ -706,29 +832,29 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
                 val invStd = 1f / 127.5f
 
-                fun fillNchw(dstBuf: FloatArray, batchOffset: Int, flipHorizontal: Boolean) {
+                fun fillNchw(dstBuf: FloatBuffer, batchOffset: Int, flipHorizontal: Boolean) {
                     for (y in 0 until h) {
                         val rowStart = y * w
                         for (x in 0 until w) {
                             val srcX = if (flipHorizontal) (w - 1 - x) else x
                             val px = pixels[rowStart + srcX]
-                            val dst = rowStart + x
-                            dstBuf[batchOffset + dst] = (((px shr 16) and 0xFF) - 127.5f) * invStd
-                            dstBuf[batchOffset + planeSize + dst] = (((px shr 8) and 0xFF) - 127.5f) * invStd
-                            dstBuf[batchOffset + 2 * planeSize + dst] = ((px and 0xFF) - 127.5f) * invStd
+                            val dst = batchOffset + rowStart + x
+                            dstBuf.put(dst, (((px shr 16) and 0xFF) - 127.5f) * invStd)
+                            dstBuf.put(dst + planeSize, (((px shr 8) and 0xFF) - 127.5f) * invStd)
+                            dstBuf.put(dst + 2 * planeSize, ((px and 0xFF) - 127.5f) * invStd)
                         }
                     }
                 }
 
                 val singleSize = 3 * planeSize
                 if (supportsDynamicBatch) {
-                    val batched = reusableNchw2?.takeIf { it.size == 2 * singleSize }
-                        ?: FloatArray(2 * singleSize).also { reusableNchw2 = it }
+                    val batched = ensureDirectFloatBuffer(reusableNchw2, 2 * singleSize).also { reusableNchw2 = it }
                     fillNchw(batched, 0, flipHorizontal = false)
                     fillNchw(batched, singleSize, flipHorizontal = true)
+                    batched.position(0)
                     val batchOk = runCatching {
                         val shape = longArrayOf(2L, 3L, h.toLong(), w.toLong())
-                        OnnxTensor.createTensor(env, FloatBuffer.wrap(batched), shape).use { tensor ->
+                        OnnxTensor.createTensor(env, batched, shape).use { tensor ->
                             session.run(mapOf(inputName to tensor)).use { result ->
                                 val rawVal = result[0].value
                                 val rows = rawVal as? Array<*>
@@ -750,12 +876,12 @@ class FaceEmbeddingEngine(private val context: Context) {
                     supportsDynamicBatch = false
                 }
 
-                val nchw = reusableNchw1?.takeIf { it.size == singleSize }
-                    ?: FloatArray(singleSize).also { reusableNchw1 = it }
+                val nchw = ensureDirectFloatBuffer(reusableNchw1, singleSize).also { reusableNchw1 = it }
                 val shape = longArrayOf(1L, 3L, h.toLong(), w.toLong())
                 for (flip in booleanArrayOf(false, true)) {
                     fillNchw(nchw, 0, flipHorizontal = flip)
-                    OnnxTensor.createTensor(env, FloatBuffer.wrap(nchw), shape).use { inputTensor ->
+                    nchw.position(0)
+                    OnnxTensor.createTensor(env, nchw, shape).use { inputTensor ->
                         session.run(mapOf(inputName to inputTensor)).use { result ->
                             val rawVal = result[0].value
                             val rawVec: FloatArray? = when (rawVal) {

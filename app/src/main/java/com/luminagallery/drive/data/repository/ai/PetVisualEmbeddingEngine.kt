@@ -40,6 +40,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     private var dinoInputName: String = "pixel_values"
     private var dinoInitAttempted: Boolean = false
     private var dinoChannels: FloatBuffer? = null
+    private var dinoChannels2: FloatBuffer? = null
+    private var dinoSupportsDynamicBatch: Boolean? = null
     private var interpreter: Interpreter? = null
     private var inputWidth: Int = DEFAULT_INPUT_SIZE
     private var inputHeight: Int = DEFAULT_INPUT_SIZE
@@ -67,6 +69,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 runCatching { dinoSession?.close() }
                 dinoSession = null
                 loadedDinoModelName = null
+                dinoSupportsDynamicBatch = null
             }
             if (dinoSession == null) {
                 dinoInitAttempted = false
@@ -158,6 +161,130 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         return LetterboxedCrop(out, ownsBitmap = true, dx = dx, dy = dy, dw = dw, dh = dh)
     }
 
+    private fun fillDinoNchw(
+        buf: FloatBuffer,
+        batchOffset: Int,
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        flipHorizontal: Boolean,
+        pixelAlpha: FloatArray?,
+        chromaticGains: FloatArray?
+    ) {
+        val plane = w * h
+        val inv255 = 1f / 255f
+        val gains = chromaticGains?.takeIf { it.size >= 3 }
+        val applyChroma = gains != null
+        val gR = gains?.get(0) ?: 1f
+        val gG = gains?.get(1) ?: 1f
+        val gB = gains?.get(2) ?: 1f
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val srcIdx = row + if (flipHorizontal) (w - 1 - x) else x
+                val px = pixels[srcIdx]
+                val alpha = pixelAlpha?.get(srcIdx) ?: 1f
+                val idx = batchOffset + row + x
+                var r = ((px shr 16) and 0xFF) * inv255
+                var g = ((px shr 8) and 0xFF) * inv255
+                var b = (px and 0xFF) * inv255
+                if (applyChroma) {
+                    r = (r * gR).coerceIn(0f, 1f)
+                    g = (g * gG).coerceIn(0f, 1f)
+                    b = (b * gB).coerceIn(0f, 1f)
+                }
+                buf.put(idx, ((r - MEAN_R) * INV_STD_R) * alpha)
+                buf.put(idx + plane, ((g - MEAN_G) * INV_STD_G) * alpha)
+                buf.put(idx + 2 * plane, ((b - MEAN_B) * INV_STD_B) * alpha)
+            }
+        }
+    }
+
+    private fun extractDinoTokenEmbedding(
+        allTokens: FloatArray,
+        tokenOffset: Int,
+        numTokens: Int,
+        dim: Int,
+        w: Int,
+        h: Int,
+        flipHorizontal: Boolean,
+        pixelAlpha: FloatArray?
+    ): FloatArray {
+        val patchGrid = w / DINO_PATCH_SIZE
+        val patchCount = patchGrid * patchGrid
+        val validTokenLayout = (numTokens == 1 + patchCount || numTokens == 1 + 4 + patchCount)
+        if (validTokenLayout && pixelAlpha != null && w == DEFAULT_INPUT_SIZE && h == DEFAULT_INPUT_SIZE) {
+            val viewTokens = if (tokenOffset == 0) allTokens else allTokens.copyOfRange(tokenOffset, tokenOffset + numTokens * dim)
+            val patchWeights = computeFlippedPatchAlphaWeights(
+                pixelAlpha = pixelAlpha,
+                width = w,
+                height = h,
+                patchSize = DINO_PATCH_SIZE,
+                flipHorizontal = flipHorizontal
+            )
+            return poolDinoClsAndMaskedPatches(
+                allTokens = viewTokens,
+                numTokens = numTokens,
+                dim = dim,
+                patchWeights = patchWeights,
+                patchBlendWeight = MASKED_PATCH_POOL_WEIGHT
+            )
+        }
+        val cls = FloatArray(dim) { d -> allTokens[tokenOffset + d] }
+        return zeroCenterAndNormalizeStatic(cls)
+    }
+
+    private fun runDinoFlippedPair(
+        session: OrtSession,
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        pixelAlpha: FloatArray?,
+        chromaticGains: FloatArray?
+    ): FloatArray? {
+        if (dinoSupportsDynamicBatch != false) {
+            val singleFloats = w * h * 3
+            val buf2 = dinoChannels2?.takeIf { it.capacity() == singleFloats * 2 }
+                ?: ByteBuffer.allocateDirect(singleFloats * 2 * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer().also { dinoChannels2 = it }
+            fillDinoNchw(buf2, 0, pixels, w, h, flipHorizontal = false, pixelAlpha = pixelAlpha, chromaticGains = null)
+            fillDinoNchw(buf2, singleFloats, pixels, w, h, flipHorizontal = true, pixelAlpha = pixelAlpha, chromaticGains = chromaticGains)
+            buf2.rewind()
+            val batched = runCatching {
+                val env = OrtEnvironment.getEnvironment()
+                OnnxTensor.createTensor(env, buf2, longArrayOf(2L, 3L, h.toLong(), w.toLong())).use { tensor ->
+                    session.run(mapOf(dinoInputName to tensor)).use { result ->
+                        val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@runCatching null
+                        val shape = outTensor.info.shape
+                        val dim = if (shape.isNotEmpty()) shape.last().toInt() else expectedDinoDim
+                        if (dim < 64) return@runCatching null
+                        val fb = outTensor.floatBuffer
+                        val totalFloats = fb.remaining()
+                        val tokensPerView = totalFloats / (2 * dim)
+                        if (shape.size < 2 || shape[0] != 2L || tokensPerView < 1 || totalFloats < 2 * tokensPerView * dim) {
+                            return@runCatching null
+                        }
+                        val allTokens = FloatArray(2 * tokensPerView * dim)
+                        fb.get(allTokens)
+                        val v1 = extractDinoTokenEmbedding(allTokens, 0, tokensPerView, dim, w, h, false, pixelAlpha)
+                        val v2 = extractDinoTokenEmbedding(allTokens, tokensPerView * dim, tokensPerView, dim, w, h, true, pixelAlpha)
+                        dinoSupportsDynamicBatch = true
+                        FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
+                    }
+                }
+            }.getOrNull()
+            if (batched != null) return batched
+            dinoSupportsDynamicBatch = false
+        }
+        val v1 = runDinoSinglePass(session, pixels, w, h, flipHorizontal = false, pixelAlpha = pixelAlpha)
+        val v2 = runDinoSinglePass(session, pixels, w, h, flipHorizontal = true, pixelAlpha = pixelAlpha, chromaticGains = chromaticGains)
+        return when {
+            v1 != null && v2 != null -> FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
+            v1 != null -> v1
+            else -> v2
+        }
+    }
+
     private fun runDinoSinglePass(
         session: OrtSession,
         pixels: IntArray,
@@ -171,34 +298,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         val buf = dinoChannels?.takeIf { it.capacity() == plane * 3 }
             ?: ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer().also { dinoChannels = it }
-        val inv255 = 1f / 255f
-        val gains = chromaticGains?.takeIf { it.size >= 3 }
-        val applyChroma = gains != null
-        val gR = gains?.get(0) ?: 1f
-        val gG = gains?.get(1) ?: 1f
-        val gB = gains?.get(2) ?: 1f
-        for (y in 0 until h) {
-            val row = y * w
-            for (x in 0 until w) {
-                val srcIdx = row + if (flipHorizontal) (w - 1 - x) else x
-                val px = pixels[srcIdx]
-                val alpha = pixelAlpha?.get(srcIdx) ?: 1f
-                val idx = row + x
-                var r = ((px shr 16) and 0xFF) * inv255
-                var g = ((px shr 8) and 0xFF) * inv255
-                var b = (px and 0xFF) * inv255
-                if (applyChroma) {
-                    r = (r * gR).coerceIn(0f, 1f)
-                    g = (g * gG).coerceIn(0f, 1f)
-                    b = (b * gB).coerceIn(0f, 1f)
-                }
-                // Multiply AFTER ImageNet normalization so masked exterior & letterbox padding are
-                // exact (0.0f, 0.0f, 0.0f) with ZERO +0.43σ blue background bias!
-                buf.put(idx, ((r - MEAN_R) * INV_STD_R) * alpha)
-                buf.put(idx + plane, ((g - MEAN_G) * INV_STD_G) * alpha)
-                buf.put(idx + 2 * plane, ((b - MEAN_B) * INV_STD_B) * alpha)
-            }
-        }
+        fillDinoNchw(buf, 0, pixels, w, h, flipHorizontal, pixelAlpha, chromaticGains)
         buf.rewind()
         val env = OrtEnvironment.getEnvironment()
         OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, h.toLong(), w.toLong())).use { tensor ->
@@ -353,21 +453,14 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         linearToMildSrgbGain(wbGains[2], 0.72f, 1.48f)
                     )
                 } else null
-                val v1 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = false, pixelAlpha = bodyAlpha)
-                val v2 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = true, pixelAlpha = bodyAlpha, chromaticGains = mildFlipGains)
-                val bodyVec = when {
-                    v1 != null && v2 != null -> FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
-                    v1 != null -> v1
-                    v2 != null -> v2
-                    else -> null
-                }
+                val bodyVec = runDinoFlippedPair(dino, pixels, w, h, pixelAlpha = bodyAlpha, chromaticGains = mildFlipGains)
                 val targetDim = expectedDinoDim
                 if (bodyVec != null && (bodyVec.size == targetDim || bodyVec.size == DINOV2_BASE_DIM || bodyVec.size == DINOV2_DIM)) {
                     val actualDim = bodyVec.size
-                    // Dual-crop Mask-Anchored Head/Upper-Body + Whole-Body DINOv2 Fusion: crops directly
-                    // from full-res `petCrop` with aspect preservation + horizontal-flip TTA, and dials
-                    // down head weight on horizontal lying pets so a cat's spine doesn't overpower body markings!
-                    val fused = if (petCrop.width >= 120 && petCrop.height >= 120) {
+                    // Dual-crop Mask-Anchored Head/Upper-Body + Whole-Body DINOv2 Fusion: run ONLY
+                    // on portrait/square crops (`h >= 0.85 * w`) so horizontal/lying pets aren't cropped
+                    // on the spine and run 2x faster!
+                    val fused = if (petCrop.width >= 120 && petCrop.height >= 120 && petCrop.height >= petCrop.width * 0.85f) {
                         val headBox = computeMaskAnchoredHeadCropRect(
                             mask = validMask,
                             maskWidth = maskWidth,
@@ -405,21 +498,13 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                                     normRight = headBox.right,
                                     normBottom = headBox.bottom
                                 )
-                                val hv1 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = false, pixelAlpha = headAlpha)
-                                val hv2 = runDinoSinglePass(dino, pixels, w, h, flipHorizontal = true, pixelAlpha = headAlpha, chromaticGains = mildFlipGains)
-                                when {
-                                    hv1 != null && hv2 != null -> FaceClusteringEngine.averageNormalizedEmbeddings(listOf(hv1, hv2))
-                                    hv1 != null -> hv1
-                                    else -> hv2
-                                }
+                                runDinoFlippedPair(dino, pixels, w, h, pixelAlpha = headAlpha, chromaticGains = mildFlipGains)
                             } finally {
                                 if (headPrep.ownsBitmap) headPrep.bitmap.recycle()
                             }
                         } else null
                         if (headVec != null && headVec.size == actualDim) {
-                            val isHorizontalLyingPet = petCrop.width > petCrop.height * 1.35f
-                            val effHeadWeight = if (isHorizontalLyingPet) 0.22f else HEAD_CROP_FUSION_WEIGHT
-                            fuseDualCropPetVectors(bodyVec, headVec, headWeight = effHeadWeight)
+                            fuseDualCropPetVectors(bodyVec, headVec, headWeight = HEAD_CROP_FUSION_WEIGHT)
                         } else {
                             bodyVec
                         }
@@ -552,7 +637,9 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             runCatching { dinoSession?.close() }
             dinoSession = null
             dinoInitAttempted = false
+            dinoSupportsDynamicBatch = null
             dinoChannels = null
+            dinoChannels2 = null
             runCatching { interpreter?.close() }
             interpreter = null
             initAttempted = false

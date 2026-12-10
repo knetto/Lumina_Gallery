@@ -1236,7 +1236,9 @@ internal fun buildOverlayFaceItems(
     faces: List<DetectedFaceEntity>,
     personsById: Map<String, PersonClusterEntity>
 ): List<OverlayFaceItem> = faces
-    .filterNot { it.isExcludedByUser }
+    .filterNot { f ->
+        f.isExcludedByUser || (f.personId != null && personsById[f.personId]?.isHidden == true)
+    }
     .map { face ->
         val person = face.personId?.let { personsById[it] }
         val kind = person?.entityKind ?: PersonClusterEntity.KIND_HUMAN
@@ -2744,7 +2746,7 @@ internal fun FaceRescanLinkBottomSheet(
                             )
                             Spacer(Modifier.width(5.dp))
                             Text(
-                                text = "Not a face · Ignore similar",
+                                text = if (scanResult.isPet) "Not a pet · Ignore similar" else "Not a face · Ignore similar",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1

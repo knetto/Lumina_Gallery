@@ -45,6 +45,7 @@ class ImageNetObjectEngine(private val context: Context) {
     private var featureOutputScale: Float = 1f
     private var featureOutputZeroPoint: Int = 0
     private var initAttempted: Boolean = false
+    private var reusablePixels: IntArray? = null
     private var reusableInputBuffer: ByteBuffer? = null
     private var reusableProbU8: Array<ByteArray>? = null
     private var reusableProbF32: Array<FloatArray>? = null
@@ -149,7 +150,9 @@ class ImageNetObjectEngine(private val context: Context) {
                     centerCropScale(bitmap, w, h)
                 }
                 try {
-                    val pixels = IntArray(w * h)
+                    val total = w * h
+                    val pixels = reusablePixels?.takeIf { it.size == total }
+                        ?: IntArray(total).also { reusablePixels = it }
                     prepared.getPixels(pixels, 0, w, 0, 0, w, h)
                     runAndDequantize(interp, buildInputBuffer(pixels, w, h))
                 } finally {
@@ -203,7 +206,9 @@ class ImageNetObjectEngine(private val context: Context) {
                 val h = inputHeight
                 val prepared = centerCropScale(bitmap, w, h)
                 try {
-                    val pixels = IntArray(w * h)
+                    val total = w * h
+                    val pixels = reusablePixels?.takeIf { it.size == total }
+                        ?: IntArray(total).also { reusablePixels = it }
                     prepared.getPixels(pixels, 0, w, 0, 0, w, h)
 
                     val inputBuffer = buildInputBuffer(pixels, w, h)
@@ -285,7 +290,9 @@ class ImageNetObjectEngine(private val context: Context) {
             runCatching { Bitmap.createScaledBitmap(petCrop, w, h, true) }.getOrNull() ?: return@synchronized null
         }
         try {
-            val pixels = IntArray(w * h)
+            val total = w * h
+            val pixels = reusablePixels?.takeIf { it.size == total }
+                ?: IntArray(total).also { reusablePixels = it }
             resized.getPixels(pixels, 0, w, 0, 0, w, h)
             if (foregroundMask != null && maskWidth >= 8 && maskHeight >= 8 &&
                 foregroundMask.size >= maskWidth * maskHeight

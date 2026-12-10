@@ -2139,23 +2139,33 @@ internal class SemanticSearchEngine(private val context: Context) {
         source: Bitmap,
         petBox: PersonMemoryEngine.FaceBox,
         claimedSpecies: PetRecognitionEngine.PetSpecies,
-        hasLivestockOrZooInScene: Boolean = false
+        hasLivestockOrZooInScene: Boolean = false,
+        allowTightFastPath: Boolean = true
     ): SubjectVerificationJury.PetVerdict? {
         if (!isAvailable || !petBox.isValidBox) return null
         ensureAllStaticPromptVectors()
         val bank = cachedPetJuryVecs ?: return null
         val subBanks = cachedPetJurySubVecs
+        val temp = juryTemperature
         val tightVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.14f)
-        val wideVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.85f)
         val tightScores = tightVec?.let { scoreConceptBank(it, bank, subBanks, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT) }
+        val claimedConcept = SubjectVerificationJury.petConceptFor(claimedSpecies)
+        val skipWideCrop = allowTightFastPath &&
+            !hasLivestockOrZooInScene &&
+            SubjectVerificationJury.isTightPetUnmistakablyDomestic(tightScores, claimedConcept, temp)
+        val wideVec = if (skipWideCrop) {
+            null
+        } else {
+            encodePaddedBoxCropFloat(source, petBox, padFraction = 0.85f)
+        }
         val wideScores = wideVec?.let { scoreConceptBank(it, bank, subBanks, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT) }
         if (tightScores == null && wideScores == null) return null
         return SubjectVerificationJury.judgePet(
             tightScores = tightScores,
             wideScores = wideScores,
-            claimed = SubjectVerificationJury.petConceptFor(claimedSpecies),
+            claimed = claimedConcept,
             hasLivestockOrZooInScene = hasLivestockOrZooInScene,
-            temperature = juryTemperature
+            temperature = temp
         )
     }
 
@@ -3137,7 +3147,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             SubjectVerificationJury.FaceAgeConcept.INFANT_BABY to listOf(
                 "this is a photo of a baby or newborn infant face",
                 "this is a photo of a close-up portrait of a baby under two years old",
-                "this is a photo of a chubby-cheeked infant or young toddler face"
+                "this is a photo of a chubby-cheeked infant or newborn baby face"
             ),
             SubjectVerificationJury.FaceAgeConcept.TODDLER_PRESCHOOL to listOf(
                 "this is a photo of a toddler or preschooler child face",
@@ -3185,19 +3195,19 @@ internal class SemanticSearchEngine(private val context: Context) {
                 "this is a photo of a pet bird perched on a hand or branch"
             ),
             SubjectVerificationJury.PetConcept.MONKEY to listOf(
-                "this is a photo of a monkey, langur, macaque, lemur, or primate",
-                "this is a photo of wild monkeys climbing on branches in a zoo cage"
+                "this is a photo of a monkey, langur, macaque, lemur, baboon, chimpanzee, orangutan, gorilla, gibbon, or ape primate",
+                "this is a photo of wild monkeys or apes climbing on branches or in a zoo enclosure"
             ),
             SubjectVerificationJury.PetConcept.FARM_ANIMAL to listOf(
                 "this is a photo of holstein cows or dairy cattle in a green pasture",
                 "this is a photo of a horse, sheep, goat, or pig on a farm"
             ),
             SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to listOf(
-                "this is a photo of a wild zoo animal like a bear, deer, fox, lion, or elephant",
-                "this is a photo of wildlife mammals in a zoo enclosure"
+                "this is a photo of a wolf, coyote, hyena, dingo, fox, squirrel, raccoon, badger, or otter",
+                "this is a photo of a wild tiger, leopard, cheetah, cougar, lynx, bobcat, bear, deer, lion, or elephant in nature or a zoo"
             ),
             SubjectVerificationJury.PetConcept.TOY_OR_STATUE to listOf(
-                "this is a photo of a stuffed plush teddy bear toy",
+                "this is a photo of a stuffed plush teddy bear or plush dog or cat toy",
                 "this is a photo of a bronze or stone animal statue figurine"
             ),
             SubjectVerificationJury.PetConcept.PERSON to listOf(

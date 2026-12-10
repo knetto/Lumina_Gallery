@@ -266,7 +266,7 @@ object AnimalTaxonomy {
         if (group == Group.BIRD && a.parrotShareOfBirds >= 0.55f) out.add("Parrot")
         out.add(group.displayLabel)
         group.extraLabels.forEach { if (it !in out) out.add(it) }
-        if (group == Group.DOG || group == Group.CAT || group == Group.RABBIT || group == Group.RODENT) out.add("Pet")
+        if (group == Group.DOG || group == Group.CAT) out.add("Pet")
         return out
     }
 

@@ -1949,11 +1949,19 @@ fun ViewerScreen(
                     openFn(pid)
                 }
             },
+            onIgnoreSimilar = { faceIdToIgnore ->
+                activeTargetedFaceScan = null
+                coroutineScope.launch {
+                    val label = if (scanResult.isPet) "Ignored non-pet" else "Ignored non-face"
+                    val removed = appContainer.smartRecognitionManager.teachNotAFaceAndIgnoreSimilar(faceIdToIgnore, label)
+                    if (removed > 0) viewModel.showMessage("Similar detections will be ignored")
+                }
+            },
             onRemoveDetection = { faceIdToRemove ->
                 activeTargetedFaceScan = null
                 coroutineScope.launch {
                     appContainer.smartRecognitionManager.excludeSingleFaceDetection(faceIdToRemove)
-                    viewModel.showMessage("Removed face detection")
+                    viewModel.showMessage(if (scanResult.isPet) "Removed pet detection" else "Removed face detection")
                 }
             },
             onDismiss = { activeTargetedFaceScan = null }

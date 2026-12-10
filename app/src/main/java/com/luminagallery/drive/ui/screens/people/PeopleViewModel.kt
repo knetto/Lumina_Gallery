@@ -1252,7 +1252,7 @@ class PersonDetailViewModel(
             }
 
             val currentCand = toClusterCandidate(current)
-            val sameKindById = others.filter { it.isPet == current.isPet }.associateBy { it.personId }
+            val sameKindById = others.filter { it.entityKind == current.entityKind }.associateBy { it.personId }
             val otherCands = sameKindById.values.mapNotNull(::toClusterCandidate)
             if (currentCand != null && otherCands.isNotEmpty()) {
                 FaceClusteringEngine.rankLinkableEarlierCandidates(
@@ -1270,19 +1270,15 @@ class PersonDetailViewModel(
                     val parts = buildList {
                         if (ageTag != null) add(ageTag)
                         summary.yearSpanLabel?.let { add(it) }
-                        if (rec.sharedFamilyCount > 0) add(if (current.isPet) "Same owner" else "Same family")
+                        if (rec.sharedFamilyCount > 0) add("Shared companions")
                         add(if (summary.photoCount == 1) "1 photo" else "${summary.photoCount} photos")
                     }
-                    val recommended = rec.sharedFamilyCount > 0 ||
-                        rec.isEarlierEra ||
-                        (rec.isYouthCluster && !current.isYouth) ||
-                        rec.visualSimilarity >= (if (current.isPet) 0.62f else 0.42f)
                     LinkableAgeCandidateUi(
                         person = summary,
                         sharedFamilyCount = rec.sharedFamilyCount,
                         isEarlierEra = rec.isEarlierEra,
                         isYouthCluster = rec.isYouthCluster,
-                        isRecommended = recommended,
+                        isRecommended = rec.isRecommended,
                         subtitleHint = parts.joinToString(" · ")
                     )
                 }

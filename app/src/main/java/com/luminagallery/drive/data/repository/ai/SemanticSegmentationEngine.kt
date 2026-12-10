@@ -144,19 +144,23 @@ class SemanticSegmentationEngine(private val context: Context) {
     private var maskCoefsSpec: TensorSpec? = null
     private var protosSpec: TensorSpec? = null
 
+    private class CachedSnapshotSlot(
+        var bitmapRef: java.lang.ref.WeakReference<Bitmap>? = null,
+        var genId: Int = -1,
+        var w: Int = -1,
+        var h: Int = -1,
+        var minAnimalScore: Float = 1f,
+        var minPersonScore: Float = 1f,
+        var minTeddyScore: Float = 1f,
+        var snapshot: InferenceSnapshot? = null
+    )
+
+    private var reusablePixels: IntArray? = null
     private var reusableInputBuffer: ByteBuffer? = null
     private var reusableOutputBuffers: HashMap<Int, ByteBuffer> = HashMap()
-
-    // Single-slot weak cache so analyzeScene(bitmap) -> detectAnimalRegions(bitmap) on the exact
-    // same live Bitmap reuses the freshly computed YOLOv8n-seg tensors with 0ms extra inference!
-    private var cachedBitmapRef: java.lang.ref.WeakReference<Bitmap>? = null
-    private var cachedBitmapGenId: Int = -1
-    private var cachedBitmapW: Int = -1
-    private var cachedBitmapH: Int = -1
-    private var cachedMinAnimalScore: Float = 1f
-    private var cachedMinPersonScore: Float = 1f
-    private var cachedMinTeddyScore: Float = 1f
-    private var cachedSnapshot: InferenceSnapshot? = null
+    private val reusableProtosBuffers: Array<ByteBuffer?> = arrayOfNulls(2)
+    private val cachedSlots: Array<CachedSnapshotSlot> = Array(2) { CachedSnapshotSlot() }
+    private var nextCacheSlot: Int = 0
 
     val activeModelAssetName: String
         get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
@@ -176,7 +180,12 @@ class SemanticSegmentationEngine(private val context: Context) {
                 maskCoefsSpec = null
                 protosSpec = null
                 reusableOutputBuffers.clear()
-                cachedSnapshot = null
+                reusableProtosBuffers[0] = null
+                reusableProtosBuffers[1] = null
+                for (slot in cachedSlots) {
+                    slot.snapshot = null
+                    slot.bitmapRef = null
+                }
             }
             if (interpreter == null) {
                 initAttempted = false
@@ -258,23 +267,24 @@ class SemanticSegmentationEngine(private val context: Context) {
         bitmap: Bitmap,
         minAnimalScore: Float,
         minPersonScore: Float,
-        minTeddyScore: Float = 0.35f
+        minTeddyScore: Float = 0.22f
     ): InferenceSnapshot? {
-        val prevSnap = cachedSnapshot
-        if (prevSnap != null &&
-            cachedBitmapRef?.get() === bitmap &&
-            cachedBitmapGenId == bitmap.generationId &&
-            cachedBitmapW == bitmap.width &&
-            cachedBitmapH == bitmap.height &&
-            cachedMinAnimalScore <= minAnimalScore &&
-            cachedMinPersonScore <= minPersonScore &&
-            cachedMinTeddyScore <= minTeddyScore
-        ) {
-            return prevSnap.copy(
-                animals = prevSnap.animals.filter { it.score >= minAnimalScore },
-                persons = prevSnap.persons.filter { it.score >= minPersonScore },
-                teddyBears = prevSnap.teddyBears.filter { it.score >= minTeddyScore }
-            )
+        for (slot in cachedSlots) {
+            val prevSnap = slot.snapshot ?: continue
+            if (slot.bitmapRef?.get() === bitmap &&
+                slot.genId == bitmap.generationId &&
+                slot.w == bitmap.width &&
+                slot.h == bitmap.height &&
+                slot.minAnimalScore <= minAnimalScore &&
+                slot.minPersonScore <= minPersonScore &&
+                slot.minTeddyScore <= minTeddyScore
+            ) {
+                return prevSnap.copy(
+                    animals = prevSnap.animals.filter { it.score >= minAnimalScore },
+                    persons = prevSnap.persons.filter { it.score >= minPersonScore },
+                    teddyBears = prevSnap.teddyBears.filter { it.score >= minTeddyScore }
+                )
+            }
         }
 
         val activeInterpreter = interpreter ?: return null
@@ -295,7 +305,9 @@ class SemanticSegmentationEngine(private val context: Context) {
 
         val letterboxed = runCatching { Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888) }.getOrNull()
             ?: return null
-        val pixels = IntArray(inW * inH)
+        val totalPx = inW * inH
+        val pixels = reusablePixels?.takeIf { it.size == totalPx }
+            ?: IntArray(totalPx).also { reusablePixels = it }
         try {
             val canvas = Canvas(letterboxed)
             canvas.drawColor(Color.rgb(114, 114, 114))
@@ -343,8 +355,10 @@ class SemanticSegmentationEngine(private val context: Context) {
         }
         inBuf.rewind()
 
+        val writeSlotIdx = nextCacheSlot
+        nextCacheSlot = 1 - nextCacheSlot
         val outMap = HashMap<Int, Any>(4)
-        for (spec in listOf(bSpec, sSpec, mSpec, pSpec)) {
+        for (spec in listOf(bSpec, sSpec, mSpec)) {
             val buf = reusableOutputBuffers[spec.index]?.takeIf { it.capacity() == spec.byteCount }
                 ?: ByteBuffer.allocateDirect(spec.byteCount).order(ByteOrder.nativeOrder()).also {
                     reusableOutputBuffers[spec.index] = it
@@ -352,10 +366,16 @@ class SemanticSegmentationEngine(private val context: Context) {
             buf.rewind()
             outMap[spec.index] = buf
         }
+        val protosBuf = reusableProtosBuffers[writeSlotIdx]?.takeIf { it.capacity() == pSpec.byteCount }
+            ?: ByteBuffer.allocateDirect(pSpec.byteCount).order(ByteOrder.nativeOrder()).also {
+                reusableProtosBuffers[writeSlotIdx] = it
+            }
+        protosBuf.rewind()
+        outMap[pSpec.index] = protosBuf
 
-        // The snapshot references the reusable prototype buffer. Invalidate it before
-        // inference can overwrite that buffer, including on an unsuccessful run.
-        cachedSnapshot = null
+        // Invalidate ONLY the target slot being overwritten, preserving the other cached slot's
+        // independent prototype buffer (e.g. full-photo kept warm across zoomed crop scans!).
+        cachedSlots[writeSlotIdx].snapshot = null
         val ok = runCatching {
             activeInterpreter.runForMultipleInputsOutputs(arrayOf<Any>(inBuf), outMap)
         }.isSuccess
@@ -364,7 +384,6 @@ class SemanticSegmentationEngine(private val context: Context) {
         val boxesBuf = reusableOutputBuffers[bSpec.index] ?: return null
         val scoresBuf = reusableOutputBuffers[sSpec.index] ?: return null
         val maskCoefsBuf = reusableOutputBuffers[mSpec.index] ?: return null
-        val protosBuf = reusableOutputBuffers[pSpec.index] ?: return null
 
         val numAnchors = sSpec.shape[2]
         val rawAnimals = ArrayList<RawInstance>(16)
@@ -502,14 +521,15 @@ class SemanticSegmentationEngine(private val context: Context) {
             teddyBears = keptTeddys,
             printSurfaces = nmsInstances(rawSurfaces, iouThreshold = 0.50f, maxKeep = 8)
         )
-        cachedBitmapRef = java.lang.ref.WeakReference(bitmap)
-        cachedBitmapGenId = bitmap.generationId
-        cachedBitmapW = bitmap.width
-        cachedBitmapH = bitmap.height
-        cachedMinAnimalScore = minAnimalScore
-        cachedMinPersonScore = minPersonScore
-        cachedMinTeddyScore = minTeddyScore
-        cachedSnapshot = snap
+        val slot = cachedSlots[writeSlotIdx]
+        slot.bitmapRef = java.lang.ref.WeakReference(bitmap)
+        slot.genId = bitmap.generationId
+        slot.w = bitmap.width
+        slot.h = bitmap.height
+        slot.minAnimalScore = minAnimalScore
+        slot.minPersonScore = minPersonScore
+        slot.minTeddyScore = minTeddyScore
+        slot.snapshot = snap
         return snap
     }
 
@@ -1219,7 +1239,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         hasToyCue: Boolean
     ): Set<PersonMemoryEngine.FaceBox> = synchronized(inferenceLock) {
         if (faces.isEmpty() || !ensureInitialized()) return@synchronized emptySet()
-        val snap = runInferenceLocked(bitmap, 0.22f, 0.30f, if (hasToyCue) 0.24f else 0.35f)
+        val snap = runInferenceLocked(bitmap, 0.22f, 0.30f, if (hasToyCue) 0.22f else 0.28f)
             ?: return@synchronized emptySet()
         val persons = snap.persons.map { ScenePerson(it.origBox, it.score) }
         val found = mutableSetOf<PersonMemoryEngine.FaceBox>()
@@ -1692,10 +1712,15 @@ class SemanticSegmentationEngine(private val context: Context) {
             runCatching { interpreter?.close() }
             interpreter = null
             initAttempted = false
+            reusablePixels = null
             reusableInputBuffer = null
             reusableOutputBuffers.clear()
-            cachedSnapshot = null
-            cachedBitmapRef = null
+            reusableProtosBuffers[0] = null
+            reusableProtosBuffers[1] = null
+            for (slot in cachedSlots) {
+                slot.snapshot = null
+                slot.bitmapRef = null
+            }
         }
     }
 

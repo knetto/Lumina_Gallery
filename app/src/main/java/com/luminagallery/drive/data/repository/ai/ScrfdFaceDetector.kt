@@ -46,7 +46,8 @@ internal object ScrfdFaceDecoder {
         sourceWidth: Int,
         sourceHeight: Int,
         minScore: Float = DEFAULT_MIN_SCORE,
-        sourceTileScale: Float = 1f
+        sourceTileScale: Float = 1f,
+        inputSize: Int = INPUT_SIZE
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate> {
         if (dstWidth <= 0 || dstHeight <= 0 || sourceWidth <= 0 || sourceHeight <= 0) return emptyList()
         val sx = sourceWidth.toFloat() / dstWidth.toFloat()
@@ -57,7 +58,7 @@ internal object ScrfdFaceDecoder {
         val raw = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(24)
         for (layer in strideOutputs) {
             val stride = layer.stride
-            val cols = INPUT_SIZE / stride
+            val cols = inputSize / stride
             val scores = layer.scores
             val bboxes = layer.bboxes
             val kps = layer.kps
@@ -171,9 +172,8 @@ internal object ScrfdFaceDecoder {
         val dNm = (mouthMid.x - nose.x) * vx + (mouthMid.y - nose.y) * vy
         val total = dEn + dNm
         if (total < 2f) return 0f
-        if (dEn <= 0.5f) return 45f
-        if (dNm <= 0.5f) return -45f
-        val ratio = dEn / total
+        // Continuous clamped ratio eliminates +/-45 deg discontinuity cliffs when looking sharply down/up
+        val ratio = (dEn / total).coerceIn(0.08f, 0.92f)
         val excess = ratio - 0.495f
         // Damp upper-ratio negative pitch above +0.065 (where wide smiles lift mouth corners
         // toward the nose tip) so frontal smiling selfies don't falsely saturate past -42 deg!
@@ -326,15 +326,22 @@ internal class ScrfdFaceDetector(private val context: Context) {
         File(context.noBackupFilesDir, "models").apply { mkdirs() }
     }
 
-    private class InputBuffers {
-        val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-        val pixels = IntArray(SIZE * SIZE)
-        val channels = ByteBuffer.allocateDirect(SIZE * SIZE * 3 * Float.SIZE_BYTES)
+    private class InputBuffers(val size: Int) {
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(size * size)
+        val channels = ByteBuffer.allocateDirect(size * size * 3 * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     }
 
-    private var inputBuffers: InputBuffers? = null
+    private var inputBuffers640: InputBuffers? = null
+    private var inputBuffers320: InputBuffers? = null
+
+    private fun buffersForSize(inputSize: Int): InputBuffers = if (inputSize == HALF_INPUT_SIZE) {
+        inputBuffers320 ?: InputBuffers(HALF_INPUT_SIZE).also { inputBuffers320 = it }
+    } else {
+        inputBuffers640 ?: InputBuffers(SIZE).also { inputBuffers640 = it }
+    }
 
     private fun materializeModelFile(): File? {
         for (assetName in CANDIDATE_MODEL_ASSETS) {
@@ -384,20 +391,23 @@ internal class ScrfdFaceDetector(private val context: Context) {
         source: Bitmap,
         minScore: Float = ScrfdFaceDecoder.DEFAULT_MIN_SCORE,
         contentSize: Int = SIZE,
-        sourceTileScale: Float = 1f
+        sourceTileScale: Float = 1f,
+        inputSize: Int = SIZE
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
         val detector = ensureSession() ?: return null
         if (outputNames.size < 9) return null
+        val effInputSize = if (inputSize == HALF_INPUT_SIZE) HALF_INPUT_SIZE else SIZE
+        val effContentSize = contentSize.coerceIn(1, effInputSize)
         return try {
-            val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
-            val scale = contentSize.toFloat() / maxOf(source.width, source.height).coerceAtLeast(1)
-            val w = (source.width * scale).roundToInt().coerceIn(1, SIZE)
-            val h = (source.height * scale).roundToInt().coerceIn(1, SIZE)
-            val x = (SIZE - w) / 2
-            val y = (SIZE - h) / 2
+            val work = buffersForSize(effInputSize)
+            val scale = effContentSize.toFloat() / maxOf(source.width, source.height).coerceAtLeast(1)
+            val w = (source.width * scale).roundToInt().coerceIn(1, effInputSize)
+            val h = (source.height * scale).roundToInt().coerceIn(1, effInputSize)
+            val x = (effInputSize - w) / 2
+            val y = (effInputSize - h) / 2
             val dst = Rect(x, y, x + w, y + h)
             work.bitmap.eraseColor(Color.BLACK)
-            if (maxOf(source.width, source.height) > contentSize * 2) {
+            if (maxOf(source.width, source.height) > effContentSize * 2) {
                 val halfW = (source.width / 2).coerceAtLeast(1)
                 val halfH = (source.height / 2).coerceAtLeast(1)
                 val preScaled = Bitmap.createScaledBitmap(source, halfW, halfH, true)
@@ -409,9 +419,9 @@ internal class ScrfdFaceDetector(private val context: Context) {
             } else {
                 Canvas(work.bitmap).drawBitmap(source, null, dst, work.paint)
             }
-            work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+            work.bitmap.getPixels(work.pixels, 0, effInputSize, 0, 0, effInputSize, effInputSize)
 
-            val plane = SIZE * SIZE
+            val plane = effInputSize * effInputSize
             val invStd = 1f / 128f
             for (i in work.pixels.indices) {
                 val rgb = work.pixels[i]
@@ -421,7 +431,10 @@ internal class ScrfdFaceDetector(private val context: Context) {
             }
             work.channels.rewind()
 
-            OnnxTensor.createTensor(env, work.channels, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong())).use { tensor ->
+            val s8Rows = (effInputSize / 8) * (effInputSize / 8) * 2
+            val s16Rows = (effInputSize / 16) * (effInputSize / 16) * 2
+            val s32Rows = (effInputSize / 32) * (effInputSize / 32) * 2
+            OnnxTensor.createTensor(env, work.channels, longArrayOf(1, 3, effInputSize.toLong(), effInputSize.toLong())).use { tensor ->
                 detector.run(mapOf(inputName to tensor)).use { result ->
                     val scoresByStride = HashMap<Int, FloatArray>(3)
                     val bboxesByStride = HashMap<Int, FloatArray>(3)
@@ -433,9 +446,9 @@ internal class ScrfdFaceDetector(private val context: Context) {
                         val rows = shape[0].toInt()
                         val cols = shape[1].toInt()
                         val stride = when (rows) {
-                            12800 -> 8
-                            3200 -> 16
-                            800 -> 32
+                            s8Rows -> 8
+                            s16Rows -> 16
+                            s32Rows -> 32
                             else -> continue
                         }
                         val fb = onnxTensor.floatBuffer
@@ -463,7 +476,8 @@ internal class ScrfdFaceDetector(private val context: Context) {
                         sourceWidth = source.width,
                         sourceHeight = source.height,
                         minScore = minScore,
-                        sourceTileScale = sourceTileScale
+                        sourceTileScale = sourceTileScale,
+                        inputSize = effInputSize
                     )
                 }
             }
@@ -477,18 +491,27 @@ internal class ScrfdFaceDetector(private val context: Context) {
     }
 
     /**
-     * Full-frame detection with an automatic half-scale portrait pass when no face was found or a
-     * giant close-up face fills the frame (`width >= 22%`), catching edge-cropped selfies cleanly.
+     * Full-frame detection with an automatic 320x320 portrait pass (3.75x faster than 640x640)
+     * when no face was found (if [allowHalfScaleOnEmpty]) or a giant close-up face fills the frame
+     * (`width >= 22%`), catching edge-cropped selfies cleanly while skipping empty non-person scenes.
      */
     fun detectPhoto(
         source: Bitmap,
-        minScore: Float = ScrfdFaceDecoder.DEFAULT_MIN_SCORE
+        minScore: Float = ScrfdFaceDecoder.DEFAULT_MIN_SCORE,
+        allowHalfScaleOnEmpty: Boolean = true
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
-        val full = detect(source, minScore = minScore, contentSize = SIZE) ?: return null
+        val full = detect(source, minScore = minScore, contentSize = SIZE, inputSize = SIZE) ?: return null
+        if (full.isEmpty() && !allowHalfScaleOnEmpty) return full
         val hasStrongFullHit = full.any { (it.scrfdConfidence ?: 0f) >= ScrfdFaceDecoder.DEFAULT_MIN_SCORE }
         val hasMidRangeSubject = full.any { it.width >= source.width * 0.14f && it.width < source.width * 0.22f }
         if (hasStrongFullHit && hasMidRangeSubject && full.none { it.width >= source.width * 0.22f }) return full
-        val portraits = detect(source, minScore = minScore, contentSize = SIZE / 2, sourceTileScale = 0.5f) ?: return full
+        val portraits = detect(
+            source = source,
+            minScore = minScore,
+            contentSize = HALF_INPUT_SIZE,
+            sourceTileScale = 0.5f,
+            inputSize = HALF_INPUT_SIZE
+        ) ?: return full
         val w = source.width.toFloat().coerceAtLeast(1f)
         val h = source.height.toFloat().coerceAtLeast(1f)
         // Prefer whichever scale achieved the higher SCRFD confidence when detections overlap!
@@ -518,8 +541,10 @@ internal class ScrfdFaceDetector(private val context: Context) {
         runCatching { session?.close() }
         session = null
         unavailable = false
-        inputBuffers?.bitmap?.recycle()
-        inputBuffers = null
+        inputBuffers640?.bitmap?.recycle()
+        inputBuffers640 = null
+        inputBuffers320?.bitmap?.recycle()
+        inputBuffers320 = null
     }
 
     companion object {
@@ -527,5 +552,6 @@ internal class ScrfdFaceDetector(private val context: Context) {
         const val MODEL_ASSET_NAME = "face_detection_scrfd_2.5g.onnx"
         private val CANDIDATE_MODEL_ASSETS = listOf(FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
         private const val SIZE = ScrfdFaceDecoder.INPUT_SIZE
+        private const val HALF_INPUT_SIZE = 320
     }
 }

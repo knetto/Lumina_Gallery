@@ -12,7 +12,8 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["isHidden"]),
         Index(value = ["isFavorite"]),
-        Index(value = ["memoryId"])
+        Index(value = ["memoryId"]),
+        Index(value = ["coverCropPath"])
     ]
 )
 data class PersonClusterEntity(
@@ -104,7 +105,10 @@ data class PersonClusterEntity(
     tableName = "detected_faces",
     indices = [
         Index(value = ["itemId"]),
-        Index(value = ["personId"])
+        Index(value = ["personId"]),
+        Index(value = ["personId", "isExcludedByUser"]),
+        Index(value = ["itemId", "isExcludedByUser"]),
+        Index(value = ["cropPath"])
     ]
 )
 data class DetectedFaceEntity(
@@ -289,7 +293,8 @@ data class SavedPersonMemoryEntity(
     tableName = "saved_person_anchors",
     indices = [
         Index(value = ["memoryId"]),
-        Index(value = ["itemId"])
+        Index(value = ["itemId"]),
+        Index(value = ["memoryId", "isExcluded"])
     ]
 )
 data class SavedPersonAnchorEntity(
@@ -312,7 +317,13 @@ data class SavedPersonAnchorEntity(
  * Durable record of two remembered people the user explicitly marked as "Not the same person",
  * surviving AI rebuilds so they are never auto-merged or suggested together again.
  */
-@Entity(tableName = "saved_rejected_merges")
+@Entity(
+    tableName = "saved_rejected_merges",
+    indices = [
+        Index(value = ["memoryIdA"]),
+        Index(value = ["memoryIdB"])
+    ]
+)
 data class SavedRejectedMergeEntity(
     @PrimaryKey
     val pairKey: String,
@@ -382,7 +393,8 @@ data class IgnoredFaceSignatureEntity(
     indices = [
         Index(value = ["itemId"]),
         Index(value = ["photoEpochMs"]),
-        Index(value = ["detectedAtEpochMs"])
+        Index(value = ["detectedAtEpochMs"]),
+        Index(value = ["qualityScore"])
     ]
 )
 data class BackgroundFaceMemoryEntity(

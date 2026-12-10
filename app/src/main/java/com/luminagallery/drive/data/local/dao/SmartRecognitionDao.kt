@@ -82,6 +82,25 @@ data class SemanticEmbeddingRow(
     val semanticEmbeddingBlob: ByteArray
 )
 
+data class SmartIndexMetaRow(
+    val itemId: String,
+    val dateModifiedMs: Long,
+    val faceCount: Int,
+    val labelsCsv: String,
+    val labelSearchTokens: String,
+    val isDriveItem: Boolean,
+    val indexedAtEpochMs: Long
+)
+
+data class ExcludedFaceBoxRow(
+    val faceId: String,
+    val itemId: String,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float
+)
+
 @Dao
 interface SmartRecognitionDao {
 
@@ -219,6 +238,15 @@ interface SmartRecognitionDao {
     @Query("UPDATE detected_faces SET personId = NULL, isExcludedByUser = 1 WHERE itemId IN (:itemIds) AND personId = :personId")
     suspend fun excludePhotosFromPerson(itemIds: List<String>, personId: String)
 
+    @Query("SELECT faceId, itemId, bboxLeft, bboxTop, bboxRight, bboxBottom FROM detected_faces WHERE itemId IN (:itemIds) AND isExcludedByUser = 1")
+    suspend fun getExcludedFaceBoxesForPhotos(itemIds: List<String>): List<ExcludedFaceBoxRow>
+
+    @Query("UPDATE detected_faces SET personId = :targetPersonId, isUserConfirmed = :confirmed, isExcludedByUser = 0 WHERE faceId IN (:faceIds)")
+    suspend fun reassignFacesToPerson(faceIds: List<String>, targetPersonId: String, confirmed: Boolean = true)
+
+    @Query("UPDATE detected_faces SET personId = NULL, isExcludedByUser = 1 WHERE faceId IN (:faceIds)")
+    suspend fun excludeFacesByIds(faceIds: List<String>)
+
     @Query("DELETE FROM detected_faces WHERE faceId IN (:faceIds)")
     suspend fun deleteFacesByIds(faceIds: List<String>)
 
@@ -234,6 +262,12 @@ interface SmartRecognitionDao {
 
     @Query("SELECT * FROM photo_smart_index")
     suspend fun getAllSmartIndex(): List<PhotoSmartIndexEntity>
+
+    @Query("SELECT itemId, dateModifiedMs, faceCount, labelsCsv, labelSearchTokens, isDriveItem, indexedAtEpochMs FROM photo_smart_index")
+    fun observeAllSmartIndexMeta(): Flow<List<SmartIndexMetaRow>>
+
+    @Query("SELECT itemId, dateModifiedMs, faceCount, labelsCsv, labelSearchTokens, isDriveItem, indexedAtEpochMs FROM photo_smart_index")
+    suspend fun getAllSmartIndexMeta(): List<SmartIndexMetaRow>
 
     @Query("SELECT itemId, dateModifiedMs, isDriveItem FROM photo_smart_index")
     suspend fun getIndexedItemStamps(): List<IndexedItemStampRow>

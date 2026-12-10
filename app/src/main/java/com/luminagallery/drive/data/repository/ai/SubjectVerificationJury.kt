@@ -447,7 +447,7 @@ internal object SubjectVerificationJury {
                 for (i in 0 until n) {
                     val v = when (PetConcept.entries[i]) {
                         PetConcept.MONKEY, PetConcept.FARM_ANIMAL, PetConcept.WILD_ZOO_ANIMAL, PetConcept.TOY_OR_STATUE ->
-                            (pTight[i] + pWide[i]) * 0.5f
+                            max(pTight[i], pWide[i] * 0.85f)
                         else -> pTight[i]
                     }
                     blended[i] = v
@@ -512,7 +512,10 @@ internal object SubjectVerificationJury {
         } else null
         val minDomestic = if (hasLivestockOrZooInScene) PET_MIN_DOMESTIC_PROB_WILD_SCENE else PET_MIN_DOMESTIC_PROB
         val clearNonPet = topP >= PET_CLEAR_WIN_PROB && topP > domestic
-        val primateOrWild = (top == PetConcept.MONKEY || top == PetConcept.WILD_ZOO_ANIMAL || top == PetConcept.FARM_ANIMAL) &&
+        val primateOrWild = (top == PetConcept.MONKEY ||
+            top == PetConcept.WILD_ZOO_ANIMAL ||
+            top == PetConcept.FARM_ANIMAL ||
+            top == PetConcept.TOY_OR_STATUE) &&
             topP >= PET_PRIMATE_WILD_PROB && topP >= claimedP
         val lowDomestic = domestic < minDomestic
         val reject = clearNonPet || primateOrWild || lowDomestic
@@ -792,6 +795,27 @@ internal object SubjectVerificationJury {
         }
     }
 
+    fun isTightPetUnmistakablyDomestic(
+        tightScores: FloatArray?,
+        claimed: PetConcept,
+        temperature: Float = DEFAULT_TEMPERATURE
+    ): Boolean {
+        val n = PetConcept.entries.size
+        if (tightScores == null || tightScores.size != n || !claimed.isDomesticPet) return false
+        val p = openSetSoftmax(tightScores, temperature)
+        if (p.size != n) return false
+        if (p[claimed.ordinal] < PET_TIGHT_FASTPATH_DOMESTIC_PROB) return false
+        val wildMax = maxOf(
+            p[PetConcept.MONKEY.ordinal],
+            p[PetConcept.FARM_ANIMAL.ordinal],
+            p[PetConcept.WILD_ZOO_ANIMAL.ordinal],
+            p[PetConcept.TOY_OR_STATUE.ordinal]
+        )
+        if (wildMax > PET_TIGHT_FASTPATH_MAX_WILD_PROB) return false
+        if (p[PetConcept.PERSON.ordinal] > 0.05f || p[PetConcept.NO_ANIMAL.ordinal] > 0.05f) return false
+        return true
+    }
+
     fun petConceptFor(species: PetRecognitionEngine.PetSpecies): PetConcept = when (species) {
         PetRecognitionEngine.PetSpecies.DOG -> PetConcept.DOG
         PetRecognitionEngine.PetSpecies.CAT -> PetConcept.CAT
@@ -925,6 +949,8 @@ internal object SubjectVerificationJury {
     const val PET_PRIMATE_WILD_PROB = 0.30f
     const val PET_MIN_DOMESTIC_PROB = 0.35f
     const val PET_MIN_DOMESTIC_PROB_WILD_SCENE = 0.55f
+    const val PET_TIGHT_FASTPATH_DOMESTIC_PROB = 0.88f
+    const val PET_TIGHT_FASTPATH_MAX_WILD_PROB = 0.03f
     const val PET_MIN_SIGLIP_DOMESTIC_COSINE = 0.045f
     const val FACE_MIN_SIGLIP_REAL_COSINE = 0.042f
     const val FACE_AGE_MAX_TEMPERATURE = 95f

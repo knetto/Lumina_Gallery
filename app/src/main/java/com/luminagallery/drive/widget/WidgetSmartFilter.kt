@@ -476,6 +476,9 @@ internal object WidgetSmartFilter {
 
         if (lower == "dog" && itemId in petPhotos.dogPhotoIds) return true
         if (lower == "cat" && itemId in petPhotos.catPhotoIds) return true
+        if (lower in setOf("rabbit", "bunny", "konijn") && itemId in petPhotos.rabbitPhotoIds) return true
+        if (lower in setOf("guinea pig", "hamster", "small pet") && itemId in petPhotos.smallPetPhotoIds) return true
+        if (lower in setOf("bird", "parrot", "parakeet") && itemId in petPhotos.birdPhotoIds) return true
         if (lower == "pet" && itemId in petPhotos.allPetPhotoIds) return true
 
         if (annotation != null && annotation.tagsCsv.isNotBlank()) {
@@ -493,6 +496,9 @@ internal object WidgetSmartFilter {
     private data class PetClusterPhotoSets(
         val dogPhotoIds: Set<String>,
         val catPhotoIds: Set<String>,
+        val rabbitPhotoIds: Set<String>,
+        val smallPetPhotoIds: Set<String>,
+        val birdPhotoIds: Set<String>,
         val allPetPhotoIds: Set<String>
     )
 
@@ -508,10 +514,13 @@ internal object WidgetSmartFilter {
             }
         }
         if (kindByPetId.isEmpty()) {
-            return PetClusterPhotoSets(emptySet(), emptySet(), emptySet())
+            return PetClusterPhotoSets(emptySet(), emptySet(), emptySet(), emptySet(), emptySet(), emptySet())
         }
         val dogs = HashSet<String>()
         val cats = HashSet<String>()
+        val rabbits = HashSet<String>()
+        val smallPets = HashSet<String>()
+        val birds = HashSet<String>()
         val all = HashSet<String>()
         for (face in faces) {
             if (face.itemId !in visibleLocalPhotoIds) continue
@@ -520,9 +529,13 @@ internal object WidgetSmartFilter {
             when (kind) {
                 PersonClusterEntity.KIND_PET_DOG -> dogs.add(face.itemId)
                 PersonClusterEntity.KIND_PET_CAT -> cats.add(face.itemId)
+                PersonClusterEntity.KIND_PET_RABBIT -> rabbits.add(face.itemId)
+                PersonClusterEntity.KIND_PET_GUINEA_PIG,
+                PersonClusterEntity.KIND_PET_SMALL -> smallPets.add(face.itemId)
+                PersonClusterEntity.KIND_PET_BIRD -> birds.add(face.itemId)
             }
         }
-        return PetClusterPhotoSets(dogs, cats, all)
+        return PetClusterPhotoSets(dogs, cats, rabbits, smallPets, birds, all)
     }
 
     fun displayLabelForTagKey(tagKey: String): String = when (tagKey) {
