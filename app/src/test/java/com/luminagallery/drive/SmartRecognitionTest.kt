@@ -11587,6 +11587,36 @@ class SmartRecognitionTest {
     }
 
     @Test
+    fun `small standing subjects require coherent posed peers`() {
+        val row = (0..5).map { index ->
+            val x = 0.21f + index * 0.09f
+            val y = 0.40f + (index % 2) * 0.028f
+            FaceClusteringEngine.FaceSalienceInput(
+                index = index, box = PersonMemoryEngine.FaceBox(x, y, x + 0.023f, y + 0.034f),
+                sharpnessScore = 70f, edgeAcuityScore = 64f, matchedPersonHeight = 0.36f,
+                absEulerY = 8f, aiSubjectSaliency = 0.94f, scenePersonCount = 8, aiDepthScore = 0.66f,
+                rawFeatureNorm = 23f, yoloPersonScore = 0.69f
+            )
+        }
+        val bystander = row.first().copy(index = 6, aiDepthScore = 0.47f, aiSubjectSaliency = 0.53f)
+        val poster = row.first().copy(index = 7, matchedPersonHeight = 0.16f)
+        assertEquals((0..5).toSet(), FaceClusteringEngine.standingGroupPeerIndices(row + bystander + poster))
+        assertTrue(FaceClusteringEngine.standingGroupPeerIndices(row.take(3)).isEmpty())
+    }
+
+    @Test
+    fun `corroborated small face links only with strong visual evidence`() {
+        val query = FloatArray(512).also { it[0] = 1f }
+        val high = FaceClusteringEngine.ClusterCandidate("high", query, 1, false)
+        val weak = FaceClusteringEngine.ClusterCandidate("weak", FloatArray(512).also { it[0] = 0.60f; it[1] = 0.80f }, 1, false)
+        val face = FaceClusteringEngine.PhotoFaceForAssignment(1, query, 0.7f, isUnclearBlurryOnly = true,
+            allowStrongUnnamedSingleton = true)
+        assertEquals("high", FaceClusteringEngine.assignPhotoFacesToClusters(listOf(face), listOf(high, weak))[1]?.personId)
+        assertTrue(FaceClusteringEngine.assignPhotoFacesToClusters(listOf(face), listOf(weak)).isEmpty())
+        assertTrue(FaceClusteringEngine.assignPhotoFacesToClusters(listOf(face), listOf(high, high.copy(personId = "rival"))).isEmpty())
+    }
+
+    @Test
     fun `shadow recovery distinguishes bilateral detail from a smeared dark crop`() {
         assertTrue(FaceClusteringEngine.hasReadableShadowDetail(48f, 5.3f, 7.4f, 10.4f, 6.4f, 8.3f))
         assertFalse(FaceClusteringEngine.hasReadableShadowDetail(48f, 5.3f, 7.4f, 10.4f, 4f, 12f))

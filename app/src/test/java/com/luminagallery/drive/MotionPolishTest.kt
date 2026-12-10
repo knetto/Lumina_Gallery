@@ -495,6 +495,18 @@ class MotionPolishTest {
     }
 
     @Test
+    fun crowdedOverlayPrefersTheNearestFaceAndLeavesRoomForMissedFaceTaps() {
+        val bounds = Rect(0f, 0f, 500f, 500f)
+        val left = OverlayFaceItem("left", "1", "Unnamed", false, false, "HUMAN", null,
+            PersonMemoryEngine.FaceBox(0.20f, 0.20f, 0.24f, 0.28f))
+        val right = left.copy(faceId = "right", normalizedBox = PersonMemoryEngine.FaceBox(0.25f, 0.20f, 0.27f, 0.26f))
+        assertEquals("left", FaceOverlayGeometry.hitTestFaceBox(Offset(121f, 130f), listOf(right, left), bounds, 7f,
+            preferNearestCenter = true)?.faceId)
+        assertNull(FaceOverlayGeometry.hitTestFaceBox(Offset(144f, 121f), listOf(left, right), bounds, 7f,
+            preferNearestCenter = true))
+    }
+
+    @Test
     fun faceOverlayAdjustBox_movesResizesClampsAndHitsCornerHandles() {
         val imageRect = Rect(0f, 200f, 1000f, 1200f) // 1000x1000 image
         val initial = PersonMemoryEngine.FaceBox(0.30f, 0.30f, 0.50f, 0.50f)

@@ -492,7 +492,8 @@ object FaceClusteringEngine {
         val context: PhotoMatchContext = PhotoMatchContext(photoEpochMs = photoEpochMs),
         val isSideProfileOnly: Boolean = false,
         val isBackgroundPasserby: Boolean = false,
-        val isUnclearBlurryOnly: Boolean = false
+        val isUnclearBlurryOnly: Boolean = false,
+        val allowStrongUnnamedSingleton: Boolean = false
     )
 
     data class MatchResult(
@@ -1985,6 +1986,52 @@ object FaceClusteringEngine {
             }
         }
         return peers
+    }
+
+    /** A posed standing row can occupy only a small fraction of a wide photo. */
+    internal fun standingGroupPeerIndices(faces: List<FaceSalienceInput>): Set<Int> {
+        val candidates = faces.filter { face ->
+            !face.hasNoForegroundSubject && face.scenePersonCount >= 4 &&
+                face.box.width in 0.018f..0.075f && face.absEulerY <= 38f &&
+                face.aiSubjectSaliency >= 0.74f && face.aiDepthScore >= 0.42f &&
+                face.matchedPersonHeight >= 0.28f && face.yoloPersonScore >= 0.42f &&
+                face.rawFeatureNorm >= 20f && face.sharpnessScore >= 14f && face.edgeAcuityScore >= 30f
+        }.sortedBy { it.box.centerX }
+        if (candidates.size < 4) return emptySet()
+
+        val accepted = HashSet<Int>()
+        for (face in candidates) {
+            val row = candidates.filter { peer ->
+                abs(peer.box.centerY - face.box.centerY) <= 0.078f &&
+                    abs(peer.aiDepthScore - face.aiDepthScore) <= 0.13f &&
+                    peer.matchedPersonHeight in (face.matchedPersonHeight * 0.76f)..(face.matchedPersonHeight * 1.32f) &&
+                    peer.box.width in (face.box.width * 0.64f)..(face.box.width * 1.56f)
+            }
+            if (row.size >= 4 && row.last().box.centerX - row.first().box.centerX >= 0.13f &&
+                row.zipWithNext().all { (left, right) -> right.box.centerX - left.box.centerX <= 0.21f }
+            ) accepted.add(face.index)
+        }
+        return accepted
+    }
+
+    /** In a crowded portrait, neighboring faces can corroborate members whose shoulders are hidden. */
+    internal fun crowdedPortraitPeerIndices(faces: List<FaceSalienceInput>): Set<Int> {
+        val candidates = faces.filter { face ->
+            !face.hasNoForegroundSubject && face.scenePersonCount >= 8 &&
+                face.aiSubjectSaliency >= 0.72f && face.absEulerY <= 38f &&
+                face.rawFeatureNorm >= 20f && face.sharpnessScore >= 13f && face.edgeAcuityScore >= 27f
+        }
+        if (candidates.size < 12 || candidates.count { it.yoloPersonScore >= 0.40f && it.matchedPersonHeight >= 0.16f } < 8) {
+            return emptySet()
+        }
+        val medianWidth = candidates.map { it.box.width }.sorted()[candidates.size / 2]
+        val members = candidates.filter { it.box.width in (medianWidth * 0.52f)..(medianWidth * 1.9f) }
+        return members.filterTo(ArrayList()) { face ->
+            members.count { peer ->
+                peer.index != face.index && abs(peer.box.centerX - face.box.centerX) <= 0.14f &&
+                    abs(peer.box.centerY - face.box.centerY) <= 0.12f
+            } >= 3
+        }.mapTo(HashSet()) { it.index }
     }
 
     /** A page of small printed portraits can trigger both the face and person detectors. */
@@ -5662,7 +5709,8 @@ object FaceClusteringEngine {
         isBackgroundPasserby: Boolean = false,
         isUnclearBlurryOnly: Boolean = false,
         calibrations: Map<String, ClusterCalibration>? = null,
-        rejectedPairs: Set<String> = emptySet()
+        rejectedPairs: Set<String> = emptySet(),
+        allowStrongUnnamedSingleton: Boolean = false
     ): MatchResult? {
         if (embedding.isEmpty() || candidates.isEmpty()) return null
         val baseContext = if (context.photoEpochMs <= 0L && photoEpochMs > 0L) {
@@ -5708,9 +5756,6 @@ object FaceClusteringEngine {
             // Evaluate skipped unnamed/1-photo candidates as rivals (NOT early `continue`) so an
             // unnamed 50-photo family member still blocks a background/profile/blurry face from
             // attaching to a named lookalike!
-            val allowTargetAttachment = (!isSideProfileOnly || candidate.sampleCount >= 2) &&
-                (!isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2) &&
-                (!isBackgroundPasserby || candidate.isNamed)
             val eval = evaluateFaceAgainstCandidate(
                 embedding = embedding,
                 faceAgeBand = faceAgeBand,
@@ -5719,6 +5764,10 @@ object FaceClusteringEngine {
                 candidate = candidate,
                 calibration = effectiveCalibrations[candidate.personId]
             )
+            val allowTargetAttachment = (!isSideProfileOnly || candidate.sampleCount >= 2) &&
+                (!isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2 ||
+                    (allowStrongUnnamedSingleton && eval.rawSim >= if (arcFace) 0.66f else 0.75f)) &&
+                (!isBackgroundPasserby || candidate.isNamed)
             val passesSideProfile = !isSideProfileOnly ||
                 (eval.rawSim >= sideMinRaw && eval.effectiveSim >= sideMinEff)
             val passesBackgroundPasserby = !isBackgroundPasserby ||
@@ -5762,7 +5811,7 @@ object FaceClusteringEngine {
                 return null
             }
             // Disable bypassSim on background passersby or confirmed-rival-calibrated clusters!
-            val allowBypass = !isBackgroundPasserby && extraMargin <= 0f
+            val allowBypass = !isBackgroundPasserby && !allowStrongUnnamedSingleton && extraMargin <= 0f
             if ((!allowBypass || bestRawSim < bypassSim) && (bestEffSim - runnerUpEffSim) < effectiveMinMargin) {
                 return null
             }
@@ -5956,7 +6005,8 @@ object FaceClusteringEngine {
                 isBackgroundPasserby = face.isBackgroundPasserby,
                 isUnclearBlurryOnly = face.isUnclearBlurryOnly,
                 calibrations = calibrations,
-                rejectedPairs = rejectedPairs
+                rejectedPairs = rejectedPairs,
+                allowStrongUnnamedSingleton = face.allowStrongUnnamedSingleton
             )
             if (match != null) assigned[face.faceIndex] = match
             return assigned
@@ -6003,9 +6053,6 @@ object FaceClusteringEngine {
                     if (candidate.personId in usedPersonIds || candidate.personId in face.forbiddenPersonIds) continue
                     // Evaluate skipped unnamed/1-photo candidates as rivals (NOT early `continue`)
                     // so unnamed family members still guard against background/profile/blurry hijacks!
-                    val allowTargetAttachment = (!face.isSideProfileOnly || candidate.sampleCount >= 2) &&
-                        (!face.isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2) &&
-                        (!face.isBackgroundPasserby || candidate.isNamed)
                     val eval = evaluateFaceAgainstCandidate(
                         embedding = face.embedding,
                         faceAgeBand = face.ageBand,
@@ -6014,6 +6061,10 @@ object FaceClusteringEngine {
                         candidate = candidate,
                         calibration = calibrations[candidate.personId]
                     )
+                    val allowTargetAttachment = (!face.isSideProfileOnly || candidate.sampleCount >= 2) &&
+                        (!face.isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2 ||
+                            (face.allowStrongUnnamedSingleton && eval.rawSim >= if (arcFace) 0.66f else 0.75f)) &&
+                        (!face.isBackgroundPasserby || candidate.isNamed)
                     val passesSide = !face.isSideProfileOnly || (eval.rawSim >= sideMinRaw && eval.effectiveSim >= sideMinEff)
                     val passesBg = !face.isBackgroundPasserby || (eval.rawSim >= bgMinRaw && eval.effectiveSim >= bgMinEff)
                     val passesUnclear = !face.isUnclearBlurryOnly || (eval.rawSim >= unclearMinRaw && eval.effectiveSim >= unclearMinEff)
@@ -6128,7 +6179,7 @@ object FaceClusteringEngine {
                         }
                     }
 
-                    val allowBypass = !face.isBackgroundPasserby && extraMargin <= 0f
+                    val allowBypass = !face.isBackgroundPasserby && !face.allowStrongUnnamedSingleton && extraMargin <= 0f
                     val saved = prunedProfits[r][col]
                     prunedProfits[r][col] = negInf
                     val altAssign = solveMaxWeightBipartiteAssignment(prunedProfits)

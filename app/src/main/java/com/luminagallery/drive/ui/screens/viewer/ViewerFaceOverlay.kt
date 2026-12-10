@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -199,11 +200,13 @@ internal object FaceOverlayGeometry {
         items: List<OverlayFaceItem>,
         imageRect: Rect,
         touchPaddingPx: Float,
-        faceContoursByFaceId: Map<String, List<FaceClusteringEngine.Point2D>> = emptyMap()
+        faceContoursByFaceId: Map<String, List<FaceClusteringEngine.Point2D>> = emptyMap(),
+        preferNearestCenter: Boolean = false
     ): OverlayFaceItem? {
         var best: OverlayFaceItem? = null
         var bestExactInterior = false
         var bestArea = Float.MAX_VALUE
+        var bestDistance = Float.MAX_VALUE
         for (item in items) {
             if (item.isFullFrameManualTag) continue
             val contourPts = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }
@@ -220,7 +223,7 @@ internal object FaceOverlayGeometry {
             }
             val r = contourRect ?: mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
             val isSidewaysHumanFallback = !item.isPet && contourRect == null && r.width > r.height * 1.10f
-            val foreheadPad = if (!item.isPet && contourRect == null && !isSidewaysHumanFallback) r.height * 0.22f else 0f
+            val foreheadPad = if (!preferNearestCenter && !item.isPet && contourRect == null && !isSidewaysHumanFallback) r.height * 0.22f else 0f
             val inExactInterior = tap.x >= r.left &&
                 tap.x <= r.right &&
                 tap.y >= (r.top - foreheadPad) &&
@@ -233,15 +236,18 @@ internal object FaceOverlayGeometry {
                 )
             if (inPadded) {
                 val area = (r.width * r.height).coerceAtLeast(1f)
+                val distance = (tap - r.center).getDistanceSquared()
                 val isBetter = when {
                     best == null -> true
                     inExactInterior && !bestExactInterior -> true
                     !inExactInterior && bestExactInterior -> false
+                    preferNearestCenter && distance != bestDistance -> distance < bestDistance
                     else -> area < bestArea
                 }
                 if (isBetter) {
                     bestExactInterior = inExactInterior
                     bestArea = area
+                    bestDistance = distance
                     best = item
                 }
             }
@@ -1321,7 +1327,8 @@ internal fun ViewerFaceHighlightOverlay(
 
     val localizedFaces = remember(faces) { faces.filterNot { it.isFullFrameManualTag } }
     val manualTagFaces = remember(faces) { faces.filter { it.isFullFrameManualTag } }
-    val touchPaddingPx = with(density) { 18.dp.toPx() }
+    val useGroupLayout = localizedFaces.size >= 7
+    val touchPaddingPx = with(density) { (if (useGroupLayout) 7.dp else 18.dp).toPx() }
     val handleRadiusPx = with(density) { 30.dp.toPx() }
     val gapPx = with(density) { 12.dp.toPx() }
     val topSafePx = with(density) { 88.dp.toPx() }
@@ -1353,8 +1360,10 @@ internal fun ViewerFaceHighlightOverlay(
         subjectPixelMasksByFaceId,
         mainFaceIds,
         scanningFaceId,
-        density
+        density,
+        useGroupLayout
     ) {
+        if (useGroupLayout) return@remember emptyList()
         orderedLocalizedFaces.mapNotNull { item ->
             val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
             if (r.width < 4f || r.height < 4f) return@mapNotNull null
@@ -1420,7 +1429,11 @@ internal fun ViewerFaceHighlightOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = if (isBoxEditorActive) 0.34f else 0.26f))
+            .background(Color.Black.copy(alpha = when {
+                isBoxEditorActive -> 0.34f
+                useGroupLayout -> 0.06f
+                else -> 0.26f
+            }))
             .then(
                 if (isBoxEditorActive) {
                     Modifier.pointerInput(imageRect, isAddBoxMode) {
@@ -1511,7 +1524,7 @@ internal fun ViewerFaceHighlightOverlay(
                         }
                     }
                 } else {
-                    Modifier.pointerInput(localizedFaces, faceContoursByFaceId, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm) {
+                    Modifier.pointerInput(localizedFaces, faceContoursByFaceId, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm, touchPaddingPx) {
                         detectTapGestures { tapOffset ->
                             if (isRescanningPhoto || scanningFaceId != null || scanningTapNorm != null) {
                                 return@detectTapGestures
@@ -1521,7 +1534,8 @@ internal fun ViewerFaceHighlightOverlay(
                                 items = localizedFaces,
                                 imageRect = imageRect,
                                 touchPaddingPx = touchPaddingPx,
-                                faceContoursByFaceId = faceContoursByFaceId
+                                faceContoursByFaceId = faceContoursByFaceId,
+                                preferNearestCenter = useGroupLayout
                             )
                             if (hit != null) {
                                 onTapExistingFace(hit)
@@ -1552,7 +1566,7 @@ internal fun ViewerFaceHighlightOverlay(
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
                 if (r.width < 4f || r.height < 4f) continue
                 val isScanningThis = scanningFaceId == item.faceId
-                val isMainSubject = item.faceId in mainFaceIds
+                val isMainSubject = (!useGroupLayout || hasActiveFocus) && item.faceId in mainFaceIds
 
                 if (item.isPet) {
                     val pixelMask = subjectPixelMasksByFaceId[item.faceId]
@@ -1575,7 +1589,8 @@ internal fun ViewerFaceHighlightOverlay(
                     isScanning = isScanningThis,
                     shimmerPhase = shimmerPhase,
                     pulsePhase = pulsePhase,
-                    bounds = imageRect
+                    bounds = imageRect,
+                    expandRect = !useGroupLayout
                 )
             }
 
@@ -2209,6 +2224,14 @@ internal fun ViewerFaceHighlightOverlay(
                     }
                 }
             } else {
+                if (useGroupLayout) {
+                    GroupFaceStrip(
+                        faces = localizedFaces,
+                        focusedFaceIds = if (hasActiveFocus) mainFaceIds else emptySet(),
+                        enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null,
+                        onTapFace = onTapExistingFace
+                    )
+                }
                 if (manualTagFaces.isNotEmpty()) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -2252,13 +2275,85 @@ internal fun ViewerFaceHighlightOverlay(
                     modifier = Modifier.border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
                 ) {
                     Text(
-                        text = "Tap a face to relink · Tap anywhere to scan missed",
+                        text = if (useGroupLayout) "Tap a face to relink · Tap a missed face to scan" else
+                            "Tap a face to relink · Tap anywhere to scan missed",
                         color = Color.White.copy(alpha = 0.88f),
                         fontSize = 11.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupFaceStrip(
+    faces: List<OverlayFaceItem>,
+    focusedFaceIds: Set<String>,
+    enabled: Boolean,
+    onTapFace: (OverlayFaceItem) -> Unit
+) {
+    val imageLoader = LocalGalleryImageLoader.current
+    val ordered = remember(faces) {
+        faces.sortedWith(compareBy<OverlayFaceItem> { it.normalizedBox.centerX }.thenBy { it.normalizedBox.centerY })
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xF0171A20)
+    ) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(ordered, key = { it.faceId }) { face ->
+                val focused = face.faceId in focusedFaceIds
+                Column(
+                    modifier = Modifier
+                        .width(52.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = enabled, onClickLabel = "Relink ${face.displayName}") { onTapFace(face) }
+                        .padding(vertical = 3.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    val thumbnail = Modifier.size(42.dp).clip(CircleShape).border(
+                        if (focused) 2.dp else 1.dp,
+                        if (focused) Color(0xFF72B5FF) else Color.White.copy(alpha = 0.24f),
+                        CircleShape
+                    )
+                    val cropPath = face.cropPath
+                    if (!cropPath.isNullOrBlank()) {
+                        AsyncImage(
+                            model = File(cropPath),
+                            imageLoader = imageLoader,
+                            contentDescription = face.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = thumbnail
+                        )
+                    } else {
+                        Box(thumbnail.background(Color(0xFF282D36)), contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (face.isPet) Icons.Rounded.Pets else Icons.Rounded.Person,
+                                contentDescription = face.displayName,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    if (face.isNamed) {
+                        Text(
+                            text = face.displayName,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

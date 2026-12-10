@@ -3800,6 +3800,7 @@ class SmartRecognitionManager(
         val isUnclearBlurryOnly: Boolean = false,
         val recoveredShadowDetail: Boolean = false,
         val requiresStrongIdentityMatch: Boolean = false,
+        val isVerifiedGroupPeer: Boolean = false,
         val isDepictedIdentityOnly: Boolean = false,
         val scrfdConfidence: Float = 0f
     )
@@ -5062,10 +5063,12 @@ class SmartRecognitionManager(
         // image. Fetch a second large Drive image only when there is evidence to investigate.
         val needsMoreDetail = forceDeepRescue || preTileMerged.isNotEmpty() || hasHumanOrGroupCue || hasDistantHumanCue || hasBabyCue || hasUnmatchedScenePersons
         val upgradedBitmap = if (hasTinyFaces && needsMoreDetail && !item.isVideo) {
+            val denseSmallGroup = preTileMerged.count { it.width / baseW < 0.085f } >= 6
             decodeGroupHiResBitmap(
                 item = item,
-                minRequiredWidth = baseBitmap.width + 64,
-                allowAnyOnlineDrive = forceDeepRescue
+                minRequiredLongEdge = maxOf(baseBitmap.width, baseBitmap.height) + 64,
+                allowAnyOnlineDrive = forceDeepRescue,
+                maxCachedDimension = if (denseSmallGroup) INTERACTIVE_RESCAN_MAX_DIM_PX else GROUP_HI_RES_SCAN_DIMENSION_PX
             )
         } else {
             null
@@ -5891,6 +5894,13 @@ class SmartRecognitionManager(
             if (confirmedGroupCandidate) relaxMinRel(0.022f)
             if (confirmedLargeGroupCandidate) relaxMinRel(0.015f)
             if (corroboratedLargeGroupCandidate) relaxMinRel(0.013f)
+            if (corroboratedLargeGroupCandidate && totalCandidateCount >= 16 && preGateScenePersonCount >= 8 &&
+                candScrfd >= 0.78f && minOf(cand.width, cand.height) >= 18f && candidates.count { peer ->
+                    peer !== cand && (peer.scrfdConfidence ?: 0f) >= 0.76f &&
+                        kotlin.math.abs((peer.left + peer.right) / (2f * imgW) - candBox.centerX) <= 0.12f &&
+                        kotlin.math.abs((peer.top + peer.bottom) / (2f * imgH) - candBox.centerY) <= 0.09f
+                } >= 3
+            ) relaxMinRel(0.0115f)
             val allowNeuralProfileGeometry = FaceClusteringEngine.shouldAllowNeuralProfileGeometry(
                 scrfdConfidence = cand.scrfdConfidence,
                 faceWidthPx = cand.width,
@@ -6027,6 +6037,7 @@ class SmartRecognitionManager(
             var recoveredShadowDetail = false
             var deferredPrimateVeto = false
             var deferredLargeGroupPrimateVeto = false
+            var deferredBackRowPrimateVeto = false
             val ageBand: FaceClusteringEngine.FaceAgeBand
             var confirmedFace: Boolean
             var juryRealHumanProb = -1f
@@ -6214,16 +6225,23 @@ class SmartRecognitionManager(
                         hasWholePhotoGroupCue(wholePhotoMlLabels)
                     val eligibleForPrimateReview = animalTaxVeto && semanticSearchEngine.isAvailable && hasGroupEvidence &&
                         wholePhotoAnimal != null && wholePhotoAnimal.animalMass < 0.25f && wholePhotoAnimal.primateMass < 0.10f &&
-                        cropAnimal.primateMass >= cropAnimal.animalMass * 0.80f &&
                         confirmedFace && cand.landmarkCompletenessCount >= 4 &&
                         activeScene?.animals.orEmpty().none { animal ->
                             animal.score >= 0.65f && PersonMemoryEngine.computeIoU(detectedBox, animal.box) >= 0.15f
                         }
-                    deferredLargeGroupPrimateVeto = eligibleForPrimateReview && largePosedGroup &&
+                    val predominantlyPrimate = cropAnimal.primateMass >= cropAnimal.animalMass * 0.80f
+                    deferredLargeGroupPrimateVeto = eligibleForPrimateReview && predominantlyPrimate && largePosedGroup &&
                         (cand.scrfdConfidence ?: 0f) >= 0.84f && yoloPersonScore >= 0.48f && matchedPersonHeight >= 0.50f &&
                         cropAnimal.primateMass >= 0.34f && cropAnimal.fakeFaceMass < 0.24f
-                    deferredPrimateVeto = deferredLargeGroupPrimateVeto ||
-                        (eligibleForPrimateReview && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+                    // Back-row shoulders can be hidden behind another person. Require fitted landmarks,
+                    // stronger face confidence and a clean independent verdict for these smaller crops.
+                    deferredBackRowPrimateVeto = eligibleForPrimateReview && largePosedGroup &&
+                        (cand.scrfdConfidence ?: 0f) >= 0.84f && yoloPersonScore >= 0.42f &&
+                        matchedPersonHeight >= 0.14f && minOf(cand.width, cand.height) >= 24f &&
+                        cropAnimal.primateMass >= 0.44f && cropAnimal.primateMass >= cropAnimal.animalMass * 0.72f &&
+                        cropAnimal.fakeFaceMass <= 0.035f
+                    deferredPrimateVeto = deferredLargeGroupPrimateVeto || deferredBackRowPrimateVeto ||
+                        (eligibleForPrimateReview && predominantlyPrimate && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
                             yoloPersonScore >= 0.74f && matchedPersonHeight >= 0.35f &&
                             cropAnimal.primateMass >= 0.40f && cropAnimal.fakeFaceMass < 0.15f)
                     if (animalTaxVeto && !deferredPrimateVeto) {
@@ -6729,18 +6747,27 @@ class SmartRecognitionManager(
                         minAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
                         maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity
                     )
-                val canCheckBlurredGroupFace = canCheckShadowedDiningFace || (blurry && hasGroupEvidence && confirmedFace &&
-                    isConfirmedForegroundSubject && !faceIsOnFlatSurface &&
-                    yoloPersonScore >= 0.65f && matchedPersonHeight >= 0.20f && juryRealHumanProb >= 0.65f &&
-                    cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
-                    kotlin.math.abs(cand.eulerY) <= 54f && FaceClusteringEngine.hasReadableGroupFaceDetail(
-                        minSidePx = minOf(cand.width, cand.height),
-                        sharpness = visualQuality.sharpness,
-                        contrast = visualQuality.contrast,
-                        edgeAcuity = visualQuality.edgeAcuity,
-                        minAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
-                        maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity
-                    ))
+                // A verified back-row face can have low contrast or hidden shoulders. Keep the
+                // embedding quality check when both axes still contain readable edges.
+                val canCheckVerifiedBackRowFace = blurry && deferredBackRowPrimateVeto &&
+                    isConfirmedForegroundSubject && !faceIsOnFlatSurface && juryRealHumanProb >= 0.78f &&
+                    kotlin.math.abs(cand.eulerY) <= 38f && visualQuality.sharpness >= 9f &&
+                    visualQuality.contrast >= 12f && visualQuality.edgeAcuity >= 18f &&
+                    visualQuality.minAxisEdgeAcuity >= 10f &&
+                    visualQuality.minAxisEdgeAcuity >= visualQuality.maxAxisEdgeAcuity * 0.60f
+                val canCheckBlurredGroupFace = canCheckShadowedDiningFace || canCheckVerifiedBackRowFace ||
+                    (blurry && hasGroupEvidence && confirmedFace &&
+                        isConfirmedForegroundSubject && !faceIsOnFlatSurface &&
+                        yoloPersonScore >= 0.65f && matchedPersonHeight >= 0.20f && juryRealHumanProb >= 0.65f &&
+                        cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+                        kotlin.math.abs(cand.eulerY) <= 54f && FaceClusteringEngine.hasReadableGroupFaceDetail(
+                            minSidePx = minOf(cand.width, cand.height),
+                            sharpness = visualQuality.sharpness,
+                            contrast = visualQuality.contrast,
+                            edgeAcuity = visualQuality.edgeAcuity,
+                            minAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
+                            maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity
+                        ))
                 if (blurry && !canCheckBlurredGroupFace) {
                     emitTrace { "G2_DROP idx=$idx reason=blurry box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] px=${cand.width.toInt()}x${cand.height.toInt()} sharp=${"%.1f".format(Locale.US, visualQuality.sharpness)} c=${"%.1f".format(Locale.US, visualQuality.contrast)} edge=${"%.1f".format(Locale.US, visualQuality.edgeAcuity)} minAx=${"%.1f".format(Locale.US, visualQuality.minAxisEdgeAcuity)} maxAx=${"%.1f".format(Locale.US, visualQuality.maxAxisEdgeAcuity)} fg=$isConfirmedForegroundSubject" }
                     Log.d(TAG, "FaceDrop ${item.name} reason=blurry w=${cand.width.toInt()} sharp=${"%.1f".format(Locale.US, visualQuality.sharpness)} edge=${"%.1f".format(Locale.US, visualQuality.edgeAcuity)} fg=$isConfirmedForegroundSubject")
@@ -7052,6 +7079,15 @@ class SmartRecognitionManager(
         val seatedPeerIds = if (isDiningGroup && !isNonCameraClutterPhoto) {
             FaceClusteringEngine.seatedGroupPeerIndices(salienceInputs)
         } else emptySet()
+        val verifiedGroupPeerIds = if (hasGroupEvidence && !isNonCameraClutterPhoto && scenePersonCount >= 4) {
+            val verifiedFaceIds = dedupedPrepared.filter { face ->
+                face.confirmedFace && face.isFlagshipR50OrR100 && face.scrfdConfidence >= 0.76f &&
+                    face.juryRealHumanProb >= 0.69f && face.minSidePx >= 18f && !face.isUnclearBlurryOnly
+            }.mapTo(HashSet()) { it.faceIndex }
+            val verifiedInputs = salienceInputs.filter { it.index in verifiedFaceIds }
+            FaceClusteringEngine.standingGroupPeerIndices(verifiedInputs) +
+                FaceClusteringEngine.crowdedPortraitPeerIndices(verifiedInputs)
+        } else emptySet()
         val maxPreparedRelWidth = maxOf(
             dedupedPrepared.maxOfOrNull { it.box.width } ?: 0f,
             preservedRelMaxW
@@ -7107,13 +7143,16 @@ class SmartRecognitionManager(
             val recoverDiningProfile = recoverCroppedDiningProfile || (recoverSeatedPeer && pf.isSideProfileOnly &&
                 pf.sharpnessScore >= 9.5f && pf.edgeAcuityScore >= 14f)
             val recoverDiningShadow = isVerifiedSeatedPeer && pf.recoveredShadowDetail
-            val useStrictIdentityMatch = pf.requiresStrongIdentityMatch || recoverGroupProfile || recoverSeatedPeer || recoverDiningProfile
+            val recoverVerifiedPeer = isPasserby && pf.faceIndex in verifiedGroupPeerIds
+            val useStrictIdentityMatch = pf.requiresStrongIdentityMatch || recoverGroupProfile || recoverSeatedPeer ||
+                recoverDiningProfile || recoverVerifiedPeer
             pf.copy(
-                isBackgroundPasserby = isPasserby,
+                isBackgroundPasserby = isPasserby && !recoverVerifiedPeer,
                 isSideProfileOnly = pf.isSideProfileOnly && !promoteThreeQuarter && !recoverGroupProfile && !recoverDiningProfile,
                 isUnclearBlurryOnly = pf.isUnclearBlurryOnly && !recoverDiningShadow,
                 isDegradedNoDrift = pf.isDegradedNoDrift || useStrictIdentityMatch || (promoteThreeQuarter && pf.absEulerY >= 45f),
-                requiresStrongIdentityMatch = useStrictIdentityMatch
+                requiresStrongIdentityMatch = useStrictIdentityMatch,
+                isVerifiedGroupPeer = recoverVerifiedPeer
             )
         }
 
@@ -7401,7 +7440,8 @@ class SmartRecognitionManager(
                     ),
                     isSideProfileOnly = pf.isSideProfileOnly,
                     isBackgroundPasserby = pf.isBackgroundPasserby,
-                    isUnclearBlurryOnly = pf.isUnclearBlurryOnly || pf.requiresStrongIdentityMatch
+                    isUnclearBlurryOnly = pf.isUnclearBlurryOnly || pf.requiresStrongIdentityMatch,
+                    allowStrongUnnamedSingleton = pf.isVerifiedGroupPeer
                 )
             }
             val optimalMatches = FaceClusteringEngine.assignPhotoFacesToClusters(
@@ -16459,23 +16499,24 @@ class SmartRecognitionManager(
     }
 
     /**
-     * Decodes a higher-resolution (`1920px` local / `=s1600` Drive on unmetered Wi-Fi) working bitmap
-     * ONLY for still group / full-body photos whose Pass 1 faces are tiny or crowded, returning null
-     * if the source photo is already at or below [minRequiredWidth] or on metered mobile data.
+     * Decodes a larger working bitmap for still photos with small or crowded first-pass faces.
+     * Local and offline files are capped at [maxCachedDimension]. Online Drive access follows the
+     * existing network policy. A source must reach [minRequiredLongEdge] to replace the first pass.
      */
     private suspend fun decodeGroupHiResBitmap(
         item: MediaItem,
-        minRequiredWidth: Int,
-        allowAnyOnlineDrive: Boolean = false
+        minRequiredLongEdge: Int,
+        allowAnyOnlineDrive: Boolean,
+        maxCachedDimension: Int
     ): Bitmap? {
         val candidate = if (item.isLocal) {
             val uriStr = item.localContentUri ?: return null
-            decodeLocalBitmapScaled(Uri.parse(uriStr), GROUP_HI_RES_SCAN_DIMENSION_PX)
+            decodeLocalBitmapScaled(Uri.parse(uriStr), maxCachedDimension)
         } else {
             val offlinePath = offlineMediaManager.getOfflineFilePath(item.id)
             val offlineBmp = if (!offlinePath.isNullOrBlank()) {
                 val f = File(offlinePath)
-                if (f.exists()) decodeFileScaled(f, GROUP_HI_RES_SCAN_DIMENSION_PX) else null
+                if (f.exists()) decodeFileScaled(f, maxCachedDimension) else null
             } else {
                 null
             }
@@ -16514,7 +16555,7 @@ class SmartRecognitionManager(
                 null
             }
         } ?: return null
-        if (candidate.width < minRequiredWidth) {
+        if (maxOf(candidate.width, candidate.height) < minRequiredLongEdge) {
             candidate.recycle()
             return null
         }
