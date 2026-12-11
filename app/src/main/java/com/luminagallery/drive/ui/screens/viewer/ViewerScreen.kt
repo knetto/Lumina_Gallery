@@ -175,6 +175,7 @@ import com.luminagallery.drive.data.repository.LiveTextResult
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.MotionPhotoInfo
 import com.luminagallery.drive.data.repository.WallpaperTarget
+import com.luminagallery.drive.data.repository.ai.AiModelPackState
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult
@@ -197,6 +198,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -625,13 +627,19 @@ fun ViewerScreen(
         previewLockedContour = extracted[previewKey]
     }
 
-    LaunchedEffect(showFaceOverlay, currentItem.id) {
+    val modelPackState = appContainer.aiModelPackManager.state
+    val flagshipReady by remember(modelPackState) {
+        modelPackState
+            .map { it is AiModelPackState.Ready }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = modelPackState.value is AiModelPackState.Ready)
+
+    LaunchedEffect(showFaceOverlay, currentItem.id, flagshipReady) {
         if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
-        val alreadyIndexed = appContainer.smartRecognitionManager.isPhotoIndexed(currentItem.id)
-        if (!alreadyIndexed) {
+        if (appContainer.smartRecognitionManager.needsViewerFaceScan(currentItem.id)) {
             isRescanningOverlayPhoto = true
             try {
-                appContainer.smartRecognitionManager.analyzePhotoOnDemand(currentItem)
+                appContainer.smartRecognitionManager.refreshFacesForViewer(currentItem)
             } finally {
                 isRescanningOverlayPhoto = false
             }

@@ -38,6 +38,8 @@ class RecognitionBenchmark : Instrumentation() {
     private var tapXArg = 0.5f
     private var tapYArg = 0.5f
     private var enableTrace = false
+    private var useDownloadedModels = true
+    private var viewerSeedResults: String? = null
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         selected = arguments?.getString("fixtures").orEmpty().split(',').filter { it.isNotBlank() }.toSet()
@@ -47,6 +49,8 @@ class RecognitionBenchmark : Instrumentation() {
         tapXArg = arguments?.getString("tapX")?.toFloatOrNull() ?: 0.5f
         tapYArg = arguments?.getString("tapY")?.toFloatOrNull() ?: 0.5f
         enableTrace = arguments?.getString("trace") == "true"
+        useDownloadedModels = arguments?.getString("bundledOnly") != "true"
+        viewerSeedResults = arguments?.getString("viewerSeedResults")
         start()
     }
 
@@ -182,7 +186,7 @@ class RecognitionBenchmark : Instrumentation() {
         // Reuse the real persistent flagship model pack (SigLIP 2, glintr100, YOLO11m, EdgeSAM...) so the
         // benchmark scores exactly what the phone runs, while crops/caches stay disposable.
         val realModels = File(app.noBackupFilesDir, "models")
-        if (realModels.isDirectory) {
+        if (useDownloadedModels && realModels.isDirectory) {
             runCatching { Files.createSymbolicLink(File(workDir, "models").toPath(), realModels.toPath()) }
         }
         val isolated = object : ContextWrapper(app) {
@@ -195,6 +199,10 @@ class RecognitionBenchmark : Instrumentation() {
         val manager = SmartRecognitionManager(isolated, db, c.localMediaRepository, c.offlineMediaManager,
             c.preferencesManager, c.okHttpClient, c.driveApiService, c.networkMonitor)
         var knownPrintReference: PersonClusterEntity? = null
+        val savedViewerScans = viewerSeedResults?.let { name ->
+            File(root, name).readLines().filter { it.isNotBlank() }.map(::JSONObject)
+                .associateBy { it.getString("file") }
+        }.orEmpty()
         try {
             File(root, resultsName).bufferedWriter().use { out ->
                 for (file in fixtures) {
@@ -251,7 +259,40 @@ class RecognitionBenchmark : Instrumentation() {
                     manager.diagnosticTraceSink = if (traceLines != null) { line -> traceLines.add(line) } else null
                     var initialFaceCount: Int? = null
                     val labels = try {
-                        val initialLabels = manager.analyzePhotoOnDemand(item)
+                        val initialLabels = if (mode == "viewerUpgrade") {
+                            val previous = checkNotNull(savedViewerScans[file.name])
+                            val oldSubjects = previous.getJSONArray("subjects")
+                            val previousFaces = (0 until oldSubjects.length()).map { i ->
+                                val face = oldSubjects.getJSONObject(i)
+                                val box = face.getJSONArray("box")
+                                DetectedFaceEntity(
+                                    faceId = face.getString("faceId"),
+                                    itemId = item.id,
+                                    personId = null,
+                                    embeddingBlob = ByteArray(0),
+                                    bboxLeft = box.getDouble(0).toFloat(),
+                                    bboxTop = box.getDouble(1).toFloat(),
+                                    bboxRight = box.getDouble(2).toFloat(),
+                                    bboxBottom = box.getDouble(3).toFloat(),
+                                    qualityScore = face.optDouble("quality", 0.5).toFloat(),
+                                    cropPath = null,
+                                    detectedAtEpochMs = 1L
+                                )
+                            }
+                            val dao = db.smartRecognitionDao()
+                            dao.upsertFaces(previousFaces)
+                            dao.upsertSmartIndex(listOf(PhotoSmartIndexEntity(
+                                item.id, 0L, previousFaces.size, "Legacy", "legacy", false, 1L
+                            )))
+                            initialFaceCount = previousFaces.size
+                            check(manager.needsViewerFaceScan(item.id))
+                            manager.refreshFacesForViewer(item)
+                            check(!manager.needsViewerFaceScan(item.id))
+                            check(manager.getActiveFacesForPhotos(listOf(item.id)).toSet().containsAll(previousFaces))
+                            listOf("Legacy")
+                        } else {
+                            manager.analyzePhotoOnDemand(item)
+                        }
                         if (mode == "rescan") {
                             initialFaceCount = manager.getActiveFacesForPhotos(listOf(item.id)).size
                             manager.rescanPhotoDeep(item)

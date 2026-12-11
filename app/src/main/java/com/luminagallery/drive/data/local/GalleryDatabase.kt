@@ -64,7 +64,7 @@ import com.luminagallery.drive.data.local.entity.SyncStateEntity
         IgnoredFaceSignatureEntity::class,
         BackgroundFaceMemoryEntity::class
     ],
-    version = 22,
+    version = 23,
     exportSchema = true
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -521,6 +521,12 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_22_23 = object : Migration(22, 23) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `photo_smart_index` ADD COLUMN `faceScanRevision` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun build(context: Context): GalleryDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -548,7 +554,8 @@ abstract class GalleryDatabase : RoomDatabase() {
                     MIGRATION_18_19,
                     MIGRATION_19_20,
                     MIGRATION_20_21,
-                    MIGRATION_21_22
+                    MIGRATION_21_22,
+                    MIGRATION_22_23
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

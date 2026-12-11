@@ -1,5 +1,6 @@
 package com.luminagallery.drive.data.local.entity
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -194,7 +195,9 @@ data class PhotoSmartIndexEntity(
     val labelSearchTokens: String,
     val isDriveItem: Boolean,
     val indexedAtEpochMs: Long,
-    val semanticEmbeddingBlob: ByteArray = ByteArray(0)
+    val semanticEmbeddingBlob: ByteArray = ByteArray(0),
+    @ColumnInfo(defaultValue = "0")
+    val faceScanRevision: Int = 0
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -206,6 +209,7 @@ data class PhotoSmartIndexEntity(
             labelSearchTokens == other.labelSearchTokens &&
             isDriveItem == other.isDriveItem &&
             indexedAtEpochMs == other.indexedAtEpochMs &&
+            faceScanRevision == other.faceScanRevision &&
             semanticEmbeddingBlob.contentEquals(other.semanticEmbeddingBlob)
     }
 
@@ -218,6 +222,7 @@ data class PhotoSmartIndexEntity(
         result = 31 * result + isDriveItem.hashCode()
         result = 31 * result + indexedAtEpochMs.hashCode()
         result = 31 * result + semanticEmbeddingBlob.contentHashCode()
+        result = 31 * result + faceScanRevision
         return result
     }
 }
