@@ -9374,6 +9374,14 @@ class SmartRecognitionTest {
         )
         assertEquals(
             FaceClusteringEngine.MediaProvenance.MESSENGER_SHARED,
+            FaceClusteringEngine.classifyMediaProvenance("group.png", "Download/", "image/png", 2000, 1126)
+        )
+        assertEquals(
+            FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER,
+            FaceClusteringEngine.classifyMediaProvenance("saved.png", "Download/", "image/png", 1080, 2400)
+        )
+        assertEquals(
+            FaceClusteringEngine.MediaProvenance.MESSENGER_SHARED,
             FaceClusteringEngine.classifyMediaProvenance("IMG-20261207-WA0012.jpg", "Android/media/com.whatsapp/WhatsApp Images/", "image/jpeg")
         )
         assertEquals(
@@ -11561,7 +11569,12 @@ class SmartRecognitionTest {
             )
         }
         val poster = listOf("Poster" to 0.83f, "News" to 0.62f)
+        val strongerPageCue = listOf("Poster" to 0.78f, "News" to 0.76f)
         assertTrue(FaceClusteringEngine.isPrintedPortraitLayout(poster, printedFaces))
+        assertTrue(FaceClusteringEngine.isPrintedPortraitLayout(strongerPageCue, printedFaces))
+        assertFalse(FaceClusteringEngine.isPrintedPortraitLayout(
+            listOf("Poster" to 0.78f, "News" to 0.62f), printedFaces
+        ))
         assertFalse(FaceClusteringEngine.isPrintedPortraitLayout(poster.take(1), printedFaces))
         val foreground = printedFaces.first().copy(
             box = PersonMemoryEngine.FaceBox(0.39f, 0.30f, 0.52f, 0.51f),
@@ -11569,6 +11582,7 @@ class SmartRecognitionTest {
             aiSubjectSaliency = 0.81f
         )
         assertFalse(FaceClusteringEngine.isPrintedPortraitLayout(poster, printedFaces + foreground))
+        assertFalse(FaceClusteringEngine.isPrintedPortraitLayout(strongerPageCue, printedFaces + foreground))
     }
 
     @Test

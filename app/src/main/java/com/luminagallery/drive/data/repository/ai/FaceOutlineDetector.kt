@@ -23,6 +23,12 @@ internal class FaceOutlineDetector(private val context: Context) {
     private val presence = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
+    fun confirmsLowContrastFace(source: Bitmap, box: PersonMemoryEngine.FaceBox, roll: Float): Boolean {
+        if (contour(source, box, roll, normalizeContrast = true) != null) return true
+        // A few pixels of eye-position error can skew a tiny upright face's roll estimate.
+        return kotlin.math.abs(roll) in 2f..20f && contour(source, box, normalizeContrast = true) != null
+    }
+
     @Synchronized
     fun contour(
         source: Bitmap,

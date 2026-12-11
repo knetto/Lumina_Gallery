@@ -22,8 +22,8 @@ android {
         applicationId = "com.luminagallery.drive"
         minSdk = 26
         targetSdk = 37
-        versionCode = 38
-        versionName = "2.3.19"
+        versionCode = 39
+        versionName = "2.3.20"
 
         val baseCommitEpochMs = providers.exec {
             commandLine("git", "log", "-1", "--format=%ct")
@@ -236,8 +236,8 @@ dependencies {
     // Biometric Private Vault Lock & Offline On-Device Vision (OCR, Faces, Objects, MobileFaceNet)
     implementation(libs.androidx.biometric)
     implementation(libs.mlkit.text.recognition)
-    implementation(libs.play.services.mlkit.face.detection)
-    implementation(libs.play.services.mlkit.image.labeling)
+    implementation(libs.mlkit.face.detection)
+    implementation(libs.mlkit.image.labeling)
     implementation(libs.mlkit.objectDetection)
     implementation(libs.litert)
     implementation(libs.onnxruntime.android)

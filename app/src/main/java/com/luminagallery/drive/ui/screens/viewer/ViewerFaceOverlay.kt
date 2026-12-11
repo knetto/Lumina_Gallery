@@ -1030,13 +1030,21 @@ internal fun DrawScope.drawCameraFocusBrackets(
 
     val shortSideDp = minOf(finalRect.width, finalRect.height) / density
     val strokePx = when {
-        isAccent -> (if (shortSideDp < 54f) 1.95f else 2.4f).dp.toPx()
+        isAccent || neutralSelection -> (if (shortSideDp < 54f) 1.95f else 2.4f).dp.toPx()
         else -> (if (shortSideDp < 54f) 1.45f else 1.8f).dp.toPx()
     }
-    val casingPx = strokePx + (if (isAccent) 2.2f else 1.8f).dp.toPx()
+    val casingPx = strokePx + (if (isAccent || neutralSelection) 2.2f else 1.8f).dp.toPx()
     val strokeStyle = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
     // 1. Subtle dark contrast shadow casing for 100% crispness over bright windows/sunlight
+    // Keep the album accent visible around the white selection when both refer to the same face.
+    if (neutralSelection && isAccent) {
+        drawPath(
+            path = path,
+            color = Color(0xFF3A92FF),
+            style = Stroke(width = casingPx + 2.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+    }
     drawPath(
         path = path,
         color = Color.Black.copy(alpha = if (neutralSelection) 0.75f else if (isAccent) 0.44f else 0.36f),
@@ -1504,18 +1512,27 @@ internal fun ViewerFaceHighlightOverlay(
     val inactiveFaceGray = Color(0xFFA8B0BC)
     val cyanHighlight = Color(0xFF56CCF2)
     val petAccent = Color(0xFFFFCA6B)
-    val effectiveActiveFaceId = activeFaceId ?: if (useGroupLayout) highlightedGroupFaceId else null
-    val hasActiveFocus = activePersonIds.isNotEmpty() || effectiveActiveFaceId != null || scanningFaceId != null
-    val mainFaceIds = remember(localizedFaces, activePersonIds, effectiveActiveFaceId, scanningFaceId) {
-        FaceOverlayGeometry.resolveMainFaceIds(
+    val albumFaceIds = remember(localizedFaces, activePersonIds) {
+        localizedFaces.mapNotNullTo(mutableSetOf()) { face ->
+            face.faceId.takeIf { face.personId != null && face.personId in activePersonIds }
+        }
+    }
+    val mainFaceIds = remember(useGroupLayout, localizedFaces, albumFaceIds, activePersonIds, activeFaceId, scanningFaceId) {
+        if (useGroupLayout) albumFaceIds else FaceOverlayGeometry.resolveMainFaceIds(
             faces = localizedFaces,
             activePersonIds = activePersonIds,
-            activeFaceId = effectiveActiveFaceId,
+            activeFaceId = activeFaceId,
             scanningFaceId = scanningFaceId
         )
     }
-    val orderedLocalizedFaces = remember(localizedFaces, mainFaceIds) {
-        localizedFaces.sortedBy { face -> if (face.faceId in mainFaceIds) 1 else 0 }
+    val orderedLocalizedFaces = remember(localizedFaces, mainFaceIds, highlightedGroupFaceId) {
+        localizedFaces.sortedBy { face ->
+            when (face.faceId) {
+                highlightedGroupFaceId -> 2
+                in mainFaceIds -> 1
+                else -> 0
+            }
+        }
     }
     val measuredPillSizes = remember(faces) { androidx.compose.runtime.mutableStateMapOf<String, IntSize>() }
 
@@ -1785,8 +1802,8 @@ internal fun ViewerFaceHighlightOverlay(
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, effectiveImageRect)
                 if (r.width < 4f || r.height < 4f) continue
                 val isScanningThis = scanningFaceId == item.faceId
-                val isMainSubject = (!useGroupLayout || hasActiveFocus) && item.faceId in mainFaceIds
-                val isGroupSelection = useGroupLayout && isMainSubject && activeFaceId == null && scanningFaceId == null
+                val isMainSubject = item.faceId in mainFaceIds
+                val isGroupSelection = useGroupLayout && item.faceId == highlightedGroupFaceId && !isScanningThis
 
                 if (item.isPet && !isGroupSelection) {
                     val pixelMask = subjectPixelMasksByFaceId[item.faceId]
@@ -2465,6 +2482,7 @@ internal fun ViewerFaceHighlightOverlay(
                         listState = stripListState,
                         selectedFaceId = highlightedGroupFaceId,
                         focusedFaceIds = setOfNotNull(activeFaceId, scanningFaceId),
+                        albumFaceIds = albumFaceIds,
                         enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null,
                         onTapFace = { face ->
                             requestedGroupFaceId = face.faceId
@@ -2535,6 +2553,7 @@ private fun GroupFaceStrip(
     listState: LazyListState,
     selectedFaceId: String?,
     focusedFaceIds: Set<String>,
+    albumFaceIds: Set<String>,
     enabled: Boolean,
     onTapFace: (OverlayFaceItem) -> Unit
 ) {
@@ -2601,7 +2620,8 @@ private fun GroupFaceStrip(
                 ) {
                     items(faces, key = { it.faceId }) { face ->
                         val isSelected = face.faceId == selectedFaceId
-                        val focused = isSelected || face.faceId in focusedFaceIds
+                        val isAlbumFace = face.faceId in albumFaceIds
+                        val focused = isSelected || isAlbumFace || face.faceId in focusedFaceIds
                         val avatarScale = if (isSelected) 1.12f else 0.94f
                         Column(
                             modifier = Modifier
@@ -2624,8 +2644,12 @@ private fun GroupFaceStrip(
                                 }
                                 .clip(CircleShape)
                                 .border(
-                                    if (focused) 2.2.dp else 1.dp,
-                                    Color.White.copy(alpha = if (focused) 1f else 0.24f),
+                                    if (isSelected) 2.2.dp else 1.dp,
+                                    when {
+                                        isSelected -> Color.White
+                                        isAlbumFace -> Color(0xFF5FA8FF)
+                                        else -> Color.White.copy(alpha = 0.24f)
+                                    },
                                     CircleShape
                                 )
                             Box(thumbnail.background(Color(0xFF282D36)), contentAlignment = Alignment.Center) {

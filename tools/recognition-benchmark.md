@@ -219,6 +219,8 @@ For group-face comparisons, `--population groups` interleaves WIDER validation p
 
 On v2.3.18 with the downloaded models, the first 40 group photos from seed 261218 matched 154 of 287 annotations. The breakdown by annotation height was 27 of 104 below 32 px, 80 of 128 from 32 to 95 px, and 47 of 55 at 96 px or above. One saved box was unmatched. The v2.3.19 rerun of the first 10 groups used identical image bytes and annotations. Both builds matched 26 of 74 faces with zero unmatched boxes. Both builds returned zero human face boxes on the same 20 background controls.
 
+For local photo regressions, the Android fixture runner accepts `mode=freshRescan` or `mode=freshViewer` and an optional `relativePath` such as `Download/`. Use `mode=concurrentRescan` with `viewerSeedResults` to replay the actual saved boxes from an earlier scan while the manual rescan is in flight. The run reports whether the scan replaced that concurrent library result.
+
 ```powershell
 $adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
 python tools/benchmark_android_recognition.py --adb $adb --serial emulator-5554

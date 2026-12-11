@@ -44,6 +44,7 @@ class RecognitionBenchmark : Instrumentation() {
     private var enableTrace = false
     private var useDownloadedModels = true
     private var viewerSeedResults: String? = null
+    private var relativePath: String? = null
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         selected = arguments?.getString("fixtures").orEmpty().split(',').filter { it.isNotBlank() }.toSet()
@@ -55,6 +56,7 @@ class RecognitionBenchmark : Instrumentation() {
         enableTrace = arguments?.getString("trace") == "true"
         useDownloadedModels = arguments?.getString("bundledOnly") != "true"
         viewerSeedResults = arguments?.getString("viewerSeedResults")
+        relativePath = arguments?.getString("relativePath")
         start()
     }
 
@@ -284,12 +286,14 @@ class RecognitionBenchmark : Instrumentation() {
                 for (file in fixtures) {
                   try {
                     val item = MediaItem(id = "benchmark-${file.name}", parentId = "benchmark",
-                        name = file.name, mimeType = "image/jpeg", mediaType = MediaType.PHOTO,
+                        name = file.name, mimeType = if (file.extension.equals("png", true)) "image/png" else "image/jpeg",
+                        mediaType = MediaType.PHOTO,
                         sizeBytes = file.length(), createdTimeEpochMs = 0L, monthYearLabel = "",
                         fullDateLabel = "", thumbnailLink = null, width = null, height = null,
                         rotation = null, durationMillis = null,
                         exif = ExifMetadata(null, null, null, null, null, null, null, null), isLocal = true,
-                        localContentUri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file).toString())
+                        localContentUri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file).toString(),
+                        relativePath = relativePath)
                     if (mode == "cutout") {
                         val t0 = System.currentTimeMillis()
                         val lifted = manager.liftSubjectAtPoint(item, tapNormX = tapXArg, tapNormY = tapYArg)
@@ -332,30 +336,32 @@ class RecognitionBenchmark : Instrumentation() {
                         continue
                     }
                     val traceLines = if (enableTrace) ArrayList<String>(32) else null
-                    manager.diagnosticTraceSink = if (traceLines != null) { line -> traceLines.add(line) } else null
+                    val concurrentSeed = if (mode == "concurrentRescan") {
+                        checkNotNull(savedViewerScans[file.name])
+                    } else null
+                    var injectedLibraryResult = false
+                    manager.diagnosticTraceSink = if (traceLines != null || concurrentSeed != null) ({ line ->
+                        traceLines?.add(line)
+                        if (concurrentSeed != null && !injectedLibraryResult && line.startsWith("START ")) {
+                            injectedLibraryResult = true
+                            val faces = seedViewerFaces(item.id, concurrentSeed)
+                            runBlocking {
+                                val dao = db.smartRecognitionDao()
+                                dao.upsertFaces(faces)
+                                dao.upsertSmartIndex(listOf(PhotoSmartIndexEntity(
+                                    item.id, 0L, faces.size, "Library scan", "library", false, 1L,
+                                    faceScanRevision = concurrentSeed.optInt("faceScanRevision", 0)
+                                )))
+                            }
+                        }
+                    }) else null
                     var initialFaceCount: Int? = null
+                    var beforeRescan: List<DetectedFaceEntity>? = null
                     var beforeCleanup: List<DetectedFaceEntity>? = null
                     val labels = try {
                         val initialLabels = if (mode == "viewerUpgrade") {
                             val previous = checkNotNull(savedViewerScans[file.name])
-                            val oldSubjects = previous.getJSONArray("subjects")
-                            val previousFaces = (0 until oldSubjects.length()).map { i ->
-                                val face = oldSubjects.getJSONObject(i)
-                                val box = face.getJSONArray("box")
-                                DetectedFaceEntity(
-                                    faceId = face.getString("faceId"),
-                                    itemId = item.id,
-                                    personId = null,
-                                    embeddingBlob = ByteArray(0),
-                                    bboxLeft = box.getDouble(0).toFloat(),
-                                    bboxTop = box.getDouble(1).toFloat(),
-                                    bboxRight = box.getDouble(2).toFloat(),
-                                    bboxBottom = box.getDouble(3).toFloat(),
-                                    qualityScore = face.optDouble("quality", 0.5).toFloat(),
-                                    cropPath = null,
-                                    detectedAtEpochMs = 1L
-                                )
-                            }
+                            val previousFaces = seedViewerFaces(item.id, previous)
                             val dao = db.smartRecognitionDao()
                             dao.upsertFaces(previousFaces)
                             dao.upsertSmartIndex(listOf(PhotoSmartIndexEntity(
@@ -374,11 +380,17 @@ class RecognitionBenchmark : Instrumentation() {
                             check(manager.getActiveFacesForPhotos(listOf(item.id)).toSet() == refreshedFaces)
                             check(dao.getSmartIndexForPhoto(item.id) == refreshedIndex)
                             listOf("Legacy")
+                        } else if (mode == "freshRescan" || mode == "freshViewer" || concurrentSeed != null) {
+                            if (mode == "freshViewer") manager.refreshFacesForViewer(item) else manager.rescanPhotoDeep(item)
+                            db.smartRecognitionDao().getSmartIndexForPhoto(item.id)?.labelsCsv
+                                .orEmpty().split(',').filter { it.isNotBlank() }
                         } else {
                             manager.analyzePhotoOnDemand(item)
                         }
                         if (mode == "rescan") {
-                            initialFaceCount = manager.getActiveFacesForPhotos(listOf(item.id)).size
+                            val initial = manager.getActiveFacesForPhotos(listOf(item.id))
+                            beforeRescan = initial
+                            initialFaceCount = initial.size
                             manager.rescanPhotoDeep(item)
                         }
                         if (mode == "maintenance") {
@@ -427,7 +439,16 @@ class RecognitionBenchmark : Instrumentation() {
                     }
                     val rowObj = JSONObject().put("file", file.name).put("labels", JSONArray(labels))
                         .put("subjects", subjects).put("faceScanRevision", index.faceScanRevision)
+                    if (concurrentSeed != null) {
+                        check(injectedLibraryResult && index.indexedAtEpochMs > 1L)
+                        rowObj.put("replacedConcurrentLibraryResult", true)
+                    }
                     if (initialFaceCount != null) rowObj.put("initialFaceCount", initialFaceCount)
+                    beforeRescan?.let { before ->
+                        rowObj.put("beforeRescan", JSONArray(before.filter { !it.faceId.contains("_pet") }.map {
+                            listOf(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
+                        }))
+                    }
                     beforeCleanup?.let { before ->
                         rowObj.put("beforeCleanup", JSONArray(before.filter { !it.faceId.contains("_pet") }.map {
                             listOf(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
@@ -452,6 +473,27 @@ class RecognitionBenchmark : Instrumentation() {
             workDir.deleteRecursively()
         }
         return fixtures.size
+    }
+
+    private fun seedViewerFaces(itemId: String, previous: JSONObject): List<DetectedFaceEntity> {
+        val subjects = previous.getJSONArray("subjects")
+        return (0 until subjects.length()).map { index ->
+            val face = subjects.getJSONObject(index)
+            val box = face.getJSONArray("box")
+            DetectedFaceEntity(
+                faceId = face.getString("faceId"),
+                itemId = itemId,
+                personId = null,
+                embeddingBlob = ByteArray(0),
+                bboxLeft = box.getDouble(0).toFloat(),
+                bboxTop = box.getDouble(1).toFloat(),
+                bboxRight = box.getDouble(2).toFloat(),
+                bboxBottom = box.getDouble(3).toFloat(),
+                qualityScore = face.optDouble("quality", 0.5).toFloat(),
+                cropPath = null,
+                detectedAtEpochMs = 1L
+            )
+        }
     }
 
     // Replay the actual cleanup on both the shipped APK and the candidate without modifying the

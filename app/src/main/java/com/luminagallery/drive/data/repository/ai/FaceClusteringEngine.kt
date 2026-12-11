@@ -2102,15 +2102,19 @@ object FaceClusteringEngine {
         photoLabels: List<Pair<String, Float>>,
         faces: List<FaceSalienceInput>
     ): Boolean {
-        val hasPosterCue = photoLabels.any { (label, score) -> score >= 0.80f && label.trim().equals("Poster", true) }
-        if (faces.size < 3 || !hasPosterCue) return false
-        val hasPageLayoutCue = photoLabels.any { (label, score) ->
-            score >= 0.55f && when (label.trim().lowercase(Locale.ROOT)) {
+        if (faces.size < 3) return false
+        val posterConfidence = photoLabels.asSequence()
+            .filter { (label, _) -> label.trim().equals("Poster", true) }
+            .maxOfOrNull { (_, score) -> score } ?: 0f
+        val pageConfidence = photoLabels.asSequence().filter { (label, _) ->
+            when (label.trim().lowercase(Locale.ROOT)) {
                 "news", "text", "document", "flyer" -> true
                 else -> false
             }
-        }
-        if (!hasPageLayoutCue) return false
+        }.maxOfOrNull { (_, score) -> score } ?: 0f
+        val hasPrintedPageCue = (posterConfidence >= 0.80f && pageConfidence >= 0.55f) ||
+            (posterConfidence >= 0.72f && pageConfidence >= 0.70f)
+        if (!hasPrintedPageCue) return false
         val smallPortraitCount = faces.count { it.box.width <= 0.075f && it.matchedPersonHeight <= 0.25f }
         return smallPortraitCount * 4 >= faces.size * 3 && faces.none {
             it.box.width >= 0.085f && (it.aiSubjectSaliency >= 0.50f || it.matchedPersonHeight >= 0.35f)
@@ -9197,12 +9201,13 @@ object FaceClusteringEngine {
             nameLower.startsWith("received_")
         if (isMessenger) return MediaProvenance.MESSENGER_SHARED
 
-        // Downloads / PNG screen grabs lacking camera EXIF with tall phone-screen aspect ratio (>= 19:9)
+        // A downloaded PNG can be a regular photo without EXIF. A phone-screen aspect ratio
+        // remains a screenshot cue when there is no camera metadata.
         if (pathLower.contains("download") && !hasCameraExif) {
             val longSide = max(width, height)
             val shortSide = min(width, height)
             val isPhoneScreenAspect = shortSide > 0 && longSide.toFloat() / shortSide.toFloat() >= 1.98f
-            if (mimeLower == "image/png" || isPhoneScreenAspect) {
+            if (isPhoneScreenAspect) {
                 return MediaProvenance.NON_CAMERA_CLUTTER
             }
             return MediaProvenance.MESSENGER_SHARED
