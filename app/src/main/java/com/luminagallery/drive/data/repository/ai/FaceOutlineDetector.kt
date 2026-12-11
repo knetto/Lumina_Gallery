@@ -24,9 +24,15 @@ internal class FaceOutlineDetector(private val context: Context) {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     @Synchronized
-    fun contour(source: Bitmap, box: PersonMemoryEngine.FaceBox, rotation: Float = 0f): List<FaceClusteringEngine.Point2D>? {
+    fun contour(
+        source: Bitmap,
+        box: PersonMemoryEngine.FaceBox,
+        rotation: Float = 0f,
+        normalizeContrast: Boolean = false
+    ): List<FaceClusteringEngine.Point2D>? {
         if (unavailable || !box.isValidBox) return null
-        val span = maxOf(box.width * source.width, box.height * source.height) * 1.5f
+        val padding = if (normalizeContrast) 1.35f else 1.5f
+        val span = maxOf(box.width * source.width, box.height * source.height) * padding
         if (span < 12f) return null
         val matrix = Matrix().apply {
             postTranslate(-box.centerX * source.width, -box.centerY * source.height)
@@ -48,10 +54,39 @@ internal class FaceOutlineDetector(private val context: Context) {
             Canvas(crop).drawBitmap(source, matrix, paint)
             crop.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
             input.clear()
-            for (rgb in pixels) {
-                input.putFloat(((rgb ushr 16) and 255) / 255f)
-                input.putFloat(((rgb ushr 8) and 255) / 255f)
-                input.putFloat((rgb and 255) / 255f)
+            if (normalizeContrast) {
+                val histogram = IntArray(256)
+                for (i in pixels.indices) {
+                    val rgb = pixels[i]
+                    val luma = (77 * ((rgb ushr 16) and 255) + 150 * ((rgb ushr 8) and 255) + 29 * (rgb and 255)) ushr 8
+                    pixels[i] = luma
+                    histogram[luma]++
+                }
+                val tail = pixels.size / 100
+                var low = 0
+                var high = 255
+                var below = histogram[low]
+                var above = histogram[high]
+                while (low < high && below <= tail) {
+                    low++
+                    below += histogram[low]
+                }
+                while (high > low && above <= tail) {
+                    high--
+                    above += histogram[high]
+                }
+                if (high - low < 24) return null
+                val range = (high - low).toFloat()
+                for (luma in pixels) {
+                    val value = ((luma - low) / range).coerceIn(0f, 1f)
+                    repeat(3) { input.putFloat(value) }
+                }
+            } else {
+                for (rgb in pixels) {
+                    input.putFloat(((rgb ushr 16) and 255) / 255f)
+                    input.putFloat(((rgb ushr 8) and 255) / 255f)
+                    input.putFloat((rgb and 255) / 255f)
+                }
             }
             input.rewind()
             landmarks.clear()

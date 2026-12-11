@@ -215,12 +215,17 @@ python tools/benchmark_subject_outlines.py pet
 
 Build and install matching x86_64 debug and androidTest APKs on the emulator. Each Android batch uses a fresh in-memory database and private inference cache. The smoke fixtures include quarter-turned groups, close-ups, backgrounds and individually masked pets. The population commands select deterministic slices from larger shuffled datasets. The JSONL output in `build` records every saved box and outline.
 
+For group-face comparisons, `--population groups` interleaves WIDER validation photos with 2–6 and 7–24 valid face annotations. Use the same seed, start and limit on each build and use `--run-label` to keep both outputs. The score JSON records input hashes, ground-truth and ignored rectangles, and one-to-one matches at IoU 0.50. `--skip-outlines` scores the saved face boxes and avoids running the viewer contour extractor. `--bundled-only` omits downloaded models from the isolated inference cache.
+
+On v2.3.18 with the downloaded models, the first 40 group photos from seed 261218 matched 154 of 287 annotations. The breakdown by annotation height was 27 of 104 below 32 px, 80 of 128 from 32 to 95 px, and 47 of 55 at 96 px or above. One saved box was unmatched. The v2.3.19 rerun of the first 10 groups used identical image bytes and annotations. Both builds matched 26 of 74 faces with zero unmatched boxes. Both builds returned zero human face boxes on the same 20 background controls.
+
 ```powershell
 $adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
 python tools/benchmark_android_recognition.py --adb $adb --serial emulator-5554
 python tools/benchmark_android_recognition.py --adb $adb --serial emulator-5554 --seed 91 --per-category 10
 python tools/benchmark_android_recognition.py --adb $adb --serial emulator-5554 --seed 2026 --population wider --start 0 --limit 32
 python tools/benchmark_android_recognition.py --adb $adb --serial emulator-5554 --seed 2026 --population background --start 0 --limit 32
+python tools/benchmark_android_recognition.py --adb $adb --serial emulator-5554 --seed 261218 --population groups --start 0 --limit 10 --skip-outlines --trace --run-label before
 ```
 
 YuNet's weights are distributed under the MIT license. The 468-landmark face mesh comes from MediaPipe, with its Apache 2.0 license included alongside the weights. [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) · [MediaPipe](https://github.com/google-ai-edge/mediapipe)

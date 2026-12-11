@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.content.Context
 import android.content.ContextWrapper
+import android.database.DatabaseErrorHandler
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -28,6 +30,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 /** Emulator-only fixture runner. Uses a fresh Room database and private, disposable model/crop cache. */
 class RecognitionBenchmark : Instrumentation() {
@@ -61,12 +65,84 @@ class RecognitionBenchmark : Instrumentation() {
                 "petCrop" -> checkPetAvatarOwnership()
                 "semanticCache" -> runBlocking { checkSemanticCacheWrites() }
                 "confirmation" -> runBlocking { checkConfirmationLearning() }
+                "faceScanMigration" -> runBlocking { checkFaceScanMigration() }
                 else -> runBlocking { scanFixtures() }
             }
         }
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle().apply {
             putString("stream", result.fold({ "Scored $it fixtures" }, { it.stackTraceToString() }))
         })
+    }
+
+    private suspend fun checkFaceScanMigration(): Int {
+        val directory = Files.createTempDirectory(targetContext.cacheDir.toPath(), "face-scan-migration-").toFile()
+        val databaseFile = File(directory, "legacy.db")
+        val isolatedContext = object : ContextWrapper(targetContext) {
+            override fun getApplicationContext(): Context = this
+            override fun getDatabasePath(name: String): File = databaseFile
+            override fun openOrCreateDatabase(
+                name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?
+            ): SQLiteDatabase = SQLiteDatabase.openOrCreateDatabase(databaseFile, factory)
+
+            override fun openOrCreateDatabase(
+                name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?, errorHandler: DatabaseErrorHandler?
+            ): SQLiteDatabase = SQLiteDatabase.openOrCreateDatabase(databaseFile.path, factory, errorHandler)
+        }
+        try {
+            val schema = context.assets.open("com.luminagallery.drive.data.local.GalleryDatabase/22.json")
+                .bufferedReader().use { JSONObject(it.readText()).getJSONObject("database") }
+            SQLiteDatabase.openOrCreateDatabase(databaseFile, null).use { legacy ->
+                val entities = schema.getJSONArray("entities")
+                for (i in 0 until entities.length()) {
+                    val entity = entities.getJSONObject(i)
+                    val table = entity.getString("tableName")
+                    legacy.execSQL(entity.getString("createSql").replace("\${TABLE_NAME}", table))
+                    val indices = entity.optJSONArray("indices") ?: continue
+                    for (j in 0 until indices.length()) {
+                        legacy.execSQL(indices.getJSONObject(j).getString("createSql").replace("\${TABLE_NAME}", table))
+                    }
+                }
+                val setup = schema.getJSONArray("setupQueries")
+                for (i in 0 until setup.length()) legacy.execSQL(setup.getString(i))
+                legacy.execSQL("""
+                    INSERT INTO photo_smart_index VALUES ('photo', 5, 1, 'Portrait', 'portrait', 0, 10, X'0102')
+                """.trimIndent())
+                legacy.execSQL("""
+                    INSERT INTO person_clusters VALUES ('person', 'Saved name', 0, 1, 'linked', 'photo', NULL,
+                        X'0000803F', 1, 10, NULL, 'HUMAN', 'STANDARD', 0, 0, X'', X'')
+                """.trimIndent())
+                legacy.execSQL("""
+                    INSERT INTO detected_faces VALUES
+                        ('linked', 'photo', 'person', X'0000803F', .1, .2, .3, .4, .9, 'saved.jpg', 0, 10, 'STANDARD', 0, 1, 0),
+                        ('excluded', 'photo', NULL, X'', .5, .2, .7, .4, .8, NULL, 1, 10, 'STANDARD', 0, 0, 0)
+                """.trimIndent())
+                legacy.version = 22
+            }
+            val upgraded = GalleryDatabase.build(isolatedContext)
+            try {
+                val dao = upgraded.smartRecognitionDao()
+                val originalIndex = checkNotNull(dao.getSmartIndexForPhoto("photo"))
+                check(originalIndex == PhotoSmartIndexEntity(
+                    "photo", 5, 1, "Portrait", "portrait", false, 10, byteArrayOf(1, 2)
+                ))
+                val migrated = upgraded.openHelper.readableDatabase
+                check(migrated.path == databaseFile.absolutePath && migrated.version == 23)
+                val linked = checkNotNull(dao.getFaceById("linked"))
+                check(linked.personId == "person" && linked.isUserConfirmed && linked.cropPath == "saved.jpg")
+                val person = checkNotNull(dao.getPersonById("person"))
+                check(person.name == "Saved name" && person.isFavorite && person.coverFaceId == "linked")
+                check(dao.getFaceById("excluded")?.isExcludedByUser == true)
+                check(dao.getLegacyActiveFaceBoxesForPrune(2).map { it.faceId } == listOf("linked"))
+                dao.upsertSmartIndex(listOf(originalIndex.copy(faceScanRevision = 2)))
+                check(dao.getLegacyActiveFaceBoxesForPrune(2).isEmpty())
+            } finally {
+                upgraded.close()
+            }
+            return 1
+        } finally {
+            SQLiteDatabase.deleteDatabase(databaseFile)
+            directory.delete()
+        }
     }
 
     private fun checkPetAvatarOwnership(): Int {
@@ -258,6 +334,7 @@ class RecognitionBenchmark : Instrumentation() {
                     val traceLines = if (enableTrace) ArrayList<String>(32) else null
                     manager.diagnosticTraceSink = if (traceLines != null) { line -> traceLines.add(line) } else null
                     var initialFaceCount: Int? = null
+                    var beforeCleanup: List<DetectedFaceEntity>? = null
                     val labels = try {
                         val initialLabels = if (mode == "viewerUpgrade") {
                             val previous = checkNotNull(savedViewerScans[file.name])
@@ -282,13 +359,20 @@ class RecognitionBenchmark : Instrumentation() {
                             val dao = db.smartRecognitionDao()
                             dao.upsertFaces(previousFaces)
                             dao.upsertSmartIndex(listOf(PhotoSmartIndexEntity(
-                                item.id, 0L, previousFaces.size, "Legacy", "legacy", false, 1L
+                                item.id, 0L, previousFaces.size, "Legacy", "legacy", false, 1L,
+                                faceScanRevision = previous.optInt("faceScanRevision", 0)
                             )))
                             initialFaceCount = previousFaces.size
                             check(manager.needsViewerFaceScan(item.id))
                             manager.refreshFacesForViewer(item)
                             check(!manager.needsViewerFaceScan(item.id))
-                            check(manager.getActiveFacesForPhotos(listOf(item.id)).toSet().containsAll(previousFaces))
+                            val refreshedFaces = manager.getActiveFacesForPhotos(listOf(item.id)).toSet()
+                            val refreshedIndex = checkNotNull(dao.getSmartIndexForPhoto(item.id))
+                            check(refreshedFaces.containsAll(previousFaces))
+                            check(refreshedIndex.labelsCsv == "Legacy" && refreshedIndex.indexedAtEpochMs == 1L)
+                            manager.refreshFacesForViewer(item)
+                            check(manager.getActiveFacesForPhotos(listOf(item.id)).toSet() == refreshedFaces)
+                            check(dao.getSmartIndexForPhoto(item.id) == refreshedIndex)
                             listOf("Legacy")
                         } else {
                             manager.analyzePhotoOnDemand(item)
@@ -297,11 +381,15 @@ class RecognitionBenchmark : Instrumentation() {
                             initialFaceCount = manager.getActiveFacesForPhotos(listOf(item.id)).size
                             manager.rescanPhotoDeep(item)
                         }
+                        if (mode == "maintenance") {
+                            beforeCleanup = manager.getActiveFacesForPhotos(listOf(item.id))
+                            runInstantCrowdCleanup(manager)
+                        }
                         initialLabels
                     } finally {
                         manager.diagnosticTraceSink = null
                     }
-                    check(db.smartRecognitionDao().getSmartIndexForPhoto(item.id) != null) {
+                    val index = checkNotNull(db.smartRecognitionDao().getSmartIndexForPhoto(item.id)) {
                         "No index entry for ${file.name} (${file.length()} bytes)."
                     }
                     val faces = manager.getActiveFacesForPhotos(listOf(item.id))
@@ -338,8 +426,13 @@ class RecognitionBenchmark : Instrumentation() {
                             .put("outline", JSONArray(outlines[id].orEmpty().map { listOf(it.x, it.y) })))
                     }
                     val rowObj = JSONObject().put("file", file.name).put("labels", JSONArray(labels))
-                        .put("subjects", subjects)
+                        .put("subjects", subjects).put("faceScanRevision", index.faceScanRevision)
                     if (initialFaceCount != null) rowObj.put("initialFaceCount", initialFaceCount)
+                    beforeCleanup?.let { before ->
+                        rowObj.put("beforeCleanup", JSONArray(before.filter { !it.faceId.contains("_pet") }.map {
+                            listOf(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
+                        }))
+                    }
                     if (traceLines != null) rowObj.put("trace", JSONArray(traceLines))
                     out.appendLine(rowObj.toString())
                     out.flush()
@@ -360,4 +453,14 @@ class RecognitionBenchmark : Instrumentation() {
         }
         return fixtures.size
     }
+
+    // Replay the actual cleanup on both the shipped APK and the candidate without modifying the
+    // remaining photo data or testing through a separate implementation of the pruning rules.
+    private suspend fun runInstantCrowdCleanup(manager: SmartRecognitionManager): Unit =
+        suspendCoroutineUninterceptedOrReturn { continuation ->
+            SmartRecognitionManager::class.java.getDeclaredMethod(
+                "pruneOrphanAndMicroscopicCrowdSpecksInstant", Boolean::class.javaPrimitiveType,
+                Continuation::class.java
+            ).apply { isAccessible = true }.invoke(manager, true, continuation)
+        }
 }

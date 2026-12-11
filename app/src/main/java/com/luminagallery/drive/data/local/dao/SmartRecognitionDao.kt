@@ -155,8 +155,17 @@ interface SmartRecognitionDao {
     @Query("SELECT faceId, itemId, personId, qualityScore, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveLightFacesSync(): List<LightFaceRow>
 
-    @Query("SELECT faceId, itemId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
-    suspend fun getAllActiveFaceBoxesForPruneSync(): List<FaceBoxPruneRow>
+    @Query("""
+        SELECT face.faceId, face.itemId, face.personId, face.bboxLeft, face.bboxTop,
+               face.bboxRight, face.bboxBottom, face.cropPath
+        FROM detected_faces AS face
+        LEFT JOIN photo_smart_index AS photo ON photo.itemId = face.itemId
+        WHERE face.isExcludedByUser = 0 AND COALESCE(photo.faceScanRevision, 0) < :verifiedRevision
+    """)
+    suspend fun getLegacyActiveFaceBoxesForPrune(verifiedRevision: Int): List<FaceBoxPruneRow>
+
+    @Query("SELECT faceScanRevision FROM photo_smart_index WHERE itemId = :itemId")
+    suspend fun getPhotoFaceScanRevision(itemId: String): Int?
 
     @Query("SELECT faceId, itemId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom, qualityScore, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveFacesForReconcileSync(): List<FaceReconcileRow>

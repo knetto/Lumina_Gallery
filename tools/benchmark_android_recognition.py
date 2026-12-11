@@ -72,13 +72,20 @@ def fixtures(data, seed=23, per_category=3):
 
 def population(data, corpus, seed, start, limit):
     rng = random.Random(seed)
-    if corpus in ('wider', 'drivers'):
+    if corpus in ('wider', 'drivers', 'groups'):
         records = list(annotations(data))
         if corpus == 'drivers':
             records = [(name, boxes, ignored) for name, boxes, ignored in records
                        if name.startswith('59--people--driving--car/') and len(boxes) and not len(ignored)
                        and np.min(boxes[:, 3] - boxes[:, 1]) >= 32]
-        rng.shuffle(records)
+        if corpus == 'groups':
+            small = [record for record in records if 2 <= len(record[1]) <= 6]
+            crowded = [record for record in records if 7 <= len(record[1]) <= 24]
+            rng.shuffle(small)
+            rng.shuffle(crowded)
+            records = [record for pair in zip(small, crowded) for record in pair]
+        else:
+            rng.shuffle(records)
         with zipfile.ZipFile(data/'WIDER_val.zip') as archive:
             for number, (name, boxes, ignored) in enumerate(records[start:start+limit], start):
                 image = Image.open(archive.open('WIDER_val/images/'+name)).convert('RGB')
@@ -104,12 +111,19 @@ def main():
     parser.add_argument('--data', type=Path, default=Path('build'))
     parser.add_argument('--seed', type=int, default=23)
     parser.add_argument('--per-category', type=int, default=3, choices=range(1, 50), metavar='1..49')
-    parser.add_argument('--population', choices=['fixtures', 'wider', 'drivers', 'background'], default='fixtures')
+    parser.add_argument('--population', choices=['fixtures', 'wider', 'drivers', 'groups', 'background'], default='fixtures')
     parser.add_argument('--start', type=int, default=0)
     parser.add_argument('--limit', type=int, default=32)
+    parser.add_argument('--bundled-only', action='store_true', help='Run using the models shipped in the APK')
+    parser.add_argument('--skip-outlines', action='store_true', help='Score the saved boxes without extracting contours')
+    parser.add_argument('--trace', action='store_true', help='Save the app detector and rejection trace')
+    parser.add_argument('--run-label', help='Distinguish results from different installed app builds')
     args = parser.parse_args()
     if not args.serial.startswith('emulator-'):
         parser.error('Choose an emulator serial')
+    if args.run_label and (not args.run_label.isascii() or
+                           not all(c.isalnum() or c in '-_' for c in args.run_label)):
+        parser.error('--run-label must contain only ASCII letters, digits, hyphens or underscores')
     package = 'com.luminagallery.drive.debug'
     base = [args.adb, '-s', args.serial]
     root = 'cache/shared_media/recognition-benchmark'
@@ -118,6 +132,7 @@ def main():
                               check=True).stdout
     shell(f'run-as {package} mkdir -p {root}')
     references = {}
+    fixture_hashes = {}
     images = (fixtures(args.data, args.seed, args.per_category) if args.population == 'fixtures' else
               population(args.data, args.population, args.seed, args.start, args.limit))
     for stem,image,kind,expected in images:
@@ -130,17 +145,29 @@ def main():
         digest = shell(f'run-as {package} sha256sum {remote}').decode().split()[0]
         if digest != hashlib.sha256(payload).hexdigest():
             raise RuntimeError(f'Fixture transfer failed for {name}')
+        fixture_hashes[name] = digest
         references[name] = (image.size,kind,expected,image.info.get('source', name),
                             image.info.get('ignored', np.empty((0,4))))
+    if not references:
+        parser.error('No fixtures match the requested range')
     filenames = ','.join(references)
-    instrumentation = shell(f'am instrument -w -r -e fixtures {filenames} '
+    run = (f'{args.seed}-{args.per_category}' if args.population == 'fixtures' else
+           f'{args.population}-{args.seed}-{args.start}-{args.limit}')
+    if args.bundled_only:
+        run += '-bundled'
+    if args.run_label:
+        run += '-' + args.run_label
+    remote_result = f'results-{run}.jsonl'
+    flags = ' '.join(f'-e {name} true' for name, enabled in (
+        ('bundledOnly', args.bundled_only), ('skipOutlines', args.skip_outlines), ('trace', args.trace)
+    ) if enabled)
+    print(f'Running {len(references)} photos in {run}', flush=True)
+    instrumentation = shell(f'am instrument -w -r -e fixtures {filenames} -e results {remote_result} {flags} '
                             +package+'.test/com.luminagallery.drive.RecognitionBenchmark').decode()
     print(instrumentation, flush=True)
     if 'INSTRUMENTATION_CODE: -1' not in instrumentation:
         raise RuntimeError('Android scan did not complete')
-    raw = shell(f'run-as {package} cat {root}/results.jsonl')
-    run = (f'{args.seed}-{args.per_category}' if args.population == 'fixtures' else
-           f'{args.population}-{args.seed}-{args.start}-{args.limit}')
+    raw = shell(f'run-as {package} cat {root}/{remote_result}')
     results = list(map(json.loads, raw.splitlines()))
     if len(results) != len(references) or {r['file'] for r in results} != set(references):
         raise RuntimeError('Android results do not cover the staged photos')
@@ -149,6 +176,10 @@ def main():
     with (args.data/f'android-recognition-{run}.jsonl').open('w', encoding='utf-8') as output:
         for row in results:
             print(json.dumps(row, separators=(',', ':')), file=output)
+    errors = [row['file'] for row in results if row.get('error')]
+    if errors:
+        raise RuntimeError(f'Android scan failed for {errors}. See the saved JSONL for details.')
+    scores = []
     for row in results:
         size, kind, expected, source, ignored = references[row['file']]
         hits = [s for s in row['subjects'] if kind == 'background' or s['pet'] == (kind == 'pet')]
@@ -158,6 +189,21 @@ def main():
             predictions = [np.array(s['box'])*scale for s in hits]
             counts = measure(predictions, targets, ignored)
             print(row['file'], source, 'TP FP FN', *counts[:3], 'targets by height', *counts[6:])
+            scores.append({
+                'file': row['file'],
+                'source': source,
+                'size': size,
+                'image_sha256': fixture_hashes[row['file']],
+                'target_boxes': targets.tolist(),
+                'ignored_boxes': ignored.tolist(),
+                'matched': int(counts[0]),
+                'unmatched': int(counts[1]),
+                'missed': int(counts[2]),
+                'matched_by_height': counts[3:6].tolist(),
+                'targets_by_height': counts[6:9].tolist(),
+                'human_boxes': sum(not s['pet'] for s in row['subjects']),
+                'pet_boxes': sum(s['pet'] for s in row['subjects']),
+            })
             continue
         available = list(hits)
         matches, masks = 0, []
@@ -175,6 +221,8 @@ def main():
                 masks.append(round(float(mask_iou(polygon(size,np.asarray(pts)*size),mask)),3) if pts else 0)
         print(row['file'], 'expected',len(expected),'matched',matches,'extra',len(available),'mask IoU',masks)
     if args.population != 'fixtures':
+        with (args.data/f'android-recognition-{run}-score.json').open('w', encoding='utf-8') as output:
+            json.dump(scores, output, indent=2)
         shell(f'run-as {package} rm ' + ' '.join(f'{root}/{name}' for name in references))
     print('Completed', len(results), 'photos', flush=True)
 

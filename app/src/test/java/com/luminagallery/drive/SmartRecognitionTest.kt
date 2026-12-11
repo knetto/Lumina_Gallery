@@ -290,6 +290,18 @@ class SmartRecognitionTest {
         assertTrue(plan.humanBoxes.any { PersonMemoryEngine.isSameFaceLocation(PersonMemoryEngine.FaceBox(.61f, .10f, .77f, .28f), it) })
         assertTrue(plan.humanBoxes.none { PersonMemoryEngine.isSameFaceLocation(PersonMemoryEngine.FaceBox(.40f, .10f, .53f, .27f), it) })
         assertTrue(plan.petBoxes.any { PersonMemoryEngine.isSameFaceLocation(PersonMemoryEngine.FaceBox(.1f, .70f, .24f, .95f), it) })
+
+        val automaticRefresh = SmartRecognitionManager.planDeepRescan(
+            listOf(confirmed, rejected, tap, photoTag, auto), listOf(anchor), listOf(owner, pet),
+            preserveExisting = true
+        )
+        assertTrue(automaticRefresh.replaceable.isEmpty())
+        assertEquals(plan.personIds + "guest", automaticRefresh.personIds)
+        assertEquals(4, automaticRefresh.activeCount)
+        assertEquals(3, automaticRefresh.activeHumanCount)
+        assertEquals(2, automaticRefresh.activeHumanBoxes.size)
+        assertEquals(plan.petBoxes, automaticRefresh.petBoxes)
+        assertTrue(automaticRefresh.humanBoxes.containsAll(plan.humanBoxes))
     }
 
     @Test

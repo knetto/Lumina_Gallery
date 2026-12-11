@@ -987,6 +987,7 @@ internal object FaceOverlayGeometry {
  *    and dim indoor scenes alike.
  *  - Vivid electric-blue luminous sheen with a subtle diagonal specular glint (and soft outer glow)
  *    for the active/tapped subject; crisp frosted white corners for secondary faces.
+ *  - Solid white corners with a darker casing for the selected face in the group strip.
  */
 internal fun DrawScope.drawCameraFocusBrackets(
     rect: Rect,
@@ -996,7 +997,8 @@ internal fun DrawScope.drawCameraFocusBrackets(
     shimmerPhase: Float = 0.5f,
     pulsePhase: Float = 0.5f,
     bounds: Rect? = null,
-    expandRect: Boolean = true
+    expandRect: Boolean = true,
+    neutralSelection: Boolean = false
 ) {
     if (rect.width < 4f || rect.height < 4f) return
     val baseRect = if (expandRect) {
@@ -1037,9 +1039,13 @@ internal fun DrawScope.drawCameraFocusBrackets(
     // 1. Subtle dark contrast shadow casing for 100% crispness over bright windows/sunlight
     drawPath(
         path = path,
-        color = Color.Black.copy(alpha = if (isAccent) 0.44f else 0.36f),
+        color = Color.Black.copy(alpha = if (neutralSelection) 0.75f else if (isAccent) 0.44f else 0.36f),
         style = Stroke(width = casingPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
     )
+    if (neutralSelection) {
+        drawPath(path = path, color = Color.White, style = strokeStyle)
+        return
+    }
 
     // 2. Soft luminous outer bloom for active/selected focus lock
     if (isAccent || isScanning) {
@@ -1780,8 +1786,9 @@ internal fun ViewerFaceHighlightOverlay(
                 if (r.width < 4f || r.height < 4f) continue
                 val isScanningThis = scanningFaceId == item.faceId
                 val isMainSubject = (!useGroupLayout || hasActiveFocus) && item.faceId in mainFaceIds
+                val isGroupSelection = useGroupLayout && isMainSubject && activeFaceId == null && scanningFaceId == null
 
-                if (item.isPet) {
+                if (item.isPet && !isGroupSelection) {
                     val pixelMask = subjectPixelMasksByFaceId[item.faceId]
                     if (pixelMask != null && !pixelMask.alphaBitmap.isRecycled && !pixelMask.edgeBitmap.isRecycled) {
                         drawShimmerPixelMask(
@@ -1803,7 +1810,8 @@ internal fun ViewerFaceHighlightOverlay(
                     shimmerPhase = shimmerPhase,
                     pulsePhase = pulsePhase,
                     bounds = effectiveImageRect,
-                    expandRect = !useGroupLayout
+                    expandRect = !useGroupLayout,
+                    neutralSelection = isGroupSelection
                 )
             }
 
@@ -2455,7 +2463,7 @@ internal fun ViewerFaceHighlightOverlay(
                     GroupFaceStrip(
                         faces = orderedGroupFaces,
                         listState = stripListState,
-                        centeredFaceId = centeredGroupFaceId,
+                        selectedFaceId = highlightedGroupFaceId,
                         focusedFaceIds = setOfNotNull(activeFaceId, scanningFaceId),
                         enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null,
                         onTapFace = { face ->
@@ -2525,15 +2533,15 @@ internal fun ViewerFaceHighlightOverlay(
 private fun GroupFaceStrip(
     faces: List<OverlayFaceItem>,
     listState: LazyListState,
-    centeredFaceId: String?,
+    selectedFaceId: String?,
     focusedFaceIds: Set<String>,
     enabled: Boolean,
     onTapFace: (OverlayFaceItem) -> Unit
 ) {
     val imageLoader = LocalGalleryImageLoader.current
     val snapFling = rememberSnapFlingBehavior(lazyListState = listState)
-    val activeFace = remember(faces, centeredFaceId, focusedFaceIds) {
-        faces.firstOrNull { it.faceId == centeredFaceId }
+    val activeFace = remember(faces, selectedFaceId, focusedFaceIds) {
+        faces.firstOrNull { it.faceId == selectedFaceId }
             ?: faces.firstOrNull { it.faceId in focusedFaceIds }
     }
 
@@ -2550,8 +2558,8 @@ private fun GroupFaceStrip(
             if (activeFace != null) {
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = Color(0xEA17243A),
-                    modifier = Modifier.border(0.9.dp, Color(0xFF72B5FF).copy(alpha = 0.72f), RoundedCornerShape(50))
+                    color = Color(0xEA202124),
+                    modifier = Modifier.border(0.9.dp, Color.White.copy(alpha = 0.72f), RoundedCornerShape(50))
                 ) {
                     Text(
                         text = activeFace.displayName,
@@ -2571,7 +2579,7 @@ private fun GroupFaceStrip(
                     lineTo(size.width * 0.5f, size.height)
                     close()
                 }
-                drawPath(path = tri, color = Color(0xFF72B5FF))
+                drawPath(path = tri, color = Color.White)
             }
         }
 
@@ -2592,13 +2600,13 @@ private fun GroupFaceStrip(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     items(faces, key = { it.faceId }) { face ->
-                        val isCentered = face.faceId == centeredFaceId
-                        val focused = isCentered || face.faceId in focusedFaceIds
-                        val avatarScale = if (isCentered) 1.12f else 0.94f
+                        val isSelected = face.faceId == selectedFaceId
+                        val focused = isSelected || face.faceId in focusedFaceIds
+                        val avatarScale = if (isSelected) 1.12f else 0.94f
                         Column(
                             modifier = Modifier
                                 .width(itemWidth)
-                                .semantics { selected = isCentered }
+                                .semantics { selected = isSelected }
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable(enabled = enabled, onClickLabel = "Relink ${face.displayName}") {
                                     onTapFace(face)
@@ -2617,7 +2625,7 @@ private fun GroupFaceStrip(
                                 .clip(CircleShape)
                                 .border(
                                     if (focused) 2.2.dp else 1.dp,
-                                    if (focused) Color(0xFF72B5FF) else Color.White.copy(alpha = 0.24f),
+                                    Color.White.copy(alpha = if (focused) 1f else 0.24f),
                                     CircleShape
                                 )
                             Box(thumbnail.background(Color(0xFF282D36)), contentAlignment = Alignment.Center) {
@@ -2641,7 +2649,7 @@ private fun GroupFaceStrip(
                             if (face.isNamed) {
                                 Text(
                                     text = face.displayName,
-                                    color = if (focused) Color(0xFFAED4FF) else Color.White,
+                                    color = Color.White,
                                     fontSize = 10.sp,
                                     fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
