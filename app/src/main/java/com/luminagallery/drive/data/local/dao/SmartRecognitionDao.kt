@@ -11,6 +11,7 @@ import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonMemoryEntity
 import com.luminagallery.drive.data.local.entity.SavedRejectedMergeEntity
+import com.luminagallery.drive.data.local.entity.UNLINKED_BACKGROUND_FACE_SUFFIX
 import kotlinx.coroutines.flow.Flow
 
 data class IndexedItemStampRow(
@@ -295,8 +296,9 @@ interface SmartRecognitionDao {
     suspend fun getSmartIndexForPhoto(itemId: String): PhotoSmartIndexEntity?
 
     @Query("""UPDATE photo_smart_index SET faceCount = (
-        SELECT COUNT(*) FROM detected_faces f JOIN person_clusters p ON p.personId = f.personId
-        WHERE f.itemId = photo_smart_index.itemId AND f.isExcludedByUser = 0 AND p.entityKind = 'HUMAN'
+        SELECT COUNT(*) FROM detected_faces f LEFT JOIN person_clusters p ON p.personId = f.personId
+        WHERE f.itemId = photo_smart_index.itemId AND f.isExcludedByUser = 0
+          AND (p.entityKind = 'HUMAN' OR (f.personId IS NULL AND f.faceId GLOB '*$UNLINKED_BACKGROUND_FACE_SUFFIX'))
     ) WHERE itemId IN (:itemIds)""")
     suspend fun refreshHumanFaceCounts(itemIds: List<String>)
 

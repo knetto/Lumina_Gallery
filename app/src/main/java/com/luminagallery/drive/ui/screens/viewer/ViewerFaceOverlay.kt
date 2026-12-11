@@ -2,12 +2,16 @@ package com.luminagallery.drive.ui.screens.viewer
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.AnimationVector3D
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.TwoWayConverter
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -16,11 +20,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -37,8 +46,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -75,9 +86,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,11 +114,16 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -121,6 +141,8 @@ import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SubjectPixelMask
 import com.luminagallery.drive.data.repository.ai.TargetedFaceScanResult
 import com.luminagallery.drive.ui.components.OneUiMotion
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.cos
@@ -147,11 +169,95 @@ data class OverlayFaceItem(
             (faceId.contains("_manual") && normalizedBox.width >= 0.85f && normalizedBox.height >= 0.85f)
 }
 
+@Stable
+internal class PhotoZoomTransformState {
+    data class Transform(val scale: Float = 1f, val offset: Offset = Offset.Zero)
+
+    private val animation = Animatable(
+        Transform(),
+        TwoWayConverter(
+            convertToVector = { AnimationVector3D(it.scale, it.offset.x, it.offset.y) },
+            convertFromVector = { Transform(it.v1, Offset(it.v2, it.v3)) }
+        )
+    )
+    val value: Transform get() = animation.value
+
+    suspend fun snapTo(transform: Transform) {
+        animation.snapTo(transform)
+    }
+
+    suspend fun animateTo(
+        transform: Transform = Transform(),
+        spec: AnimationSpec<Transform> = spring(visibilityThreshold = Transform(0.001f, Offset(0.5f, 0.5f)))
+    ) {
+        animation.animateTo(transform, spec)
+    }
+}
+
 /**
- * Pure-Kotlin coordinate mapping, hit-testing, and safe label positioning math for the
+ * Pure-Kotlin coordinate mapping, hit-testing, zoom sync, and safe label positioning math for the
  * interactive Viewer Face & Pet highlight overlay (100% JVM unit-testable).
  */
 internal object FaceOverlayGeometry {
+
+    fun transformImageRectForZoom(
+        baseImageRect: Rect,
+        viewportWidth: Float,
+        viewportHeight: Float,
+        scale: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): Rect {
+        if (kotlin.math.abs(scale - 1f) < 1e-4f && kotlin.math.abs(offsetX) < 1e-2f && kotlin.math.abs(offsetY) < 1e-2f) {
+            return baseImageRect
+        }
+        val cx = viewportWidth * 0.5f
+        val cy = viewportHeight * 0.5f
+        return Rect(
+            left = cx + (baseImageRect.left - cx) * scale + offsetX,
+            top = cy + (baseImageRect.top - cy) * scale + offsetY,
+            right = cx + (baseImageRect.right - cx) * scale + offsetX,
+            bottom = cy + (baseImageRect.bottom - cy) * scale + offsetY
+        )
+    }
+
+    fun clampZoomOffset(
+        baseImageRect: Rect,
+        viewportWidth: Float,
+        viewportHeight: Float,
+        scale: Float,
+        x: Float,
+        y: Float
+    ): Offset {
+        val contentW = if (baseImageRect.width > 1f) baseImageRect.width else viewportWidth
+        val contentH = if (baseImageRect.height > 1f) baseImageRect.height else viewportHeight
+        val maxX = ((contentW * scale - viewportWidth) / 2f).coerceAtLeast(0f)
+        val maxY = ((contentH * scale - viewportHeight) / 2f).coerceAtLeast(0f)
+        return Offset(x.coerceIn(-maxX, maxX), y.coerceIn(-maxY, maxY))
+    }
+
+    /**
+     * Returns the item index in a horizontally scrollable strip whose center is closest to the
+     * midpoint of `[viewportStart, viewportEnd]`. [visibleItems] contains `(index, offset, size)`.
+     */
+    fun findCenteredStripIndex(
+        visibleItems: List<Triple<Int, Int, Int>>,
+        viewportStart: Int,
+        viewportEnd: Int
+    ): Int? {
+        if (visibleItems.isEmpty()) return null
+        val mid = (viewportStart + viewportEnd) * 0.5f
+        var bestIdx: Int? = null
+        var bestDist = Float.MAX_VALUE
+        for ((index, offset, size) in visibleItems) {
+            val dist = kotlin.math.abs((offset + size * 0.5f) - mid)
+            if (dist < bestDist) {
+                bestDist = dist
+                bestIdx = index
+            }
+        }
+        return bestIdx
+    }
 
     fun mapNormalizedBoxToScreen(
         box: PersonMemoryEngine.FaceBox,
@@ -831,7 +937,7 @@ internal object FaceOverlayGeometry {
         maxRadiusPx: Float
     ): FocusBracketSpec {
         val shortSide = minOf(rect.width, rect.height).coerceAtLeast(1f)
-        val maxNonOverlappingArm = (shortSide * 0.34f).coerceAtLeast(2f)
+        val maxNonOverlappingArm = shortSide * 0.34f
         val desiredArm = (shortSide * 0.24f).coerceIn(minArmPx, maxArmPx)
         val armLen = desiredArm.coerceAtMost(maxNonOverlappingArm)
         val cornerR = (armLen * 0.42f)
@@ -899,7 +1005,8 @@ internal fun DrawScope.drawCameraFocusBrackets(
         rect
     }
     val finalRect = if (isScanning) {
-        val breathePx = (-1.2f + 2.8f * pulsePhase).dp.toPx()
+        val maxInsetPx = minOf(baseRect.width, baseRect.height) * 0.18f
+        val breathePx = (-1.2f + 2.8f * pulsePhase).dp.toPx().coerceAtLeast(-maxInsetPx)
         Rect(
             left = baseRect.left - breathePx,
             top = baseRect.top - breathePx,
@@ -1293,7 +1400,9 @@ internal fun ViewerFaceHighlightOverlay(
     onTapExistingFace: (OverlayFaceItem) -> Unit,
     onTapMissedFace: (normX: Float, normY: Float) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    zoomState: PhotoZoomTransformState? = null,
+    onZoomStateChanged: (Boolean) -> Unit = {}
 ) {
     val isBoxEditorActive = isAddBoxMode || adjustingBox != null
     BackHandler(enabled = true) {
@@ -1301,11 +1410,19 @@ internal fun ViewerFaceHighlightOverlay(
     }
 
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
     val imageLoader = LocalGalleryImageLoader.current
-    val popAnim = remember { Animatable(0.90f) }
-    LaunchedEffect(Unit) {
-        popAnim.animateTo(1f, OneUiMotion.fluidSpring())
-    }
+    val effectiveImageRect = zoomState?.value?.let { transform ->
+        FaceOverlayGeometry.transformImageRectForZoom(
+            baseImageRect = imageRect,
+            viewportWidth = viewportWidthPx,
+            viewportHeight = viewportHeightPx,
+            scale = transform.scale,
+            offsetX = transform.offset.x,
+            offsetY = transform.offset.y
+        )
+    } ?: imageRect
 
     val pulseTransition = rememberInfiniteTransition(label = "faceOverlayPulse")
     val pulsePhase by pulseTransition.animateFloat(
@@ -1330,6 +1447,47 @@ internal fun ViewerFaceHighlightOverlay(
     val localizedFaces = remember(faces) { faces.filterNot { it.isFullFrameManualTag } }
     val manualTagFaces = remember(faces) { faces.filter { it.isFullFrameManualTag } }
     val useGroupLayout = localizedFaces.size >= 7
+    val orderedGroupFaces = remember(localizedFaces) {
+        localizedFaces.sortedWith(
+            compareBy<OverlayFaceItem> { it.normalizedBox.centerX }
+                .thenBy { it.normalizedBox.centerY }
+        )
+    }
+    val stripListState = rememberLazyListState()
+    var requestedGroupFaceId by remember { mutableStateOf<String?>(null) }
+    val centeredGroupFaceId by remember(useGroupLayout, orderedGroupFaces) {
+        derivedStateOf {
+            if (!useGroupLayout) return@derivedStateOf null
+            val layout = stripListState.layoutInfo
+            val visible = layout.visibleItemsInfo
+            val index = FaceOverlayGeometry.findCenteredStripIndex(
+                visibleItems = visible.map { Triple(it.index, it.offset, it.size) },
+                viewportStart = layout.viewportStartOffset,
+                viewportEnd = layout.viewportEndOffset
+            )
+            (visible.firstOrNull { it.index == index }?.key as? String)
+                ?: orderedGroupFaces.firstOrNull()?.faceId
+        }
+    }
+    val highlightedGroupFaceId = requestedGroupFaceId ?: centeredGroupFaceId
+    LaunchedEffect(centeredGroupFaceId) {
+        if (requestedGroupFaceId == null && centeredGroupFaceId != null && stripListState.isScrollInProgress) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+    LaunchedEffect(requestedGroupFaceId, orderedGroupFaces, isBoxEditorActive) {
+        val faceId = requestedGroupFaceId ?: return@LaunchedEffect
+        val index = orderedGroupFaces.indexOfFirst { it.faceId == faceId }
+        try {
+            if (index >= 0 && !isBoxEditorActive) stripListState.animateScrollToItem(index)
+        } finally {
+            if (requestedGroupFaceId == faceId) requestedGroupFaceId = null
+        }
+    }
+    val latestOnTapExistingFace by rememberUpdatedState(onTapExistingFace)
+    val latestOnTapMissedFace by rememberUpdatedState(onTapMissedFace)
+    val latestOnZoomStateChanged by rememberUpdatedState(onZoomStateChanged)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
     val touchPaddingPx = with(density) { (if (useGroupLayout) 7.dp else 18.dp).toPx() }
     val handleRadiusPx = with(density) { 30.dp.toPx() }
     val gapPx = with(density) { 12.dp.toPx() }
@@ -1340,12 +1498,13 @@ internal fun ViewerFaceHighlightOverlay(
     val inactiveFaceGray = Color(0xFFA8B0BC)
     val cyanHighlight = Color(0xFF56CCF2)
     val petAccent = Color(0xFFFFCA6B)
-    val hasActiveFocus = activePersonIds.isNotEmpty() || activeFaceId != null || scanningFaceId != null
-    val mainFaceIds = remember(localizedFaces, activePersonIds, activeFaceId, scanningFaceId) {
+    val effectiveActiveFaceId = activeFaceId ?: if (useGroupLayout) highlightedGroupFaceId else null
+    val hasActiveFocus = activePersonIds.isNotEmpty() || effectiveActiveFaceId != null || scanningFaceId != null
+    val mainFaceIds = remember(localizedFaces, activePersonIds, effectiveActiveFaceId, scanningFaceId) {
         FaceOverlayGeometry.resolveMainFaceIds(
             faces = localizedFaces,
             activePersonIds = activePersonIds,
-            activeFaceId = activeFaceId,
+            activeFaceId = effectiveActiveFaceId,
             scanningFaceId = scanningFaceId
         )
     }
@@ -1357,7 +1516,7 @@ internal fun ViewerFaceHighlightOverlay(
     // Precompute collision-free tag anchors once so Canvas callout tethers & Floating Pills align 1:1
     val pillVisualSpecs = remember(
         orderedLocalizedFaces,
-        imageRect,
+        effectiveImageRect,
         faceContoursByFaceId,
         subjectPixelMasksByFaceId,
         mainFaceIds,
@@ -1367,14 +1526,14 @@ internal fun ViewerFaceHighlightOverlay(
     ) {
         if (useGroupLayout) return@remember emptyList()
         orderedLocalizedFaces.mapNotNull { item ->
-            val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+            val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, effectiveImageRect)
             if (r.width < 4f || r.height < 4f) return@mapNotNull null
             val anchorRect = if (item.isPet) {
                 val maskRect = subjectPixelMasksByFaceId[item.faceId]?.let { pm ->
-                    FaceOverlayGeometry.mapNormalizedBoxToScreen(pm.cropBox, imageRect)
+                    FaceOverlayGeometry.mapNormalizedBoxToScreen(pm.cropBox, effectiveImageRect)
                 }
                 val contourRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
-                    val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, imageRect)
+                    val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, effectiveImageRect)
                     if (screenPts.isNotEmpty()) {
                         Rect(
                             left = screenPts.minOf { it.x },
@@ -1384,9 +1543,9 @@ internal fun ViewerFaceHighlightOverlay(
                         )
                     } else null
                 }
-                maskRect ?: contourRect ?: FaceOverlayGeometry.expandFocusBracketRect(r, bounds = imageRect, isPet = true)
+                maskRect ?: contourRect ?: FaceOverlayGeometry.expandFocusBracketRect(r, bounds = effectiveImageRect, isPet = true)
             } else {
-                FaceOverlayGeometry.expandFocusBracketRect(r, bounds = imageRect, isPet = false)
+                FaceOverlayGeometry.expandFocusBracketRect(r, bounds = effectiveImageRect, isPet = false)
             }
             val isScanningThis = scanningFaceId == item.faceId
             val isMainSubject = item.faceId in mainFaceIds
@@ -1428,9 +1587,9 @@ internal fun ViewerFaceHighlightOverlay(
     var latestAdjustBoxRef by remember { mutableStateOf(adjustingBox) }
     latestAdjustBoxRef = adjustingBox
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
+    Box(modifier.fillMaxSize()) {
+        Box(
+            Modifier.fillMaxSize()
             .background(Color.Black.copy(alpha = when {
                 isBoxEditorActive -> 0.34f
                 useGroupLayout -> 0.06f
@@ -1438,13 +1597,14 @@ internal fun ViewerFaceHighlightOverlay(
             }))
             .then(
                 if (isBoxEditorActive) {
-                    Modifier.pointerInput(imageRect, isAddBoxMode) {
+                    Modifier.pointerInput(imageRect, effectiveImageRect, isAddBoxMode) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = true)
                             val downPos = down.position
+                            val activeRectNow = effectiveImageRect
                             val existingBox = latestAdjustBoxRef
                             val existingScreenRect = existingBox?.let {
-                                FaceOverlayGeometry.mapNormalizedBoxToScreen(it, imageRect)
+                                FaceOverlayGeometry.mapNormalizedBoxToScreen(it, activeRectNow)
                             }
                             val touchingExisting = existingScreenRect != null &&
                                 FaceOverlayGeometry.isPointOnBoxOrHandles(downPos, existingScreenRect, handleRadiusPx)
@@ -1467,7 +1627,7 @@ internal fun ViewerFaceHighlightOverlay(
                                     val drawn = FaceOverlayGeometry.createBoxFromDragPoints(
                                         startScreen = downPos,
                                         endScreen = change.position,
-                                        imageRect = imageRect
+                                        imageRect = activeRectNow
                                     )
                                     if (drawn != null) {
                                         latestAdjustBoxRef = drawn
@@ -1480,7 +1640,7 @@ internal fun ViewerFaceHighlightOverlay(
                                             box = cur,
                                             handle = dragHandle,
                                             deltaScreen = overSlop,
-                                            imageRect = imageRect
+                                            imageRect = activeRectNow
                                         )
                                         latestAdjustBoxRef = updated
                                         onAdjustingBoxChanged(updated)
@@ -1495,7 +1655,7 @@ internal fun ViewerFaceHighlightOverlay(
                                         val drawn = FaceOverlayGeometry.createBoxFromDragPoints(
                                             startScreen = downPos,
                                             endScreen = change.position,
-                                            imageRect = imageRect
+                                            imageRect = activeRectNow
                                         )
                                         if (drawn != null) {
                                             latestAdjustBoxRef = drawn
@@ -1508,7 +1668,7 @@ internal fun ViewerFaceHighlightOverlay(
                                                 box = cur,
                                                 handle = dragHandle,
                                                 deltaScreen = delta,
-                                                imageRect = imageRect
+                                                imageRect = activeRectNow
                                             )
                                             latestAdjustBoxRef = updated
                                             onAdjustingBoxChanged(updated)
@@ -1517,7 +1677,7 @@ internal fun ViewerFaceHighlightOverlay(
                                 }
                             } else if (!dragged && isAddBoxMode) {
                                 // Click/tap in "+ Add" mode -> place a crisp square right where user tapped!
-                                val tappedBox = FaceOverlayGeometry.createBoxCenteredAtTap(downPos, imageRect)
+                                val tappedBox = FaceOverlayGeometry.createBoxCenteredAtTap(downPos, activeRectNow)
                                 if (tappedBox != null) {
                                     latestAdjustBoxRef = tappedBox
                                     onAdjustingBoxChanged(tappedBox)
@@ -1526,46 +1686,97 @@ internal fun ViewerFaceHighlightOverlay(
                         }
                     }
                 } else {
-                    Modifier.pointerInput(localizedFaces, faceContoursByFaceId, imageRect, isRescanningPhoto, scanningFaceId, scanningTapNorm, touchPaddingPx) {
-                        detectTapGestures { tapOffset ->
-                            if (isRescanningPhoto || scanningFaceId != null || scanningTapNorm != null) {
-                                return@detectTapGestures
+                    Modifier.pointerInput(
+                        localizedFaces, orderedGroupFaces, faceContoursByFaceId, imageRect,
+                        viewportWidthPx, viewportHeightPx, isRescanningPhoto,
+                        scanningFaceId, scanningTapNorm, touchPaddingPx, useGroupLayout, zoomState
+                    ) {
+                        val slopSq = viewConfiguration.touchSlop * viewConfiguration.touchSlop
+                        val viewportCenter = Offset(viewportWidthPx / 2f, viewportHeightPx / 2f)
+                        awaitEachGesture {
+                            val firstDown = awaitFirstDown()
+                            val downPos = firstDown.position
+                            var isDrag = false
+                            var hadMultiplePointers = false
+                            var transform = zoomState?.value ?: PhotoZoomTransformState.Transform()
+
+                            do {
+                                val event = awaitPointerEvent()
+                                if (event.changes.any { it.isConsumed }) return@awaitEachGesture
+                                val pointers = event.changes.count { it.pressed }
+                                if (pointers >= 2) hadMultiplePointers = true
+                                val displacement = event.changes.firstOrNull { it.id == firstDown.id }?.position
+                                    ?.minus(downPos) ?: Offset.Zero
+                                if (displacement.getDistanceSquared() > slopSq) isDrag = true
+                                val isPinch = pointers >= 2
+                                if (zoomState != null && pointers > 0 &&
+                                    (isPinch || ((isDrag || hadMultiplePointers) && transform.scale > 1f))
+                                ) {
+                                    val scale = (transform.scale * event.calculateZoom()).coerceIn(1f, 5f)
+                                    val ratio = scale / transform.scale
+                                    val centroid = event.calculateCentroid(useCurrent = false)
+                                    if (centroid == Offset.Unspecified) continue
+                                    val offset = transform.offset * ratio + event.calculatePan() +
+                                        (centroid - viewportCenter) * (1f - ratio)
+                                    transform = PhotoZoomTransformState.Transform(
+                                        scale,
+                                        FaceOverlayGeometry.clampZoomOffset(
+                                            imageRect, viewportWidthPx, viewportHeightPx, scale, offset.x, offset.y
+                                        )
+                                    )
+                                    val nextTransform = transform
+                                    coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        zoomState.snapTo(nextTransform)
+                                    }
+                                    latestOnZoomStateChanged(scale > 1.02f)
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
+                            } while (event.changes.any { it.pressed })
+
+                            if (zoomState != null && hadMultiplePointers && transform.scale in 1.001f..1.05f) {
+                                latestOnZoomStateChanged(false)
+                                coroutineScope.launch { zoomState.animateTo() }
                             }
-                            val hit = FaceOverlayGeometry.hitTestFaceBox(
-                                tap = tapOffset,
-                                items = localizedFaces,
-                                imageRect = imageRect,
-                                touchPaddingPx = touchPaddingPx,
-                                faceContoursByFaceId = faceContoursByFaceId,
-                                preferNearestCenter = useGroupLayout
-                            )
-                            if (hit != null) {
-                                onTapExistingFace(hit)
-                            } else {
-                                val norm = FaceOverlayGeometry.mapScreenTapToNormalized(tapOffset, imageRect)
-                                if (norm != null) {
-                                    onTapMissedFace(norm.x, norm.y)
+
+                            val isTap = !hadMultiplePointers && !isDrag
+                            if (isTap && !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                                val tapTransform = zoomState?.value ?: transform
+                                val tapRect = FaceOverlayGeometry.transformImageRectForZoom(
+                                    imageRect, viewportWidthPx, viewportHeightPx,
+                                    tapTransform.scale, tapTransform.offset.x, tapTransform.offset.y
+                                )
+                                val hit = FaceOverlayGeometry.hitTestFaceBox(
+                                    tap = downPos,
+                                    items = localizedFaces,
+                                    imageRect = tapRect,
+                                    touchPaddingPx = touchPaddingPx,
+                                    faceContoursByFaceId = faceContoursByFaceId,
+                                    preferNearestCenter = useGroupLayout
+                                )
+                                if (hit != null) {
+                                    if (useGroupLayout) {
+                                        requestedGroupFaceId = hit.faceId
+                                    } else {
+                                        latestOnTapExistingFace(hit)
+                                    }
                                 } else {
-                                    onDismiss()
+                                    val norm = FaceOverlayGeometry.mapScreenTapToNormalized(downPos, tapRect)
+                                    if (norm != null) {
+                                        latestOnTapMissedFace(norm.x, norm.y)
+                                    } else if (tapTransform.scale <= 1.05f) {
+                                        latestOnDismiss()
+                                    }
                                 }
                             }
                         }
                     }
                 }
             )
-    ) {
+        )
         // 1. Pro Camera Focus Brackets (People — 0 ms instant, zero smudge) + Clean Rim-Only Whole-Pet Shimmer
-        Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val s = popAnim.value
-                    scaleX = s
-                    scaleY = s
-                }
-        ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
             for (item in orderedLocalizedFaces) {
-                val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, imageRect)
+                val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, effectiveImageRect)
                 if (r.width < 4f || r.height < 4f) continue
                 val isScanningThis = scanningFaceId == item.faceId
                 val isMainSubject = (!useGroupLayout || hasActiveFocus) && item.faceId in mainFaceIds
@@ -1575,7 +1786,7 @@ internal fun ViewerFaceHighlightOverlay(
                     if (pixelMask != null && !pixelMask.alphaBitmap.isRecycled && !pixelMask.edgeBitmap.isRecycled) {
                         drawShimmerPixelMask(
                             mask = pixelMask,
-                            imageRect = imageRect,
+                            imageRect = effectiveImageRect,
                             shimmerPhase = shimmerPhase,
                             isAccent = isMainSubject,
                             isScanning = isScanningThis
@@ -1591,7 +1802,7 @@ internal fun ViewerFaceHighlightOverlay(
                     isScanning = isScanningThis,
                     shimmerPhase = shimmerPhase,
                     pulsePhase = pulsePhase,
-                    bounds = imageRect,
+                    bounds = effectiveImageRect,
                     expandRect = !useGroupLayout
                 )
             }
@@ -1668,8 +1879,8 @@ internal fun ViewerFaceHighlightOverlay(
 
             // Animated pulsing reticle when user taps an undetected/missed face
             if (scanningTapNorm != null) {
-                val cx = imageRect.left + scanningTapNorm.x * imageRect.width
-                val cy = imageRect.top + scanningTapNorm.y * imageRect.height
+                val cx = effectiveImageRect.left + scanningTapNorm.x * effectiveImageRect.width
+                val cy = effectiveImageRect.top + scanningTapNorm.y * effectiveImageRect.height
                 val radius = (30.dp.toPx() + 8.dp.toPx() * pulsePhase)
                 drawCircle(
                     color = cyanHighlight.copy(alpha = 0.22f * pulsePhase),
@@ -1686,7 +1897,7 @@ internal fun ViewerFaceHighlightOverlay(
 
             // Live focus lock / rim-only pet mask preview while Link Face sheet is open
             if (previewLockedBox != null && adjustingBox == null) {
-                val pr = FaceOverlayGeometry.mapNormalizedBoxToScreen(previewLockedBox, imageRect)
+                val pr = FaceOverlayGeometry.mapNormalizedBoxToScreen(previewLockedBox, effectiveImageRect)
                 if (pr.width >= 4f && pr.height >= 4f) {
                     val activePixelMask = if (previewLockedIsPet) {
                         activeFaceId?.let { subjectPixelMasksByFaceId[it] }
@@ -1694,7 +1905,7 @@ internal fun ViewerFaceHighlightOverlay(
                     if (activePixelMask != null && !activePixelMask.alphaBitmap.isRecycled && !activePixelMask.edgeBitmap.isRecycled) {
                         drawShimmerPixelMask(
                             mask = activePixelMask,
-                            imageRect = imageRect,
+                            imageRect = effectiveImageRect,
                             shimmerPhase = shimmerPhase,
                             isAccent = true
                         )
@@ -1705,7 +1916,7 @@ internal fun ViewerFaceHighlightOverlay(
                             isPet = previewLockedIsPet,
                             shimmerPhase = shimmerPhase,
                             pulsePhase = pulsePhase,
-                            bounds = imageRect
+                            bounds = effectiveImageRect
                         )
                     }
                 }
@@ -1713,7 +1924,7 @@ internal fun ViewerFaceHighlightOverlay(
 
             // Interactive draggable & resizable face frame when in + Add / Adjust Box mode
             if (adjustingBox != null) {
-                val ar = FaceOverlayGeometry.mapNormalizedBoxToScreen(adjustingBox, imageRect)
+                val ar = FaceOverlayGeometry.mapNormalizedBoxToScreen(adjustingBox, effectiveImageRect)
                 if (ar.width >= 4f && ar.height >= 4f) {
                     drawRoundRect(
                         color = cyanHighlight.copy(alpha = 0.08f),
@@ -1871,18 +2082,12 @@ internal fun ViewerFaceHighlightOverlay(
             }
         }
 
-        // 3. Sleek Floating Top Control Bar (slides smoothly from top edge with spring reveal)
-        val chromeProgress = ((popAnim.value - 0.90f) / 0.10f).coerceIn(0f, 1f)
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 12.dp)
-                .graphicsLayer {
-                    alpha = chromeProgress
-                    translationY = -(1f - chromeProgress) * 18.dp.toPx()
-                },
+                .padding(horizontal = 10.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1945,6 +2150,29 @@ internal fun ViewerFaceHighlightOverlay(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (zoomState != null && zoomState.value.scale > 1.05f) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xCC1B2B45),
+                            modifier = Modifier
+                                .border(0.8.dp, Color(0xFF72B5FF).copy(alpha = 0.72f), RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    coroutineScope.launch {
+                                        zoomState.animateTo()
+                                        onZoomStateChanged(false)
+                                    }
+                                }
+                        ) {
+                            Text(
+                                text = "${"%.1f".format(zoomState.value.scale)}×",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
                     if (hasMotionPhoto) {
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -2093,10 +2321,7 @@ internal fun ViewerFaceHighlightOverlay(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 16.dp)
-                .graphicsLayer {
-                    alpha = chromeProgress
-                    translationY = (1f - chromeProgress) * 18.dp.toPx()
-                },
+                .pointerInput(Unit) { detectTapGestures { } },
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -2228,10 +2453,15 @@ internal fun ViewerFaceHighlightOverlay(
             } else {
                 if (useGroupLayout) {
                     GroupFaceStrip(
-                        faces = localizedFaces,
-                        focusedFaceIds = if (hasActiveFocus) mainFaceIds else emptySet(),
+                        faces = orderedGroupFaces,
+                        listState = stripListState,
+                        centeredFaceId = centeredGroupFaceId,
+                        focusedFaceIds = setOfNotNull(activeFaceId, scanningFaceId),
                         enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null,
-                        onTapFace = onTapExistingFace
+                        onTapFace = { face ->
+                            requestedGroupFaceId = face.faceId
+                            onTapExistingFace(face)
+                        }
                     )
                 }
                 if (manualTagFaces.isNotEmpty()) {
@@ -2277,7 +2507,7 @@ internal fun ViewerFaceHighlightOverlay(
                     modifier = Modifier.border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
                 ) {
                     Text(
-                        text = if (useGroupLayout) "Tap a face to relink · Tap a missed face to scan" else
+                        text = if (useGroupLayout) "Tap a thumbnail to relink · Tap a missed face to scan" else
                             "Tap a face to relink · Tap anywhere to scan missed",
                         color = Color.White.copy(alpha = 0.88f),
                         fontSize = 11.5.sp,
@@ -2294,67 +2524,131 @@ internal fun ViewerFaceHighlightOverlay(
 @Composable
 private fun GroupFaceStrip(
     faces: List<OverlayFaceItem>,
+    listState: LazyListState,
+    centeredFaceId: String?,
     focusedFaceIds: Set<String>,
     enabled: Boolean,
     onTapFace: (OverlayFaceItem) -> Unit
 ) {
     val imageLoader = LocalGalleryImageLoader.current
-    val ordered = remember(faces) {
-        faces.sortedWith(compareBy<OverlayFaceItem> { it.normalizedBox.centerX }.thenBy { it.normalizedBox.centerY })
+    val snapFling = rememberSnapFlingBehavior(lazyListState = listState)
+    val activeFace = remember(faces, centeredFaceId, focusedFaceIds) {
+        faces.firstOrNull { it.faceId == centeredFaceId }
+            ?: faces.firstOrNull { it.faceId in focusedFaceIds }
     }
-    Surface(
+
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xF0171A20)
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+        // Center indicator arrow & focused name pill pointing directly to the middle avatar slot
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            items(ordered, key = { it.faceId }) { face ->
-                val focused = face.faceId in focusedFaceIds
-                Column(
-                    modifier = Modifier
-                        .width(52.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = enabled, onClickLabel = "Relink ${face.displayName}") { onTapFace(face) }
-                        .padding(vertical = 3.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+            if (activeFace != null) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color(0xEA17243A),
+                    modifier = Modifier.border(0.9.dp, Color(0xFF72B5FF).copy(alpha = 0.72f), RoundedCornerShape(50))
                 ) {
-                    val thumbnail = Modifier.size(42.dp).clip(CircleShape).border(
-                        if (focused) 2.dp else 1.dp,
-                        if (focused) Color(0xFF72B5FF) else Color.White.copy(alpha = 0.24f),
-                        CircleShape
+                    Text(
+                        text = activeFace.displayName,
+                        color = Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                     )
-                    val cropPath = face.cropPath
-                    if (!cropPath.isNullOrBlank()) {
-                        AsyncImage(
-                            model = File(cropPath),
-                            imageLoader = imageLoader,
-                            contentDescription = face.displayName,
-                            contentScale = ContentScale.Crop,
-                            modifier = thumbnail
-                        )
-                    } else {
-                        Box(thumbnail.background(Color(0xFF282D36)), contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (face.isPet) Icons.Rounded.Pets else Icons.Rounded.Person,
-                                contentDescription = face.displayName,
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
+                }
+            }
+            Canvas(modifier = Modifier.size(width = 16.dp, height = 9.dp)) {
+                val tri = Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(size.width, 0f)
+                    lineTo(size.width * 0.5f, size.height)
+                    close()
+                }
+                drawPath(path = tri, color = Color(0xFF72B5FF))
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xF0171A20)
+        ) {
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val itemWidth = 54.dp
+                val centerSidePadding = ((maxWidth - itemWidth) / 2f).coerceAtLeast(0.dp)
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    state = listState,
+                    flingBehavior = snapFling,
+                    contentPadding = PaddingValues(horizontal = centerSidePadding, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items(faces, key = { it.faceId }) { face ->
+                        val isCentered = face.faceId == centeredFaceId
+                        val focused = isCentered || face.faceId in focusedFaceIds
+                        val avatarScale = if (isCentered) 1.12f else 0.94f
+                        Column(
+                            modifier = Modifier
+                                .width(itemWidth)
+                                .semantics { selected = isCentered }
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = enabled, onClickLabel = "Relink ${face.displayName}") {
+                                    onTapFace(face)
+                                }
+                                .padding(vertical = 3.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            val thumbnail = Modifier
+                                .size(44.dp)
+                                .graphicsLayer {
+                                    scaleX = avatarScale
+                                    scaleY = avatarScale
+                                    alpha = if (focused) 1f else 0.78f
+                                }
+                                .clip(CircleShape)
+                                .border(
+                                    if (focused) 2.2.dp else 1.dp,
+                                    if (focused) Color(0xFF72B5FF) else Color.White.copy(alpha = 0.24f),
+                                    CircleShape
+                                )
+                            Box(thumbnail.background(Color(0xFF282D36)), contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (face.isPet) Icons.Rounded.Pets else Icons.Rounded.Person,
+                                    contentDescription = face.displayName,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                val cropPath = face.cropPath
+                                if (!cropPath.isNullOrBlank()) {
+                                    AsyncImage(
+                                        model = File(cropPath),
+                                        imageLoader = imageLoader,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.matchParentSize()
+                                    )
+                                }
+                            }
+                            if (face.isNamed) {
+                                Text(
+                                    text = face.displayName,
+                                    color = if (focused) Color(0xFFAED4FF) else Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                    }
-                    if (face.isNamed) {
-                        Text(
-                            text = face.displayName,
-                            color = Color.White,
-                            fontSize = 10.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
                 }
             }

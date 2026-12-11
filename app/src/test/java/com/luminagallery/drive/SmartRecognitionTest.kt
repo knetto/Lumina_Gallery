@@ -8178,7 +8178,7 @@ class SmartRecognitionTest {
         assertTrue("Expanded bottom must extend gently beyond raw box", expanded.bottom > edgeFace.bottom)
 
         // 2. Bracket arm length never overlaps opposing corners on tiny, normal, or giant close-up faces
-        val sizes = listOf(22f, 60f, 160f, 750f)
+        val sizes = listOf(4f, 22f, 60f, 160f, 750f)
         for (sz in sizes) {
             val rect = androidx.compose.ui.geometry.Rect(100f, 100f, 100f + sz, 100f + sz * 1.15f)
             val spec = com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry.computeFocusBracketSpec(
@@ -11602,6 +11602,42 @@ class SmartRecognitionTest {
         val poster = row.first().copy(index = 7, matchedPersonHeight = 0.16f)
         assertEquals((0..5).toSet(), FaceClusteringEngine.standingGroupPeerIndices(row + bystander + poster))
         assertTrue(FaceClusteringEngine.standingGroupPeerIndices(row.take(3)).isEmpty())
+    }
+
+    @Test
+    fun `seated front row joins a verified crowd portrait while isolated faces stay out`() {
+        fun face(index: Int, x: Float, y: Float, depth: Float = 0.30f) =
+            FaceClusteringEngine.FaceSalienceInput(
+                index = index,
+                box = PersonMemoryEngine.FaceBox(x - 0.012f, y - 0.018f, x + 0.012f, y + 0.018f),
+                sharpnessScore = 22f,
+                edgeAcuityScore = 38f,
+                matchedPersonHeight = 0.23f,
+                absEulerY = 10f,
+                aiSubjectSaliency = 0.90f,
+                scenePersonCount = 18,
+                aiDepthScore = depth,
+                rawFeatureNorm = 24f,
+                yoloPersonScore = 0.71f
+            )
+        val group = List(18) { i -> face(i, 0.27f + 0.087f * (i % 6), 0.29f + 0.075f * (i / 6)) }
+        val front = List(5) { i -> face(20 + i, 0.22f + 0.12f * i, 0.58f - 0.008f * i) }
+            .map { if (it.index == 21) it.copy(sharpnessScore = 11f) else it }
+        val isolated = face(30, 0.90f, 0.59f)
+        val differentDepth = face(31, 0.74f, 0.57f, depth = 0.73f)
+        val peers = FaceClusteringEngine.crowdedPortraitPeerIndices(group + front + isolated + differentDepth)
+        assertTrue(peers.containsAll(front.map { it.index }))
+        assertFalse(isolated.index in peers)
+        assertFalse(differentDepth.index in peers)
+        assertFalse(front[1].index in FaceClusteringEngine.crowdedPortraitPeerIndices(group + front[1]))
+        val verified = group + front[1]
+        val layout = group + front.map { face ->
+            if (face.index == front[1].index) face
+            else face.copy(yoloPersonScore = 0.35f, matchedPersonHeight = 0.12f)
+        }
+        val recovered = FaceClusteringEngine.crowdedPortraitPeerIndices(verified, layout + isolated)
+        assertTrue(front[1].index in recovered)
+        assertFalse(isolated.index in recovered)
     }
 
     @Test

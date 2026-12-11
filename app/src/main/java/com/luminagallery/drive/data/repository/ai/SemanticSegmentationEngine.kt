@@ -1221,7 +1221,7 @@ class SemanticSegmentationEngine(private val context: Context) {
             val snap = runInferenceLocked(
                 bitmap = bitmap,
                 minAnimalScore = 0.22f,
-                minPersonScore = 0.30f,
+                minPersonScore = 0.24f,
                 minTeddyScore = 0.35f
             ) ?: return null
             return SceneOverview(

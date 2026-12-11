@@ -306,11 +306,22 @@ object AnimalTaxonomy {
         val deferGroupAnimalToJury = deferAmbiguousToJury &&
             isConfirmedHumanGroupScene &&
             wholePhotoIsNonAnimal &&
-            (yoloPersonScore >= 0.35f || (neuralFaceConfidence >= 0.70f && crop.dominantMass < 0.45f))
+            (yoloPersonScore >= 0.24f || (neuralFaceConfidence >= 0.70f && crop.dominantMass < 0.45f))
+        val groupPrimateConflictWithoutJury = !deferAmbiguousToJury &&
+            isConfirmedHumanGroupScene &&
+            wholePhoto != null &&
+            wholePhoto.animalMass < 0.12f &&
+            wholePhoto.primateMass < 0.04f &&
+            crop.primateMass >= 0.10f &&
+            crop.primateMass >= crop.animalMass * 0.65f &&
+            crop.fakeFaceMass < 0.10f &&
+            neuralFaceConfidence >= 0.76f &&
+            yoloPersonScore >= 0.24f
 
         val minPrimateVeto = when {
             deferAmbiguousToJury && yoloPersonScore >= 0.65f && neuralFaceConfidence >= 0.72f -> 0.65f
             deferGroupAnimalToJury -> 0.40f
+            groupPrimateConflictWithoutJury -> 0.78f
             else -> 0.10f
         }
         if (crop.primateMass >= minPrimateVeto && crop.primateMass > humanEvidence * 0.8f) return true
@@ -319,11 +330,14 @@ object AnimalTaxonomy {
         val minAnimalMass = when {
             deferGroupAnimalToJury && (crop.dominantMass < 0.55f || yoloPersonScore >= 0.45f) -> 0.85f
             deferGroupAnimalToJury -> 0.65f
+            groupPrimateConflictWithoutJury -> 0.85f
             confirmedStandingHuman -> 0.45f
             else -> 0.30f
         }
         if (crop.animalMass >= minAnimalMass && crop.animalMass > humanEvidence * 1.5f) return true
-        if (yoloSawNoPerson && !deferGroupAnimalToJury && crop.animalMass >= 0.22f && crop.animalMass > semanticHumanEvidence * 1.3f) return true
+        if (yoloSawNoPerson && !deferGroupAnimalToJury && !groupPrimateConflictWithoutJury &&
+            crop.animalMass >= 0.22f && crop.animalMass > semanticHumanEvidence * 1.3f
+        ) return true
         // Toys, 3D-printed busts, sculptures, figurines, masks, helmets, pottery, screens, car grilles:
         // when YOLO + SCRFD or a confirmed human group confirm a living athlete wearing a football/crash
         // helmet AND SigLIP 2 Jury is active, exclude sports helmets from pre-Jury hard veto!

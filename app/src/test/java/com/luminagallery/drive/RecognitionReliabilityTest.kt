@@ -304,6 +304,97 @@ class RecognitionReliabilityTest {
         )
     }
 
+    @Test
+    fun backRowSunglassesLadyDeferredCleanlyWhileMonkeysRemainRejected() {
+        val cleanGroupScene = animal(819 to 0.078f)
+        val primateHallucinatedCrop = animal(371 to 0.55f, 151 to 0.18f) // primate=0.55, ani=0.73
+
+        // Full hotel.jpg parameters: YOLO11s-seg person=0.293, SCRFD-2.5G=0.821 / SCRFD-10G=0.860
+        assertTrue(
+            SmartRecognitionManager.shouldDeferGroupAnimalVetoToJury(
+                animalTaxVeto = true,
+                siglipAvailable = true,
+                hasGroupEvidence = true,
+                confirmedHumanGroupScene = true,
+                humanFaceCount = 16,
+                preGateScenePersonCount = 14,
+                wholePhotoAnimal = cleanGroupScene,
+                overlapsSceneAnimal = false,
+                confirmedFace = true,
+                landmarkCount = 4,
+                scrfdConfidence = 0.821f,
+                yoloPersonScore = 0.293f,
+                corroborated = false,
+                meshConfirmed = false
+            )
+        )
+
+        // Even in slim mode (without SigLIP 2 flagship pack), zero-animal group + strong SCRFD + YOLO 0.293 protects the human
+        assertFalse(
+            AnimalTaxonomy.isNonHumanFace(
+                crop = primateHallucinatedCrop,
+                wholePhoto = cleanGroupScene,
+                mlKitHumanConfidence = 0f,
+                hasMlKitCropLabels = true,
+                isConfirmedHumanGroupScene = true,
+                neuralFaceConfidence = 0.85f,
+                yoloPersonScore = 0.293f,
+                deferAmbiguousToJury = false
+            )
+        )
+
+        // Real monkey / zoo scenes stay strictly rejected both pre-Jury and in group deferral
+        val monkeyScene = animal(370 to 0.45f)
+        assertFalse(
+            SmartRecognitionManager.shouldDeferGroupAnimalVetoToJury(
+                animalTaxVeto = true,
+                siglipAvailable = true,
+                hasGroupEvidence = true,
+                confirmedHumanGroupScene = true,
+                humanFaceCount = 5,
+                preGateScenePersonCount = 4,
+                wholePhotoAnimal = monkeyScene,
+                overlapsSceneAnimal = false,
+                confirmedFace = true,
+                landmarkCount = 4,
+                scrfdConfidence = 0.85f,
+                yoloPersonScore = 0.40f,
+                corroborated = true,
+                meshConfirmed = true
+            )
+        )
+        assertTrue(
+            AnimalTaxonomy.isNonHumanFace(
+                crop = primateHallucinatedCrop,
+                wholePhoto = monkeyScene,
+                mlKitHumanConfidence = 0f,
+                hasMlKitCropLabels = false,
+                isConfirmedHumanGroupScene = false,
+                neuralFaceConfidence = 0.85f,
+                yoloPersonScore = 0.05f,
+                deferAmbiguousToJury = false
+            )
+        )
+        assertFalse(
+            SmartRecognitionManager.shouldDeferGroupAnimalVetoToJury(
+                animalTaxVeto = true,
+                siglipAvailable = true,
+                hasGroupEvidence = true,
+                confirmedHumanGroupScene = true,
+                humanFaceCount = 8,
+                preGateScenePersonCount = 6,
+                wholePhotoAnimal = cleanGroupScene,
+                overlapsSceneAnimal = true,
+                confirmedFace = true,
+                landmarkCount = 4,
+                scrfdConfidence = 0.86f,
+                yoloPersonScore = 0.40f,
+                corroborated = true,
+                meshConfirmed = true
+            )
+        )
+    }
+
     private fun embedding(similarity: Float) = FloatArray(512).apply {
         this[0] = similarity
         this[1] = kotlin.math.sqrt(1f - similarity * similarity)

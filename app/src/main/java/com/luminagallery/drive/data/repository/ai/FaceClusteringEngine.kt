@@ -2034,7 +2034,10 @@ object FaceClusteringEngine {
     }
 
     /** In a crowded portrait, neighboring faces can corroborate members whose shoulders are hidden. */
-    internal fun crowdedPortraitPeerIndices(faces: List<FaceSalienceInput>): Set<Int> {
+    internal fun crowdedPortraitPeerIndices(
+        faces: List<FaceSalienceInput>,
+        layoutFaces: List<FaceSalienceInput> = faces
+    ): Set<Int> {
         val candidates = faces.filter { face ->
             !face.hasNoForegroundSubject && face.scenePersonCount >= 8 &&
                 face.aiSubjectSaliency >= 0.72f && face.absEulerY <= 38f &&
@@ -2045,12 +2048,53 @@ object FaceClusteringEngine {
         }
         val medianWidth = candidates.map { it.box.width }.sorted()[candidates.size / 2]
         val members = candidates.filter { it.box.width in (medianWidth * 0.52f)..(medianWidth * 1.9f) }
-        return members.filterTo(ArrayList()) { face ->
+        val supported = members.filter { face ->
             members.count { peer ->
                 peer.index != face.index && abs(peer.box.centerX - face.box.centerX) <= 0.14f &&
                     abs(peer.box.centerY - face.box.centerY) <= 0.12f
             } >= 3
-        }.mapTo(HashSet()) { it.index }
+        }
+        val accepted = supported.mapTo(HashSet()) { it.index }
+        if (supported.isEmpty()) return accepted
+
+        // A seated or kneeling row can be spaced farther apart than the people behind it.
+        // Other readable faces establish the row even where individual torsos overlap.
+        val groupCenterY = supported.map { it.box.centerY }.sorted()[supported.size / 2]
+        val frontRow = layoutFaces.filter { face ->
+            !face.hasNoForegroundSubject && face.aiSubjectSaliency >= 0.72f && face.absEulerY <= 38f &&
+                face.rawFeatureNorm >= 20f && face.sharpnessScore >= 8.5f && face.edgeAcuityScore >= 22f &&
+                face.box.width in (medianWidth * 0.65f)..(medianWidth * 1.9f) &&
+                face.box.centerY >= groupCenterY + face.box.height * 0.75f
+        }.sortedBy { it.box.centerX }
+        val frontCandidates = faces.filter { face ->
+            face.index !in accepted &&
+                !face.hasNoForegroundSubject && face.aiSubjectSaliency >= 0.80f && face.absEulerY <= 32f &&
+                face.rawFeatureNorm >= 22f && face.sharpnessScore >= 10f && face.edgeAcuityScore >= 27f &&
+                face.yoloPersonScore >= 0.60f && face.matchedPersonHeight >= 0.18f &&
+                face.box.width in (medianWidth * 0.72f)..(medianWidth * 1.9f) &&
+                face.box.centerY >= groupCenterY + face.box.height &&
+                supported.count { peer ->
+                    val verticalGap = face.box.centerY - peer.box.centerY
+                    verticalGap in (face.box.height * 1.5f)..(face.box.height * 6f) &&
+                        abs(peer.box.centerX - face.box.centerX) <= 0.13f
+                } >= 2
+        }
+        for (face in frontCandidates) {
+            val row = frontRow.filter { peer ->
+                abs(peer.box.centerY - face.box.centerY) <= 1.6f * max(face.box.height, peer.box.height) &&
+                    abs(peer.aiDepthScore - face.aiDepthScore) <= 0.15f
+            }
+            val center = row.indexOf(face)
+            if (center < 0) continue
+            var left = center
+            var right = center
+            while (left > 0 && row[left].box.centerX - row[left - 1].box.centerX <= 0.14f) left--
+            while (right < row.lastIndex && row[right + 1].box.centerX - row[right].box.centerX <= 0.14f) right++
+            if (right - left >= 3 && row[right].box.centerX - row[left].box.centerX >= medianWidth * 5f) {
+                accepted.add(face.index)
+            }
+        }
+        return accepted
     }
 
     /** A page of small printed portraits can trigger both the face and person detectors. */

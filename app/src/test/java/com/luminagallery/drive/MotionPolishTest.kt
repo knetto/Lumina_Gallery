@@ -1300,4 +1300,68 @@ class MotionPolishTest {
         // After the 500ms initial reveal window expires, newly scrolled-in items appear immediately at alpha=1
         assertFalse(state.claimEntrance(key = "item_6", index = 6, maxAnimatedIndex = 8, nowUptimeMs = 1_650L))
     }
+
+    @Test
+    fun faceOverlayGeometry_zoomTransformClampAndCenteredStripIndex() {
+        val vw = 1080f
+        val vh = 2400f
+        val baseRect = androidx.compose.ui.geometry.Rect(0f, 896f, 1080f, 1504f)
+        val zoomedRect = FaceOverlayGeometry.transformImageRectForZoom(
+            baseImageRect = baseRect,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            scale = 2.6f,
+            offsetX = -140f,
+            offsetY = 90f
+        )
+        val ladyItem = com.luminagallery.drive.ui.screens.viewer.OverlayFaceItem(
+            faceId = "lady_14",
+            personId = "p14",
+            displayName = "Lady",
+            isNamed = true,
+            isPet = false,
+            entityKind = com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_HUMAN,
+            cropPath = null,
+            normalizedBox = PersonMemoryEngine.FaceBox(0.574f, 0.305f, 0.591f, 0.343f)
+        )
+        val ladyZoomedBox = FaceOverlayGeometry.mapNormalizedBoxToScreen(ladyItem.normalizedBox, zoomedRect)
+        val recoveredNorm = FaceOverlayGeometry.mapScreenTapToNormalized(ladyZoomedBox.center, zoomedRect)
+        assertNotNull(recoveredNorm)
+        assertEquals(0.5825f, recoveredNorm!!.x, 0.002f)
+        assertEquals(0.324f, recoveredNorm.y, 0.002f)
+        assertEquals(
+            "lady_14",
+            FaceOverlayGeometry.hitTestFaceBox(
+                tap = ladyZoomedBox.center,
+                items = listOf(ladyItem),
+                imageRect = zoomedRect,
+                touchPaddingPx = 10f
+            )?.faceId
+        )
+
+        val neutralClamp = FaceOverlayGeometry.clampZoomOffset(baseRect, vw, vh, scale = 1f, x = 200f, y = -200f)
+        assertEquals(0f, neutralClamp.x, 0.01f)
+        assertEquals(0f, neutralClamp.y, 0.01f)
+        val zoomedClamp = FaceOverlayGeometry.clampZoomOffset(baseRect, vw, vh, scale = 2.5f, x = 5000f, y = -5000f)
+        assertTrue(zoomedClamp.x in 809f..811f)
+        assertEquals(0f, zoomedClamp.y, 0.01f) // 608 * 2.5 = 1520 < 2400
+
+        // Centered strip index selection across first, middle, and last items
+        assertEquals(
+            0,
+            FaceOverlayGeometry.findCenteredStripIndex(
+                listOf(Triple(0, 450, 100), Triple(1, 560, 100), Triple(2, 670, 100)),
+                viewportStart = 0,
+                viewportEnd = 1000
+            )
+        )
+        assertEquals(
+            2,
+            FaceOverlayGeometry.findCenteredStripIndex(
+                listOf(Triple(0, 230, 100), Triple(1, 340, 100), Triple(2, 450, 100)),
+                viewportStart = 0,
+                viewportEnd = 1000
+            )
+        )
+    }
 }

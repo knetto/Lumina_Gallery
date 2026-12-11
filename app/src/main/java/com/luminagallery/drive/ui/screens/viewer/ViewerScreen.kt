@@ -18,7 +18,6 @@ import androidx.annotation.OptIn as MediaOptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterExitState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -194,6 +193,7 @@ import com.luminagallery.drive.ui.components.blockSystemEdgeBackHorizontalScroll
 import com.luminagallery.drive.ui.components.findActivity
 import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.ui.components.topViewerScrim
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flowOf
@@ -465,6 +465,7 @@ fun ViewerScreen(
     val isMediaDragged by remember(dismissDrag) {
         derivedStateOf { dismissDrag.offsetPx > 1f || abs(dismissDrag.offsetX) > 1f }
     }
+    val activePhotoZoom = remember(currentItem.id) { PhotoZoomTransformState() }
     var showFaceOverlay by remember(currentItem.id) { mutableStateOf(false) }
     var isRescanningOverlayPhoto by remember(currentItem.id) { mutableStateOf(false) }
     var scanningOverlayFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
@@ -959,17 +960,16 @@ fun ViewerScreen(
                         },
                         onImageAspectResolved = { aspect ->
                             if (isActivePage) decodedAspectForActive = aspect
-                        }
+                        },
+                        externalZoomState = if (isActivePage) activePhotoZoom else null
                     )
                 }
             }
 
             AnimatedVisibility(
                 visible = showFaceOverlay && !currentItem.isVideo,
-                enter = fadeIn(tween(200, easing = OneUiMotion.FluidEasing)) +
-                    scaleIn(tween(220, easing = OneUiMotion.FluidEasing), initialScale = 0.97f),
-                exit = fadeOut(tween(150)) +
-                    scaleOut(tween(150, easing = OneUiMotion.FluidEasing), targetScale = 0.985f)
+                enter = fadeIn(tween(200, easing = OneUiMotion.FluidEasing)),
+                exit = fadeOut(tween(150))
             ) {
                 ViewerFaceHighlightOverlay(
                     faces = overlayFaceItems,
@@ -1059,14 +1059,14 @@ fun ViewerScreen(
                     onTapExistingFace = { tappedFace ->
                         val targetItem = currentItem
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scanningOverlayFaceId = tappedFace.faceId
                         coroutineScope.launch {
-                            scanningOverlayFaceId = tappedFace.faceId
                             try {
-                                val result = appContainer.smartRecognitionManager.rescanFaceOrPetRegion(
-                                    item = targetItem,
-                                    existingFaceId = tappedFace.faceId
+                                val result = appContainer.smartRecognitionManager.inspectExistingFaceForRelink(
+                                    itemId = targetItem.id,
+                                    faceId = tappedFace.faceId
                                 )
-                                if (latestVisibleItem.id == targetItem.id) {
+                                if (showFaceOverlay && latestVisibleItem.id == targetItem.id) {
                                     if (result != null) {
                                         activeTargetedFaceScan = result
                                     } else {
@@ -1110,7 +1110,9 @@ fun ViewerScreen(
                         isManualAddBoxMode = false
                         adjustingFaceBox = null
                         adjustingExistingFaceId = null
-                    }
+                    },
+                    zoomState = activePhotoZoom,
+                    onZoomStateChanged = { zoomed -> isCurrentPageZoomed = zoomed }
                 )
             }
 
@@ -2474,7 +2476,8 @@ private fun ZoomablePhotoPage(
     onLongPressInspectPhoto: (Offset) -> Unit = {},
     onZoomStateChanged: (Boolean) -> Unit,
     onImageAspectResolved: (Float) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    externalZoomState: PhotoZoomTransformState? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -2482,20 +2485,15 @@ private fun ZoomablePhotoPage(
     val imageLoader = LocalGalleryImageLoader.current
     val coroutineScope = rememberCoroutineScope()
 
-    val scaleAnim = remember(item.id) { Animatable(1f) }
-    val offsetXAnim = remember(item.id) { Animatable(0f) }
-    val offsetYAnim = remember(item.id) { Animatable(0f) }
+    val localZoomState = remember(item.id) { PhotoZoomTransformState() }
+    val photoZoom = externalZoomState ?: localZoomState
 
     // Return pinch zoom to neutral while closing into the thumbnail.
-    LaunchedEffect(isClosing, item.id) {
+    LaunchedEffect(isClosing, photoZoom) {
         if (!isClosing) return@LaunchedEffect
-        val closeSpec = tween<Float>(
-            durationMillis = OneUiMotion.MORPH_CLOSE_MS,
-            easing = OneUiMotion.MorphCloseEasing
+        photoZoom.animateTo(
+            spec = tween(durationMillis = OneUiMotion.MORPH_CLOSE_MS, easing = OneUiMotion.MorphCloseEasing)
         )
-        launch { scaleAnim.animateTo(1f, closeSpec) }
-        launch { offsetXAnim.animateTo(0f, closeSpec) }
-        launch { offsetYAnim.animateTo(0f, closeSpec) }
     }
 
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
@@ -2631,25 +2629,24 @@ private fun ZoomablePhotoPage(
         modifier = Modifier
             .fillMaxSize()
             .onSizeChanged { containerSize = it }
-            .pointerInput(item.id) {
+            .pointerInput(item.id, photoZoom) {
                 detectTapGestures(
                     onTap = { onTap() },
                     onLongPress = { pressOffset ->
-                        if (scaleAnim.value <= 1.05f) {
+                        if (photoZoom.value.scale <= 1.05f) {
                             latestOnLongPressInspectPhoto(pressOffset)
                         }
                     },
                     onDoubleTap = { tapOffset ->
                         coroutineScope.launch {
-                            val springSpec = spring<Float>(
+                            val springSpec = spring<PhotoZoomTransformState.Transform>(
                                 dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = Spring.StiffnessMediumLow
+                                stiffness = Spring.StiffnessMediumLow,
+                                visibilityThreshold = PhotoZoomTransformState.Transform(0.001f, Offset(0.5f, 0.5f))
                             )
-                            if (scaleAnim.value > 1.15f) {
+                            if (photoZoom.value.scale > 1.15f) {
                                 onZoomStateChanged(false)
-                                launch { scaleAnim.animateTo(1f, springSpec) }
-                                launch { offsetXAnim.animateTo(0f, springSpec) }
-                                launch { offsetYAnim.animateTo(0f, springSpec) }
+                                photoZoom.animateTo(spec = springSpec)
                             } else {
                                 val targetScale = 2.6f
                                 val centerX = containerSize.width / 2f
@@ -2660,20 +2657,16 @@ private fun ZoomablePhotoPage(
                                     scale = targetScale
                                 )
                                 onZoomStateChanged(true)
-                                launch { scaleAnim.animateTo(targetScale, springSpec) }
-                                launch { offsetXAnim.animateTo(target.x, springSpec) }
-                                launch { offsetYAnim.animateTo(target.y, springSpec) }
+                                photoZoom.animateTo(PhotoZoomTransformState.Transform(targetScale, target), springSpec)
                             }
                         }
                     }
                 )
             }
-            .pointerInput(item.id) {
+            .pointerInput(item.id, photoZoom) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
-                    var curScale = scaleAnim.value
-                    var curOffX = offsetXAnim.value
-                    var curOffY = offsetYAnim.value
+                    var transform = photoZoom.value
                     var mutatedTransform = false
 
                     do {
@@ -2683,9 +2676,10 @@ private fun ZoomablePhotoPage(
                         if (pressedPointers >= 2) {
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
-                            val centroid = event.calculateCentroid()
+                            val centroid = event.calculateCentroid(useCurrent = false)
+                            if (centroid == Offset.Unspecified) continue
 
-                            val prevScale = curScale.coerceAtLeast(0.01f)
+                            val prevScale = transform.scale.coerceAtLeast(0.01f)
                             val nextScale = (prevScale * zoomChange).coerceIn(1f, 5f)
                             val scaleRatio = nextScale / prevScale
                             val centerX = containerSize.width / 2f
@@ -2694,39 +2688,31 @@ private fun ZoomablePhotoPage(
                             val focusShiftX = (centroid.x - centerX) * (1f - scaleRatio)
                             val focusShiftY = (centroid.y - centerY) * (1f - scaleRatio)
                             val clamped = clampOffset(
-                                x = curOffX * scaleRatio + panChange.x + focusShiftX,
-                                y = curOffY * scaleRatio + panChange.y + focusShiftY,
+                                x = transform.offset.x * scaleRatio + panChange.x + focusShiftX,
+                                y = transform.offset.y * scaleRatio + panChange.y + focusShiftY,
                                 scale = nextScale
                             )
-                            curScale = nextScale
-                            curOffX = clamped.x
-                            curOffY = clamped.y
+                            val next = PhotoZoomTransformState.Transform(nextScale, clamped)
+                            transform = next
                             mutatedTransform = true
 
-                            coroutineScope.launch {
-                                scaleAnim.snapTo(curScale)
-                                offsetXAnim.snapTo(curOffX)
-                                offsetYAnim.snapTo(curOffY)
-                            }
+                            coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) { photoZoom.snapTo(next) }
                             onZoomStateChanged(nextScale > 1.02f)
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
-                        } else if (pressedPointers == 1 && curScale > 1.02f) {
+                        } else if (pressedPointers == 1 && transform.scale > 1.02f) {
                             val pan = event.calculatePan()
                             val nextClamped = clampOffset(
-                                x = curOffX + pan.x,
-                                y = curOffY + pan.y,
-                                scale = curScale
+                                x = transform.offset.x + pan.x,
+                                y = transform.offset.y + pan.y,
+                                scale = transform.scale
                             )
                             val atHorizontalEdge =
-                                abs(nextClamped.x - curOffX) < 0.5f && abs(pan.x) > abs(pan.y) * 1.4f
-                            curOffX = nextClamped.x
-                            curOffY = nextClamped.y
+                                abs(nextClamped.x - transform.offset.x) < 0.5f && abs(pan.x) > abs(pan.y) * 1.4f
+                            val next = transform.copy(offset = nextClamped)
+                            transform = next
                             mutatedTransform = true
 
-                            coroutineScope.launch {
-                                offsetXAnim.snapTo(curOffX)
-                                offsetYAnim.snapTo(curOffY)
-                            }
+                            coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) { photoZoom.snapTo(next) }
                             if (atHorizontalEdge) {
                                 onZoomStateChanged(false)
                             } else {
@@ -2735,14 +2721,10 @@ private fun ZoomablePhotoPage(
                         }
                     } while (event.changes.any { it.pressed })
 
-                    if (mutatedTransform && curScale < 1.05f) {
+                    if (mutatedTransform && transform.scale < 1.05f) {
                         onZoomStateChanged(false)
-                        coroutineScope.launch {
-                            launch { scaleAnim.animateTo(1f, spring()) }
-                            launch { offsetXAnim.animateTo(0f, spring()) }
-                            launch { offsetYAnim.animateTo(0f, spring()) }
-                        }
-                    } else if (curScale > 1.02f) {
+                        coroutineScope.launch { photoZoom.animateTo() }
+                    } else if (transform.scale > 1.02f) {
                         onZoomStateChanged(true)
                     }
                 }
@@ -2779,10 +2761,11 @@ private fun ZoomablePhotoPage(
             modifier = modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = scaleAnim.value
-                    scaleY = scaleAnim.value
-                    translationX = offsetXAnim.value
-                    translationY = offsetYAnim.value
+                    val transform = photoZoom.value
+                    scaleX = transform.scale
+                    scaleY = transform.scale
+                    translationX = transform.offset.x
+                    translationY = transform.offset.y
                 }
         )
 
@@ -2810,10 +2793,11 @@ private fun ZoomablePhotoPage(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        scaleX = scaleAnim.value
-                        scaleY = scaleAnim.value
-                        translationX = offsetXAnim.value
-                        translationY = offsetYAnim.value
+                        val transform = photoZoom.value
+                        scaleX = transform.scale
+                        scaleY = transform.scale
+                        translationX = transform.offset.x
+                        translationY = transform.offset.y
                         alpha = if (motionFirstFrameReady) 1f else 0f
                     }
             )
