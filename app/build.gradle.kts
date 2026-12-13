@@ -22,8 +22,8 @@ android {
         applicationId = "com.luminagallery.drive"
         minSdk = 26
         targetSdk = 37
-        versionCode = 39
-        versionName = "2.3.20"
+        versionCode = 40
+        versionName = "2.3.21"
 
         val baseCommitEpochMs = providers.exec {
             commandLine("git", "log", "-1", "--format=%ct")

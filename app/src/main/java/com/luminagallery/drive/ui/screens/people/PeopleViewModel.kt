@@ -19,13 +19,13 @@ import com.luminagallery.drive.data.remote.NetworkMonitor
 import com.luminagallery.drive.data.repository.CloudProfileSyncManager
 import com.luminagallery.drive.data.repository.GalleryExtrasRepository
 import com.luminagallery.drive.data.repository.GalleryRepository
+import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.SearchTerm
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
-import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.ai.TeachAiReviewItem
 import com.luminagallery.drive.data.repository.sync.SmartScanScheduler
@@ -1458,6 +1458,7 @@ class PersonDetailViewModel(
             } else {
                 emptyList()
             }
+            val excludedTerms = parsed.negatedSceneTerms.map { SearchTerm(it) }
             val scopedCandidates = if (hasParsedScope) {
                 structurallyFiltered.filter { item ->
                     if (parsed.excludePeople && item.id !in content.soloPhotoIds) return@filter false
@@ -1467,7 +1468,7 @@ class PersonDetailViewModel(
                     val ocr = enrich.ocrByItem[item.id]
                     val smart = enrich.smartIndexByItem[item.id]
                     val names = content.peopleNamesByItem[item.id]
-                    for (negTerm in parsed.negatedSceneTerms) {
+                    for (negTerm in excludedTerms) {
                         if (scorePersonPhotoToken(item, loc, ann, ocr, smart, names, negTerm).first > 0f) {
                             return@filter false
                         }
@@ -1494,6 +1495,7 @@ class PersonDetailViewModel(
             if (hasParsedScope && effectiveTokens.isEmpty()) {
                 scopedCandidates
             } else {
+                val terms = effectiveTokens.map { SearchTerm(it) }
                 val lexicalScored = ArrayList<Pair<MediaItem, Float>>(32)
                 val exactStructuralIds = HashSet<String>(32)
                 val allTokenMatches = ArrayList<MediaItem>(32)
@@ -1506,7 +1508,7 @@ class PersonDetailViewModel(
                     var matchedCount = 0
                     var structuralCount = 0
                     var scoreSum = 0f
-                    for (tok in effectiveTokens) {
+                    for (tok in terms) {
                         val (w, isStructural) = scorePersonPhotoToken(item, loc, ann, ocr, smart, names, tok)
                         if (w > 0f) {
                             matchedCount++
@@ -2555,34 +2557,33 @@ class PersonDetailViewModel(
         ocr: PhotoOcrEntity?,
         smart: PhotoSmartIndexEntity?,
         peopleNames: List<String>?,
-        token: String
+        term: SearchTerm
     ): Pair<Float, Boolean> {
-        val q = token.lowercase(Locale.US)
         var best = 0f
         var isStructural = false
-        if (peopleNames != null && peopleNames.any { it.lowercase(Locale.US).contains(q) }) {
+        if (peopleNames != null && peopleNames.any { term.matchesText(it) }) {
             best = maxOf(best, 3.0f); isStructural = true
         }
         if (loc != null && loc.hasLocation &&
-            (loc.city.lowercase(Locale.US).contains(q) || loc.country.lowercase(Locale.US).contains(q))
+            (term.matchesText(loc.city) || term.matchesText(loc.country))
         ) {
             best = maxOf(best, 2.8f); isStructural = true
         }
-        if (ann != null && (ann.tagsCsv.lowercase(Locale.US).contains(q) || ann.note.lowercase(Locale.US).contains(q))) {
+        if (ann != null && (term.matchesText(ann.tagsCsv) || term.matchesText(ann.note))) {
             best = maxOf(best, 2.6f); isStructural = true
         }
-        if (item.monthYearLabel.lowercase(Locale.US).contains(q)) {
+        if (term.matchesText(item.monthYearLabel)) {
             best = maxOf(best, 2.2f); isStructural = true
         }
-        if (ocr != null && ocr.hasText && ocr.extractedText.lowercase(Locale.US).contains(q)) {
+        if (ocr != null && ocr.hasText && term.matchesText(ocr.extractedText)) {
             best = maxOf(best, 2.0f)
         }
         if (smart != null &&
-            (smart.labelsCsv.lowercase(Locale.US).contains(q) || SmartObjectVocabulary.tokensMatch(smart.labelSearchTokens, q))
+            term.matchesLabels(smart.labelsCsv, smart.labelSearchTokens)
         ) {
             best = maxOf(best, 1.5f)
         }
-        if (item.name.lowercase(Locale.US).contains(q)) {
+        if (term.matchesText(item.name)) {
             best = maxOf(best, 1.0f)
         }
         return best to isStructural

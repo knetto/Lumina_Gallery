@@ -6125,6 +6125,7 @@ class SmartRecognitionManager(
         // Phase A: Gate 2 (AI Non-Human Verification) + Age Classification + Gate 3 (5-Point Embedding)
         val wholePhotoHasExtremeColorCast = hasExtremeColorCast(bitmap)
         val rawPrepared = ArrayList<PreparedPhotoFace>(gate1Passed.size)
+        var rejectedDepictions = 0
         val hasNamedHuman = clusters.values.any { !it.entity.isPet && !it.entity.isHidden && it.entity.name.isNotBlank() }
         for ((idx, cand, isSideProfileOnly) in gate1Passed) {
             // Keep verification crop tightly focused on the face oval (1.14×) so banners, cosplay
@@ -6730,6 +6731,7 @@ class SmartRecognitionManager(
                         if (rejected) {
                             emitTrace { "G2_DROP idx=$idx reason=faceJury:$rejectReason box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, verdict.realHumanProb)} top=${verdict.topNonHuman}:${"%.2f".format(Locale.US, verdict.topNonHumanProb)} flat=$isDepthFlatPlane yolo=${"%.2f".format(Locale.US, yoloPersonScore)} roll=${"%.0f".format(Locale.US, uprightJuryRollDeg)}" }
                             if (deferredDepictedVeto || hasPrintCue || isRecessedNoBodyPoster || posterFallbackVeto) {
+                                if (verdict.realHumanProb < 0.40f) rejectedDepictions++
                                 keepForDepictedIdentityMatch()
                             }
                             continue
@@ -6737,6 +6739,7 @@ class SmartRecognitionManager(
                         juryRealHumanProb = verdict.realHumanProb
                         faceIsOnFlatSurface = isDepthFlatPlane || depthFlatMetrics?.isFlushOrRecessedInWall == true
                         if (deferredDepictedVeto && (juryRealHumanProb < 0.82f || isDepthFlatPlane)) {
+                            if (juryRealHumanProb < 0.40f) rejectedDepictions++
                             emitTrace { "G2_DROP idx=$idx reason=depicted box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} flat=$isDepthFlatPlane" }
                             keepForDepictedIdentityMatch()
                             continue
@@ -6784,6 +6787,7 @@ class SmartRecognitionManager(
                             smallCrowdFaceConfirmed
                         if (deferredNonHumanVeto && (juryRealHumanProb < minDeferredRealProb || unresolvedPrimateConflict)) {
                             if (!smallFaceJuryCorroborated) {
+                                if (juryRealHumanProb < 0.40f) rejectedDepictions++
                                 emitTrace { "G2_DROP idx=$idx reason=deferredNonHuman box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} ml=${subjectCropLabels.take(3)}" }
                                 continue
                             }
@@ -6949,8 +6953,15 @@ class SmartRecognitionManager(
                     visualQuality.contrast >= 12f && visualQuality.edgeAcuity >= 18f &&
                     visualQuality.minAxisEdgeAcuity >= 10f &&
                     visualQuality.minAxisEdgeAcuity >= visualQuality.maxAxisEdgeAcuity * 0.60f
+                // In a two-person shot the smaller group gate cannot fire. Require both detectors,
+                // a substantial body and independent foreground evidence before checking the embedding.
+                val strongForegroundPair = humanFaceCount == 2 && !hasPrintCue && !hasToyCue &&
+                    mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
+                    cand.detectedByMlKit && (cand.scrfdConfidence ?: 0f) >= 0.85f &&
+                    minOf(cand.width, cand.height) >= 48f && yoloPersonScore >= 0.80f &&
+                    matchedPersonHeight >= 0.42f && (aiDepthScore >= 0.55f || aiSubjectSaliency >= 0.65f)
                 val canCheckBlurredGroupFace = canCheckShadowedDiningFace || canCheckVerifiedBackRowFace ||
-                    (blurry && hasGroupEvidence && confirmedFace &&
+                    (blurry && (hasGroupEvidence || strongForegroundPair) && confirmedFace &&
                         isConfirmedForegroundSubject && !faceIsOnFlatSurface &&
                         yoloPersonScore >= 0.65f && matchedPersonHeight >= 0.20f && juryRealHumanProb >= 0.65f &&
                         cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
@@ -7282,7 +7293,13 @@ class SmartRecognitionManager(
             }
         }
         val salienceByFaceIdx = FaceClusteringEngine.classifyFaceSalienceDetailed(salienceInputs)
-        val isPrintedPortraitLayout = FaceClusteringEngine.isPrintedPortraitLayout(wholePhotoMlLabels, salienceInputs)
+        // A full-frame movie poster can contain convincing bodies as well as printed faces.
+        // A single poster label must never suppress a well-supported person in front of it.
+        val weakPosterCast = rejectedDepictions >= 2 &&
+            wholePhotoMlLabels.any { (label, score) -> score >= 0.88f && label.equals("Poster", true) } &&
+            dedupedPrepared.all { it.juryRealHumanProb in 0f..0.60f && it.aiSubjectSaliency in 0f..0.50f }
+        val isPrintedPortraitLayout = weakPosterCast ||
+            FaceClusteringEngine.isPrintedPortraitLayout(wholePhotoMlLabels, salienceInputs)
         val isNonCameraClutterPhoto = isPrintedPortraitLayout ||
             mediaProvenance == FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER
         val seatedPeerIds = if (isDiningGroup && !isNonCameraClutterPhoto) {
@@ -7315,7 +7332,7 @@ class SmartRecognitionManager(
             if (pf.isDepictedIdentityOnly) return@map pf
             val userExplicit = pf.positiveAnchor?.isUserAssigned == true
             val decision = salienceByFaceIdx[pf.faceIndex]
-            val isVerifiedSeatedPeer = pf.faceIndex in seatedPeerIds && pf.confirmedFace &&
+            val isVerifiedSeatedPeer = decision?.isDistantBystander != true && pf.faceIndex in seatedPeerIds && pf.confirmedFace &&
                 pf.isFlagshipR50OrR100 && pf.scrfdConfidence >= 0.72f && pf.juryRealHumanProb >= 0.58f &&
                 pf.minSidePx >= 34f
             val recoverSeatedPeer = isVerifiedSeatedPeer &&
@@ -7355,17 +7372,39 @@ class SmartRecognitionManager(
             val clearCompactProfile = pf.minSidePx >= 30f && pf.yoloPersonScore >= 0.68f &&
                 pf.matchedPersonHeight >= 0.22f && pf.juryRealHumanProb >= 0.82f && pf.aiSubjectSaliency >= 0.70f &&
                 pf.rawFeatureNorm >= 21f && pf.sharpnessScore >= 10f && pf.edgeAcuityScore >= 24f
+            val clearSmallProfile = pf.absEulerY <= 48f && pf.minSidePx >= 28f &&
+                pf.aiDepthScore >= 0.50f && pf.aiSubjectSaliency >= 0.40f &&
+                pf.yoloPersonScore >= 0.78f && pf.matchedPersonHeight >= 0.40f &&
+                pf.scrfdConfidence >= 0.84f && pf.juryRealHumanProb >= 0.76f &&
+                pf.rawFeatureNorm >= 22f && pf.sharpnessScore >= 14f && pf.edgeAcuityScore >= 30f
             val recoverGroupProfile = pf.isSideProfileOnly && !promoteThreeQuarter && hasGroupEvidence &&
                 !isPasserby && !pf.isUnclearBlurryOnly && pf.confirmedFace && pf.isFlagshipR50OrR100 &&
                 pf.absEulerY <= 54f && pf.rawFeatureNorm >= 20f && pf.scrfdConfidence >= 0.80f &&
-                (strongFullBodyProfile || clearCompactProfile)
+                (strongFullBodyProfile || clearCompactProfile || clearSmallProfile)
             val recoverDiningProfile = recoverCroppedDiningProfile || (recoverSeatedPeer && pf.isSideProfileOnly &&
                 pf.sharpnessScore >= 9.5f && pf.edgeAcuityScore >= 14f)
             val recoverDiningShadow = isVerifiedSeatedPeer && pf.recoveredShadowDetail
             val recoverVerifiedPeer = isPasserby && pf.faceIndex in verifiedGroupPeerIds
+            // A steep profile beside a verified teammate can be shown without seeding an identity.
+            val showGroupProfile = pf.isSideProfileOnly && !promoteThreeQuarter && !recoverGroupProfile &&
+                !recoverDiningProfile && !isPasserby && hasGroupEvidence && !pf.isUnclearBlurryOnly &&
+                pf.confirmedFace && pf.isFlagshipR50OrR100 && pf.absEulerY <= 62f &&
+                pf.minSidePx >= 28f && pf.rawFeatureNorm >= 22f && pf.scrfdConfidence >= 0.80f &&
+                pf.juryRealHumanProb >= 0.68f && pf.yoloPersonScore >= 0.75f &&
+                pf.matchedPersonHeight >= 0.40f && pf.aiDepthScore >= 0.55f &&
+                pf.sharpnessScore >= 14f && pf.edgeAcuityScore >= 30f &&
+                dedupedPrepared.any { other ->
+                    other.faceIndex != pf.faceIndex && other.confirmedFace && !other.isUnclearBlurryOnly &&
+                        other.juryRealHumanProb >= 0.75f && other.aiSubjectSaliency >= 0.40f &&
+                        kotlin.math.abs(other.aiDepthScore - pf.aiDepthScore) <= 0.15f &&
+                        kotlin.math.abs(other.box.centerX - pf.box.centerX) <= 0.18f &&
+                        kotlin.math.abs(other.box.centerY - pf.box.centerY) <= 0.12f &&
+                        other.box.width in (pf.box.width * 0.72f)..(pf.box.width * 1.4f)
+                }
             val useStrictIdentityMatch = pf.requiresStrongIdentityMatch || recoverGroupProfile || recoverSeatedPeer ||
-                recoverDiningProfile || recoverVerifiedPeer
+                recoverDiningProfile || recoverVerifiedPeer || showGroupProfile
             pf.copy(
+                isViewerOnlyRecovery = pf.isViewerOnlyRecovery || showGroupProfile,
                 isBackgroundPasserby = isPasserby && !recoverVerifiedPeer,
                 isSideProfileOnly = pf.isSideProfileOnly && !promoteThreeQuarter && !recoverGroupProfile && !recoverDiningProfile,
                 isUnclearBlurryOnly = pf.isUnclearBlurryOnly && !recoverDiningShadow,
@@ -7870,6 +7909,7 @@ class SmartRecognitionManager(
             val pid = assignedPersonByFaceIdx[pf.faceIndex]
             // Verified bystanders can appear in the photo viewer without creating a People profile.
             val showUnlinkedBackground = pid == null && !item.isVideo &&
+                salienceByFaceIdx[pf.faceIndex]?.isDistantBystander != true &&
                 (pf.isViewerOnlyRecovery || (pf.isBackgroundPasserby && pf.confirmedFace &&
                     !pf.isSideProfileOnly && !pf.isUnclearBlurryOnly)) &&
                 !pf.isDepictedIdentityOnly && !isNonCameraClutterPhoto && !isPrintedPortraitLayout
@@ -18065,7 +18105,7 @@ class SmartRecognitionManager(
         // Advance by two when face detections need refreshing. The next value records SigLIP 2 availability.
         // v2.3.18 started recording the revision of the group-aware scan on each photo.
         private const val MIN_VERIFIED_CROWD_FACE_SCAN_REVISION = 2
-        private const val CURRENT_FACE_SCAN_REVISION = 6
+        private const val CURRENT_FACE_SCAN_REVISION = 8
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 3

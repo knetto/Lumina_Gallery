@@ -1,5 +1,7 @@
 # Lumina recognition benchmark
 
+See the [recognition and search audit](recognition-search-audit.md) for before-and-after group membership, identity tests at reduced resolution, pet detection and bear search.
+
 The host runs compare the neural detectors before the gallery's checks for face anatomy, pets, artwork, image quality and identity. The Android runs use the debug app's on-demand scan, read its saved Room rows and request the same outline vertices used by the viewer.
 
 ## Face candidates

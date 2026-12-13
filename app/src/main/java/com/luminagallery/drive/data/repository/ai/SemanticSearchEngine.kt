@@ -594,8 +594,13 @@ internal object SemanticEmbeddingCodec {
             java.util.Arrays.sort(absDevs)
             val madSigma = maxOf(1.4826f * absDevs[absDevs.size / 2], if (isSigLip2) 0.012f else 0.020f)
             val topZ = (topScore - median) / madSigma
-            // Null-query OOD gate: if even the best photo is not a clear statistical outlier, return empty!
-            if (topZ < 2.6f && topScore < floor + (if (isSigLip2) 0.035f else 0.060f)) {
+            // Null-query OOD gate: expected max noise Z grows as sqrt(2 * ln(N)), so scale with
+            // gallery size (~2.61 at N=30, ~4.13 at N=5000) to avoid noise tail leakage on large libraries.
+            val oodZThreshold = maxOf(
+                2.6f,
+                sqrt(2.0 * kotlin.math.ln(allScores.size.coerceAtLeast(30).toDouble())).toFloat()
+            )
+            if (topZ < oodZThreshold && topScore < floor + (if (isSigLip2) 0.035f else 0.060f)) {
                 return LinkedHashMap()
             }
             val zTailFloor = median + 2.0f * madSigma
@@ -632,6 +637,16 @@ internal object SemanticEmbeddingCodec {
             }
         }
 
+        // Keep the full score distribution for the elbow calculation. Truncating it earlier
+        // hides secondary relevant peaks (e.g. stuffed bears). Reject weak tails afterwards.
+        if (isSigLip2) {
+            if (allScores.size >= 30 && topScore < floor + 0.034f) {
+                adaptiveFloor = maxOf(adaptiveFloor, floor + 0.014f)
+            }
+            if (isBearQuery(rawQuery)) {
+                adaptiveFloor = maxOf(adaptiveFloor, 0.092f)
+            }
+        }
         val filtered = rawHits
             .filter { it.second >= adaptiveFloor }
             .sortedByDescending { it.second }
@@ -974,6 +989,22 @@ internal object SemanticEmbeddingCodec {
     private val CONJUNCTION_SPLIT_REGEX = Regex("""(?i)\s+(?:and|with|met|en|&)\s+""")
     private val ENGLISH_DUTCH_HOMOGRAPHS = setOf("bank", "auto", "park", "water", "winter", "sport", "hotel", "bar")
 
+    internal fun isBearQuery(query: String): Boolean =
+        query.trim().let {
+            it.equals("bear", true) || it.equals("bears", true) || it.equals("beren", true)
+        }
+
+    private val SINGLE_WORD_PLURAL_TO_SINGULAR = mapOf(
+        "bears" to "bear", "cats" to "cat", "dogs" to "dog", "birds" to "bird",
+        "horses" to "horse", "cows" to "cow", "elephants" to "elephant",
+        "giraffes" to "giraffe", "zebras" to "zebra", "lions" to "lion",
+        "tigers" to "tiger", "rabbits" to "rabbit", "parrots" to "parrot",
+        "ducks" to "duck", "foxes" to "fox", "pandas" to "panda", "wolves" to "wolf"
+    )
+
+    internal fun normalizeSingleWordPluralQuery(cleanLower: String): String =
+        SINGLE_WORD_PLURAL_TO_SINGULAR[cleanLower] ?: cleanLower
+
     /** Splits compositional queries like `"cat and dog"` or `"coffee with cake"` into atomic sub-queries. */
     fun splitConjunctionQuery(sceneQuery: String): List<String> {
         val trimmed = sceneQuery.trim()
@@ -1160,7 +1191,31 @@ internal object SemanticEmbeddingCodec {
         "vuurwerk" to "fireworks",
         "kunst" to "art",
         "tuin" to "garden",
-        "straat" to "street"
+        "straat" to "street",
+        "beren" to "bear",
+        "vogels" to "birds",
+        "paard" to "horse",
+        "paarden" to "horses",
+        "konijnen" to "rabbits",
+        "olifant" to "elephant",
+        "olifanten" to "elephants",
+        "leeuw" to "lion",
+        "leeuwen" to "lions",
+        "tijger" to "tiger",
+        "tijgers" to "tigers",
+        "schaap" to "sheep",
+        "schapen" to "sheep",
+        "eend" to "duck",
+        "eenden" to "ducks",
+        "vis" to "fish",
+        "vissen" to "fish",
+        "vos" to "fox",
+        "vossen" to "foxes",
+        "papegaai" to "parrot",
+        "papegaaien" to "parrots",
+        "giraf" to "giraffe",
+        "giraffen" to "giraffes",
+        "wolven" to "wolves"
     )
 }
 
@@ -1817,6 +1872,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             val clean = java.text.Normalizer.normalize(rawQuery, java.text.Normalizer.Form.NFC)
                 .trim()
                 .lowercase(Locale.US)
+                .let { SemanticEmbeddingCodec.normalizeSingleWordPluralQuery(it) }
             if (clean.length < 2) return null
             val cacheKey = "s2q|$clean"
             synchronized(textLock) { queryCache[cacheKey]?.let { return it } }
@@ -1825,7 +1881,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                     clean.startsWith("photo of ") || clean.startsWith("a picture of ") ->
                     listOf(formatSigLip2Sentence(clean))
                 SemanticEmbeddingCodec.hasDutchQueryTerms(clean) -> {
-                    val en = SemanticEmbeddingCodec.prepareSemanticQueryText(clean)
+                    val en = SemanticEmbeddingCodec.normalizeSingleWordPluralQuery(
+                        SemanticEmbeddingCodec.prepareSemanticQueryText(clean)
+                    )
                     listOf(
                         formatSigLip2Sentence(clean),
                         formatSigLip2Sentence("dit is een foto van $clean"),

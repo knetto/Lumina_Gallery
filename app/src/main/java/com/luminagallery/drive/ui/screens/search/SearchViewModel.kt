@@ -20,6 +20,7 @@ import com.luminagallery.drive.data.repository.GalleryExtrasRepository
 import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.OcrIndexProgress
 import com.luminagallery.drive.data.repository.OcrIndexerManager
+import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.SearchTerm
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
@@ -494,6 +495,7 @@ class SearchViewModel(
             } else {
                 emptyList()
             }
+            val excludedTerms = parsed.negatedSceneTerms.map { SearchTerm(it) }
             val negationFilteredCandidates = if (parsed.negatedSceneTerms.isNotEmpty()) {
                 scopedCandidates.filter { item ->
                     val loc = enrich.locationsByItem[item.id]
@@ -502,7 +504,7 @@ class SearchViewModel(
                     val smart = enrich.smartIndexByItem[item.id]
                     val peopleNames = personNamesByPhoto[item.id]
                     val localCameraSummary = localCameraMetaCache[item.id]
-                    for (negTerm in parsed.negatedSceneTerms) {
+                    for (negTerm in excludedTerms) {
                         if (scoreTokenLexical(
                                 item, loc, ann, ocr, smart, peopleNames, localCameraSummary, negTerm
                             ).first > 0f
@@ -538,6 +540,7 @@ class SearchViewModel(
                 // Pure "Alex", "Alex and Lisa", "Alex 2024", or "Alex without beach" -> exact scoped results!
                 negationFilteredCandidates
             } else {
+                val terms = effectiveTokens.map { SearchTerm(it) }
                 val lexicalScored = ArrayList<Pair<MediaItem, Float>>(64)
                 val exactStructuralIds = HashSet<String>(64)
                 val allTokenMatches = ArrayList<MediaItem>(64)
@@ -552,7 +555,7 @@ class SearchViewModel(
                     var matchedCount = 0
                     var structuralCount = 0
                     var scoreSum = 0f
-                    for (token in effectiveTokens) {
+                    for (token in terms) {
                         val (w, isStructural) = scoreTokenLexical(
                             item, loc, ann, ocr, smart, peopleNames, localCameraSummary, token
                         )
@@ -793,6 +796,7 @@ class SearchViewModel(
             }
             map
         } else emptyMap()
+        val terms = tokens.map { SearchTerm(it) }
         val initialResults = if (tokens.isEmpty()) {
             allVisible
         } else {
@@ -803,7 +807,7 @@ class SearchViewModel(
                 val smart = smartMap[item.id]
                 val pNames = personNamesByPhoto[item.id]
                 val cam = localCameraMetaCache[item.id]
-                tokens.all { token -> matchesToken(item, loc, ann, ocr, smart, pNames, cam, token) }
+                terms.all { scoreTokenLexical(item, loc, ann, ocr, smart, pNames, cam, it).first > 0f }
             }
         }
         return SearchUiState(
@@ -833,32 +837,32 @@ class SearchViewModel(
         smart: PhotoSmartIndexEntity?,
         personNames: List<String>?,
         localCameraSummary: String?,
-        token: String
+        term: SearchTerm
     ): Pair<Float, Boolean> {
+        val token = term.token
         var best = 0f
         var structural = false
-        if (personNames != null && personNames.any { it.contains(token, ignoreCase = true) }) {
+        if (personNames != null && personNames.any { term.matchesText(it) }) {
             best = maxOf(best, 4.0f); structural = true
         }
-        if (annotation != null && annotation.tagsCsv.contains(token, ignoreCase = true)) {
+        if (annotation != null && term.matchesText(annotation.tagsCsv)) {
             best = maxOf(best, 4.0f); structural = true
         }
-        if (location != null && (location.city.contains(token, ignoreCase = true) || location.country.contains(token, ignoreCase = true))) {
+        if (location != null && (term.matchesText(location.city) || term.matchesText(location.country))) {
             best = maxOf(best, 3.5f); structural = true
         }
-        if (item.exif.cameraMake?.contains(token, ignoreCase = true) == true ||
-            item.exif.cameraModel?.contains(token, ignoreCase = true) == true ||
-            item.exif.lens?.contains(token, ignoreCase = true) == true ||
-            (!localCameraSummary.isNullOrBlank() && localCameraSummary.contains(token, ignoreCase = true))
+        if (term.matchesText(item.exif.cameraMake) ||
+            term.matchesText(item.exif.cameraModel) ||
+            term.matchesText(item.exif.lens) ||
+            (!localCameraSummary.isNullOrBlank() && term.matchesText(localCameraSummary))
         ) {
             best = maxOf(best, 3.0f); structural = true
         }
-        if (item.monthYearLabel.contains(token, ignoreCase = true) || item.fullDateLabel.contains(token, ignoreCase = true)) {
+        if (term.matchesText(item.monthYearLabel) || term.matchesText(item.fullDateLabel)) {
             best = maxOf(best, 2.8f); structural = true
         }
         if (smart != null) {
-            if (com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.tokensMatch(smart.labelsCsv, token) ||
-                com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.tokensMatch(smart.labelSearchTokens, token) ||
+            if (term.matchesLabels(smart.labelsCsv, smart.labelSearchTokens) ||
                 (smart.faceCount > 0 && (
                     token.equals("people", ignoreCase = true) ||
                         token.equals("person", ignoreCase = true) ||
@@ -871,16 +875,16 @@ class SearchViewModel(
                 best = maxOf(best, 2.5f)
             }
         }
-        if (item.name.contains(token, ignoreCase = true)) {
+        if (term.matchesText(item.name)) {
             best = maxOf(best, 2.2f); structural = true
         }
-        if (item.relativePath?.contains(token, ignoreCase = true) == true || item.storagePath?.contains(token, ignoreCase = true) == true) {
+        if (term.matchesText(item.relativePath) || term.matchesText(item.storagePath)) {
             best = maxOf(best, 1.8f); structural = true
         }
-        if (annotation != null && annotation.note.contains(token, ignoreCase = true)) {
+        if (annotation != null && term.matchesText(annotation.note)) {
             best = maxOf(best, 2.4f)
         }
-        if (ocr != null && ocr.hasText && ocr.extractedText.contains(token, ignoreCase = true)) {
+        if (ocr != null && ocr.hasText && term.matchesText(ocr.extractedText)) {
             best = maxOf(best, 1.6f)
         }
         if ((token.equals("video", ignoreCase = true) && item.isVideo) ||
@@ -890,57 +894,6 @@ class SearchViewModel(
             best = maxOf(best, 3.0f); structural = true
         }
         return best to structural
-    }
-
-    private fun matchesToken(
-        item: MediaItem,
-        location: PhotoLocationEntity?,
-        annotation: MediaAnnotationEntity?,
-        ocr: PhotoOcrEntity?,
-        smart: PhotoSmartIndexEntity?,
-        personNames: List<String>?,
-        localCameraSummary: String?,
-        token: String
-    ): Boolean {
-        if (personNames != null && personNames.any { it.contains(token, ignoreCase = true) }) return true
-        if (smart != null) {
-            // Word-aware: "dog" no longer matches "hotdog", "cat" no longer matches "catamaran".
-            if (com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.tokensMatch(smart.labelsCsv, token)) return true
-            if (com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.tokensMatch(smart.labelSearchTokens, token)) return true
-            if (smart.faceCount > 0 && (
-                    token.equals("people", ignoreCase = true) ||
-                        token.equals("person", ignoreCase = true) ||
-                        token.equals("personen", ignoreCase = true) ||
-                        token.equals("mensen", ignoreCase = true) ||
-                        token.equals("face", ignoreCase = true) ||
-                        token.equals("gezicht", ignoreCase = true)
-                    )
-            ) return true
-        }
-        if (item.name.contains(token, ignoreCase = true)) return true
-        if (item.relativePath?.contains(token, ignoreCase = true) == true) return true
-        if (item.storagePath?.contains(token, ignoreCase = true) == true) return true
-        if (item.monthYearLabel.contains(token, ignoreCase = true)) return true
-        if (item.fullDateLabel.contains(token, ignoreCase = true)) return true
-        if (item.exif.cameraMake?.contains(token, ignoreCase = true) == true) return true
-        if (item.exif.cameraModel?.contains(token, ignoreCase = true) == true) return true
-        if (item.exif.lens?.contains(token, ignoreCase = true) == true) return true
-        if (!localCameraSummary.isNullOrBlank() && localCameraSummary.contains(token, ignoreCase = true)) return true
-        if (location != null && (
-                location.city.contains(token, ignoreCase = true) ||
-                    location.country.contains(token, ignoreCase = true)
-                )
-        ) return true
-        if (annotation != null && (
-                annotation.tagsCsv.contains(token, ignoreCase = true) ||
-                    annotation.note.contains(token, ignoreCase = true)
-                )
-        ) return true
-        if (ocr != null && ocr.hasText && ocr.extractedText.contains(token, ignoreCase = true)) return true
-        if (token.equals("video", ignoreCase = true) && item.isVideo) return true
-        if (token.equals("raw", ignoreCase = true) && item.isRaw) return true
-        if (token.equals("drive", ignoreCase = true) && !item.isLocal) return true
-        return false
     }
 
     fun togglePersonFilter(personId: String) {

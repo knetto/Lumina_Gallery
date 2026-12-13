@@ -114,6 +114,7 @@ def main():
     parser.add_argument('--population', choices=['fixtures', 'wider', 'drivers', 'groups', 'background'], default='fixtures')
     parser.add_argument('--start', type=int, default=0)
     parser.add_argument('--limit', type=int, default=32)
+    parser.add_argument('--indices', type=int, nargs='+', help='Only run these absolute population indices within the slice')
     parser.add_argument('--bundled-only', action='store_true', help='Run using the models shipped in the APK')
     parser.add_argument('--skip-outlines', action='store_true', help='Score the saved boxes without extracting contours')
     parser.add_argument('--trace', action='store_true', help='Save the app detector and rejection trace')
@@ -135,6 +136,11 @@ def main():
     fixture_hashes = {}
     images = (fixtures(args.data, args.seed, args.per_category) if args.population == 'fixtures' else
               population(args.data, args.population, args.seed, args.start, args.limit))
+    if args.indices:
+        selected = set(args.indices)
+        if args.population == 'fixtures' or not selected.issubset(range(args.start, args.start + args.limit)):
+            parser.error('--indices requires a population and indices inside the requested slice')
+        images = (row for i, row in enumerate(images, args.start) if i in selected)
     for stem,image,kind,expected in images:
         name = stem+'.jpg'
         buf = io.BytesIO()
@@ -155,6 +161,11 @@ def main():
            f'{args.population}-{args.seed}-{args.start}-{args.limit}')
     if args.bundled_only:
         run += '-bundled'
+    if args.indices:
+        if len(references) != len(selected):
+            parser.error('Some indices exceed the available population')
+        ids = ','.join(map(str, sorted(selected)))
+        run += '-subset-' + hashlib.sha256(ids.encode('ascii')).hexdigest()[:8]
     if args.run_label:
         run += '-' + args.run_label
     remote_result = f'results-{run}.jsonl'

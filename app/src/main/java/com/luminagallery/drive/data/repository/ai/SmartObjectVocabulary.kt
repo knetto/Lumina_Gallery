@@ -1096,6 +1096,65 @@ object SmartObjectVocabulary {
         return true
     }
 
+    // Completed animal names shouldn't autocomplete into unrelated words (bear/beard,
+    // horse/horsepower, cat/catering), while legitimate compound animal filenames still match.
+    // Keep partial queries like "parr" working.
+    private val animalWords = buildMap {
+        val groups = listOf(
+            listOf("bear", "bears") to listOf("teddybear", "teddybears", "polarbear", "polarbears", "brownbear", "blackbear", "grizzlybear", "pandabear"),
+            listOf("dog", "dogs") to listOf("sheepdog", "sheepdogs", "bulldog", "bulldogs", "watchdog", "watchdogs", "lapdog", "lapdogs"),
+            listOf("cat", "cats") to listOf("housecat", "housecats", "tomcat", "tomcats"),
+            listOf("bird", "birds") to listOf("blackbird", "blackbirds", "bluebird", "bluebirds", "songbird", "songbirds", "seabird", "seabirds", "hummingbird", "hummingbirds", "lovebird", "lovebirds", "waterbird", "waterbirds", "sunbird", "sunbirds"),
+            listOf("horse", "horses") to listOf("racehorse", "racehorses", "workhorse", "workhorses", "seahorse", "seahorses"),
+            listOf("fish", "fishes") to listOf("goldfish", "starfish", "jellyfish", "clownfish", "catfish", "sunfish", "blowfish", "swordfish", "angelfish"),
+            listOf("duck", "ducks") to listOf("duckling", "ducklings"),
+            listOf("zebra", "zebras") to emptyList(),
+            listOf("lion", "lions") to emptyList(),
+            listOf("tiger", "tigers") to emptyList(),
+            listOf("elephant", "elephants") to emptyList(),
+            listOf("giraffe", "giraffes") to emptyList(),
+            listOf("cow", "cows") to emptyList(),
+            listOf("sheep") to emptyList(),
+            listOf("rabbit", "rabbits") to emptyList(),
+            listOf("parrot", "parrots") to emptyList(),
+            listOf("fox", "foxes") to emptyList(),
+            listOf("panda", "pandas") to emptyList(),
+            listOf("wolf", "wolves") to emptyList(),
+            listOf("hond", "honden") to emptyList(),
+            listOf("kat", "katten") to emptyList(),
+            listOf("vogel", "vogels") to emptyList(),
+            listOf("beren") to emptyList(),
+            listOf("paard", "paarden") to emptyList(),
+            listOf("olifant", "olifanten") to emptyList(),
+            listOf("leeuw", "leeuwen") to emptyList(),
+            listOf("tijger", "tijgers") to emptyList(),
+            listOf("schaap", "schapen") to emptyList(),
+            listOf("eend", "eenden") to emptyList(),
+            listOf("vis", "vissen") to emptyList(),
+            listOf("vos", "vossen") to emptyList(),
+            listOf("papegaai", "papegaaien") to emptyList(),
+            listOf("giraf", "giraffen") to emptyList(),
+            listOf("konijn", "konijnen") to emptyList(),
+            listOf("koe", "koeien") to emptyList(),
+            listOf("wolven") to emptyList()
+        )
+        for ((keys, compounds) in groups) {
+            val allForms = keys + compounds
+            val regex = Regex("""(?<![\p{L}\p{N}])(?:${allForms.joinToString("|")})(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+            for (word in keys) put(word, regex)
+        }
+    }
+
+    internal class SearchTerm(val token: String) {
+        private val animal = animalWords[token.lowercase(Locale.US)]
+
+        fun matchesText(text: String?): Boolean = !text.isNullOrEmpty() &&
+            (animal?.containsMatchIn(text) ?: text.contains(token, ignoreCase = true))
+
+        fun matchesLabels(labels: String?, expanded: String?): Boolean =
+            tokensMatch(labels, token) || tokensMatch(expanded, token)
+    }
+
     /**
      * Word-aware search matching for label tokens: exact word, or word prefix for queries of 4+
      * characters ("hond" -> "honden"). Prevents "dog" matching "hotdog" or "cat" matching "catamaran".
@@ -1104,6 +1163,7 @@ object SmartObjectVocabulary {
         if (haystack.isNullOrBlank()) return false
         val q = query.trim().lowercase(Locale.US)
         if (q.isEmpty()) return false
+        animalWords[q]?.let { return it.containsMatchIn(haystack) }
         val lower = haystack.lowercase(Locale.US)
         if (q.contains(' ')) {
             return (" " + lower.replace(',', ' ') + " ").contains(" $q")

@@ -12,6 +12,7 @@ import com.luminagallery.drive.data.local.PreferencesManager
 import com.luminagallery.drive.data.remote.NetworkMonitor
 import com.luminagallery.drive.data.repository.GalleryExtrasRepository
 import com.luminagallery.drive.data.repository.GalleryRepository
+import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.SearchTerm
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.domain.model.AlbumMediaFilter
 import com.luminagallery.drive.domain.model.AlbumMediaSort
@@ -190,6 +191,7 @@ class ViewerViewModel(
             ) { localItems, driveItems, enrich ->
                 val tokens = launchContext.searchQuery.trim().lowercase()
                     .split(Regex("\\s+")).map { it.removePrefix("#").trim() }.filter { it.isNotBlank() }
+                val terms = tokens.map { SearchTerm(it) }
                 val personById = enrich.persons.associateBy { it.personId }
                 val personNamesByPhoto = HashMap<String, MutableList<String>>()
                 val targetPersonSet = launchContext.personIds.toSet()
@@ -243,24 +245,24 @@ class ViewerViewModel(
                     val ann = enrich.annotationsById[item.id]
                     val smart = enrich.smartById[item.id]
                     val pNames = personNamesByPhoto[item.id]
-                    tokens.all { token ->
-                        (pNames != null && pNames.any { it.contains(token, ignoreCase = true) }) ||
-                            com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.tokensMatch(smart?.labelsCsv, token) ||
-                            com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.tokensMatch(smart?.labelSearchTokens, token) ||
+                    terms.all { term ->
+                        val token = term.token
+                        (pNames != null && pNames.any { term.matchesText(it) }) ||
+                            term.matchesLabels(smart?.labelsCsv, smart?.labelSearchTokens) ||
                             ((smart?.faceCount ?: 0) > 0 && (token == "people" || token == "person" || token == "personen" || token == "mensen" || token == "face")) ||
-                            item.name.contains(token, ignoreCase = true) ||
-                            item.relativePath?.contains(token, ignoreCase = true) == true ||
-                            item.storagePath?.contains(token, ignoreCase = true) == true ||
-                            item.monthYearLabel.contains(token, ignoreCase = true) ||
-                            item.daySectionLabel.contains(token, ignoreCase = true) ||
-                            item.exif.cameraMake?.contains(token, ignoreCase = true) == true ||
-                            item.exif.cameraModel?.contains(token, ignoreCase = true) == true ||
-                            item.exif.lens?.contains(token, ignoreCase = true) == true ||
-                            loc?.city?.contains(token, ignoreCase = true) == true ||
-                            loc?.country?.contains(token, ignoreCase = true) == true ||
-                            ann?.tagsCsv?.contains(token, ignoreCase = true) == true ||
-                            ann?.note?.contains(token, ignoreCase = true) == true ||
-                            ocr?.extractedText?.contains(token, ignoreCase = true) == true ||
+                            term.matchesText(item.name) ||
+                            term.matchesText(item.relativePath) ||
+                            term.matchesText(item.storagePath) ||
+                            term.matchesText(item.monthYearLabel) ||
+                            term.matchesText(item.daySectionLabel) ||
+                            term.matchesText(item.exif.cameraMake) ||
+                            term.matchesText(item.exif.cameraModel) ||
+                            term.matchesText(item.exif.lens) ||
+                            term.matchesText(loc?.city) ||
+                            term.matchesText(loc?.country) ||
+                            term.matchesText(ann?.tagsCsv) ||
+                            term.matchesText(ann?.note) ||
+                            term.matchesText(ocr?.extractedText) ||
                             (token == "video" && item.isVideo) ||
                             (token == "raw" && item.isRaw) ||
                             (token == "drive" && !item.isLocal)

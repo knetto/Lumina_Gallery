@@ -1959,8 +1959,67 @@ object FaceClusteringEngine {
 
     data class FaceSalienceDecision(
         val tier: FaceSalienceTier,
-        val isPosedGroupMember: Boolean = false
+        val isPosedGroupMember: Boolean = false,
+        val isDistantBystander: Boolean = false
     )
+
+    // A group of spectators can form a convincing row of its own. Require two independently
+    // prominent subjects in front, plus agreement from depth, scale and vertical/body separation.
+    // A nearby peer at the same depth with high saliency supports a real back row.
+    private fun isDistantBystander(face: FaceSalienceInput, faces: List<FaceSalienceInput>): Boolean {
+        if (face.ageBand.isYouth || face.aiSubjectSaliency !in 0f..0.12f ||
+            face.aiDepthScore !in 0f..0.38f || face.box.width >= 0.065f
+        ) return false
+        // Backlighting can depress saliency for an entire row. Protect any member of a
+        // contiguous 3+ person camera-facing row at the same depth behind the front row,
+        // including edge members and rows with partially detected torsos (>= 0.22f).
+        if ((face.matchedPersonHeight <= 0f || face.matchedPersonHeight >= 0.22f) && face.absEulerY <= 24f) {
+            val sameRow = faces.filter { peer ->
+                peer.absEulerY <= 24f && peer.aiDepthScore >= 0f &&
+                    abs(peer.aiDepthScore - face.aiDepthScore) <= 0.10f &&
+                    abs(peer.box.centerY - face.box.centerY) <= face.box.height &&
+                    peer.box.width in (face.box.width * 0.75f)..(face.box.width * 1.33f) &&
+                    (peer.matchedPersonHeight <= 0f || peer.matchedPersonHeight >= 0.22f)
+            }.sortedBy { it.box.centerX }
+            val selfIdx = sameRow.indexOfFirst { it.index == face.index }
+            if (selfIdx >= 0 && sameRow.size >= 3) {
+                var left = selfIdx
+                while (left > 0 &&
+                    sameRow[left].box.centerX - sameRow[left - 1].box.centerX <=
+                    max(sameRow[left].box.width, sameRow[left - 1].box.width) * 4f
+                ) {
+                    left--
+                }
+                var right = selfIdx
+                while (right < sameRow.lastIndex &&
+                    sameRow[right + 1].box.centerX - sameRow[right].box.centerX <=
+                    max(sameRow[right].box.width, sameRow[right + 1].box.width) * 4f
+                ) {
+                    right++
+                }
+                if (right - left + 1 >= 3) return false
+            }
+        }
+        var foregroundCount = 0
+        for (peer in faces) {
+            if (peer.index == face.index || peer.aiSubjectSaliency < 0.58f || peer.aiDepthScore < 0f) continue
+            val depthGap = peer.aiDepthScore - face.aiDepthScore
+            val rowGap = peer.box.centerY - face.box.centerY
+            if (abs(depthGap) <= 0.15f && abs(rowGap) <= 0.12f &&
+                abs(peer.box.centerX - face.box.centerX) <= 0.24f &&
+                peer.box.width in (face.box.width * 0.7f)..(face.box.width * 1.4f)
+            ) return false
+            // Depth is normalized per image. A very close subject can compress the rest of
+            // the group below an absolute foreground cutoff. Compare directly to each peer.
+            val smaller = face.box.width < peer.box.width * 0.80f ||
+                (face.box.width < peer.box.width && face.box.height < peer.box.height * 0.80f)
+            if (depthGap >= 0.28f && smaller &&
+                (rowGap > max(0.14f, peer.box.height) ||
+                    (peer.matchedPersonHeight >= 0.35f && face.matchedPersonHeight < peer.matchedPersonHeight * 0.55f))
+            ) foregroundCount++
+        }
+        return foregroundCount >= 2
+    }
 
     /**
      * Classifies detected faces in a photo into [FaceSalienceTier.PRIMARY_SUBJECT] vs
@@ -2435,12 +2494,13 @@ object FaceClusteringEngine {
                 relW >= 0.032f && relH >= 0.032f &&
                     (medianGroupGeomScale <= 0f || geomScale >= medianGroupGeomScale * 0.44f)
             }
-            val isPosedGroupMember = (isPosedMultiRowGroupPhoto &&
+            val distantBystander = isDistantBystander(f, faces)
+            val isPosedGroupMember = !distantBystander && ((isPosedMultiRowGroupPhoto &&
                 isSpatiallyClusteredInGroup &&
                 posedGroupYawOk &&
                 posedGroupSizeOk &&
                 (f.sharpnessScore <= 0f || f.sharpnessScore >= 7.5f || f.rawFeatureNorm >= 21.0f)) ||
-                (f.index in selfieCompanionIds)
+                (f.index in selfieCompanionIds))
 
             // 0A. AI Foreground Subject Saliency (U2-Net-P) + 3D Depth Separation (Depth Anything V2):
             //     cleanly separates distant background crowd/bar/restaurant bystanders from the photo's
@@ -2602,7 +2662,7 @@ object FaceClusteringEngine {
                 pureCrowdZeroSubject ||
                 edgeTurnedSilhouette ||
                 dwarfedByForeground
-            val tier = if ((!smallChildInGroup && !isPosedGroupMember && aiOrCrowdPasserby) ||
+            val tier = if (distantBystander || (!smallChildInGroup && !isPosedGroupMember && aiOrCrowdPasserby) ||
                 bokehBlurredBackground ||
                 largeMotionBlurredPasserby ||
                 tinyStrayInNonGroup
@@ -2613,7 +2673,8 @@ object FaceClusteringEngine {
             }
             result[f.index] = FaceSalienceDecision(
                 tier = tier,
-                isPosedGroupMember = isPosedGroupMember
+                isPosedGroupMember = isPosedGroupMember,
+                isDistantBystander = distantBystander
             )
         }
         return result

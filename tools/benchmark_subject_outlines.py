@@ -71,8 +71,9 @@ def face(data):
             print('Different source/mask dimensions (excluded)', unregistered)
 
 
-def pet(data):
-    model = interpreter('yolo11s-seg-int8.tflite')
+def pet(data, flagship=False):
+    model = interpreter(ASSETS.resolve().parent / 'flagship_assets/yolo11m-seg-int8.tflite'
+                        if flagship else 'yolo11s-seg-int8.tflite')
     with zipfile.ZipFile(data/'coco-instances.zip') as z:
         coco = json.loads(z.read('annotations/instances_val2017.json'))
     by_image = defaultdict(list)
@@ -81,6 +82,7 @@ def pet(data):
         if ann['category_id'] in categories and not ann['iscrowd']:
             by_image[ann['image_id']].append(ann)
     scores = defaultdict(list)
+    unmatched = defaultdict(int)
     with zipfile.ZipFile(data/'coco-val.zip') as z:
         for info in coco['images']:
             annotations = by_image.get(info['id'])
@@ -118,6 +120,7 @@ def pet(data):
                         ious[j] = -1
                     j = int(np.argmax(ious))
                     if ious[j] < .5:
+                        unmatched[cat] += 1
                         continue
                     matched.add(j)
                     proto = tensors[(160,160,32)] @ tensors[(32,8400)][:,best]
@@ -133,6 +136,7 @@ def pet(data):
                 scores[cat].extend([0.] * (len(group)-len(matched)))
     for cat, values in sorted(scores.items()):
         report(categories[cat], values)
+        print('Unmatched boxes on photos labeled with this species', unmatched[cat])
     print('Distinct COCO images',len(by_image))
 
 
@@ -208,10 +212,15 @@ if __name__ == '__main__':
     parser.add_argument('subject', choices=['face','pet'])
     parser.add_argument('--data', type=Path, default=Path('build'))
     parser.add_argument('--android-results', help='Glob of COCO background JSONL batches for scoring saved pet outlines')
+    parser.add_argument('--flagship', action='store_true', help='Use YOLO11m for the host pet benchmark')
     args = parser.parse_args()
+    if args.flagship and (args.subject != 'pet' or args.android_results):
+        parser.error('--flagship requires the host pet benchmark')
     if args.android_results:
         if args.subject != 'pet':
             parser.error('--android-results requires pet')
         saved_pet_outlines(args.data, args.android_results)
+    elif args.subject == 'pet':
+        pet(args.data, args.flagship)
     else:
-        (face if args.subject == 'face' else pet)(args.data)
+        face(args.data)
