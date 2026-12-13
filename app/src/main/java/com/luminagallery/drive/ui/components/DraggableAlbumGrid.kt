@@ -11,7 +11,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,7 +59,9 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChangedIgnoreConsumed
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
@@ -69,6 +73,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.luminagallery.drive.domain.model.AlbumGridItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -101,6 +106,15 @@ data class AlbumParentDropZone(
  *  5. **Drag into the outer edge / gap strip (with a gentle 130ms dwell)** -> smoothly swaps and
  *     reorders albums with spring `animateItem()` placement and persists order to Room!
  */
+internal fun shouldStartAlbumDragAfterLongPress(
+    wasAlreadySelectionMode: Boolean,
+    dragReorderEnabled: Boolean,
+    totalTravelPx: Float,
+    dragStartSlopPx: Float
+): Boolean = !wasAlreadySelectionMode &&
+    dragReorderEnabled &&
+    totalTravelPx >= dragStartSlopPx
+
 @Composable
 fun DraggableAlbumGrid(
     items: List<AlbumGridItem>,
@@ -197,7 +211,165 @@ fun DraggableAlbumGrid(
     val latestOnDropOnTopZone by rememberUpdatedState(onDropOnTopZone)
 
     val topZoneBandHeightPx = with(density) { 86.dp.toPx() }
-    val selectTravelSlopPx = with(density) { 14.dp.toPx() }
+    val dragStartSlopPx = with(density) { 16.dp.toPx() }
+
+    fun findGridHit(pointer: Offset): Pair<androidx.compose.foundation.lazy.grid.LazyGridItemInfo, AlbumGridItem>? {
+        val topPadPx = gridState.layoutInfo.beforeContentPadding
+        val adjustedY = pointer.y - topPadPx
+        val hitInfo = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+            info.index >= latestHeaderOffset &&
+                pointer.x >= info.offset.x &&
+                pointer.x <= info.offset.x + info.size.width &&
+                adjustedY >= info.offset.y &&
+                adjustedY <= info.offset.y + info.size.height
+        } ?: return null
+        val listIdx = hitInfo.index - latestHeaderOffset
+        val item = workingItems.getOrNull(listIdx) ?: return null
+        return hitInfo to item
+    }
+
+    fun handleAlbumDragMove(
+        pointer: Offset,
+        grabOffsetInCover: Offset,
+        totalTravelPx: Float,
+        viewportHeightPx: Float
+    ) {
+        val active = draggingItem ?: return
+        floatingTopLeft = pointer - grabOffsetInCover
+
+        val topPadPx = gridState.layoutInfo.beforeContentPadding
+        val currentIdx = workingItems.indexOfFirst { it.itemId == active.itemId }
+
+        // Use the floating cover's visual center for natural Samsung hit detection
+        val coverCenterX = floatingTopLeft.x + floatingCoverWidthPx / 2f
+        val coverCenterYInViewport = floatingTopLeft.y + floatingCoverWidthPx / 2f
+        val coverCenterY = coverCenterYInViewport - topPadPx
+
+        // 1. Check top parent-folder drop zones FIRST (when inside a Collection)
+        if (latestTopDropZones.isNotEmpty() && latestOnDropOnTopZone != null) {
+            val probeY = minOf(pointer.y, coverCenterYInViewport)
+            val matchedZoneKey = if (probeY <= topZoneBandHeightPx) {
+                val byRect = latestTopDropZones.firstOrNull { zone ->
+                    val r = topDropZoneRects[zone.key]
+                    r != null && pointer.x in r.left..r.right
+                }?.key
+                byRect ?: latestTopDropZones.firstOrNull()?.key
+            } else {
+                null
+            }
+            if (matchedZoneKey != null) {
+                if (hoveredTopZoneKey != matchedZoneKey) {
+                    hoveredTopZoneKey = matchedZoneKey
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                mergeTargetId = null
+                pendingReorderTargetIdx = null
+                autoScrollDelta = 0f
+                return
+            } else {
+                hoveredTopZoneKey = null
+            }
+        }
+
+        val hitTarget = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+            val itemIdx = info.index - latestHeaderOffset
+            itemIdx >= 0 &&
+                itemIdx != currentIdx &&
+                coverCenterX >= info.offset.x &&
+                coverCenterX <= info.offset.x + info.size.width &&
+                coverCenterY >= info.offset.y &&
+                coverCenterY <= info.offset.y + info.size.height
+        }
+
+        if (hitTarget != null) {
+            val targetIdx = hitTarget.index - latestHeaderOffset
+            val targetItem = workingItems.getOrNull(targetIdx)
+            if (targetItem != null) {
+                val coverHeight = hitTarget.size.width.toFloat().coerceAtLeast(1f)
+                val targetCenterX = hitTarget.offset.x + hitTarget.size.width / 2f
+                val targetCenterY = hitTarget.offset.y + coverHeight / 2f
+                val dxNorm = abs(coverCenterX - targetCenterX) / (hitTarget.size.width / 2f)
+                val dyNorm = abs(coverCenterY - targetCenterY) / (coverHeight / 2f)
+
+                if (dxNorm < 0.66f && dyNorm < 0.68f) {
+                    pendingReorderTargetIdx = null
+                    if (mergeTargetId != targetItem.itemId) {
+                        mergeTargetId = targetItem.itemId
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                } else {
+                    mergeTargetId = null
+                    if (pendingReorderTargetIdx != targetIdx) {
+                        pendingReorderTargetIdx = targetIdx
+                    }
+                }
+            }
+        } else {
+            mergeTargetId = null
+            val nearest = gridState.layoutInfo.visibleItemsInfo
+                .filter { it.index >= latestHeaderOffset }
+                .minByOrNull { info ->
+                    val cx = info.offset.x + info.size.width / 2f
+                    val cy = info.offset.y + info.size.width / 2f
+                    hypot(coverCenterX - cx, coverCenterY - cy)
+                }
+            val nearestIdx = nearest?.index?.minus(latestHeaderOffset)
+            if (nearestIdx != null && nearestIdx != currentIdx && totalTravelPx > 32f) {
+                if (pendingReorderTargetIdx != nearestIdx) {
+                    pendingReorderTargetIdx = nearestIdx
+                }
+            } else {
+                pendingReorderTargetIdx = null
+            }
+        }
+
+        // Smooth edge auto-scroll (skip top auto-scroll when top drop zones exist)
+        val hotZone = viewportHeightPx * 0.14f
+        autoScrollDelta = when {
+            pointer.y > viewportHeightPx - hotZone -> 24f
+            pointer.y < hotZone && latestTopDropZones.isEmpty() -> -24f
+            else -> 0f
+        }
+    }
+
+    fun finishAlbumDrag(cancelled: Boolean) {
+        val active = draggingItem
+        val mergeId = mergeTargetId
+        val topZoneKey = hoveredTopZoneKey
+        val snapshot = workingItems
+        val reordered = didReorderDuringDrag
+
+        autoScrollDelta = 0f
+        pendingReorderTargetIdx = null
+        draggingItem = null
+        mergeTargetId = null
+        hoveredTopZoneKey = null
+        didReorderDuringDrag = false
+
+        if (cancelled) {
+            workingItems = latestItems
+            return
+        }
+
+        val hitTopZone = topZoneKey?.let { key ->
+            latestTopDropZones.firstOrNull { it.key == key }
+        }
+        val mergeTarget = snapshot.firstOrNull { it.itemId == mergeId }
+
+        when {
+            active != null && hitTopZone != null && latestOnDropOnTopZone != null -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                latestOnDropOnTopZone?.invoke(active, hitTopZone)
+            }
+            active != null && mergeTarget != null && active.itemId != mergeTarget.itemId -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                latestOnGroup(active, mergeTarget)
+            }
+            reordered -> {
+                latestOnReorder(snapshot)
+            }
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyVerticalGrid(
@@ -208,207 +380,92 @@ fun DraggableAlbumGrid(
             verticalArrangement = Arrangement.spacedBy(vSpacing),
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
-                    var grabOffsetInCover = Offset.Zero
-                    var totalTravelPx = 0f
-                    var startedItem: AlbumGridItem? = null
+                .pointerInput(gridState) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                        val (hitInfo, item) = findGridHit(longPress.position) ?: return@awaitEachGesture
 
-                    detectDragGesturesAfterLongPress(
-                        onDragStart = { startPointer ->
-                            val topPadPx = gridState.layoutInfo.beforeContentPadding
-                            val adjustedY = startPointer.y - topPadPx
-                            val hitInfo = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
-                                info.index >= latestHeaderOffset &&
-                                    startPointer.x >= info.offset.x &&
-                                    startPointer.x <= info.offset.x + info.size.width &&
-                                    adjustedY >= info.offset.y &&
-                                    adjustedY <= info.offset.y + info.size.height
-                            }
-                            val listIdx = hitInfo?.index?.minus(latestHeaderOffset)
-                            val item = listIdx?.let { workingItems.getOrNull(it) }
-                            if (hitInfo != null && item != null) {
-                                // Never drag-reorder while in selection mode or viewing a filtered subset
-                                if (latestIsSelectionMode || !latestDragReorderEnabled) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    latestOnToggleSelect(item)
-                                    startedItem = null
-                                    draggingItem = null
-                                    return@detectDragGesturesAfterLongPress
+                        val wasAlreadySelectionMode = latestIsSelectionMode
+                        val reorderAllowed = latestDragReorderEnabled
+                        val topPadPx = gridState.layoutInfo.beforeContentPadding
+                        val tileTopLeft = Offset(
+                            x = hitInfo.offset.x.toFloat(),
+                            y = hitInfo.offset.y.toFloat() + topPadPx
+                        )
+                        val grabOffsetInCover = longPress.position - tileTopLeft
+                        val hitWidthPx = hitInfo.size.width
+
+                        var totalTravelPx = 0f
+                        var lastPos = longPress.position
+                        var startedDrag = false
+
+                        // Select immediately on long-press and consume all subsequent MOVE & UP events
+                        // on PointerEventPass.Initial so lifting the finger never leaks UP to child
+                        // FolderCard/CollectionCard clickable (which would open or deselect it).
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        latestOnToggleSelect(item)
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val activeChange = event.changes.firstOrNull { it.id == longPress.id }
+                                    ?: event.changes.firstOrNull()
+                                    ?: break
+                                val moved = activeChange.positionChangedIgnoreConsumed()
+                                val pos = activeChange.position
+                                val isPressed = activeChange.pressed
+                                event.changes.forEach { it.consume() }
+
+                                if (!isPressed) {
+                                    if (startedDrag) {
+                                        finishAlbumDrag(cancelled = false)
+                                    }
+                                    break
                                 }
-                                startedItem = item
-                                draggingItem = item
-                                floatingCoverWidthPx = hitInfo.size.width
-                                val tileTopLeft = Offset(
-                                    x = hitInfo.offset.x.toFloat(),
-                                    y = hitInfo.offset.y.toFloat() + topPadPx
-                                )
-                                grabOffsetInCover = startPointer - tileTopLeft
-                                floatingTopLeft = tileTopLeft
-                                mergeTargetId = null
-                                hoveredTopZoneKey = null
-                                pendingReorderTargetIdx = null
-                                didReorderDuringDrag = false
-                                totalTravelPx = 0f
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            }
-                        },
-                        onDragCancel = {
-                            draggingItem = null
-                            mergeTargetId = null
-                            hoveredTopZoneKey = null
-                            pendingReorderTargetIdx = null
-                            autoScrollDelta = 0f
-                            workingItems = latestItems
-                        },
-                        onDragEnd = {
-                            val active = draggingItem
-                            val mergeId = mergeTargetId
-                            val topZoneKey = hoveredTopZoneKey
-                            val snapshot = workingItems
-                            val reordered = didReorderDuringDrag
-                            val travel = totalTravelPx
-                            val initial = startedItem
 
-                            autoScrollDelta = 0f
-                            pendingReorderTargetIdx = null
-                            draggingItem = null
-                            mergeTargetId = null
-                            hoveredTopZoneKey = null
+                                if (moved) {
+                                    val delta = pos - lastPos
+                                    lastPos = pos
+                                    totalTravelPx += hypot(delta.x, delta.y)
 
-                            val hitTopZone = topZoneKey?.let { key ->
-                                latestTopDropZones.firstOrNull { it.key == key }
-                            }
-                            val mergeTarget = snapshot.firstOrNull { it.itemId == mergeId }
-
-                            when {
-                                // 0. Dropped onto parent/root folder drop zone -> MOVE OUT!
-                                active != null && hitTopZone != null && latestOnDropOnTopZone != null -> {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    latestOnDropOnTopZone?.invoke(active, hitTopZone)
-                                }
-                                // 1. Dropped on top of another album / collection -> MERGE!
-                                active != null && mergeTarget != null && active.itemId != mergeTarget.itemId -> {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    latestOnGroup(active, mergeTarget)
-                                }
-                                // 2. Reordered smoothly -> persist new order!
-                                reordered -> {
-                                    latestOnReorder(snapshot)
-                                }
-                                // 3. Long-pressed & released without dragging -> Samsung Select Mode!
-                                initial != null && !reordered && mergeTarget == null && hitTopZone == null && travel < selectTravelSlopPx -> {
-                                    latestOnToggleSelect(initial)
-                                }
-                            }
-                        },
-                        onDrag = { change, dragAmount ->
-                            val active = draggingItem ?: return@detectDragGesturesAfterLongPress
-                            change.consume()
-                            totalTravelPx += hypot(dragAmount.x, dragAmount.y)
-
-                            val pointer = change.position
-                            floatingTopLeft = pointer - grabOffsetInCover
-
-                            val topPadPx = gridState.layoutInfo.beforeContentPadding
-                            val currentIdx = workingItems.indexOfFirst { it.itemId == active.itemId }
-
-                            // Use the floating cover's visual center for ultra-natural Samsung hit detection
-                            val coverCenterX = floatingTopLeft.x + floatingCoverWidthPx / 2f
-                            val coverCenterYInViewport = floatingTopLeft.y + floatingCoverWidthPx / 2f
-                            val coverCenterY = coverCenterYInViewport - topPadPx
-
-                            // 1. Check top parent-folder drop zones FIRST (when inside a Collection)
-                            if (latestTopDropZones.isNotEmpty() && latestOnDropOnTopZone != null) {
-                                val probeY = minOf(pointer.y, coverCenterYInViewport)
-                                val matchedZoneKey = if (probeY <= topZoneBandHeightPx) {
-                                    val byRect = latestTopDropZones.firstOrNull { zone ->
-                                        val r = topDropZoneRects[zone.key]
-                                        r != null && pointer.x in r.left..r.right
-                                    }?.key
-                                    byRect ?: latestTopDropZones.firstOrNull()?.key
-                                } else {
-                                    null
-                                }
-                                if (matchedZoneKey != null) {
-                                    if (hoveredTopZoneKey != matchedZoneKey) {
-                                        hoveredTopZoneKey = matchedZoneKey
+                                    if (!startedDrag && shouldStartAlbumDragAfterLongPress(
+                                            wasAlreadySelectionMode = wasAlreadySelectionMode,
+                                            dragReorderEnabled = reorderAllowed,
+                                            totalTravelPx = totalTravelPx,
+                                            dragStartSlopPx = dragStartSlopPx
+                                        )
+                                    ) {
+                                        startedDrag = true
+                                        // Revert tentative selection so drag-to-reorder / drag-to-group proceeds cleanly
+                                        latestOnToggleSelect(item)
+                                        draggingItem = item
+                                        floatingCoverWidthPx = hitWidthPx
+                                        floatingTopLeft = pos - grabOffsetInCover
+                                        mergeTargetId = null
+                                        hoveredTopZoneKey = null
+                                        pendingReorderTargetIdx = null
+                                        didReorderDuringDrag = false
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     }
-                                    mergeTargetId = null
-                                    pendingReorderTargetIdx = null
-                                    autoScrollDelta = 0f
-                                    return@detectDragGesturesAfterLongPress
-                                } else {
-                                    hoveredTopZoneKey = null
-                                }
-                            }
 
-                            val hitTarget = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
-                                val itemIdx = info.index - latestHeaderOffset
-                                itemIdx >= 0 &&
-                                    itemIdx != currentIdx &&
-                                    coverCenterX >= info.offset.x &&
-                                    coverCenterX <= info.offset.x + info.size.width &&
-                                    coverCenterY >= info.offset.y &&
-                                    coverCenterY <= info.offset.y + info.size.height
-                            }
-
-                            if (hitTarget != null) {
-                                val targetIdx = hitTarget.index - latestHeaderOffset
-                                val targetItem = workingItems.getOrNull(targetIdx)
-                                if (targetItem != null) {
-                                    // Measure distance to the square cover artwork's center (top width x width)
-                                    val coverHeight = hitTarget.size.width.toFloat().coerceAtLeast(1f)
-                                    val targetCenterX = hitTarget.offset.x + hitTarget.size.width / 2f
-                                    val targetCenterY = hitTarget.offset.y + coverHeight / 2f
-                                    val dxNorm = abs(coverCenterX - targetCenterX) / (hitTarget.size.width / 2f)
-                                    val dyNorm = abs(coverCenterY - targetCenterY) / (coverHeight / 2f)
-
-                                    if (dxNorm < 0.66f && dyNorm < 0.68f) {
-                                        // Generous center MERGE zone — target stays rock solid!
-                                        pendingReorderTargetIdx = null
-                                        if (mergeTargetId != targetItem.itemId) {
-                                            mergeTargetId = targetItem.itemId
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                    } else {
-                                        // Outer rim -> schedule smooth dwell reorder
-                                        mergeTargetId = null
-                                        if (pendingReorderTargetIdx != targetIdx) {
-                                            pendingReorderTargetIdx = targetIdx
-                                        }
+                                    if (startedDrag) {
+                                        handleAlbumDragMove(
+                                            pointer = pos,
+                                            grabOffsetInCover = grabOffsetInCover,
+                                            totalTravelPx = totalTravelPx,
+                                            viewportHeightPx = size.height.toFloat()
+                                        )
                                     }
                                 }
-                            } else {
-                                // Hovering in the gap between tiles -> reorder to nearest slot!
-                                mergeTargetId = null
-                                val nearest = gridState.layoutInfo.visibleItemsInfo
-                                    .filter { it.index >= latestHeaderOffset }
-                                    .minByOrNull { info ->
-                                        val cx = info.offset.x + info.size.width / 2f
-                                        val cy = info.offset.y + info.size.width / 2f
-                                        hypot(coverCenterX - cx, coverCenterY - cy)
-                                    }
-                                val nearestIdx = nearest?.index?.minus(latestHeaderOffset)
-                                if (nearestIdx != null && nearestIdx != currentIdx && totalTravelPx > 32f) {
-                                    if (pendingReorderTargetIdx != nearestIdx) {
-                                        pendingReorderTargetIdx = nearestIdx
-                                    }
-                                } else {
-                                    pendingReorderTargetIdx = null
-                                }
                             }
-
-                            // Smooth edge auto-scroll (skip top auto-scroll when top drop zones exist)
-                            val vh = size.height.toFloat()
-                            val hotZone = vh * 0.14f
-                            autoScrollDelta = when {
-                                pointer.y > vh - hotZone -> 24f
-                                pointer.y < hotZone && latestTopDropZones.isEmpty() -> -24f
-                                else -> 0f
+                        } catch (ce: CancellationException) {
+                            if (startedDrag) {
+                                finishAlbumDrag(cancelled = true)
                             }
+                            throw ce
                         }
-                    )
+                    }
                 }
         ) {
             if (headerContent != null) {

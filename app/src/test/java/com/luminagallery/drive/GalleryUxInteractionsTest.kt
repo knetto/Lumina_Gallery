@@ -8,6 +8,7 @@ import com.luminagallery.drive.domain.model.DriveFolder
 import com.luminagallery.drive.domain.model.UserPreferences
 import com.luminagallery.drive.ui.components.AlbumSelectionCapabilities
 import com.luminagallery.drive.ui.components.computeSteppedPinchColumns
+import com.luminagallery.drive.ui.components.shouldStartAlbumDragAfterLongPress
 import com.luminagallery.drive.ui.screens.folder.resolveFolderPhotoColumns
 import com.luminagallery.drive.ui.screens.people.PeopleViewModel
 import org.junit.Assert.assertEquals
@@ -237,5 +238,46 @@ class GalleryUxInteractionsTest {
         assertTrue(colCaps.canUngroup)
         assertTrue(colCaps.canMoveOut)
         assertFalse(colCaps.canMoveMedia)
+    }
+
+    @Test
+    fun albumGridLongPress_stationaryStaysSelectedAndDragStartsOnlyOutsideSelectionMode() {
+        val slop = 32f
+        // Stationary hold (travel < slop) keeps album selected without entering drag-reorder
+        assertFalse(
+            shouldStartAlbumDragAfterLongPress(
+                wasAlreadySelectionMode = false,
+                dragReorderEnabled = true,
+                totalTravelPx = 4f,
+                dragStartSlopPx = slop
+            )
+        )
+        // Moving >= slop when not in selection mode and reorder is enabled starts drag-to-reorder/merge
+        assertTrue(
+            shouldStartAlbumDragAfterLongPress(
+                wasAlreadySelectionMode = false,
+                dragReorderEnabled = true,
+                totalTravelPx = 36f,
+                dragStartSlopPx = slop
+            )
+        )
+        // Already in selection mode -> never lift for reorder/merge even when dragged
+        assertFalse(
+            shouldStartAlbumDragAfterLongPress(
+                wasAlreadySelectionMode = true,
+                dragReorderEnabled = true,
+                totalTravelPx = 48f,
+                dragStartSlopPx = slop
+            )
+        )
+        // Filtered/locked order (dragReorderEnabled = false) -> never starts drag
+        assertFalse(
+            shouldStartAlbumDragAfterLongPress(
+                wasAlreadySelectionMode = false,
+                dragReorderEnabled = false,
+                totalTravelPx = 48f,
+                dragStartSlopPx = slop
+            )
+        )
     }
 }
