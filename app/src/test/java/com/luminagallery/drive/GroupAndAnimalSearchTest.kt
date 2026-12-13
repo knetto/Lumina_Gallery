@@ -1,12 +1,15 @@
 package com.luminagallery.drive
 
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceAgeBand
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceInput
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceTier
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoSceneType
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.SearchTerm
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -213,5 +216,180 @@ class GroupAndAnimalSearchTest {
             val withHit = largeNegatives + ("hit" to example(16))
             assertEquals(setOf("hit"), SemanticEmbeddingCodec.rankMatches(query, withHit, q).keys)
         }
+    }
+
+    @Test
+    fun eyeLevelCoupleWithStreetPassersbyClassifiesBystandersEvenWithZeroRowGapAndTallYoloBody() {
+        val couple = listOf(
+            FaceSalienceInput(
+                0, FaceBox(0.26f, 0.28f, 0.36f, 0.44f), sharpnessScore = 24f,
+                aiSubjectSaliency = 0.94f, aiDepthScore = 0.84f, matchedPersonHeight = 0.65f, scenePersonCount = 5
+            ),
+            FaceSalienceInput(
+                1, FaceBox(0.54f, 0.28f, 0.64f, 0.44f), sharpnessScore = 24f,
+                aiSubjectSaliency = 0.92f, aiDepthScore = 0.82f, matchedPersonHeight = 0.64f, scenePersonCount = 5
+            )
+        )
+        // Bystanders at exact same Y (rowGap = 0) with YOLO matchedPersonHeight = 0.36f
+        val streetPassersby = listOf(0.06f, 0.44f, 0.84f).mapIndexed { i, x ->
+            FaceSalienceInput(
+                i + 2, FaceBox(x, 0.30f, x + 0.048f, 0.37f), sharpnessScore = 18f,
+                aiSubjectSaliency = 0.03f, aiDepthScore = 0.22f, matchedPersonHeight = 0.36f, scenePersonCount = 5
+            )
+        }
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(couple + streetPassersby)
+        couple.forEach { fg ->
+            val d = decisions.getValue(fg.index)
+            assertEquals(PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS, d.sceneType)
+            assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, d.tier)
+            assertFalse(d.isDistantBystander)
+        }
+        streetPassersby.forEach { bg ->
+            val d = decisions.getValue(bg.index)
+            assertEquals(PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS, d.sceneType)
+            assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, d.tier)
+            assertTrue(d.isDistantBystander)
+        }
+    }
+
+    @Test
+    fun soloPortraitSuppressesBystanderWhileCoupleWithHeldBabyProtectsBaby() {
+        val solo = FaceSalienceInput(
+            0, FaceBox(0.32f, 0.24f, 0.48f, 0.46f), sharpnessScore = 26f,
+            aiSubjectSaliency = 0.96f, aiDepthScore = 0.88f, matchedPersonHeight = 0.72f, scenePersonCount = 2
+        )
+        val sharpBystander = FaceSalienceInput(
+            1, FaceBox(0.76f, 0.30f, 0.81f, 0.38f), sharpnessScore = 22f,
+            aiSubjectSaliency = 0.04f, aiDepthScore = 0.18f, matchedPersonHeight = 0.32f, scenePersonCount = 2
+        )
+        val soloDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(solo, sharpBystander))
+        assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, soloDecisions.getValue(0).tier)
+        assertEquals(PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS, soloDecisions.getValue(1).sceneType)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, soloDecisions.getValue(1).tier)
+        assertTrue(soloDecisions.getValue(1).isDistantBystander)
+
+        // Held baby in foreground arms stays PRIMARY_SUBJECT while distant passerby is suppressed
+        val couple = listOf(
+            FaceSalienceInput(
+                0, FaceBox(0.24f, 0.24f, 0.36f, 0.42f), sharpnessScore = 25f,
+                aiSubjectSaliency = 0.94f, aiDepthScore = 0.85f, matchedPersonHeight = 0.68f, scenePersonCount = 4
+            ),
+            FaceSalienceInput(
+                1, FaceBox(0.56f, 0.24f, 0.68f, 0.42f), sharpnessScore = 25f,
+                aiSubjectSaliency = 0.92f, aiDepthScore = 0.83f, matchedPersonHeight = 0.66f, scenePersonCount = 4
+            )
+        )
+        val heldBaby = FaceSalienceInput(
+            2, FaceBox(0.42f, 0.42f, 0.47f, 0.49f), sharpnessScore = 20f,
+            ageBand = FaceAgeBand.INFANT_OR_TODDLER,
+            aiSubjectSaliency = 0.12f, aiDepthScore = 0.78f, matchedPersonHeight = 0.26f, scenePersonCount = 4
+        )
+        val babyScene = FaceClusteringEngine.classifyFaceSalienceDetailed(couple + heldBaby + sharpBystander.copy(index = 3))
+        assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, babyScene.getValue(2).tier)
+        assertFalse(babyScene.getValue(2).isDistantBystander)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, babyScene.getValue(3).tier)
+        assertTrue(babyScene.getValue(3).isDistantBystander)
+    }
+
+    @Test
+    fun nonFaceMainSubjectSuppressesBackgroundPedestrianWhileKeepingForegroundHuman() {
+        val pedestrianBehindCar = FaceSalienceInput(
+            0, FaceBox(0.18f, 0.24f, 0.225f, 0.31f), sharpnessScore = 18f,
+            aiSubjectSaliency = 0.02f, aiDepthScore = 0.22f, matchedPersonHeight = 0.30f,
+            maskForegroundFraction = 0.30f, scenePersonCount = 1
+        )
+        val carDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(pedestrianBehindCar))
+        assertEquals(PhotoSceneType.NON_FACE_MAIN_SUBJECT, carDecisions.getValue(0).sceneType)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, carDecisions.getValue(0).tier)
+        assertTrue(carDecisions.getValue(0).isDistantBystander)
+
+        // Person standing right next to the car at foreground depth stays PRIMARY_SUBJECT
+        val personBesideCar = FaceSalienceInput(
+            0, FaceBox(0.44f, 0.22f, 0.495f, 0.31f), sharpnessScore = 18f,
+            aiSubjectSaliency = 0.08f, aiDepthScore = 0.62f, matchedPersonHeight = 0.36f,
+            maskForegroundFraction = 0.30f, scenePersonCount = 1
+        )
+        val besideDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(personBesideCar))
+        assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, besideDecisions.getValue(0).tier)
+        assertFalse(besideDecisions.getValue(0).isDistantBystander)
+
+        // Tall foreground runner (depth unavailable) stays PRIMARY_SUBJECT
+        val runner = FaceSalienceInput(
+            0, FaceBox(0.46f, 0.05f, 0.505f, 0.115f), sharpnessScore = 15f, edgeAcuityScore = 30f,
+            aiSubjectSaliency = 0.08f, aiDepthScore = -1f, matchedPersonHeight = 0.48f,
+            maskForegroundFraction = 0.18f, relMaxDim = 0.055f, scenePersonCount = 1
+        )
+        assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(runner)).getValue(0).tier)
+    }
+
+    @Test
+    fun coherentGroupSuppressesDeepLowSaliencyEdgeBystanderDespiteTallYoloBox() {
+        val diners = listOf(
+            FaceSalienceInput(
+                0, FaceBox(0.14f, 0.41f, 0.219f, 0.527f), sharpnessScore = 13.4f,
+                aiSubjectSaliency = 0.81f, aiDepthScore = 0.40f, matchedPersonHeight = 0.53f, scenePersonCount = 6
+            ),
+            FaceSalienceInput(
+                1, FaceBox(0.47f, 0.08f, 0.558f, 0.197f), sharpnessScore = 18.0f,
+                aiSubjectSaliency = 1.00f, aiDepthScore = 0.27f, matchedPersonHeight = 0.63f, scenePersonCount = 6
+            ),
+            FaceSalienceInput(
+                2, FaceBox(0.66f, 0.22f, 0.727f, 0.310f), sharpnessScore = 11.5f,
+                aiSubjectSaliency = 0.93f, aiDepthScore = 0.23f, matchedPersonHeight = 0.59f, scenePersonCount = 6
+            ),
+            FaceSalienceInput(
+                3, FaceBox(0.79f, 0.57f, 0.878f, 0.710f), sharpnessScore = 15.7f,
+                aiSubjectSaliency = 0.91f, aiDepthScore = 0.70f, matchedPersonHeight = 0.48f, scenePersonCount = 6
+            )
+        )
+        val edgeBystander = FaceSalienceInput(
+            4, FaceBox(0.07f, 0.18f, 0.111f, 0.238f), sharpnessScore = 11.6f,
+            aiSubjectSaliency = 0.06f, aiDepthScore = 0.07f, matchedPersonHeight = 0.55f, scenePersonCount = 6
+        )
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(diners + edgeBystander)
+        diners.forEach { d ->
+            assertEquals(PhotoSceneType.COHERENT_GROUP, decisions.getValue(d.index).sceneType)
+            assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, decisions.getValue(d.index).tier)
+        }
+        val bgDecision = decisions.getValue(4)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, bgDecision.tier)
+        assertTrue(bgDecision.isDistantBystander)
+    }
+
+    @Test
+    fun unlinkedBackgroundViewerVisibilityFollowsSceneTypePolicy() {
+        fun checkPolicy(
+            isDistantBystander: Boolean = false,
+            sceneType: PhotoSceneType = PhotoSceneType.STANDARD_OR_CROWD,
+            isViewerOnlyRecovery: Boolean = false,
+            isBackgroundPasserby: Boolean = true,
+            aiSubjectSaliency: Float = 0.05f,
+            aiDepthScore: Float = 0.20f
+        ) = SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+            hasAssignedPerson = false,
+            isVideo = false,
+            isDistantBystander = isDistantBystander,
+            sceneType = sceneType,
+            isViewerOnlyRecovery = isViewerOnlyRecovery,
+            isBackgroundPasserby = isBackgroundPasserby,
+            confirmedFace = true,
+            isSideProfileOnly = false,
+            isUnclearBlurryOnly = false,
+            aiSubjectSaliency = aiSubjectSaliency,
+            aiDepthScore = aiDepthScore,
+            isDepictedIdentityOnly = false,
+            isNonCameraClutterPhoto = false,
+            isPrintedPortraitLayout = false
+        )
+
+        // Suppressed in foreground+bystanders, non-face subject, low-saliency crowd, and passerby+viewerOnly
+        assertFalse(checkPolicy(sceneType = PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS, aiSubjectSaliency = 0.50f, aiDepthScore = 0.50f))
+        assertFalse(checkPolicy(sceneType = PhotoSceneType.NON_FACE_MAIN_SUBJECT, aiSubjectSaliency = 0.50f, aiDepthScore = 0.50f))
+        assertFalse(checkPolicy(sceneType = PhotoSceneType.STANDARD_OR_CROWD, aiSubjectSaliency = 0.02f, aiDepthScore = 0.20f))
+        assertFalse(checkPolicy(sceneType = PhotoSceneType.COHERENT_GROUP, isViewerOnlyRecovery = true, isBackgroundPasserby = true, aiSubjectSaliency = 0.01f, aiDepthScore = 0.08f))
+
+        // Allowed for non-passerby group viewer recovery (e.g. steep profile panelist) and foreground-salient group peer
+        assertTrue(checkPolicy(sceneType = PhotoSceneType.COHERENT_GROUP, isViewerOnlyRecovery = true, isBackgroundPasserby = false, aiSubjectSaliency = 0.15f, aiDepthScore = 0.63f))
+        assertTrue(checkPolicy(sceneType = PhotoSceneType.COHERENT_GROUP, isViewerOnlyRecovery = false, isBackgroundPasserby = true, aiSubjectSaliency = 0.69f, aiDepthScore = 0.72f))
     }
 }

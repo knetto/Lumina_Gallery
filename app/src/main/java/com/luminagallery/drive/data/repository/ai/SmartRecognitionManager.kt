@@ -7907,12 +7907,26 @@ class SmartRecognitionManager(
         val unmatchedReadableBackgrounds = ArrayList<PreparedPhotoFace>()
         val resultFaces = prepared.mapNotNull { pf ->
             val pid = assignedPersonByFaceIdx[pf.faceIndex]
-            // Verified bystanders can appear in the photo viewer without creating a People profile.
-            val showUnlinkedBackground = pid == null && !item.isVideo &&
-                salienceByFaceIdx[pf.faceIndex]?.isDistantBystander != true &&
-                (pf.isViewerOnlyRecovery || (pf.isBackgroundPasserby && pf.confirmedFace &&
-                    !pf.isSideProfileOnly && !pf.isUnclearBlurryOnly)) &&
-                !pf.isDepictedIdentityOnly && !isNonCameraClutterPhoto && !isPrintedPortraitLayout
+            val faceDecision = salienceByFaceIdx[pf.faceIndex]
+            // Verified group peers can appear in the photo viewer without creating a People profile,
+            // while background bystanders in portrait/couple/non-face scenes are kept out of the viewer
+            // (and preserved in background_face_memory for automatic Named-person cameo linking).
+            val showUnlinkedBackground = shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = pid != null,
+                isVideo = item.isVideo,
+                isDistantBystander = faceDecision?.isDistantBystander == true,
+                sceneType = faceDecision?.sceneType ?: FaceClusteringEngine.PhotoSceneType.STANDARD_OR_CROWD,
+                isViewerOnlyRecovery = pf.isViewerOnlyRecovery,
+                isBackgroundPasserby = pf.isBackgroundPasserby,
+                confirmedFace = pf.confirmedFace,
+                isSideProfileOnly = pf.isSideProfileOnly,
+                isUnclearBlurryOnly = pf.isUnclearBlurryOnly,
+                aiSubjectSaliency = pf.aiSubjectSaliency,
+                aiDepthScore = pf.aiDepthScore,
+                isDepictedIdentityOnly = pf.isDepictedIdentityOnly,
+                isNonCameraClutterPhoto = isNonCameraClutterPhoto,
+                isPrintedPortraitLayout = isPrintedPortraitLayout
+            )
             if (pid == null && (pf.isViewerOnlyRecovery || pf.isBackgroundPasserby ||
                     pf.isSideProfileOnly || pf.isUnclearBlurryOnly || !pf.confirmedFace)
             ) {
@@ -18105,7 +18119,7 @@ class SmartRecognitionManager(
         // Advance by two when face detections need refreshing. The next value records SigLIP 2 availability.
         // v2.3.18 started recording the revision of the group-aware scan on each photo.
         private const val MIN_VERIFIED_CROWD_FACE_SCAN_REVISION = 2
-        private const val CURRENT_FACE_SCAN_REVISION = 8
+        private const val CURRENT_FACE_SCAN_REVISION = 10
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 3
@@ -18437,6 +18451,43 @@ class SmartRecognitionManager(
             if (sharpnessScore > 0f && sharpnessScore < 10.5f) return false
             if (edgeAcuityScore > 0f && edgeAcuityScore < 22f) return false
             return true
+        }
+
+        /**
+         * Determines whether an unmatched non-primary face should appear as an unlinked box in
+         * the photo viewer (`_bg_unlinked`). In scenes with clear foreground subjects + bystanders
+         * or a non-face main subject (e.g., car/pet + passerby), unmatched bystanders are suppressed
+         * from the viewer while readable faces still stay in `background_face_memory` for Named cameos.
+         */
+        internal fun shouldShowUnlinkedBackgroundFace(
+            hasAssignedPerson: Boolean,
+            isVideo: Boolean,
+            isDistantBystander: Boolean,
+            sceneType: FaceClusteringEngine.PhotoSceneType,
+            isViewerOnlyRecovery: Boolean,
+            isBackgroundPasserby: Boolean,
+            confirmedFace: Boolean,
+            isSideProfileOnly: Boolean,
+            isUnclearBlurryOnly: Boolean,
+            aiSubjectSaliency: Float,
+            aiDepthScore: Float,
+            isDepictedIdentityOnly: Boolean,
+            isNonCameraClutterPhoto: Boolean,
+            isPrintedPortraitLayout: Boolean
+        ): Boolean {
+            if (hasAssignedPerson || isVideo || isDistantBystander) return false
+            if (isDepictedIdentityOnly || isNonCameraClutterPhoto || isPrintedPortraitLayout) return false
+            if (isViewerOnlyRecovery && !isBackgroundPasserby) return true
+            val isBystanderSuppressedScene =
+                sceneType == FaceClusteringEngine.PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS ||
+                    sceneType == FaceClusteringEngine.PhotoSceneType.NON_FACE_MAIN_SUBJECT
+            if (isBystanderSuppressedScene) return false
+            return isBackgroundPasserby &&
+                confirmedFace &&
+                !isSideProfileOnly &&
+                !isUnclearBlurryOnly &&
+                aiSubjectSaliency >= 0.45f &&
+                (aiDepthScore < 0f || aiDepthScore >= 0.45f)
         }
 
         /**
