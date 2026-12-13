@@ -63,6 +63,8 @@ import kotlinx.coroutines.launch
 fun MoveCopyToAlbumSheet(
     items: List<MediaItem>,
     initialMoveMode: Boolean = false,
+    excludeAlbumIds: Set<String> = emptySet(),
+    headerTitle: String? = null,
     onDismiss: () -> Unit,
     onCompleted: (String) -> Unit
 ) {
@@ -168,9 +170,17 @@ fun MoveCopyToAlbumSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val resolvedTitle = if (headerTitle != null) {
+                    "${if (isMoveMode) "Move" else "Copy"} $headerTitle (${localItems.size})"
+                } else {
+                    if (isMoveMode) "Move ${localItems.size} item(s)" else "Copy ${localItems.size} item(s)"
+                }
                 Text(
-                    text = if (isMoveMode) "Move ${localItems.size} item(s)" else "Copy ${localItems.size} item(s)",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    text = resolvedTitle,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 if (isBusy) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -271,7 +281,7 @@ fun MoveCopyToAlbumSheet(
                     .fillMaxWidth()
                     .heightIn(max = 300.dp)
             ) {
-                items(localAlbums.filter { !it.isLocked }, key = { it.id }) { album ->
+                items(localAlbums.filter { !it.isLocked && it.id !in excludeAlbumIds }, key = { it.id }) { album ->
                     val albumInDcim = album.relativePath?.startsWith("DCIM", ignoreCase = true) == true
                     val exactPath = album.relativePath?.takeIf { it.contains('/') }
                     Row(

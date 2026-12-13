@@ -35,7 +35,8 @@ object BiometricLockHelper {
         title: String = "Unlock hidden albums",
         subtitle: String = "Verify your identity to access private albums",
         onSuccess: () -> Unit,
-        onFailure: (String) -> Unit
+        onFailure: (String) -> Unit,
+        onCancel: () -> Unit = {}
     ) {
         val activity = context.findFragmentActivity()
         if (activity == null) {
@@ -64,6 +65,8 @@ object BiometricLockHelper {
                         errorCode == BiometricPrompt.ERROR_CANCELED
                     if (!cancelled) {
                         onFailure(errString.toString().ifBlank { "Authentication failed" })
+                    } else {
+                        onCancel()
                     }
                 }
             }

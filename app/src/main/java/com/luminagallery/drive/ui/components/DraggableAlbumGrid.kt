@@ -197,6 +197,7 @@ fun DraggableAlbumGrid(
     val latestOnDropOnTopZone by rememberUpdatedState(onDropOnTopZone)
 
     val topZoneBandHeightPx = with(density) { 86.dp.toPx() }
+    val selectTravelSlopPx = with(density) { 14.dp.toPx() }
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyVerticalGrid(
@@ -295,7 +296,7 @@ fun DraggableAlbumGrid(
                                     latestOnReorder(snapshot)
                                 }
                                 // 3. Long-pressed & released without dragging -> Samsung Select Mode!
-                                initial != null && travel < 20f -> {
+                                initial != null && !reordered && mergeTarget == null && hitTopZone == null && travel < selectTravelSlopPx -> {
                                     latestOnToggleSelect(initial)
                                 }
                             }

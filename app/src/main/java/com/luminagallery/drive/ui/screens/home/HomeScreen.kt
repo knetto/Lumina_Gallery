@@ -139,7 +139,10 @@ import com.luminagallery.drive.domain.model.MainTab
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.ServiceAccountState
 import com.luminagallery.drive.domain.model.SpecialGalleryFilter
+import com.luminagallery.drive.ui.components.AlbumOperationRequest
+import com.luminagallery.drive.ui.components.AlbumOperationsHost
 import com.luminagallery.drive.ui.components.AlbumSelectionActionBar
+import com.luminagallery.drive.ui.components.AlbumSelectionCapabilities
 import com.luminagallery.drive.ui.components.BiometricLockHelper
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.DraggableAlbumGrid
@@ -229,6 +232,9 @@ fun HomeScreen(
     var showMoveCopyPicturesSheet by remember { mutableStateOf(false) }
     var renameCollectionTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var openCollageStudioSignal by remember { mutableIntStateOf(0) }
+    var activeAlbumOperation by remember { mutableStateOf<AlbumOperationRequest?>(null) }
+    val lockedAlbumIds by appContainer.galleryExtrasRepository.lockedAlbumIdsFlow
+        .collectAsStateWithLifecycle(initialValue = appContainer.galleryExtrasRepository.latestLockedAlbumIds)
 
     BackHandler(enabled = uiState.isPictureSelectionMode || uiState.isAlbumSelectionMode) {
         if (uiState.isPictureSelectionMode) viewModel.clearPictureSelection()
@@ -989,14 +995,11 @@ fun HomeScreen(
                 }
             }
 
-            // Samsung Album Selection Action Bar (Group / Move / Rename / Ungroup / Remove)
+            // Samsung Album Selection Action Bar (Move / Copy / Delete / Group / Rename / Share / Hide / Lock / Ungroup / Remove)
             val selectedAlbumItems = remember(uiState.unifiedAlbumGridItems, uiState.selectedAlbumIds) {
                 uiState.unifiedAlbumGridItems.filter { it.itemId in uiState.selectedAlbumIds }
             }
             val singleSelectedCollection = selectedAlbumItems.singleOrNull() as? AlbumGridItem.CollectionEntry
-            val hasSelectedDrive = selectedAlbumItems.any {
-                it is AlbumGridItem.AlbumEntry && !it.folder.isLocal
-            }
             val availableMoveTargets = remember(uiState.allCollections, uiState.selectedAlbumIds) {
                 val blocked = buildSet {
                     addAll(uiState.selectedAlbumIds)
@@ -1011,22 +1014,48 @@ fun HomeScreen(
                 }
                 uiState.allCollections.filter { it.id !in blocked }
             }
+            val albumCapabilities = remember(
+                selectedAlbumItems,
+                availableMoveTargets,
+                uiState.hiddenAlbumIds,
+                lockedAlbumIds
+            ) {
+                AlbumSelectionCapabilities.from(
+                    selectedItems = selectedAlbumItems,
+                    inCollection = false,
+                    hasMoveToCollectionTargets = availableMoveTargets.isNotEmpty(),
+                    hiddenAlbumIds = uiState.hiddenAlbumIds,
+                    lockedAlbumIds = lockedAlbumIds
+                )
+            }
 
             AlbumSelectionActionBar(
                 visible = uiState.isAlbumSelectionMode,
                 selectedCount = uiState.selectedAlbumIds.size,
-                canGroup = uiState.selectedAlbumIds.size >= 2,
-                canMoveOut = false,
-                canMoveIntoExisting = uiState.selectedAlbumIds.isNotEmpty() && availableMoveTargets.isNotEmpty(),
-                canRename = singleSelectedCollection != null,
-                canUngroup = singleSelectedCollection != null,
-                canRemoveDrive = hasSelectedDrive,
+                canGroup = albumCapabilities.canGroup,
+                canMoveOut = albumCapabilities.canMoveOut,
+                canMoveIntoExisting = albumCapabilities.canMoveToCollection,
+                canRename = albumCapabilities.canRename,
+                canUngroup = albumCapabilities.canUngroup,
+                canRemoveDrive = albumCapabilities.canRemoveDrive,
+                canMoveMedia = albumCapabilities.canMoveMedia,
+                canCopyMedia = albumCapabilities.canCopyMedia,
+                canDeleteLocal = albumCapabilities.canDeleteLocal,
+                canShareLocal = albumCapabilities.canShareLocal,
+                canHide = albumCapabilities.canHide,
+                isHiddenSelection = albumCapabilities.allSelectedHidden,
+                canLockOrUnlock = albumCapabilities.canLockOrUnlock,
+                isLockedSelection = albumCapabilities.singleAlbumIsLocked,
                 onGroup = { showGroupSelectedDialog = true },
                 onMoveOut = {},
                 onMoveIntoExisting = { showMoveSelectedSheet = true },
                 onRename = {
-                    singleSelectedCollection?.let {
-                        renameCollectionTarget = it.id to it.name
+                    if (singleSelectedCollection != null) {
+                        renameCollectionTarget = singleSelectedCollection.id to singleSelectedCollection.name
+                    } else if (albumCapabilities.canRenameLocal) {
+                        albumCapabilities.singleAlbum?.let {
+                            activeAlbumOperation = AlbumOperationRequest.RenameLocal(it)
+                        }
                     }
                 },
                 onUngroup = {
@@ -1036,6 +1065,58 @@ fun HomeScreen(
                     }
                 },
                 onRemoveDrive = viewModel::unpinSelectedDriveAlbums,
+                onMoveMedia = {
+                    if (albumCapabilities.unlockedLocalAlbums.isNotEmpty()) {
+                        activeAlbumOperation = AlbumOperationRequest.MoveOrCopy(
+                            albums = albumCapabilities.unlockedLocalAlbums,
+                            initialMoveMode = true
+                        )
+                    }
+                },
+                onCopyMedia = {
+                    if (albumCapabilities.unlockedLocalAlbums.isNotEmpty()) {
+                        activeAlbumOperation = AlbumOperationRequest.MoveOrCopy(
+                            albums = albumCapabilities.unlockedLocalAlbums,
+                            initialMoveMode = false
+                        )
+                    }
+                },
+                onDeleteLocal = {
+                    if (albumCapabilities.unlockedLocalAlbums.isNotEmpty()) {
+                        activeAlbumOperation = AlbumOperationRequest.DeleteLocal(
+                            albums = albumCapabilities.unlockedLocalAlbums
+                        )
+                    }
+                },
+                onShareLocal = {
+                    if (albumCapabilities.unlockedLocalAlbums.isNotEmpty()) {
+                        activeAlbumOperation = AlbumOperationRequest.ShareLocal(
+                            albums = albumCapabilities.unlockedLocalAlbums
+                        )
+                    }
+                },
+                onToggleHide = {
+                    val shouldHide = !albumCapabilities.allSelectedHidden
+                    val targets = albumCapabilities.selectedAlbums.filter { folder ->
+                        val currentlyHidden = folder.id in uiState.hiddenAlbumIds
+                        currentlyHidden != shouldHide
+                    }
+                    targets.forEach { folder -> viewModel.toggleHiddenAlbum(folder.id) }
+                    viewModel.clearAlbumSelection()
+                    if (targets.isNotEmpty()) {
+                        val verb = if (shouldHide) "Hid" else "Unhid"
+                        val label = if (targets.size == 1) "\"${targets.first().name}\"" else "${targets.size} albums"
+                        viewModel.showMessage("$verb $label")
+                    }
+                },
+                onToggleLock = {
+                    albumCapabilities.singleAlbum?.let { folder ->
+                        activeAlbumOperation = AlbumOperationRequest.LockOrUnlock(
+                            album = folder,
+                            currentlyLocked = albumCapabilities.singleAlbumIsLocked
+                        )
+                    }
+                },
                 onClear = viewModel::clearAlbumSelection,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
@@ -1513,6 +1594,17 @@ fun HomeScreen(
             }
         }
     }
+
+    AlbumOperationsHost(
+        request = activeAlbumOperation,
+        onDismissRequest = { activeAlbumOperation = null },
+        onOperationCompleted = { msg, _, _ ->
+            activeAlbumOperation = null
+            viewModel.clearAlbumSelection()
+            viewModel.showMessage(msg)
+        },
+        onMessage = viewModel::showMessage
+    )
 }
 
 @Composable

@@ -92,6 +92,7 @@ fun HyperOsTrashConfirmSheet(
     mode: TrashConfirmMode = TrashConfirmMode.MOVE_TO_TRASH,
     canSkipSystemPrompt: Boolean = true,
     supportsSkipPromptSetting: Boolean = false,
+    customTitle: String? = null,
     onOpenManageMediaSettings: (() -> Unit)? = null,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
@@ -134,7 +135,7 @@ fun HyperOsTrashConfirmSheet(
     val effectivePermanentDelete = mode == TrashConfirmMode.DELETE_PERMANENTLY ||
         (mode == TrashConfirmMode.MOVE_TO_TRASH && (allDirectFileItems || !supportsSystemTrash))
 
-    val title = when {
+    val title = customTitle ?: when {
         effectivePermanentDelete ->
             if (count == 1) "Delete permanently?" else "Permanently delete $count items?"
         mode == TrashConfirmMode.MOVE_TO_TRASH ->

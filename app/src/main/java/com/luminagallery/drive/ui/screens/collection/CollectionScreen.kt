@@ -53,7 +53,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,9 +65,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.domain.model.AlbumGridItem
+import com.luminagallery.drive.ui.components.AlbumOperationRequest
+import com.luminagallery.drive.ui.components.AlbumOperationsHost
 import com.luminagallery.drive.ui.components.AlbumParentDropZone
 import com.luminagallery.drive.ui.components.AlbumSelectionActionBar
+import com.luminagallery.drive.ui.components.AlbumSelectionCapabilities
 import com.luminagallery.drive.ui.components.DraggableAlbumGrid
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
@@ -103,6 +109,14 @@ fun CollectionScreen(
     var pendingGroupPair by remember { mutableStateOf<Pair<AlbumGridItem, AlbumGridItem>?>(null) }
     var showGroupSelectedDialog by remember { mutableStateOf(false) }
     var showMoveSelectedSheet by remember { mutableStateOf(false) }
+    var activeAlbumOperation by remember { mutableStateOf<AlbumOperationRequest?>(null) }
+
+    val appContainer = LocalAppContainer.current
+    val scope = rememberCoroutineScope()
+    val hiddenAlbumIds by appContainer.galleryExtrasRepository.hiddenAlbumIdsFlow
+        .collectAsStateWithLifecycle(initialValue = appContainer.galleryExtrasRepository.latestHiddenAlbumIds)
+    val lockedAlbumIds by appContainer.galleryExtrasRepository.lockedAlbumIdsFlow
+        .collectAsStateWithLifecycle(initialValue = appContainer.galleryExtrasRepository.latestLockedAlbumIds)
 
     BackHandler(enabled = uiState.isSelectionMode) {
         viewModel.clearSelection()
@@ -361,7 +375,6 @@ fun CollectionScreen(
                 uiState.items.filter { it.itemId in uiState.selectedIds }
             }
             val singleSelectedCol = selectedItems.singleOrNull() as? AlbumGridItem.CollectionEntry
-            val hasDrive = selectedItems.any { it is AlbumGridItem.AlbumEntry && !it.folder.isLocal }
             val moveTargets = remember(uiState.allCollections, uiState.selectedIds, uiState.collectionId) {
                 val blocked = buildSet {
                     add(uiState.collectionId)
@@ -377,21 +390,49 @@ fun CollectionScreen(
                 }
                 uiState.allCollections.filter { it.id !in blocked }
             }
+            val albumCapabilities = remember(
+                selectedItems,
+                moveTargets,
+                hiddenAlbumIds,
+                lockedAlbumIds
+            ) {
+                AlbumSelectionCapabilities.from(
+                    selectedItems = selectedItems,
+                    inCollection = true,
+                    hasMoveToCollectionTargets = moveTargets.isNotEmpty(),
+                    hiddenAlbumIds = hiddenAlbumIds,
+                    lockedAlbumIds = lockedAlbumIds
+                )
+            }
 
             AlbumSelectionActionBar(
                 visible = uiState.isSelectionMode,
                 selectedCount = uiState.selectedIds.size,
-                canGroup = uiState.selectedIds.size >= 2,
-                canMoveOut = true,
-                canMoveIntoExisting = moveTargets.isNotEmpty(),
-                canRename = singleSelectedCol != null,
-                canUngroup = singleSelectedCol != null,
-                canRemoveDrive = hasDrive,
+                canGroup = albumCapabilities.canGroup,
+                canMoveOut = albumCapabilities.canMoveOut,
+                canMoveIntoExisting = albumCapabilities.canMoveToCollection,
+                canRename = albumCapabilities.canRename,
+                canUngroup = albumCapabilities.canUngroup,
+                canRemoveDrive = albumCapabilities.canRemoveDrive,
+                canMoveMedia = albumCapabilities.canMoveMedia,
+                canCopyMedia = albumCapabilities.canCopyMedia,
+                canDeleteLocal = albumCapabilities.canDeleteLocal,
+                canShareLocal = albumCapabilities.canShareLocal,
+                canHide = albumCapabilities.canHide,
+                isHiddenSelection = albumCapabilities.allSelectedHidden,
+                canLockOrUnlock = albumCapabilities.canLockOrUnlock,
+                isLockedSelection = albumCapabilities.singleAlbumIsLocked,
                 onGroup = { showGroupSelectedDialog = true },
                 onMoveOut = viewModel::moveSelectedOutToParent,
                 onMoveIntoExisting = { showMoveSelectedSheet = true },
                 onRename = {
-                    singleSelectedCol?.let { renameTarget = it.id to it.name }
+                    if (singleSelectedCol != null) {
+                        renameTarget = singleSelectedCol.id to singleSelectedCol.name
+                    } else if (albumCapabilities.canRenameLocal) {
+                        albumCapabilities.singleAlbum?.let {
+                            activeAlbumOperation = AlbumOperationRequest.RenameLocal(it)
+                        }
+                    }
                 },
                 onUngroup = {
                     singleSelectedCol?.let {
@@ -400,6 +441,64 @@ fun CollectionScreen(
                     }
                 },
                 onRemoveDrive = viewModel::unpinSelectedDriveAlbums,
+                onMoveMedia = {
+                    if (albumCapabilities.unlockedLocalAlbums.isNotEmpty()) {
+                        activeAlbumOperation = AlbumOperationRequest.MoveOrCopy(
+                            albums = albumCapabilities.unlockedLocalAlbums,
+                            initialMoveMode = true
+                        )
+                    }
+                },
+                onCopyMedia = {
+                    if (albumCapabilities.unlockedLocalAlbums.isNotEmpty()) {
+                        activeAlbumOperation = AlbumOperationRequest.MoveOrCopy(
+                            albums = albumCapabilities.unlockedLocalAlbums,
+                            initialMoveMode = false
+                        )
+                    }
+                },
+                onDeleteLocal = {
+                    if (albumCapabilities.unlockedLocalAlbums.isNotEmpty()) {
+                        activeAlbumOperation = AlbumOperationRequest.DeleteLocal(
+                            albums = albumCapabilities.unlockedLocalAlbums
+                        )
+                    }
+                },
+                onShareLocal = {
+                    if (albumCapabilities.unlockedLocalAlbums.isNotEmpty()) {
+                        activeAlbumOperation = AlbumOperationRequest.ShareLocal(
+                            albums = albumCapabilities.unlockedLocalAlbums
+                        )
+                    }
+                },
+                onToggleHide = {
+                    val shouldHide = !albumCapabilities.allSelectedHidden
+                    val targets = albumCapabilities.selectedAlbums.filter { folder ->
+                        (folder.id in hiddenAlbumIds) != shouldHide
+                    }
+                    scope.launch {
+                        targets.forEach { folder ->
+                            appContainer.galleryExtrasRepository.toggleHiddenAlbum(
+                                albumId = folder.id,
+                                currentlyHidden = !shouldHide
+                            )
+                        }
+                        viewModel.clearSelection()
+                        if (targets.isNotEmpty()) {
+                            val verb = if (shouldHide) "Hid" else "Unhid"
+                            val label = if (targets.size == 1) "\"${targets.first().name}\"" else "${targets.size} albums"
+                            viewModel.showMessage("$verb $label")
+                        }
+                    }
+                },
+                onToggleLock = {
+                    albumCapabilities.singleAlbum?.let { folder ->
+                        activeAlbumOperation = AlbumOperationRequest.LockOrUnlock(
+                            album = folder,
+                            currentlyLocked = albumCapabilities.singleAlbumIsLocked
+                        )
+                    }
+                },
                 onClear = viewModel::clearSelection,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
@@ -581,4 +680,15 @@ fun CollectionScreen(
             }
         }
     }
+
+    AlbumOperationsHost(
+        request = activeAlbumOperation,
+        onDismissRequest = { activeAlbumOperation = null },
+        onOperationCompleted = { msg, _, _ ->
+            activeAlbumOperation = null
+            viewModel.clearSelection()
+            viewModel.showMessage(msg)
+        },
+        onMessage = viewModel::showMessage
+    )
 }

@@ -268,6 +268,10 @@ class CollectionViewModel(
         }
     }
 
+    fun showMessage(message: String) {
+        snackbarFlow.value = message
+    }
+
     fun clearSnackbar() {
         snackbarFlow.value = null
     }

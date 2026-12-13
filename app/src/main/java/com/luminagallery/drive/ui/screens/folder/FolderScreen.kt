@@ -41,6 +41,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -59,6 +61,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.rounded.CalendarMonth
@@ -78,7 +81,10 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -148,6 +154,9 @@ import com.luminagallery.drive.domain.model.SidebarAlbumNode
 import com.luminagallery.drive.domain.model.StoryCategory
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import com.luminagallery.drive.ui.components.AlbumOperationRequest
+import com.luminagallery.drive.ui.components.AlbumOperationsHost
+import com.luminagallery.drive.ui.components.AlbumQuickActionsSheet
 import com.luminagallery.drive.ui.components.BiometricLockHelper
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.CollectionCoverArtwork
@@ -183,6 +192,8 @@ import kotlinx.coroutines.launch
 
 private val SidebarEasing = OneUiMotion.FluidEasing
 
+internal fun resolveFolderPhotoColumns(gridColumns: Int): Int = gridColumns.coerceIn(1, 6)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FolderScreen(
@@ -216,6 +227,16 @@ fun FolderScreen(
         .collectAsStateWithLifecycle(initialValue = emptySet())
     val customCovers by appContainer.galleryExtrasRepository.customAlbumCoversFlow
         .collectAsStateWithLifecycle(initialValue = emptyMap())
+    val hiddenAlbumIds by appContainer.galleryExtrasRepository.hiddenAlbumIdsFlow
+        .collectAsStateWithLifecycle(initialValue = appContainer.galleryExtrasRepository.latestHiddenAlbumIds)
+    val allCollections by appContainer.albumOrganizationRepository.observeAllCollections()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+
+    var quickActionsTarget by remember { mutableStateOf<AlbumGridItem?>(null) }
+    var activeAlbumOperation by remember { mutableStateOf<AlbumOperationRequest?>(null) }
+    var pendingRenameCollection by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingMoveToCollectionItem by remember { mutableStateOf<AlbumGridItem?>(null) }
+    var pendingUnpinDriveFolder by remember { mutableStateOf<DriveFolder?>(null) }
 
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showFilterDialog by remember { mutableStateOf(false) }
@@ -424,11 +445,7 @@ fun FolderScreen(
         uiState.mediaItems.isEmpty()
     val canHaveSidebar = hasSidebarContent && !isFolderContainerOnly
     val effectiveShowSidebar = uiState.showSidebar && canHaveSidebar
-    val effectiveColumns = if (effectiveShowSidebar) {
-        (uiState.gridColumns - 1).coerceIn(1, 5)
-    } else {
-        uiState.gridColumns.coerceIn(1, 6)
-    }
+    val effectiveColumns = resolveFolderPhotoColumns(uiState.gridColumns)
 
     val sidebarMaxWidthDp = 94.dp
     val sidebarMaxWidthPx = with(density) { sidebarMaxWidthDp.toPx() }
@@ -1021,6 +1038,12 @@ fun FolderScreen(
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     viewModel.setSidebarVisible(false)
                                 },
+                                onLongClickAlbum = { folder ->
+                                    quickActionsTarget = AlbumGridItem.AlbumEntry(folder, sortOrder = 0)
+                                },
+                                onLongClickGroup = { node ->
+                                    quickActionsTarget = node.gridItem
+                                },
                                 onSelectAlbum = { id, name ->
                                     val performSwitch: () -> Unit = {
                                         if (id != uiState.folderId) {
@@ -1192,23 +1215,14 @@ fun FolderScreen(
                                         effectiveColumns
                                     }
                                     val pinchMinCols = if (isFolderContainerOnly) 2 else 1
-                                    val pinchMaxCols = when {
-                                        isFolderContainerOnly -> 5
-                                        effectiveShowSidebar -> 5
-                                        else -> 6
-                                    }
+                                    val pinchMaxCols = if (isFolderContainerOnly) 5 else 6
                                     PinchZoomGridContainer(
                                         currentColumns = pinchCurrentCols,
                                         onColumnsChange = { newCols ->
                                             if (isFolderContainerOnly) {
                                                 viewModel.setAlbumGridColumns(newCols)
                                             } else {
-                                                val persistedCols = if (effectiveShowSidebar) {
-                                                    (newCols + 1).coerceIn(1, 6)
-                                                } else {
-                                                    newCols.coerceIn(1, 6)
-                                                }
-                                                viewModel.setGridColumns(persistedCols)
+                                                viewModel.setGridColumns(resolveFolderPhotoColumns(newCols))
                                             }
                                         },
                                         minColumns = pinchMinCols,
@@ -1329,6 +1343,10 @@ fun FolderScreen(
                                                                         showDriveBadge = uiState.showCloudBadges && !folder.isLocal,
                                                                         compact = compactRow,
                                                                         onClick = { onOpenSubfolder(folder.id, folder.name) },
+                                                                        onLongClick = {
+                                                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                            quickActionsTarget = AlbumGridItem.AlbumEntry(folder, sortOrder = 0)
+                                                                        },
                                                                         modifier = Modifier.weight(1f)
                                                                     )
                                                                 } else {
@@ -1787,6 +1805,277 @@ fun FolderScreen(
             onCopiedMessage = viewModel::showMessage
         )
     }
+
+    quickActionsTarget?.let { target ->
+        val albumEntry = target as? AlbumGridItem.AlbumEntry
+        val targetFolder = albumEntry?.folder
+        val isTargetHidden = targetFolder != null && targetFolder.id in hiddenAlbumIds
+        val isTargetLocked = targetFolder != null && (targetFolder.isLocked || targetFolder.id in uiState.lockedAlbumIds)
+        val cachedDriveItems = remember(targetFolder?.id, uiState.folderId, uiState.mediaItems) {
+            if (targetFolder == null || targetFolder.isLocal) {
+                emptyList()
+            } else {
+                val cached = appContainer.galleryRepository.getCachedFolderMedia(targetFolder.id).orEmpty()
+                if (cached.isNotEmpty()) cached
+                else if (targetFolder.id == uiState.folderId) uiState.mediaItems
+                else emptyList()
+            }
+        }
+        val canToggleOffline = cachedDriveItems.isNotEmpty()
+        val isDriveOfflinePinned = canToggleOffline && cachedDriveItems.all { it.id in offlineIds }
+
+        AlbumQuickActionsSheet(
+            target = target,
+            isUnmeteredWifi = uiState.isUnmeteredWifi,
+            isHidden = isTargetHidden,
+            isLocked = isTargetLocked,
+            allCollections = allCollections,
+            isDriveOfflinePinned = isDriveOfflinePinned,
+            canToggleOffline = canToggleOffline,
+            onDismiss = { quickActionsTarget = null },
+            onMoveMedia = { folder ->
+                activeAlbumOperation = AlbumOperationRequest.MoveOrCopy(
+                    albums = listOf(folder),
+                    initialMoveMode = true
+                )
+            },
+            onCopyMedia = { folder ->
+                activeAlbumOperation = AlbumOperationRequest.MoveOrCopy(
+                    albums = listOf(folder),
+                    initialMoveMode = false
+                )
+            },
+            onRename = { item ->
+                when (item) {
+                    is AlbumGridItem.AlbumEntry -> {
+                        activeAlbumOperation = AlbumOperationRequest.RenameLocal(item.folder)
+                    }
+                    is AlbumGridItem.CollectionEntry -> {
+                        pendingRenameCollection = item.id to item.name
+                    }
+                }
+            },
+            onDeleteLocal = { folder ->
+                activeAlbumOperation = AlbumOperationRequest.DeleteLocal(listOf(folder))
+            },
+            onShareLocal = { folder ->
+                activeAlbumOperation = AlbumOperationRequest.ShareLocal(listOf(folder))
+            },
+            onToggleHide = { folder ->
+                val currentlyHidden = folder.id in hiddenAlbumIds
+                scope.launch {
+                    appContainer.galleryExtrasRepository.toggleHiddenAlbum(folder.id, currentlyHidden)
+                    viewModel.showMessage(
+                        if (currentlyHidden) "Unhid \"${folder.name}\"" else "Hid \"${folder.name}\""
+                    )
+                    if (!currentlyHidden && folder.id == uiState.folderId) {
+                        onNavigateBack()
+                    }
+                }
+            },
+            onToggleLock = { folder ->
+                val currentlyLocked = folder.isLocked || folder.id in uiState.lockedAlbumIds
+                activeAlbumOperation = AlbumOperationRequest.LockOrUnlock(
+                    album = folder,
+                    currentlyLocked = currentlyLocked
+                )
+            },
+            onMoveToCollection = { item ->
+                pendingMoveToCollectionItem = item
+            },
+            onUngroupCollection = { col ->
+                scope.launch {
+                    appContainer.albumOrganizationRepository.ungroupCollection(col.id)
+                    viewModel.showMessage("Ungrouped \"${col.name}\"")
+                }
+            },
+            onToggleOfflineDrive = { folder ->
+                scope.launch {
+                    if (isDriveOfflinePinned) {
+                        appContainer.offlineMediaManager.unpinFolderOffline(folder.id)
+                        viewModel.showMessage("Removed offline copies for ${folder.name}")
+                    } else {
+                        viewModel.showMessage("Downloading ${cachedDriveItems.size} items for offline viewing…")
+                        appContainer.offlineMediaManager.pinFolderOffline(
+                            folderId = folder.id,
+                            items = cachedDriveItems
+                        ).onSuccess { count ->
+                            viewModel.showMessage("Pinned $count item${if (count == 1) "" else "s"} offline")
+                        }.onFailure { err ->
+                            viewModel.showMessage(err.localizedMessage ?: "Offline download failed")
+                        }
+                    }
+                }
+            },
+            onUnpinDrive = { folder ->
+                pendingUnpinDriveFolder = folder
+            }
+        )
+    }
+
+    pendingMoveToCollectionItem?.let { item ->
+        val destinations = remember(allCollections, item) {
+            when (item) {
+                is AlbumGridItem.AlbumEntry -> allCollections
+                is AlbumGridItem.CollectionEntry -> {
+                    val blocked = buildSet {
+                        add(item.id)
+                        val childrenByParent = allCollections.groupBy { it.parentCollectionId }
+                        val queue = ArrayDeque(listOf(item.id))
+                        while (queue.isNotEmpty()) {
+                            val curr = queue.removeFirst()
+                            for (child in childrenByParent[curr].orEmpty()) {
+                                if (add(child.id)) queue.addLast(child.id)
+                            }
+                        }
+                    }
+                    allCollections.filter { it.id !in blocked }
+                }
+            }
+        }
+        ModalBottomSheet(
+            onDismissRequest = { pendingMoveToCollectionItem = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 20.dp)
+            ) {
+                Text(
+                    text = "Move to collection",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+                )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                ) {
+                    items(destinations, key = { it.id }) { dest ->
+                        ListItem(
+                            headlineContent = { Text(dest.name) },
+                            leadingContent = {
+                                Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null)
+                            },
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            modifier = Modifier.clickable {
+                                scope.launch {
+                                    val moved = appContainer.albumOrganizationRepository
+                                        .moveItemIntoCollection(item, dest.id)
+                                    viewModel.showMessage(
+                                        if (moved) "Moved \"${item.displayName}\" to ${dest.name}"
+                                        else "Cannot move a collection inside itself"
+                                    )
+                                }
+                                pendingMoveToCollectionItem = null
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    pendingRenameCollection?.let { (colId, currentName) ->
+        var edited by remember(colId) { mutableStateOf(currentName) }
+        AlertDialog(
+            onDismissRequest = { pendingRenameCollection = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(26.dp),
+            title = { Text("Rename collection") },
+            text = {
+                OutlinedTextField(
+                    value = edited,
+                    onValueChange = { edited = it },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = edited.isNotBlank(),
+                    onClick = {
+                        val trimmed = edited.trim()
+                        pendingRenameCollection = null
+                        scope.launch {
+                            appContainer.albumOrganizationRepository.renameCollection(colId, trimmed)
+                            viewModel.showMessage("Renamed to \"$trimmed\"")
+                        }
+                    }
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRenameCollection = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    pendingUnpinDriveFolder?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingUnpinDriveFolder = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(26.dp),
+            title = { Text("Remove Drive album?") },
+            text = {
+                Text(
+                    "Unpin \"${target.name}\" from your gallery? " +
+                        "Your files in Google Drive stay completely untouched."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingUnpinDriveFolder = null
+                        scope.launch {
+                            appContainer.manageRootsUseCase.unpin(target.id)
+                            viewModel.showMessage("Removed \"${target.name}\" from gallery")
+                            if (target.id == uiState.folderId) {
+                                onNavigateBack()
+                            }
+                        }
+                    }
+                ) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUnpinDriveFolder = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    AlbumOperationsHost(
+        request = activeAlbumOperation,
+        onDismissRequest = { activeAlbumOperation = null },
+        onOperationCompleted = { msg, completed, renamedTo ->
+            activeAlbumOperation = null
+            when {
+                completed is AlbumOperationRequest.RenameLocal &&
+                    completed.album.id == uiState.folderId &&
+                    !renamedTo.isNullOrBlank() -> {
+                    viewModel.onLocalAlbumRenamed(renamedTo)
+                }
+                completed is AlbumOperationRequest.DeleteLocal &&
+                    completed.albums.any { it.id == uiState.folderId } -> {
+                    viewModel.showMessage(msg)
+                    onNavigateBack()
+                }
+                completed is AlbumOperationRequest.LockOrUnlock &&
+                    !completed.currentlyLocked &&
+                    completed.album.id == uiState.folderId -> {
+                    viewModel.showMessage(msg)
+                    onNavigateBack()
+                }
+                else -> {
+                    viewModel.showMessage(msg)
+                }
+            }
+        },
+        onMessage = viewModel::showMessage
+    )
 }
 
 private data class ActivePhotoDragState(
@@ -2184,6 +2473,8 @@ private fun SamsungAlbumSidebarRail(
     onRegisterCollapsedGroup: (String, Rect) -> Unit,
     onClearCollapsedGroup: (String) -> Unit,
     onCollapseSidebar: () -> Unit,
+    onLongClickAlbum: (DriveFolder) -> Unit,
+    onLongClickGroup: (SidebarAlbumNode) -> Unit,
     onSelectAlbum: (folderId: String, folderName: String) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
@@ -2484,6 +2775,12 @@ private fun SamsungAlbumSidebarRail(
                                 onRegisterAlbumDropTarget = onRegisterAlbumDropTarget,
                                 onClearAlbumDropTarget = onClearAlbumDropTarget,
                                 onClick = { onSelectAlbum(selfEntry.folder.id, selfEntry.folder.name) },
+                                onLongClick = if (isPhotoDragActive) null else {
+                                    {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onLongClickAlbum(selfEntry.folder)
+                                    }
+                                },
                                 modifier = Modifier.luminaStaggeredReveal(
                                     key = "self_${selfEntry.folder.id}",
                                     index = 0,
@@ -2531,6 +2828,12 @@ private fun SamsungAlbumSidebarRail(
                                 onRegisterAlbumDropTarget = onRegisterAlbumDropTarget,
                                 onClearAlbumDropTarget = onClearAlbumDropTarget,
                                 onClick = { onSelectAlbum(entry.folder.id, entry.folder.name) },
+                                onLongClick = if (isPhotoDragActive) null else {
+                                    {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onLongClickAlbum(entry.folder)
+                                    }
+                                },
                                 modifier = staggerMod
                             )
                         } else {
@@ -2552,6 +2855,12 @@ private fun SamsungAlbumSidebarRail(
                                         currentPathIds = browsePathIds,
                                         tappedGroupId = nodeId
                                     )
+                                },
+                                onLongClick = if (isPhotoDragActive) null else {
+                                    {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onLongClickGroup(node)
+                                    }
                                 },
                                 modifier = staggerMod
                             )
@@ -2588,6 +2897,7 @@ private fun SidebarAlbumTile(
     onRegisterAlbumDropTarget: (DriveFolder, Rect) -> Unit,
     onClearAlbumDropTarget: (String) -> Unit,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isDropEligible = isPhotoDragActive && folder.isLocal && !folder.isLocked && !isActive
@@ -2643,6 +2953,7 @@ private fun SidebarAlbumTile(
             .oneUiClickable(
                 pressedScale = 0.93f,
                 hoveredScale = 1.02f,
+                onLongClick = onLongClick,
                 onClick = onClick
             )
             .padding(vertical = 2.dp, horizontal = 2.dp)
@@ -2740,6 +3051,7 @@ private fun SidebarGroupTile(
     onRegisterGroupRect: (Rect) -> Unit,
     onClearGroupRect: () -> Unit,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val nodeId = node.gridItem.itemId
@@ -2796,6 +3108,7 @@ private fun SidebarGroupTile(
             .oneUiClickable(
                 pressedScale = 0.93f,
                 hoveredScale = 1.02f,
+                onLongClick = onLongClick,
                 onClick = onClick
             )
             .padding(vertical = 2.dp, horizontal = 2.dp)

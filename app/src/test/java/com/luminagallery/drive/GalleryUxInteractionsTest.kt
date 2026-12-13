@@ -1,9 +1,14 @@
 package com.luminagallery.drive
 
+import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.data.repository.LocalFileOperationsManager
 import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.domain.model.AlbumGridItem
+import com.luminagallery.drive.domain.model.DriveFolder
 import com.luminagallery.drive.domain.model.UserPreferences
+import com.luminagallery.drive.ui.components.AlbumSelectionCapabilities
 import com.luminagallery.drive.ui.components.computeSteppedPinchColumns
+import com.luminagallery.drive.ui.screens.folder.resolveFolderPhotoColumns
 import com.luminagallery.drive.ui.screens.people.PeopleViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -108,5 +113,129 @@ class GalleryUxInteractionsTest {
         val r4 = PeopleViewModel.resolveCombineOrder(dragged = unnamedLarge, target = unnamedSmall)
         assertEquals("u2", r4.first.personId)
         assertEquals("u1", r4.second.personId)
+    }
+
+    @Test
+    fun folderPhotoColumns_staysIdenticalWhenSidebarToggles() {
+        for (cols in 1..6) {
+            assertEquals(cols, resolveFolderPhotoColumns(cols))
+        }
+        assertEquals(1, resolveFolderPhotoColumns(0))
+        assertEquals(6, resolveFolderPhotoColumns(9))
+    }
+
+    @Test
+    fun albumSelectionCapabilities_exposesMoveCopyDeleteRenameForLocalAlbums() {
+        fun fakeFolder(
+            id: String,
+            name: String,
+            isLocal: Boolean = true,
+            isLocked: Boolean = false
+        ) = DriveFolder(
+            id = id,
+            parentId = null,
+            name = name,
+            subfolderCount = 0,
+            mediaCount = 12,
+            coverThumbnailLink = null,
+            coverItemId = null,
+            modifiedTimeEpochMs = 1_000L,
+            isPinned = !isLocal,
+            isLocal = isLocal,
+            isLocked = isLocked
+        )
+
+        val localA = AlbumGridItem.AlbumEntry(fakeFolder("local_bucket_1", "Screenshots"), sortOrder = 0)
+        val localB = AlbumGridItem.AlbumEntry(fakeFolder("local_bucket_2", "Camera"), sortOrder = 1)
+        val lockedLocal = AlbumGridItem.AlbumEntry(fakeFolder("local_bucket_3", "Private", isLocked = true), sortOrder = 2)
+        val driveAlbum = AlbumGridItem.AlbumEntry(fakeFolder("drive_1", "Trips", isLocal = false), sortOrder = 3)
+        val virtualAll = AlbumGridItem.AlbumEntry(fakeFolder(LocalMediaRepository.LOCAL_BUCKET_ALL, "All Pictures"), sortOrder = 4)
+        val collection = AlbumGridItem.CollectionEntry(
+            id = "col_1",
+            name = "Work",
+            parentCollectionId = null,
+            childCount = 2,
+            totalMediaCount = 20,
+            previewCovers = emptyList(),
+            hasDriveChild = false,
+            sortOrder = 5
+        )
+
+        // Single unlocked local album -> Move, Copy, Delete, Rename, Share, Hide, Lock
+        val singleLocalCaps = AlbumSelectionCapabilities.from(
+            selectedItems = listOf(localA),
+            inCollection = false,
+            hasMoveToCollectionTargets = true
+        )
+        assertTrue(singleLocalCaps.canMoveMedia)
+        assertTrue(singleLocalCaps.canCopyMedia)
+        assertTrue(singleLocalCaps.canDeleteLocal)
+        assertTrue(singleLocalCaps.canRenameLocal)
+        assertTrue(singleLocalCaps.canShareLocal)
+        assertTrue(singleLocalCaps.canHide)
+        assertTrue(singleLocalCaps.canLockOrUnlock)
+        assertFalse(singleLocalCaps.canGroup)
+
+        // Two local albums -> Move, Copy, Delete, Share, Group, Hide; Rename disabled
+        val multiLocalCaps = AlbumSelectionCapabilities.from(
+            selectedItems = listOf(localA, localB),
+            inCollection = false,
+            hasMoveToCollectionTargets = false
+        )
+        assertTrue(multiLocalCaps.canMoveMedia)
+        assertTrue(multiLocalCaps.canCopyMedia)
+        assertTrue(multiLocalCaps.canDeleteLocal)
+        assertTrue(multiLocalCaps.canGroup)
+        assertFalse(multiLocalCaps.canRename)
+        assertFalse(multiLocalCaps.canLockOrUnlock)
+
+        // Locked local album -> Unlock only (no direct Move/Copy/Delete/Rename)
+        val lockedCaps = AlbumSelectionCapabilities.from(
+            selectedItems = listOf(lockedLocal),
+            inCollection = false,
+            hasMoveToCollectionTargets = true
+        )
+        assertFalse(lockedCaps.canMoveMedia)
+        assertFalse(lockedCaps.canCopyMedia)
+        assertFalse(lockedCaps.canDeleteLocal)
+        assertFalse(lockedCaps.canRename)
+        assertTrue(lockedCaps.canLockOrUnlock)
+        assertTrue(lockedCaps.singleAlbumIsLocked)
+
+        // Virtual bucket -> never Move/Copy/Delete/Rename/Lock
+        val virtualCaps = AlbumSelectionCapabilities.from(
+            selectedItems = listOf(virtualAll),
+            inCollection = false,
+            hasMoveToCollectionTargets = false
+        )
+        assertFalse(virtualCaps.canMoveMedia)
+        assertFalse(virtualCaps.canCopyMedia)
+        assertFalse(virtualCaps.canDeleteLocal)
+        assertFalse(virtualCaps.canRename)
+        assertFalse(virtualCaps.canLockOrUnlock)
+
+        // Drive album -> Remove, Hide, Lock; no local Move/Copy/Delete
+        val driveCaps = AlbumSelectionCapabilities.from(
+            selectedItems = listOf(driveAlbum),
+            inCollection = true,
+            hasMoveToCollectionTargets = true
+        )
+        assertFalse(driveCaps.canMoveMedia)
+        assertFalse(driveCaps.canDeleteLocal)
+        assertTrue(driveCaps.canRemoveDrive)
+        assertTrue(driveCaps.canMoveOut)
+        assertTrue(driveCaps.canHide)
+        assertTrue(driveCaps.canLockOrUnlock)
+
+        // Collection -> Rename, Ungroup, MoveOut
+        val colCaps = AlbumSelectionCapabilities.from(
+            selectedItems = listOf(collection),
+            inCollection = true,
+            hasMoveToCollectionTargets = true
+        )
+        assertTrue(colCaps.canRenameCollection)
+        assertTrue(colCaps.canUngroup)
+        assertTrue(colCaps.canMoveOut)
+        assertFalse(colCaps.canMoveMedia)
     }
 }
