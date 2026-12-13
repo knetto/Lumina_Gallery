@@ -8272,8 +8272,13 @@ object FaceClusteringEngine {
         val pulledByAnchorItem = HashMap<String, LinkedHashMap<String, PossibleFaceMatch>>()
         for (face in candidateFaces) {
             if (isHuman && face.ageBand == FaceAgeBand.INFANT_OR_TODDLER) continue
-            val source = clustersById[face.sourcePersonId] ?: continue
-            if (source.entityKind != kind || source.isNamed || source.sampleCount > maxSourceSampleCount) continue
+            val isUnlinked = face.sourcePersonId.isEmpty()
+            val source = if (isUnlinked) null else (clustersById[face.sourcePersonId] ?: continue)
+            if (source != null) {
+                if (source.entityKind != kind || source.isNamed || source.sampleCount > maxSourceSampleCount) continue
+            } else if (!isHuman) {
+                continue
+            }
             val qInv = computeInvNorm(face.embedding)
             if (qInv <= 0f) continue
 
@@ -8281,7 +8286,7 @@ object FaceClusteringEngine {
                 photoEpochMs = face.photoEpochMs,
                 coOccurringAdultIds = face.coOccurringAdultIds
             )
-            val forbidden = setOf(face.sourcePersonId)
+            val forbidden = if (isUnlinked) emptySet() else setOf(face.sourcePersonId)
             val bestMatch = if (isHuman) {
                 findBestMatchingCluster(
                     embedding = face.embedding,
@@ -8308,15 +8313,17 @@ object FaceClusteringEngine {
             } ?: continue
 
             val anchor = anchorById[bestMatch.personId] ?: continue
-            if (face.sourcePersonId == anchor.personId || face.embedding.size != anchor.centroid.size) continue
+            if ((!isUnlinked && face.sourcePersonId == anchor.personId) || face.embedding.size != anchor.centroid.size) continue
             val excludedPhotos = excludedPhotoIdsByAnchor[anchor.personId].orEmpty()
             if (face.itemId in anchor.photoIds || face.itemId in excludedPhotos) continue
-            if (isRejectedPair(anchor, source, rejectedPairs)) continue
-            if (source.personId in anchor.cannotLinkPersonIds ||
-                anchor.personId in source.cannotLinkPersonIds ||
-                (anchor.photoIds.isNotEmpty() && source.photoIds.any { it in anchor.photoIds })
-            ) {
-                continue
+            if (source != null) {
+                if (isRejectedPair(anchor, source, rejectedPairs)) continue
+                if (source.personId in anchor.cannotLinkPersonIds ||
+                    anchor.personId in source.cannotLinkPersonIds ||
+                    (anchor.photoIds.isNotEmpty() && source.photoIds.any { it in anchor.photoIds })
+                ) {
+                    continue
+                }
             }
             if (!passesRetroactiveStrictFloor(face, anchor, bestMatch.rawVisualSimilarity, bestMatch.similarity, calibrations)) {
                 continue

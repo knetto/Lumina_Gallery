@@ -962,4 +962,71 @@ class GroupAndAnimalSearchTest {
         assertEquals(0.51f, FaceClusteringEngine.ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD, 1e-4f)
         assertEquals(0.56f, FaceClusteringEngine.ARCFACE_AUTO_CONSOLIDATE_SINGLE_THRESHOLD, 1e-4f)
     }
+
+    @Test
+    fun retroactivePullMatchesUnlinkedFacesToEstablishedAnchorWhileBlockingSamePhotoDuplicates() {
+        val baseAnchorEmb = FloatArray(512) { idx -> if (idx == 0) 1f else 0f }
+        val orthogonalRival = FloatArray(512) { idx -> if (idx == 1) 1f else 0f }
+        val samePersonUnlinkedEmb = FaceClusteringEngine.l2Normalize(
+            FloatArray(512) { idx -> if (idx == 0) 0.85f else if (idx == 2) 0.52f else 0f }
+        )
+        val samePersonSmall3Emb = FaceClusteringEngine.l2Normalize(
+            FloatArray(512) { idx -> if (idx == 0) 0.85f else if (idx == 3) 0.52f else 0f }
+        )
+        val threePhotoClusterCentroid = FaceClusteringEngine.l2Normalize(
+            FloatArray(512) { idx -> if (idx == 0) 0.55f else if (idx == 3) 0.835f else 0f }
+        )
+
+        val anchor = FaceClusteringEngine.ClusterCandidate(
+            personId = "anchor_alice",
+            centroid = baseAnchorEmb,
+            sampleCount = 6,
+            isNamed = true,
+            photoIds = setOf("photo_1", "photo_2", "photo_3", "photo_4", "photo_5", "photo_6")
+        )
+        val rival = FaceClusteringEngine.ClusterCandidate(
+            personId = "anchor_bob",
+            centroid = orthogonalRival,
+            sampleCount = 6,
+            isNamed = true,
+            photoIds = setOf("bob_1", "bob_2", "bob_3", "bob_4", "bob_5", "bob_6")
+        )
+        val threePhotoUnnamed = FaceClusteringEngine.ClusterCandidate(
+            personId = "small_unnamed_3",
+            centroid = threePhotoClusterCentroid,
+            sampleCount = 3,
+            isNamed = false,
+            photoIds = setOf("u1", "u2", "u3")
+        )
+
+        val unlinkedGroupFace = FaceClusteringEngine.RetroactiveFaceCandidate(
+            faceId = "face_group_unlinked__bg_unlinked_",
+            itemId = "photo_group_7",
+            sourcePersonId = "",
+            embedding = samePersonUnlinkedEmb,
+            qualityScore = 0.82f
+        )
+        val duplicateInSamePhoto = unlinkedGroupFace.copy(
+            faceId = "face_dup__bg_unlinked_",
+            itemId = "photo_1"
+        )
+        val small3Face = FaceClusteringEngine.RetroactiveFaceCandidate(
+            faceId = "face_small3_1",
+            itemId = "u1",
+            sourcePersonId = "small_unnamed_3",
+            embedding = samePersonSmall3Emb,
+            qualityScore = 0.84f
+        )
+
+        val pulled = FaceClusteringEngine.findRetroactiveFacesForAnchorsBatch(
+            anchors = listOf(anchor),
+            allClusters = listOf(anchor, rival, threePhotoUnnamed),
+            candidateFaces = listOf(unlinkedGroupFace, duplicateInSamePhoto, small3Face),
+            maxSourceSampleCount = 3
+        )
+        val pulledIds = pulled["anchor_alice"].orEmpty().map { it.faceId }.toSet()
+        assertTrue("Expected unlinked group face to pull into matching anchor, got $pulledIds", "face_group_unlinked__bg_unlinked_" in pulledIds)
+        assertTrue("Expected 3-photo unnamed face to pull with maxSourceSampleCount=3, got $pulledIds", "face_small3_1" in pulledIds)
+        assertFalse("Same-photo duplicate must not pull into anchor", "face_dup__bg_unlinked_" in pulledIds)
+    }
 }

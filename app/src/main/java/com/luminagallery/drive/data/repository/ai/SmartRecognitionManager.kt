@@ -3171,6 +3171,9 @@ class SmartRecognitionManager(
 
             if (unindexedAll.isEmpty()) {
                 runCatching { reconcileSavedPersonMemoriesLocked() }
+                if (!isScanStopRequested(shouldStop) && smartDao.getUnlinkedActiveFacesSync().isNotEmpty()) {
+                    runCatching { consolidateSplitClusters() }
+                }
                 val semanticRemaining = if (semanticSearchEngine.isAvailable && !isScanStopRequested(shouldStop)) {
                     backfillSemanticEmbeddingsIfNeeded(
                         allEligible = allEligible,
@@ -3813,7 +3816,7 @@ class SmartRecognitionManager(
 
             // Post-scan durable memory restoration (names, combines, covers) & split cluster consolidation
             // Skip heavy global consolidation when the user paused so Pause finishes immediately!
-            if (newlyIndexedCount > 0 && !pausedNow) {
+            if (!pausedNow && (newlyIndexedCount > 0 || smartDao.getUnlinkedActiveFacesSync().isNotEmpty())) {
                 runCatching { reconcileSavedPersonMemoriesLocked() }
                 runCatching { consolidateSplitClusters() }
             }
@@ -8017,12 +8020,32 @@ class SmartRecognitionManager(
             emptyList()
         } else {
             prepared
-                .filter {
-                    it.faceIndex !in assignedPersonByFaceIdx &&
-                        !it.isSideProfileOnly &&
-                        !it.isBackgroundPasserby &&
-                        !it.isViewerOnlyRecovery &&
-                        !it.isUnclearBlurryOnly
+                .filter { pf ->
+                    if (pf.faceIndex in assignedPersonByFaceIdx) return@filter false
+                    val normalPrimary = !pf.isSideProfileOnly &&
+                        !pf.isBackgroundPasserby &&
+                        !pf.isViewerOnlyRecovery &&
+                        !pf.isUnclearBlurryOnly
+                    val viewerVisibleGroupFace = !item.isVideo &&
+                        pf.embedding.isNotEmpty() &&
+                        shouldShowUnlinkedBackgroundFace(
+                            hasAssignedPerson = false,
+                            isVideo = item.isVideo,
+                            isDistantBystander = salienceByFaceIdx[pf.faceIndex]?.isDistantBystander == true,
+                            sceneType = salienceByFaceIdx[pf.faceIndex]?.sceneType
+                                ?: FaceClusteringEngine.PhotoSceneType.STANDARD_OR_CROWD,
+                            isViewerOnlyRecovery = pf.isViewerOnlyRecovery,
+                            isBackgroundPasserby = pf.isBackgroundPasserby,
+                            confirmedFace = pf.confirmedFace,
+                            isSideProfileOnly = pf.isSideProfileOnly,
+                            isUnclearBlurryOnly = pf.isUnclearBlurryOnly,
+                            aiSubjectSaliency = pf.aiSubjectSaliency,
+                            aiDepthScore = pf.aiDepthScore,
+                            isDepictedIdentityOnly = pf.isDepictedIdentityOnly,
+                            isNonCameraClutterPhoto = isNonCameraClutterPhoto,
+                            isPrintedPortraitLayout = isPrintedPortraitLayout
+                        )
+                    normalPrimary || viewerVisibleGroupFace
                 }
                 .sortedByDescending { it.quality }
         }
@@ -8124,16 +8147,17 @@ class SmartRecognitionManager(
                         "yolo=${"%.2f".format(Locale.US, pf.yoloPersonScore)} pH=${"%.2f".format(Locale.US, pf.matchedPersonHeight)} scrfd=${"%.2f".format(Locale.US, pf.scrfdConfidence)} " +
                         "real=${"%.2f".format(Locale.US, pf.juryRealHumanProb)} minPx=${"%.1f".format(Locale.US, pf.minSidePx)} group=$hasGroupEvidence"
                 }
-                if (pf.isBackgroundPasserby &&
+                if ((pf.isBackgroundPasserby || showUnlinkedBackground) &&
                     !pf.isUnclearBlurryOnly &&
                     !isNonCameraClutterPhoto &&
                     outBackgroundMemories != null &&
-                    isReadableBackgroundPasserbyForKnownMatch(
+                    pf.embedding.isNotEmpty() &&
+                    (showUnlinkedBackground || isReadableBackgroundPasserbyForKnownMatch(
                         box = pf.box,
                         sharpnessScore = pf.sharpnessScore,
                         edgeAcuityScore = pf.edgeAcuityScore,
                         verifiedFaceMinSidePx = if (pf.confirmedFace && pf.scrfdConfidence >= 0.78f) pf.minSidePx else 0f
-                    )
+                    ))
                 ) {
                     unmatchedReadableBackgrounds.add(pf)
                 }
@@ -13464,7 +13488,11 @@ class SmartRecognitionManager(
                 }
                 val pulledCount = pullRetroactiveFacesForEstablishedAnchors()
                 val promotedBgCount = promoteBackgroundMatchesForRecurringPeople()
-                GlobalOptimizeResult(mergedClustersCount = mergedCount, pulledFacesCount = pulledCount + promotedBgCount)
+                val promotedUnlinkedCount = promoteRemainingUnlinkedFacesToClusters()
+                GlobalOptimizeResult(
+                    mergedClustersCount = mergedCount,
+                    pulledFacesCount = pulledCount + promotedBgCount + promotedUnlinkedCount
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (oom: OutOfMemoryError) {
@@ -13515,18 +13543,30 @@ class SmartRecognitionManager(
             val smallUnnamedIds = sameKind
                 .filter { it.name.isBlank() && it.sampleCount <= 3 }
                 .map { it.personId }
-            if (smallUnnamedIds.isEmpty()) continue
+            val isHumanKind = entityKind == PersonClusterEntity.KIND_HUMAN
+            val unlinkedHumans = if (isHumanKind) {
+                smartDao.getUnlinkedActiveFacesSync().filter { it.embeddingBlob.isNotEmpty() }
+            } else {
+                emptyList()
+            }
+            if (smallUnnamedIds.isEmpty() && unlinkedHumans.isEmpty()) continue
 
             val kindCands = buildClusterCandidatesForConsolidation(sameKind).map { cand ->
                 val comps = companionsByPerson[cand.personId]
                 if (comps.isNullOrEmpty()) cand else cand.copy(companionAdultCounts = comps)
             }
             val kindCandById = kindCands.associateBy { it.personId }
-            val isPetKind = entityKind != PersonClusterEntity.KIND_HUMAN
-            val fullFacePool = smallUnnamedIds.chunked(250).flatMap { chunk ->
-                smartDao.getFacesForPersons(chunk)
-            }.mapNotNull { f ->
-                val pid = f.personId ?: return@mapNotNull null
+            val isPetKind = !isHumanKind
+            val clusteredFaces = if (smallUnnamedIds.isNotEmpty()) {
+                smallUnnamedIds.chunked(250).flatMap { chunk ->
+                    smartDao.getFacesForPersons(chunk)
+                }
+            } else {
+                emptyList()
+            }
+            val fullFacePool = (clusteredFaces + unlinkedHumans).mapNotNull { f ->
+                val pid = f.personId.orEmpty()
+                if (pid.isEmpty() && isPetKind) return@mapNotNull null
                 val emb = FaceClusteringEngine.decodeEmbedding(f.embeddingBlob)
                 if (emb.isEmpty()) return@mapNotNull null
                 FaceClusteringEngine.RetroactiveFaceCandidate(
@@ -13561,7 +13601,8 @@ class SmartRecognitionManager(
                 candidateFaces = fullFacePool,
                 excludedPhotoIdsByAnchor = excludedByAnchorId,
                 rejectedPairs = rejectedPairs,
-                maxPullsPerAnchor = 24
+                maxPullsPerAnchor = 24,
+                maxSourceSampleCount = 3
             )
             if (pullsByAnchor.isNotEmpty()) {
                 val touchedSources = HashSet<String>()
@@ -13571,7 +13612,9 @@ class SmartRecognitionManager(
                         if (pulls.isEmpty()) continue
                         for (pull in pulls) {
                             smartDao.reassignSingleFace(pull.faceId, anchorId)
-                            touchedSources.add(pull.sourcePersonId)
+                            if (pull.sourcePersonId.isNotBlank()) {
+                                touchedSources.add(pull.sourcePersonId)
+                            }
                         }
                         updatedAnchors.add(anchorId)
                         totalPulled += pulls.size
@@ -13585,6 +13628,67 @@ class SmartRecognitionManager(
             clusterMutationEpoch.incrementAndGet()
         }
         return totalPulled
+    }
+
+    /**
+     * Converts any still-stranded viewer-only unlinked faces (`personId == null`) into 1-photo
+     * unnamed human clusters so every face visible in the photo viewer also appears in People
+     * and can be grouped or named cleanly.
+     */
+    private suspend fun promoteRemainingUnlinkedFacesToClusters(): Int {
+        val unlinked = smartDao.getUnlinkedActiveFacesSync()
+        if (unlinked.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val newClusters = ArrayList<PersonClusterEntity>(unlinked.size)
+        val reassignments = ArrayList<Pair<String, String>>(unlinked.size)
+        for (face in unlinked) {
+            val emb = FaceClusteringEngine.decodeEmbedding(face.embeddingBlob)
+            if (emb.isEmpty()) continue
+            val normEmb = FaceClusteringEngine.l2Normalize(emb)
+            val newId = "person_${UUID.randomUUID().toString().take(12)}"
+            val validEpoch = face.photoEpochMs.coerceAtLeast(0L)
+            val band = FaceClusteringEngine.FaceAgeBand.fromStorageKey(face.ageBand)
+            val initialPrototypes = listOf(
+                FaceClusteringEngine.FacePrototype(
+                    embedding = normEmb,
+                    ageBand = band,
+                    minEpochMs = validEpoch,
+                    maxEpochMs = validEpoch,
+                    sampleCount = 1
+                )
+            )
+            newClusters.add(
+                PersonClusterEntity(
+                    personId = newId,
+                    name = "",
+                    isHidden = false,
+                    isFavorite = false,
+                    coverFaceId = face.faceId,
+                    coverPhotoId = face.itemId,
+                    coverCropPath = face.cropPath,
+                    centroidBlob = FaceClusteringEngine.encodeEmbedding(normEmb),
+                    sampleCount = 1,
+                    updatedAtEpochMs = now,
+                    memoryId = null,
+                    entityKind = PersonClusterEntity.KIND_HUMAN,
+                    ageBand = band.storageKey,
+                    minPhotoEpochMs = validEpoch,
+                    maxPhotoEpochMs = validEpoch,
+                    prototypesBlob = FaceClusteringEngine.encodePrototypes(initialPrototypes),
+                    negativePrototypesBlob = ByteArray(0)
+                )
+            )
+            reassignments.add(face.faceId to newId)
+        }
+        if (newClusters.isEmpty()) return 0
+        database.withTransaction {
+            smartDao.upsertPersons(newClusters)
+            for ((faceId, newPersonId) in reassignments) {
+                smartDao.reassignSingleFace(faceId, newPersonId)
+            }
+        }
+        clusterMutationEpoch.incrementAndGet()
+        return newClusters.size
     }
 
     private fun createNewCluster(

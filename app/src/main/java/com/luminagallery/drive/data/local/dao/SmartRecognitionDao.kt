@@ -230,6 +230,9 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM detected_faces WHERE isExcludedByUser = 1 AND personId IS NULL")
     suspend fun getExcludedOrphanFacesSync(): List<DetectedFaceEntity>
 
+    @Query("SELECT * FROM detected_faces WHERE personId IS NULL AND isExcludedByUser = 0 AND faceId GLOB '*$UNLINKED_BACKGROUND_FACE_SUFFIX'")
+    suspend fun getUnlinkedActiveFacesSync(): List<DetectedFaceEntity>
+
     @Upsert
     suspend fun upsertFaces(faces: List<DetectedFaceEntity>)
 
