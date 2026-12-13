@@ -1551,25 +1551,11 @@ internal fun ViewerFaceHighlightOverlay(
         orderedLocalizedFaces.mapNotNull { item ->
             val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, effectiveImageRect)
             if (r.width < 4f || r.height < 4f) return@mapNotNull null
-            val anchorRect = if (item.isPet) {
-                val maskRect = subjectPixelMasksByFaceId[item.faceId]?.let { pm ->
-                    FaceOverlayGeometry.mapNormalizedBoxToScreen(pm.cropBox, effectiveImageRect)
-                }
-                val contourRect = faceContoursByFaceId[item.faceId]?.takeIf { it.size >= 12 }?.let { normPts ->
-                    val screenPts = FaceOverlayGeometry.mapNormalizedContourToScreen(normPts, effectiveImageRect)
-                    if (screenPts.isNotEmpty()) {
-                        Rect(
-                            left = screenPts.minOf { it.x },
-                            top = screenPts.minOf { it.y },
-                            right = screenPts.maxOf { it.x },
-                            bottom = screenPts.maxOf { it.y }
-                        )
-                    } else null
-                }
-                maskRect ?: contourRect ?: FaceOverlayGeometry.expandFocusBracketRect(r, bounds = effectiveImageRect, isPet = true)
-            } else {
-                FaceOverlayGeometry.expandFocusBracketRect(r, bounds = effectiveImageRect, isPet = false)
-            }
+            val anchorRect = FaceOverlayGeometry.expandFocusBracketRect(
+                r,
+                bounds = effectiveImageRect,
+                isPet = item.isPet
+            )
             val isScanningThis = scanningFaceId == item.faceId
             val isMainSubject = item.faceId in mainFaceIds
             val extraBadgePx = if (item.isPet && !item.cropPath.isNullOrBlank()) 14f else 0f
@@ -1804,20 +1790,6 @@ internal fun ViewerFaceHighlightOverlay(
                 val isScanningThis = scanningFaceId == item.faceId
                 val isMainSubject = item.faceId in mainFaceIds
                 val isGroupSelection = useGroupLayout && item.faceId == highlightedGroupFaceId && !isScanningThis
-
-                if (item.isPet && !isGroupSelection) {
-                    val pixelMask = subjectPixelMasksByFaceId[item.faceId]
-                    if (pixelMask != null && !pixelMask.alphaBitmap.isRecycled && !pixelMask.edgeBitmap.isRecycled) {
-                        drawShimmerPixelMask(
-                            mask = pixelMask,
-                            imageRect = effectiveImageRect,
-                            shimmerPhase = shimmerPhase,
-                            isAccent = isMainSubject,
-                            isScanning = isScanningThis
-                        )
-                        continue
-                    }
-                }
 
                 drawCameraFocusBrackets(
                     rect = r,

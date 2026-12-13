@@ -106,8 +106,8 @@ object FaceClusteringEngine {
     const val RECURRING_PERSON_MIN_SPAN_MS: Long = 30_000L
     const val ARCFACE_UNCLEAR_BLURRY_MIN_RAW_SIM: Float = 0.50f
     const val ARCFACE_UNCLEAR_BLURRY_MIN_EFF_SIM: Float = 0.52f
-    const val ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD: Float = 0.54f
-    const val ARCFACE_AUTO_CONSOLIDATE_SINGLE_THRESHOLD: Float = 0.60f
+    const val ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD: Float = 0.51f
+    const val ARCFACE_AUTO_CONSOLIDATE_SINGLE_THRESHOLD: Float = 0.56f
     const val ARCFACE_AUTO_CONSOLIDATE_CHILD_MULTI_THRESHOLD: Float = 0.64f
     const val ARCFACE_AUTO_CONSOLIDATE_CHILD_SINGLE_THRESHOLD: Float = 0.68f
     const val ARCFACE_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.37f
@@ -186,7 +186,8 @@ object FaceClusteringEngine {
         val scenePersonCount: Int = 0,
         val aiDepthScore: Float = -1f,
         val rawFeatureNorm: Float = 0f,
-        val yoloPersonScore: Float = -1f
+        val yoloPersonScore: Float = -1f,
+        val sceneForegroundDepth: Float = -1f
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -2004,12 +2005,17 @@ object FaceClusteringEngine {
     ): Boolean {
         if (decision.tier != FaceSalienceTier.PRIMARY_SUBJECT) return false
         if (decision.isPosedGroupMember) return false
-        if (face.aiSubjectSaliency !in 0f..0.12f) return false
-        if (face.aiDepthScore !in 0f..0.24f) return false
+        if (face.aiSubjectSaliency !in 0f..0.14f) return false
+        val isDeepVsSceneFg = face.sceneForegroundDepth >= 0.55f &&
+            face.aiDepthScore in 0f..0.34f &&
+            (face.sceneForegroundDepth - face.aiDepthScore) >= 0.28f
+        if (face.aiDepthScore !in 0f..0.28f && !isDeepVsSceneFg) return false
         if (face.box.width >= maxPhotoRelWidth * 0.58f) return false
         val nearEdgeOrSmallBody = face.box.centerX <= 0.16f || face.box.centerX >= 0.84f ||
             (face.matchedPersonHeight > 0f && face.matchedPersonHeight <= 0.30f)
-        return nearEdgeOrSmallBody
+        val softSmallOrSceneDeep = (face.sharpnessScore in 0.001f..10.0f && face.box.width < 0.065f) ||
+            isDeepVsSceneFg
+        return nearEdgeOrSmallBody || softSmallOrSceneDeep
     }
 
     internal fun evaluateSemanticGroupRoleTieBreaker(
@@ -2118,6 +2124,7 @@ object FaceClusteringEngine {
                 (b.sharpnessScore <= 0f || b.sharpnessScore >= 8.5f ||
                     (b.rawFeatureNorm >= 22.0f && (b.edgeAcuityScore <= 0f || b.edgeAcuityScore >= 20f)))
 
+        val seedMinDepth = seeds.filter { it.aiDepthScore >= 0f }.minOfOrNull { it.aiDepthScore } ?: -1f
         val visited = HashSet<Int>(faces.size * 2)
         val queue = kotlin.collections.ArrayDeque<FaceSalienceInput>(faces.size)
         for (s in seeds) {
@@ -2128,6 +2135,9 @@ object FaceClusteringEngine {
             if (a.aiDepthScore < 0f) continue
             for (b in faces) {
                 if (b.index in visited || b.aiDepthScore < 0f || !isCredibleGroupNode(b)) continue
+                val chainSaliencyOk = b.aiSubjectSaliency < 0f || b.aiSubjectSaliency >= 0.08f || a.aiSubjectSaliency >= 0.40f
+                val withinSeedDepthBand = seedMinDepth < 0f || b.aiDepthScore >= seedMinDepth - 0.28f
+                if (!chainSaliencyOk || !withinSeedDepthBand) continue
                 val depthDiff = abs(a.aiDepthScore - b.aiDepthScore)
                 val yDiff = abs(a.box.centerY - b.box.centerY)
                 val xDiff = abs(a.box.centerX - b.box.centerX)
@@ -2509,6 +2519,9 @@ object FaceClusteringEngine {
         val isNonFaceMainSubjectScene = !isCoherentGroupScene &&
             maxMaskFgFraction >= 0.05f &&
             maxPhotoSaliency in 0f..0.24f
+        val sceneForegroundDepth = faces.mapNotNull { f ->
+            f.sceneForegroundDepth.takeIf { it >= 0f }
+        }.maxOrNull() ?: -1f
         val foregroundAnchors = if (!isCoherentGroupScene && !isNonFaceMainSubjectScene && faces.size >= 2) {
             faces.filter { f ->
                 (f.aiSubjectSaliency >= 0.58f &&
@@ -2611,12 +2624,28 @@ object FaceClusteringEngine {
                 f.aiSubjectSaliency in 0f..0.15f &&
                 relW < 0.065f &&
                 f.matchedPersonHeight < 0.38f
-            val nonFaceSceneBystander = isNonFaceMainSubjectScene &&
+            val hasDeepNonFaceFgDepth = isNonFaceMainSubjectScene &&
+                sceneForegroundDepth >= 0.50f &&
+                f.aiDepthScore in 0f..0.48f &&
+                (sceneForegroundDepth - f.aiDepthScore) >= 0.26f
+            val nonFaceEdgeOrSoftBystander = isNonFaceMainSubjectScene &&
+                f.aiSubjectSaliency in 0f..0.18f &&
+                relW < 0.072f &&
+                f.matchedPersonHeight < 0.45f &&
+                (nearOuterBorder ||
+                    (f.sharpnessScore in 0.001f..10.5f) ||
+                    hasDeepNonFaceFgDepth) &&
+                (f.aiDepthScore < 0f || f.aiDepthScore <= 0.52f) &&
+                (!f.ageBand.isYouth || hasDeepNonFaceFgDepth || nearOuterBorder ||
+                    (relW < 0.052f && f.aiDepthScore in 0f..0.38f))
+            val nonFaceSceneBystander = (isNonFaceMainSubjectScene &&
                 f.aiSubjectSaliency in 0f..0.15f &&
                 relW < 0.075f &&
-                f.matchedPersonHeight < 0.45f &&
-                (!f.ageBand.isYouth || (relW < 0.045f && f.aiDepthScore in 0f..0.32f)) &&
-                ((f.aiDepthScore in 0f..0.42f) || (f.aiDepthScore < 0f && f.matchedPersonHeight < 0.34f))
+                (f.matchedPersonHeight < 0.45f ||
+                    (hasDeepNonFaceFgDepth && (sceneForegroundDepth - f.aiDepthScore) >= 0.30f && f.matchedPersonHeight < 0.52f)) &&
+                (!f.ageBand.isYouth || hasDeepNonFaceFgDepth || (relW < 0.050f && f.aiDepthScore in 0f..0.38f)) &&
+                ((f.aiDepthScore in 0f..0.44f) || (f.aiDepthScore < 0f && f.matchedPersonHeight < 0.34f))) ||
+                nonFaceEdgeOrSoftBystander
             val deepGroupEdgeBystander = maxPhotoSaliency >= 0.65f &&
                 f.aiSubjectSaliency in 0f..0.12f &&
                 f.aiDepthScore in 0f..0.20f &&
@@ -7375,8 +7404,14 @@ object FaceClusteringEngine {
                 }
 
                 // If matching primarily via a sub-prototype (e.g. cosplay/glasses or pet pose prototype),
-                // require +0.02 extra confidence so sub-prototypes only bridge genuinely crisp identity matches.
-                val effectiveThreshold = if (centroidSim < threshold) threshold + 0.02f else threshold
+                // require extra confidence so sub-prototypes only bridge crisp identity matches, while
+                // letting well-established adult anchors (4+ samples) absorb cross-angle/lighting photos.
+                val subProtoPenalty = if (!isHuman || target.ageBand.isYouth || source.ageBand.isYouth || target.sampleCount < 4) {
+                    0.02f
+                } else {
+                    0.01f
+                }
+                val effectiveThreshold = if (centroidSim < threshold) threshold + subProtoPenalty else threshold
                 if (sim < effectiveThreshold) continue
 
                 // Mutual nearest-neighbor & rival ambiguity anti-hijack check: do not absorb `source`
@@ -8059,8 +8094,12 @@ object FaceClusteringEngine {
     ): Boolean {
         val isHuman = anchor.entityKind == PersonClusterEntity.KIND_HUMAN
         val anchorDim = anchor.centroid.size
-        val extraStrictBump = 0.015f
         val isYouthRetro = isHuman && (anchor.ageBand.isYouth || face.ageBand.isYouth)
+        val extraStrictBump = if (isHuman && !isYouthRetro && (anchor.isNamed || anchor.sampleCount >= 5)) {
+            0.005f
+        } else {
+            0.015f
+        }
         val strictFloor = if (isHuman) {
             val centroidReq = requiredMatchThresholdOrNull(face.ageBand, face.qualityScore, face.photoEpochMs, anchor)
             val protoReq = anchor.prototypes
@@ -8917,11 +8956,11 @@ object FaceClusteringEngine {
                             else AUTO_CONSOLIDATE_CHILD_SINGLE_THRESHOLD
                         }
                     a.sampleCount >= 2 && b.sampleCount >= 2 ->
-                        if (arcFace) 0.49f else 0.64f
+                        if (arcFace) 0.475f else 0.64f
                     a.sampleCount >= 2 || b.sampleCount >= 2 ->
-                        if (arcFace) 0.51f else 0.67f
+                        if (arcFace) 0.495f else 0.67f
                     else ->
-                        if (arcFace) 0.55f else 0.70f
+                        if (arcFace) 0.535f else 0.70f
                 }
                 val exFloor = when {
                     isHuman && arcFace -> (base - 0.06f).coerceAtLeast(0.42f)
@@ -8987,7 +9026,12 @@ object FaceClusteringEngine {
                         val winner = bestAnchor ?: continue
                         val (edgeTh, exFloor, _) = pairThresholds(winner, tail)
                         val centroidSim = cosineSimilarity(winner.centroid, tail.centroid)
-                        val effEdgeTh = if (centroidSim < edgeTh) edgeTh + 0.02f else edgeTh
+                        val subProtoStage0Bump = if (!isHuman || winner.ageBand.isYouth || tail.ageBand.isYouth || winner.sampleCount < 4) {
+                            0.02f
+                        } else {
+                            0.01f
+                        }
+                        val effEdgeTh = if (centroidSim < edgeTh) edgeTh + subProtoStage0Bump else edgeTh
                         if (bestSim >= effEdgeTh &&
                             (secondSim < 0f || bestSim - secondSim >= 0.05f) &&
                             verifyExemplarConsistency(winner.exemplarEmbeddings, tail.exemplarEmbeddings, exFloor)

@@ -52,7 +52,7 @@ object PetRecognitionEngine {
     /** Stricter cat-specific 480-dim thresholds (only 5 generic ImageNet cat classes; prevents multi-cat households collapsing into 1 "Cat" cluster!). */
     const val PET_DEEP_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.68f
     const val PET_DEEP_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.65f
-    const val PET_DEEP_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.75f
+    const val PET_DEEP_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.725f
     const val PET_DEEP_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.56f
     /** Bird-specific 480-dim thresholds so front/back/eating angles of the same parrot/lorikeet stay unified. */
     const val PET_DEEP_BIRD_SINGLETON_MATCH_THRESHOLD: Float = 0.57f
@@ -68,7 +68,7 @@ object PetRecognitionEngine {
     /** Cat-specific 608-dim dual-crop DINOv2 thresholds calibrated above same-breed different-cat p95/p99 (0.779/0.817) so every individual cat stays separate! */
     const val PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.815f
     const val PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.785f
-    const val PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.855f
+    const val PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.830f
     const val PET_DINOV2_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.715f
     /** Bird-specific 608-dim DINOv2 thresholds preventing front/back/feeding pose splits on multi-colored parrots & lorikeets. */
     const val PET_DINOV2_BIRD_SINGLETON_MATCH_THRESHOLD: Float = 0.63f
@@ -83,7 +83,7 @@ object PetRecognitionEngine {
     const val PET_DINOV2_BASE_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.725f
     const val PET_DINOV2_BASE_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.845f
     const val PET_DINOV2_BASE_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.815f
-    const val PET_DINOV2_BASE_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.880f
+    const val PET_DINOV2_BASE_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.855f
     const val PET_DINOV2_BASE_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.745f
     const val PET_DINOV2_BASE_BIRD_SINGLETON_MATCH_THRESHOLD: Float = 0.655f
     const val PET_DINOV2_BASE_BIRD_CLUSTER_MATCH_THRESHOLD: Float = 0.615f
@@ -2335,7 +2335,7 @@ object PetRecognitionEngine {
 
         return when (species) {
             PetSpecies.CAT -> {
-                if (vis >= 0.84f && (coat == null || coat >= 0.12f) && (app == null || app >= 0.20f)) return true
+                if (vis >= 0.80f && (coat == null || coat >= 0.14f) && (app == null || app >= 0.22f)) return true
                 if (coat != null && coat < 0.24f && !(vis >= 0.89f && coat >= 0.12f)) return false
                 if (app != null && app < 0.28f && vis < 0.89f) return false
                 if (coat != null && spatial != null && coat < 0.36f && spatial < 0.32f && vis < 0.88f) return false
@@ -2557,7 +2557,21 @@ object PetRecognitionEngine {
             }
             // Anti-chaining anchor: a single outlier prototype inside a multi-photo mammal cluster
             // (cat, dog, rabbit, guinea pig) cannot pull in photos diverging sharply from the core centroid!
-            if (centroidSim >= 0f && centroidSim < bestCandRaw - 0.11f && compatibleProtoMatches < 2) {
+            val maxCentroidDrop = if (species == PetSpecies.CAT && candidate.sampleCount >= 3 && compatibleProtoMatches >= 1) {
+                val coatComp = if (embedding.size == candidate.centroid.size) {
+                    computePetAppearanceComponents(embedding, candidate.centroid)
+                } else null
+                val coatSimVal = coatComp?.coatSim
+                val appSimVal = coatComp?.appearanceSim
+                if ((coatSimVal == null || coatSimVal >= 0.36f) && (appSimVal == null || appSimVal >= 0.42f)) {
+                    0.15f
+                } else {
+                    0.11f
+                }
+            } else {
+                0.11f
+            }
+            if (centroidSim >= 0f && centroidSim < bestCandRaw - maxCentroidDrop && compatibleProtoMatches < 2) {
                 return FaceClusteringEngine.CandidateEval(false, bestCandRaw, bestCandRaw, FaceClusteringEngine.FaceAgeBand.STANDARD, bestCandRaw)
             }
         } else if (!centroidCoatOk && candidate.sampleCount >= 2) {
@@ -2589,7 +2603,23 @@ object PetRecognitionEngine {
             isYouth = false,
             isPet = true
         )
-        val effSim = (bestCandRaw + contextBonus + consensusBonus - repulsion.penalty).coerceIn(-1f, 1f)
+        val coatAgreedBonus = if (species == PetSpecies.CAT &&
+            candidate.sampleCount >= 3 &&
+            embedding.size == candidate.centroid.size
+        ) {
+            val coatComp = computePetAppearanceComponents(embedding, candidate.centroid)
+            val coatSimVal = coatComp.coatSim
+            val appSimVal = coatComp.appearanceSim
+            if (coatSimVal != null && appSimVal != null && coatSimVal >= 0.66f && appSimVal >= 0.64f) {
+                (((coatSimVal - 0.66f) * 0.08f) + ((appSimVal - 0.64f) * 0.04f))
+                    .coerceIn(0f, 0.025f)
+            } else {
+                0f
+            }
+        } else {
+            0f
+        }
+        val effSim = (bestCandRaw + contextBonus + consensusBonus + coatAgreedBonus - repulsion.penalty).coerceIn(-1f, 1f)
         val baseRequired = if (candidate.sampleCount <= 1) {
             singletonThresholdFor(embedding.size, species)
         } else {

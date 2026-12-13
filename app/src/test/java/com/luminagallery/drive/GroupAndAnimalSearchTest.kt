@@ -9,6 +9,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalie
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoSceneType
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.SemanticGroupRoleAction
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.SearchTerm
@@ -798,5 +799,167 @@ class GroupAndAnimalSearchTest {
         assertEquals("p_rec_a", promotions[0].targetPersonId)
         assertEquals("bg_a1", promotions[0].sighting.bgFaceId)
         assertEquals("photo_earlier_bg", promotions[0].sighting.itemId)
+    }
+
+    @Test
+    fun nonFaceBirdSceneSuppressesBackgroundChildAndEdgeVisitorWhileProtectingHeldChild() {
+        val bgChildBeanie = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.73f, 0.30f, 0.785f, 0.365f),
+            sharpnessScore = 13f,
+            ageBand = FaceAgeBand.YOUNG_CHILD,
+            matchedPersonHeight = 0.25f,
+            absEulerY = 12f,
+            aiSubjectSaliency = 0.04f,
+            maskForegroundFraction = 0.16f,
+            relMaxDim = 0.060f,
+            scenePersonCount = 2,
+            aiDepthScore = 0.34f,
+            sceneForegroundDepth = 0.78f
+        )
+        val bgEdgeVisitor = FaceSalienceInput(
+            index = 1,
+            box = FaceBox(0.925f, 0.15f, 0.985f, 0.215f),
+            sharpnessScore = 8.8f,
+            ageBand = FaceAgeBand.STANDARD,
+            matchedPersonHeight = 0.29f,
+            absEulerY = 18f,
+            aiSubjectSaliency = 0.05f,
+            maskForegroundFraction = 0.16f,
+            relMaxDim = 0.062f,
+            scenePersonCount = 2,
+            aiDepthScore = 0.45f,
+            sceneForegroundDepth = 0.78f
+        )
+        val bystanderDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(bgChildBeanie, bgEdgeVisitor))
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, bystanderDecisions[0]?.tier)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, bystanderDecisions[1]?.tier)
+
+        val foregroundChildWithPet = bgChildBeanie.copy(
+            index = 2,
+            box = FaceBox(0.35f, 0.24f, 0.42f, 0.33f),
+            aiDepthScore = 0.72f,
+            aiSubjectSaliency = 0.14f,
+            matchedPersonHeight = 0.42f
+        )
+        val fgDecision = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(foregroundChildWithPet))
+        assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, fgDecision[2]?.tier)
+    }
+
+    @Test
+    fun estimateSalientForegroundDepthUsesP65OfSalientPixels() {
+        val w = 48
+        val h = 48
+        val depth = FloatArray(w * h) { 0.22f }
+        val saliency = FloatArray(w * h) { 0.05f }
+        for (y in 20 until 32) {
+            for (x in 16 until 28) {
+                saliency[y * w + x] = 0.85f
+                depth[y * w + x] = 0.79f
+            }
+        }
+        val fgDepth = com.luminagallery.drive.data.repository.ai.DepthSubjectScorer.estimateSalientForegroundDepth(
+            depthMap = depth,
+            depthW = w,
+            depthH = h,
+            saliencyMask = saliency,
+            saliencyW = w,
+            saliencyH = h
+        )
+        assertTrue("Expected salient foreground depth near 0.79f, was $fgDepth", fgDepth >= 0.75f)
+    }
+
+    @Test
+    fun studioMattingRescuesDroppedDarkSleeveInSingleAndDualModelScenes() {
+        val w = 48
+        val h = 48
+        val total = w * h
+        val rmbg = FloatArray(total)
+        val inst = FloatArray(total)
+        val sem = FloatArray(total)
+        val human = FloatArray(total)
+        val depth = FloatArray(total) { 0.15f }
+
+        // Main subject torso
+        for (y in 12 until 36) {
+            for (x in 14 until 30) {
+                val idx = y * w + x
+                rmbg[idx] = 0.96f
+                inst[idx] = 0.94f
+                sem[idx] = 0.92f
+                human[idx] = 0.95f
+                depth[idx] = 0.82f
+            }
+        }
+        // Dark outstretched arm where RMBG dropped completely to 0.04 while EdgeSAM & Selfie Multiclass hold strong
+        for (y in 20 until 26) {
+            for (x in 30 until 36) {
+                val idx = y * w + x
+                rmbg[idx] = 0.04f
+                inst[idx] = 0.86f
+                sem[idx] = 0.84f
+                human[idx] = 0.90f
+                depth[idx] = 0.80f
+            }
+        }
+
+        val fusedDual = StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+            rmbgAlpha = rmbg.copyOf(),
+            rmbgWidth = w,
+            rmbgHeight = h,
+            instanceAlpha = inst,
+            instanceWidth = w,
+            instanceHeight = h,
+            tapCropX = 0.45f,
+            tapCropY = 0.50f,
+            neighborBoxesInCrop = listOf(FaceBox(0.02f, 0.1f, 0.18f, 0.9f)),
+            semanticObjectAlpha = sem,
+            semanticObjectWidth = w,
+            semanticObjectHeight = h,
+            depthAlpha = depth,
+            depthWidth = w,
+            depthHeight = h,
+            humanSemanticAlpha = human,
+            humanSemanticWidth = w,
+            humanSemanticHeight = h
+        )
+        val armIdx = 23 * w + 32
+        assertTrue(
+            "Expected dual-model matting to rescue dark outstretched arm >= 0.55f, got ${fusedDual.alpha[armIdx]}",
+            fusedDual.alpha[armIdx] >= 0.55f
+        )
+
+        val fusedSingle = StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+            rmbgAlpha = rmbg.copyOf(),
+            rmbgWidth = w,
+            rmbgHeight = h,
+            instanceAlpha = inst,
+            instanceWidth = w,
+            instanceHeight = h,
+            tapCropX = 0.45f,
+            tapCropY = 0.50f,
+            neighborBoxesInCrop = listOf(FaceBox(0.02f, 0.1f, 0.18f, 0.9f)),
+            semanticObjectAlpha = null,
+            semanticObjectWidth = 0,
+            semanticObjectHeight = 0,
+            depthAlpha = depth,
+            depthWidth = w,
+            depthHeight = h,
+            humanSemanticAlpha = null,
+            humanSemanticWidth = 0,
+            humanSemanticHeight = 0
+        )
+        assertTrue(
+            "Expected single-model EdgeSAM extremity rescue >= 0.55f, got ${fusedSingle.alpha[armIdx]}",
+            fusedSingle.alpha[armIdx] >= 0.55f
+        )
+    }
+
+    @Test
+    fun catAndAdultConsolidationThresholdsMatchRecallImprovements() {
+        assertEquals(0.830f, PetRecognitionEngine.PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD, 1e-4f)
+        assertEquals(0.855f, PetRecognitionEngine.PET_DINOV2_BASE_CAT_AUTO_CONSOLIDATE_THRESHOLD, 1e-4f)
+        assertEquals(0.51f, FaceClusteringEngine.ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD, 1e-4f)
+        assertEquals(0.56f, FaceClusteringEngine.ARCFACE_AUTO_CONSOLIDATE_SINGLE_THRESHOLD, 1e-4f)
     }
 }

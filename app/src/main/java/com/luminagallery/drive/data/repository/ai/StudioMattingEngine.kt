@@ -374,24 +374,25 @@ internal object StudioMattingMath {
                     guardMask = null
                 )
             }
-            if (semOnRmbg != null) {
-                rescueSemanticLimbsAndEarsInPlace(
-                    target = out,
-                    width = rmbgWidth,
-                    height = rmbgHeight,
-                    instOnRmbg = instOnRmbg,
-                    semOnRmbg = semOnRmbg,
-                    depthOnRmbg = depthOnRmbg,
-                    guardMask = null
-                )
-            }
+            rescueSemanticLimbsAndEarsInPlace(
+                target = out,
+                width = rmbgWidth,
+                height = rmbgHeight,
+                instOnRmbg = instOnRmbg,
+                semOnRmbg = semOnRmbg,
+                depthOnRmbg = depthOnRmbg,
+                guardMask = null
+            )
             if (depthOnRmbg != null && pruneDepthBackgroundLeakInPlace(
                     target = out,
                     width = rmbgWidth,
                     height = rmbgHeight,
                     instOnRmbg = instOnRmbg,
                     semOnRmbg = semOnRmbg,
-                    depthOnRmbg = depthOnRmbg
+                    depthOnRmbg = depthOnRmbg,
+                    humanAlpha = humanSemanticAlpha,
+                    humanWidth = humanSemanticWidth,
+                    humanHeight = humanSemanticHeight
                 )
             ) {
                 SubjectMaskMath.keepCenterConnectedComponentInPlace(
@@ -410,10 +411,10 @@ internal object StudioMattingMath {
         // Case 2: Multi-object / touching-people scene — EdgeSAM + YOLO11m-seg separates the held
         // instance from touching neighbors and protects outstretched arms/cat ears, while RMBG-1.4
         // delivers razor-sharp hair strands, clothes edges, and shadow-free borders!
-        val envRadius = (min(rmbgWidth, rmbgHeight) * 0.042f).roundToInt().coerceIn(8, 28)
+        val envRadius = (min(rmbgWidth, rmbgHeight) * 0.055f).roundToInt().coerceIn(10, 36)
         val instBinary = IntArray(total) { i ->
-            val semHit = semOnRmbg != null && semOnRmbg[i] >= 0.52f
-            if (instOnRmbg[i] >= 0.45f || semHit) 255 else 0
+            val semHit = semOnRmbg != null && semOnRmbg[i] >= 0.48f
+            if (instOnRmbg[i] >= 0.42f || semHit) 255 else 0
         }
         val dilatedEnv = AiCreativeMath.dilateAlphaMask(instBinary, rmbgWidth, rmbgHeight, envRadius)
         val envFloat = FloatArray(total) { i -> dilatedEnv[i] / 255f }
@@ -459,8 +460,11 @@ internal object StudioMattingMath {
             } else {
                 instanceGatedRmbg
             }
-            val rescuedLimb = if (semOnRmbg != null && r in 0.04f..0.72f && s >= 0.65f && sem >= 0.60f && env >= 0.55f) {
-                max(shadowClean, min(s, sem) * 0.90f * env)
+            val rescuedLimb = if (semOnRmbg != null && r in 0.02f..0.75f &&
+                ((s >= 0.60f && sem >= 0.56f) || (sem >= 0.72f && s >= 0.42f)) &&
+                env >= 0.50f
+            ) {
+                max(shadowClean, max(min(s, sem), 0.75f * sem) * 0.90f * env)
             } else {
                 shadowClean
             }
@@ -480,17 +484,15 @@ internal object StudioMattingMath {
                 guardMask = envFloat
             )
         }
-        if (semOnRmbg != null) {
-            rescueSemanticLimbsAndEarsInPlace(
-                target = fused,
-                width = rmbgWidth,
-                height = rmbgHeight,
-                instOnRmbg = instOnRmbg,
-                semOnRmbg = semOnRmbg,
-                depthOnRmbg = depthOnRmbg,
-                guardMask = envFloat
-            )
-        }
+        rescueSemanticLimbsAndEarsInPlace(
+            target = fused,
+            width = rmbgWidth,
+            height = rmbgHeight,
+            instOnRmbg = instOnRmbg,
+            semOnRmbg = semOnRmbg,
+            depthOnRmbg = depthOnRmbg,
+            guardMask = envFloat
+        )
         if (depthOnRmbg != null) {
             pruneDepthBackgroundLeakInPlace(
                 target = fused,
@@ -498,7 +500,10 @@ internal object StudioMattingMath {
                 height = rmbgHeight,
                 instOnRmbg = instOnRmbg,
                 semOnRmbg = semOnRmbg,
-                depthOnRmbg = depthOnRmbg
+                depthOnRmbg = depthOnRmbg,
+                humanAlpha = humanSemanticAlpha,
+                humanWidth = humanSemanticWidth,
+                humanHeight = humanSemanticHeight
             )
         }
 
@@ -524,7 +529,7 @@ internal object StudioMattingMath {
         width: Int,
         height: Int,
         instOnRmbg: FloatArray,
-        semOnRmbg: FloatArray,
+        semOnRmbg: FloatArray?,
         depthOnRmbg: FloatArray?,
         guardMask: FloatArray?
     ) {
@@ -538,20 +543,22 @@ internal object StudioMattingMath {
             for (x in 0 until width step step) {
                 val idx = row + x
                 val tHit = target[idx] >= 0.45f
-                val sHit = semOnRmbg[idx] >= 0.50f
+                val sHit = (semOnRmbg?.get(idx) ?: instOnRmbg[idx]) >= 0.50f
                 if (tHit && sHit) inter++
                 if (tHit || sHit) union++
             }
         }
         val iou = if (union > 0) inter.toFloat() / union.toFloat() else 0f
-        if (iou < 0.42f) return
+        val minIou = if (semOnRmbg != null) 0.42f else 0.48f
+        if (iou < minIou) return
 
         var coreDepthP20 = -1f
         if (depthOnRmbg != null) {
             val hist = IntArray(256)
             var coreCount = 0
             for (i in 0 until total step max(1, total / 4096)) {
-                if (target[i] >= 0.70f && semOnRmbg[i] >= 0.55f) {
+                val confirm = semOnRmbg?.get(i) ?: instOnRmbg[i]
+                if (target[i] >= 0.70f && confirm >= 0.55f) {
                     val bin = (depthOnRmbg[i].coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
                     hist[bin]++
                     coreCount++
@@ -576,14 +583,29 @@ internal object StudioMattingMath {
             val g = guardMask?.get(i) ?: 1f
             if (g < 0.45f) continue
             val s = instOnRmbg[i]
-            val sem = semOnRmbg[i]
-            if ((s >= 0.62f && sem >= 0.58f) || (sem >= 0.74f && s >= 0.45f)) {
-                val depthOk = depthOnRmbg == null || coreDepthP20 < 0f || depthOnRmbg[i] >= coreDepthP20 - 0.18f
+            val sem = semOnRmbg?.get(i) ?: 0f
+            val boostCandidate = if (semOnRmbg != null) {
+                when {
+                    s >= 0.58f && sem >= 0.54f -> max(min(s, sem), 0.78f * sem) * 0.92f * g
+                    sem >= 0.70f && s >= 0.42f -> 0.78f * sem * 0.92f * g
+                    s >= 0.78f && sem >= 0.45f -> 0.80f * s * g
+                    else -> 0f
+                }
+            } else {
+                // Single-model EdgeSAM fallback: only rescue dipped pixels (t >= 0.02f) or
+                // pixels whose 3D depth explicitly sits on the subject plane so plain-color
+                // wall shadows outside RMBG (t == 0f, no depth) are never leaked.
+                val singleModelCorroborated = (t >= 0.02f) ||
+                    (depthOnRmbg != null && coreDepthP20 >= 0f && depthOnRmbg[i] >= coreDepthP20 - 0.14f)
+                if (s >= 0.74f && g >= 0.62f && singleModelCorroborated) {
+                    0.82f * s * g
+                } else 0f
+            }
+            if (boostCandidate > t) {
+                val maxDrop = if (semOnRmbg != null) 0.18f else 0.14f
+                val depthOk = depthOnRmbg == null || coreDepthP20 < 0f || depthOnRmbg[i] >= coreDepthP20 - maxDrop
                 if (depthOk) {
-                    val boost = max(min(s, sem), 0.75f * sem) * 0.92f * g
-                    if (boost > t) {
-                        target[i] = boost.coerceIn(0f, 1f)
-                    }
+                    target[i] = boostCandidate.coerceIn(0f, 1f)
                 }
             }
         }
@@ -600,7 +622,10 @@ internal object StudioMattingMath {
         height: Int,
         instOnRmbg: FloatArray,
         semOnRmbg: FloatArray?,
-        depthOnRmbg: FloatArray
+        depthOnRmbg: FloatArray,
+        humanAlpha: FloatArray? = null,
+        humanWidth: Int = 0,
+        humanHeight: Int = 0
     ): Boolean {
         val total = width * height
         if (total <= 0) return false
@@ -631,26 +656,39 @@ internal object StudioMattingMath {
         }
         if (coreMedian < 0.30f) return false
 
+        val hasHumanMask = humanAlpha != null && humanWidth >= 8 && humanHeight >= 8 &&
+            humanAlpha.size >= humanWidth * humanHeight
+        val invW = 1f / (width - 1).coerceAtLeast(1).toFloat()
+        val invH = 1f / (height - 1).coerceAtLeast(1).toFloat()
         var pruned = false
-        for (i in 0 until total) {
-            val t = target[i]
-            if (t <= 0.05f) continue
-            val s = instOnRmbg[i]
-            val sem = semOnRmbg?.get(i) ?: 0f
-            val d = depthOnRmbg[i]
-            val gapP20 = coreP20 - d
-            val gapMed = coreMedian - d
-            if (s < 0.32f && sem < 0.32f) {
-                if (gapP20 >= 0.14f && gapMed >= 0.20f) {
-                    val keep = 1f - AiCreativeMath.smoothstep(0.14f, 0.26f, gapP20)
-                    target[i] = (t * keep).coerceIn(0f, 1f)
-                    pruned = true
+        for (y in 0 until height) {
+            val v = y * invH
+            val rowOff = y * width
+            for (x in 0 until width) {
+                val i = rowOff + x
+                val t = target[i]
+                if (t <= 0.05f) continue
+                val s = instOnRmbg[i]
+                val sem = semOnRmbg?.get(i) ?: 0f
+                if (humanAlpha != null && hasHumanMask && max(s, sem) >= 0.40f) {
+                    val hVal = AiCreativeMath.bilinearSample(humanAlpha, humanWidth, humanHeight, x * invW, v)
+                    if (hVal >= 0.78f) continue
                 }
-            } else if (max(s, sem) < 0.45f) {
-                if (gapP20 >= 0.24f && gapMed >= 0.30f) {
-                    val keep = 1f - AiCreativeMath.smoothstep(0.24f, 0.36f, gapP20)
-                    target[i] = (t * keep).coerceIn(0f, 1f)
-                    pruned = true
+                val d = depthOnRmbg[i]
+                val gapP20 = coreP20 - d
+                val gapMed = coreMedian - d
+                if (s < 0.32f && sem < 0.32f) {
+                    if (gapP20 >= 0.14f && gapMed >= 0.20f) {
+                        val keep = 1f - AiCreativeMath.smoothstep(0.14f, 0.26f, gapP20)
+                        target[i] = (t * keep).coerceIn(0f, 1f)
+                        pruned = true
+                    }
+                } else if (max(s, sem) < 0.45f) {
+                    if (gapP20 >= 0.24f && gapMed >= 0.30f) {
+                        val keep = 1f - AiCreativeMath.smoothstep(0.24f, 0.36f, gapP20)
+                        target[i] = (t * keep).coerceIn(0f, 1f)
+                        pruned = true
+                    }
                 }
             }
         }
@@ -693,20 +731,20 @@ internal object StudioMattingMath {
         val iou = if (union > 0) inter.toFloat() / union.toFloat() else 0f
         if (iou < 0.48f) return
 
-        // Gently boost borderline hair/clothes boundary pixels (where target is partially hesitant
-        // 0.12..0.75 while Selfie Multiclass is super confident >= 0.78!)
+        // Boost borderline hair/clothes/arms boundary pixels (and cleanly dropped dark sleeves where
+        // Selfie Multiclass is super confident >= 0.84 inside the instance guard!)
         for (y in 0 until height) {
             val v = y * invH
             val row = y * width
             for (x in 0 until width) {
                 val idx = row + x
                 val t = target[idx]
-                if (t !in 0.12f..0.80f) continue
+                if (t >= 0.80f) continue
                 val g = guardMask?.get(idx) ?: 1f
                 if (g < 0.45f) continue
                 val hVal = AiCreativeMath.bilinearSample(humanAlpha, humanWidth, humanHeight, x * invW, v)
-                if (hVal >= 0.76f) {
-                    val lifted = t + (hVal - t) * 0.45f * g
+                if ((t >= 0.12f && hVal >= 0.74f) || (t < 0.12f && hVal >= 0.84f && g >= 0.60f)) {
+                    val lifted = t + (hVal - t) * 0.65f * g
                     target[idx] = lifted.coerceIn(0f, 1f)
                 }
             }

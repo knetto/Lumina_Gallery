@@ -7341,6 +7341,18 @@ class SmartRecognitionManager(
         val maskFgCoverage = subjectSaliencyMap?.foregroundCoverage ?: -1f
         val hasNoForegroundSubject = subjectSaliencyMap?.hasNoForegroundSubject == true
         val scenePersonCount = activeScene?.persons?.size ?: 0
+        val sceneForegroundDepth = if (depthSubjectMap != null && subjectSaliencyMap != null) {
+            DepthSubjectScorer.estimateSalientForegroundDepth(
+                depthMap = depthSubjectMap.values,
+                depthW = depthSubjectMap.width,
+                depthH = depthSubjectMap.height,
+                saliencyMask = subjectSaliencyMap.values,
+                saliencyW = subjectSaliencyMap.width,
+                saliencyH = subjectSaliencyMap.height
+            )
+        } else {
+            -1f
+        }
         val salienceInputs = ArrayList<FaceClusteringEngine.FaceSalienceInput>(
             dedupedPrepared.size + preservedHumanFaces.size
         )
@@ -7362,7 +7374,8 @@ class SmartRecognitionManager(
                     scenePersonCount = scenePersonCount,
                     aiDepthScore = pf.aiDepthScore,
                     rawFeatureNorm = if (pf.isFlagshipR50OrR100) pf.rawFeatureNorm else 0f,
-                    yoloPersonScore = pf.yoloPersonScore
+                    yoloPersonScore = pf.yoloPersonScore,
+                    sceneForegroundDepth = sceneForegroundDepth
                 )
             )
         }
@@ -7390,7 +7403,8 @@ class SmartRecognitionManager(
                         relMaxDim = eRelMaxDim,
                         hasNoForegroundSubject = hasNoForegroundSubject,
                         scenePersonCount = scenePersonCount,
-                        aiDepthScore = eDepth
+                        aiDepthScore = eDepth,
+                        sceneForegroundDepth = sceneForegroundDepth
                     )
                 )
             }
@@ -13479,7 +13493,7 @@ class SmartRecognitionManager(
         val establishedAnchors = refreshed
             .filter { it.sampleCount >= 5 }
             .sortedWith(compareByDescending<PersonClusterEntity> { it.name.isNotBlank() }.thenByDescending { it.sampleCount })
-            .take(24)
+            .take(36)
         if (establishedAnchors.isEmpty()) return 0
 
         val lightFaces = smartDao.getAllActiveLightFacesSync()
@@ -13499,7 +13513,7 @@ class SmartRecognitionManager(
         for ((entityKind, kindAnchors) in anchorsByKind) {
             val sameKind = refreshed.filter { it.entityKind == entityKind }
             val smallUnnamedIds = sameKind
-                .filter { it.name.isBlank() && it.sampleCount <= 2 }
+                .filter { it.name.isBlank() && it.sampleCount <= 3 }
                 .map { it.personId }
             if (smallUnnamedIds.isEmpty()) continue
 
@@ -13547,7 +13561,7 @@ class SmartRecognitionManager(
                 candidateFaces = fullFacePool,
                 excludedPhotoIdsByAnchor = excludedByAnchorId,
                 rejectedPairs = rejectedPairs,
-                maxPullsPerAnchor = 16
+                maxPullsPerAnchor = 24
             )
             if (pullsByAnchor.isNotEmpty()) {
                 val touchedSources = HashSet<String>()

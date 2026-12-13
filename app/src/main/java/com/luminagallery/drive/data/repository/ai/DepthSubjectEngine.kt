@@ -107,6 +107,52 @@ internal object DepthSubjectScorer {
     }
 
     /**
+     * Estimates the 3D depth of the main non-face foreground subject (e.g., foreground pets, birds,
+     * hands, or held objects) by taking the 65th percentile of depth pixels where the AI saliency
+     * mask exceeds `0.55f`. Returns `-1f` if fewer than 12 salient foreground samples exist or inputs
+     * are unavailable.
+     */
+    fun estimateSalientForegroundDepth(
+        depthMap: FloatArray,
+        depthW: Int,
+        depthH: Int,
+        saliencyMask: FloatArray,
+        saliencyW: Int,
+        saliencyH: Int
+    ): Float {
+        if (depthW <= 0 || depthH <= 0 || depthMap.size < depthW * depthH ||
+            saliencyW <= 0 || saliencyH <= 0 || saliencyMask.size < saliencyW * saliencyH
+        ) {
+            return -1f
+        }
+        val grid = 48
+        val samples = FloatArray(grid * grid)
+        var count = 0
+        for (gy in 0 until grid) {
+            val v = (gy + 0.5f) / grid
+            val sy = (v * (saliencyH - 1)).toInt().coerceIn(0, saliencyH - 1)
+            val dy = (v * (depthH - 1)).toInt().coerceIn(0, depthH - 1)
+            val salRow = sy * saliencyW
+            val depthRow = dy * depthW
+            for (gx in 0 until grid) {
+                val u = (gx + 0.5f) / grid
+                val sx = (u * (saliencyW - 1)).toInt().coerceIn(0, saliencyW - 1)
+                if (saliencyMask[salRow + sx] >= 0.55f) {
+                    val dx = (u * (depthW - 1)).toInt().coerceIn(0, depthW - 1)
+                    val d = depthMap[depthRow + dx]
+                    if (d.isFinite()) {
+                        samples[count++] = d
+                    }
+                }
+            }
+        }
+        if (count < 12) return -1f
+        samples.sort(0, count)
+        val idx = ((count - 1) * 0.65f).toInt().coerceIn(0, count - 1)
+        return samples[idx].coerceIn(0f, 1f)
+    }
+
+    /**
      * 3D flat-plane surface metrics for a candidate face box vs its surrounding ring:
      * printed storefront window ads, wall posters, and flat displays lie flush or slightly recessed
      * inside their surrounding surface (`depthJump <= 0.008`, `innerStdDev <= 0.012`), whereas real
