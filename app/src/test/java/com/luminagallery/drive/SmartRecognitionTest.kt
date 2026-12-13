@@ -5835,12 +5835,28 @@ class SmartRecognitionTest {
             )
         )
 
-        // 6. Tightened ArcFace background-passerby match (raw >= 0.52, named OR sampleCount >= 4):
+        // 6. Tightened ArcFace background-passerby match (raw >= 0.50 curated, raw >= 0.52 recurring 2+ non-burst unnamed):
         val base = FloatArray(512) { if (it == 0) 1f else 0f }
         val vec58 = FaceClusteringEngine.l2Normalize(FloatArray(512) { if (it == 0) 0.58f else if (it == 1) 0.8146f else 0f })
         val vec49 = FaceClusteringEngine.l2Normalize(FloatArray(512) { if (it == 0) 0.49f else if (it == 1) 0.8717f else 0f })
         val namedFriend = FaceClusteringEngine.ClusterCandidate("p_friend", base, sampleCount = 2, isNamed = true)
-        val tentativeUnnamed3 = FaceClusteringEngine.ClusterCandidate("p_unnamed3", base, sampleCount = 3, isNamed = false)
+        val unnamedSingleton = FaceClusteringEngine.ClusterCandidate("p_unnamed1", base, sampleCount = 1, isNamed = false)
+        val unnamedBurst = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_unnamed_burst",
+            centroid = base,
+            sampleCount = 3,
+            isNamed = false,
+            minPhotoEpochMs = 100_000L,
+            maxPhotoEpochMs = 105_000L
+        )
+        val unnamedRecurring = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_unnamed_recurring",
+            centroid = base,
+            sampleCount = 3,
+            isNamed = false,
+            minPhotoEpochMs = 100_000L,
+            maxPhotoEpochMs = 500_000L
+        )
         assertEquals(
             "p_friend",
             FaceClusteringEngine.findBestMatchingCluster(vec58, listOf(namedFriend), isBackgroundPasserby = true)?.personId
@@ -5849,7 +5865,14 @@ class SmartRecognitionTest {
             FaceClusteringEngine.findBestMatchingCluster(vec49, listOf(namedFriend), isBackgroundPasserby = true)
         )
         assertNull(
-            FaceClusteringEngine.findBestMatchingCluster(vec58, listOf(tentativeUnnamed3), isBackgroundPasserby = true)
+            FaceClusteringEngine.findBestMatchingCluster(vec58, listOf(unnamedSingleton), isBackgroundPasserby = true)
+        )
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(vec58, listOf(unnamedBurst), isBackgroundPasserby = true)
+        )
+        assertEquals(
+            "p_unnamed_recurring",
+            FaceClusteringEngine.findBestMatchingCluster(vec58, listOf(unnamedRecurring), isBackgroundPasserby = true)?.personId
         )
 
         // 7. Instant startup microscopic crowd speck prune: deletes 1.6%..2.1% specks on uncurated
@@ -6283,17 +6306,50 @@ class SmartRecognitionTest {
 
         val alexBase = unitVec()
         val rivalBase = unitVec()
-        val alexUnnamed = FaceClusteringEngine.ClusterCandidate("p_alex", alexBase, sampleCount = 8, isNamed = false, photoIds = setOf("p_existing"))
-        val alexNamed = alexUnnamed.copy(isNamed = true)
+        val alexUnnamedSingleton = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_alex",
+            centroid = alexBase,
+            sampleCount = 1,
+            isNamed = false,
+            photoIds = setOf("p_existing")
+        )
+        val alexUnnamedBurst = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_alex",
+            centroid = alexBase,
+            sampleCount = 2,
+            isNamed = false,
+            photoIds = setOf("p1", "p2"),
+            minPhotoEpochMs = 1_000_000L,
+            maxPhotoEpochMs = 1_008_000L
+        )
+        val alexUnnamedRecurring = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_alex",
+            centroid = alexBase,
+            sampleCount = 2,
+            isNamed = false,
+            photoIds = setOf("p_existing", "p2"),
+            minPhotoEpochMs = 1_000_000L,
+            maxPhotoEpochMs = 1_120_000L
+        )
+        val alexNamed = alexUnnamedSingleton.copy(sampleCount = 8, isNamed = true)
         val rivalNamed = FaceClusteringEngine.ClusterCandidate("p_rival", rivalBase, sampleCount = 5, isNamed = true, photoIds = setOf("p_r1"))
 
         val strongCameo = mix(alexBase, unitVec(), 0.58f)
         val weakCameo = mix(alexBase, unitVec(), 0.45f)
-        // Live scan: background passerby NEVER attaches to unnamed cluster (even with 8 photos!),
-        // but IMMEDIATELY attaches once that person is Named!
+        // Live scan: 1-photo strangers & rapid 8-second bursts NEVER absorb background passersby,
+        // while recurring (>= 2 distinct non-burst photos) & Named people match clear cameos immediately!
         assertNull(
-            "Unnamed cluster must not absorb background passersby during scan",
-            FaceClusteringEngine.findBestMatchingCluster(strongCameo, listOf(alexUnnamed), isBackgroundPasserby = true)
+            "Unnamed 1-photo stranger must not absorb background passersby",
+            FaceClusteringEngine.findBestMatchingCluster(strongCameo, listOf(alexUnnamedSingleton), isBackgroundPasserby = true)
+        )
+        assertNull(
+            "Unnamed 8s burst cluster must not absorb background passersby",
+            FaceClusteringEngine.findBestMatchingCluster(strongCameo, listOf(alexUnnamedBurst), isBackgroundPasserby = true)
+        )
+        assertEquals(
+            "Unnamed recurring person (2+ non-burst photos) MUST match clear background cameo",
+            "p_alex",
+            FaceClusteringEngine.findBestMatchingCluster(strongCameo, listOf(alexUnnamedRecurring), isBackgroundPasserby = true)?.personId
         )
         assertEquals(
             "Named person MUST match clear background cameo immediately",
@@ -6301,7 +6357,7 @@ class SmartRecognitionTest {
             FaceClusteringEngine.findBestMatchingCluster(strongCameo, listOf(alexNamed), isBackgroundPasserby = true)?.personId
         )
 
-        // Retroactive promotion from silent background_face_memory when user names Alex:
+        // Retroactive promotion from silent background_face_memory when Alex is named OR recurring (2+ non-burst):
         val twinLikeVec = FaceClusteringEngine.l2Normalize(FloatArray(512) { alexBase[it] * 0.56f + rivalBase[it] * 0.55f })
         val sightings = listOf(
             FaceClusteringEngine.BackgroundMemorySighting("bg_hit1", "photo_cameo_1", strongCameo, 0.1f, 0.2f, 0.15f, 0.26f, 0.65f),
@@ -6311,11 +6367,22 @@ class SmartRecognitionTest {
             FaceClusteringEngine.BackgroundMemorySighting("bg_present", "p_existing", strongCameo, 0.2f, 0.2f, 0.25f, 0.26f, 0.70f),
             FaceClusteringEngine.BackgroundMemorySighting("bg_ambig", "photo_ambig", twinLikeVec, 0.2f, 0.2f, 0.25f, 0.26f, 0.70f)
         )
-        // Refuses unnamed anchor!
+        // Refuses 1-photo singleton and rapid burst!
         assertTrue(
-            FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(alexUnnamed, listOf(alexUnnamed, rivalNamed), sightings).isEmpty()
+            FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(alexUnnamedSingleton, listOf(alexUnnamedSingleton, rivalNamed), sightings).isEmpty()
+        )
+        assertTrue(
+            FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(alexUnnamedBurst, listOf(alexUnnamedBurst, rivalNamed), sightings).isEmpty()
         )
         // Promotes ONLY the single strongest unambiguous cameo (`bg_hit1`), skipping dup/weak/excluded/already-present/ambiguous!
+        val promotedRecurring = FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(
+            anchor = alexUnnamedRecurring,
+            allClusters = listOf(alexUnnamedRecurring, rivalNamed),
+            sightings = sightings,
+            excludedPhotoIdsForAnchor = setOf("photo_excluded"),
+            alreadyPresentPhotoIdsForAnchor = setOf("p_existing")
+        )
+        assertEquals("Expected recurring unnamed cameo promotion", 1, promotedRecurring.size)
         val promoted = FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(
             anchor = alexNamed,
             allClusters = listOf(alexNamed, rivalNamed),

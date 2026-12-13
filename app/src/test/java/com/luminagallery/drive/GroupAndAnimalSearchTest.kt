@@ -1,17 +1,23 @@
 package com.luminagallery.drive
 
+import com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceAgeBand
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceDecision
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceInput
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceTier
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoSceneType
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.SemanticGroupRoleAction
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.SearchTerm
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.StudioMattingMath
+import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -391,5 +397,406 @@ class GroupAndAnimalSearchTest {
         // Allowed for non-passerby group viewer recovery (e.g. steep profile panelist) and foreground-salient group peer
         assertTrue(checkPolicy(sceneType = PhotoSceneType.COHERENT_GROUP, isViewerOnlyRecovery = true, isBackgroundPasserby = false, aiSubjectSaliency = 0.15f, aiDepthScore = 0.63f))
         assertTrue(checkPolicy(sceneType = PhotoSceneType.COHERENT_GROUP, isViewerOnlyRecovery = false, isBackgroundPasserby = true, aiSubjectSaliency = 0.69f, aiDepthScore = 0.72f))
+    }
+
+    @Test
+    fun connectedGroupGraphProtectsRecedingDiningTableWhileRejectingDisconnectedSpectator() {
+        val tableMembers = listOf(
+            FaceSalienceInput(
+                0, FaceBox(0.110f, 0.374f, 0.203f, 0.568f), sharpnessScore = 39.1f, edgeAcuityScore = 67.2f,
+                matchedPersonHeight = 0.66f, absEulerY = 14.0f, aiSubjectSaliency = 0.971f, aiDepthScore = 0.917f,
+                rawFeatureNorm = 26.0f, scenePersonCount = 8
+            ),
+            FaceSalienceInput(
+                5, FaceBox(0.237f, 0.269f, 0.293f, 0.397f), sharpnessScore = 31.7f, edgeAcuityScore = 57.7f,
+                matchedPersonHeight = 0.66f, absEulerY = 13.5f, aiSubjectSaliency = 0.456f, aiDepthScore = 0.405f,
+                rawFeatureNorm = 25.2f, scenePersonCount = 8
+            ),
+            FaceSalienceInput(
+                4, FaceBox(0.335f, 0.239f, 0.386f, 0.347f), sharpnessScore = 17.3f, edgeAcuityScore = 39.9f,
+                matchedPersonHeight = 0.66f, absEulerY = 17.2f, aiSubjectSaliency = 0.09f, aiDepthScore = 0.18f,
+                rawFeatureNorm = 23.0f, scenePersonCount = 8
+            ),
+            FaceSalienceInput(
+                2, FaceBox(0.401f, 0.208f, 0.434f, 0.282f), sharpnessScore = 5.2f, edgeAcuityScore = 25.5f,
+                matchedPersonHeight = 0.42f, absEulerY = 1.7f, aiSubjectSaliency = 0.008f, aiDepthScore = 0.11f,
+                rawFeatureNorm = 25.4f, scenePersonCount = 8
+            ),
+            FaceSalienceInput(
+                6, FaceBox(0.630f, 0.201f, 0.666f, 0.276f), sharpnessScore = 13.4f, edgeAcuityScore = 44.4f,
+                matchedPersonHeight = 0.53f, absEulerY = 17.4f, aiSubjectSaliency = 0.471f, aiDepthScore = 0.097f,
+                rawFeatureNorm = 26.9f, scenePersonCount = 8
+            ),
+            FaceSalienceInput(
+                3, FaceBox(0.717f, 0.242f, 0.757f, 0.340f), sharpnessScore = 22.5f, edgeAcuityScore = 62.7f,
+                matchedPersonHeight = 0.53f, absEulerY = 10.5f, aiSubjectSaliency = 0.979f, aiDepthScore = 0.260f,
+                rawFeatureNorm = 26.3f, scenePersonCount = 8
+            ),
+            FaceSalienceInput(
+                1, FaceBox(0.766f, 0.255f, 0.824f, 0.374f), sharpnessScore = 21.1f, edgeAcuityScore = 48.1f,
+                matchedPersonHeight = 0.53f, absEulerY = 22.3f, aiSubjectSaliency = 0.999f, aiDepthScore = 0.448f,
+                rawFeatureNorm = 22.7f, scenePersonCount = 8
+            )
+        )
+        val distantBeachSpectator = FaceSalienceInput(
+            9, FaceBox(0.110f, 0.045f, 0.136f, 0.080f), sharpnessScore = 16.0f, edgeAcuityScore = 30.0f,
+            matchedPersonHeight = 0.16f, absEulerY = 12.0f, aiSubjectSaliency = 0.01f, aiDepthScore = 0.03f,
+            rawFeatureNorm = 21.0f, scenePersonCount = 8
+        )
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(tableMembers + distantBeachSpectator)
+        for (member in tableMembers) {
+            val d = decisions.getValue(member.index)
+            assertEquals(PhotoSceneType.COHERENT_GROUP, d.sceneType)
+            assertFalse("Table member ${member.index} must not be distantBystander", d.isDistantBystander)
+            assertEquals("Table member ${member.index} must stay PRIMARY_SUBJECT", FaceSalienceTier.PRIMARY_SUBJECT, d.tier)
+        }
+        val spectatorDecision = decisions.getValue(9)
+        assertTrue(spectatorDecision.isDistantBystander)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, spectatorDecision.tier)
+    }
+
+    @Test
+    fun conceptBankCacheCodecRoundTripsGroupRoleVectors() {
+        val dim = 16
+        fun unitVec(seed: Int): FloatArray = FaceClusteringEngine.l2Normalize(
+            FloatArray(dim) { i -> ((seed * 11 + i * 5) % 23 - 11).toFloat() + 0.15f }
+        )
+        val fp = ConceptBankCacheCodec.computeFingerprint(
+            textModelAssetName = "siglip2_base_256_text_int8.onnx",
+            textModelFileBytes = 270_000_000L,
+            tokenizerAssetName = "siglip2_tokenizer.model",
+            embeddingDim = dim,
+            promptSignatureLines = listOf("grp_pos:p1|p2", "grp_neg:n1|n2")
+        )
+        val snapshot = ConceptBankCacheCodec.Snapshot(
+            fingerprint = fp,
+            embeddingDim = dim,
+            realFace = unitVec(1),
+            poster = unitVec(2),
+            backOfHead = unitVec(3),
+            statue = unitVec(4),
+            doll = unitVec(5),
+            monkeyFace = unitVec(6),
+            faceJury = Array(SubjectVerificationJury.FaceConcept.entries.size) { unitVec(10 + it) },
+            petJury = Array(SubjectVerificationJury.PetConcept.entries.size) { unitVec(30 + it) },
+            petConcepts = listOf("DOG" to unitVec(50), "CAT" to unitVec(51)),
+            nonPetConcepts = listOf(true to unitVec(60), false to unitVec(61)),
+            smartScenes = listOf("sunsets" to unitVec(70)),
+            groupRolePositive = Array(5) { unitVec(100 + it) },
+            groupRoleNegative = Array(5) { unitVec(200 + it) }
+        )
+        val encoded = ConceptBankCacheCodec.encode(snapshot)
+        val decoded = ConceptBankCacheCodec.decode(encoded, fp, dim)
+        assertNotNull(decoded)
+        assertEquals(5, decoded!!.groupRolePositive.size)
+        assertEquals(5, decoded.groupRoleNegative.size)
+        for (i in 0 until 5) {
+            assertEquals(snapshot.groupRolePositive[i][4], decoded.groupRolePositive[i][4], 1e-6f)
+            assertEquals(snapshot.groupRoleNegative[i][7], decoded.groupRoleNegative[i][7], 1e-6f)
+        }
+    }
+
+    @Test
+    fun groupRoleContextCropBoundsUsesAsymmetricTorsoFraming() {
+        val bounds = SemanticEmbeddingCodec.computeGroupRoleContextCropBounds(
+            imgW = 1000,
+            imgH = 1000,
+            left = 0.45f,
+            top = 0.35f,
+            right = 0.55f,
+            bottom = 0.45f
+        )!!
+        // bw = bh ~= 100 -> s ~= 350, cx = 500, cy = 400 -> x~=[325..675], y~=[267..617]
+        assertTrue("Expected x0~325, got ${bounds[0]}", bounds[0] in 324..326)
+        assertTrue("Expected y0~267, got ${bounds[1]}", bounds[1] in 266..268)
+        assertTrue("Expected x1~675, got ${bounds[2]}", bounds[2] in 674..676)
+        assertTrue("Expected y1~617, got ${bounds[3]}", bounds[3] in 616..618)
+        assertTrue("Torso crop extends further below face than above", (bounds[3] - 400) > (400 - bounds[1]))
+
+        val clamped = SemanticEmbeddingCodec.computeGroupRoleContextCropBounds(
+            imgW = 1000,
+            imgH = 800,
+            left = 0.0f,
+            top = 0.0f,
+            right = 0.1f,
+            bottom = 0.1f
+        )!!
+        assertEquals(0, clamped[0])
+        assertEquals(0, clamped[1])
+        assertTrue(clamped[2] > clamped[0] && clamped[3] > clamped[1])
+    }
+
+    @Test
+    fun semanticGroupRoleTieBreakerRescuesBorderlineTableMemberAndVetoesEdgeBystander() {
+        val borderlineTableFace = FaceSalienceInput(
+            index = 2,
+            box = FaceBox(0.54f, 0.30f, 0.584f, 0.37f),
+            sharpnessScore = 15f,
+            absEulerY = 12f,
+            aiSubjectSaliency = 0.08f,
+            aiDepthScore = 0.25f,
+            matchedPersonHeight = 0.36f,
+            rawFeatureNorm = 24f
+        )
+        assertEquals(
+            SemanticGroupRoleAction.RESCUE_AS_PRIMARY,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = borderlineTableFace,
+                decision = FaceSalienceDecision(
+                    tier = FaceSalienceTier.BACKGROUND_PASSERBY,
+                    isDistantBystander = true,
+                    sceneType = PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS
+                ),
+                maxPhotoRelWidth = 0.12f,
+                roleMargin = 0.016f
+            )
+        )
+        assertEquals(
+            SemanticGroupRoleAction.NONE,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = borderlineTableFace,
+                decision = FaceSalienceDecision(
+                    tier = FaceSalienceTier.BACKGROUND_PASSERBY,
+                    sceneType = PhotoSceneType.NON_FACE_MAIN_SUBJECT
+                ),
+                maxPhotoRelWidth = 0.12f,
+                roleMargin = 0.016f
+            )
+        )
+        val farEdgeFace = borderlineTableFace.copy(box = FaceBox(0.88f, 0.30f, 0.924f, 0.37f))
+        assertEquals(
+            SemanticGroupRoleAction.NONE,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = farEdgeFace,
+                decision = FaceSalienceDecision(
+                    tier = FaceSalienceTier.BACKGROUND_PASSERBY,
+                    sceneType = PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS
+                ),
+                maxPhotoRelWidth = 0.12f,
+                roleMargin = 0.020f
+            )
+        )
+
+        val edgeChildBystander = FaceSalienceInput(
+            index = 3,
+            box = FaceBox(0.06f, 0.40f, 0.10f, 0.46f),
+            sharpnessScore = 14f,
+            ageBand = FaceAgeBand.YOUNG_CHILD,
+            absEulerY = 10f,
+            aiSubjectSaliency = 0.02f,
+            aiDepthScore = 0.06f,
+            matchedPersonHeight = 0.22f
+        )
+        assertEquals(
+            SemanticGroupRoleAction.VETO_AS_BYSTANDER,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = edgeChildBystander,
+                decision = FaceSalienceDecision(
+                    tier = FaceSalienceTier.PRIMARY_SUBJECT,
+                    isPosedGroupMember = false,
+                    sceneType = PhotoSceneType.STANDARD_OR_CROWD
+                ),
+                maxPhotoRelWidth = 0.12f,
+                roleMargin = -0.0029f
+            )
+        )
+        assertEquals(
+            SemanticGroupRoleAction.NONE,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = edgeChildBystander,
+                decision = FaceSalienceDecision(
+                    tier = FaceSalienceTier.PRIMARY_SUBJECT,
+                    isPosedGroupMember = true,
+                    sceneType = PhotoSceneType.COHERENT_GROUP
+                ),
+                maxPhotoRelWidth = 0.12f,
+                roleMargin = -0.010f
+            )
+        )
+    }
+
+    @Test
+    fun studioMattingContextAwarePreservesArmsAndCatEarsAndPrunesDepthBackgroundChunk() {
+        val sz = 64
+
+        // A. Case 2: Outstretched arm (x=10..18) forgotten by EdgeSAM, saved by YOLO semantic mask
+        //    even with a touching neighbor on the right (x=38..58)!
+        val rmbgWithNeighbor = FloatArray(sz * sz)
+        val samCoreOnly = FloatArray(sz * sz)
+        val yoloWithArm = FloatArray(sz * sz)
+        for (y in 12..52) {
+            for (x in 10..58) rmbgWithNeighbor[y * sz + x] = 0.96f
+            for (x in 20..36) samCoreOnly[y * sz + x] = 0.94f
+            for (x in 10..36) yoloWithArm[y * sz + x] = 0.92f
+        }
+        val armFused = StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+            rmbgAlpha = rmbgWithNeighbor,
+            rmbgWidth = sz,
+            rmbgHeight = sz,
+            instanceAlpha = samCoreOnly,
+            instanceWidth = sz,
+            instanceHeight = sz,
+            tapCropX = 28f / sz,
+            tapCropY = 32f / sz,
+            neighborBoxesInCrop = listOf(FaceBox(38f / sz, 12f / sz, 58f / sz, 52f / sz)),
+            semanticObjectAlpha = yoloWithArm,
+            semanticObjectWidth = sz,
+            semanticObjectHeight = sz
+        )
+        assertTrue(
+            "Outstretched arm confirmed by YOLO + RMBG must not be chopped (${armFused.alpha[32 * sz + 14]})",
+            armFused.alpha[32 * sz + 14] >= 0.80f
+        )
+        assertTrue(
+            "Touching neighbor must stay excluded (${armFused.alpha[32 * sz + 48]})",
+            armFused.alpha[32 * sz + 48] <= 0.10f
+        )
+
+        // B. Case 1: Isolated cat where RMBG dips on dark ear (x=22..26, y=8..14), rescued by EdgeSAM + YOLO
+        val rmbgCatDippedEar = FloatArray(sz * sz)
+        val samCat = FloatArray(sz * sz)
+        val yoloCat = FloatArray(sz * sz)
+        val depthCat = FloatArray(sz * sz) { 0.25f }
+        for (y in 18..54) {
+            for (x in 18..46) {
+                rmbgCatDippedEar[y * sz + x] = 0.96f
+                samCat[y * sz + x] = 0.94f
+                yoloCat[y * sz + x] = 0.92f
+                depthCat[y * sz + x] = 0.80f
+            }
+        }
+        for (y in 8..17) {
+            for (x in 21..27) {
+                rmbgCatDippedEar[y * sz + x] = 0.15f
+                samCat[y * sz + x] = 0.84f
+                yoloCat[y * sz + x] = 0.82f
+                depthCat[y * sz + x] = 0.78f
+            }
+        }
+        val catFused = StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+            rmbgAlpha = rmbgCatDippedEar,
+            rmbgWidth = sz,
+            rmbgHeight = sz,
+            instanceAlpha = samCat,
+            instanceWidth = sz,
+            instanceHeight = sz,
+            tapCropX = 32f / sz,
+            tapCropY = 36f / sz,
+            semanticObjectAlpha = yoloCat,
+            semanticObjectWidth = sz,
+            semanticObjectHeight = sz,
+            depthAlpha = depthCat,
+            depthWidth = sz,
+            depthHeight = sz
+        )
+        assertTrue(
+            "Dark cat ear corroborated by EdgeSAM + YOLO at cat depth must be rescued (${catFused.alpha[12 * sz + 24]})",
+            catFused.alpha[12 * sz + 24] >= 0.65f
+        )
+
+        // C. 3D Depth background chunk veto: RMBG grabs chair behind subject (x=48..58, depth=0.22f)
+        val rmbgWithChair = FloatArray(sz * sz)
+        val samSubjectOnly = FloatArray(sz * sz)
+        val yoloSubjectOnly = FloatArray(sz * sz)
+        val depthWithChair = FloatArray(sz * sz) { 0.22f }
+        for (y in 14..50) {
+            for (x in 16..46) {
+                rmbgWithChair[y * sz + x] = 0.96f
+                samSubjectOnly[y * sz + x] = 0.94f
+                yoloSubjectOnly[y * sz + x] = 0.92f
+                depthWithChair[y * sz + x] = 0.82f
+            }
+            for (x in 47..58) {
+                rmbgWithChair[y * sz + x] = 0.95f
+                samSubjectOnly[y * sz + x] = 0.05f
+                yoloSubjectOnly[y * sz + x] = 0.05f
+                depthWithChair[y * sz + x] = 0.22f
+            }
+        }
+        val chairPruned = StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+            rmbgAlpha = rmbgWithChair,
+            rmbgWidth = sz,
+            rmbgHeight = sz,
+            instanceAlpha = samSubjectOnly,
+            instanceWidth = sz,
+            instanceHeight = sz,
+            tapCropX = 30f / sz,
+            tapCropY = 32f / sz,
+            semanticObjectAlpha = yoloSubjectOnly,
+            semanticObjectWidth = sz,
+            semanticObjectHeight = sz,
+            depthAlpha = depthWithChair,
+            depthWidth = sz,
+            depthHeight = sz
+        )
+        assertTrue("Subject core stays solid", chairPruned.alpha[32 * sz + 30] >= 0.85f)
+        assertTrue(
+            "Far-plane chair chunk grabbed only by RMBG must be sheared (${chairPruned.alpha[32 * sz + 52]})",
+            chairPruned.alpha[32 * sz + 52] <= 0.15f
+        )
+    }
+
+    @Test
+    fun recurringPersonBackgroundMemoryPromotesAfterSecondGroupPhotoAndBlocksBurstStrangers() {
+        val rng = java.util.Random(4242L)
+        fun unitVec(): FloatArray = FaceClusteringEngine.l2Normalize(FloatArray(512) { rng.nextGaussian().toFloat() })
+        fun mix(a: FloatArray, b: FloatArray, cosTarget: Float): FloatArray {
+            val dot = FaceClusteringEngine.cosineSimilarity(a, b)
+            val orth = FaceClusteringEngine.l2Normalize(FloatArray(512) { b[it] - dot * a[it] })
+            val sinTarget = kotlin.math.sqrt((1f - cosTarget * cosTarget).coerceAtLeast(0f))
+            return FaceClusteringEngine.l2Normalize(FloatArray(512) { a[it] * cosTarget + orth[it] * sinTarget })
+        }
+
+        val vecA = unitVec()
+        val vecB = unitVec()
+        val vecSingleton = unitVec()
+        val vecBurst = unitVec()
+
+        val singleton = FaceClusteringEngine.ClusterCandidate("p_single", vecSingleton, sampleCount = 1, isNamed = false, photoIds = setOf("g1"))
+        val burstOnly = FaceClusteringEngine.ClusterCandidate(
+            "p_burst", vecBurst, sampleCount = 2, isNamed = false,
+            photoIds = setOf("b1", "b2"), minPhotoEpochMs = 500_000L, maxPhotoEpochMs = 505_000L
+        )
+        val unnamedRecurringA = FaceClusteringEngine.ClusterCandidate(
+            "p_rec_a", vecA, sampleCount = 2, isNamed = false,
+            photoIds = setOf("a1", "a2"), minPhotoEpochMs = 1_000_000L, maxPhotoEpochMs = 1_200_000L
+        )
+        val rivalB = FaceClusteringEngine.ClusterCandidate(
+            "p_rival_b", vecB, sampleCount = 3, isNamed = true,
+            photoIds = setOf("r1", "r2", "r3"), minPhotoEpochMs = 1_000_000L, maxPhotoEpochMs = 2_000_000L
+        )
+        val namedSingleton = singleton.copy(personId = "p_named_single", isNamed = true)
+        val pet = unnamedRecurringA.copy(
+            personId = "p_cat",
+            entityKind = com.luminagallery.drive.data.local.entity.PersonClusterEntity.KIND_PET_CAT
+        )
+
+        assertFalse(FaceClusteringEngine.isRecurringKnownPersonForBackgroundMatch(singleton))
+        assertFalse(FaceClusteringEngine.isRecurringKnownPersonForBackgroundMatch(burstOnly))
+        assertTrue(FaceClusteringEngine.isRecurringKnownPersonForBackgroundMatch(unnamedRecurringA))
+        assertTrue(FaceClusteringEngine.isRecurringKnownPersonForBackgroundMatch(namedSingleton))
+        assertFalse(FaceClusteringEngine.isRecurringKnownPersonForBackgroundMatch(pet))
+
+        val strongA = mix(vecA, unitVec(), 0.60f)
+        val dupStrongA = mix(vecA, unitVec(), 0.56f)
+        val strongSingleton = mix(vecSingleton, unitVec(), 0.65f)
+        val strongBurst = mix(vecBurst, unitVec(), 0.65f)
+        val twinAB = FaceClusteringEngine.l2Normalize(FloatArray(512) { vecA[it] * 0.56f + vecB[it] * 0.55f })
+
+        val sightings = listOf(
+            FaceClusteringEngine.BackgroundMemorySighting("bg_a1", "photo_earlier_bg", strongA, 0.1f, 0.2f, 0.15f, 0.26f, 0.70f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_a1_dup", "photo_earlier_bg", dupStrongA, 0.7f, 0.2f, 0.75f, 0.26f, 0.60f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_single", "photo_single_bg", strongSingleton, 0.2f, 0.2f, 0.25f, 0.26f, 0.75f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_burst", "photo_burst_bg", strongBurst, 0.2f, 0.2f, 0.25f, 0.26f, 0.75f),
+            FaceClusteringEngine.BackgroundMemorySighting("bg_twin", "photo_twin_bg", twinAB, 0.2f, 0.2f, 0.25f, 0.26f, 0.75f)
+        )
+        val promotions = FaceClusteringEngine.findBackgroundMemoryMatchesForAllRecurringPeople(
+            allClusters = listOf(singleton, burstOnly, unnamedRecurringA, rivalB),
+            sightings = sightings
+        )
+        assertEquals("Expected ONLY the unambiguous earlier sighting of recurring unnamed Person A, got $promotions", 1, promotions.size)
+        assertEquals("p_rec_a", promotions[0].targetPersonId)
+        assertEquals("bg_a1", promotions[0].sighting.bgFaceId)
+        assertEquals("photo_earlier_bg", promotions[0].sighting.itemId)
     }
 }

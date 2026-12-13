@@ -1717,14 +1717,14 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 }
             }
 
-            val posPts = ArrayList<Pair<Float, Float>>(4)
+            val posPts = ArrayList<Pair<Float, Float>>(6)
             posPts.add(tapZx to tapZy)
             for ((ex, ey) in extraPositivePoints) {
-                if (posPts.size >= 4) break
+                if (posPts.size >= 6) break
                 if (ex in actualZoomBox.left..actualZoomBox.right && ey in actualZoomBox.top..actualZoomBox.bottom) {
                     val zx = toZoomX(ex)
                     val zy = toZoomY(ey)
-                    if (posPts.all { hypot(it.first - zx, it.second - zy) >= 0.08f }) {
+                    if (posPts.all { hypot(it.first - zx, it.second - zy) >= 0.06f }) {
                         posPts.add(zx to zy)
                     }
                 }
@@ -1812,10 +1812,10 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
             // Stage 1: Global Grounded (box+multi-point+negatives) OR open-vocabulary point prompt
             val pass1Alpha: FloatArray = run {
                 val grounded = if (guidedBox != null && guidedBox.isValidBox) {
-                    val posPts = ArrayList<Pair<Float, Float>>(4)
+                    val posPts = ArrayList<Pair<Float, Float>>(6)
                     posPts.add(nx to ny)
                     for ((ex, ey) in extraPositivePoints) {
-                        if (posPts.size >= 4) break
+                        if (posPts.size >= 6) break
                         if (posPts.all { hypot(it.first - ex, it.second - ey) >= 0.04f }) {
                             posPts.add(ex.coerceIn(0f, 1f) to ey.coerceIn(0f, 1f))
                         }

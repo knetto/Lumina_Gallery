@@ -90,7 +90,10 @@ class SemanticSegmentationEngine(private val context: Context) {
         val isPerson: Boolean,
         val isAnimal: Boolean,
         val neighborBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
-        val corePositivePoints: List<Pair<Float, Float>> = emptyList()
+        val corePositivePoints: List<Pair<Float, Float>> = emptyList(),
+        val instanceMask: FloatArray? = null,
+        val maskWidth: Int = 0,
+        val maskHeight: Int = 0
     )
 
     private data class TensorSpec(
@@ -1123,7 +1126,7 @@ class SemanticSegmentationEngine(private val context: Context) {
             // punches a rectangular hole right through their chest and fingers!
             val pad = 0.08f
             val winnerIsPerson = winner.classId == COCO_CLASS_PERSON
-            val neighbors = keptAll
+            val neighborInstances = keptAll
                 .asSequence()
                 .filter { other ->
                     if (other === winner) return@filter false
@@ -1147,14 +1150,11 @@ class SemanticSegmentationEngine(private val context: Context) {
                     true
                 }
                 .sortedByDescending { it.score }
-                .map { it.origBox }
                 .take(4)
                 .toList()
+            val neighbors = neighborInstances.map { it.origBox }
 
-            // Sample up to 4 well-spread high-confidence interior points across the winner's actual
-            // 160x160 YOLO11m-seg pixel instance mask (head/upper, torso/mid, lower/legs, sides) so
-            // EdgeSAM lifts the ENTIRE person/pet/object instead of forgetting hair, sleeves, or shoes!
-            fun maskProbAtNorm(gx: Float, gy: Float): Float {
+            fun maskProbForInstanceAtNorm(inst: RawInstance, gx: Float, gy: Float): Float {
                 val px = (((snap.padX + gx.coerceIn(0f, 1f) * snap.drawW) * invIn) * pW - 0.5f)
                     .roundToInt().coerceIn(0, pW - 1)
                 val py = (((snap.padY + gy.coerceIn(0f, 1f) * snap.drawH) * invIn) * pH - 0.5f)
@@ -1163,38 +1163,129 @@ class SemanticSegmentationEngine(private val context: Context) {
                 var dot = 0f
                 if (isInt8Proto) {
                     for (c in 0 until pC) {
-                        dot += ((pBuf.get(baseOff + c).toInt() - protoZp) * protoScale) * winner.maskCoefs[c]
+                        dot += ((pBuf.get(baseOff + c).toInt() - protoZp) * protoScale) * inst.maskCoefs[c]
                     }
                 } else {
                     for (c in 0 until pC) {
-                        dot += readDequantized(pBuf, pSpec, baseOff + c) * winner.maskCoefs[c]
+                        dot += readDequantized(pBuf, pSpec, baseOff + c) * inst.maskCoefs[c]
                     }
                 }
                 return sigmoid(dot)
             }
+
+            // Reconstruct full-frame 128x128 YOLO11m-seg instance mask (carved against overlapping
+            // neighbors at pixel level) so EdgeSAM & RMBG-1.4 fusion preserve outstretched arms, hands,
+            // cat ears, paws, and tails without leaking onto touching people!
             val wb = winner.origBox
-            val corePoints = ArrayList<Pair<Float, Float>>(4)
-            val probes = arrayOf(
-                (wb.left + wb.width * 0.50f) to (wb.top + wb.height * 0.18f),
-                (wb.left + wb.width * 0.50f) to (wb.top + wb.height * 0.48f),
-                (wb.left + wb.width * 0.50f) to (wb.top + wb.height * 0.78f),
-                (wb.left + wb.width * 0.30f) to (wb.top + wb.height * 0.52f),
-                (wb.left + wb.width * 0.70f) to (wb.top + wb.height * 0.52f)
+            val maskW = 128
+            val maskH = 128
+            val winnerMask = FloatArray(maskW * maskH)
+            val gxMin = (wb.left - 0.02f).coerceIn(0f, 1f)
+            val gxMax = (wb.right + 0.02f).coerceIn(0f, 1f)
+            val gyMin = (wb.top - 0.02f).coerceIn(0f, 1f)
+            val gyMax = (wb.bottom + 0.02f).coerceIn(0f, 1f)
+            val mx0 = (gxMin * (maskW - 1)).toInt().coerceIn(0, maskW - 1)
+            val mx1 = kotlin.math.ceil(gxMax * (maskW - 1)).toInt().coerceIn(mx0, maskW - 1)
+            val my0 = (gyMin * (maskH - 1)).toInt().coerceIn(0, maskH - 1)
+            val my1 = kotlin.math.ceil(gyMax * (maskH - 1)).toInt().coerceIn(my0, maskH - 1)
+            val invMaskW = 1f / (maskW - 1).toFloat()
+            val invMaskH = 1f / (maskH - 1).toFloat()
+            for (my in my0..my1) {
+                val gy = my * invMaskH
+                val row = my * maskW
+                for (mx in mx0..mx1) {
+                    val gx = mx * invMaskW
+                    var wProb = maskProbForInstanceAtNorm(winner, gx, gy)
+                    if (wProb >= 0.15f && neighborInstances.isNotEmpty()) {
+                        for (nbInst in neighborInstances) {
+                            val nb = nbInst.origBox
+                            if (gx in (nb.left - 0.01f)..(nb.right + 0.01f) &&
+                                gy in (nb.top - 0.01f)..(nb.bottom + 0.01f)
+                            ) {
+                                val nbProb = maskProbForInstanceAtNorm(nbInst, gx, gy)
+                                if (nbProb > wProb + 0.08f) {
+                                    wProb = 0f
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    winnerMask[row + mx] = wProb
+                }
+            }
+
+            // Context-aware extremity & torso point scanner over winnerMask: places EdgeSAM prompts
+            // right on actual upper-left/right ears/crown, outstretched arms/tail, torso, and paws!
+            val bw = wb.width.coerceAtLeast(1e-4f)
+            val bh = wb.height.coerceAtLeast(1e-4f)
+            fun findBestMaskPointInZone(
+                u0: Float,
+                v0: Float,
+                u1: Float,
+                v1: Float,
+                preferExtreme: Int
+            ): Pair<Float, Float>? {
+                val x0F = (wb.left + bw * u0).coerceIn(0f, 1f)
+                val x1F = (wb.left + bw * u1).coerceIn(x0F, 1f)
+                val y0F = (wb.top + bh * v0).coerceIn(0f, 1f)
+                val y1F = (wb.top + bh * v1).coerceIn(y0F, 1f)
+                val zx0 = (x0F * (maskW - 1)).roundToInt().coerceIn(0, maskW - 1)
+                val zx1 = (x1F * (maskW - 1)).roundToInt().coerceIn(zx0, maskW - 1)
+                val zy0 = (y0F * (maskH - 1)).roundToInt().coerceIn(0, maskH - 1)
+                val zy1 = (y1F * (maskH - 1)).roundToInt().coerceIn(zy0, maskH - 1)
+                val targetCx = (x0F + x1F) * 0.5f
+                val targetCy = (y0F + y1F) * 0.5f
+                var bestScore = Float.NEGATIVE_INFINITY
+                var bestPt: Pair<Float, Float>? = null
+                for (my in zy0..zy1) {
+                    val gy = my * invMaskH
+                    val row = my * maskW
+                    for (mx in zx0..zx1) {
+                        val prob = winnerMask[row + mx]
+                        val minProb = when (preferExtreme) {
+                            1 -> 0.72f
+                            2, 3 -> 0.74f
+                            else -> 0.70f
+                        }
+                        if (prob < minProb) continue
+                        val gx = mx * invMaskW
+                        val inNeighbor = neighbors.any { nb ->
+                            gx in (nb.left + 0.01f)..(nb.right - 0.01f) &&
+                                gy in (nb.top + 0.01f)..(nb.bottom - 0.01f)
+                        }
+                        if (inNeighbor) continue
+                        val score = when (preferExtreme) {
+                            1 -> (1f - (gy - y0F) / bh.coerceAtLeast(1e-3f)) * 0.65f + prob * 0.35f
+                            2 -> (1f - (gx - x0F) / bw.coerceAtLeast(1e-3f)) * 0.65f + prob * 0.35f
+                            3 -> ((gx - x0F) / bw.coerceAtLeast(1e-3f)) * 0.65f + prob * 0.35f
+                            else -> prob - hypot((gx - targetCx).toDouble(), (gy - targetCy).toDouble()).toFloat() * 0.35f
+                        }
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestPt = gx to gy
+                        }
+                    }
+                }
+                return bestPt
+            }
+
+            val corePoints = ArrayList<Pair<Float, Float>>(5)
+            val zoneCandidates = listOfNotNull(
+                findBestMaskPointInZone(0.05f, 0.02f, 0.50f, 0.30f, preferExtreme = 1),
+                findBestMaskPointInZone(0.50f, 0.02f, 0.95f, 0.30f, preferExtreme = 1),
+                findBestMaskPointInZone(0.02f, 0.15f, 0.34f, 0.85f, preferExtreme = 2),
+                findBestMaskPointInZone(0.66f, 0.15f, 0.98f, 0.85f, preferExtreme = 3),
+                findBestMaskPointInZone(0.25f, 0.36f, 0.75f, 0.64f, preferExtreme = 0),
+                findBestMaskPointInZone(0.20f, 0.66f, 0.80f, 0.94f, preferExtreme = 0)
             )
-            val minSep = max(0.045f, minOf(wb.width, wb.height) * 0.22f)
-            for ((px, py) in probes) {
-                if (corePoints.size >= 4) break
-                if (kotlin.math.hypot((px - nx).toDouble(), (py - ny).toDouble()).toFloat() < minSep) continue
-                if (corePoints.any { kotlin.math.hypot((it.first - px).toDouble(), (it.second - py).toDouble()).toFloat() < minSep }) {
+            val minSep = max(0.04f, minOf(bw, bh) * 0.18f)
+            for ((px, py) in zoneCandidates) {
+                if (corePoints.size >= 5) break
+                if (hypot((px - nx).toDouble(), (py - ny).toDouble()).toFloat() < minSep) continue
+                if (corePoints.any { hypot((it.first - px).toDouble(), (it.second - py).toDouble()).toFloat() < minSep }) {
                     continue
                 }
-                // Confirm pixel sits confidently inside the winner's mask and NOT inside a neighbor box
-                val inNeighbor = neighbors.any { nb ->
-                    px in (nb.left + 0.01f)..(nb.right - 0.01f) && py in (nb.top + 0.01f)..(nb.bottom - 0.01f)
-                }
-                if (!inNeighbor && maskProbAtNorm(px, py) >= 0.68f) {
-                    corePoints.add(px to py)
-                }
+                corePoints.add(px to py)
             }
 
             return DetectedTapObject(
@@ -1204,7 +1295,10 @@ class SemanticSegmentationEngine(private val context: Context) {
                 isPerson = winner.classId == COCO_CLASS_PERSON,
                 isAnimal = winner.classId in COCO_ANIMAL_CLASSES,
                 neighborBoxes = neighbors,
-                corePositivePoints = corePoints
+                corePositivePoints = corePoints,
+                instanceMask = winnerMask,
+                maskWidth = maskW,
+                maskHeight = maskH
             )
         }
     }

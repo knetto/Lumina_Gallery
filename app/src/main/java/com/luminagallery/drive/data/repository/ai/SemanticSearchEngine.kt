@@ -805,6 +805,31 @@ internal object SemanticEmbeddingCodec {
     }
 
     /**
+     * Computes a `3.5×` torso-shifted context crop (`0.38` above face center, `0.62` below)
+     * for SigLIP 2 group-role evaluation so table, shoulder posture, and seating context stay visible.
+     */
+    fun computeGroupRoleContextCropBounds(
+        imgW: Int,
+        imgH: Int,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float
+    ): IntArray? {
+        if (imgW < 32 || imgH < 32 || right <= left || bottom <= top) return null
+        val bw = (right - left) * imgW
+        val bh = (bottom - top) * imgH
+        val cx = (left + right) * 0.5f * imgW
+        val cy = (top + bottom) * 0.5f * imgH
+        val s = maxOf(bw, bh) * 3.5f
+        val x0 = (cx - s * 0.5f).toInt().coerceIn(0, imgW - 2)
+        val y0 = (cy - s * 0.38f).toInt().coerceIn(0, imgH - 2)
+        val x1 = (cx + s * 0.5f).toInt().coerceIn(x0 + 2, imgW)
+        val y1 = (cy + s * 0.62f).toInt().coerceIn(y0 + 2, imgH)
+        return intArrayOf(x0, y0, x1, y1)
+    }
+
+    /**
      * Calibrated MobileCLIP-S0 printed-poster / storefront-billboard face veto
      * (validated on Swarovski storefront ad `+0.010..+0.030` vs 309 real human faces: `0/309` = `0.00%` false vetoes).
      */
@@ -1242,7 +1267,7 @@ data class SmartStorySceneAnalysis(
  */
 internal object ConceptBankCacheCodec {
     private val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
-    private const val FORMAT_VERSION = 6
+    private const val FORMAT_VERSION = 7
 
     data class Snapshot(
         val fingerprint: String,
@@ -1262,7 +1287,9 @@ internal object ConceptBankCacheCodec {
         val faceJurySubVecs: List<Array<FloatArray>> = emptyList(),
         val petJurySubVecs: List<Array<FloatArray>> = emptyList(),
         val faceAgeJury: Array<FloatArray> = emptyArray(),
-        val faceAgeJurySubVecs: List<Array<FloatArray>> = emptyList()
+        val faceAgeJurySubVecs: List<Array<FloatArray>> = emptyList(),
+        val groupRolePositive: Array<FloatArray> = emptyArray(),
+        val groupRoleNegative: Array<FloatArray> = emptyArray()
     )
 
     fun computeFingerprint(
@@ -1364,6 +1391,12 @@ internal object ConceptBankCacheCodec {
                 dos.writeInt(group.size)
                 for (v in group) writeVec(v)
             }
+
+            dos.writeInt(snapshot.groupRolePositive.size)
+            for (v in snapshot.groupRolePositive) writeVec(v)
+
+            dos.writeInt(snapshot.groupRoleNegative.size)
+            for (v in snapshot.groupRoleNegative) writeVec(v)
             dos.flush()
         }
         val payload = payloadOut.toByteArray()
@@ -1495,6 +1528,14 @@ internal object ConceptBankCacheCodec {
                     faceAgeJurySubVecs.add(Array(k) { readVec() ?: return null })
                 }
 
+                val groupRolePosCount = dis.readInt()
+                if (groupRolePosCount < 0 || groupRolePosCount > 16) return null
+                val groupRolePositive = Array(groupRolePosCount) { readVec() ?: return null }
+
+                val groupRoleNegCount = dis.readInt()
+                if (groupRoleNegCount < 0 || groupRoleNegCount > 16) return null
+                val groupRoleNegative = Array(groupRoleNegCount) { readVec() ?: return null }
+
                 Snapshot(
                     fingerprint = fp,
                     embeddingDim = dim,
@@ -1513,7 +1554,9 @@ internal object ConceptBankCacheCodec {
                     faceJurySubVecs = faceJurySubVecs,
                     petJurySubVecs = petJurySubVecs,
                     faceAgeJury = faceAgeJury,
-                    faceAgeJurySubVecs = faceAgeJurySubVecs
+                    faceAgeJurySubVecs = faceAgeJurySubVecs,
+                    groupRolePositive = groupRolePositive,
+                    groupRoleNegative = groupRoleNegative
                 )
             }
         }.getOrNull()
@@ -1557,6 +1600,8 @@ internal class SemanticSearchEngine(private val context: Context) {
     @Volatile private var cachedPetJurySubVecs: List<Array<FloatArray>>? = null
     @Volatile private var cachedFaceAgeVecs: Array<FloatArray>? = null
     @Volatile private var cachedFaceAgeSubVecs: List<Array<FloatArray>>? = null
+    @Volatile private var cachedGroupRolePosVecs: Array<FloatArray>? = null
+    @Volatile private var cachedGroupRoleNegVecs: Array<FloatArray>? = null
     @Volatile private var cachedPetConceptVecs: Map<PetRecognitionEngine.PetSpecies, FloatArray>? = null
     @Volatile private var cachedNonPetConceptVecs: List<Pair<Boolean, FloatArray>>? = null // Pair(isWildOrFarm, vec)
     @Volatile private var cachedSmartSceneVecs: List<SmartSceneSpecVec>? = null
@@ -1671,6 +1716,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedPetJurySubVecs = null
             cachedFaceAgeVecs = null
             cachedFaceAgeSubVecs = null
+            cachedGroupRolePosVecs = null
+            cachedGroupRoleNegVecs = null
             cachedPetConceptVecs = null
             cachedNonPetConceptVecs = null
             cachedSmartSceneVecs = null
@@ -2141,6 +2188,45 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
+     * Zero-shot SigLIP 2 context-crop group-role tie-breaker: evaluates a `3.5×` torso-and-scene
+     * context crop around a borderline detected face and returns `meanCosine(POS) - meanCosine(NEG)`.
+     */
+    fun evaluateFaceGroupRoleMargin(
+        source: Bitmap,
+        faceBox: PersonMemoryEngine.FaceBox,
+        rollDegrees: Float = 0f
+    ): Float? {
+        if (!isAvailable || !isSigLip2Active || !faceBox.isValidBox) return null
+        ensureAllStaticPromptVectors()
+        val posVecs = cachedGroupRolePosVecs ?: return null
+        val negVecs = cachedGroupRoleNegVecs ?: return null
+        if (posVecs.isEmpty() || negVecs.isEmpty()) return null
+        val bounds = SemanticEmbeddingCodec.computeGroupRoleContextCropBounds(
+            imgW = source.width,
+            imgH = source.height,
+            left = faceBox.left,
+            top = faceBox.top,
+            right = faceBox.right,
+            bottom = faceBox.bottom
+        ) ?: return null
+        val uprightRoll = if (kotlin.math.abs(rollDegrees) >= 25f) rollDegrees else 0f
+        val cropVec = encodeRectCropFloat(
+            source = source,
+            srcRect = Rect(bounds[0], bounds[1], bounds[2], bounds[3]),
+            rollDegrees = uprightRoll
+        ) ?: return null
+        var posSum = 0f
+        for (v in posVecs) {
+            posSum += FaceClusteringEngine.cosineSimilarity(cropVec, v)
+        }
+        var negSum = 0f
+        for (v in negVecs) {
+            negSum += FaceClusteringEngine.cosineSimilarity(cropVec, v)
+        }
+        return (posSum / posVecs.size.toFloat()) - (negSum / negVecs.size.toFloat())
+    }
+
+    /**
      * Zero-shot SigLIP 2 developmental age classifier on a single face box (used by interactive
      * tap-to-scan when [evaluateFaceWithJury] was not already invoked).
      */
@@ -2518,6 +2604,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedPetJurySubVecs != null &&
             cachedFaceAgeVecs != null &&
             cachedFaceAgeSubVecs != null &&
+            cachedGroupRolePosVecs != null &&
+            cachedGroupRoleNegVecs != null &&
             cachedPetConceptVecs != null &&
             cachedNonPetConceptVecs != null &&
             cachedSmartSceneVecs != null &&
@@ -2551,6 +2639,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (snap.faceJury.size != SubjectVerificationJury.FaceConcept.entries.size) return false
         if (snap.petJury.size != SubjectVerificationJury.PetConcept.entries.size) return false
         if (snap.faceAgeJury.size != SubjectVerificationJury.FaceAgeConcept.entries.size) return false
+        if (snap.groupRolePositive.size != GROUP_ROLE_POSITIVE_PROMPTS.size) return false
+        if (snap.groupRoleNegative.size != GROUP_ROLE_NEGATIVE_PROMPTS.size) return false
         if (snap.nonPetConcepts.size != NON_PET_CONCEPT_PROMPT_SPECS.size) return false
 
         val petMap = HashMap<PetRecognitionEngine.PetSpecies, FloatArray>(snap.petConcepts.size)
@@ -2588,6 +2678,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         cachedPetJurySubVecs = snap.petJurySubVecs.takeIf { it.size == snap.petJury.size }
         cachedFaceAgeVecs = snap.faceAgeJury
         cachedFaceAgeSubVecs = snap.faceAgeJurySubVecs.takeIf { it.size == snap.faceAgeJury.size }
+        cachedGroupRolePosVecs = snap.groupRolePositive
+        cachedGroupRoleNegVecs = snap.groupRoleNegative
         cachedPetConceptVecs = petMap
         cachedNonPetConceptVecs = snap.nonPetConcepts
         cachedSmartSceneVecs = hydratedScenes
@@ -2609,6 +2701,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         val faceJury = cachedFaceJuryVecs ?: return
         val petJury = cachedPetJuryVecs ?: return
         val faceAgeJury = cachedFaceAgeVecs ?: return
+        val groupRolePos = cachedGroupRolePosVecs ?: return
+        val groupRoleNeg = cachedGroupRoleNegVecs ?: return
         val petConcepts = cachedPetConceptVecs ?: return
         val nonPetConcepts = cachedNonPetConceptVecs ?: return
         val smartScenes = cachedSmartSceneVecs ?: return
@@ -2639,7 +2733,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                 faceJurySubVecs = cachedFaceJurySubVecs.orEmpty(),
                 petJurySubVecs = cachedPetJurySubVecs.orEmpty(),
                 faceAgeJury = faceAgeJury,
-                faceAgeJurySubVecs = cachedFaceAgeSubVecs.orEmpty()
+                faceAgeJurySubVecs = cachedFaceAgeSubVecs.orEmpty(),
+                groupRolePositive = groupRolePos,
+                groupRoleNegative = groupRoleNeg
             )
             val encoded = ConceptBankCacheCodec.encode(snapshot)
             val target = conceptBankCacheFile
@@ -2716,6 +2812,18 @@ internal class SemanticSearchEngine(private val context: Context) {
                     if (built.size == SubjectVerificationJury.FaceAgeConcept.entries.size) {
                         cachedFaceAgeVecs = built.toTypedArray()
                         cachedFaceAgeSubVecs = builtSubs
+                    }
+                }
+                if (cachedGroupRolePosVecs == null) {
+                    val vecs = encodePromptGroupVectors(GROUP_ROLE_POSITIVE_PROMPTS)
+                    if (vecs != null && vecs.size == GROUP_ROLE_POSITIVE_PROMPTS.size) {
+                        cachedGroupRolePosVecs = vecs.toTypedArray()
+                    }
+                }
+                if (cachedGroupRoleNegVecs == null) {
+                    val vecs = encodePromptGroupVectors(GROUP_ROLE_NEGATIVE_PROMPTS)
+                    if (vecs != null && vecs.size == GROUP_ROLE_NEGATIVE_PROMPTS.size) {
+                        cachedGroupRoleNegVecs = vecs.toTypedArray()
                     }
                 }
                 if (cachedPetJuryVecs == null) {
@@ -3146,6 +3254,20 @@ internal class SemanticSearchEngine(private val context: Context) {
             "this is a photo of a monkey, primate, ape, or lemur face in a zoo",
             "this is a photo of a wild monkey or animal face"
         )
+        private val GROUP_ROLE_POSITIVE_PROMPTS = listOf(
+            "this is a photo of the main person posing for the camera.",
+            "this is a photo of a foreground subject in a group photo.",
+            "this is a photo of a friend or family member posing in the main group.",
+            "this is a photo of a person sitting at the main table posing for the photo.",
+            "this is a photo of a person smiling and posing with friends or family."
+        )
+        private val GROUP_ROLE_NEGATIVE_PROMPTS = listOf(
+            "this is a photo of a random stranger in the background.",
+            "this is a photo of a distant bystander or spectator behind the main subjects.",
+            "this is a photo of an unrelated passerby in the background crowd.",
+            "this is a photo of a face printed on a poster or advertisement.",
+            "this is a photo of an unrelated person walking by in the distance."
+        )
 
         // Keep every prompt strictly parallel ("this is a photo of ...") with zero template bias
         // so SigLIP 2 softmax probabilities stay crisp and unbiased across all concepts!
@@ -3338,6 +3460,8 @@ internal class SemanticSearchEngine(private val context: Context) {
                 add("statue:" + STATUE_PROMPTS.joinToString("|"))
                 add("doll:" + DOLL_PROMPTS.joinToString("|"))
                 add("monkey:" + MONKEY_FACE_PROMPTS.joinToString("|"))
+                add("grp_pos:" + GROUP_ROLE_POSITIVE_PROMPTS.joinToString("|"))
+                add("grp_neg:" + GROUP_ROLE_NEGATIVE_PROMPTS.joinToString("|"))
                 for (c in SubjectVerificationJury.FaceConcept.entries) {
                     add("fj:${c.name}:" + FACE_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))
                 }
