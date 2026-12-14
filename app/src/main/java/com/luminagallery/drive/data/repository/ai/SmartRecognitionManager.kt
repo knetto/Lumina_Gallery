@@ -1106,6 +1106,7 @@ class SmartRecognitionManager(
                                 height = rmbgMatte.height
                             )
                             val needsDepthGuard = !rmbgCrisp ||
+                                tapObject?.isAnimal == true ||
                                 neighborsInCrop.isNotEmpty() ||
                                 StudioMattingMath.doesRmbgDivergeFromInstance(
                                     rmbgAlpha = rmbgMatte.alpha,
@@ -1543,6 +1544,67 @@ class SmartRecognitionManager(
             }
         } catch (oom: OutOfMemoryError) {
             android.util.Log.w("SmartRecognition", "Refine Subject OOM", oom)
+            synchronized(recentFullRmbgMatteCache) { recentFullRmbgMatteCache.clear() }
+            null
+        } finally {
+            endAiUsage()
+        }
+    }
+
+    /**
+     * Applies a precision manual feathered brush stroke (`isAdd = true` restores pixels;
+     * `isAdd = false` erases pixels) to [baseCutout] along [strokePointsNorm] without altering
+     * AI-guided edges elsewhere on the cutout.
+     */
+    suspend fun applyManualBrushRefinement(
+        item: MediaItem,
+        baseCutout: LiftedSubjectCutout,
+        strokePointsNorm: List<Pair<Float, Float>>,
+        brushRadiusNorm: Float,
+        isAdd: Boolean
+    ): LiftedSubjectCutout? = withContext(Dispatchers.IO) {
+        val baseFull = baseCutout.fullFrameAlpha ?: return@withContext null
+        val maskSize = baseCutout.fullFrameAlphaSize
+        if (maskSize < 64 || baseFull.size < maskSize * maskSize || strokePointsNorm.isEmpty()) {
+            return@withContext null
+        }
+        if (item.isVideo || item.isRaw) return@withContext null
+
+        beginAiUsage()
+        try {
+            val bmp = decodeLiftSubjectBitmap(item)
+                ?: decodeScanBitmap(item, requireWifiForDownload = false)
+                ?: return@withContext null
+            try {
+                val updatedFull = StudioMattingMath.applyBrushStrokeToMask(
+                    baseFullAlpha = baseFull,
+                    width = maskSize,
+                    height = maskSize,
+                    strokePointsNorm = strokePointsNorm,
+                    radiusNorm = brushRadiusNorm,
+                    addMode = isAdd
+                )
+                val centerPt = strokePointsNorm[strokePointsNorm.size / 2]
+                AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+                    source = bmp,
+                    alphaMap = updatedFull,
+                    maskWidth = maskSize,
+                    maskHeight = maskSize,
+                    usedPointSegmentation = baseCutout.usedPointSegmentation,
+                    maskCropBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f),
+                    depthMap = null,
+                    seedNormX = centerPt.first,
+                    seedNormY = centerPt.second,
+                    isHighResMatte = true,
+                    keepSingleComponent = false,
+                    recordFullFrameAlphaSize = maskSize,
+                    skipGuidedRefinement = true
+                )
+            } finally {
+                bmp.recycle()
+            }
+        } catch (oom: OutOfMemoryError) {
+            android.util.Log.w("SmartRecognition", "Manual brush refine OOM", oom)
             synchronized(recentFullRmbgMatteCache) { recentFullRmbgMatteCache.clear() }
             null
         } finally {

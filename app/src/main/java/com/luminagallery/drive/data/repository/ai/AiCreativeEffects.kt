@@ -1746,7 +1746,8 @@ internal object AiCreativeBitmapRenderer {
         seedNormY: Float? = null,
         isHighResMatte: Boolean = false,
         keepSingleComponent: Boolean = true,
-        recordFullFrameAlphaSize: Int = 512
+        recordFullFrameAlphaSize: Int = 512,
+        skipGuidedRefinement: Boolean = false
     ): LiftedSubjectCutout? {
         val w = source.width
         val h = source.height
@@ -1845,36 +1846,47 @@ internal object AiCreativeBitmapRenderer {
         }
 
         // 3. Fast RGB(+Depth) Guided Filter matting + exterior-silhouette eye protection + connected cleanup
-        val refined = AiCreativeMath.refineCutoutAlphaGuided(
-            alpha = cropAlpha,
-            rgbPixels = srcPixels,
-            width = cw,
-            height = ch,
-            upscaleFactor = upscaleFactor,
-            depthGuide = cropDepth,
-            isHighResMatte = isHighResMatte
-        )
-        if (keepSingleComponent) {
-            val localSeedX = if (seedNormX != null) {
-                ((seedNormX * w - cropL).roundToInt()).coerceIn(0, cw - 1)
-            } else {
-                cw / 2
+        //    (Bypassed for precision manual brush strokes so user-painted dark ears or erased gaps are
+        //     preserved 100% faithfully without guided color snapping undoing the stroke!)
+        val refined = if (skipGuidedRefinement) {
+            val manualAlpha = cropAlpha.copyOf()
+            if (upscaleFactor > 1.8f) {
+                AiCreativeMath.smoothFloatGaussianInPlace(manualAlpha, cw, ch, radius = 1, passes = 1)
             }
-            val localSeedY = if (seedNormY != null) {
-                ((seedNormY * h - cropT).roundToInt()).coerceIn(0, ch - 1)
-            } else {
-                ch / 2
-            }
-            SubjectMaskMath.keepCenterConnectedComponentInPlace(
-                alpha = refined,
+            manualAlpha
+        } else {
+            val guided = AiCreativeMath.refineCutoutAlphaGuided(
+                alpha = cropAlpha,
+                rgbPixels = srcPixels,
                 width = cw,
                 height = ch,
-                seedX = localSeedX,
-                seedY = localSeedY,
-                searchRadius = maxOf(14, (minOf(cw, ch) * 0.16f).roundToInt())
+                upscaleFactor = upscaleFactor,
+                depthGuide = cropDepth,
+                isHighResMatte = isHighResMatte
             )
+            if (keepSingleComponent) {
+                val localSeedX = if (seedNormX != null) {
+                    ((seedNormX * w - cropL).roundToInt()).coerceIn(0, cw - 1)
+                } else {
+                    cw / 2
+                }
+                val localSeedY = if (seedNormY != null) {
+                    ((seedNormY * h - cropT).roundToInt()).coerceIn(0, ch - 1)
+                } else {
+                    ch / 2
+                }
+                SubjectMaskMath.keepCenterConnectedComponentInPlace(
+                    alpha = guided,
+                    width = cw,
+                    height = ch,
+                    seedX = localSeedX,
+                    seedY = localSeedY,
+                    searchRadius = maxOf(14, (minOf(cw, ch) * 0.16f).roundToInt())
+                )
+            }
+            AiCreativeMath.fillSmallInteriorHolesInPlace(guided, cw, ch, maxHoleFraction = 0.018f)
+            guided
         }
-        AiCreativeMath.fillSmallInteriorHolesInPlace(refined, cw, ch, maxHoleFraction = 0.018f)
 
         val alphaInt = IntArray(cw * ch)
         var fgCount = 0

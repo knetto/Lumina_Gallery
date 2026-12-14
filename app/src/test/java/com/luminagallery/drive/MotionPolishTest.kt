@@ -957,6 +957,33 @@ class MotionPolishTest {
     }
 
     @Test
+    fun subjectLiftOverlayGeometry_backdropTapAndBrushPresets() {
+        assertTrue(
+            SubjectLiftOverlayGeometry.shouldDismissOnBackdropTap(
+                hasEdits = false,
+                isRefineActive = false
+            )
+        )
+        assertFalse(
+            SubjectLiftOverlayGeometry.shouldDismissOnBackdropTap(
+                hasEdits = true,
+                isRefineActive = false
+            )
+        )
+        assertFalse(
+            SubjectLiftOverlayGeometry.shouldDismissOnBackdropTap(
+                hasEdits = false,
+                isRefineActive = true
+            )
+        )
+        val r0 = SubjectLiftOverlayGeometry.brushRadiusNormForSizeIndex(0)
+        val r1 = SubjectLiftOverlayGeometry.brushRadiusNormForSizeIndex(1)
+        val r2 = SubjectLiftOverlayGeometry.brushRadiusNormForSizeIndex(2)
+        val r3 = SubjectLiftOverlayGeometry.brushRadiusNormForSizeIndex(3)
+        assertTrue("Brush sizes must increase strictly: $r0 < $r1 < $r2 < $r3", r0 < r1 && r1 < r2 && r2 < r3)
+    }
+
+    @Test
     fun backNavigationGuard_popsImmediatelyWithoutDoublePoppingOrQueueing() {
         val guard = BackNavigationGuard(sameEntryCooldownMs = 350L, minInterPopMs = 140L)
 

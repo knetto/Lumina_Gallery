@@ -1242,6 +1242,7 @@ class SemanticSegmentationEngine(private val context: Context) {
 
             // Context-aware extremity & torso point scanner over winnerMask: places EdgeSAM prompts
             // right on actual upper-left/right ears/crown, outstretched arms/tail, torso, and paws!
+            val winnerIsAnimal = winner.classId in COCO_ANIMAL_CLASSES
             val bw = wb.width.coerceAtLeast(1e-4f)
             val bh = wb.height.coerceAtLeast(1e-4f)
             fun findBestMaskPointInZone(
@@ -1269,7 +1270,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     for (mx in zx0..zx1) {
                         val prob = winnerMask[row + mx]
                         val minProb = when (preferExtreme) {
-                            1 -> 0.72f
+                            1 -> if (winnerIsAnimal) 0.46f else 0.56f
                             2, 3 -> 0.74f
                             else -> 0.70f
                         }
@@ -1295,7 +1296,8 @@ class SemanticSegmentationEngine(private val context: Context) {
                 return bestPt
             }
 
-            val corePoints = ArrayList<Pair<Float, Float>>(5)
+            val maxCorePoints = if (winnerIsAnimal) 6 else 5
+            val corePoints = ArrayList<Pair<Float, Float>>(maxCorePoints)
             val zoneCandidates = listOfNotNull(
                 findBestMaskPointInZone(0.05f, 0.02f, 0.50f, 0.30f, preferExtreme = 1),
                 findBestMaskPointInZone(0.50f, 0.02f, 0.95f, 0.30f, preferExtreme = 1),
@@ -1306,7 +1308,7 @@ class SemanticSegmentationEngine(private val context: Context) {
             )
             val minSep = max(0.04f, minOf(bw, bh) * 0.18f)
             for ((px, py) in zoneCandidates) {
-                if (corePoints.size >= 5) break
+                if (corePoints.size >= maxCorePoints) break
                 if (hypot((px - nx).toDouble(), (py - ny).toDouble()).toFloat() < minSep) continue
                 if (corePoints.any { hypot((it.first - px).toDouble(), (it.second - py).toDouble()).toFloat() < minSep }) {
                     continue
@@ -1319,7 +1321,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 cocoClassId = winner.classId,
                 score = winner.score,
                 isPerson = winner.classId == COCO_CLASS_PERSON,
-                isAnimal = winner.classId in COCO_ANIMAL_CLASSES,
+                isAnimal = winnerIsAnimal,
                 neighborBoxes = neighbors,
                 corePositivePoints = corePoints,
                 instanceMask = winnerMask,

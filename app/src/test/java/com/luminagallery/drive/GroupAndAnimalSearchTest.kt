@@ -1029,4 +1029,177 @@ class GroupAndAnimalSearchTest {
         assertTrue("Expected 3-photo unnamed face to pull with maxSourceSampleCount=3, got $pulledIds", "face_small3_1" in pulledIds)
         assertFalse("Same-photo duplicate must not pull into anchor", "face_dup__bg_unlinked_" in pulledIds)
     }
+
+    @Test
+    fun studioMatting_rescuesDarkCatEarWithYoloAndDepth_andPrunesProtrudingTowelLobe() {
+        val sz = 96
+        val rmbg = FloatArray(sz * sz)
+        val sam = FloatArray(sz * sz)
+        val yolo = FloatArray(sz * sz)
+        val depth = FloatArray(sz * sz) { 0.30f }
+
+        // Main cat body/head (x=32..68, y=24..82) agreed by all models + foreground depth
+        for (y in 24..82) {
+            for (x in 32..68) {
+                val idx = y * sz + x
+                rmbg[idx] = 0.96f
+                sam[idx] = 0.94f
+                yolo[idx] = 0.92f
+                depth[idx] = 0.82f
+            }
+        }
+        // Dark backlit left cat ear (x=36..44, y=10..23): RMBG & EdgeSAM dipped, YOLO + 3D Depth confirm!
+        for (y in 10..23) {
+            for (x in 36..44) {
+                val idx = y * sz + x
+                rmbg[idx] = 0.03f
+                sam[idx] = 0.15f
+                yolo[idx] = 0.72f
+                depth[idx] = 0.78f
+            }
+        }
+        // Protruding brown folded towel on the left cheek (x=6..24, y=44..64) on a same-plane table:
+        // RMBG falsely included it (0.95), while BOTH EdgeSAM and YOLO reject it (0.04)
+        for (y in 44..64) {
+            for (x in 6..31) {
+                val idx = y * sz + x
+                rmbg[idx] = 0.95f
+                sam[idx] = 0.04f
+                yolo[idx] = 0.04f
+                depth[idx] = 0.76f
+            }
+        }
+
+        val fused = StudioMattingMath.fuseStudioMatteWithInstanceSelection(
+            rmbgAlpha = rmbg,
+            rmbgWidth = sz,
+            rmbgHeight = sz,
+            instanceAlpha = sam,
+            instanceWidth = sz,
+            instanceHeight = sz,
+            tapCropX = 50f / sz,
+            tapCropY = 50f / sz,
+            semanticObjectAlpha = yolo,
+            semanticObjectWidth = sz,
+            semanticObjectHeight = sz,
+            depthAlpha = depth,
+            depthWidth = sz,
+            depthHeight = sz
+        )
+        assertTrue(
+            "Dark backlit cat ear confirmed by YOLO + 3D depth must be rescued (${fused.alpha[16 * sz + 40]})",
+            fused.alpha[16 * sz + 40] >= 0.55f
+        )
+        assertTrue(
+            "Protruding background towel rejected by both EdgeSAM & YOLO must be pruned (${fused.alpha[54 * sz + 14]})",
+            fused.alpha[54 * sz + 14] <= 0.15f
+        )
+    }
+
+    @Test
+    fun studioMatting_doesRmbgDiverge_detectsSmallProtrusionAndMissedEar() {
+        val sz = 64
+        val base = FloatArray(sz * sz)
+        for (y in 16..48) {
+            for (x in 20..44) {
+                base[y * sz + x] = 0.95f
+            }
+        }
+        // Agreeing masks should NOT diverge
+        assertFalse(
+            StudioMattingMath.doesRmbgDivergeFromInstance(
+                rmbgAlpha = base,
+                rmbgWidth = sz,
+                rmbgHeight = sz,
+                instanceAlpha = base,
+                instanceWidth = sz,
+                instanceHeight = sz,
+                semanticObjectAlpha = base,
+                semanticObjectWidth = sz,
+                semanticObjectHeight = sz
+            )
+        )
+
+        // Small ~4% protruding RMBG-only lump (x=10..17, y=28..35) must trigger depth check
+        val rmbgWithLump = base.copyOf()
+        for (y in 28..35) {
+            for (x in 10..17) {
+                rmbgWithLump[y * sz + x] = 0.94f
+            }
+        }
+        assertTrue(
+            "Small protruding RMBG-only lobe must trigger divergence",
+            StudioMattingMath.doesRmbgDivergeFromInstance(
+                rmbgAlpha = rmbgWithLump,
+                rmbgWidth = sz,
+                rmbgHeight = sz,
+                instanceAlpha = base,
+                instanceWidth = sz,
+                instanceHeight = sz,
+                semanticObjectAlpha = base,
+                semanticObjectWidth = sz,
+                semanticObjectHeight = sz
+            )
+        )
+
+        // Small ~4% missed ear by RMBG (x=22..29, y=8..15) must trigger depth check
+        val yoloWithEar = base.copyOf()
+        for (y in 8..15) {
+            for (x in 22..29) {
+                yoloWithEar[y * sz + x] = 0.85f
+            }
+        }
+        assertTrue(
+            "Small missed extremity in RMBG must trigger divergence",
+            StudioMattingMath.doesRmbgDivergeFromInstance(
+                rmbgAlpha = base,
+                rmbgWidth = sz,
+                rmbgHeight = sz,
+                instanceAlpha = base,
+                instanceWidth = sz,
+                instanceHeight = sz,
+                semanticObjectAlpha = yoloWithEar,
+                semanticObjectWidth = sz,
+                semanticObjectHeight = sz
+            )
+        )
+    }
+
+    @Test
+    fun studioMatting_applyBrushStrokeToMask_addsAndErasesSmoothly() {
+        val sz = 100
+        val original = FloatArray(sz * sz) { i ->
+            val x = i % sz
+            val y = i / sz
+            if (x in 30..70 && y in 30..70) 0.95f else 0f
+        }
+        val snapshotBefore = original.copyOf()
+
+        // Add stroke across background (0.10..0.25, y=0.20)
+        val added = StudioMattingMath.applyBrushStrokeToMask(
+            baseFullAlpha = original,
+            width = sz,
+            height = sz,
+            strokePointsNorm = listOf(0.10f to 0.20f, 0.25f to 0.20f),
+            radiusNorm = 0.05f,
+            addMode = true
+        )
+        assertTrue("Input mask must remain unmutated", original.contentEquals(snapshotBefore))
+        assertTrue("Painted start must be restored >= 0.95", added[20 * sz + 10] >= 0.95f)
+        assertTrue("Painted midpoint must be restored >= 0.95", added[20 * sz + 18] >= 0.95f)
+        assertTrue("Painted end must be restored >= 0.95", added[20 * sz + 25] >= 0.95f)
+        assertTrue("Existing subject core stays intact", added[50 * sz + 50] >= 0.95f)
+
+        // Single-point erase tap in the middle of the subject (0.50, 0.50)
+        val erased = StudioMattingMath.applyBrushStrokeToMask(
+            baseFullAlpha = added,
+            width = sz,
+            height = sz,
+            strokePointsNorm = listOf(0.50f to 0.50f),
+            radiusNorm = 0.06f,
+            addMode = false
+        )
+        assertTrue("Erased center must drop <= 0.05", erased[50 * sz + 50] <= 0.05f)
+        assertTrue("Outside erase radius must stay solid", erased[35 * sz + 35] >= 0.95f)
+    }
 }

@@ -147,20 +147,30 @@ internal object StudioMattingMath {
         var instFg = 0
         var inter = 0
         var semFg = 0
+        var rmbgExtraBothReject = 0
+        var missedByRmbg = 0
         for (gy in 0 until grid) {
             val v = gy * inv
             for (gx in 0 until grid) {
                 val u = gx * inv
                 val rHit = AiCreativeMath.bilinearSample(rmbgAlpha, rmbgWidth, rmbgHeight, u, v) >= 0.45f
                 val iHit = AiCreativeMath.bilinearSample(instanceAlpha, instanceWidth, instanceHeight, u, v) >= 0.45f
+                val semVal = if (hasSem) {
+                    AiCreativeMath.bilinearSample(semanticObjectAlpha, semanticObjectWidth, semanticObjectHeight, u, v)
+                } else {
+                    0f
+                }
                 if (rHit) rmbgFg++
                 if (iHit) instFg++
                 if (rHit && iHit) inter++
-                if (hasSem && AiCreativeMath.bilinearSample(
-                        semanticObjectAlpha, semanticObjectWidth, semanticObjectHeight, u, v
-                    ) >= 0.50f
-                ) {
+                if (hasSem && semVal >= 0.50f) {
                     semFg++
+                }
+                if (rHit && !iHit && (!hasSem || semVal < 0.25f)) {
+                    rmbgExtraBothReject++
+                }
+                if (!rHit && ((hasSem && semVal >= 0.55f) || (iHit && (!hasSem || semVal >= 0.35f)))) {
+                    missedByRmbg++
                 }
             }
         }
@@ -169,7 +179,14 @@ internal object StudioMattingMath {
         val iou = inter.toFloat() / union.toFloat()
         val rmbgToInstRatio = rmbgFg.toFloat() / instFg.toFloat()
         val rmbgToSemDiverges = hasSem && semFg >= 12 && rmbgFg.toFloat() / semFg.toFloat() > 1.22f
-        return iou < 0.80f || rmbgToInstRatio > 1.18f || rmbgToInstRatio < 0.78f || rmbgToSemDiverges
+        val extraLobeFrac = rmbgExtraBothReject.toFloat() / instFg.toFloat()
+        val missedExtremityFrac = missedByRmbg.toFloat() / instFg.toFloat()
+        return iou < 0.80f ||
+            rmbgToInstRatio > 1.18f ||
+            rmbgToInstRatio < 0.78f ||
+            rmbgToSemDiverges ||
+            extraLobeFrac >= 0.035f ||
+            missedExtremityFrac >= 0.030f
     }
 
     fun fuseStudioMatteWithInstanceSelection(
@@ -383,6 +400,23 @@ internal object StudioMattingMath {
                 depthOnRmbg = depthOnRmbg,
                 guardMask = null
             )
+            if (semOnRmbg != null && pruneConsensusBackgroundLobesInPlace(
+                    target = out,
+                    width = rmbgWidth,
+                    height = rmbgHeight,
+                    instOnRmbg = instOnRmbg,
+                    semOnRmbg = semOnRmbg
+                )
+            ) {
+                SubjectMaskMath.keepCenterConnectedComponentInPlace(
+                    alpha = out,
+                    width = rmbgWidth,
+                    height = rmbgHeight,
+                    seedX = tx,
+                    seedY = ty,
+                    searchRadius = searchR
+                )
+            }
             if (depthOnRmbg != null && pruneDepthBackgroundLeakInPlace(
                     target = out,
                     width = rmbgWidth,
@@ -585,10 +619,13 @@ internal object StudioMattingMath {
             val s = instOnRmbg[i]
             val sem = semOnRmbg?.get(i) ?: 0f
             val boostCandidate = if (semOnRmbg != null) {
+                val depthForegroundMatch = depthOnRmbg != null && coreDepthP20 >= 0f && depthOnRmbg[i] >= coreDepthP20 - 0.15f
                 when {
-                    s >= 0.58f && sem >= 0.54f -> max(min(s, sem), 0.78f * sem) * 0.92f * g
+                    s >= 0.52f && sem >= 0.52f -> max(min(s, sem), 0.78f * sem) * 0.92f * g
                     sem >= 0.70f && s >= 0.42f -> 0.78f * sem * 0.92f * g
                     s >= 0.78f && sem >= 0.45f -> 0.80f * s * g
+                    sem >= 0.60f && depthForegroundMatch -> 0.85f * sem * g
+                    s >= 0.76f && depthForegroundMatch && (t >= 0.02f || sem >= 0.20f) -> 0.84f * s * g
                     else -> 0f
                 }
             } else {
@@ -677,7 +714,13 @@ internal object StudioMattingMath {
                 val d = depthOnRmbg[i]
                 val gapP20 = coreP20 - d
                 val gapMed = coreMedian - d
-                if (s < 0.32f && sem < 0.32f) {
+                if (semOnRmbg != null && s < 0.18f && sem < 0.18f) {
+                    if (gapP20 >= 0.10f && gapMed >= 0.14f) {
+                        val keep = 1f - AiCreativeMath.smoothstep(0.10f, 0.22f, gapP20)
+                        target[i] = (t * keep).coerceIn(0f, 1f)
+                        pruned = true
+                    }
+                } else if (s < 0.32f && sem < 0.32f) {
                     if (gapP20 >= 0.14f && gapMed >= 0.20f) {
                         val keep = 1f - AiCreativeMath.smoothstep(0.14f, 0.26f, gapP20)
                         target[i] = (t * keep).coerceIn(0f, 1f)
@@ -690,6 +733,59 @@ internal object StudioMattingMath {
                         pruned = true
                     }
                 }
+            }
+        }
+        return pruned
+    }
+
+    /**
+     * Shears off protruding same-plane background lobes (such as a folded towel, pillow, or bag
+     * touching a pet or person) that BRIA RMBG-1.4 included when BOTH EdgeSAM and YOLO strongly
+     * reject the region (`< 0.14`) and it lies outside a tight fur/hair dilation margin around the
+     * corroborated subject silhouette.
+     */
+    private fun pruneConsensusBackgroundLobesInPlace(
+        target: FloatArray,
+        width: Int,
+        height: Int,
+        instOnRmbg: FloatArray,
+        semOnRmbg: FloatArray
+    ): Boolean {
+        val total = width * height
+        if (total <= 0 || target.size < total || instOnRmbg.size < total || semOnRmbg.size < total) {
+            return false
+        }
+        val step = max(1, min(width, height) / 64)
+        var inter = 0
+        var union = 0
+        for (y in 0 until height step step) {
+            val row = y * width
+            for (x in 0 until width step step) {
+                val idx = row + x
+                val tHit = target[idx] >= 0.45f
+                val sHit = instOnRmbg[idx] >= 0.32f || semOnRmbg[idx] >= 0.32f
+                if (tHit && sHit) inter++
+                if (tHit || sHit) union++
+            }
+        }
+        val iou = if (union > 0) inter.toFloat() / union.toFloat() else 0f
+        if (iou < 0.55f) return false
+
+        val furMarginPx = (min(width, height) * 0.022f).roundToInt().coerceIn(3, 12)
+        val corroboratedBinary = IntArray(total) { i ->
+            if (instOnRmbg[i] >= 0.32f || semOnRmbg[i] >= 0.32f) 255 else 0
+        }
+        val dilated = AiCreativeMath.dilateAlphaMask(corroboratedBinary, width, height, furMarginPx)
+        val envWeight = FloatArray(total) { i -> dilated[i] / 255f }
+        AiCreativeMath.smoothFloatGaussianInPlace(envWeight, width, height, radius = 2, passes = 1)
+
+        var pruned = false
+        for (i in 0 until total) {
+            val t = target[i]
+            if (t <= 0.05f) continue
+            if (instOnRmbg[i] < 0.14f && semOnRmbg[i] < 0.14f && envWeight[i] < 0.98f) {
+                target[i] = (t * envWeight[i]).coerceIn(0f, 1f)
+                pruned = true
             }
         }
         return pruned
@@ -856,6 +952,82 @@ internal object StudioMattingMath {
                 val eraseWeight = AiCreativeMath.smoothstep(0.18f, 0.72f, deltaFullAlpha[i].coerceIn(0f, 1f))
                 out[i] = (b * (1f - eraseWeight)).coerceIn(0f, 1f)
             }
+        }
+        return out
+    }
+
+    /**
+     * Applies a precision manual feathered brush stroke (`addMode = true` restores pixels;
+     * `addMode = false` erases pixels) directly onto a full-frame `[0..1]` float alpha mask
+     * along [strokePointsNorm] without mutating [baseFullAlpha].
+     */
+    fun applyBrushStrokeToMask(
+        baseFullAlpha: FloatArray,
+        width: Int,
+        height: Int,
+        strokePointsNorm: List<Pair<Float, Float>>,
+        radiusNorm: Float,
+        addMode: Boolean,
+        featherFraction: Float = 0.28f
+    ): FloatArray {
+        val total = width * height
+        if (total <= 0 || baseFullAlpha.size < total || strokePointsNorm.isEmpty()) {
+            return baseFullAlpha.copyOf()
+        }
+        val out = baseFullAlpha.copyOf()
+        val radiusPx = (radiusNorm.coerceIn(0.004f, 0.25f) * min(width, height)).coerceAtLeast(1.5f)
+        val feather = featherFraction.coerceIn(0.05f, 0.75f)
+        val innerR = radiusPx * (1f - feather)
+        val rCeil = kotlin.math.ceil(radiusPx).toInt()
+        val rSqMax = radiusPx * radiusPx
+
+        fun stampAt(cx: Float, cy: Float) {
+            val x0 = (cx - rCeil).toInt().coerceAtLeast(0)
+            val x1 = (cx + rCeil).toInt().coerceAtMost(width - 1)
+            val y0 = (cy - rCeil).toInt().coerceAtLeast(0)
+            val y1 = (cy + rCeil).toInt().coerceAtMost(height - 1)
+            for (py in y0..y1) {
+                val dy = py - cy
+                val dySq = dy * dy
+                val row = py * width
+                for (px in x0..x1) {
+                    val dx = px - cx
+                    val dSq = dx * dx + dySq
+                    if (dSq >= rSqMax) continue
+                    val dist = kotlin.math.sqrt(dSq)
+                    val w = if (dist <= innerR) {
+                        1f
+                    } else {
+                        AiCreativeMath.smoothstep(radiusPx, innerR, dist)
+                    }
+                    if (w <= 0f) continue
+                    val idx = row + px
+                    out[idx] = if (addMode) {
+                        max(out[idx], w).coerceIn(0f, 1f)
+                    } else {
+                        (out[idx] * (1f - w)).coerceIn(0f, 1f)
+                    }
+                }
+            }
+        }
+
+        val stepPx = (radiusPx * 0.25f).coerceAtLeast(0.75f)
+        val p0 = strokePointsNorm[0]
+        var prevX = p0.first.coerceIn(0f, 1f) * (width - 1).coerceAtLeast(1)
+        var prevY = p0.second.coerceIn(0f, 1f) * (height - 1).coerceAtLeast(1)
+        stampAt(prevX, prevY)
+        for (k in 1 until strokePointsNorm.size) {
+            val pk = strokePointsNorm[k]
+            val curX = pk.first.coerceIn(0f, 1f) * (width - 1).coerceAtLeast(1)
+            val curY = pk.second.coerceIn(0f, 1f) * (height - 1).coerceAtLeast(1)
+            val segLen = hypot((curX - prevX).toDouble(), (curY - prevY).toDouble()).toFloat()
+            val steps = kotlin.math.ceil((segLen / stepPx).toDouble()).toInt().coerceAtLeast(1)
+            for (s in 1..steps) {
+                val t = s.toFloat() / steps.toFloat()
+                stampAt(prevX + (curX - prevX) * t, prevY + (curY - prevY) * t)
+            }
+            prevX = curX
+            prevY = curY
         }
         return out
     }
