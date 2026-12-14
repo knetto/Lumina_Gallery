@@ -61,10 +61,10 @@ object PetRecognitionEngine {
     const val PET_DEEP_BIRD_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.46f
 
     /** Cosine similarity thresholds for 608-dim DINOv2-Small-INT8 + zero-centered coat pet embeddings. */
-    const val PET_DINOV2_SINGLETON_MATCH_THRESHOLD: Float = 0.735f
-    const val PET_DINOV2_CLUSTER_MATCH_THRESHOLD: Float = 0.695f
-    const val PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.765f
-    const val PET_DINOV2_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.635f
+    const val PET_DINOV2_SINGLETON_MATCH_THRESHOLD: Float = 0.700f
+    const val PET_DINOV2_CLUSTER_MATCH_THRESHOLD: Float = 0.660f
+    const val PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.730f
+    const val PET_DINOV2_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.600f
     /** Cat-specific 608-dim dual-crop DINOv2 thresholds calibrated above same-breed different-cat p95/p99 (0.779/0.817) so every individual cat stays separate! */
     const val PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.815f
     const val PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.785f
@@ -99,7 +99,7 @@ object PetRecognitionEngine {
     const val PET_DEEP_CONTEXT_VISUAL_FLOOR: Float = 0.52f
     const val PET_DINOV2_AMBIGUITY_MARGIN: Float = 0.045f
     const val PET_DINOV2_AMBIGUITY_BYPASS_RAW_SIM: Float = 0.87f
-    const val PET_DINOV2_CONTEXT_VISUAL_FLOOR: Float = 0.66f
+    const val PET_DINOV2_CONTEXT_VISUAL_FLOOR: Float = 0.62f
     const val MAX_PET_CONTEXT_BONUS: Float = 0.055f
     /** Tighter cap for cats so two household cats sharing the same owner/home never merge! */
     const val MAX_CAT_CONTEXT_BONUS: Float = 0.025f
@@ -388,17 +388,30 @@ object PetRecognitionEngine {
             addIfNovel(PetProposalRegion(semBox, fromObjectDetector = true, fromSemanticMask = true))
         }
 
-        // 1. Tight ML Kit Object Detection boxes (skip loose owner+pet merged boxes when semantic masks exist!)
+        // 1. Tight ML Kit Object Detection boxes (skip loose owner+pet, duplicate semantic masks, or merged multi-pet boxes!)
         for (rawBox in mlKitObjectBoxes) {
             val w = rawBox.right - rawBox.left
             val h = rawBox.bottom - rawBox.top
+            val rawArea = (w * h).coerceAtLeast(1e-6f)
             // Skip whole-frame boxes (> 88% of entire photo) here — handled by split/fallback logic below
-            if (w * h > 0.86f) continue
-            if (semanticAnimalBoxes.isNotEmpty() && swallowsHumanFace(rawBox)) {
-                val containsSemanticPet = semanticAnimalBoxes.any { sb ->
-                    computeIntersectionArea(rawBox, sb) / sb.area.coerceAtLeast(1e-6f) >= 0.55f
+            if (rawArea > 0.86f) continue
+            if (semanticAnimalBoxes.isNotEmpty()) {
+                val coveredSemanticCount = semanticAnimalBoxes.count { sb ->
+                    computeIntersectionArea(rawBox, sb) / sb.area.coerceAtLeast(1e-6f) >= 0.50f
                 }
-                if (containsSemanticPet) continue
+                if (coveredSemanticCount >= 2) continue
+                val duplicatesSemanticPet = semanticAnimalBoxes.any { sb ->
+                    PersonMemoryEngine.computeIoU(rawBox, sb) >= 0.72f ||
+                        (computeIntersectionArea(rawBox, sb) / min(rawArea, sb.area.coerceAtLeast(1e-6f)) >= 0.88f &&
+                            rawArea <= sb.area * 1.35f)
+                }
+                if (duplicatesSemanticPet) continue
+                if (swallowsHumanFace(rawBox)) {
+                    val containsSemanticPet = semanticAnimalBoxes.any { sb ->
+                        computeIntersectionArea(rawBox, sb) / sb.area.coerceAtLeast(1e-6f) >= 0.55f
+                    }
+                    if (containsSemanticPet) continue
+                }
             }
             addIfNovel(PetProposalRegion(expandAndClamp(rawBox, 0.08f), fromObjectDetector = true))
         }
@@ -407,7 +420,18 @@ object PetRecognitionEngine {
         //    or ML Kit missed a pet beside a person), OR when non-COCO domestic pets (rabbits / guinea
         //    pigs / hamsters, which have no YOLO COCO class!) are present in the scene, add smart
         //    overlapping halves/quadrants + portrait center focus so center-frame bunnies never get missed!
-        val hasMixedAnimalMass = wholeAnimal != null && wholeAnimal.runnerUpMass >= 0.07f
+        val distinctDomesticGroups = if (wholeAnimal == null) 0 else {
+            var count = 0
+            if (wholeAnimal.massOf(AnimalTaxonomy.Group.DOG) >= 0.12f) count++
+            if (wholeAnimal.massOf(AnimalTaxonomy.Group.CAT) >= 0.12f) count++
+            if (wholeAnimal.massOf(AnimalTaxonomy.Group.BIRD) >= 0.12f) count++
+            if (wholeAnimal.massOf(AnimalTaxonomy.Group.RABBIT) >= 0.12f) count++
+            if (wholeAnimal.massOf(AnimalTaxonomy.Group.RODENT) >= 0.12f) count++
+            count
+        }
+        val hasMixedAnimalMass = wholeAnimal != null &&
+            ((semanticAnimalBoxes.isEmpty() && wholeAnimal.runnerUpMass >= 0.07f) ||
+                distinctDomesticGroups >= 2)
         val hasNonCocoPetCue = wholeAnimal != null && (
             wholeAnimal.massOf(AnimalTaxonomy.Group.RABBIT) >= 0.08f ||
                 wholeAnimal.massOf(AnimalTaxonomy.Group.RODENT) >= 0.08f
@@ -501,10 +525,29 @@ object PetRecognitionEngine {
         speciesOf: (T) -> PetSpecies,
         scoreOf: (T) -> Float,
         maxKeep: Int = MAX_PETS_PER_PHOTO,
-        maskIoUProvider: ((T, T) -> Float?)? = null
+        maskIoUProvider: ((T, T) -> Float?)? = null,
+        maskContainmentProvider: ((T, T) -> Float?)? = null,
+        isSemanticMaskOf: ((T) -> Boolean)? = null
     ): List<T> {
         if (items.size <= 1) return items
-        val sorted = items.sortedByDescending(scoreOf)
+        val filteredItems = if (isSemanticMaskOf != null) {
+            val semanticBoxes = items.filter(isSemanticMaskOf).map(boxOf)
+            if (semanticBoxes.size >= 2) {
+                items.filter { item ->
+                    if (isSemanticMaskOf(item)) return@filter true
+                    val b = boxOf(item)
+                    val coveredCount = semanticBoxes.count { sb ->
+                        computeIntersectionArea(b, sb) / sb.area.coerceAtLeast(1e-6f) >= 0.50f
+                    }
+                    coveredCount < 2
+                }
+            } else {
+                items
+            }
+        } else {
+            items
+        }
+        val sorted = filteredItems.sortedByDescending(scoreOf)
         val kept = ArrayList<T>(min(sorted.size, maxKeep))
         for (cand in sorted) {
             val candBox = boxOf(cand)
@@ -513,13 +556,21 @@ object PetRecognitionEngine {
             val isDuplicate = kept.any { existing ->
                 val exBox = boxOf(existing)
                 val iou = PersonMemoryEngine.computeIoU(candBox, exBox)
+                val inter = computeIntersectionArea(candBox, exBox)
+                val minArea = min(candArea, exBox.area.coerceAtLeast(1e-6f))
+                val containment = inter / minArea
                 // When BOTH detections have pixel-accurate YOLO instance masks, trust their actual
-                // mask IoU so two overlapping/cuddling pets (boxIoU 0.50, maskIoU 0.08) BOTH survive!
-                val maskIou = if (maskIoUProvider != null && iou >= 0.20f) {
+                // mask IoU + mask containment so overlapping/cuddling pets survive while same-species
+                // head-only sub-parts inside a full-body box collapse cleanly!
+                val maskIou = if (maskIoUProvider != null && (iou >= 0.20f || containment >= 0.65f)) {
                     maskIoUProvider(cand, existing)
                 } else null
                 if (maskIou != null) {
-                    return@any maskIou >= 0.45f || iou >= 0.78f
+                    val maskCont = maskContainmentProvider?.invoke(cand, existing) ?: 0f
+                    val sameSpecies = candSpecies == speciesOf(existing)
+                    return@any maskIou >= 0.45f ||
+                        iou >= 0.78f ||
+                        (sameSpecies && maskCont >= 0.72f && containment >= 0.65f)
                 }
                 val existingSpecies = speciesOf(existing)
                 val sameFamilyPair = existingSpecies == candSpecies ||
@@ -529,9 +580,6 @@ object PetRecognitionEngine {
                         candSpecies in setOf(PetSpecies.CAT, PetSpecies.DOG))
                 val bothDomesticMammals = existingSpecies != PetSpecies.BIRD && candSpecies != PetSpecies.BIRD
                 if (iou >= 0.40f || (sameFamilyPair && iou >= 0.32f) || (bothDomesticMammals && iou >= 0.35f)) return@any true
-                val inter = computeIntersectionArea(candBox, exBox)
-                val minArea = min(candArea, exBox.area.coerceAtLeast(1e-6f))
-                val containment = inter / minArea
                 // Same or confusable species (e.g. Guinea Pig vs Rabbit, Cat vs Dog, or a non-semantic
                 // split-tile Guinea Pig sitting directly on top of a Cat) with high containment means
                 // two overlapping boxes on the EXACT same animal!
@@ -611,7 +659,7 @@ object PetRecognitionEngine {
         return score.coerceIn(0.30f, 1.0f)
     }
 
-    private fun computeIntersectionArea(a: PersonMemoryEngine.FaceBox, b: PersonMemoryEngine.FaceBox): Float {
+    internal fun computeIntersectionArea(a: PersonMemoryEngine.FaceBox, b: PersonMemoryEngine.FaceBox): Float {
         val ix1 = max(a.left, b.left)
         val iy1 = max(a.top, b.top)
         val ix2 = min(a.right, b.right)
@@ -2169,7 +2217,7 @@ object PetRecognitionEngine {
         val wVisual: Float
         if (isDino) {
             when (species) {
-                PetSpecies.DOG -> { wVisual = 0.900f; wBreed = 0.224f; wCoat = 0.265f; wSpatial = 0.265f }
+                PetSpecies.DOG -> { wVisual = 0.955f; wBreed = 0.140f; wCoat = 0.195f; wSpatial = 0.180f }
                 // Give masked CIELAB fur color + spatial face/body markings stronger weight (~23% energy)
                 // for cats so two indoor cats sharing the same room/table (e.g. tuxedo vs tabby-white) separate cleanly!
                 PetSpecies.CAT -> { wVisual = 0.875f; wBreed = 0.080f; wCoat = 0.325f; wSpatial = 0.350f }
@@ -2634,7 +2682,7 @@ object PetRecognitionEngine {
             isDinoPetEmbedding(embedding.size) -> when (species) {
                 PetSpecies.CAT -> 0.73f
                 PetSpecies.BIRD -> 0.55f
-                else -> 0.67f
+                else -> 0.63f
             }
             isDeepPetEmbedding(embedding.size) -> when (species) {
                 PetSpecies.CAT -> 0.61f

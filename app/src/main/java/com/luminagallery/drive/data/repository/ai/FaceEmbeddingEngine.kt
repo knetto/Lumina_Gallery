@@ -111,7 +111,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val session = OrtSession.SessionOptions().use { opts ->
                     OnnxRuntimeSupport.configureSessionOptions(
                         opts,
-                        intraOpThreads = 2,
+                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
                         minimizeMemory = true
                     )
                     env.createSession(modelFile.absolutePath, opts)

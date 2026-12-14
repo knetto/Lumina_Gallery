@@ -645,7 +645,7 @@ class AiModelPackManager(
                 fileName = "pet_embedder_dinov2_small_int8.onnx",
                 displayName = "DINOv2-Small Pet Re-ID",
                 sizeBytes = 24_427_763L,
-                sha256 = "e48d69984ee26d089e5c690cb39a727e38b95e2a525d7269f5ac366b02a6c22a",
+                sha256 = "7cfc69bd1874d20b9dbecdab057f21aeac7b90c2f560bd0fb66af86c78024f62",
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_dinov2_small_int8.onnx"
             ),
             AiModelFileSpec(

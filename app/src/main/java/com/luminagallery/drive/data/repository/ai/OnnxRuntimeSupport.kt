@@ -24,6 +24,13 @@ internal object OnnxRuntimeSupport {
     val isXnnpackEnabled: Boolean get() = xnnpackActive.get()
 
     /**
+     * Selects safe multi-core thread count (`4` on 4+ core CPUs, bounded `1..2` on dual-core).
+     */
+    internal fun optimalInferenceThreads(
+        availableCores: Int = Runtime.getRuntime().availableProcessors()
+    ): Int = if (availableCores >= 4) 4 else availableCores.coerceIn(1, 2)
+
+    /**
      * Central safety switch for ORT 1.20 XNNPACK EP attachment (pure helper for JVM tests).
      * Always returns `false` on ORT 1.20 to prevent native `gsl::narrowing_error` `SIGABRT`
      * crashes during `OrtSession.createSession` and eliminate XNNPACK weight-repack RSS bloat.
@@ -43,7 +50,7 @@ internal object OnnxRuntimeSupport {
      */
     fun configureSessionOptions(
         opts: OrtSession.SessionOptions,
-        intraOpThreads: Int = 2,
+        intraOpThreads: Int = optimalInferenceThreads(),
         enableXnnpack: Boolean = false,
         isQuantizedInt8: Boolean = false,
         minimizeMemory: Boolean = false

@@ -532,23 +532,6 @@ fun PeopleScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Skip babies & toddlers") },
-                                    trailingIcon = if (uiState.skipYoungChildrenInPeople) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = "Enabled",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    } else null,
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        viewModel.toggleSkipYoungChildren()
-                                    }
-                                )
-                                DropdownMenuItem(
                                     text = {
                                         Text(
                                             if (uiState.isOptimizingClusters) "Optimizing People & Pets…"

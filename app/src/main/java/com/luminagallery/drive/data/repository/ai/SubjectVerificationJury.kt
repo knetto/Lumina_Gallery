@@ -382,7 +382,8 @@ internal object SubjectVerificationJury {
         wideScores: FloatArray?,
         claimed: PetConcept,
         hasLivestockOrZooInScene: Boolean = false,
-        temperature: Float = DEFAULT_TEMPERATURE
+        temperature: Float = DEFAULT_TEMPERATURE,
+        strongDualDetectorConfirmation: Boolean = false
     ): PetVerdict {
         val n = PetConcept.entries.size
         if ((tightScores == null || tightScores.size != n) && (wideScores == null || wideScores.size != n)) {
@@ -518,12 +519,75 @@ internal object SubjectVerificationJury {
             top == PetConcept.TOY_OR_STATUE) &&
             topP >= PET_PRIMATE_WILD_PROB && topP >= claimedP
         val lowDomestic = domestic < minDomestic
-        val reject = clearNonPet || primateOrWild || lowDomestic
-        val reason = when {
+        var reject = clearNonPet || primateOrWild || lowDomestic
+        var reason = when {
             clearNonPet -> "clear-${top?.name}"
             primateOrWild -> "wild-${top.name}"
             lowDomestic -> "low-domestic"
             else -> "accept"
+        }
+        var finalResolvedDom = topDom
+        var finalResolvedDomP = topDomP
+        // Dual-detector held/feeding clutter guard: when both YOLO instance segmentation and
+        // EfficientNet cleanly confirm the exact claimed domestic pet and tight SigLIP 2 also ranks
+        // `claimed` #1 among domestic concepts with zero wildlife/farm/monkey/toy threat, do NOT
+        // let human-hand / glove / feeding-cup clutter (`PERSON` / `NO_ANIMAL`) veto the pet!
+        if (reject &&
+            strongDualDetectorConfirmation &&
+            !hasLivestockOrZooInScene &&
+            !primateOrWild &&
+            (top == PetConcept.PERSON || top == PetConcept.NO_ANIMAL) &&
+            tightScores != null &&
+            tightScores.size == n
+        ) {
+            val claimedTightRaw = tightScores[claimed.ordinal]
+            val meetsMinCosine = if (temperature >= 80f) {
+                claimedTightRaw >= PET_MIN_SIGLIP_DOMESTIC_COSINE
+            } else {
+                claimedTightRaw >= 0.18f
+            }
+            val threatConcepts = listOf(
+                PetConcept.MONKEY,
+                PetConcept.FARM_ANIMAL,
+                PetConcept.WILD_ZOO_ANIMAL,
+                PetConcept.TOY_OR_STATUE
+            )
+            var maxThreatP = 0f
+            var threatSumP = 0f
+            for (tc in threatConcepts) {
+                val tp = p[tc.ordinal]
+                if (tp > maxThreatP) maxThreatP = tp
+                threatSumP += tp
+            }
+            val activeThreatThreshold = if (temperature >= 80f) 0.060f else 0.21f
+            val activeThreatMargin = if (temperature >= 80f) 0.004f else 0.015f
+            val maxAllowedThreatLead = if (temperature >= 80f) 0.006f else 0f
+            val fusedClaimedRaw = effectiveRawScores?.get(claimed.ordinal) ?: claimedTightRaw
+            val threatRawSafe = threatConcepts.all { tc ->
+                val tThreat = tightScores[tc.ordinal]
+                val fThreat = effectiveRawScores?.get(tc.ordinal) ?: tThreat
+                val activeTightThreat = tThreat >= activeThreatThreshold && claimedTightRaw < tThreat + activeThreatMargin
+                val clearTightThreatWin = tThreat >= claimedTightRaw + maxAllowedThreatLead
+                val clearFusedThreatWin = fThreat >= fusedClaimedRaw + maxAllowedThreatLead
+                !activeTightThreat && !clearTightThreatWin && !clearFusedThreatWin
+            }
+            val wideThreatSafe = if (pWide != null && wideScores != null && wideScores.size == n) {
+                val maxWideThreatP = threatConcepts.maxOf { pWide[it.ordinal] }
+                maxWideThreatP < 0.15f &&
+                    wideScores[PetConcept.TOY_OR_STATUE.ordinal] < wideScores[claimed.ordinal] + 0.015f
+            } else true
+            if (tightTopDom == claimed &&
+                meetsMinCosine &&
+                maxThreatP < 0.06f &&
+                threatSumP < 0.10f &&
+                threatRawSafe &&
+                wideThreatSafe
+            ) {
+                reject = false
+                reason = "accept-dual-clutter"
+                finalResolvedDom = claimed
+                finalResolvedDomP = claimedP
+            }
         }
         return PetVerdict(
             domesticPetProb = domestic,
@@ -532,8 +596,8 @@ internal object SubjectVerificationJury {
             topNonPetProb = topP,
             reject = reject,
             reason = reason,
-            resolvedDomesticConcept = topDom,
-            resolvedDomesticProb = topDomP,
+            resolvedDomesticConcept = finalResolvedDom,
+            resolvedDomesticProb = finalResolvedDomP,
             runnerUpDomesticConcept = runnerDom,
             runnerUpDomesticProb = runnerDomP,
             winnerVsRunnerUpRawMargin = rawVsRunner,
@@ -559,6 +623,7 @@ internal object SubjectVerificationJury {
         detectorCorroboratesClaimed: Boolean = false
     ): PetRecognitionEngine.PetSpecies {
         if (verdict.reject) return claimed
+        if (verdict.reason == "accept-dual-clutter") return claimed
         val winner = verdict.resolvedDomesticConcept ?: return claimed
         val claimedConcept = petConceptFor(claimed)
         if (winner == claimedConcept) return claimed

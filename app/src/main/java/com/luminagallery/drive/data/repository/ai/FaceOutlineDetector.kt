@@ -17,6 +17,7 @@ import java.nio.channels.FileChannel
 internal class FaceOutlineDetector(private val context: Context) {
     private var interpreter: Interpreter? = null
     private var unavailable = false
+    private var reusableCrop: Bitmap? = null
     private val pixels = IntArray(SIZE * SIZE)
     private val input by lazy { ByteBuffer.allocateDirect(pixels.size * 12).order(ByteOrder.nativeOrder()) }
     private val landmarks = ByteBuffer.allocateDirect(468 * 3 * 4).order(ByteOrder.nativeOrder())
@@ -48,12 +49,17 @@ internal class FaceOutlineDetector(private val context: Context) {
         }
         val inverse = Matrix()
         if (!matrix.invert(inverse)) return null
-        val crop = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val crop = reusableCrop?.takeUnless { it.isRecycled }
+            ?: Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888).also { reusableCrop = it }
         try {
             val detector = interpreter ?: context.assets.openFd("face_landmark.tflite").use { fd ->
                 FileInputStream(fd.fileDescriptor).use { stream ->
                     val model = stream.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.length)
-                    Interpreter(model, Interpreter.Options().setNumThreads(2)).also { interpreter = it }
+                    val opts = Interpreter.Options().apply {
+                        setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
+                        setUseXNNPACK(true)
+                    }
+                    Interpreter(model, opts).also { interpreter = it }
                 }
             }
             crop.eraseColor(Color.BLACK)
@@ -116,8 +122,6 @@ internal class FaceOutlineDetector(private val context: Context) {
             Log.w("FaceOutline", "Mesh unavailable, using ML Kit contours", e)
             unavailable = true
             return null
-        } finally {
-            crop.recycle()
         }
     }
 
@@ -125,6 +129,8 @@ internal class FaceOutlineDetector(private val context: Context) {
     fun close() {
         interpreter?.close()
         interpreter = null
+        reusableCrop?.recycle()
+        reusableCrop = null
         unavailable = false
     }
 

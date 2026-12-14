@@ -365,7 +365,7 @@ internal class ScrfdFaceDetector(private val context: Context) {
             OrtSession.SessionOptions().use { opts ->
                 OnnxRuntimeSupport.configureSessionOptions(
                     opts,
-                    intraOpThreads = 2,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
                     minimizeMemory = true
                 )
                 val created = env.createSession(file.absolutePath, opts)

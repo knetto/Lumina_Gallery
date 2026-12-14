@@ -210,6 +210,11 @@ internal class SubjectSaliencyEngine(private val context: Context) {
     }
 
     private var inputBuffers: InputBuffers? = null
+    private var cachedBitmapRef: java.lang.ref.WeakReference<Bitmap>? = null
+    private var cachedGenId: Int = -1
+    private var cachedW: Int = -1
+    private var cachedH: Int = -1
+    private var cachedMap: SaliencyMap? = null
 
     private fun materializeModelFile(): File? = runCatching {
         val target = File(modelsDir, MODEL_ASSET_NAME)
@@ -244,7 +249,7 @@ internal class SubjectSaliencyEngine(private val context: Context) {
             OrtSession.SessionOptions().use { opts ->
                 OnnxRuntimeSupport.configureSessionOptions(
                     opts,
-                    intraOpThreads = 2,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
                     minimizeMemory = true
                 )
                 val created = env.createSession(file.absolutePath, opts)
@@ -285,6 +290,17 @@ internal class SubjectSaliencyEngine(private val context: Context) {
     }
 
     private fun computeSaliencyMapInternal(source: Bitmap, srcRect: Rect?): SaliencyMap? {
+        if (srcRect == null) {
+            val prev = cachedMap
+            if (prev != null &&
+                cachedBitmapRef?.get() === source &&
+                cachedGenId == source.generationId &&
+                cachedW == source.width &&
+                cachedH == source.height
+            ) {
+                return prev
+            }
+        }
         val detector = ensureSession() ?: return null
         return try {
             val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
@@ -315,7 +331,7 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                     if (fb.remaining() < expected) return null
                     val arr = FloatArray(expected)
                     fb.get(arr)
-                    when (SubjectSaliencyScorer.normalizeMaskWithSubjectCheck(arr)) {
+                    val outMap = when (SubjectSaliencyScorer.normalizeMaskWithSubjectCheck(arr)) {
                         SubjectSaliencyScorer.MaskNormalizationStatus.INVALID -> null
                         SubjectSaliencyScorer.MaskNormalizationStatus.NO_FOREGROUND_SUBJECT -> SaliencyMap(
                             values = arr,
@@ -330,6 +346,14 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                             height = outH
                         )
                     }
+                    if (srcRect == null && outMap != null) {
+                        cachedBitmapRef = java.lang.ref.WeakReference(source)
+                        cachedGenId = source.generationId
+                        cachedW = source.width
+                        cachedH = source.height
+                        cachedMap = outMap
+                    }
+                    outMap
                 }
             }
         } catch (e: Exception) {
@@ -345,6 +369,11 @@ internal class SubjectSaliencyEngine(private val context: Context) {
         unavailable = false
         inputBuffers?.bitmap?.recycle()
         inputBuffers = null
+        cachedBitmapRef = null
+        cachedGenId = -1
+        cachedW = -1
+        cachedH = -1
+        cachedMap = null
     }
 
     companion object {

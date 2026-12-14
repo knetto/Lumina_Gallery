@@ -24,6 +24,7 @@ import com.luminagallery.drive.data.repository.ai.DepthSubjectScorer
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.ImageNetObjectEngine
+import com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
@@ -11750,5 +11751,583 @@ class SmartRecognitionTest {
         assertTrue(FaceClusteringEngine.hasReadableShadowDetail(48f, 5.3f, 7.4f, 10.4f, 6.4f, 8.3f))
         assertFalse(FaceClusteringEngine.hasReadableShadowDetail(48f, 5.3f, 7.4f, 10.4f, 4f, 12f))
         assertFalse(FaceClusteringEngine.hasReadableShadowDetail(48f, 2f, 7.4f, 10.4f, 6.4f, 8.3f))
+    }
+
+    @Test
+    fun animalInstanceNms_collapsesSplitCatHeadWhilePreservingAdjacentPets() {
+        // 1. Single cat emitted as overlapping full body + head sub-box (high containment, moderate IoU):
+        //    MUST collapse before mutual mask carving splits the cat into two boxes!
+        assertTrue(
+            "Head duplicate inside full-body cat box must be suppressed before mask carving",
+            SemanticSegmentationEngine.shouldSuppressDuplicateAnimalInstance(
+                sameClass = true,
+                boxIou = 0.457f,
+                boxContainment = 0.916f,
+                maskIou = 0.42f,
+                maskContainment = 0.88f
+            )
+        )
+
+        // 2. Two adjacent side-by-side lorikeets with modest box overlap and low mask overlap: BOTH survive
+        assertFalse(
+            "Side-by-side lorikeets with separate silhouettes must stay distinct",
+            SemanticSegmentationEngine.shouldSuppressDuplicateAnimalInstance(
+                sameClass = true,
+                boxIou = 0.213f,
+                boxContainment = 0.367f,
+                maskIou = 0.08f,
+                maskContainment = 0.12f
+            )
+        )
+
+        // 3. Two cuddling cats overlapping significantly in bounding box (~50%) but mostly disjoint in mask:
+        assertFalse(
+            "Cuddling cats with low maskIoU and low maskContainment must both stay",
+            SemanticSegmentationEngine.shouldSuppressDuplicateAnimalInstance(
+                sameClass = true,
+                boxIou = 0.50f,
+                boxContainment = 0.54f,
+                maskIou = 0.08f,
+                maskContainment = 0.14f
+            )
+        )
+
+        // 4. Verify pixel-space computeTwoMaskedBoxesOverlap distinguishes contained head mask vs side-by-side masks
+        val fullCatMask = FloatArray(10 * 10) { 0.85f }
+        val headCatMask = FloatArray(10 * 10) { 0.90f }
+        val fullCatBox = PersonMemoryEngine.FaceBox(0.44f, 0.39f, 1.00f, 0.65f)
+        val headCatBox = PersonMemoryEngine.FaceBox(0.44f, 0.41f, 0.74f, 0.66f)
+        val (splitIoU, splitContainment) = SemanticSegmentationEngine.computeTwoMaskedBoxesOverlap(
+            boxA = fullCatBox, maskA = fullCatMask, wA = 10, hA = 10,
+            boxB = headCatBox, maskB = headCatMask, wB = 10, hB = 10
+        )
+        assertTrue("Contained head mask must report high maskContainment ($splitContainment)", splitContainment >= 0.80f)
+        assertTrue("Expected moderate maskIoU < 0.75 ($splitIoU)", splitIoU in 0.35f..0.75f)
+    }
+
+    @Test
+    fun petCandidatesAndDedup_skipsMergedMultiPetMlKitBoxAndCollapsesMaskedSubPart() {
+        val bird1 = PersonMemoryEngine.FaceBox(0.38f, 0.38f, 0.58f, 0.51f)
+        val bird2 = PersonMemoryEngine.FaceBox(0.51f, 0.35f, 0.66f, 0.53f)
+        val mergedMlKitBox = PersonMemoryEngine.FaceBox(0.32f, 0.35f, 0.68f, 0.55f)
+        val nonSemanticRabbitBox = PersonMemoryEngine.FaceBox(0.05f, 0.55f, 0.28f, 0.78f)
+        val regions = PetRecognitionEngine.computePetCandidateRegions(
+            imageWidth = 1024,
+            imageHeight = 1500,
+            mlKitObjectBoxes = listOf(mergedMlKitBox, nonSemanticRabbitBox),
+            humanFaceBoxes = emptyList(),
+            wholeAnimal = null,
+            semanticAnimalBoxes = listOf(bird1, bird2)
+        )
+        assertEquals(3, regions.size)
+        assertFalse(
+            "Merged ML Kit box covering >= 2 YOLO semantic pets must be skipped: $regions",
+            regions.any { !it.fromSemanticMask && it.box.left < 0.35f && it.box.right > 0.65f }
+        )
+        assertTrue(
+            "Distinct non-semantic ML Kit box beside a semantic pet must still be kept: $regions",
+            regions.any { !it.fromSemanticMask && it.box.left < 0.08f }
+        )
+
+        data class MaskedDummyPet(
+            val id: String,
+            val species: PetRecognitionEngine.PetSpecies,
+            val box: PersonMemoryEngine.FaceBox,
+            val score: Float,
+            val fromSemantic: Boolean,
+            val mask: FloatArray? = FloatArray(100) { 0.85f }
+        )
+        val dedupedBirds = PetRecognitionEngine.deduplicatePetDetections(
+            items = listOf(
+                MaskedDummyPet("mergedMl", PetRecognitionEngine.PetSpecies.BIRD, mergedMlKitBox, 0.99f, fromSemantic = false, mask = null),
+                MaskedDummyPet("yoloLeft", PetRecognitionEngine.PetSpecies.BIRD, bird1, 0.85f, fromSemantic = true),
+                MaskedDummyPet("yoloRight", PetRecognitionEngine.PetSpecies.BIRD, bird2, 0.88f, fromSemantic = true)
+            ),
+            boxOf = { it.box },
+            speciesOf = { it.species },
+            scoreOf = { it.score },
+            isSemanticMaskOf = { it.fromSemantic }
+        )
+        assertEquals("Both individual YOLO birds must survive while merged non-semantic ML box is dropped", 2, dedupedBirds.size)
+        assertTrue(dedupedBirds.all { it.fromSemantic })
+
+        val fullCat = MaskedDummyPet("fullCat", PetRecognitionEngine.PetSpecies.CAT, PersonMemoryEngine.FaceBox(0.44f, 0.39f, 1.00f, 0.65f), 0.92f, true)
+        val headCat = MaskedDummyPet("headCat", PetRecognitionEngine.PetSpecies.CAT, PersonMemoryEngine.FaceBox(0.44f, 0.41f, 0.74f, 0.66f), 0.78f, true)
+        val dedupedCat = PetRecognitionEngine.deduplicatePetDetections(
+            items = listOf(fullCat, headCat),
+            boxOf = { it.box },
+            speciesOf = { it.species },
+            scoreOf = { it.score },
+            maskIoUProvider = { a, b ->
+                SemanticSegmentationEngine.computeTwoMaskedBoxesOverlap(
+                    a.box, a.mask!!, 10, 10, b.box, b.mask!!, 10, 10
+                ).first
+            },
+            maskContainmentProvider = { a, b ->
+                SemanticSegmentationEngine.computeTwoMaskedBoxesOverlap(
+                    a.box, a.mask!!, 10, 10, b.box, b.mask!!, 10, 10
+                ).second
+            },
+            isSemanticMaskOf = { it.fromSemantic }
+        )
+        assertEquals("Contained cat head sub-part must collapse into full cat detection", 1, dedupedCat.size)
+        assertEquals("fullCat", dedupedCat.single().id)
+    }
+
+    @Test
+    fun petJury_dualDetectorClutterGuard_rescuesFeedingParrotsWhileRejectingToysWildAndNoise() {
+        fun petScores(vararg pairs: Pair<SubjectVerificationJury.PetConcept, Float>): FloatArray =
+            FloatArray(SubjectVerificationJury.PetConcept.entries.size) { 0.01f }.apply {
+                for ((c, v) in pairs) this[c.ordinal] = v
+            }
+
+        // Exact SigLIP 2 scores from feeding Rainbow Lorikeets (Bird 2: PERSON clutter, Bird 3: NO_ANIMAL cup clutter)
+        val bird3Tight = petScores(
+            SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.0858f,
+            SubjectVerificationJury.PetConcept.PERSON to 0.0765f,
+            SubjectVerificationJury.PetConcept.PET_BIRD to 0.0631f,
+            SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.0516f
+        )
+        val bird3WideNoise = petScores(
+            SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.090f,
+            SubjectVerificationJury.PetConcept.PERSON to 0.082f,
+            SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.061f,
+            SubjectVerificationJury.PetConcept.PET_BIRD to 0.052f
+        )
+        val uncorroboratedBird3 = SubjectVerificationJury.judgePet(
+            tightScores = bird3Tight,
+            wideScores = bird3WideNoise,
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = false
+        )
+        assertTrue("Without dual detector confirmation, NO_ANIMAL-heavy crop stays rejected", uncorroboratedBird3.reject)
+
+        val dualBird3 = SubjectVerificationJury.judgePet(
+            tightScores = bird3Tight,
+            wideScores = bird3WideNoise,
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertFalse("Dual YOLO+EfficientNet confirmed parrot with silver cup clutter must be rescued: $dualBird3", dualBird3.reject)
+        assertEquals("accept-dual-clutter", dualBird3.reason)
+        assertEquals(SubjectVerificationJury.PetConcept.PET_BIRD, dualBird3.resolvedDomesticConcept)
+        assertEquals(
+            PetRecognitionEngine.PetSpecies.BIRD,
+            SubjectVerificationJury.resolveCorrectedPetSpecies(PetRecognitionEngine.PetSpecies.BIRD, dualBird3, detectorCorroboratesClaimed = true)
+        )
+
+        val bird2Tight = petScores(
+            SubjectVerificationJury.PetConcept.PERSON to 0.0761f,
+            SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.0753f,
+            SubjectVerificationJury.PetConcept.PET_BIRD to 0.0588f,
+            SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.0526f
+        )
+        val dualBird2 = SubjectVerificationJury.judgePet(
+            tightScores = bird2Tight,
+            wideScores = bird3WideNoise,
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertFalse("Dual-confirmed bird perched on gloved arm must be rescued: $dualBird2", dualBird2.reject)
+
+        // Exact SigLIP 2 scores from user_birds3_bottom & user_birds2hi_left (LogSumExp vs mean asymmetry on TOY):
+        val b3BottomRescued = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.0838f,
+                SubjectVerificationJury.PetConcept.PERSON to 0.0779f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.0510f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.0517f,
+                SubjectVerificationJury.PetConcept.FARM_ANIMAL to 0.0456f,
+                SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to 0.0209f,
+                SubjectVerificationJury.PetConcept.MONKEY to 0.0191f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.0856f,
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.0852f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.0546f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.0519f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertFalse("user_birds3_bottom confirmed by YOLO+Eff with fusedBird > fusedToy must be rescued: $b3BottomRescued", b3BottomRescued.reject)
+        assertEquals("accept-dual-clutter", b3BottomRescued.reason)
+
+        val b2HiLeftRescued = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.0850f,
+                SubjectVerificationJury.PetConcept.PERSON to 0.0815f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.0605f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.0589f,
+                SubjectVerificationJury.PetConcept.FARM_ANIMAL to 0.0477f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.0880f,
+                SubjectVerificationJury.PetConcept.PERSON to 0.0774f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.0708f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.0610f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertFalse("user_birds2hi_left confirmed by YOLO+Eff must be rescued: $b2HiLeftRescued", b2HiLeftRescued.reject)
+        assertEquals("accept-dual-clutter", b2HiLeftRescued.reason)
+
+        // Negative safety controls MUST stay rejected even when strongDualDetectorConfirmation = true:
+        val heldPlushToy = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.132f,
+                SubjectVerificationJury.PetConcept.DOG to 0.095f,
+                SubjectVerificationJury.PetConcept.PERSON to 0.110f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.140f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.125f,
+                SubjectVerificationJury.PetConcept.DOG to 0.070f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertTrue("Held plush toy must STILL be rejected even with strongDualDetectorConfirmation", heldPlushToy.reject)
+
+        val b3BottomStretchRescued = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.0884f,
+                SubjectVerificationJury.PetConcept.PERSON to 0.0749f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.0480f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.0480f,
+                SubjectVerificationJury.PetConcept.FARM_ANIMAL to 0.0459f,
+                SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to 0.0198f,
+                SubjectVerificationJury.PetConcept.MONKEY to 0.0206f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.0814f,
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.0795f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.0580f,
+                SubjectVerificationJury.PetConcept.GUINEA_PIG to 0.0590f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.0518f,
+                SubjectVerificationJury.PetConcept.FARM_ANIMAL to 0.0448f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertFalse("Feeding lorikeet at OOD-safe dual floor with wTop=GUINEA_PIG must be rescued: $b3BottomStretchRescued", b3BottomStretchRescued.reject)
+        assertEquals("accept-dual-clutter", b3BottomStretchRescued.reason)
+
+        val fusedToyBeatsBird = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.083f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.051f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.059f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.084f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.052f,
+                SubjectVerificationJury.PetConcept.TOY_OR_STATUE to 0.059f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertTrue("Toy beating claimed species in fused score must stay rejected", fusedToyBeatsBird.reject)
+
+        val wildSceneBird = SubjectVerificationJury.judgePet(
+            tightScores = bird3Tight,
+            wideScores = bird3WideNoise,
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            hasLivestockOrZooInScene = true,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertTrue("Livestock/zoo scene must NEVER trigger dual-clutter bypass", wildSceneBird.reject)
+
+        val oodNoise = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.080f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.044f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.082f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.046f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertTrue("Low OOD cosine (< 0.045 tight / < 0.050 best) must stay rejected even with dual confirmation", oodNoise.reject)
+
+        val wildBirdThreat = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.085f,
+                SubjectVerificationJury.PetConcept.PET_BIRD to 0.068f,
+                SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to 0.066f
+            ),
+            wideScores = bird3WideNoise,
+            claimed = SubjectVerificationJury.PetConcept.PET_BIRD,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertTrue("Wild-animal threat must block dual-clutter rescue", wildBirdThreat.reject)
+    }
+
+    @Test
+    fun matchedPersonHeight_anatomicalFit_blocksForegroundCoatHijackAndHardensStageScreenBystander() {
+        // 1. User 2-lorikeet photo: distant background girl overlapped by giant foreground black coat!
+        val bgGirlFace = PersonMemoryEngine.FaceBox(0.763f, 0.183f, 0.810f, 0.221f)
+        val girlOwnBody = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.695f, 0.163f, 0.869f, 0.480f),
+            score = 0.902f
+        )
+        val foregroundCoatArm = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.544f, 0.198f, 0.993f, 0.993f),
+            score = 0.734f
+        )
+        val resolvedHeight = SemanticSegmentationEngine.matchedPersonHeightForFace(
+            faceBox = bgGirlFace,
+            persons = listOf(girlOwnBody, foregroundCoatArm)
+        )
+        assertEquals(
+            "Anatomical head-to-body fit must select girl's own body (0.317), never foreground coat (0.795)",
+            0.317f,
+            resolvedHeight,
+            0.005f
+        )
+
+        val girlSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0,
+                    box = bgGirlFace,
+                    sharpnessScore = 18f,
+                    ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+                    matchedPersonHeight = resolvedHeight,
+                    absEulerY = 12f,
+                    aiSubjectSaliency = 0.005f,
+                    maskForegroundFraction = 0.09f,
+                    relMaxDim = 0.045f,
+                    hasNoForegroundSubject = false,
+                    scenePersonCount = 2,
+                    aiDepthScore = 0.053f,
+                    sceneForegroundDepth = 0.827f
+                )
+            )
+        )
+        assertEquals(
+            "Background child behind close-up foreground pets must become BACKGROUND_PASSERBY",
+            FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+            girlSalience[0]
+        )
+
+        // 2. Stage concert LED screen guy with slight U2-Net-P saliency bleed near foreground shoulders:
+        val fgWomanBox = PersonMemoryEngine.FaceBox(0.45f, 0.64f, 0.59f, 0.88f)
+        val screenGuyFace = PersonMemoryEngine.FaceBox(0.235f, 0.290f, 0.275f, 0.373f)
+        val screenProjectionBody = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.180f, 0.279f, 0.289f, 0.766f),
+            score = 0.648f
+        )
+        val standingGuyBody = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.261f, 0.156f, 0.487f, 0.998f),
+            score = 0.836f
+        )
+        val screenMatchedH = SemanticSegmentationEngine.matchedPersonHeightForFace(
+            faceBox = screenGuyFace,
+            persons = listOf(screenProjectionBody, standingGuyBody)
+        )
+        assertEquals(
+            "Screen face must match its centered torso (0.487) rather than neighboring foreground person (0.842)",
+            0.487f,
+            screenMatchedH,
+            0.005f
+        )
+        val stageSalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0,
+                    box = fgWomanBox,
+                    sharpnessScore = 24f,
+                    matchedPersonHeight = 0.36f,
+                    aiSubjectSaliency = 0.88f,
+                    relMaxDim = 0.19f,
+                    scenePersonCount = 4,
+                    aiDepthScore = 0.82f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1,
+                    box = screenGuyFace,
+                    sharpnessScore = 15f,
+                    matchedPersonHeight = screenMatchedH,
+                    aiSubjectSaliency = 0.22f,
+                    relMaxDim = 0.055f,
+                    scenePersonCount = 4,
+                    aiDepthScore = 0.04f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, stageSalience[0])
+        assertEquals(
+            "Extreme depth-separated LED screen face with minor saliency bleed must stay BACKGROUND_PASSERBY",
+            FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+            stageSalience[1]
+        )
+
+        // 3. Positive human controls MUST remain PRIMARY_SUBJECT:
+        //    (a) Full-body standing adult (heightRatio ~ 8.5x, centered)
+        val standingAdultFace = PersonMemoryEngine.FaceBox(0.46f, 0.14f, 0.54f, 0.22f)
+        val standingAdultBody = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.38f, 0.12f, 0.62f, 0.80f),
+            score = 0.92f
+        )
+        assertEquals(
+            0.68f,
+            SemanticSegmentationEngine.matchedPersonHeightForFace(standingAdultFace, listOf(standingAdultBody)),
+            0.005f
+        )
+        //    (b) Held child at foreground depth next to foreground parent
+        val parentBox = PersonMemoryEngine.FaceBox(0.32f, 0.25f, 0.48f, 0.44f)
+        val heldChildBox = PersonMemoryEngine.FaceBox(0.50f, 0.38f, 0.56f, 0.46f)
+        val familySalience = FaceClusteringEngine.classifyFaceSalience(
+            listOf(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 0, box = parentBox, sharpnessScore = 28f, matchedPersonHeight = 0.72f,
+                    aiSubjectSaliency = 0.92f, relMaxDim = 0.18f, scenePersonCount = 2, aiDepthScore = 0.80f
+                ),
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = 1, box = heldChildBox, sharpnessScore = 24f, ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+                    matchedPersonHeight = 0.36f, aiSubjectSaliency = 0.12f, relMaxDim = 0.07f, scenePersonCount = 2, aiDepthScore = 0.76f
+                )
+            )
+        )
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, familySalience[0])
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, familySalience[1])
+    }
+
+    @Test
+    fun onnxRuntimeSupport_optimalInferenceThreadsScalesAcrossCores() {
+        assertEquals(1, OnnxRuntimeSupport.optimalInferenceThreads(1))
+        assertEquals(2, OnnxRuntimeSupport.optimalInferenceThreads(2))
+        assertEquals(2, OnnxRuntimeSupport.optimalInferenceThreads(3))
+        assertEquals(4, OnnxRuntimeSupport.optimalInferenceThreads(4))
+        assertEquals(4, OnnxRuntimeSupport.optimalInferenceThreads(8))
+    }
+
+    @Test
+    fun semanticEmbeddingCodec_unrolledScoringMatchesScalarReference() {
+        val rng = java.util.Random(42)
+        // 1. Non-multiple-of-4 vector (13-d): tail loop correctness for computeInt8InvNorm + dotQueryAgainstInt8
+        val query13 = FloatArray(13) { (rng.nextFloat() - 0.5f) * 2f }
+        val blob13 = ByteArray(13) { (rng.nextInt(240) - 120).toByte() }
+        var refDot13 = 0f
+        var refNormSq13 = 0f
+        for (i in 0 until 13) {
+            val b = blob13[i].toFloat()
+            refDot13 += query13[i] * b
+            refNormSq13 += b * b
+        }
+        val refInvNorm13 = 1f / kotlin.math.sqrt(refNormSq13)
+        assertEquals(refInvNorm13, SemanticEmbeddingCodec.computeInt8InvNorm(blob13), 1e-5f)
+        assertEquals(refDot13, SemanticEmbeddingCodec.dotQueryAgainstInt8(query13, blob13), 1e-4f)
+
+        // 2. Full 768-d SigLIP2 scoreQueryAgainstInt8 + computeHubnessBaselines
+        fun makeBlob(dim: Int): ByteArray = ByteArray(dim) { (rng.nextInt(240) - 120).toByte() }
+        fun makeUnitQuery(dim: Int): FloatArray = FaceClusteringEngine.l2Normalize(
+            FloatArray(dim) { (rng.nextFloat() - 0.5f) * 2f }
+        )
+        val dim = 768
+        val blobs = (0 until 8).associate { idx -> "photo-$idx" to makeBlob(dim) }
+        val probes = List(6) { makeUnitQuery(dim) }
+        val query = makeUnitQuery(dim)
+
+        for ((_, blob) in blobs) {
+            var refDot = 0f
+            var refNormSq = 0f
+            for (i in 0 until dim) {
+                val b = blob[i].toFloat()
+                refDot += query[i] * b
+                refNormSq += b * b
+            }
+            val refScore = (refDot / kotlin.math.sqrt(refNormSq)).coerceIn(-1f, 1f)
+            assertEquals(refScore, SemanticEmbeddingCodec.scoreQueryAgainstInt8(query, blob), 1e-4f)
+        }
+
+        val baselines = SemanticEmbeddingCodec.computeHubnessBaselines(blobs, probes, topK = 4)
+        assertEquals(blobs.size, baselines.size)
+        for ((id, blob) in blobs) {
+            val top4Mean = probes
+                .map { probe -> SemanticEmbeddingCodec.scoreQueryAgainstInt8(probe, blob) }
+                .sortedDescending()
+                .take(4)
+                .average()
+                .toFloat()
+            assertEquals(top4Mean, baselines[id] ?: -99f, 1e-4f)
+        }
+    }
+
+    @Test
+    fun petRecognitionEngine_calibratedDogDinoV2ThresholdsAndInvariantsHold() {
+        assertEquals(0.700f, PetRecognitionEngine.PET_DINOV2_SINGLETON_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.660f, PetRecognitionEngine.PET_DINOV2_CLUSTER_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.730f, PetRecognitionEngine.PET_DINOV2_AUTO_CONSOLIDATE_THRESHOLD, 1e-4f)
+        assertEquals(0.600f, PetRecognitionEngine.PET_DINOV2_SUGGEST_MERGE_MIN_THRESHOLD, 1e-4f)
+        assertEquals(0.62f, PetRecognitionEngine.PET_DINOV2_CONTEXT_VISUAL_FLOOR, 1e-4f)
+
+        // Ensure CAT / BIRD / DINOv2-Base thresholds remain at their calibrated baselines
+        assertEquals(0.815f, PetRecognitionEngine.PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.785f, PetRecognitionEngine.PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.63f, PetRecognitionEngine.PET_DINOV2_BIRD_SINGLETON_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.59f, PetRecognitionEngine.PET_DINOV2_BIRD_CLUSTER_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.835f, PetRecognitionEngine.PET_DINOV2_BASE_SINGLETON_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.795f, PetRecognitionEngine.PET_DINOV2_BASE_CLUSTER_MATCH_THRESHOLD, 1e-4f)
+
+        val probs = FloatArray(1000).apply {
+            this[160] = 0.85f
+            this[200] = 0.10f
+        }
+        val coat = FloatArray(PetRecognitionEngine.PET_COAT_SLOTS) { (it % 5) * 0.1f + 0.05f }
+        val spatial = FloatArray(PetRecognitionEngine.PET_SPATIAL_SLOTS) { (it % 4) * 0.1f + 0.05f }
+        val dino = FloatArray(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS) { idx ->
+            if (idx % 3 == 0) 0.25f else 0.05f
+        }
+        val vec = PetRecognitionEngine.buildDeepPetEmbedding(
+            species = PetRecognitionEngine.PetSpecies.DOG,
+            probs = probs,
+            coatDescriptor = coat,
+            spatialDescriptor = spatial,
+            visualEmbedding = dino
+        )
+        assertEquals(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, vec.size)
+        var normSq = 0f
+        for (v in vec) normSq += v * v
+        assertEquals(1f, normSq, 1e-3f)
+    }
+
+    @Test
+    fun petRecognitionEngine_computePetCandidateRegionsDropsDuplicateMlKitBoxAndKeepsMultiPet() {
+        val catSemantic = PersonMemoryEngine.FaceBox(0.10f, 0.20f, 0.45f, 0.70f)
+        val duplicateMlKit = PersonMemoryEngine.FaceBox(0.09f, 0.19f, 0.46f, 0.72f)
+        val singleRegions = PetRecognitionEngine.computePetCandidateRegions(
+            imageWidth = 1080,
+            imageHeight = 1080,
+            mlKitObjectBoxes = listOf(duplicateMlKit),
+            semanticAnimalBoxes = listOf(catSemantic)
+        )
+        assertEquals(1, singleRegions.count { it.fromObjectDetector })
+        assertTrue(singleRegions.any { it.fromSemanticMask })
+
+        val dog1 = PersonMemoryEngine.FaceBox(0.08f, 0.25f, 0.44f, 0.82f)
+        val dog2 = PersonMemoryEngine.FaceBox(0.52f, 0.22f, 0.90f, 0.85f)
+        val multiRegions = PetRecognitionEngine.computePetCandidateRegions(
+            imageWidth = 1080,
+            imageHeight = 1080,
+            mlKitObjectBoxes = listOf(PersonMemoryEngine.FaceBox(0.06f, 0.20f, 0.92f, 0.88f)),
+            semanticAnimalBoxes = listOf(dog1, dog2)
+        )
+        assertTrue(multiRegions.count { it.fromSemanticMask } >= 2)
     }
 }

@@ -419,19 +419,58 @@ internal object SemanticEmbeddingCodec {
         return out
     }
 
+    /** Computes inverse L2 norm (`1 / ||blob||`) for fast reuse across multiple semantic queries. */
+    fun computeInt8InvNorm(blob: ByteArray): Float {
+        var normSq = 0f
+        var i = 0
+        val limit = blob.size - 3
+        while (i < limit) {
+            val b0 = blob[i].toFloat()
+            val b1 = blob[i + 1].toFloat()
+            val b2 = blob[i + 2].toFloat()
+            val b3 = blob[i + 3].toFloat()
+            normSq += b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3
+            i += 4
+        }
+        while (i < blob.size) {
+            val b = blob[i].toFloat()
+            normSq += b * b
+            i++
+        }
+        return if (normSq >= 1e-3f) 1f / sqrt(normSq) else -1f
+    }
+
+    /** Fast 4-way unrolled dot product between a query float vector and an equal-length int8 blob. */
+    fun dotQueryAgainstInt8(queryNorm: FloatArray, blob: ByteArray): Float {
+        val dim = queryNorm.size
+        var dot0 = 0f
+        var dot1 = 0f
+        var dot2 = 0f
+        var dot3 = 0f
+        var i = 0
+        val limit = dim - 3
+        while (i < limit) {
+            dot0 += queryNorm[i] * blob[i].toFloat()
+            dot1 += queryNorm[i + 1] * blob[i + 1].toFloat()
+            dot2 += queryNorm[i + 2] * blob[i + 2].toFloat()
+            dot3 += queryNorm[i + 3] * blob[i + 3].toFloat()
+            i += 4
+        }
+        var sum = (dot0 + dot1) + (dot2 + dot3)
+        while (i < dim) {
+            sum += queryNorm[i] * blob[i].toFloat()
+            i++
+        }
+        return sum
+    }
+
     /** Zero-allocation cosine similarity between an L2-normalized query vector and an int8 photo blob. */
     fun scoreQueryAgainstInt8(queryNorm: FloatArray, blob: ByteArray): Float {
         val dim = queryNorm.size
         if (!isValidEmbeddingDim(dim) || blob.size != dim) return -1f
-        var dot = 0f
-        var blobNormSq = 0f
-        for (i in 0 until dim) {
-            val b = blob[i].toFloat()
-            dot += queryNorm[i] * b
-            blobNormSq += b * b
-        }
-        if (blobNormSq < 1e-3f) return -1f
-        return (dot / sqrt(blobNormSq)).coerceIn(-1f, 1f)
+        val invNorm = computeInt8InvNorm(blob)
+        if (invNorm <= 0f) return -1f
+        return (dotQueryAgainstInt8(queryNorm, blob) * invNorm).coerceIn(-1f, 1f)
     }
 
     /** Zero-allocation cosine similarity between two equal-dimension int8 semantic photo embeddings. */
@@ -483,11 +522,17 @@ internal object SemanticEmbeddingCodec {
         val k = topK.coerceIn(3, validProbes.size)
         val out = HashMap<String, Float>(photoBlobs.size * 2)
         val topBuf = FloatArray(k)
+        val validEmbedDim = isValidEmbeddingDim(dim)
         for ((itemId, blob) in photoBlobs) {
-            if (blob.size != dim) continue
+            if (!validEmbedDim || blob.size != dim) continue
+            val invNorm = computeInt8InvNorm(blob)
             java.util.Arrays.fill(topBuf, -2f)
             for (probe in validProbes) {
-                val s = scoreQueryAgainstInt8(probe, blob)
+                val s = if (invNorm > 0f) {
+                    (dotQueryAgainstInt8(probe, blob) * invNorm).coerceIn(-1f, 1f)
+                } else {
+                    -1f
+                }
                 if (s <= topBuf[k - 1]) continue
                 var pos = k - 1
                 while (pos > 0 && s > topBuf[pos - 1]) {
@@ -555,11 +600,20 @@ internal object SemanticEmbeddingCodec {
 
         for ((itemId, blob) in photoBlobs) {
             if (blob.size != dim) continue
-            var s = scoreQueryAgainstInt8(queryNorm, blob)
+            val invNorm = computeInt8InvNorm(blob)
+            var s = if (invNorm > 0f) {
+                (dotQueryAgainstInt8(queryNorm, blob) * invNorm).coerceIn(-1f, 1f)
+            } else {
+                -1f
+            }
             if (validConj.size >= 2) {
                 var minConj = Float.POSITIVE_INFINITY
                 for (cv in validConj) {
-                    val cs = scoreQueryAgainstInt8(cv, blob)
+                    val cs = if (invNorm > 0f) {
+                        (dotQueryAgainstInt8(cv, blob) * invNorm).coerceIn(-1f, 1f)
+                    } else {
+                        -1f
+                    }
                     if (cs < minConj) minConj = cs
                 }
                 if (minConj.isFinite()) {
@@ -571,7 +625,11 @@ internal object SemanticEmbeddingCodec {
                 s -= 0.45f * (h - hubMean)
             }
             for (nv in validNegs) {
-                val ns = scoreQueryAgainstInt8(nv, blob)
+                val ns = if (invNorm > 0f) {
+                    (dotQueryAgainstInt8(nv, blob) * invNorm).coerceIn(-1f, 1f)
+                } else {
+                    -1f
+                }
                 if (ns > negFloor) {
                     s -= 1.35f * (ns - negFloor)
                 }
@@ -1743,7 +1801,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             OrtSession.SessionOptions().use { opts ->
                 OnnxRuntimeSupport.configureSessionOptions(
                     opts,
-                    intraOpThreads = 2,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
                     isQuantizedInt8 = isSigLip2Active,
                     minimizeMemory = true
                 )
@@ -1790,7 +1848,7 @@ internal class SemanticSearchEngine(private val context: Context) {
                 OrtSession.SessionOptions().use { opts ->
                     OnnxRuntimeSupport.configureSessionOptions(
                         opts,
-                        intraOpThreads = 2,
+                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
                         isQuantizedInt8 = true,
                         minimizeMemory = true
                     )
@@ -2284,7 +2342,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         petBox: PersonMemoryEngine.FaceBox,
         claimedSpecies: PetRecognitionEngine.PetSpecies,
         hasLivestockOrZooInScene: Boolean = false,
-        allowTightFastPath: Boolean = true
+        allowTightFastPath: Boolean = true,
+        strongDualDetectorConfirmation: Boolean = false
     ): SubjectVerificationJury.PetVerdict? {
         if (!isAvailable || !petBox.isValidBox) return null
         ensureAllStaticPromptVectors()
@@ -2309,7 +2368,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             wideScores = wideScores,
             claimed = claimedConcept,
             hasLivestockOrZooInScene = hasLivestockOrZooInScene,
-            temperature = temp
+            temperature = temp,
+            strongDualDetectorConfirmation = strongDualDetectorConfirmation
         )
     }
 

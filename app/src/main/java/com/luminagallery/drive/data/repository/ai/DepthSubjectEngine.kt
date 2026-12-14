@@ -485,6 +485,11 @@ internal class DepthSubjectEngine(private val context: Context) {
     }
 
     private var inputBuffers: InputBuffers? = null
+    private var cachedBitmapRef: java.lang.ref.WeakReference<Bitmap>? = null
+    private var cachedBitmapGenId: Int = -1
+    private var cachedBitmapW: Int = -1
+    private var cachedBitmapH: Int = -1
+    private var cachedBitmapDepthMap: DepthMap? = null
     private var cachedDepthPhotoKey: String? = null
     private var cachedDepthMap: DepthMap? = null
 
@@ -502,7 +507,7 @@ internal class DepthSubjectEngine(private val context: Context) {
             OrtSession.SessionOptions().use { opts ->
                 OnnxRuntimeSupport.configureSessionOptions(
                     opts,
-                    intraOpThreads = 2,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
                     isQuantizedInt8 = true,
                     minimizeMemory = true
                 )
@@ -534,6 +539,15 @@ internal class DepthSubjectEngine(private val context: Context) {
 
     @Synchronized
     fun computeDepthMap(source: Bitmap): DepthMap? {
+        val prev = cachedBitmapDepthMap
+        if (prev != null &&
+            cachedBitmapRef?.get() === source &&
+            cachedBitmapGenId == source.generationId &&
+            cachedBitmapW == source.width &&
+            cachedBitmapH == source.height
+        ) {
+            return prev
+        }
         val detector = ensureSession() ?: return null
         return try {
             // Preserve original photo aspect ratio with ViT-Small patch-14 multiples (~252^2 area)
@@ -576,7 +590,13 @@ internal class DepthSubjectEngine(private val context: Context) {
                     val depth = FloatArray(expected)
                     fb.get(depth)
                     if (!DepthSubjectScorer.normalizeDepthMapInPlace(depth)) return null
-                    DepthMap(values = depth, width = outW, height = outH)
+                    DepthMap(values = depth, width = outW, height = outH).also { map ->
+                        cachedBitmapRef = java.lang.ref.WeakReference(source)
+                        cachedBitmapGenId = source.generationId
+                        cachedBitmapW = source.width
+                        cachedBitmapH = source.height
+                        cachedBitmapDepthMap = map
+                    }
                 }
             }
         } catch (oom: OutOfMemoryError) {
@@ -595,6 +615,11 @@ internal class DepthSubjectEngine(private val context: Context) {
         unavailable = false
         inputBuffers?.bitmap?.recycle()
         inputBuffers = null
+        cachedBitmapRef = null
+        cachedBitmapGenId = -1
+        cachedBitmapW = -1
+        cachedBitmapH = -1
+        cachedBitmapDepthMap = null
         cachedDepthPhotoKey = null
         cachedDepthMap = null
     }

@@ -207,7 +207,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val modelBuffer = loadModelBuffer(chosenName)
                     ?: return@runCatching
                 val opts = Interpreter.Options().apply {
-                    setNumThreads(2)
+                    setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
                     setUseXNNPACK(true)
                 }
                 val created = Interpreter(modelBuffer, opts)
@@ -283,12 +283,15 @@ class SemanticSegmentationEngine(private val context: Context) {
                 slot.minTeddyScore <= minTeddyScore
             ) {
                 return prevSnap.copy(
-                    animals = prevSnap.animals.filter { it.score >= minAnimalScore },
-                    persons = prevSnap.persons.filter { it.score >= minPersonScore },
-                    teddyBears = prevSnap.teddyBears.filter { it.score >= minTeddyScore }
+                    animals = prevSnap.animals.filter { it.score >= minAnimalScore }.take(8),
+                    persons = prevSnap.persons.filter { it.score >= minPersonScore }.take(24),
+                    teddyBears = prevSnap.teddyBears.filter { it.score >= minTeddyScore }.take(4)
                 )
             }
         }
+        val storeMinAnimal = min(minAnimalScore, 0.14f)
+        val storeMinPerson = min(minPersonScore, 0.24f)
+        val storeMinTeddy = min(minTeddyScore, 0.20f)
 
         val activeInterpreter = interpreter ?: return null
         val bSpec = boxesSpec ?: return null
@@ -442,13 +445,13 @@ class SemanticSegmentationEngine(private val context: Context) {
         // Fast quantized scan over person (0), animal classes (14..23), and teddy bear/plush (77)
         val isInt8Scores = sSpec.dataType == DataType.INT8
         val animalRawFloor = if (isInt8Scores) {
-            kotlin.math.floor(minAnimalScore / sSpec.scale + sSpec.zeroPoint).toInt()
+            kotlin.math.floor(storeMinAnimal / sSpec.scale + sSpec.zeroPoint).toInt()
         } else Int.MIN_VALUE
         val personRawFloor = if (isInt8Scores) {
-            kotlin.math.floor(minPersonScore / sSpec.scale + sSpec.zeroPoint).toInt()
+            kotlin.math.floor(storeMinPerson / sSpec.scale + sSpec.zeroPoint).toInt()
         } else Int.MIN_VALUE
         val teddyRawFloor = if (isInt8Scores) {
-            kotlin.math.floor(minTeddyScore / sSpec.scale + sSpec.zeroPoint).toInt()
+            kotlin.math.floor(storeMinTeddy / sSpec.scale + sSpec.zeroPoint).toInt()
         } else Int.MIN_VALUE
 
         for (a in 0 until numAnchors) {
@@ -458,13 +461,13 @@ class SemanticSegmentationEngine(private val context: Context) {
             } else true
             if (pPass) {
                 val ps = readDequantized(scoresBuf, sSpec, a)
-                if (ps >= minPersonScore) {
+                if (ps >= storeMinPerson) {
                     decodeAnchor(a, COCO_CLASS_PERSON, ps)?.let(rawPersons::add)
                 }
             }
             // Check animal classes (14..23)
             var bestCls = -1
-            var bestScore = minAnimalScore
+            var bestScore = storeMinAnimal
             for (cls in COCO_ANIMAL_CLASSES) {
                 val off = cls * numAnchors + a
                 if (isInt8Scores && scoresBuf.get(off).toInt() < animalRawFloor) continue
@@ -484,7 +487,7 @@ class SemanticSegmentationEngine(private val context: Context) {
             } else true
             if (tPass) {
                 val ts = readDequantized(scoresBuf, sSpec, teddyOff)
-                if (ts >= minTeddyScore) {
+                if (ts >= storeMinTeddy) {
                     decodeAnchor(a, COCO_CLASS_TEDDY_BEAR, ts)?.let(rawTeddys::add)
                 }
             }
@@ -492,7 +495,11 @@ class SemanticSegmentationEngine(private val context: Context) {
         for (cls in PRINT_SURFACE_CLASSES) {
             val base = cls * numAnchors
             val minSurfaceScore = if (cls == COCO_CLASS_BUS) 0.55f else 0.45f
+            val surfaceRawFloor = if (isInt8Scores) {
+                kotlin.math.floor(minSurfaceScore / sSpec.scale + sSpec.zeroPoint).toInt()
+            } else Int.MIN_VALUE
             for (a in 0 until numAnchors) {
+                if (isInt8Scores && scoresBuf.get(base + a).toInt() < surfaceRawFloor) continue
                 val score = readDequantized(scoresBuf, sSpec, base + a)
                 if (score >= minSurfaceScore) decodeAnchor(a, cls, score)?.let(rawSurfaces::add)
             }
@@ -503,10 +510,10 @@ class SemanticSegmentationEngine(private val context: Context) {
             pSpec = pSpec,
             pBuf = protosBuf,
             inSize = inW,
-            maxKeep = 8
+            maxKeep = 16
         )
-        val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 24)
-        val keptTeddys = nmsInstances(rawTeddys, iouThreshold = 0.48f, maxKeep = 4)
+        val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 32)
+        val keptTeddys = nmsInstances(rawTeddys, iouThreshold = 0.48f, maxKeep = 8)
 
         val snap = InferenceSnapshot(
             padX = padX,
@@ -529,11 +536,15 @@ class SemanticSegmentationEngine(private val context: Context) {
         slot.genId = bitmap.generationId
         slot.w = bitmap.width
         slot.h = bitmap.height
-        slot.minAnimalScore = minAnimalScore
-        slot.minPersonScore = minPersonScore
-        slot.minTeddyScore = minTeddyScore
+        slot.minAnimalScore = storeMinAnimal
+        slot.minPersonScore = storeMinPerson
+        slot.minTeddyScore = storeMinTeddy
         slot.snapshot = snap
-        return snap
+        return snap.copy(
+            animals = snap.animals.filter { it.score >= minAnimalScore }.take(8),
+            persons = snap.persons.filter { it.score >= minPersonScore }.take(24),
+            teddyBears = snap.teddyBears.filter { it.score >= minTeddyScore }.take(4)
+        )
     }
 
     /**
@@ -556,15 +567,17 @@ class SemanticSegmentationEngine(private val context: Context) {
         val sorted = instances.sortedByDescending { it.score }
         val kept = ArrayList<RawInstance>(min(sorted.size, maxKeep))
 
-        fun quickProtoMaskIoU(a: RawInstance, b: RawInstance): Float {
+        fun quickProtoMaskOverlap(a: RawInstance, b: RawInstance): Pair<Float, Float> {
             val l = min(a.letterboxBox.left, b.letterboxBox.left)
             val t = min(a.letterboxBox.top, b.letterboxBox.top)
             val r = max(a.letterboxBox.right, b.letterboxBox.right)
             val bt = max(a.letterboxBox.bottom, b.letterboxBox.bottom)
-            if (r <= l || bt <= t) return 0f
-            val grid = 14
+            if (r <= l || bt <= t) return 0f to 0f
+            val grid = 16
             var inter = 0
             var union = 0
+            var fgACount = 0
+            var fgBCount = 0
             // `letterboxBox` is already normalized in `[0..1]`, so scale directly by `pW`/`pH`!
             for (gy in 0 until grid) {
                 val ly = t + ((gy + 0.5f) / grid) * (bt - t)
@@ -590,26 +603,39 @@ class SemanticSegmentationEngine(private val context: Context) {
                         for (c in 0 until pC) sum += b.maskCoefs[c] * readDequantized(pBuf, pSpec, base + c)
                         fgB = sum > 0f
                     }
+                    if (fgA) fgACount++
+                    if (fgB) fgBCount++
                     if (fgA && fgB) inter++
                     if (fgA || fgB) union++
                 }
             }
-            return if (union > 0) inter.toFloat() / union.toFloat() else 0f
+            val maskIou = if (union > 0) inter.toFloat() / union.toFloat() else 0f
+            val minFg = min(fgACount, fgBCount)
+            val maskContainment = if (minFg >= 4) inter.toFloat() / minFg.toFloat() else 0f
+            return maskIou to maskContainment
         }
 
         for (cand in sorted) {
+            val candArea = cand.origBox.area.coerceAtLeast(1e-6f)
             val suppressed = kept.any { ex ->
                 val boxIou = PersonMemoryEngine.computeIoU(cand.origBox, ex.origBox)
                 val sameClass = cand.classId == ex.classId
-                when {
-                    sameClass && boxIou >= 0.72f -> true
-                    !sameClass && boxIou >= 0.80f -> true
-                    boxIou < 0.42f -> false
-                    else -> {
-                        val maskIou = quickProtoMaskIoU(cand, ex)
-                        if (sameClass) maskIou >= 0.48f else maskIou >= 0.60f
-                    }
+                if ((sameClass && boxIou >= 0.72f) || (!sameClass && boxIou >= 0.80f)) {
+                    return@any true
                 }
+                val boxContainment = boxIntersectionArea(cand.origBox, ex.origBox) /
+                    min(candArea, ex.origBox.area.coerceAtLeast(1e-6f))
+                if (boxIou < 0.25f && !(sameClass && boxContainment >= 0.65f)) {
+                    return@any false
+                }
+                val (maskIou, maskContainment) = quickProtoMaskOverlap(cand, ex)
+                shouldSuppressDuplicateAnimalInstance(
+                    sameClass = sameClass,
+                    boxIou = boxIou,
+                    boxContainment = boxContainment,
+                    maskIou = maskIou,
+                    maskContainment = maskContainment
+                )
             }
             if (!suppressed) {
                 kept.add(cand)
@@ -1948,15 +1974,51 @@ class SemanticSegmentationEngine(private val context: Context) {
             persons: List<ScenePerson>,
             isUpsideDown: Boolean = false
         ): Float {
+            if (!faceBox.isValidBox) return 0f
+            val faceW = faceBox.width.coerceAtLeast(1e-4f)
+            val faceH = faceBox.height.coerceAtLeast(1e-4f)
             var bestScore = 0f
             var bestHeight = 0f
             for (p in persons) {
-                if (faceMatchesPersonHeadZone(faceBox, p.box, isUpsideDown)) {
-                    val rank = p.score * (0.6f + p.box.height)
-                    if (rank > bestScore) {
-                        bestScore = rank
-                        bestHeight = p.box.height
+                if (!faceMatchesPersonHeadZone(faceBox, p.box, isUpsideDown)) continue
+                val pw = p.box.width.coerceAtLeast(1e-4f)
+                val ph = p.box.height.coerceAtLeast(1e-4f)
+                val isHorizontalBody = pw > ph * 1.15f
+                val heightRatio = ph / faceH
+                if (!isHorizontalBody && heightRatio > 15.5f) continue
+                val widthRatio = pw / faceW
+                val dxNorm = abs(faceBox.centerX - p.box.centerX) / pw
+                val xFit = if (faceBox.centerX !in p.box.left..p.box.right) {
+                    0.25f
+                } else {
+                    (1f - dxNorm * 1.15f).coerceIn(0.35f, 1.0f)
+                }
+                val yFit = if (isHorizontalBody || isUpsideDown || heightRatio <= 3.5f) {
+                    1.0f
+                } else {
+                    val yRel = (faceBox.centerY - p.box.top) / ph
+                    val baseY = when {
+                        yRel < 0f -> 0.35f
+                        yRel <= 0.24f -> 1.0f
+                        yRel <= 0.38f -> 0.80f
+                        else -> 0.50f
                     }
+                    if (faceBox.top < p.box.top - faceH * 0.25f) baseY * 0.45f else baseY
+                }
+                val scaleFit = if (isHorizontalBody) {
+                    1.0f
+                } else {
+                    val hFit = when {
+                        heightRatio <= 10.5f -> 1.0f
+                        heightRatio <= 13.0f -> 0.75f
+                        else -> 0.45f
+                    }
+                    if (widthRatio > 7.5f) hFit * 0.55f else hFit
+                }
+                val rank = p.score * xFit * yFit * scaleFit * (0.85f + 0.15f * ph.coerceAtMost(1f))
+                if (rank > bestScore) {
+                    bestScore = rank
+                    bestHeight = p.box.height
                 }
             }
             return bestHeight
@@ -2650,11 +2712,34 @@ class SemanticSegmentationEngine(private val context: Context) {
         }
 
         /**
-         * Computes fast normalized mask IoU in photo space between two masked detections (e.g.
-         * two cuddling cats whose bounding boxes overlap 55% while their actual fur silhouettes
-         * only overlap 6%!).
+         * Decides whether an overlapping lower-confidence animal instance should be suppressed by a
+         * higher-confidence one, checking mask containment + box containment in addition to IoU so
+         * a head-only duplicate inside a full-body cat/dog collapses before mask carving splits it,
+         * while adjacent side-by-side or cuddling pets remain separate!
          */
-        internal fun computeTwoMaskedBoxesIoU(
+        internal fun shouldSuppressDuplicateAnimalInstance(
+            sameClass: Boolean,
+            boxIou: Float,
+            boxContainment: Float,
+            maskIou: Float,
+            maskContainment: Float
+        ): Boolean = when {
+            sameClass && boxIou >= 0.72f -> true
+            !sameClass && boxIou >= 0.80f -> true
+            sameClass && boxContainment >= 0.86f && boxIou >= 0.25f ->
+                maskIou >= 0.45f || maskContainment >= 0.65f
+            sameClass ->
+                maskIou >= 0.48f || (maskContainment >= 0.72f && boxContainment >= 0.65f)
+            else ->
+                maskIou >= 0.60f || (maskContainment >= 0.82f && boxContainment >= 0.78f)
+        }
+
+        /**
+         * Computes fast normalized `(maskIoU, maskContainment)` in photo space between two masked
+         * detections so both overlapping cuddling pets (low IoU, low containment) and duplicate
+         * head-inside-full-body detections (moderate IoU, high containment) are handled accurately.
+         */
+        internal fun computeTwoMaskedBoxesOverlap(
             boxA: PersonMemoryEngine.FaceBox,
             maskA: FloatArray,
             wA: Int,
@@ -2664,16 +2749,20 @@ class SemanticSegmentationEngine(private val context: Context) {
             wB: Int,
             hB: Int,
             threshold: Float = 0.45f
-        ): Float {
-            if (wA <= 0 || hA <= 0 || wB <= 0 || hB <= 0 || maskA.size < wA * hA || maskB.size < wB * hB) return 0f
+        ): Pair<Float, Float> {
+            if (wA <= 0 || hA <= 0 || wB <= 0 || hB <= 0 || maskA.size < wA * hA || maskB.size < wB * hB) {
+                return 0f to 0f
+            }
             val uL = min(boxA.left, boxB.left)
             val uT = min(boxA.top, boxB.top)
             val uR = max(boxA.right, boxB.right)
             val uB = max(boxA.bottom, boxB.bottom)
-            if (uR <= uL || uB <= uT) return 0f
+            if (uR <= uL || uB <= uT) return 0f to 0f
             val grid = 20
             var inter = 0
             var union = 0
+            var fgACount = 0
+            var fgBCount = 0
             val aW = boxA.width.coerceAtLeast(1e-5f)
             val aH = boxA.height.coerceAtLeast(1e-5f)
             val bW = boxB.width.coerceAtLeast(1e-5f)
@@ -2692,11 +2781,43 @@ class SemanticSegmentationEngine(private val context: Context) {
                         val my = (((ny - boxB.top) / bH) * hB).toInt().coerceIn(0, hB - 1)
                         maskB[my * wB + mx] >= threshold
                     } else false
+                    if (fgA) fgACount++
+                    if (fgB) fgBCount++
                     if (fgA && fgB) inter++
                     if (fgA || fgB) union++
                 }
             }
-            return if (union > 0) inter.toFloat() / union.toFloat() else 0f
+            val iou = if (union > 0) inter.toFloat() / union.toFloat() else 0f
+            val minFg = min(fgACount, fgBCount)
+            val containment = if (minFg > 0) inter.toFloat() / minFg.toFloat() else 0f
+            return iou to containment
         }
+
+        /**
+         * Computes fast normalized mask IoU in photo space between two masked detections (e.g.
+         * two cuddling cats whose bounding boxes overlap 55% while their actual fur silhouettes
+         * only overlap 6%!).
+         */
+        internal fun computeTwoMaskedBoxesIoU(
+            boxA: PersonMemoryEngine.FaceBox,
+            maskA: FloatArray,
+            wA: Int,
+            hA: Int,
+            boxB: PersonMemoryEngine.FaceBox,
+            maskB: FloatArray,
+            wB: Int,
+            hB: Int,
+            threshold: Float = 0.45f
+        ): Float = computeTwoMaskedBoxesOverlap(
+            boxA = boxA,
+            maskA = maskA,
+            wA = wA,
+            hA = hA,
+            boxB = boxB,
+            maskB = maskB,
+            wB = wB,
+            hB = hB,
+            threshold = threshold
+        ).first
     }
 }

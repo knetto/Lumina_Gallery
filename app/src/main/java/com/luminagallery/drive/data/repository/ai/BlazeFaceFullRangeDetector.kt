@@ -340,7 +340,7 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
         runCatching {
             val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
             val opts = Interpreter.Options().apply {
-                setNumThreads(2)
+                setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
                 setUseXNNPACK(true)
             }
             val created = Interpreter(modelBuffer, opts)

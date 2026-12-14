@@ -2537,7 +2537,14 @@ object FaceClusteringEngine {
         val foregroundSceneBystanderIds = if (foregroundAnchors.size in 1..3) {
             faces.filter { f ->
                 if (f.index in foregroundAnchorIds || f.index in connectedGroupMemberIds) return@filter false
-                if (f.aiSubjectSaliency !in 0f..0.18f) return@filter false
+                val standardSal = f.aiSubjectSaliency in 0f..0.18f
+                val extremeDepthSalBleed = f.aiSubjectSaliency in 0f..0.28f &&
+                    f.aiDepthScore in 0f..0.14f &&
+                    anchorMinDepth >= 0.60f &&
+                    (anchorMinDepth - f.aiDepthScore) >= 0.50f &&
+                    f.box.width < 0.062f &&
+                    f.box.width < anchorMaxW * 0.55f
+                if (!standardSal && !extremeDepthSalBleed) return@filter false
                 if (f.box.width >= 0.072f || f.box.width >= anchorMaxW * 0.78f) return@filter false
                 // Protect babies/children held at foreground depth
                 if (f.ageBand.isYouth && (f.aiDepthScore < 0f || anchorMaxDepth < 0f || (anchorMaxDepth - f.aiDepthScore) < 0.28f)) {

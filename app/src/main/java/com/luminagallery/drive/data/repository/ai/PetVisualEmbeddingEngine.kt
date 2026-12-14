@@ -83,6 +83,10 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     val isDinoPreferred: Boolean
         get() = activeModelAssetName == DINOV2_BASE_ASSET_NAME || activeModelAssetName == DINOV2_ASSET_NAME
 
+    fun ensureDinoReady(): Boolean = synchronized(inferenceLock) {
+        ensureDinoSession() != null
+    }
+
     private val expectedDinoDim: Int
         get() = if (isDinoBaseActive) DINOV2_BASE_DIM else DINOV2_DIM
 
@@ -106,7 +110,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             OrtSession.SessionOptions().use { opts ->
                 OnnxRuntimeSupport.configureSessionOptions(
                     opts,
-                    intraOpThreads = 2,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
                     isQuantizedInt8 = true,
                     minimizeMemory = true
                 )
@@ -114,7 +118,10 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 dinoInputName = created.inputNames.firstOrNull() ?: "pixel_values"
                 dinoSession = created
                 loadedDinoModelName = file.name
+                android.util.Log.d("PetVisualEmbed", "Loaded DINOv2 session: ${file.name}")
             }
+        }.onFailure { err ->
+            android.util.Log.w("PetVisualEmbed", "DINOv2 session init failed: ${err.message}", err)
         }
         return dinoSession
     }
@@ -339,6 +346,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 }
             }
         }
+    }.onFailure { err ->
+        android.util.Log.w("PetVisualEmbed", "DINOv2 single-pass failed: ${err.message}")
     }.getOrNull()
 
     private fun ensureInterpreter(): Interpreter? {
@@ -350,7 +359,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             runCatching {
                 val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
                 val opts = Interpreter.Options().apply {
-                    setNumThreads(2)
+                    setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
                     setUseXNNPACK(true)
                 }
                 val created = Interpreter(modelBuffer, opts)

@@ -300,7 +300,6 @@ data class PeopleUiState(
     val isOptimizingClusters: Boolean = false,
     val isUnmeteredWifi: Boolean = true,
     val showHiddenSection: Boolean = false,
-    val skipYoungChildrenInPeople: Boolean = false,
     val selectedPersonIds: Set<String> = emptySet(),
     val isSelectionMode: Boolean = false,
     val progress: SmartIndexProgress = SmartIndexProgress(),
@@ -462,9 +461,8 @@ class PeopleViewModel(
         combine(allPersonsWithHiddenFlow, mergeSuggestionsFlow) { persons, suggs -> persons to suggs },
         combine(
             showHiddenFlow,
-            preferencesManager.preferencesFlow.map { it.skipYoungChildrenInPeople },
             networkMonitor.networkState.map { it.isUnmeteredWifi }
-        ) { hidden, skipKids, wifi -> Triple(hidden, skipKids, wifi) },
+        ) { hidden, wifi -> hidden to wifi },
         combine(selectedIdsFlow, selectionModeActiveFlow) { ids, active -> ids to active },
         combine(
             teachAiQueueFlow,
@@ -472,7 +470,7 @@ class PeopleViewModel(
             isOptimizingClustersFlow
         ) { queue, dismissed, optimizing -> Triple(queue, dismissed, optimizing) },
         combine(smartRecognitionManager.progress, snackbarFlow) { progress, snackbar -> progress to snackbar }
-    ) { (allPersons, suggestions), (showHidden, skipKids, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed, optimizing), (progress, snackbar) ->
+    ) { (allPersons, suggestions), (showHidden, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed, optimizing), (progress, snackbar) ->
         val visible = allPersons.filterNot { it.isHidden }
         val hidden = allPersons.filter { it.isHidden }
         PeopleUiState(
@@ -484,7 +482,6 @@ class PeopleViewModel(
             isOptimizingClusters = optimizing,
             isUnmeteredWifi = isWifi || !preferencesManager.latestPreferences.wifiOnlyHighRes,
             showHiddenSection = showHidden,
-            skipYoungChildrenInPeople = skipKids,
             selectedPersonIds = selectedIds,
             isSelectionMode = modeActive || selectedIds.isNotEmpty(),
             progress = progress,
@@ -512,7 +509,6 @@ class PeopleViewModel(
         return PeopleUiState(
             visiblePersons = allPersons.filterNot { it.isHidden },
             hiddenPersons = allPersons.filter { it.isHidden },
-            skipYoungChildrenInPeople = preferencesManager.latestPreferences.skipYoungChildrenInPeople,
             progress = smartRecognitionManager.progress.value
         )
     }
@@ -791,18 +787,6 @@ class PeopleViewModel(
 
     fun toggleShowHidden() {
         showHiddenFlow.update { !it }
-    }
-
-    fun toggleSkipYoungChildren() {
-        val next = !preferencesManager.latestPreferences.skipYoungChildrenInPeople
-        viewModelScope.launch {
-            preferencesManager.setSkipYoungChildrenInPeople(next)
-            snackbarFlow.value = if (next) {
-                "Skipping unnamed babies & toddlers in People"
-            } else {
-                "Showing babies & young children (strict anti-mix protection active)"
-            }
-        }
     }
 
     fun enterSelectionMode(initialPersonId: String? = null) {

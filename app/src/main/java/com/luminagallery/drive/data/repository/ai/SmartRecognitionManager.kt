@@ -1743,11 +1743,14 @@ class SmartRecognitionManager(
                 try {
                     val faceScanRevision = currentFaceScanRevision()
                     val inputImage = InputImage.fromBitmap(bitmap, 0)
+                    val faceTask = faceDetector.process(inputImage)
+                    val labelTask = imageLabeler.process(inputImage)
+                    val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                     val facesResult = runCatching {
-                        Tasks.await(faceDetector.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                        Tasks.await(faceTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                     }
                     val labelsResult = runCatching {
-                        Tasks.await(imageLabeler.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                        Tasks.await(labelTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                     }
                     if (isModelDownloadingException(facesResult.exceptionOrNull()) ||
                         isModelDownloadingException(labelsResult.exceptionOrNull())
@@ -1756,7 +1759,6 @@ class SmartRecognitionManager(
                     }
                     val detectedFaces = facesResult.getOrDefault(emptyList())
                     val rawMlLabels = labelsResult.getOrDefault(emptyList()).map { it.text to it.confidence }
-                    val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                     val wholeAnimal = wholeProbs?.let { AnimalTaxonomy.analyze(it) }
                     val mergedObjects = mergePhotoLabels(rawMlLabels, wholeProbs, wholeAnimal)
                     // The details sheet can show partial tags, but only cache a complete scan.
@@ -1903,11 +1905,12 @@ class SmartRecognitionManager(
             val bitmap = decodeScanBitmap(item) ?: return@withContext emptyList()
             try {
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
+                val labelTask = imageLabeler.process(inputImage)
+                val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                 val rawMlLabels = runCatching {
-                    Tasks.await(imageLabeler.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    Tasks.await(labelTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                         .map { it.text to it.confidence }
                 }.getOrDefault(emptyList())
-                val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                 val wholeAnimal = wholeProbs?.let { AnimalTaxonomy.analyze(it) }
                 val rawImageNetLabels = if (wholeProbs != null) {
                     objectEngine.topLabels(wholeProbs, topK = 5, minConfidence = 0.22f, excludeAnimals = true)
@@ -3578,11 +3581,15 @@ class SmartRecognitionManager(
                             }
 
                             val inputImage = InputImage.fromBitmap(bitmap, 0)
+                            val faceTask = faceDetector.process(inputImage)
+                            val labelTask = imageLabeler.process(inputImage)
+                            // Full ImageNet softmax runs concurrently while Play Services ML Kit processes the frame.
+                            val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                             val facesResult = runCatching {
-                                Tasks.await(faceDetector.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                                Tasks.await(faceTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                             }
                             val labelsResult = runCatching {
-                                Tasks.await(imageLabeler.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                                Tasks.await(labelTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                             }
 
                             // If Play Services is still downloading unbundled ML Kit models on first launch, stop cleanly without caching empties
@@ -3602,9 +3609,6 @@ class SmartRecognitionManager(
                             val detectedFaces = facesResult.getOrDefault(emptyList())
                             val rawMlLabels = labelsResult.getOrDefault(emptyList())
                                 .map { it.text to it.confidence }
-                            // Full ImageNet softmax: animals are judged by summed group probability
-                            // (all dog breeds vs all primates vs all birds ...), never by one look-alike class.
-                            val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                             val wholeAnimal = wholeProbs?.let { AnimalTaxonomy.analyze(it) }
                             val mergedObjects = mergePhotoLabels(rawMlLabels, wholeProbs, wholeAnimal)
                             val now = System.currentTimeMillis()
@@ -4394,18 +4398,7 @@ class SmartRecognitionManager(
                 }.getOrNull() ?: continue
                 try {
                     val rawFound = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(6)
-                    val mlFaces = runCatching {
-                        Tasks.await(
-                            faceDetector.process(InputImage.fromBitmap(rotated, 0)),
-                            ML_TIMEOUT_SEC,
-                            TimeUnit.SECONDS
-                        )
-                    }.getOrDefault(emptyList())
-                    for (face in mlFaces) {
-                        rawFound.add(
-                            FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.9f)
-                        )
-                    }
+                    val mlTask = faceDetector.process(InputImage.fromBitmap(rotated, 0))
                     rawFound.addAll(
                         blazeFaceDetector.detectCandidates(
                             bitmap = rotated,
@@ -4423,6 +4416,14 @@ class SmartRecognitionManager(
                     } else if (kotlin.math.abs(angleDeg) in 20f..45f || kotlin.math.abs(angleDeg) == 180f) {
                         scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
                             ?.let(rawFound::addAll)
+                    }
+                    val mlFaces = runCatching {
+                        Tasks.await(mlTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    }.getOrDefault(emptyList())
+                    for (face in mlFaces) {
+                        rawFound.add(
+                            FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.9f)
+                        )
                     }
                     if (rawFound.isEmpty()) continue
 
@@ -4972,9 +4973,18 @@ class SmartRecognitionManager(
             }
         }
         // Sideways groups can look like background to the upright scene classifier.
-        // Test the two orientations before using that classifier to skip the image.
-        val checkedQuarterTurns = !item.isVideo && (rescueCandidates.isEmpty() ||
-            rescueCandidates.any { kotlin.math.abs(it.eulerZ) >= 55f })
+        // Skip quarter-turn SCRFD-10G passes only on unmistakable pure animal/document photos.
+        val isClearNonHumanForQuarterTurn = isDocumentOrScreenshotScene(wholePhotoMlLabels) || (
+            (wholePhotoAnimal?.animalMass ?: 0f) >= 0.55f &&
+                !hasHumanOrGroupCue &&
+                !hasScenePersons &&
+                !hasBabyCue &&
+                (sceneOverview == null || sceneOverview.persons.isEmpty())
+            )
+        val checkedQuarterTurns = !item.isVideo && !isClearNonHumanForQuarterTurn && (
+            rescueCandidates.isEmpty() ||
+                rescueCandidates.any { kotlin.math.abs(it.eulerZ) >= 55f }
+            )
         if (checkedQuarterTurns) {
             rescueCandidates.addAll(runRotatedRescueFacePass(baseBitmap, floatArrayOf(-90f, 90f), stopOnFirstHit = false))
         }
@@ -5308,24 +5318,9 @@ class SmartRecognitionManager(
                 1f
             }
             try {
-                val tileFaces = runCatching {
-                    Tasks.await(
-                        faceDetector.process(InputImage.fromBitmap(tileBmp, 0)),
-                        ML_TIMEOUT_SEC,
-                        TimeUnit.SECONDS
-                    )
-                }.getOrDefault(emptyList())
+                val mlTask = faceDetector.process(InputImage.fromBitmap(tileBmp, 0))
                 val tileScale = (maxOf(workBitmap.width, workBitmap.height).toFloat() /
                     maxOf(tile.width, tile.height).toFloat().coerceAtLeast(1f)) * upscaleFactor
-                val rawTileCandidates = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(tileFaces.size + 4)
-                for (mlFace in tileFaces) {
-                    rawTileCandidates.add(
-                        FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(
-                            face = mlFace,
-                            sourceTileScale = tileScale
-                        )
-                    )
-                }
                 // Give distant group & full-body members a higher effective resolution on the existing tiles.
                 val tileScrfdMinScore = when {
                     scaledPass1.size >= 3 || hasGroupLabel || hasMultipleScenePersons -> 0.56f
@@ -5335,6 +5330,18 @@ class SmartRecognitionManager(
                 val tileHits = scrfdDetector.detect(tileBmp, minScore = tileScrfdMinScore, sourceTileScale = tileScale)
                     ?: yuNetDetector.detect(tileBmp)?.map { it.copy(sourceTileScale = tileScale) }
                     ?: blazeFaceDetector.detectCandidates(tileBmp, minScore = 0.62f, sourceTileScale = tileScale)
+                val tileFaces = runCatching {
+                    Tasks.await(mlTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                }.getOrDefault(emptyList())
+                val rawTileCandidates = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(tileFaces.size + tileHits.size + 2)
+                for (mlFace in tileFaces) {
+                    rawTileCandidates.add(
+                        FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(
+                            face = mlFace,
+                            sourceTileScale = tileScale
+                        )
+                    )
+                }
                 rawTileCandidates.addAll(tileHits)
                 // Under extreme neon/club lighting, also run channel-balanced monochrome on the tile if RGB missed
                 if (hasNeonColorCast && rawTileCandidates.isEmpty()) {
@@ -5931,11 +5938,55 @@ class SmartRecognitionManager(
         return best
     }
 
+    private data class Gate1SelectionResult(
+        val gate1Passed: List<Triple<Int, FaceEmbeddingEngine.DetectedFaceCandidate, Boolean>>,
+        val recheckedSmallFaces: Set<Int>,
+        val compactCrowdConsensus: Set<Int>
+    )
+
+    private data class FaceCandidateEvalResult(
+        val prepared: PreparedPhotoFace? = null,
+        val updatedDepthMap: DepthSubjectEngine.DepthMap? = null,
+        val rejectedDepictionsDelta: Int = 0
+    )
+
+    private data class SalienceClassificationResult(
+        val prepared: List<PreparedPhotoFace>,
+        val salienceByFaceIdx: Map<Int, FaceClusteringEngine.FaceSalienceDecision>,
+        val isPrintedPortraitLayout: Boolean,
+        val isNonCameraClutterPhoto: Boolean
+    )
+
+    private data class FaceJuryGateResult(
+        val rejected: Boolean = false,
+        val keepDepictedFallback: Boolean = false,
+        val updatedDepthMap: DepthSubjectEngine.DepthMap? = null,
+        val updatedDepthFlatMetrics: DepthSubjectScorer.DepthFlatnessMetrics? = null,
+        val rejectedDepictionsDelta: Int = 0,
+        val juryRealHumanProb: Float = -1f,
+        val faceIsOnFlatSurface: Boolean = false,
+        val siglipAgeAssessment: SubjectVerificationJury.FaceAgeAssessment? = null,
+        val confirmedFace: Boolean = false,
+        val smallFaceJuryCorroborated: Boolean = false,
+        val usedSmallFaceJuryRecovery: Boolean = false
+    )
+
+    private data class FaceEmbedGateResult(
+        val embedding: FloatArray,
+        val rawFeatureNorm: Float,
+        val isFlagshipR50: Boolean,
+        val isUnclearBlurryOnly: Boolean,
+        val recoveredGroupBlur: Boolean,
+        val isViewerOnlyRecovery: Boolean,
+        val recoveredShadowDetail: Boolean,
+        val cropPath: String?
+    )
+
     /**
      * Two-phase group-aware, youth-safe photo face pipeline:
      *  - Phase A: Strict anatomical geometry gate (group-calibrated), non-human AI crop veto
      *    (tighter crop for small group faces), age-band classification (babies/toddlers/children),
-     *    and MobileFaceNet 5-point aligned TTA embedding extraction.
+     *    and ArcFace 5-point aligned TTA embedding extraction.
      *  - Phase B: User-saved anchors first (with anti-poison sanity guard on non-user-assigned
      *    rebuilt anchors), then optimal 1-to-1 per-photo cluster assignment so sharp foreground
      *    faces claim their identity before weaker faces, then quality-weighted centroid updates.
@@ -5993,17 +6044,181 @@ class SmartRecognitionManager(
             "START img=${imgW.toInt()}x${imgH.toInt()} cands=${candidates.size} yoloP=$preGateScenePersonCount grp=$isGroupPhoto ml=${wholePhotoMlLabels.take(4).joinToString(",") { "${it.first}:${"%.2f".format(Locale.US, it.second)}" }}"
         }
 
-        // Gate 1 across all candidates first so we know how many anatomically valid human faces sit in this photo.
-        // Candid 3/4 side profiles (38..56°) are accepted in attach-only recovery mode (never drift centroids or spawn junk clusters).
         val allowPartialForeground = (wholePhotoAnimal?.animalMass ?: 0f) < 0.18f
-        val ignoredHumanSignatures by lazy { decodeActiveIgnoredSignatures(forPets = false) }
-        val gate1Passed = ArrayList<Triple<Int, FaceEmbeddingEngine.DetectedFaceCandidate, Boolean>>(candidates.size)
-        val recheckedSmallFaces = HashSet<Int>()
-        val compactCrowdConsensus = HashSet<Int>()
         val hasPrintCue = SmartObjectVocabulary.mayContainPrintedFaces(wholePhotoMlLabels)
         val canRecoverCrowdFaces = !item.isVideo && !hasPrintCue &&
             allowPartialForeground && preGateScenePersonCount >= 4 &&
             mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER
+        val gate1 = selectGate1FaceCandidates(
+            candidates = candidates,
+            crowdPeerCandidates = crowdPeerCandidates,
+            activeScene = activeScene,
+            preGateScenePersonCount = preGateScenePersonCount,
+            totalCandidateCount = totalCandidateCount,
+            isGroupPhoto = isGroupPhoto,
+            minFacePx = minFacePx,
+            refDimPx = refDimPx,
+            imgW = imgW,
+            imgH = imgH,
+            allowPartialForeground = allowPartialForeground,
+            canRecoverCrowdFaces = canRecoverCrowdFaces
+        )
+        val gate1Passed = gate1.gate1Passed
+        if (gate1Passed.isEmpty()) return emptyList()
+
+        val ignoredHumanSignatures by lazy { decodeActiveIgnoredSignatures(forPets = false) }
+        val toyScene = SmartObjectVocabulary.hasLocalizedToyEvidence(wholePhotoMlLabels)
+        val hasToyCue = toyScene || wholePhotoMlLabels.any { (label, score) -> label.equals("toy", true) && score >= 0.55f }
+        val depictedFaces = if (activeScene != null || hasToyCue || hasPrintCue) {
+            semanticSegmentationEngine.findFacesOnObjects(bitmap, gate1Passed.map { it.second.toNormalizedBox(imgW, imgH) }, hasToyCue)
+        } else emptySet()
+        val humanFaceCount = gate1Passed.size + existingHumanCount
+        val wholePhotoHasHumanOrGroupCue = hasWholePhotoHumanOrGroupCue(wholePhotoMlLabels)
+        val confirmedHumanGroupScene = FaceClusteringEngine.isConfirmedHumanGroupScene(
+            gate1FaceCount = gate1Passed.size,
+            existingHumanCount = existingHumanCount,
+            scenePersonCount = activeScene?.persons?.size ?: 0,
+            sceneRan = activeScene != null,
+            hasWholePhotoHumanOrGroupCue = wholePhotoHasHumanOrGroupCue
+        )
+        val hasGroupEvidence = confirmedHumanGroupScene && humanFaceCount >= 3 && preGateScenePersonCount >= 3 &&
+            mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER
+        val singleFaceInPhoto = humanFaceCount == 1
+        val itemAnchors = savedMemoryLookup.anchorsByItemId[item.id].orEmpty()
+        val humanMemoryIds = savedMemoryLookup.memoriesById.values
+            .filter { it.entityKind == PersonClusterEntity.KIND_HUMAN }
+            .mapTo(HashSet()) { it.memoryId }
+
+        // Compute U2-Net-P AI Subject Saliency + Depth Anything V2 3D depth once BEFORE Gate 2 on
+        // multi-face or small/medium-face photos (0 ms on big solo close-ups, pets, landscapes, docs!)
+        val needsMultiSubjectSceneModels = gate1Passed.size >= 2 || gate1Passed.any { it.second.width / imgW < 0.11f }
+        val subjectSaliencyMap = precomputedSaliencyMap ?: if (needsMultiSubjectSceneModels) {
+            subjectSaliencyEngine.computeSaliencyMap(bitmap)
+        } else null
+        var depthSubjectMap = if (needsMultiSubjectSceneModels && depthSubjectEngine.isAvailable) {
+            depthSubjectEngine.computeDepthMap(bitmap)
+        } else null
+
+        // Phase A: Gate 2 (AI Non-Human Verification) + Age Classification + Gate 3 (5-Point Embedding)
+        val wholePhotoHasExtremeColorCast = hasExtremeColorCast(bitmap)
+        val rawPrepared = ArrayList<PreparedPhotoFace>(gate1Passed.size)
+        var rejectedDepictions = 0
+        val hasNamedHuman = clusters.values.any { !it.entity.isPet && !it.entity.isHidden && it.entity.name.isNotBlank() }
+        for ((idx, cand, isSideProfileOnly) in gate1Passed) {
+            val evalResult = evaluateAndEmbedFaceCandidate(
+                bitmap = bitmap,
+                item = item,
+                idx = idx,
+                cand = cand,
+                isSideProfileOnly = isSideProfileOnly,
+                imgW = imgW,
+                imgH = imgH,
+                maxDimPx = maxDimPx,
+                frameSuffix = frameSuffix,
+                clusters = clusters,
+                wholePhotoAnimal = wholePhotoAnimal,
+                wholePhotoMlLabels = wholePhotoMlLabels,
+                savedMemoryLookup = savedMemoryLookup,
+                skipYoungChildren = skipYoungChildren,
+                stagedCrops = stagedCrops,
+                activeScene = activeScene,
+                preGateScenePersonCount = preGateScenePersonCount,
+                gate1Size = gate1Passed.size,
+                humanFaceCount = humanFaceCount,
+                isDiningGroup = isDiningGroup,
+                hasPrintCue = hasPrintCue,
+                toyScene = toyScene,
+                hasToyCue = hasToyCue,
+                depictedFaces = depictedFaces,
+                wholePhotoHasHumanOrGroupCue = wholePhotoHasHumanOrGroupCue,
+                confirmedHumanGroupScene = confirmedHumanGroupScene,
+                hasGroupEvidence = hasGroupEvidence,
+                singleFaceInPhoto = singleFaceInPhoto,
+                itemAnchors = itemAnchors,
+                humanMemoryIds = humanMemoryIds,
+                subjectSaliencyMap = subjectSaliencyMap,
+                initialDepthMap = depthSubjectMap,
+                wholePhotoHasExtremeColorCast = wholePhotoHasExtremeColorCast,
+                hasNamedHuman = hasNamedHuman,
+                canRecoverCrowdFaces = canRecoverCrowdFaces,
+                recheckedSmallFaces = gate1.recheckedSmallFaces,
+                compactCrowdConsensus = gate1.compactCrowdConsensus,
+                mediaProvenance = mediaProvenance,
+                ignoredHumanSignaturesProvider = { ignoredHumanSignatures }
+            )
+            if (evalResult.updatedDepthMap != null) {
+                depthSubjectMap = evalResult.updatedDepthMap
+            }
+            rejectedDepictions += evalResult.rejectedDepictionsDelta
+            evalResult.prepared?.let(rawPrepared::add)
+        }
+
+        if (rawPrepared.isEmpty()) return emptyList()
+
+        val salienceResult = classifyPreparedFacesSalienceAndRoles(
+            bitmap = bitmap,
+            candidates = candidates,
+            rawPrepared = rawPrepared,
+            preservedHumanFaces = preservedHumanFaces,
+            activeScene = activeScene,
+            subjectSaliencyMap = subjectSaliencyMap,
+            depthSubjectMap = depthSubjectMap,
+            wholePhotoMlLabels = wholePhotoMlLabels,
+            mediaProvenance = mediaProvenance,
+            rejectedDepictions = rejectedDepictions,
+            isDiningGroup = isDiningGroup,
+            hasGroupEvidence = hasGroupEvidence,
+            hasPrintCue = hasPrintCue,
+            hasToyCue = hasToyCue,
+            imgW = imgW,
+            imgH = imgH,
+            maxDimPx = maxDimPx,
+            stagedCrops = stagedCrops
+        ) ?: return emptyList()
+
+        return assignPreparedFacesToClusters(
+            item = item,
+            now = now,
+            clusters = clusters,
+            dirtyClusterIds = dirtyClusterIds,
+            savedMemoryLookup = savedMemoryLookup,
+            photoCity = photoCity,
+            frameSuffix = frameSuffix,
+            alreadyAssignedPersonIds = alreadyAssignedPersonIds,
+            previousFramePersonIds = previousFramePersonIds,
+            stagedCrops = stagedCrops,
+            outBackgroundMemories = outBackgroundMemories,
+            mediaProvenance = mediaProvenance,
+            prepared = salienceResult.prepared,
+            salienceByFaceIdx = salienceResult.salienceByFaceIdx,
+            isPrintedPortraitLayout = salienceResult.isPrintedPortraitLayout,
+            isNonCameraClutterPhoto = salienceResult.isNonCameraClutterPhoto,
+            hasNamedHuman = hasNamedHuman,
+            hasGroupEvidence = hasGroupEvidence,
+            singleFaceInPhoto = singleFaceInPhoto
+        )
+    }
+
+    /** Gate 1 anatomical geometry & group corroboration filter kept small for ART JIT compilation. */
+    private fun selectGate1FaceCandidates(
+        candidates: List<FaceEmbeddingEngine.DetectedFaceCandidate>,
+        crowdPeerCandidates: List<FaceEmbeddingEngine.DetectedFaceCandidate>,
+        activeScene: SemanticSegmentationEngine.SceneOverview?,
+        preGateScenePersonCount: Int,
+        totalCandidateCount: Int,
+        isGroupPhoto: Boolean,
+        minFacePx: Float,
+        refDimPx: Float,
+        imgW: Float,
+        imgH: Float,
+        allowPartialForeground: Boolean,
+        canRecoverCrowdFaces: Boolean
+    ): Gate1SelectionResult {
+        // Gate 1 across all candidates first so we know how many anatomically valid human faces sit in this photo.
+        // Candid 3/4 side profiles (38..56°) are accepted in attach-only recovery mode (never drift centroids or spawn junk clusters).
+        val gate1Passed = ArrayList<Triple<Int, FaceEmbeddingEngine.DetectedFaceCandidate, Boolean>>(candidates.size)
+        val recheckedSmallFaces = HashSet<Int>()
+        val compactCrowdConsensus = HashSet<Int>()
         val compactCrowdPeers = if (canRecoverCrowdFaces) crowdPeerCandidates.filter {
             it.detectedByMlKit && (it.scrfdConfidence ?: 0f) >= 0.76f && it.landmarkCompletenessCount >= 4
         } else emptyList()
@@ -6179,122 +6394,140 @@ class SmartRecognitionManager(
                 }
             }
         }
-        if (gate1Passed.isEmpty()) return emptyList()
-
-        val toyScene = SmartObjectVocabulary.hasLocalizedToyEvidence(wholePhotoMlLabels)
-        val hasToyCue = toyScene || wholePhotoMlLabels.any { (label, score) -> label.equals("toy", true) && score >= 0.55f }
-        val depictedFaces = if (activeScene != null || hasToyCue || SmartObjectVocabulary.mayContainPrintedFaces(wholePhotoMlLabels)) {
-            semanticSegmentationEngine.findFacesOnObjects(bitmap, gate1Passed.map { it.second.toNormalizedBox(imgW, imgH) }, hasToyCue)
-        } else emptySet()
-        val humanFaceCount = gate1Passed.size + existingHumanCount
-        val wholePhotoHasHumanOrGroupCue = hasWholePhotoHumanOrGroupCue(wholePhotoMlLabels)
-        val confirmedHumanGroupScene = FaceClusteringEngine.isConfirmedHumanGroupScene(
-            gate1FaceCount = gate1Passed.size,
-            existingHumanCount = existingHumanCount,
-            scenePersonCount = activeScene?.persons?.size ?: 0,
-            sceneRan = activeScene != null,
-            hasWholePhotoHumanOrGroupCue = wholePhotoHasHumanOrGroupCue
+        return Gate1SelectionResult(
+            gate1Passed = gate1Passed,
+            recheckedSmallFaces = recheckedSmallFaces,
+            compactCrowdConsensus = compactCrowdConsensus
         )
-        val hasGroupEvidence = confirmedHumanGroupScene && humanFaceCount >= 3 && preGateScenePersonCount >= 3 &&
-            mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER
-        val singleFaceInPhoto = humanFaceCount == 1
-        val itemAnchors = savedMemoryLookup.anchorsByItemId[item.id].orEmpty()
-        val humanMemoryIds = savedMemoryLookup.memoriesById.values
-            .filter { it.entityKind == PersonClusterEntity.KIND_HUMAN }
-            .mapTo(HashSet()) { it.memoryId }
+    }
 
-        // Compute U2-Net-P AI Subject Saliency + Depth Anything V2 3D depth once BEFORE Gate 2 on
-        // multi-face or small/medium-face photos (0 ms on big solo close-ups, pets, landscapes, docs!)
-        val needsMultiSubjectSceneModels = gate1Passed.size >= 2 || gate1Passed.any { it.second.width / imgW < 0.11f }
-        val subjectSaliencyMap = precomputedSaliencyMap ?: if (needsMultiSubjectSceneModels) {
-            subjectSaliencyEngine.computeSaliencyMap(bitmap)
-        } else null
-        var depthSubjectMap = if (needsMultiSubjectSceneModels && depthSubjectEngine.isAvailable) {
-            depthSubjectEngine.computeDepthMap(bitmap)
-        } else null
+    /** Phase A per-candidate Gate 2/2.5/3 verification & ArcFace embedding extracted for ART JIT compilation. */
+    private fun evaluateAndEmbedFaceCandidate(
+        bitmap: Bitmap,
+        item: MediaItem,
+        idx: Int,
+        cand: FaceEmbeddingEngine.DetectedFaceCandidate,
+        isSideProfileOnly: Boolean,
+        imgW: Float,
+        imgH: Float,
+        maxDimPx: Float,
+        frameSuffix: String,
+        clusters: LinkedHashMap<String, MutableClusterState>,
+        wholePhotoAnimal: AnimalTaxonomy.Analysis?,
+        wholePhotoMlLabels: List<Pair<String, Float>>,
+        savedMemoryLookup: SavedMemoryLookup,
+        skipYoungChildren: Boolean,
+        stagedCrops: MutableSet<String>?,
+        activeScene: SemanticSegmentationEngine.SceneOverview?,
+        preGateScenePersonCount: Int,
+        gate1Size: Int,
+        humanFaceCount: Int,
+        isDiningGroup: Boolean,
+        hasPrintCue: Boolean,
+        toyScene: Boolean,
+        hasToyCue: Boolean,
+        depictedFaces: Set<PersonMemoryEngine.FaceBox>,
+        wholePhotoHasHumanOrGroupCue: Boolean,
+        confirmedHumanGroupScene: Boolean,
+        hasGroupEvidence: Boolean,
+        singleFaceInPhoto: Boolean,
+        itemAnchors: List<SavedPersonAnchorEntity>,
+        humanMemoryIds: Set<String>,
+        subjectSaliencyMap: SubjectSaliencyEngine.SaliencyMap?,
+        initialDepthMap: DepthSubjectEngine.DepthMap?,
+        wholePhotoHasExtremeColorCast: Boolean,
+        hasNamedHuman: Boolean,
+        canRecoverCrowdFaces: Boolean,
+        recheckedSmallFaces: Set<Int>,
+        compactCrowdConsensus: Set<Int>,
+        mediaProvenance: FaceClusteringEngine.MediaProvenance,
+        ignoredHumanSignaturesProvider: () -> List<FaceClusteringEngine.GlobalIgnoredSignature>
+    ): FaceCandidateEvalResult {
+        var depthSubjectMap = initialDepthMap
+        var rejectedDepictionsDelta = 0
+        fun dropped(prepared: PreparedPhotoFace? = null): FaceCandidateEvalResult = FaceCandidateEvalResult(
+            prepared = prepared,
+            updatedDepthMap = depthSubjectMap,
+            rejectedDepictionsDelta = rejectedDepictionsDelta
+        )
 
-        // Phase A: Gate 2 (AI Non-Human Verification) + Age Classification + Gate 3 (5-Point Embedding)
-        val wholePhotoHasExtremeColorCast = hasExtremeColorCast(bitmap)
-        val rawPrepared = ArrayList<PreparedPhotoFace>(gate1Passed.size)
-        var rejectedDepictions = 0
-        val hasNamedHuman = clusters.values.any { !it.entity.isPet && !it.entity.isHidden && it.entity.name.isNotBlank() }
-        for ((idx, cand, isSideProfileOnly) in gate1Passed) {
-            // Keep verification crop tightly focused on the face oval (1.14×) so banners, cosplay
-            // outfits, giant plushes, or pets standing beside a person NEVER poison face verification!
-            val verifyPadding = 1.14f
-            val verifyBitmap = faceEngine.extractUprightFaceCrop(
-                source = bitmap,
-                candidate = cand,
-                paddingFactor = verifyPadding
-            ) ?: continue
+        // Keep verification crop tightly focused on the face oval (1.14×) so banners, cosplay
+        // outfits, giant plushes, or pets standing beside a person NEVER poison face verification!
+        val verifyPadding = 1.14f
+        val verifyBitmap = faceEngine.extractUprightFaceCrop(
+            source = bitmap,
+            candidate = cand,
+            paddingFactor = verifyPadding
+        ) ?: return dropped()
 
-            val cropPath: String?
-            val embedding: FloatArray?
-            var rawFeatureNorm = 0f
-            var isFlagshipR50 = false
-            var isUnclearBlurryOnly = false
-            var recoveredGroupBlur = false
-            var isViewerOnlyRecovery = false
-            var recoveredShadowDetail = false
-            var deferredPrimateVeto = false
-            var deferredLargeGroupPrimateVeto = false
-            var deferredBackRowPrimateVeto = false
-            val ageBand: FaceClusteringEngine.FaceAgeBand
-            var confirmedFace: Boolean
-            var juryRealHumanProb = -1f
-            var faceIsOnFlatSurface = false
-            var siglipAgeAssessment: SubjectVerificationJury.FaceAgeAssessment? = null
-            val sharpnessScore: Float
-            val edgeAcuityScore: Float
-            val hasNeonFaceCast: Boolean
-            var isHairOnlyCrop = false
-            val detectedBox = cand.toNormalizedBox(imgW, imgH)
-            val excludedMemoryIds = PersonMemoryEngine.findExcludedMemoryIds(
-                detected = detectedBox,
-                anchorsForItem = itemAnchors,
-                singleFaceInPhoto = singleFaceInPhoto
-            )
-            val positiveAnchor = PersonMemoryEngine.findBestPositiveMemoryMatch(
-                detected = detectedBox,
-                anchorsForItem = itemAnchors,
-                validMemoryIds = humanMemoryIds,
+        val cropPath: String?
+        val embedding: FloatArray?
+        var rawFeatureNorm = 0f
+        var isFlagshipR50 = false
+        var isUnclearBlurryOnly = false
+        var recoveredGroupBlur = false
+        var isViewerOnlyRecovery = false
+        var recoveredShadowDetail = false
+        var deferredPrimateVeto = false
+        var deferredLargeGroupPrimateVeto = false
+        var deferredBackRowPrimateVeto = false
+        val ageBand: FaceClusteringEngine.FaceAgeBand
+        var confirmedFace: Boolean
+        var juryRealHumanProb = -1f
+        var faceIsOnFlatSurface = false
+        var siglipAgeAssessment: SubjectVerificationJury.FaceAgeAssessment? = null
+        val sharpnessScore: Float
+        val edgeAcuityScore: Float
+        val hasNeonFaceCast: Boolean
+        var isHairOnlyCrop = false
+        val detectedBox = cand.toNormalizedBox(imgW, imgH)
+        val excludedMemoryIds = PersonMemoryEngine.findExcludedMemoryIds(
+            detected = detectedBox,
+            anchorsForItem = itemAnchors,
+            singleFaceInPhoto = singleFaceInPhoto
+        )
+        val positiveAnchor = PersonMemoryEngine.findBestPositiveMemoryMatch(
+            detected = detectedBox,
+            anchorsForItem = itemAnchors,
+            validMemoryIds = humanMemoryIds,
+            excludedMemoryIds = excludedMemoryIds,
+            singleFaceInPhoto = singleFaceInPhoto
+        )
+        val isUpsideDownFace = kotlin.math.abs(cand.eulerZ) > 110f
+        val yoloPersonScore = if (activeScene != null) {
+            SemanticSegmentationEngine.bestPersonScoreForFace(detectedBox, activeScene.persons, isUpsideDown = isUpsideDownFace)
+        } else -1f
+        val matchedPersonHeight = if (activeScene != null) {
+            SemanticSegmentationEngine.matchedPersonHeightForFace(detectedBox, activeScene.persons, isUpsideDown = isUpsideDownFace)
+        } else 0f
+        val aiSubjectSaliency = subjectSaliencyMap?.scoreFace(detectedBox) ?: -1f
+        val aiDepthScore = depthSubjectMap?.scoreFace(detectedBox) ?: -1f
+        var depthFlatMetrics = depthSubjectMap?.measureFlatness(detectedBox)
+
+        fun keepForDepictedIdentityMatch(): PreparedPhotoFace? {
+            if (!hasNamedHuman || minOf(cand.width, cand.height) < 26f ||
+                (!cand.hasStrongNeuralDetector && !cand.corroborated)
+            ) return null
+            val result = faceEngine.computeEmbeddingWithNorm(bitmap, cand, enhancedMultiScaleTta = true) ?: return null
+            if (result.embedding.isEmpty()) return null
+            val faceId = "${item.id}_f$idx$frameSuffix"
+            val cropPath = faceEngine.saveAvatarBitmap(verifyBitmap, "${faceId}_v2")
+            if (cropPath != null) stagedCrops?.add(cropPath)
+            return PreparedPhotoFace(
+                faceIndex = idx,
+                faceId = faceId,
+                embedding = result.embedding,
+                quality = 0.35f,
+                cropPath = cropPath,
+                box = detectedBox,
+                ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
                 excludedMemoryIds = excludedMemoryIds,
-                singleFaceInPhoto = singleFaceInPhoto
+                positiveAnchor = null,
+                isBackgroundPasserby = true,
+                isDegradedNoDrift = true,
+                isDepictedIdentityOnly = true
             )
-            val isUpsideDownFace = kotlin.math.abs(cand.eulerZ) > 110f
-            val yoloPersonScore = if (activeScene != null) {
-                SemanticSegmentationEngine.bestPersonScoreForFace(detectedBox, activeScene.persons, isUpsideDown = isUpsideDownFace)
-            } else -1f
-            val matchedPersonHeight = if (activeScene != null) {
-                SemanticSegmentationEngine.matchedPersonHeightForFace(detectedBox, activeScene.persons, isUpsideDown = isUpsideDownFace)
-            } else 0f
-            val aiSubjectSaliency = subjectSaliencyMap?.scoreFace(detectedBox) ?: -1f
-            val aiDepthScore = depthSubjectMap?.scoreFace(detectedBox) ?: -1f
-
-            fun keepForDepictedIdentityMatch() {
-                if (!hasNamedHuman || minOf(cand.width, cand.height) < 26f ||
-                    (!cand.hasStrongNeuralDetector && !cand.corroborated)
-                ) return
-                val result = faceEngine.computeEmbeddingWithNorm(bitmap, cand, enhancedMultiScaleTta = true) ?: return
-                if (result.embedding.isEmpty()) return
-                val faceId = "${item.id}_f$idx$frameSuffix"
-                val cropPath = faceEngine.saveAvatarBitmap(verifyBitmap, "${faceId}_v2")
-                if (cropPath != null) stagedCrops?.add(cropPath)
-                rawPrepared.add(PreparedPhotoFace(
-                    faceIndex = idx,
-                    faceId = faceId,
-                    embedding = result.embedding,
-                    quality = 0.35f,
-                    cropPath = cropPath,
-                    box = detectedBox,
-                    ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
-                    excludedMemoryIds = excludedMemoryIds,
-                    positiveAnchor = null,
-                    isBackgroundPasserby = true,
-                    isDegradedNoDrift = true,
-                    isDepictedIdentityOnly = true
-                ))
-            }
+        }
 
             try {
                 val isUserExplicitAnchor = positiveAnchor?.isUserAssigned == true
@@ -6314,8 +6547,7 @@ class SmartRecognitionManager(
                         deferredDepictedVeto = true
                     } else {
                         emitTrace { "G2_DROP idx=$idx reason=depicted box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] yolo=${"%.2f".format(Locale.US, yoloPersonScore)}" }
-                        keepForDepictedIdentityMatch()
-                        continue
+                        return dropped(keepForDepictedIdentityMatch())
                     }
                 }
                 // A weak animal box can overlap a real face in the foreground. Require
@@ -6328,7 +6560,7 @@ class SmartRecognitionManager(
                         persons = activeScene.persons,
                         teddyBears = activeScene.teddyBears,
                         meshConfirmed = cand.meshConfirmed,
-                        faceCount = gate1Passed.size,
+                        faceCount = gate1Size,
                         isUpsideDown = isUpsideDownFace
                     )
                 ) {
@@ -6346,7 +6578,7 @@ class SmartRecognitionManager(
                         deferredInsideAnimalVeto = true
                     } else {
                         emitTrace { "G2_DROP idx=$idx reason=insideAnimal box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}]" }
-                        continue
+                        return dropped()
                     }
                 }
 
@@ -6393,7 +6625,7 @@ class SmartRecognitionManager(
                 val verified = if (isUserExplicitAnchor) null else verifyIsolatedFace(bitmap, cand, yoloPersonScore)
                 if (verified == false) {
                     emitTrace { "G2_DROP idx=$idx reason=verifyIsolated box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] scrfd=${"%.2f".format(Locale.US, cand.scrfdConfidence ?: -1f)} yolo=${"%.2f".format(Locale.US, yoloPersonScore)}" }
-                    continue
+                    return dropped()
                 }
                 val strongForegroundYoloScrfd = (cand.scrfdConfidence ?: 0f) >= 0.68f &&
                     yoloPersonScore >= 0.62f &&
@@ -6405,7 +6637,7 @@ class SmartRecognitionManager(
                 val yoloBackedBlazeFace = yoloPersonScore >= 0.58f && effectiveNeuralConf >= 0.60f
                 if (!isUserExplicitAnchor && verified != true && !yoloBackedBlazeFace && cand.isWeakUnconfirmedDetection(mlKitHumanConf)) {
                     emitTrace { "G2_DROP idx=$idx reason=weakUnconf box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] conf=${"%.2f".format(Locale.US, effectiveNeuralConf)} mlH=${"%.2f".format(Locale.US, mlKitHumanConf)}" }
-                    continue
+                    return dropped()
                 }
                 var deferredNonHumanVeto = false
                 var deferredLocalToyVeto = false
@@ -6515,7 +6747,7 @@ class SmartRecognitionManager(
                             emitTrace { "G2_KEEP_COMPACT idx=$idx reason=primateConflict" }
                         } else {
                             emitTrace { "G2_DROP idx=$idx reason=animalTax box=[${detectedBox.left},${detectedBox.top},${detectedBox.right},${detectedBox.bottom}] ani=${cropAnimal.animalMass} pri=${cropAnimal.primateMass} fake=${cropAnimal.fakeFaceMass} group=$largePosedGroup scrfd=${cand.scrfdConfidence} confirmed=$confirmedFace landmarks=${cand.landmarkCompletenessCount} yolo=$yoloPersonScore height=$matchedPersonHeight sceneAni=${wholePhotoAnimal?.animalMass} scenePri=${wholePhotoAnimal?.primateMass} top=${cropImageNetLabels.take(2)}" }
-                            continue
+                            return dropped()
                         }
                     }
                     if (deferredPrimateVeto || (semanticSearchEngine.isAvailable && AnimalTaxonomy.isNonHumanFace(
@@ -6542,7 +6774,7 @@ class SmartRecognitionManager(
                 val subjectSceneLabels = if (toyLabelInSelfie) wholePhotoMlLabels.filterNot { it.first.equals("Toy", true) } else wholePhotoMlLabels
                 val inCostumedHumanGroup = confirmedHumanGroupScene &&
                     (activeScene?.persons?.size ?: 0) >= 2 &&
-                    gate1Passed.size >= 2 &&
+                    gate1Size >= 2 &&
                     (cand.corroborated || cand.meshConfirmed || yoloPersonScore >= 0.45f)
                 val yoloBackedConfirmedHuman = yoloPersonScore >= 0.62f &&
                     confirmedFace &&
@@ -6586,7 +6818,7 @@ class SmartRecognitionManager(
                                 deferredLocalToyVeto = true
                             } else {
                                 emitTrace { "G2_DROP idx=$idx reason=localToy box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}]" }
-                                continue
+                                return dropped()
                             }
                         }
                     }
@@ -6614,7 +6846,7 @@ class SmartRecognitionManager(
                         }
                         else -> {
                             emitTrace { "G2_DROP idx=$idx reason=objVocab box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] ml=${subjectCropLabels.take(3)} in=${cropImageNetLabels.take(2)}" }
-                            continue
+                            return dropped()
                         }
                     }
                 }
@@ -6641,7 +6873,7 @@ class SmartRecognitionManager(
                     )
                 ) {
                     emitTrace { "G2_DROP idx=$idx reason=pareidolia box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] luma=${"%.1f".format(Locale.US, visualQuality.meanLuma)} yolo=${"%.2f".format(Locale.US, yoloPersonScore)}" }
-                    continue
+                    return dropped()
                 }
                 // Reject tiny printed faces on bottles/labels/signs when YOLO11s-seg sees ZERO persons
                 // in the entire photo, whole-photo ML Kit sees no human/group/vehicle/crowd cues, and
@@ -6668,14 +6900,14 @@ class SmartRecognitionManager(
                     )
                 if (!isUserExplicitAnchor && isZeroPersonTinyLabel) {
                     emitTrace { "G2_DROP idx=$idx reason=zeroPersonTiny box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}]" }
-                    continue
+                    return dropped()
                 }
                 // Reject non-SCRFD hallucinations on back-of-head hair/wigs with zero face anatomy,
                 // non-face body parts (wrists, hands, bracelets, knees), and storefront/billboard
                 // printed posters (validated 0/309 = 0.00% false vetoes on real humans!).
                 if (!isUserExplicitAnchor && (cand.scrfdConfidence ?: 0f) < 0.70f && isHairOnlyCrop) {
                     emitTrace { "G2_DROP idx=$idx reason=hairOnly box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}]" }
-                    continue
+                    return dropped()
                 }
                 if (!isUserExplicitAnchor &&
                     (cand.scrfdConfidence ?: 0f) < 0.65f &&
@@ -6684,238 +6916,64 @@ class SmartRecognitionManager(
                     semanticSearchEngine.isBackOfHeadHairCrop(bitmap, detectedBox)
                 ) {
                     emitTrace { "G2_DROP idx=$idx reason=backOfHead box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}]" }
-                    continue
+                    return dropped()
                 }
                 if (!isUserExplicitAnchor && !cand.corroborated &&
                     (cand.scrfdConfidence ?: 0f) < 0.72f &&
                     SmartObjectVocabulary.isBodyPartOnlyWithoutFaceAnatomy(cropMlLabels)
                 ) {
                     emitTrace { "G2_DROP idx=$idx reason=bodyPart box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}]" }
-                    continue
+                    return dropped()
                 }
                 // Always-on Multi-Concept AI Jury (SigLIP 2 / MobileCLIP2 tight + wide context crops
                 // competing across Real Human vs Illustration/Poster/Screen/Statue/Theme-Park Figure/
                 // Doll/Cardboard Cutout/Monkey/Animal/Cartoon, with lazy Depth Anything V2 flat-plane
                 // tie-breaker whenever the jury is unsure — NEVER bypassed just because YOLO fired "person"!).
                 if (!isUserExplicitAnchor && semanticSearchEngine.isAvailable) {
-                    val noYoloBody = activeScene != null && yoloPersonScore < 0.35f
-                    var depthFlatMetrics = depthSubjectMap?.measureFlatness(detectedBox)
-                    var isDepthFlatPlane = depthFlatMetrics?.isLikelyFlatPrintedPlane == true
-                    val eyesOrSmileOpen = (cand.leftEyeOpenProb ?: 0f) >= 0.55f ||
-                        (cand.rightEyeOpenProb ?: 0f) >= 0.55f ||
-                        (cand.smilingProb ?: 0f) >= 0.55f
-                    val hasStrong3dPortraitSize = detectedBox.width >= 0.10f ||
-                        (detectedBox.width >= 0.075f && yoloPersonScore >= 0.72f &&
-                            (depthFlatMetrics == null || depthFlatMetrics.depthJump >= 0.02f))
-                    val hasPortraitLivingCorroboration = !isDepthFlatPlane &&
-                        depthFlatMetrics?.isFlushOrRecessedInWall != true &&
-                        (cand.scrfdConfidence ?: 0f) >= 0.76f &&
-                        cand.corroborated &&
-                        cand.detectedByMlKit &&
-                        eyesOrSmileOpen &&
-                        yoloPersonScore >= 0.65f &&
-                        hasStrong3dPortraitSize &&
-                        !hasNeonFaceCast
-                    val hasFullBodyLivingCorroboration = !isDepthFlatPlane &&
-                        depthFlatMetrics?.isFlushOrRecessedInWall != true &&
-                        yoloPersonScore >= 0.65f &&
-                        matchedPersonHeight >= 0.24f &&
-                        (cand.scrfdConfidence ?: 0f) >= 0.72f &&
-                        cand.landmarkCompletenessCount >= 4 &&
-                        !hasNeonFaceCast
-                    val hasStrongLivingCorroboration = hasPortraitLivingCorroboration || hasFullBodyLivingCorroboration
-                    // Rotate sideways/upside-down faces upright before SigLIP 2 Jury scoring!
-                    // Note: computeUprightEyeRollDegrees returns clockwise tilt in image space, so
-                    // negating it brings the face back to upright (0°) on Android Canvas.rotate().
-                    val uprightJuryRollDeg = if (cand.leftEye != null && cand.rightEye != null) {
-                        -FaceClusteringEngine.computeUprightEyeRollDegrees(
-                            eyeA = cand.leftEye,
-                            eyeB = cand.rightEye,
-                            nose = cand.nose,
-                            mouth = cand.primaryMouthPoint,
-                            maxAbsDegrees = 180f
-                        )
-                    } else {
-                        cand.eulerZ
-                    }
-                    val juryEval = semanticSearchEngine.evaluateFaceWithJury(
-                        source = bitmap,
-                        faceBox = detectedBox,
-                        isDepthFlatPlane = isDepthFlatPlane,
-                        hasStrongLivingCorroboration = hasStrongLivingCorroboration,
-                        // Only skip wide context crop on close-up portraits where Depth confirmed 3D relief
-                        // (posters/billboards and smaller full-body crops always keep wide context!).
-                        allowTightFastPath = hasPortraitLivingCorroboration &&
-                            yoloPersonScore >= 0.72f &&
-                            depthFlatMetrics != null,
-                        rollDegrees = uprightJuryRollDeg
+                    val juryGate = runFaceSiglipJuryVerification(
+                        bitmap = bitmap,
+                        item = item,
+                        idx = idx,
+                        cand = cand,
+                        detectedBox = detectedBox,
+                        activeScene = activeScene,
+                        yoloPersonScore = yoloPersonScore,
+                        matchedPersonHeight = matchedPersonHeight,
+                        initialDepthMap = depthSubjectMap,
+                        initialDepthFlatMetrics = depthFlatMetrics,
+                        hasNeonFaceCast = hasNeonFaceCast,
+                        hasPrintCue = hasPrintCue,
+                        deferredDepictedVeto = deferredDepictedVeto,
+                        deferredInsideAnimalVeto = deferredInsideAnimalVeto,
+                        deferredNonHumanVeto = deferredNonHumanVeto,
+                        deferredPrimateVeto = deferredPrimateVeto,
+                        deferredLargeGroupPrimateVeto = deferredLargeGroupPrimateVeto,
+                        deferredLocalToyVeto = deferredLocalToyVeto,
+                        wholePhotoNonAnimalForJury = wholePhotoNonAnimalForJury,
+                        confirmedHumanGroupScene = confirmedHumanGroupScene,
+                        subjectCropLabels = subjectCropLabels,
+                        subjectSceneLabels = subjectSceneLabels,
+                        cropAnimal = cropAnimal,
+                        mlKitHumanConf = mlKitHumanConf,
+                        initialConfirmedFace = confirmedFace,
+                        smallCrowdFaceConfirmedProvider = { smallCrowdFaceConfirmed }
                     )
-                    if (juryEval != null) {
-                        var verdict = juryEval.verdict
-                        val initialWideProbs = juryEval.wideScores?.let {
-                            SubjectVerificationJury.softmax(it, juryEval.temperature)
-                        }
-                        val wideFakeProb = if (initialWideProbs != null && initialWideProbs.isNotEmpty()) {
-                            1f - initialWideProbs[0]
-                        } else 0f
-                        val needsLazyDepth = !verdict.reject &&
-                            !isDepthFlatPlane &&
-                            depthSubjectMap == null &&
-                            depthSubjectEngine.isAvailable &&
-                            (noYoloBody ||
-                                deferredDepictedVeto ||
-                                verdict.realHumanProb < SubjectVerificationJury.FACE_FLAT_UNSURE_PROB ||
-                                wideFakeProb >= 0.45f)
-                        if (needsLazyDepth) {
-                            val dMap = depthSubjectEngine.computeDepthMap(bitmap)?.also { depthSubjectMap = it }
-                            depthFlatMetrics = dMap?.measureFlatness(detectedBox)
-                            isDepthFlatPlane = depthFlatMetrics?.isLikelyFlatPrintedPlane == true
-                            if (isDepthFlatPlane || depthFlatMetrics?.isFlushOrRecessedInWall == true) {
-                                verdict = juryEval.reevaluateWithDepth(
-                                    isDepthFlatPlane = isDepthFlatPlane,
-                                    hasStrongLivingCorroboration = false
-                                )
-                            }
-                        }
-                        val tP = juryEval.tightScores?.let { SubjectVerificationJury.softmax(it, juryEval.temperature) }
-                        val wP = initialWideProbs
-                        val wideRealProb = wP?.get(0) ?: verdict.realHumanProb
-                        // Angled storefront window / billboard poster guard: when YOLO sees ZERO human
-                        // body on this candidate AND Depth Anything V2 confirms the face sits flush or
-                        // recessed inside its surrounding wall/window plane (depthJump <= 0.006), a small
-                        // uncorroborated face in a non-group scene is a printed window/wall display!
-                        val isRecessedNoBodyPoster = !verdict.reject &&
-                            noYoloBody &&
-                            !confirmedHumanGroupScene &&
-                            !hasStrongLivingCorroboration &&
-                            depthFlatMetrics?.isFlushOrRecessedInWall == true &&
-                            detectedBox.width < 0.16f &&
-                            wideRealProb < 0.88f
-                        val posterFallbackVeto = !verdict.reject &&
-                            !isRecessedNoBodyPoster &&
-                            noYoloBody &&
-                            semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
-                                source = bitmap,
-                                faceBox = detectedBox,
-                                checkPoster = true,
-                                checkStatueOrDoll = false,
-                                checkMonkey = false,
-                                isDepthFlatPlane = isDepthFlatPlane || (depthFlatMetrics?.isFlushOrRecessedInWall == true)
-                            )
-                        val rejected = verdict.reject || isRecessedNoBodyPoster || posterFallbackVeto
-                        val rejectReason = when {
-                            verdict.reject -> verdict.reason
-                            isRecessedNoBodyPoster -> "recessed-wall-noBody"
-                            posterFallbackVeto -> "noBody-poster"
-                            else -> "accept"
-                        }
-                        Log.d(
-                            TAG,
-                            "FaceJury ${item.name} reject=$rejected " +
-                                "reason=$rejectReason " +
-                                "real=${"%.2f".format(Locale.US, verdict.realHumanProb)} " +
-                                "(t=${"%.2f".format(Locale.US, tP?.get(0) ?: -1f)},w=${"%.2f".format(Locale.US, wideRealProb)}) " +
-                                "top=${verdict.topNonHuman}:${"%.2f".format(Locale.US, verdict.topNonHumanProb)} " +
-                                "flat=$isDepthFlatPlane(j=${"%.3f".format(Locale.US, depthFlatMetrics?.depthJump ?: -1f)},s=${"%.3f".format(Locale.US, depthFlatMetrics?.innerStdDev ?: -1f)}) " +
-                                "corrob=$hasStrongLivingCorroboration yolo=${"%.2f".format(Locale.US, yoloPersonScore)}"
-                        )
-                        if (rejected) {
-                            emitTrace { "G2_DROP idx=$idx reason=faceJury:$rejectReason box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, verdict.realHumanProb)} top=${verdict.topNonHuman}:${"%.2f".format(Locale.US, verdict.topNonHumanProb)} flat=$isDepthFlatPlane yolo=${"%.2f".format(Locale.US, yoloPersonScore)} roll=${"%.0f".format(Locale.US, uprightJuryRollDeg)}" }
-                            if (deferredDepictedVeto || hasPrintCue || isRecessedNoBodyPoster || posterFallbackVeto) {
-                                if (verdict.realHumanProb < 0.40f) rejectedDepictions++
-                                keepForDepictedIdentityMatch()
-                            }
-                            continue
-                        }
-                        juryRealHumanProb = verdict.realHumanProb
-                        faceIsOnFlatSurface = isDepthFlatPlane || depthFlatMetrics?.isFlushOrRecessedInWall == true
-                        if (deferredDepictedVeto && (juryRealHumanProb < 0.82f || isDepthFlatPlane)) {
-                            if (juryRealHumanProb < 0.40f) rejectedDepictions++
-                            emitTrace { "G2_DROP idx=$idx reason=depicted box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} flat=$isDepthFlatPlane" }
-                            keepForDepictedIdentityMatch()
-                            continue
-                        }
-                        if (deferredInsideAnimalVeto && (juryRealHumanProb < 0.82f || (cropAnimal?.animalMass ?: 1f) >= 0.20f)) {
-                            emitTrace { "G2_DROP idx=$idx reason=insideAnimal box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} ani=${"%.2f".format(Locale.US, cropAnimal?.animalMass ?: -1f)}" }
-                            continue
-                        }
-                        val cleanJuryWinOnNonAnimalHuman = wholePhotoNonAnimalForJury &&
-                            !isDepthFlatPlane &&
-                            !deferredLocalToyVeto &&
-                            !SmartObjectVocabulary.hasFigurineOrToyCue(subjectCropLabels, subjectSceneLabels) &&
-                            verdict.topNonHumanProb < 0.22f &&
-                            juryRealHumanProb >= verdict.topNonHumanProb * 2.2f
-                        val hasLivingSkinAndMouth = subjectCropLabels.any { (l, s) -> l.equals("Skin", true) && s >= 0.80f } &&
-                            subjectCropLabels.any { (l, s) -> l.equals("Mouth", true) && s >= 0.70f }
-                        val isMonochromeCrop = subjectCropLabels.any { (l, s) ->
-                            s >= 0.65f && (l.equals("Monochrome", true) || l.equals("Black and white", true))
-                        }
-                        val isHelmetedAthleteCrop = (cropAnimal?.sportsHelmetMass ?: 0f) >= 0.18f ||
-                            subjectCropLabels.any { (l, s) -> l.equals("Helmet", true) && s >= 0.55f }
-                        val hasMouthOrHumanAnatomy = mlKitHumanConf >= 0.65f ||
-                            subjectCropLabels.any { (l, s) -> l.equals("Mouth", true) && s >= 0.65f }
-                        val minDeferredRealProb = when {
-                            deferredLargeGroupPrimateVeto -> 0.72f
-                            deferredPrimateVeto -> 0.78f
-                            cleanJuryWinOnNonAnimalHuman &&
-                                confirmedHumanGroupScene &&
-                                verdict.topNonHumanProb < 0.18f &&
-                                juryRealHumanProb >= verdict.topNonHumanProb * 2.5f &&
-                                ((isMonochromeCrop && hasLivingSkinAndMouth) ||
-                                    (isHelmetedAthleteCrop && yoloPersonScore >= 0.55f && hasMouthOrHumanAnatomy)) -> 0.39f
-                            cleanJuryWinOnNonAnimalHuman &&
-                                (yoloPersonScore >= 0.55f || (confirmedHumanGroupScene && mlKitHumanConf >= 0.75f)) -> 0.58f
-                            else -> 0.72f
-                        }
-                        val unresolvedPrimateConflict = deferredPrimateVeto &&
-                            ((!deferredLargeGroupPrimateVeto && faceIsOnFlatSurface) ||
-                                verdict.topNonHumanProb > if (deferredLargeGroupPrimateVeto) 0.20f else 0.16f)
-                        // Tone and reflections can confuse the crop classifier at this scale. Require
-                        // a fitted mesh, a clear human verdict over every alternative and depth relief.
-                        smallFaceJuryCorroborated = !faceIsOnFlatSurface && !deferredLocalToyVeto &&
-                            (depthFlatMetrics?.depthJump ?: 0f) >= 0.015f && verdict.topNonHumanProb < 0.15f &&
-                            juryRealHumanProb >= 0.50f && juryRealHumanProb >= verdict.topNonHumanProb * 3f &&
-                            smallCrowdFaceConfirmed
-                        if (deferredNonHumanVeto && (juryRealHumanProb < minDeferredRealProb || unresolvedPrimateConflict)) {
-                            if (!smallFaceJuryCorroborated) {
-                                if (juryRealHumanProb < 0.40f) rejectedDepictions++
-                                emitTrace { "G2_DROP idx=$idx reason=deferredNonHuman box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} ml=${subjectCropLabels.take(3)}" }
-                                continue
-                            }
-                            usedSmallFaceJuryRecovery = true
-                            emitTrace { "G2_KEEP_SMALL idx=$idx reason=juryCorroboration" }
-                        }
-                        siglipAgeAssessment = juryEval.ageAssessment
-                        if (!confirmedFace &&
-                            cand.hasStrongNeuralDetector &&
-                            (cand.scrfdConfidence ?: 0f) >= 0.64f &&
-                            verdict.realHumanProb >= 0.68f &&
-                            (yoloPersonScore >= 0.48f || (confirmedHumanGroupScene && verdict.realHumanProb >= 0.72f))
-                        ) {
-                            confirmedFace = true
-                        }
-                    } else {
-                        if (deferredNonHumanVeto || deferredDepictedVeto || deferredInsideAnimalVeto) {
-                            continue
-                        }
-                        val legacyFlat = if (noYoloBody && depthSubjectEngine.isAvailable) {
-                            val dMap = depthSubjectMap ?: depthSubjectEngine.computeDepthMap(bitmap)?.also { depthSubjectMap = it }
-                            dMap?.measureFlatness(detectedBox)?.isLikelyFlatPrintedPlane == true
+                    juryGate.updatedDepthMap?.let { depthSubjectMap = it }
+                    juryGate.updatedDepthFlatMetrics?.let { depthFlatMetrics = it }
+                    rejectedDepictionsDelta += juryGate.rejectedDepictionsDelta
+                    if (juryGate.rejected) {
+                        return if (juryGate.keepDepictedFallback) {
+                            dropped(keepForDepictedIdentityMatch())
                         } else {
-                            false
-                        }
-                        if (semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
-                                source = bitmap,
-                                faceBox = detectedBox,
-                                checkPoster = true,
-                                checkStatueOrDoll = true,
-                                checkMonkey = true,
-                                isDepthFlatPlane = legacyFlat
-                            )
-                        ) {
-                            continue
+                            dropped()
                         }
                     }
+                    juryRealHumanProb = juryGate.juryRealHumanProb
+                    faceIsOnFlatSurface = juryGate.faceIsOnFlatSurface
+                    siglipAgeAssessment = juryGate.siglipAgeAssessment
+                    confirmedFace = juryGate.confirmedFace
+                    smallFaceJuryCorroborated = juryGate.smallFaceJuryCorroborated
+                    usedSmallFaceJuryRecovery = juryGate.usedSmallFaceJuryRecovery
                 }
 
                 // Pixel-level drawing / stencil / line-art / cel-shaded illustration / vinyl figurine veto.
@@ -6944,7 +7002,7 @@ class SmartRecognitionManager(
                         )
                     ) {
                         emitTrace { "G2_DROP idx=$idx reason=graphic box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} flat=${"%.2f".format(Locale.US, graphicMetrics.flatRegionFraction)} hard=${"%.2f".format(Locale.US, graphicMetrics.hardEdgeFraction)}" }
-                        continue
+                        return dropped()
                     }
                 }
 
@@ -6974,249 +7032,80 @@ class SmartRecognitionManager(
                     val isProtectedNamedChild = anchorMem != null &&
                         (anchorMem.name.isNotBlank() || anchorMem.isFavorite || positiveAnchor.isUserAssigned)
                     if (!isProtectedNamedChild) {
-                        continue
+                        return dropped()
                     }
                 }
 
-                // Gate 2.5: Drop unreadable blurry, motion-blurred, out-of-focus bokeh, or washed-out low-res
-                // smudges measured directly on native un-upscaled pixels (unless explicitly user-assigned!).
-                val isSoleCorroboratedForeground = gate1Passed.size == 1 &&
-                    yoloPersonScore >= 0.75f &&
-                    (cand.scrfdConfidence ?: 0f) >= 0.72f &&
-                    detectedBox.width >= 0.075f &&
-                    (juryRealHumanProb < 0f || juryRealHumanProb >= 0.80f) &&
-                    (aiDepthScore < 0f || aiDepthScore >= 0.25f)
-                val isFullBodyPrimarySubject = yoloPersonScore >= 0.58f &&
-                    matchedPersonHeight >= 0.22f &&
-                    (activeScene?.persons?.size ?: 0) in 1..6 &&
-                    (cand.scrfdConfidence ?: 0f) >= 0.64f
-                val isPosedGroupHighConfidence = confirmedHumanGroupScene && (
-                    ((juryRealHumanProb < 0f || juryRealHumanProb >= 0.62f) && (
-                        (cand.scrfdConfidence ?: 0f) >= 0.80f ||
-                            (cand.corroborated && (cand.scrfdConfidence ?: 0f) >= 0.72f && mlKitHumanConf >= 0.75f)
-                        )) ||
-                        ((cand.scrfdConfidence ?: 0f) >= 0.70f &&
-                            yoloPersonScore >= 0.62f &&
-                            (aiDepthScore < 0f || aiDepthScore >= 0.30f) &&
-                            (juryRealHumanProb < 0f || juryRealHumanProb >= 0.78f))
-                    )
-                val isConfirmedForegroundSubject = (
-                    (aiSubjectSaliency >= 0.65f || aiDepthScore >= 0.56f) &&
-                        (cand.scrfdConfidence ?: 0f) >= 0.68f &&
-                        (yoloPersonScore >= 0.60f || (aiSubjectSaliency >= 0.85f && (cand.scrfdConfidence ?: 0f) >= 0.74f))
-                    ) || (
-                    yoloPersonScore >= 0.62f &&
-                        (cand.corroborated || (cand.scrfdConfidence ?: 0f) >= 0.62f) &&
-                        (aiDepthScore < 0f || aiDepthScore >= 0.44f) &&
-                        detectedBox.width >= 0.058f &&
-                        (juryRealHumanProb < 0f || juryRealHumanProb >= 0.65f)
-                    ) || isSoleCorroboratedForeground || isFullBodyPrimarySubject || isPosedGroupHighConfidence
-                val blurry = !isUserExplicitAnchor && FaceClusteringEngine.isFaceTooBlurryOrLowRes(
-                        faceWidthPx = cand.width,
-                        faceHeightPx = cand.height,
-                        imageWidthPx = imgW,
-                        sharpnessScore = visualQuality.sharpness,
-                        contrastScore = visualQuality.contrast,
-                        isGroupPhoto = confirmedHumanGroupScene,
-                        imageHeightPx = imgH,
-                        edgeAcuityScore = visualQuality.edgeAcuity,
-                        minAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
-                        maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity,
-                        isConfirmedForegroundSubject = isConfirmedForegroundSubject
-                )
-                val canCheckShadowedDiningFace = blurry && isDiningGroup && confirmedFace && !faceIsOnFlatSurface &&
-                    yoloPersonScore >= 0.72f && matchedPersonHeight >= 0.28f && juryRealHumanProb >= 0.60f &&
-                    cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.76f &&
-                    minOf(cand.width, cand.height) >= 36f && kotlin.math.abs(cand.eulerY) <= 38f &&
-                    FaceClusteringEngine.hasReadableShadowDetail(
-                        meanLuma = visualQuality.meanLuma,
-                        sharpness = visualQuality.sharpness,
-                        contrast = visualQuality.contrast,
-                        edgeAcuity = visualQuality.edgeAcuity,
-                        minAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
-                        maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity
-                    )
-                // A verified back-row face can have low contrast or hidden shoulders. Keep the
-                // embedding quality check when both axes still contain readable edges.
-                val canCheckVerifiedBackRowFace = blurry && deferredBackRowPrimateVeto &&
-                    isConfirmedForegroundSubject && !faceIsOnFlatSurface && juryRealHumanProb >= 0.78f &&
-                    kotlin.math.abs(cand.eulerY) <= 38f && visualQuality.sharpness >= 9f &&
-                    visualQuality.contrast >= 12f && visualQuality.edgeAcuity >= 18f &&
-                    visualQuality.minAxisEdgeAcuity >= 10f &&
-                    visualQuality.minAxisEdgeAcuity >= visualQuality.maxAxisEdgeAcuity * 0.60f
-                // In a two-person shot the smaller group gate cannot fire. Require both detectors,
-                // a substantial body and independent foreground evidence before checking the embedding.
-                val strongForegroundPair = humanFaceCount == 2 && !hasPrintCue && !hasToyCue &&
-                    mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
-                    cand.detectedByMlKit && (cand.scrfdConfidence ?: 0f) >= 0.85f &&
-                    minOf(cand.width, cand.height) >= 48f && yoloPersonScore >= 0.80f &&
-                    matchedPersonHeight >= 0.42f && (aiDepthScore >= 0.55f || aiSubjectSaliency >= 0.65f)
-                // Natural lens depth-of-field can soften a frontal person at the far end of a long table
-                // while preserving strong detector, body, jury, and edge evidence. Verify with a stricter
-                // embedding norm floor (>= 22.5) and keep no-drift protection.
-                val canCheckDofGroupMember = blurry && hasGroupEvidence && confirmedFace &&
-                    isConfirmedForegroundSubject && !faceIsOnFlatSurface && !hasPrintCue && !hasToyCue &&
-                    yoloPersonScore >= 0.75f && matchedPersonHeight >= 0.30f && juryRealHumanProb >= 0.80f &&
-                    cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.82f &&
-                    minOf(cand.width, cand.height) >= 36f && kotlin.math.abs(cand.eulerY) <= 28f &&
-                    visualQuality.sharpness >= 4.5f && visualQuality.contrast >= 14f &&
-                    visualQuality.edgeAcuity >= 22f && visualQuality.minAxisEdgeAcuity >= 10f &&
-                    visualQuality.minAxisEdgeAcuity >= visualQuality.maxAxisEdgeAcuity * 0.45f
-                val canCheckBlurredGroupFace = canCheckShadowedDiningFace || canCheckVerifiedBackRowFace || canCheckDofGroupMember ||
-                    (blurry && (hasGroupEvidence || strongForegroundPair) && confirmedFace &&
-                        isConfirmedForegroundSubject && !faceIsOnFlatSurface &&
-                        yoloPersonScore >= 0.65f && matchedPersonHeight >= 0.20f && juryRealHumanProb >= 0.65f &&
-                        cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
-                        kotlin.math.abs(cand.eulerY) <= 54f && FaceClusteringEngine.hasReadableGroupFaceDetail(
-                            minSidePx = minOf(cand.width, cand.height),
-                            sharpness = visualQuality.sharpness,
-                            contrast = visualQuality.contrast,
-                            edgeAcuity = visualQuality.edgeAcuity,
-                            minAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
-                            maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity
-                        ))
-                val confirmedSmallRecovery = isSmallFaceRecheck &&
-                    confirmedFace && !faceIsOnFlatSurface && (compactSmallFaceConfirmed || smallFaceJuryCorroborated ||
-                        (juryRealHumanProb >= 0.66f && visualQuality.sharpness >= 12f &&
-                            visualQuality.contrast >= 12f && visualQuality.edgeAcuity >= 26f))
-                if (isSmallFaceRecheck && !confirmedSmallRecovery) {
-                    emitTrace {
-                        "G2_DROP idx=$idx reason=smallFaceEvidence box=[${detectedBox.left},${detectedBox.top},${detectedBox.right},${detectedBox.bottom}] " +
-                            "confirmed=$confirmedFace flat=$faceIsOnFlatSurface real=$juryRealHumanProb " +
-                            "sharp=${visualQuality.sharpness} contrast=${visualQuality.contrast} edge=${visualQuality.edgeAcuity}"
-                    }
-                    continue
-                }
-                // Require a face mesh before displaying a soft crop that cannot support identity matching.
-                val hasReadableSoftCrowdFace by lazy {
-                    canRecoverCrowdFaces && hasGroupEvidence && !faceIsOnFlatSurface &&
-                        !isHairOnlyCrop && juryRealHumanProb >= 0.78f && yoloPersonScore >= 0.65f &&
-                        (cand.scrfdConfidence ?: 0f) >= 0.72f && cand.landmarkCompletenessCount >= 4 &&
-                        visualQuality.sharpness >= 5f && visualQuality.contrast >= 10f &&
-                        visualQuality.edgeAcuity >= 16f && visualQuality.minAxisEdgeAcuity >= 9f &&
-                        faceOutlineDetector.contour(bitmap, detectedBox, cand.eulerZ) != null
-                }
-                // A crisp mesh backed by two face detectors can corroborate low-contrast detail
-                // when the person's shoulders are occluded behind the front row.
-                val canKeepCompactSoftFace = blurry && !semanticSearchEngine.isAvailable &&
-                    compactFaceHasReadableDetail &&
-                    (compactGroupFaceConfirmed || compactSmallFaceConfirmed ||
-                        (cand.detectedByMlKit && strictCrowdRecoveryContext && compactFaceMeshConfirmed))
-                if (usedCompactFaceRecovery && !compactFaceHasReadableDetail) {
-                    emitTrace { "G2_DROP idx=$idx reason=compactFaceDetail box=[${detectedBox.left},${detectedBox.top},${detectedBox.right},${detectedBox.bottom}]" }
-                    continue
-                }
-                if (canKeepCompactSoftFace) emitTrace { "G2_KEEP_COMPACT idx=$idx reason=readableLowContrast" }
-                val canKeepBlurredFaceInViewer = blurry && !canCheckBlurredGroupFace &&
-                    (canKeepCompactSoftFace || smallFaceJuryCorroborated || hasReadableSoftCrowdFace)
-                if (blurry && !canCheckBlurredGroupFace && !confirmedSmallRecovery && !canKeepBlurredFaceInViewer) {
-                    emitTrace {
-                        "G2_BLUR_EVIDENCE idx=$idx recover=$canRecoverCrowdFaces group=$hasGroupEvidence " +
-                            "confirmed=$confirmedFace consensus=${idx in compactCrowdConsensus} " +
-                            "cropFake=$cropFakeFaceMass sceneAnimal=${wholePhotoAnimal?.animalMass} " +
-                            "scenePrimate=${wholePhotoAnimal?.primateMass} overlapsAnimal=$overlapsSceneAnimal " +
-                            "imageNet=${cropImageNetLabels.take(3)} readable=$compactFaceHasReadableDetail"
-                    }
-                    emitTrace { "G2_DROP idx=$idx reason=blurry box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] px=${cand.width.toInt()}x${cand.height.toInt()} sharp=${"%.1f".format(Locale.US, visualQuality.sharpness)} c=${"%.1f".format(Locale.US, visualQuality.contrast)} edge=${"%.1f".format(Locale.US, visualQuality.edgeAcuity)} minAx=${"%.1f".format(Locale.US, visualQuality.minAxisEdgeAcuity)} maxAx=${"%.1f".format(Locale.US, visualQuality.maxAxisEdgeAcuity)} fg=$isConfirmedForegroundSubject crowdContext=$crowdRecoveryContext mesh=${crowdRecoveryContext && compactFaceMeshConfirmed} ml=${cand.detectedByMlKit} scrfd=${cand.scrfdConfidence} yolo=$yoloPersonScore height=$matchedPersonHeight crop=${cropMlLabels.take(5)}" }
-                    Log.d(TAG, "FaceDrop ${item.name} reason=blurry w=${cand.width.toInt()} sharp=${"%.1f".format(Locale.US, visualQuality.sharpness)} edge=${"%.1f".format(Locale.US, visualQuality.edgeAcuity)} fg=$isConfirmedForegroundSubject")
-                    continue
-                }
-
-                // Gate 3: Canonical 5-point InsightFace aligned ArcFace embedding + zero-cost FIQA norm.
-                // Youth, small group faces, turned 3/4 poses, neon lighting & low-classification
-                // shots automatically get 4-pass multi-scale + flip TTA for higher cross-pose accuracy!
-                val useEnhancedTta = ageBand.isYouth ||
-                    cand.width < 68f ||
-                    kotlin.math.abs(cand.eulerY) >= 24f ||
-                    hasNeonFaceCast ||
-                    !cand.hasClassification
-                val rawEmbResult = faceEngine.computeEmbeddingWithNorm(
-                    source = bitmap,
-                    candidate = cand,
-                    enhancedMultiScaleTta = useEnhancedTta,
-                    innerFaceFocus = ageBand.isYouth
-                )
-                if (rawEmbResult == null || rawEmbResult.embedding.isEmpty()) continue
-                val embResult = refineEmbeddingWithUprightRoiOracle(
-                    source = bitmap,
-                    candidate = cand,
-                    initial = rawEmbResult,
-                    enhancedMultiScaleTta = useEnhancedTta,
-                    innerFaceFocus = ageBand.isYouth
-                )
-                embedding = embResult.embedding
-                rawFeatureNorm = embResult.rawFeatureNorm
-                isFlagshipR50 = embResult.isFlagshipR50
-
-                val groupBlurNormFloor = when {
-                    canCheckDofGroupMember && !canCheckShadowedDiningFace && !canCheckVerifiedBackRowFace -> 22.5f
-                    canCheckShadowedDiningFace -> 21f
-                    else -> 20f
-                }
-                if (canCheckBlurredGroupFace && (!isFlagshipR50 || rawFeatureNorm < groupBlurNormFloor)) {
-                    emitTrace { "G2_DROP idx=$idx reason=groupBlurEmbedding box=[${detectedBox.left},${detectedBox.top},${detectedBox.right},${detectedBox.bottom}] norm=$rawFeatureNorm" }
-                    continue
-                }
-                recoveredGroupBlur = canCheckBlurredGroupFace
-                recoveredShadowDetail = canCheckShadowedDiningFace
-
-                // Zero-cost Neural FIQA Guard (GlintR100 & w600k_r50 feature norm ||z||: 0% false drops on
-                // real faces; catches 95-98% of non-face hallucinations & back-of-head hair blobs!)
-                if (!isUserExplicitAnchor && isFlagshipR50 &&
-                    FaceClusteringEngine.isArcFaceR50NormUnrecognizable(
-                        rawFeatureNorm = rawFeatureNorm,
-                        scrfdConfidence = cand.scrfdConfidence,
-                        isFlagshipR100 = embResult.isFlagshipR100
-                    )
-                ) {
-                    emitTrace { "G2_DROP idx=$idx reason=arcNorm box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] norm=${"%.1f".format(Locale.US, rawFeatureNorm)} scrfd=${"%.2f".format(Locale.US, cand.scrfdConfidence ?: -1f)}" }
-                    continue
-                }
-
-                // Blurry / dark-mirror / occluded attach-only tier: faces that are too unclear to
-                // spawn a noisy standalone unnamed cluster still attach cleanly if ArcFace is sure
-                // they match an established existing person (with 0 centroid drift)!
-                isUnclearBlurryOnly = !isUserExplicitAnchor && FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
-                    faceWidthPx = cand.width,
-                    faceHeightPx = cand.height,
-                    imageWidthPx = imgW,
-                    sharpnessScore = visualQuality.sharpness,
-                    contrastScore = visualQuality.contrast,
-                    edgeAcuityScore = visualQuality.edgeAcuity,
-                    minAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
-                    maxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity,
-                    meanLuma = visualQuality.meanLuma,
-                    rawFeatureNorm = rawFeatureNorm,
-                    isFlagshipR50OrR100 = isFlagshipR50,
-                    isFlagshipR100 = embResult.isFlagshipR100,
-                    scrfdConfidence = cand.scrfdConfidence,
-                    hasClassification = cand.hasClassification,
-                    isMessengerMedia = mediaProvenance == FaceClusteringEngine.MediaProvenance.MESSENGER_SHARED,
-                    isFullBodyPrimarySubject = isFullBodyPrimarySubject,
-                    aiSubjectSaliency = aiSubjectSaliency
-                )
-                isViewerOnlyRecovery = usedCompactFaceRecovery || usedSmallFaceJuryRecovery ||
-                    confirmedSmallRecovery || canKeepBlurredFaceInViewer ||
-                    ((isUnclearBlurryOnly || isSideProfileOnly) && hasReadableSoftCrowdFace)
-
-                if (!isUserExplicitAnchor && isTaughtFalseDetection(
-                        embedding, PersonClusterEntity.KIND_HUMAN, ignoredHumanSignatures, clusters.values,
-                        savedMemoryLookup.memoriesById
-                    )
-                ) continue
-
-                val faceId = "${item.id}_f$idx$frameSuffix"
-                val portraitAvatar = faceEngine.extractAvatarPortraitCrop(bitmap, cand)
-                cropPath = if (portraitAvatar != null) {
-                    try {
-                        faceEngine.saveAvatarBitmap(portraitAvatar, "${faceId}_v2")
-                    } finally {
-                        portraitAvatar.recycle()
-                    }
-                } else {
-                    faceEngine.saveAvatarBitmap(verifyBitmap, "${faceId}_v2")
-                }
-                if (cropPath != null) stagedCrops?.add(cropPath)
+                // Gate 2.5 & Gate 3 extracted into helper so ART JIT compiles both methods cleanly under 16,384 insns.
+                val embedGate = runFaceGate25AndEmbed(
+                    bitmap = bitmap,
+                    verifyBitmap = verifyBitmap,
+                    item = item,
+                    idx = idx,
+                    cand = cand,
+                    detectedBox = detectedBox,
+                    frameSuffix = frameSuffix,
+                    imgW = imgW,
+                    imgH = imgH,
+                    gate1Size = gate1Size,
+                    activeScene = activeScene,
+                    yoloPersonScore = yoloPersonScore,
+                    matchedPersonHeight = matchedPersonHeight,
+                    aiSubjectSaliency = aiSubjectSaliency,
+                    aiDepthScore = aiDepthScore,
+                    juryRealHumanProb = juryRealHumanProb,
+                    confirmedFace = confirmedFace,
+                    confirmedHumanGroupScene = confirmedHumanGroupScene,
+                    hasGroupEvidence = hasGroupEvidence,
+                    canRecoverCrowdFaces = canRecoverCrowdFaces,
+                    humanFaceCount = humanFaceCount,
+                    isDiningGroup = isDiningGroup,
+                    hasPrintCue = hasPrintCue,
+                    hasToyCue = hasToyCue,
+                    hasNeonFaceCast = hasNeonFaceCast,
+                    isSideProfileOnly = isSideProfileOnly,
+                    isHairOnlyCrop = isHairOnlyCrop,
+                    isUserExplicitAnchor = isUserExplicitAnchor,
+                    faceIsOnFlatSurface = faceIsOnFlatSurface,
+                    deferredBackRowPrimateVeto = deferredBackRowPrimateVeto,
+                    mlKitHumanConf = mlKitHumanConf,
+                    ageBand = ageBand,
+                    mediaProvenance = mediaProvenance,
+                    wholePhotoAnimal = wholePhotoAnimal,
+                    cropFakeFaceMass = cropFakeFaceMass,
+                    cropImageNetLabels = cropImageNetLabels,
+                    cropMlLabels = cropMlLabels,
+                    compactCrowdConsensus = compactCrowdConsensus,
+                    isSmallFaceRecheck = isSmallFaceRecheck,
+                    usedCompactFaceRecovery = usedCompactFaceRecovery,
+                    usedSmallFaceJuryRecovery = usedSmallFaceJuryRecovery,
+                    smallFaceJuryCorroborated = smallFaceJuryCorroborated,
+                    visualQualitySharpness = visualQuality.sharpness,
+                    visualQualityContrast = visualQuality.contrast,
+                    visualQualityEdgeAcuity = visualQuality.edgeAcuity,
+                    visualQualityMinAxisEdgeAcuity = visualQuality.minAxisEdgeAcuity,
+                    visualQualityMaxAxisEdgeAcuity = visualQuality.maxAxisEdgeAcuity,
+                    visualQualityMeanLuma = visualQuality.meanLuma,
+                    clusters = clusters,
+                    savedMemoryLookup = savedMemoryLookup,
+                    stagedCrops = stagedCrops,
+                    ignoredHumanSignaturesProvider = ignoredHumanSignaturesProvider,
+                    compactSmallFaceConfirmedProvider = { compactSmallFaceConfirmed },
+                    compactGroupFaceConfirmedProvider = { compactGroupFaceConfirmed },
+                    compactFaceHasReadableDetailProvider = { compactFaceHasReadableDetail },
+                    strictCrowdRecoveryContextProvider = { strictCrowdRecoveryContext },
+                    compactFaceMeshConfirmedProvider = { compactFaceMeshConfirmed },
+                    crowdRecoveryContextProvider = { crowdRecoveryContext },
+                    overlapsSceneAnimalProvider = { overlapsSceneAnimal }
+                ) ?: return dropped()
+                embedding = embedGate.embedding
+                rawFeatureNorm = embedGate.rawFeatureNorm
+                isFlagshipR50 = embedGate.isFlagshipR50
+                isUnclearBlurryOnly = embedGate.isUnclearBlurryOnly
+                recoveredGroupBlur = embedGate.recoveredGroupBlur
+                isViewerOnlyRecovery = embedGate.isViewerOnlyRecovery
+                recoveredShadowDetail = embedGate.recoveredShadowDetail
+                cropPath = embedGate.cropPath
             } finally {
                 verifyBitmap.recycle()
             }
@@ -7243,7 +7132,7 @@ class SmartRecognitionManager(
             val isDegradedNoDrift = isViewerOnlyRecovery || hasNeonFaceCast || touchesBorderClipped || kotlin.math.abs(cand.eulerZ) > 42f ||
                 isHairOnlyCrop || recoveredGroupBlur || deferredPrimateVeto
 
-            rawPrepared.add(
+            return dropped(
                 PreparedPhotoFace(
                     faceIndex = idx,
                     faceId = "${item.id}_f$idx$frameSuffix",
@@ -7277,9 +7166,610 @@ class SmartRecognitionManager(
                     scrfdConfidence = cand.scrfdConfidence ?: 0f
                 )
             )
+    }
+
+    /** Gate 2.5 blurry/low-res check + Gate 3 ArcFace embedding + FIQA + crop save for ART JIT compliance. */
+    private fun runFaceGate25AndEmbed(
+        bitmap: Bitmap,
+        verifyBitmap: Bitmap,
+        item: MediaItem,
+        idx: Int,
+        cand: FaceEmbeddingEngine.DetectedFaceCandidate,
+        detectedBox: PersonMemoryEngine.FaceBox,
+        frameSuffix: String,
+        imgW: Float,
+        imgH: Float,
+        gate1Size: Int,
+        activeScene: SemanticSegmentationEngine.SceneOverview?,
+        yoloPersonScore: Float,
+        matchedPersonHeight: Float,
+        aiSubjectSaliency: Float,
+        aiDepthScore: Float,
+        juryRealHumanProb: Float,
+        confirmedFace: Boolean,
+        confirmedHumanGroupScene: Boolean,
+        hasGroupEvidence: Boolean,
+        canRecoverCrowdFaces: Boolean,
+        humanFaceCount: Int,
+        isDiningGroup: Boolean,
+        hasPrintCue: Boolean,
+        hasToyCue: Boolean,
+        hasNeonFaceCast: Boolean,
+        isSideProfileOnly: Boolean,
+        isHairOnlyCrop: Boolean,
+        isUserExplicitAnchor: Boolean,
+        faceIsOnFlatSurface: Boolean,
+        deferredBackRowPrimateVeto: Boolean,
+        mlKitHumanConf: Float,
+        ageBand: FaceClusteringEngine.FaceAgeBand,
+        mediaProvenance: FaceClusteringEngine.MediaProvenance,
+        wholePhotoAnimal: AnimalTaxonomy.Analysis?,
+        cropFakeFaceMass: Float,
+        cropImageNetLabels: List<Pair<String, Float>>,
+        cropMlLabels: List<Pair<String, Float>>,
+        compactCrowdConsensus: Set<Int>,
+        isSmallFaceRecheck: Boolean,
+        usedCompactFaceRecovery: Boolean,
+        usedSmallFaceJuryRecovery: Boolean,
+        smallFaceJuryCorroborated: Boolean,
+        visualQualitySharpness: Float,
+        visualQualityContrast: Float,
+        visualQualityEdgeAcuity: Float,
+        visualQualityMinAxisEdgeAcuity: Float,
+        visualQualityMaxAxisEdgeAcuity: Float,
+        visualQualityMeanLuma: Float,
+        clusters: LinkedHashMap<String, MutableClusterState>,
+        savedMemoryLookup: SavedMemoryLookup,
+        stagedCrops: MutableSet<String>?,
+        ignoredHumanSignaturesProvider: () -> List<FaceClusteringEngine.GlobalIgnoredSignature>,
+        compactSmallFaceConfirmedProvider: () -> Boolean,
+        compactGroupFaceConfirmedProvider: () -> Boolean,
+        compactFaceHasReadableDetailProvider: () -> Boolean,
+        strictCrowdRecoveryContextProvider: () -> Boolean,
+        compactFaceMeshConfirmedProvider: () -> Boolean,
+        crowdRecoveryContextProvider: () -> Boolean,
+        overlapsSceneAnimalProvider: () -> Boolean
+    ): FaceEmbedGateResult? {
+        val isSoleCorroboratedForeground = gate1Size == 1 &&
+            yoloPersonScore >= 0.75f &&
+            (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+            detectedBox.width >= 0.075f &&
+            (juryRealHumanProb < 0f || juryRealHumanProb >= 0.80f) &&
+            (aiDepthScore < 0f || aiDepthScore >= 0.25f)
+        val isFullBodyPrimarySubject = yoloPersonScore >= 0.58f &&
+            matchedPersonHeight >= 0.22f &&
+            (activeScene?.persons?.size ?: 0) in 1..6 &&
+            (cand.scrfdConfidence ?: 0f) >= 0.64f
+        val isPosedGroupHighConfidence = confirmedHumanGroupScene && (
+            ((juryRealHumanProb < 0f || juryRealHumanProb >= 0.62f) && (
+                (cand.scrfdConfidence ?: 0f) >= 0.80f ||
+                    (cand.corroborated && (cand.scrfdConfidence ?: 0f) >= 0.72f && mlKitHumanConf >= 0.75f)
+                )) ||
+                ((cand.scrfdConfidence ?: 0f) >= 0.70f &&
+                    yoloPersonScore >= 0.62f &&
+                    (aiDepthScore < 0f || aiDepthScore >= 0.30f) &&
+                    (juryRealHumanProb < 0f || juryRealHumanProb >= 0.78f))
+            )
+        val isConfirmedForegroundSubject = (
+            (aiSubjectSaliency >= 0.65f || aiDepthScore >= 0.56f) &&
+                (cand.scrfdConfidence ?: 0f) >= 0.68f &&
+                (yoloPersonScore >= 0.60f || (aiSubjectSaliency >= 0.85f && (cand.scrfdConfidence ?: 0f) >= 0.74f))
+            ) || (
+            yoloPersonScore >= 0.62f &&
+                (cand.corroborated || (cand.scrfdConfidence ?: 0f) >= 0.62f) &&
+                (aiDepthScore < 0f || aiDepthScore >= 0.44f) &&
+                detectedBox.width >= 0.058f &&
+                (juryRealHumanProb < 0f || juryRealHumanProb >= 0.65f)
+            ) || isSoleCorroboratedForeground || isFullBodyPrimarySubject || isPosedGroupHighConfidence
+        val blurry = !isUserExplicitAnchor && FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+            faceWidthPx = cand.width,
+            faceHeightPx = cand.height,
+            imageWidthPx = imgW,
+            sharpnessScore = visualQualitySharpness,
+            contrastScore = visualQualityContrast,
+            isGroupPhoto = confirmedHumanGroupScene,
+            imageHeightPx = imgH,
+            edgeAcuityScore = visualQualityEdgeAcuity,
+            minAxisEdgeAcuity = visualQualityMinAxisEdgeAcuity,
+            maxAxisEdgeAcuity = visualQualityMaxAxisEdgeAcuity,
+            isConfirmedForegroundSubject = isConfirmedForegroundSubject
+        )
+        val canCheckShadowedDiningFace = blurry && isDiningGroup && confirmedFace && !faceIsOnFlatSurface &&
+            yoloPersonScore >= 0.72f && matchedPersonHeight >= 0.28f && juryRealHumanProb >= 0.60f &&
+            cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.76f &&
+            minOf(cand.width, cand.height) >= 36f && kotlin.math.abs(cand.eulerY) <= 38f &&
+            FaceClusteringEngine.hasReadableShadowDetail(
+                meanLuma = visualQualityMeanLuma,
+                sharpness = visualQualitySharpness,
+                contrast = visualQualityContrast,
+                edgeAcuity = visualQualityEdgeAcuity,
+                minAxisEdgeAcuity = visualQualityMinAxisEdgeAcuity,
+                maxAxisEdgeAcuity = visualQualityMaxAxisEdgeAcuity
+            )
+        val canCheckVerifiedBackRowFace = blurry && deferredBackRowPrimateVeto &&
+            isConfirmedForegroundSubject && !faceIsOnFlatSurface && juryRealHumanProb >= 0.78f &&
+            kotlin.math.abs(cand.eulerY) <= 38f && visualQualitySharpness >= 9f &&
+            visualQualityContrast >= 12f && visualQualityEdgeAcuity >= 18f &&
+            visualQualityMinAxisEdgeAcuity >= 10f &&
+            visualQualityMinAxisEdgeAcuity >= visualQualityMaxAxisEdgeAcuity * 0.60f
+        val strongForegroundPair = humanFaceCount == 2 && !hasPrintCue && !hasToyCue &&
+            mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
+            cand.detectedByMlKit && (cand.scrfdConfidence ?: 0f) >= 0.85f &&
+            minOf(cand.width, cand.height) >= 48f && yoloPersonScore >= 0.80f &&
+            matchedPersonHeight >= 0.42f && (aiDepthScore >= 0.55f || aiSubjectSaliency >= 0.65f)
+        val canCheckDofGroupMember = blurry && hasGroupEvidence && confirmedFace &&
+            isConfirmedForegroundSubject && !faceIsOnFlatSurface && !hasPrintCue && !hasToyCue &&
+            yoloPersonScore >= 0.75f && matchedPersonHeight >= 0.30f && juryRealHumanProb >= 0.80f &&
+            cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.82f &&
+            minOf(cand.width, cand.height) >= 36f && kotlin.math.abs(cand.eulerY) <= 28f &&
+            visualQualitySharpness >= 4.5f && visualQualityContrast >= 14f &&
+            visualQualityEdgeAcuity >= 22f && visualQualityMinAxisEdgeAcuity >= 10f &&
+            visualQualityMinAxisEdgeAcuity >= visualQualityMaxAxisEdgeAcuity * 0.45f
+        val canCheckBlurredGroupFace = canCheckShadowedDiningFace || canCheckVerifiedBackRowFace || canCheckDofGroupMember ||
+            (blurry && (hasGroupEvidence || strongForegroundPair) && confirmedFace &&
+                isConfirmedForegroundSubject && !faceIsOnFlatSurface &&
+                yoloPersonScore >= 0.65f && matchedPersonHeight >= 0.20f && juryRealHumanProb >= 0.65f &&
+                cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+                kotlin.math.abs(cand.eulerY) <= 54f && FaceClusteringEngine.hasReadableGroupFaceDetail(
+                    minSidePx = minOf(cand.width, cand.height),
+                    sharpness = visualQualitySharpness,
+                    contrast = visualQualityContrast,
+                    edgeAcuity = visualQualityEdgeAcuity,
+                    minAxisEdgeAcuity = visualQualityMinAxisEdgeAcuity,
+                    maxAxisEdgeAcuity = visualQualityMaxAxisEdgeAcuity
+                ))
+        val confirmedSmallRecovery = isSmallFaceRecheck &&
+            confirmedFace && !faceIsOnFlatSurface && (compactSmallFaceConfirmedProvider() || smallFaceJuryCorroborated ||
+                (juryRealHumanProb >= 0.66f && visualQualitySharpness >= 12f &&
+                    visualQualityContrast >= 12f && visualQualityEdgeAcuity >= 26f))
+        if (isSmallFaceRecheck && !confirmedSmallRecovery) {
+            emitTrace {
+                "G2_DROP idx=$idx reason=smallFaceEvidence box=[${detectedBox.left},${detectedBox.top},${detectedBox.right},${detectedBox.bottom}] " +
+                    "confirmed=$confirmedFace flat=$faceIsOnFlatSurface real=$juryRealHumanProb " +
+                    "sharp=$visualQualitySharpness contrast=$visualQualityContrast edge=$visualQualityEdgeAcuity"
+            }
+            return null
+        }
+        val hasReadableSoftCrowdFace by lazy {
+            canRecoverCrowdFaces && hasGroupEvidence && !faceIsOnFlatSurface &&
+                !isHairOnlyCrop && juryRealHumanProb >= 0.78f && yoloPersonScore >= 0.65f &&
+                (cand.scrfdConfidence ?: 0f) >= 0.72f && cand.landmarkCompletenessCount >= 4 &&
+                visualQualitySharpness >= 5f && visualQualityContrast >= 10f &&
+                visualQualityEdgeAcuity >= 16f && visualQualityMinAxisEdgeAcuity >= 9f &&
+                faceOutlineDetector.contour(bitmap, detectedBox, cand.eulerZ) != null
+        }
+        val canKeepCompactSoftFace = blurry && !semanticSearchEngine.isAvailable &&
+            compactFaceHasReadableDetailProvider() &&
+            (compactGroupFaceConfirmedProvider() || compactSmallFaceConfirmedProvider() ||
+                (cand.detectedByMlKit && strictCrowdRecoveryContextProvider() && compactFaceMeshConfirmedProvider()))
+        if (usedCompactFaceRecovery && !compactFaceHasReadableDetailProvider()) {
+            emitTrace { "G2_DROP idx=$idx reason=compactFaceDetail box=[${detectedBox.left},${detectedBox.top},${detectedBox.right},${detectedBox.bottom}]" }
+            return null
+        }
+        if (canKeepCompactSoftFace) emitTrace { "G2_KEEP_COMPACT idx=$idx reason=readableLowContrast" }
+        val canKeepBlurredFaceInViewer = blurry && !canCheckBlurredGroupFace &&
+            (canKeepCompactSoftFace || smallFaceJuryCorroborated || hasReadableSoftCrowdFace)
+        if (blurry && !canCheckBlurredGroupFace && !confirmedSmallRecovery && !canKeepBlurredFaceInViewer) {
+            emitTrace {
+                "G2_BLUR_EVIDENCE idx=$idx recover=$canRecoverCrowdFaces group=$hasGroupEvidence " +
+                    "confirmed=$confirmedFace consensus=${idx in compactCrowdConsensus} " +
+                    "cropFake=$cropFakeFaceMass sceneAnimal=${wholePhotoAnimal?.animalMass} " +
+                    "scenePrimate=${wholePhotoAnimal?.primateMass} overlapsAnimal=${overlapsSceneAnimalProvider()} " +
+                    "imageNet=${cropImageNetLabels.take(3)} readable=${compactFaceHasReadableDetailProvider()}"
+            }
+            emitTrace { "G2_DROP idx=$idx reason=blurry box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] px=${cand.width.toInt()}x${cand.height.toInt()} sharp=${"%.1f".format(Locale.US, visualQualitySharpness)} c=${"%.1f".format(Locale.US, visualQualityContrast)} edge=${"%.1f".format(Locale.US, visualQualityEdgeAcuity)} minAx=${"%.1f".format(Locale.US, visualQualityMinAxisEdgeAcuity)} maxAx=${"%.1f".format(Locale.US, visualQualityMaxAxisEdgeAcuity)} fg=$isConfirmedForegroundSubject crowdContext=${crowdRecoveryContextProvider()} mesh=${crowdRecoveryContextProvider() && compactFaceMeshConfirmedProvider()} ml=${cand.detectedByMlKit} scrfd=${cand.scrfdConfidence} yolo=$yoloPersonScore height=$matchedPersonHeight crop=${cropMlLabels.take(5)}" }
+            Log.d(TAG, "FaceDrop ${item.name} reason=blurry w=${cand.width.toInt()} sharp=${"%.1f".format(Locale.US, visualQualitySharpness)} edge=${"%.1f".format(Locale.US, visualQualityEdgeAcuity)} fg=$isConfirmedForegroundSubject")
+            return null
         }
 
-        if (rawPrepared.isEmpty()) return emptyList()
+        // Gate 3: Canonical 5-point InsightFace aligned ArcFace embedding + zero-cost FIQA norm.
+        val useEnhancedTta = ageBand.isYouth ||
+            cand.width < 68f ||
+            kotlin.math.abs(cand.eulerY) >= 24f ||
+            hasNeonFaceCast ||
+            !cand.hasClassification
+        val rawEmbResult = faceEngine.computeEmbeddingWithNorm(
+            source = bitmap,
+            candidate = cand,
+            enhancedMultiScaleTta = useEnhancedTta,
+            innerFaceFocus = ageBand.isYouth
+        ) ?: return null
+        if (rawEmbResult.embedding.isEmpty()) return null
+        val embResult = refineEmbeddingWithUprightRoiOracle(
+            source = bitmap,
+            candidate = cand,
+            initial = rawEmbResult,
+            enhancedMultiScaleTta = useEnhancedTta,
+            innerFaceFocus = ageBand.isYouth
+        )
+        val embedding = embResult.embedding
+        val rawFeatureNorm = embResult.rawFeatureNorm
+        val isFlagshipR50 = embResult.isFlagshipR50
+
+        val groupBlurNormFloor = when {
+            canCheckDofGroupMember && !canCheckShadowedDiningFace && !canCheckVerifiedBackRowFace -> 22.5f
+            canCheckShadowedDiningFace -> 21f
+            else -> 20f
+        }
+        if (canCheckBlurredGroupFace && (!isFlagshipR50 || rawFeatureNorm < groupBlurNormFloor)) {
+            emitTrace { "G2_DROP idx=$idx reason=groupBlurEmbedding box=[${detectedBox.left},${detectedBox.top},${detectedBox.right},${detectedBox.bottom}] norm=$rawFeatureNorm" }
+            return null
+        }
+        val recoveredGroupBlur = canCheckBlurredGroupFace
+        val recoveredShadowDetail = canCheckShadowedDiningFace
+
+        if (!isUserExplicitAnchor && isFlagshipR50 &&
+            FaceClusteringEngine.isArcFaceR50NormUnrecognizable(
+                rawFeatureNorm = rawFeatureNorm,
+                scrfdConfidence = cand.scrfdConfidence,
+                isFlagshipR100 = embResult.isFlagshipR100
+            )
+        ) {
+            emitTrace { "G2_DROP idx=$idx reason=arcNorm box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] norm=${"%.1f".format(Locale.US, rawFeatureNorm)} scrfd=${"%.2f".format(Locale.US, cand.scrfdConfidence ?: -1f)}" }
+            return null
+        }
+
+        val isUnclearBlurryOnly = !isUserExplicitAnchor && FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+            faceWidthPx = cand.width,
+            faceHeightPx = cand.height,
+            imageWidthPx = imgW,
+            sharpnessScore = visualQualitySharpness,
+            contrastScore = visualQualityContrast,
+            edgeAcuityScore = visualQualityEdgeAcuity,
+            minAxisEdgeAcuity = visualQualityMinAxisEdgeAcuity,
+            maxAxisEdgeAcuity = visualQualityMaxAxisEdgeAcuity,
+            meanLuma = visualQualityMeanLuma,
+            rawFeatureNorm = rawFeatureNorm,
+            isFlagshipR50OrR100 = isFlagshipR50,
+            isFlagshipR100 = embResult.isFlagshipR100,
+            scrfdConfidence = cand.scrfdConfidence,
+            hasClassification = cand.hasClassification,
+            isMessengerMedia = mediaProvenance == FaceClusteringEngine.MediaProvenance.MESSENGER_SHARED,
+            isFullBodyPrimarySubject = isFullBodyPrimarySubject,
+            aiSubjectSaliency = aiSubjectSaliency
+        )
+        val isViewerOnlyRecovery = usedCompactFaceRecovery || usedSmallFaceJuryRecovery ||
+            confirmedSmallRecovery || canKeepBlurredFaceInViewer ||
+            ((isUnclearBlurryOnly || isSideProfileOnly) && hasReadableSoftCrowdFace)
+
+        if (!isUserExplicitAnchor && isTaughtFalseDetection(
+                embedding, PersonClusterEntity.KIND_HUMAN, ignoredHumanSignaturesProvider(), clusters.values,
+                savedMemoryLookup.memoriesById
+            )
+        ) return null
+
+        val faceId = "${item.id}_f$idx$frameSuffix"
+        val portraitAvatar = faceEngine.extractAvatarPortraitCrop(bitmap, cand)
+        val cropPath = if (portraitAvatar != null) {
+            try {
+                faceEngine.saveAvatarBitmap(portraitAvatar, "${faceId}_v2")
+            } finally {
+                portraitAvatar.recycle()
+            }
+        } else {
+            faceEngine.saveAvatarBitmap(verifyBitmap, "${faceId}_v2")
+        }
+        if (cropPath != null) stagedCrops?.add(cropPath)
+        return FaceEmbedGateResult(
+            embedding = embedding,
+            rawFeatureNorm = rawFeatureNorm,
+            isFlagshipR50 = isFlagshipR50,
+            isUnclearBlurryOnly = isUnclearBlurryOnly,
+            recoveredGroupBlur = recoveredGroupBlur,
+            isViewerOnlyRecovery = isViewerOnlyRecovery,
+            recoveredShadowDetail = recoveredShadowDetail,
+            cropPath = cropPath
+        )
+    }
+
+    /** Multi-concept SigLIP 2 Jury & lazy Depth Anything V2 gate extracted so ART JIT compiles both helpers. */
+    private fun runFaceSiglipJuryVerification(
+        bitmap: Bitmap,
+        item: MediaItem,
+        idx: Int,
+        cand: FaceEmbeddingEngine.DetectedFaceCandidate,
+        detectedBox: PersonMemoryEngine.FaceBox,
+        activeScene: SemanticSegmentationEngine.SceneOverview?,
+        yoloPersonScore: Float,
+        matchedPersonHeight: Float,
+        initialDepthMap: DepthSubjectEngine.DepthMap?,
+        initialDepthFlatMetrics: DepthSubjectScorer.DepthFlatnessMetrics?,
+        hasNeonFaceCast: Boolean,
+        hasPrintCue: Boolean,
+        deferredDepictedVeto: Boolean,
+        deferredInsideAnimalVeto: Boolean,
+        deferredNonHumanVeto: Boolean,
+        deferredPrimateVeto: Boolean,
+        deferredLargeGroupPrimateVeto: Boolean,
+        deferredLocalToyVeto: Boolean,
+        wholePhotoNonAnimalForJury: Boolean,
+        confirmedHumanGroupScene: Boolean,
+        subjectCropLabels: List<Pair<String, Float>>,
+        subjectSceneLabels: List<Pair<String, Float>>,
+        cropAnimal: AnimalTaxonomy.Analysis?,
+        mlKitHumanConf: Float,
+        initialConfirmedFace: Boolean,
+        smallCrowdFaceConfirmedProvider: () -> Boolean
+    ): FaceJuryGateResult {
+        var depthSubjectMap = initialDepthMap
+        var depthFlatMetrics = initialDepthFlatMetrics
+        var rejectedDepictionsDelta = 0
+        var confirmedFace = initialConfirmedFace
+
+        val noYoloBody = activeScene != null && yoloPersonScore < 0.35f
+        var isDepthFlatPlane = depthFlatMetrics?.isLikelyFlatPrintedPlane == true
+        val eyesOrSmileOpen = (cand.leftEyeOpenProb ?: 0f) >= 0.55f ||
+            (cand.rightEyeOpenProb ?: 0f) >= 0.55f ||
+            (cand.smilingProb ?: 0f) >= 0.55f
+        val hasStrong3dPortraitSize = detectedBox.width >= 0.10f ||
+            (detectedBox.width >= 0.075f && yoloPersonScore >= 0.72f &&
+                (depthFlatMetrics == null || depthFlatMetrics.depthJump >= 0.02f))
+        val hasPortraitLivingCorroboration = !isDepthFlatPlane &&
+            depthFlatMetrics?.isFlushOrRecessedInWall != true &&
+            (cand.scrfdConfidence ?: 0f) >= 0.76f &&
+            cand.corroborated &&
+            cand.detectedByMlKit &&
+            eyesOrSmileOpen &&
+            yoloPersonScore >= 0.65f &&
+            hasStrong3dPortraitSize &&
+            !hasNeonFaceCast
+        val hasFullBodyLivingCorroboration = !isDepthFlatPlane &&
+            depthFlatMetrics?.isFlushOrRecessedInWall != true &&
+            yoloPersonScore >= 0.65f &&
+            matchedPersonHeight >= 0.24f &&
+            (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+            cand.landmarkCompletenessCount >= 4 &&
+            !hasNeonFaceCast
+        val hasStrongLivingCorroboration = hasPortraitLivingCorroboration || hasFullBodyLivingCorroboration
+        // Rotate sideways/upside-down faces upright before SigLIP 2 Jury scoring!
+        val uprightJuryRollDeg = if (cand.leftEye != null && cand.rightEye != null) {
+            -FaceClusteringEngine.computeUprightEyeRollDegrees(
+                eyeA = cand.leftEye,
+                eyeB = cand.rightEye,
+                nose = cand.nose,
+                mouth = cand.primaryMouthPoint,
+                maxAbsDegrees = 180f
+            )
+        } else {
+            cand.eulerZ
+        }
+        val depthProves3dRelief = depthFlatMetrics != null &&
+            !isDepthFlatPlane &&
+            !depthFlatMetrics.isFlushOrRecessedInWall &&
+            depthFlatMetrics.depthJump >= 0.025f &&
+            depthFlatMetrics.innerStdDev >= 0.025f &&
+            depthFlatMetrics.protrusionAboveWallPlane >= 0.020f
+        val juryEval = semanticSearchEngine.evaluateFaceWithJury(
+            source = bitmap,
+            faceBox = detectedBox,
+            isDepthFlatPlane = isDepthFlatPlane,
+            hasStrongLivingCorroboration = hasStrongLivingCorroboration,
+            allowTightFastPath = hasStrongLivingCorroboration &&
+                yoloPersonScore >= 0.72f &&
+                depthProves3dRelief &&
+                !deferredDepictedVeto &&
+                !hasPrintCue,
+            rollDegrees = uprightJuryRollDeg
+        )
+        if (juryEval == null) {
+            if (deferredNonHumanVeto || deferredDepictedVeto || deferredInsideAnimalVeto) {
+                return FaceJuryGateResult(rejected = true, updatedDepthMap = depthSubjectMap)
+            }
+            val legacyFlat = if (noYoloBody && depthSubjectEngine.isAvailable) {
+                val dMap = depthSubjectMap ?: depthSubjectEngine.computeDepthMap(bitmap)?.also { depthSubjectMap = it }
+                dMap?.measureFlatness(detectedBox)?.isLikelyFlatPrintedPlane == true
+            } else {
+                false
+            }
+            if (semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
+                    source = bitmap,
+                    faceBox = detectedBox,
+                    checkPoster = true,
+                    checkStatueOrDoll = true,
+                    checkMonkey = true,
+                    isDepthFlatPlane = legacyFlat
+                )
+            ) {
+                return FaceJuryGateResult(rejected = true, updatedDepthMap = depthSubjectMap)
+            }
+            return FaceJuryGateResult(
+                updatedDepthMap = depthSubjectMap,
+                updatedDepthFlatMetrics = depthFlatMetrics,
+                confirmedFace = confirmedFace
+            )
+        }
+
+        var verdict = juryEval.verdict
+        val initialWideProbs = juryEval.wideScores?.let {
+            SubjectVerificationJury.softmax(it, juryEval.temperature)
+        }
+        val wideFakeProb = if (initialWideProbs != null && initialWideProbs.isNotEmpty()) {
+            1f - initialWideProbs[0]
+        } else 0f
+        val needsLazyDepth = !verdict.reject &&
+            !isDepthFlatPlane &&
+            depthSubjectMap == null &&
+            depthSubjectEngine.isAvailable &&
+            (noYoloBody ||
+                deferredDepictedVeto ||
+                verdict.realHumanProb < SubjectVerificationJury.FACE_FLAT_UNSURE_PROB ||
+                wideFakeProb >= 0.45f)
+        if (needsLazyDepth) {
+            val dMap = depthSubjectEngine.computeDepthMap(bitmap)?.also { depthSubjectMap = it }
+            depthFlatMetrics = dMap?.measureFlatness(detectedBox)
+            isDepthFlatPlane = depthFlatMetrics?.isLikelyFlatPrintedPlane == true
+            if (isDepthFlatPlane || depthFlatMetrics?.isFlushOrRecessedInWall == true) {
+                verdict = juryEval.reevaluateWithDepth(
+                    isDepthFlatPlane = isDepthFlatPlane,
+                    hasStrongLivingCorroboration = false
+                )
+            }
+        }
+        val tP = juryEval.tightScores?.let { SubjectVerificationJury.softmax(it, juryEval.temperature) }
+        val wP = initialWideProbs
+        val wideRealProb = wP?.get(0) ?: verdict.realHumanProb
+        val isRecessedNoBodyPoster = !verdict.reject &&
+            noYoloBody &&
+            !confirmedHumanGroupScene &&
+            !hasStrongLivingCorroboration &&
+            depthFlatMetrics?.isFlushOrRecessedInWall == true &&
+            detectedBox.width < 0.16f &&
+            wideRealProb < 0.88f
+        val posterFallbackVeto = !verdict.reject &&
+            !isRecessedNoBodyPoster &&
+            noYoloBody &&
+            semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
+                source = bitmap,
+                faceBox = detectedBox,
+                checkPoster = true,
+                checkStatueOrDoll = false,
+                checkMonkey = false,
+                isDepthFlatPlane = isDepthFlatPlane || (depthFlatMetrics?.isFlushOrRecessedInWall == true)
+            )
+        val rejected = verdict.reject || isRecessedNoBodyPoster || posterFallbackVeto
+        val rejectReason = when {
+            verdict.reject -> verdict.reason
+            isRecessedNoBodyPoster -> "recessed-wall-noBody"
+            posterFallbackVeto -> "noBody-poster"
+            else -> "accept"
+        }
+        Log.d(
+            TAG,
+            "FaceJury ${item.name} reject=$rejected " +
+                "reason=$rejectReason " +
+                "real=${"%.2f".format(Locale.US, verdict.realHumanProb)} " +
+                "(t=${"%.2f".format(Locale.US, tP?.get(0) ?: -1f)},w=${"%.2f".format(Locale.US, wideRealProb)}) " +
+                "top=${verdict.topNonHuman}:${"%.2f".format(Locale.US, verdict.topNonHumanProb)} " +
+                "flat=$isDepthFlatPlane(j=${"%.3f".format(Locale.US, depthFlatMetrics?.depthJump ?: -1f)},s=${"%.3f".format(Locale.US, depthFlatMetrics?.innerStdDev ?: -1f)}) " +
+                "corrob=$hasStrongLivingCorroboration yolo=${"%.2f".format(Locale.US, yoloPersonScore)}"
+        )
+        if (rejected) {
+            emitTrace { "G2_DROP idx=$idx reason=faceJury:$rejectReason box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, verdict.realHumanProb)} top=${verdict.topNonHuman}:${"%.2f".format(Locale.US, verdict.topNonHumanProb)} flat=$isDepthFlatPlane yolo=${"%.2f".format(Locale.US, yoloPersonScore)} roll=${"%.0f".format(Locale.US, uprightJuryRollDeg)}" }
+            val keepDepicted = deferredDepictedVeto || hasPrintCue || isRecessedNoBodyPoster || posterFallbackVeto
+            if (keepDepicted && verdict.realHumanProb < 0.40f) rejectedDepictionsDelta++
+            return FaceJuryGateResult(
+                rejected = true,
+                keepDepictedFallback = keepDepicted,
+                updatedDepthMap = depthSubjectMap,
+                updatedDepthFlatMetrics = depthFlatMetrics,
+                rejectedDepictionsDelta = rejectedDepictionsDelta
+            )
+        }
+        val juryRealHumanProb = verdict.realHumanProb
+        val faceIsOnFlatSurface = isDepthFlatPlane || depthFlatMetrics?.isFlushOrRecessedInWall == true
+        if (deferredDepictedVeto && (juryRealHumanProb < 0.82f || isDepthFlatPlane)) {
+            if (juryRealHumanProb < 0.40f) rejectedDepictionsDelta++
+            emitTrace { "G2_DROP idx=$idx reason=depicted box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} flat=$isDepthFlatPlane" }
+            return FaceJuryGateResult(
+                rejected = true,
+                keepDepictedFallback = true,
+                updatedDepthMap = depthSubjectMap,
+                updatedDepthFlatMetrics = depthFlatMetrics,
+                rejectedDepictionsDelta = rejectedDepictionsDelta
+            )
+        }
+        if (deferredInsideAnimalVeto && (juryRealHumanProb < 0.82f || (cropAnimal?.animalMass ?: 1f) >= 0.20f)) {
+            emitTrace { "G2_DROP idx=$idx reason=insideAnimal box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} ani=${"%.2f".format(Locale.US, cropAnimal?.animalMass ?: -1f)}" }
+            return FaceJuryGateResult(
+                rejected = true,
+                updatedDepthMap = depthSubjectMap,
+                updatedDepthFlatMetrics = depthFlatMetrics,
+                rejectedDepictionsDelta = rejectedDepictionsDelta
+            )
+        }
+        val cleanJuryWinOnNonAnimalHuman = wholePhotoNonAnimalForJury &&
+            !isDepthFlatPlane &&
+            !deferredLocalToyVeto &&
+            !SmartObjectVocabulary.hasFigurineOrToyCue(subjectCropLabels, subjectSceneLabels) &&
+            verdict.topNonHumanProb < 0.22f &&
+            juryRealHumanProb >= verdict.topNonHumanProb * 2.2f
+        val hasLivingSkinAndMouth = subjectCropLabels.any { (l, s) -> l.equals("Skin", true) && s >= 0.80f } &&
+            subjectCropLabels.any { (l, s) -> l.equals("Mouth", true) && s >= 0.70f }
+        val isMonochromeCrop = subjectCropLabels.any { (l, s) ->
+            s >= 0.65f && (l.equals("Monochrome", true) || l.equals("Black and white", true))
+        }
+        val isHelmetedAthleteCrop = (cropAnimal?.sportsHelmetMass ?: 0f) >= 0.18f ||
+            subjectCropLabels.any { (l, s) -> l.equals("Helmet", true) && s >= 0.55f }
+        val hasMouthOrHumanAnatomy = mlKitHumanConf >= 0.65f ||
+            subjectCropLabels.any { (l, s) -> l.equals("Mouth", true) && s >= 0.65f }
+        val minDeferredRealProb = when {
+            deferredLargeGroupPrimateVeto -> 0.72f
+            deferredPrimateVeto -> 0.78f
+            cleanJuryWinOnNonAnimalHuman &&
+                confirmedHumanGroupScene &&
+                verdict.topNonHumanProb < 0.18f &&
+                juryRealHumanProb >= verdict.topNonHumanProb * 2.5f &&
+                ((isMonochromeCrop && hasLivingSkinAndMouth) ||
+                    (isHelmetedAthleteCrop && yoloPersonScore >= 0.55f && hasMouthOrHumanAnatomy)) -> 0.39f
+            cleanJuryWinOnNonAnimalHuman &&
+                (yoloPersonScore >= 0.55f || (confirmedHumanGroupScene && mlKitHumanConf >= 0.75f)) -> 0.58f
+            else -> 0.72f
+        }
+        val unresolvedPrimateConflict = deferredPrimateVeto &&
+            ((!deferredLargeGroupPrimateVeto && faceIsOnFlatSurface) ||
+                verdict.topNonHumanProb > if (deferredLargeGroupPrimateVeto) 0.20f else 0.16f)
+        val smallFaceJuryCorroborated = !faceIsOnFlatSurface && !deferredLocalToyVeto &&
+            (depthFlatMetrics?.depthJump ?: 0f) >= 0.015f && verdict.topNonHumanProb < 0.15f &&
+            juryRealHumanProb >= 0.50f && juryRealHumanProb >= verdict.topNonHumanProb * 3f &&
+            smallCrowdFaceConfirmedProvider()
+        var usedSmallFaceJuryRecovery = false
+        if (deferredNonHumanVeto && (juryRealHumanProb < minDeferredRealProb || unresolvedPrimateConflict)) {
+            if (!smallFaceJuryCorroborated) {
+                if (juryRealHumanProb < 0.40f) rejectedDepictionsDelta++
+                emitTrace { "G2_DROP idx=$idx reason=deferredNonHuman box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, juryRealHumanProb)} ml=${subjectCropLabels.take(3)}" }
+                return FaceJuryGateResult(
+                    rejected = true,
+                    updatedDepthMap = depthSubjectMap,
+                    updatedDepthFlatMetrics = depthFlatMetrics,
+                    rejectedDepictionsDelta = rejectedDepictionsDelta
+                )
+            }
+            usedSmallFaceJuryRecovery = true
+            emitTrace { "G2_KEEP_SMALL idx=$idx reason=juryCorroboration" }
+        }
+        if (!confirmedFace &&
+            cand.hasStrongNeuralDetector &&
+            (cand.scrfdConfidence ?: 0f) >= 0.64f &&
+            verdict.realHumanProb >= 0.68f &&
+            (yoloPersonScore >= 0.48f || (confirmedHumanGroupScene && verdict.realHumanProb >= 0.72f))
+        ) {
+            confirmedFace = true
+        }
+        return FaceJuryGateResult(
+            rejected = false,
+            updatedDepthMap = depthSubjectMap,
+            updatedDepthFlatMetrics = depthFlatMetrics,
+            rejectedDepictionsDelta = rejectedDepictionsDelta,
+            juryRealHumanProb = juryRealHumanProb,
+            faceIsOnFlatSurface = faceIsOnFlatSurface,
+            siglipAgeAssessment = juryEval.ageAssessment,
+            confirmedFace = confirmedFace,
+            smallFaceJuryCorroborated = smallFaceJuryCorroborated,
+            usedSmallFaceJuryRecovery = usedSmallFaceJuryRecovery
+        )
+    }
+
+    /** Deduplicates same-photo faces, computes U2-Net-P/DepthV2 salience, and runs SigLIP 2 role tie-breakers. */
+    private fun classifyPreparedFacesSalienceAndRoles(
+        bitmap: Bitmap,
+        candidates: List<FaceEmbeddingEngine.DetectedFaceCandidate>,
+        rawPrepared: List<PreparedPhotoFace>,
+        preservedHumanFaces: List<DetectedFaceEntity>,
+        activeScene: SemanticSegmentationEngine.SceneOverview?,
+        subjectSaliencyMap: SubjectSaliencyEngine.SaliencyMap?,
+        depthSubjectMap: DepthSubjectEngine.DepthMap?,
+        wholePhotoMlLabels: List<Pair<String, Float>>,
+        mediaProvenance: FaceClusteringEngine.MediaProvenance,
+        rejectedDepictions: Int,
+        isDiningGroup: Boolean,
+        hasGroupEvidence: Boolean,
+        hasPrintCue: Boolean,
+        hasToyCue: Boolean,
+        imgW: Float,
+        imgH: Float,
+        maxDimPx: Float,
+        stagedCrops: MutableSet<String>?
+    ): SalienceClassificationResult? {
 
         // Same-photo identity dedup: collapse overlapping detections of the SAME physical face
         // (against both preserved faces and sibling passes in this photo) so one face NEVER spawns
@@ -7332,7 +7822,7 @@ class SmartRecognitionManager(
                 }
             }
         }
-        if (dedupedPrepared.isEmpty()) return emptyList()
+        if (dedupedPrepared.isEmpty()) return null
 
         // Classify foreground subjects vs background crowd strangers using the already-computed
         // U2-Net-P AI Subject Saliency map + geometric & focus cues: background passersby STILL
@@ -7600,6 +8090,36 @@ class SmartRecognitionManager(
                 isVerifiedGroupPeer = recoverVerifiedPeer
             )
         }
+        return SalienceClassificationResult(
+            prepared = prepared,
+            salienceByFaceIdx = salienceByFaceIdx,
+            isPrintedPortraitLayout = isPrintedPortraitLayout,
+            isNonCameraClutterPhoto = isNonCameraClutterPhoto
+        )
+    }
+
+    /** Phase B cluster matching, 1-to-1 Hungarian assignment, new cluster creation, and entity mapping. */
+    private fun assignPreparedFacesToClusters(
+        item: MediaItem,
+        now: Long,
+        clusters: LinkedHashMap<String, MutableClusterState>,
+        dirtyClusterIds: LinkedHashSet<String>,
+        savedMemoryLookup: SavedMemoryLookup,
+        photoCity: String?,
+        frameSuffix: String,
+        alreadyAssignedPersonIds: Set<String>,
+        previousFramePersonIds: Set<String>,
+        stagedCrops: MutableSet<String>?,
+        outBackgroundMemories: MutableList<BackgroundFaceMemoryEntity>?,
+        mediaProvenance: FaceClusteringEngine.MediaProvenance,
+        prepared: List<PreparedPhotoFace>,
+        salienceByFaceIdx: Map<Int, FaceClusteringEngine.FaceSalienceDecision>,
+        isPrintedPortraitLayout: Boolean,
+        isNonCameraClutterPhoto: Boolean,
+        hasNamedHuman: Boolean,
+        hasGroupEvidence: Boolean,
+        singleFaceInPhoto: Boolean
+    ): List<DetectedFaceEntity> {
 
         val photoEpochMs = item.createdTimeEpochMs
         val usedPersonIdsInPhoto = HashSet<String>(prepared.size + alreadyAssignedPersonIds.size).apply {
@@ -8284,7 +8804,16 @@ class SmartRecognitionManager(
         val imgH = bitmap.height
         if (imgW < 64 || imgH < 64) return emptyList()
 
-        val animalScene = sceneOverview ?: semanticSegmentationEngine.analyzeScene(bitmap)
+        val animalScene = sceneOverview ?: if (shouldRunSceneSegmentation(
+                detectedFaceCount = humanFaceBoxes.size,
+                rawMlLabels = rawMlLabels,
+                wholeAnimal = wholeAnimal
+            )
+        ) {
+            semanticSegmentationEngine.analyzeScene(bitmap)
+        } else {
+            null
+        }
         if (!PetRecognitionEngine.shouldRunMultiPetLocalization(
                 wholeAnimal = wholeAnimal,
                 rawMlLabels = rawMlLabels,
@@ -8339,10 +8868,19 @@ class SmartRecognitionManager(
             rawMlLabels.any { (lbl, conf) ->
                 conf >= 0.48f && lbl.trim().lowercase(Locale.US) in PET_UPGRADE_SCENE_LABELS
             }
-        val hasClearSingleMaskPet = semanticAnimalRegions.size == 1 &&
-            semanticAnimalRegions[0].meanAnimalProb >= 0.72f &&
-            semanticAnimalRegions[0].box.area >= 0.14f &&
-            wholeAnimal?.dominant != AnimalTaxonomy.Group.BIRD
+        val singleSem = semanticAnimalRegions.singleOrNull()
+        val hasClearSingleMaskPet = singleSem != null &&
+            wholeAnimal?.dominant != AnimalTaxonomy.Group.BIRD &&
+            (
+                (singleSem.meanAnimalProb >= 0.72f && singleSem.box.area >= 0.14f) ||
+                    (humanFaceBoxes.isEmpty() &&
+                        (singleSem.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
+                            singleSem.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG) &&
+                        singleSem.meanAnimalProb >= 0.65f &&
+                        rawMlLabels.none { (lbl, conf) ->
+                            conf >= 0.40f && lbl.trim().lowercase(Locale.US) in setOf("bird", "parrot", "parakeet", "macaw", "flock")
+                        })
+                )
         if (!hasClearSingleMaskPet && semanticAnimalRegions.size <= 1 && hasStrongPetOrBirdCue) {
             val zoomBands = SemanticSegmentationEngine.computeMultiPetZoomSearchBands(humanFaceBoxes)
             for (band in zoomBands) {
@@ -8354,7 +8892,21 @@ class SmartRecognitionManager(
                 )
                 for (hit in zoomedHits) {
                     val alreadyCovered = semanticAnimalRegions.any { ex ->
-                        PersonMemoryEngine.computeIoU(ex.box, hit.box) >= 0.45f
+                        if (PersonMemoryEngine.computeIoU(ex.box, hit.box) >= 0.45f) return@any true
+                        if (ex.cocoClassId != hit.cocoClassId) return@any false
+                        val minArea = minOf(ex.box.area, hit.box.area).coerceAtLeast(1e-6f)
+                        val boxContainment = PetRecognitionEngine.computeIntersectionArea(ex.box, hit.box) / minArea
+                        if (boxContainment < 0.72f) return@any false
+                        if (boxContainment >= 0.85f) return@any true
+                        val maskCont = if (ex.foregroundMask != null && hit.foregroundMask != null &&
+                            ex.maskWidth >= 8 && ex.maskHeight >= 8 && hit.maskWidth >= 8 && hit.maskHeight >= 8
+                        ) {
+                            SemanticSegmentationEngine.computeTwoMaskedBoxesOverlap(
+                                boxA = ex.box, maskA = ex.foregroundMask, wA = ex.maskWidth, hA = ex.maskHeight,
+                                boxB = hit.box, maskB = hit.foregroundMask, wB = hit.maskWidth, hB = hit.maskHeight
+                            ).second
+                        } else 0f
+                        maskCont >= 0.60f
                     }
                     if (!alreadyCovered) {
                         semanticAnimalRegions.add(hit)
@@ -8513,9 +9065,15 @@ class SmartRecognitionManager(
                 } else null
                 if (det != null) {
                     val alreadyAcceptedSameBox = rawDetections.any { ex ->
-                        ex.species == det.species &&
-                            PersonMemoryEngine.computeIoU(ex.box, region.box) >= 0.72f &&
-                            (!region.fromSemanticMask || ex.fromSemanticMask)
+                        ex.species == det.species && (!region.fromSemanticMask || ex.fromSemanticMask) && (
+                            PersonMemoryEngine.computeIoU(ex.box, region.box) >= 0.72f ||
+                                (!region.fromSemanticMask && ex.fromSemanticMask && (
+                                    PersonMemoryEngine.computeIoU(ex.box, region.box) >= 0.52f ||
+                                        (PetRecognitionEngine.computeIntersectionArea(ex.box, region.box) /
+                                            minOf(ex.box.area, region.box.area).coerceAtLeast(1e-6f) >= 0.80f &&
+                                            region.box.area <= ex.box.area * 1.75f)
+                                    ))
+                            )
                     }
                     if (alreadyAcceptedSameBox) continue
                     val isWeakOrRepeatedYolo = (cropDetection == null) ||
@@ -8529,6 +9087,15 @@ class SmartRecognitionManager(
                         analysis = subAnalysis,
                         lowerMlLabels = lowerRawMl
                     )
+                    val strongDualConfirm = !overlapsConfusableLivestock &&
+                        !hasLivestockOrZooInScene &&
+                        hasStrongDualDetectorPetConfirmation(
+                            species = det.species,
+                            semReg = semReg,
+                            probs = subProbs,
+                            analysis = subAnalysis,
+                            hasConfirmedSameSpeciesPeer = false
+                        )
                     var resolvedSpecies = det.species
                     var resolvedJuryVerdict: SubjectVerificationJury.PetVerdict? = null
                     val allowTightFastPath = !overlapsConfusableLivestock &&
@@ -8541,7 +9108,8 @@ class SmartRecognitionManager(
                             petBox = region.box,
                             claimedSpecies = det.species,
                             hasLivestockOrZooInScene = hasLivestockOrZooInScene,
-                            allowTightFastPath = allowTightFastPath
+                            allowTightFastPath = allowTightFastPath,
+                            strongDualDetectorConfirmation = strongDualConfirm
                         )
                         resolvedJuryVerdict = juryVerdict
                         if (juryVerdict != null) {
@@ -8579,7 +9147,7 @@ class SmartRecognitionManager(
                                     "dom=${"%.2f".format(Locale.US, juryVerdict.domesticPetProb)} topNon=${juryVerdict.topNonPet}:${"%.2f".format(Locale.US, juryVerdict.topNonPetProb)} " +
                                     "win=${juryVerdict.resolvedDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.resolvedDomesticProb)} " +
                                     "run=${juryVerdict.runnerUpDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.runnerUpDomesticProb)} " +
-                                    "t=${juryVerdict.tightTopDomesticConcept} w=${juryVerdict.wideTopDomesticConcept}"
+                                    "t=${juryVerdict.tightTopDomesticConcept} w=${juryVerdict.wideTopDomesticConcept} dual=$strongDualConfirm"
                             }
                             juryVerdict.reject || failedConfusableDoubleLock
                         } else {
@@ -8650,14 +9218,32 @@ class SmartRecognitionManager(
                     hasConfirmedSameSpeciesPeer = true
                 ) ?: continue
                 if (semReg == null && peerDet.confidence < 0.30f) continue
+                val peerStrongDualConfirm = !hasLivestockOrZooInScene &&
+                    hasStrongDualDetectorPetConfirmation(
+                        species = peerDet.species,
+                        semReg = semReg,
+                        probs = subProbs,
+                        analysis = subAnalysis,
+                        hasConfirmedSameSpeciesPeer = true
+                    )
                 val peerJuryVerdict = if (semanticSearchEngine.isAvailable) {
                     semanticSearchEngine.verifyPetWithJury(
                         source = bitmap,
                         petBox = region.box,
                         claimedSpecies = peerDet.species,
-                        hasLivestockOrZooInScene = hasLivestockOrZooInScene
+                        hasLivestockOrZooInScene = hasLivestockOrZooInScene,
+                        strongDualDetectorConfirmation = peerStrongDualConfirm
                     )
                 } else null
+                if (peerJuryVerdict != null) {
+                    emitTrace {
+                        "PET_JURY(peer) box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
+                            "claimed=${peerDet.species} rej=${peerJuryVerdict.reject}(${peerJuryVerdict.reason}) " +
+                            "dom=${"%.2f".format(Locale.US, peerJuryVerdict.domesticPetProb)} topNon=${peerJuryVerdict.topNonPet}:${"%.2f".format(Locale.US, peerJuryVerdict.topNonPetProb)} " +
+                            "win=${peerJuryVerdict.resolvedDomesticConcept}:${"%.2f".format(Locale.US, peerJuryVerdict.resolvedDomesticProb)} " +
+                            "t=${peerJuryVerdict.tightTopDomesticConcept} w=${peerJuryVerdict.wideTopDomesticConcept}"
+                    }
+                }
                 if (peerJuryVerdict?.reject == true) continue
                 if (!PetRecognitionEngine.passesPrimateScenePetCheck(
                         species = peerDet.species,
@@ -8812,7 +9398,20 @@ class SmartRecognitionManager(
                         boxB = b.box, maskB = mb, wB = b.maskWidth, hB = b.maskHeight
                     )
                 } else null
-            }
+            },
+            maskContainmentProvider = { a, b ->
+                val ma = a.foregroundMask
+                val mb = b.foregroundMask
+                if (a.fromSemanticMask && b.fromSemanticMask && ma != null && mb != null &&
+                    a.maskWidth >= 8 && a.maskHeight >= 8 && b.maskWidth >= 8 && b.maskHeight >= 8
+                ) {
+                    SemanticSegmentationEngine.computeTwoMaskedBoxesOverlap(
+                        boxA = a.box, maskA = ma, wA = a.maskWidth, hA = a.maskHeight,
+                        boxB = b.box, maskB = mb, wB = b.maskWidth, hB = b.maskHeight
+                    ).second
+                } else null
+            },
+            isSemanticMaskOf = { it.fromSemanticMask }
         )
         // A classifier can suggest a species anywhere within a tile. Use the traced instance
         // to locate it, including a second zoom for smaller cats/dogs or large unmasked regions.
@@ -9000,7 +9599,20 @@ class SmartRecognitionManager(
                         boxB = b.box, maskB = mb, wB = b.maskWidth, hB = b.maskHeight
                     )
                 } else null
-            }
+            },
+            maskContainmentProvider = { a, b ->
+                val ma = a.foregroundMask
+                val mb = b.foregroundMask
+                if (a.fromSemanticMask && b.fromSemanticMask && ma != null && mb != null &&
+                    a.maskWidth >= 8 && a.maskHeight >= 8 && b.maskWidth >= 8 && b.maskHeight >= 8
+                ) {
+                    SemanticSegmentationEngine.computeTwoMaskedBoxesOverlap(
+                        boxA = a.box, maskA = ma, wA = a.maskWidth, hA = a.maskHeight,
+                        boxB = b.box, maskB = mb, wB = b.maskWidth, hB = b.maskHeight
+                    ).second
+                } else null
+            },
+            isSemanticMaskOf = { it.fromSemanticMask }
         )
         if (deduped.isEmpty()) return emptyList()
 
@@ -9924,11 +10536,14 @@ class SmartRecognitionManager(
 
             try {
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
+                val faceTask = faceDetector.process(inputImage)
+                val labelTask = imageLabeler.process(inputImage)
+                val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                 val facesResult = runCatching {
-                    Tasks.await(faceDetector.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    Tasks.await(faceTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                 }
                 val labelsResult = runCatching {
-                    Tasks.await(imageLabeler.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    Tasks.await(labelTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                 }
                 val faceErr = facesResult.exceptionOrNull()
                 val labelErr = labelsResult.exceptionOrNull()
@@ -9948,7 +10563,6 @@ class SmartRecognitionManager(
 
                 val pass1Faces = facesResult.getOrDefault(emptyList())
                 val rawMlLabels = labelsResult.getOrDefault(emptyList()).map { it.text to it.confidence }
-                val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                 val wholeAnimal = wholeProbs?.let { AnimalTaxonomy.analyze(it) }
                 val backfillProvenance = mediaProvenanceFor(item, bitmap, entry.semanticEmbeddingBlob)
 
@@ -11644,8 +12258,8 @@ class SmartRecognitionManager(
             Bitmap.createScaledBitmap(tightCrop, targetSize, targetSize, true)
         }
         return try {
-            // Skip redundant EfficientNet auxiliary pass when DINOv2 is active (~35% faster pet scans!)
-            val effNetEmb = if (petVisualEngine.isDinoPreferred) {
+            // Skip redundant EfficientNet auxiliary pass when DINOv2 is loaded (~35% faster pet scans!)
+            val effNetEmb = if (petVisualEngine.ensureDinoReady()) {
                 null
             } else {
                 objectEngine.computeMaskedVisualEmbedding(
@@ -13143,6 +13757,60 @@ class SmartRecognitionManager(
         PetRecognitionEngine.PetSpecies.BIRD -> {
             (cocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD && semanticScore >= 0.35f) ||
                 analysis.massOf(AnimalTaxonomy.Group.BIRD) >= 0.45f
+        }
+    }
+
+    /**
+     * Strict dual-detector confirmation used by [SubjectVerificationJury.judgePet] so a held or
+     * hand-fed domestic pet confirmed by BOTH YOLO instance segmentation AND EfficientNet-Lite2
+     * is not falsely vetoed solely by surrounding owner-hand / cup `PERSON` / `NO_ANIMAL` clutter.
+     */
+    private fun hasStrongDualDetectorPetConfirmation(
+        species: PetRecognitionEngine.PetSpecies,
+        semReg: SemanticSegmentationEngine.SemanticAnimalRegion?,
+        probs: FloatArray,
+        analysis: AnimalTaxonomy.Analysis,
+        hasConfirmedSameSpeciesPeer: Boolean
+    ): Boolean {
+        if (semReg == null) return false
+        if (analysis.humanCueMass >= 0.25f ||
+            analysis.fakeFaceMass >= 0.15f ||
+            analysis.massOf(AnimalTaxonomy.Group.HOOFED) >= 0.04f ||
+            analysis.massOf(AnimalTaxonomy.Group.BEAR) >= 0.04f ||
+            analysis.primateMass >= 0.03f ||
+            (probs.size > 850 && probs[850] >= 0.10f)
+        ) {
+            return false
+        }
+        return when (species) {
+            PetRecognitionEngine.PetSpecies.BIRD -> {
+                val birdMass = analysis.massOf(AnimalTaxonomy.Group.BIRD)
+                val parrotMass = birdMass * analysis.parrotShareOfBirds
+                val nonParrotBirdMass = (birdMass - parrotMass).coerceAtLeast(0f)
+                semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD &&
+                    analysis.dominant == AnimalTaxonomy.Group.BIRD &&
+                    nonParrotBirdMass < 0.08f &&
+                    ((semReg.meanAnimalProb >= 0.35f && parrotMass >= 0.36f && analysis.parrotShareOfBirds >= 0.75f) ||
+                        (semReg.meanAnimalProb >= 0.22f && parrotMass >= 0.50f && analysis.parrotShareOfBirds >= 0.82f) ||
+                        (hasConfirmedSameSpeciesPeer && semReg.meanAnimalProb >= 0.22f && parrotMass >= 0.28f && analysis.parrotShareOfBirds >= 0.72f))
+            }
+            PetRecognitionEngine.PetSpecies.CAT -> {
+                semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT &&
+                    semReg.meanAnimalProb >= 0.55f &&
+                    analysis.dominant == AnimalTaxonomy.Group.CAT &&
+                    analysis.massOf(AnimalTaxonomy.Group.CAT) >= 0.42f &&
+                    analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) < 0.04f
+            }
+            PetRecognitionEngine.PetSpecies.DOG -> {
+                semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG &&
+                    semReg.meanAnimalProb >= 0.55f &&
+                    analysis.dominant == AnimalTaxonomy.Group.DOG &&
+                    analysis.massOf(AnimalTaxonomy.Group.DOG) >= 0.45f &&
+                    analysis.massOf(AnimalTaxonomy.Group.WILD_CANINE) < 0.05f
+            }
+            PetRecognitionEngine.PetSpecies.RABBIT,
+            PetRecognitionEngine.PetSpecies.GUINEA_PIG,
+            PetRecognitionEngine.PetSpecies.SMALL_PET -> false
         }
     }
 
@@ -15602,17 +16270,19 @@ class SmartRecognitionManager(
             val cleanupPaths = mutableSetOf<String>()
             try {
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
+                val faceTask = faceDetector.process(inputImage)
+                val labelTask = imageLabeler.process(inputImage)
+                val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                 val facesResult = runCatching {
-                    Tasks.await(faceDetector.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    Tasks.await(faceTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                 }
                 val labelsResult = runCatching {
-                    Tasks.await(imageLabeler.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    Tasks.await(labelTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                 }
                 if (facesResult.isFailure || labelsResult.isFailure) return@withContext 0
 
                 val detectedFaces = facesResult.getOrDefault(emptyList())
                 val rawMlLabels = labelsResult.getOrDefault(emptyList()).map { it.text to it.confidence }
-                val wholeProbs = objectEngine.classifyProbabilities(bitmap)
                 val wholeAnimal = wholeProbs?.let { AnimalTaxonomy.analyze(it) }
                 val mergedObjects = mergePhotoLabels(rawMlLabels, wholeProbs, wholeAnimal)
                 val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
@@ -17800,16 +18470,18 @@ class SmartRecognitionManager(
                 if (scannedDHashes.any { FaceClusteringEngine.dHashHammingDistance(it, frameHash) <= 5 }) continue
                 val frameSuffix = "_v${frameIdx + 1}"
                 val inputImage = InputImage.fromBitmap(frameBmp, 0)
+                val faceTask = faceDetector.process(inputImage)
+                val labelTask = imageLabeler.process(inputImage)
+                val wholeProbs = objectEngine.classifyProbabilities(frameBmp)
                 val faceResult = runCatching {
-                    Tasks.await(faceDetector.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    Tasks.await(faceTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                 }
                 val labelResult = runCatching {
-                    Tasks.await(imageLabeler.process(inputImage), ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                    Tasks.await(labelTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
                         .map { it.text to it.confidence }
                 }
                 val mlFaces = faceResult.getOrDefault(emptyList())
                 val rawMlLabels = labelResult.getOrDefault(emptyList())
-                val wholeProbs = objectEngine.classifyProbabilities(frameBmp)
                 val wholeAnimal = wholeProbs?.let { AnimalTaxonomy.analyze(it) }
 
                 val frameW = frameBmp.width.toFloat().coerceAtLeast(1f)

@@ -35,8 +35,8 @@ $models = @(
     },
     @{
         Name = 'pet_embedder_dinov2_small_int8.onnx'
-        Cache = Join-Path $cacheDir 'dinov2_small_int8.onnx'
-        Url = 'https://huggingface.co/onnx-community/dinov2-small-ONNX/resolve/main/onnx/model_int8.onnx'
+        Cache = Join-Path $cacheDir 'dinov2_small_uint8.onnx'
+        Url = 'https://huggingface.co/onnx-community/dinov2-small-ONNX/resolve/main/onnx/model_uint8.onnx'
         MinBytes = 20000000
     },
     @{

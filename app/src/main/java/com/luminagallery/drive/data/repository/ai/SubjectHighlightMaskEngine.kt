@@ -1017,7 +1017,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 return null
             }
             val opts = Interpreter.Options().apply {
-                setNumThreads(2)
+                setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
                 setUseXNNPACK(true)
             }
             Interpreter(buf, opts).also { selfieInterpreter = it }
@@ -1046,11 +1046,19 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 return null
             }
             val createdEnc = enc ?: OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2, minimizeMemory = true)
+                OnnxRuntimeSupport.configureSessionOptions(
+                    opts,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    minimizeMemory = true
+                )
                 env.createSession(encFile.absolutePath, opts).also { samEncoder = it }
             }
             val createdDec = dec ?: OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(opts, intraOpThreads = 2, minimizeMemory = true)
+                OnnxRuntimeSupport.configureSessionOptions(
+                    opts,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    minimizeMemory = true
+                )
                 env.createSession(decFile.absolutePath, opts).also { samDecoder = it }
             }
             createdEnc to createdDec
