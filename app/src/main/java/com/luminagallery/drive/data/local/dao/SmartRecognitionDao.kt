@@ -33,6 +33,13 @@ data class ClusterFaceRow(
 
 data class FaceEmbeddingRow(val faceId: String, val embeddingBlob: ByteArray)
 
+data class EventParticipant(val itemId: String, val personId: String, val photoEpochMs: Long)
+
+data class RecoveryFrameRow(
+    val itemId: String, val dateModifiedMs: Long, val faceCount: Int, val petCount: Int,
+    val faceScanRevision: Int, val labelsCsv: String
+)
+
 data class ChildFaceLocation(
     val itemId: String,
     val photoEpochMs: Long,
@@ -233,6 +240,17 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM detected_faces WHERE personId IS NULL AND isExcludedByUser = 0 AND faceId GLOB '*$UNLINKED_BACKGROUND_FACE_SUFFIX'")
     suspend fun getUnlinkedActiveFacesSync(): List<DetectedFaceEntity>
 
+    // Only independent, trusted sightings can corroborate an earlier uncertain face.
+    @Query("""
+        SELECT f.itemId, f.personId, f.photoEpochMs FROM detected_faces f
+        JOIN person_clusters p ON p.personId = f.personId
+        WHERE p.entityKind = 'HUMAN' AND p.isHidden = 0 AND f.isExcludedByUser = 0
+          AND (f.isUserConfirmed = 1 OR (f.isNoDrift = 0 AND f.qualityScore >= 0.45))
+          AND f.photoEpochMs > 0
+        ORDER BY f.photoEpochMs, f.itemId
+    """)
+    suspend fun trustedEventParticipants(): List<EventParticipant>
+
     @Upsert
     suspend fun upsertFaces(faces: List<DetectedFaceEntity>)
 
@@ -281,6 +299,15 @@ interface SmartRecognitionDao {
 
     @Query("SELECT itemId, dateModifiedMs, faceCount, labelsCsv, labelSearchTokens, isDriveItem, indexedAtEpochMs FROM photo_smart_index")
     suspend fun getAllSmartIndexMeta(): List<SmartIndexMetaRow>
+
+    @Query("""
+        SELECT i.itemId, i.dateModifiedMs, i.faceCount, i.faceScanRevision, i.labelsCsv,
+               (SELECT COUNT(*) FROM detected_faces f JOIN person_clusters p ON p.personId = f.personId
+                WHERE f.itemId = i.itemId AND f.isExcludedByUser = 0 AND p.isHidden = 0
+                  AND p.entityKind != 'HUMAN') AS petCount
+        FROM photo_smart_index i WHERE i.isDriveItem = 0
+    """)
+    suspend fun localRecoveryFrames(): List<RecoveryFrameRow>
 
     @Query("SELECT itemId, dateModifiedMs, isDriveItem FROM photo_smart_index")
     suspend fun getIndexedItemStamps(): List<IndexedItemStampRow>
@@ -433,7 +460,7 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM background_face_memory ORDER BY qualityScore DESC")
     suspend fun getAllBackgroundFaceMemories(): List<BackgroundFaceMemoryEntity>
 
-    @Query("SELECT * FROM background_face_memory ORDER BY qualityScore DESC LIMIT :limit OFFSET :offset")
+    @Query("SELECT * FROM background_face_memory ORDER BY qualityScore DESC, bgFaceId LIMIT :limit OFFSET :offset")
     suspend fun getBackgroundFaceMemoriesPage(limit: Int, offset: Int): List<BackgroundFaceMemoryEntity>
 
     @Query("SELECT COUNT(*) FROM background_face_memory")

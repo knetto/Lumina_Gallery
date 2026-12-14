@@ -14,6 +14,8 @@ import android.os.Bundle
 import androidx.core.content.FileProvider
 import androidx.room.Room
 import com.luminagallery.drive.data.local.GalleryDatabase
+import com.luminagallery.drive.data.local.entity.BackgroundFaceMemoryEntity
+import com.luminagallery.drive.data.local.entity.UNLINKED_BACKGROUND_FACE_SUFFIX
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
@@ -67,6 +69,7 @@ class RecognitionBenchmark : Instrumentation() {
                 "petCrop" -> checkPetAvatarOwnership()
                 "semanticCache" -> runBlocking { checkSemanticCacheWrites() }
                 "confirmation" -> runBlocking { checkConfirmationLearning() }
+                "recovery" -> runBlocking { checkRetroactiveRecovery() }
                 "faceScanMigration" -> runBlocking { checkFaceScanMigration() }
                 else -> runBlocking { scanFixtures() }
             }
@@ -193,6 +196,55 @@ class RecognitionBenchmark : Instrumentation() {
             db.close()
         }
         return 3
+    }
+
+    private suspend fun checkRetroactiveRecovery(): Int {
+        val app = targetContext.applicationContext as LuminaApplication
+        val db = Room.inMemoryDatabaseBuilder(app, GalleryDatabase::class.java).build()
+        val c = app.container
+        val manager = SmartRecognitionManager(app, db, c.localMediaRepository, c.offlineMediaManager,
+            c.preferencesManager, c.okHttpClient, c.driveApiService, c.networkMonitor)
+        try {
+            val dao = db.smartRecognitionDao()
+            val t = 10_000_000L
+            fun vector(i: Int) = FaceClusteringEngine.encodeEmbedding(FloatArray(512).also { it[i] = 1f })
+            val query = FaceClusteringEngine.encodeEmbedding(FloatArray(512).also {
+                it[0] = 0.53f
+                it[2] = kotlin.math.sqrt(1f - it[0] * it[0])
+            })
+            val companion = PersonClusterEntity("A", name = "", centroidBlob = vector(1),
+                sampleCount = 3, updatedAtEpochMs = t)
+            dao.upsertPerson(companion)
+            val a = DetectedFaceEntity("old-a", "old", "A", vector(1), .1f, .1f, .2f, .2f,
+                .9f, null, detectedAtEpochMs = t, photoEpochMs = t)
+            val uncertain = a.copy(faceId = "old-b$UNLINKED_BACKGROUND_FACE_SUFFIX", personId = null,
+                embeddingBlob = query, bboxLeft = .5f, bboxRight = .6f, isNoDrift = true)
+            val excluded = uncertain.copy(faceId = "excluded", itemId = "skip", isExcludedByUser = true)
+            dao.upsertFaces(listOf(a, uncertain, excluded))
+            val memory = BackgroundFaceMemoryEntity("1", "old", query, .5f, .1f, .6f, .2f,
+                .9f, detectedAtEpochMs = t, photoEpochMs = t)
+            dao.upsertBackgroundFaceMemories(listOf(memory, memory.copy(bgFaceId = "2",
+                itemId = "skip", embeddingBlob = vector(0))))
+            check(manager.promoteBackgroundMatchesForRecurringPeople() == 0)
+            val anchor = companion.copy(personId = "B", centroidBlob = vector(0), sampleCount = 2)
+            dao.upsertPerson(anchor)
+            for (i in 1..2) {
+                val later = a.copy(itemId = "new$i", faceId = "a$i", photoEpochMs = t + i * 60_000L)
+                dao.upsertFaces(listOf(later, later.copy(faceId = "b$i", personId = "B",
+                    bboxLeft = .5f, bboxRight = .6f, embeddingBlob = vector(0))))
+            }
+            check(manager.promoteBackgroundMatchesForRecurringPeople() == 1)
+            val recovered = checkNotNull(dao.getFaceById(uncertain.faceId))
+            check(recovered.personId == "B" && recovered.isNoDrift)
+            check(dao.getFaceById(excluded.faceId) == excluded)
+            check(dao.getFacesForPhotos(listOf("old")).size == 2)
+            check(dao.trustedEventParticipants().none { it.itemId == "old" && it.personId == "B" })
+            check(checkNotNull(dao.getPersonById("B")).centroidBlob.contentEquals(anchor.centroidBlob))
+            check(manager.promoteBackgroundMatchesForRecurringPeople() == 0)
+            return 1
+        } finally {
+            db.close()
+        }
     }
 
     private suspend fun checkConfirmationLearning(): Int {

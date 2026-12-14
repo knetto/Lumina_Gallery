@@ -184,6 +184,9 @@ fun SettingsScreen(
         if (uri != null) viewModel.exportLocalProfileBackup(uri)
     }
 
+    val adaFaceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importAdaFace(uri)
+    }
     val importBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -672,6 +675,26 @@ fun SettingsScreen(
                                     onClick = viewModel::downloadAiModelPack
                                 )
                             }
+                        }
+                        if (aiModelPackState is AiModelPackState.Ready ||
+                            uiState.aiDiagnostics.activeModelsSummary.contains("ArcFace R100")
+                        ) {
+                            val installed = uiState.aiDiagnostics.activeModelsSummary.contains("AdaFace IR50")
+                            OneUiDivider()
+                            OneUiActionRow(
+                                title = "AdaFace second opinion",
+                                subtitle = if (installed) "Installed · checks small faces against named or favorite people"
+                                else "Optional · select adaface_ir_50.onnx (174 MB) to check small faces on this device",
+                                enabled = !installed,
+                                trailingContent = if (installed) {
+                                    {
+                                        TextButton(onClick = viewModel::removeAdaFace) {
+                                            Text("Remove", fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                } else null,
+                                onClick = { adaFaceLauncher.launch(arrayOf("*/*")) }
+                            )
                         }
                     }
 

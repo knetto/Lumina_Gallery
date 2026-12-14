@@ -237,6 +237,48 @@ class AiModelPackManager(
     private val verifiedIndexFile: File
         get() = File(modelsDir, VERIFIED_MANIFEST_FILE)
 
+    /** Optional local import. A failed or interrupted copy leaves any working model intact. */
+    suspend fun importAdaFace(uri: android.net.Uri): Boolean = withContext(Dispatchers.IO) {
+        val temp = File.createTempFile("adaface-", ".part", modelsDir)
+        try {
+            val source = context.contentResolver.openInputStream(uri) ?: return@withContext false
+            source.use { input ->
+                temp.outputStream().use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    var remaining = AdaFaceVerifier.BYTES
+                    while (remaining > 0) {
+                        val read = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                        if (read <= 0) return@withContext false
+                        output.write(buffer, 0, read)
+                        remaining -= read
+                    }
+                    if (input.read() != -1) return@withContext false
+                }
+            }
+            if (computeSha256(temp)?.equals(AdaFaceVerifier.SHA256, ignoreCase = true) != true) return@withContext false
+            val target = File(modelsDir, AdaFaceVerifier.MODEL)
+            if (target.exists()) target.delete()
+            if (!temp.renameTo(target)) {
+                temp.copyTo(target, overwrite = true)
+                temp.delete()
+            }
+            AdaFaceVerifier.writeVerifiedStamp(modelsDir, target)
+            onModelsUpdated()
+            true
+        } finally {
+            temp.delete()
+        }
+    }
+
+    /** Removes the optional AdaFace model and its verification stamp so users can reclaim 174 MB. */
+    suspend fun removeAdaFace(): Boolean = withContext(Dispatchers.IO) {
+        val target = File(modelsDir, AdaFaceVerifier.MODEL)
+        val removed = !target.exists() || target.delete()
+        AdaFaceVerifier.deleteVerifiedStamp(modelsDir)
+        onModelsUpdated()
+        removed
+    }
+
     /**
      * Evaluates local persistent models immediately on IO, reusing any valid files already present
      * on disk, and starts a clean background sync of ONLY missing models when appropriate.

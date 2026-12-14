@@ -513,7 +513,13 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                             }
                         } else null
                         if (headVec != null && headVec.size == actualDim) {
-                            fuseDualCropPetVectors(bodyVec, headVec, headWeight = HEAD_CROP_FUSION_WEIGHT)
+                            // A silhouette's upper region can be a blanket, torso or another
+                            // animal. Reduce its influence when the two visual views disagree.
+                            val agreement = FaceClusteringEngine.fastCosineSimilarity(
+                                bodyVec, FaceClusteringEngine.computeInvNorm(bodyVec),
+                                headVec, FaceClusteringEngine.computeInvNorm(headVec)
+                            )
+                            fuseDualCropPetVectors(bodyVec, headVec, headWeight = headViewWeight(agreement, validMask != null))
                         } else {
                             bodyVec
                         }
@@ -672,6 +678,12 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         private const val IMAGENET_ZERO_G = 116
         private const val IMAGENET_ZERO_B = 104
         internal const val HEAD_CROP_FUSION_WEIGHT = 0.38f
+
+        internal fun headViewWeight(agreement: Float, masked: Boolean): Float {
+            if (!agreement.isFinite()) return 0f
+            val trust = ((agreement - 0.18f) / 0.44f).coerceIn(0f, 1f)
+            return HEAD_CROP_FUSION_WEIGHT * trust * if (masked) 1f else 0.75f
+        }
         internal const val MASKED_PATCH_POOL_WEIGHT = 0.08f
         private const val MEAN_R = 0.485f
         private const val MEAN_G = 0.456f

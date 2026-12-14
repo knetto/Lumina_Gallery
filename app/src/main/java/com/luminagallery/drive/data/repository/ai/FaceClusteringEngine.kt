@@ -7126,7 +7126,9 @@ object FaceClusteringEngine {
                     }
                     val anotherFaceWantsCol = (0 until fCount).any { k -> k != r && altAssign[k] == col }
                     val altMatchedSomethingElse = altAssign[r] in 0 until mCols || anotherFaceWantsCol
-                    val mustCheckAmbiguity = !allowBypass || eval.rawSim < bypassSim || anotherFaceWantsCol
+                    // A high score cannot break an exact tie between two profile assignments.
+                    val mustCheckAmbiguity = !allowBypass || eval.rawSim < bypassSim || anotherFaceWantsCol ||
+                        curWeight - altWeight <= 1e-6
                     if (mustCheckAmbiguity) {
                         val nonEligMargin = if (runnerUpEffNonEligible[r] > 0f) eval.effectiveSim - runnerUpEffNonEligible[r] else 1f
                         if (nonEligMargin < effectiveMinMargin) {
@@ -10245,7 +10247,8 @@ object FaceClusteringEngine {
         sightings: List<BackgroundMemorySighting>,
         excludedPhotoIdsByPerson: Map<String, Set<String>> = emptyMap(),
         maxPromotionsPerPerson: Int = 200,
-        rejectedPairs: Set<String> = emptySet()
+        rejectedPairs: Set<String> = emptySet(),
+        eventSupports: ((BackgroundMemorySighting, String) -> Boolean)? = null
     ): List<BatchBackgroundMemoryPromotion> {
         if (sightings.isEmpty()) return emptyList()
         val humanClusters = allClusters.filter {
@@ -10311,12 +10314,18 @@ object FaceClusteringEngine {
                 continue
             }
             val isCuratedWinner = winner.isNamed || winner.isFavorite || winner.isUserMerged
+            // A recurring adult with the same companion on two independent nearby shots can
+            // use the named-person floor. Context never picks the winner or bypasses a rival.
+            val corroborated = !isCuratedWinner && !sighting.ageBand.isYouth && !winner.ageBand.isYouth &&
+                !winnerEval.matchedBand.isYouth && sighting.qualityScore >= 0.45f &&
+                isArcFace512(sighting.embedding.size) && winnerEval.rawSim >= ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM &&
+                eventSupports?.invoke(sighting, winner.personId) == true
             if (!passesBackgroundIdentityFloor(
                     faceBand = sighting.ageBand,
                     targetBand = winner.ageBand,
                     embeddingDim = sighting.embedding.size,
                     eval = winnerEval,
-                    isCuratedUserPerson = isCuratedWinner
+                    isCuratedUserPerson = isCuratedWinner || corroborated
                 )
             ) {
                 continue

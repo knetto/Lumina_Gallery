@@ -225,14 +225,14 @@ class FaceEmbeddingEngine(private val context: Context) {
                 (if (nose != null) 1 else 0) +
                 (if (primaryMouthPoint != null) 1 else 0)
 
-        fun scaledTo(scaleX: Float, scaleY: Float): DetectedFaceCandidate {
+        fun scaledTo(scaleX: Float, scaleY: Float, offsetX: Float = 0f, offsetY: Float = 0f): DetectedFaceCandidate {
             fun FaceClusteringEngine.Point2D?.scale(): FaceClusteringEngine.Point2D? =
-                this?.let { FaceClusteringEngine.Point2D(it.x * scaleX, it.y * scaleY) }
+                this?.let { FaceClusteringEngine.Point2D(it.x * scaleX + offsetX, it.y * scaleY + offsetY) }
             return copy(
-                left = left * scaleX,
-                top = top * scaleY,
-                right = right * scaleX,
-                bottom = bottom * scaleY,
+                left = left * scaleX + offsetX,
+                top = top * scaleY + offsetY,
+                right = right * scaleX + offsetX,
+                bottom = bottom * scaleY + offsetY,
                 leftEye = leftEye.scale(),
                 rightEye = rightEye.scale(),
                 nose = nose.scale(),

@@ -1,5 +1,6 @@
 package com.luminagallery.drive.ui.screens.settings
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.Immutable
@@ -107,6 +108,7 @@ class SettingsViewModel(
     private val aiDiagnosticsFlow = MutableStateFlow(AiEngineDiagnostics())
     private val lastCrashReportFlow = MutableStateFlow<String?>(null)
     private val snackbarFlow = MutableStateFlow<String?>(null)
+    private val isAdaFaceBusy = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val storageStatsFlow = combine(
         coilCacheManager.diskUsageBytesFlow,
@@ -253,6 +255,49 @@ class SettingsViewModel(
 
     fun downloadAiModelPack() {
         aiModelPackManager.startManualDownload()
+    }
+
+    fun importAdaFace(uri: Uri) {
+        if (!isAdaFaceBusy.compareAndSet(false, true)) return
+        val am = appContext.getSystemService(ActivityManager::class.java)
+        if (am == null || am.isLowRamDevice) {
+            isAdaFaceBusy.set(false)
+            snackbarFlow.value = "AdaFace requires more memory than this device supports."
+            return
+        }
+        viewModelScope.launch {
+            snackbarFlow.value = "Verifying AdaFace…"
+            try {
+                if (aiModelPackManager.importAdaFace(uri)) {
+                    refreshAiDiagnostics()
+                    snackbarFlow.value = "AdaFace installed for small faces. Rescan a photo to try it."
+                } else {
+                    snackbarFlow.value = "Model verification failed. Choose Lumina’s adaface_ir_50.onnx file."
+                }
+            } catch (_: java.io.IOException) {
+                snackbarFlow.value = "Could not install AdaFace. Check the file and available storage."
+            } catch (_: SecurityException) {
+                snackbarFlow.value = "Could not read the selected model file."
+            } finally {
+                isAdaFaceBusy.set(false)
+            }
+        }
+    }
+
+    fun removeAdaFace() {
+        if (!isAdaFaceBusy.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                if (aiModelPackManager.removeAdaFace()) {
+                    refreshAiDiagnostics()
+                    snackbarFlow.value = "Removed AdaFace model (174 MB freed)."
+                } else {
+                    snackbarFlow.value = "Could not remove AdaFace model file."
+                }
+            } finally {
+                isAdaFaceBusy.set(false)
+            }
+        }
     }
 
     fun cancelAiModelPackDownload() {

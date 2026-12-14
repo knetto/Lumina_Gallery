@@ -311,7 +311,7 @@ internal object ScrfdFaceDecoder {
  *  - Excels across portraits, selfies with glasses/sunglasses, group photos, lighting extremes,
  *    and 3/4 poses while producing crisp 5-point landmarks calibrated for `w600k_mbf.onnx`.
  */
-internal class ScrfdFaceDetector(private val context: Context) {
+internal class ScrfdFaceDetector(private val context: Context, private val compactOnly: Boolean = false) {
 
     private val env get() = OrtEnvironment.getEnvironment()
     private var session: OrtSession? = null
@@ -321,7 +321,9 @@ internal class ScrfdFaceDetector(private val context: Context) {
     private var loadedModelName: String? = null
 
     val activeModelAssetName: String
-        get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
+        get() = if (compactOnly) MODEL_ASSET_NAME else CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
+
+    fun hasModelFile(): Boolean = hasAsset(activeModelAssetName)
 
     private fun hasAsset(assetName: String): Boolean =
         AiModelStorage.hasModel(context, assetName, minBytes = 1_000_000L)
@@ -354,14 +356,18 @@ internal class ScrfdFaceDetector(private val context: Context) {
 
     private var inputBuffers640: InputBuffers? = null
     private var inputBuffers320: InputBuffers? = null
+    private var groupBuffers: InputBuffers? = null
 
     private fun buffersForSize(inputSize: Int): InputBuffers = if (inputSize == HALF_INPUT_SIZE) {
         inputBuffers320 ?: InputBuffers(HALF_INPUT_SIZE).also { inputBuffers320 = it }
+    } else if (inputSize == GROUP_SIZE) {
+        groupBuffers ?: InputBuffers(GROUP_SIZE).also { groupBuffers = it }
     } else {
         inputBuffers640 ?: InputBuffers(SIZE).also { inputBuffers640 = it }
     }
 
     private fun materializeModelFile(): File? {
+        if (compactOnly) return materializeAssetFile(MODEL_ASSET_NAME)
         for (assetName in CANDIDATE_MODEL_ASSETS) {
             val file = materializeAssetFile(assetName)
             if (file != null) return file
@@ -414,7 +420,11 @@ internal class ScrfdFaceDetector(private val context: Context) {
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
         val detector = ensureSession() ?: return null
         if (outputNames.size < 9) return null
-        val effInputSize = if (inputSize == HALF_INPUT_SIZE) HALF_INPUT_SIZE else SIZE
+        val effInputSize = when {
+            inputSize == HALF_INPUT_SIZE -> HALF_INPUT_SIZE
+            inputSize == GROUP_SIZE -> GROUP_SIZE
+            else -> SIZE
+        }
         val effContentSize = contentSize.coerceIn(1, effInputSize)
         return try {
             val work = buffersForSize(effInputSize)
@@ -555,6 +565,12 @@ internal class ScrfdFaceDetector(private val context: Context) {
     }
 
     @Synchronized
+    fun releaseGroupBuffers() {
+        groupBuffers?.bitmap?.recycle()
+        groupBuffers = null
+    }
+
+    @Synchronized
     fun close() {
         runCatching { session?.close() }
         session = null
@@ -563,6 +579,8 @@ internal class ScrfdFaceDetector(private val context: Context) {
         inputBuffers640 = null
         inputBuffers320?.bitmap?.recycle()
         inputBuffers320 = null
+        groupBuffers?.bitmap?.recycle()
+        groupBuffers = null
     }
 
     companion object {
@@ -570,6 +588,7 @@ internal class ScrfdFaceDetector(private val context: Context) {
         const val MODEL_ASSET_NAME = "face_detection_scrfd_2.5g.onnx"
         private val CANDIDATE_MODEL_ASSETS = listOf(FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
         private const val SIZE = ScrfdFaceDecoder.INPUT_SIZE
-        private const val HALF_INPUT_SIZE = 320
+        internal const val HALF_INPUT_SIZE = 320
+        const val GROUP_SIZE = 960
     }
 }
