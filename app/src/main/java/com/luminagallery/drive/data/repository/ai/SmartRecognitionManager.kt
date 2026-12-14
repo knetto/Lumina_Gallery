@@ -7407,7 +7407,12 @@ class SmartRecognitionManager(
                 ((cand.scrfdConfidence ?: 0f) >= 0.70f &&
                     yoloPersonScore >= 0.62f &&
                     (aiDepthScore < 0f || aiDepthScore >= 0.30f) &&
-                    (juryRealHumanProb < 0f || juryRealHumanProb >= 0.78f))
+                    (juryRealHumanProb < 0f || juryRealHumanProb >= 0.78f)) ||
+                ((cand.scrfdConfidence ?: 0f) >= 0.72f &&
+                    cand.landmarkCompletenessCount >= 4 &&
+                    yoloPersonScore >= 0.58f &&
+                    aiSubjectSaliency >= 0.48f &&
+                    (juryRealHumanProb < 0f || juryRealHumanProb >= 0.62f))
             )
         val isConfirmedForegroundSubject = (
             (aiSubjectSaliency >= 0.65f || aiDepthScore >= 0.56f) &&
@@ -7464,7 +7469,17 @@ class SmartRecognitionManager(
             visualQualitySharpness >= 4.5f && visualQualityContrast >= 14f &&
             visualQualityEdgeAcuity >= 22f && visualQualityMinAxisEdgeAcuity >= 10f &&
             visualQualityMinAxisEdgeAcuity >= visualQualityMaxAxisEdgeAcuity * 0.45f
-        val canCheckBlurredGroupFace = canCheckShadowedDiningFace || canCheckVerifiedBackRowFace || canCheckDofGroupMember ||
+        val canCheckSalientBackRowGroupFace = blurry && confirmedHumanGroupScene && confirmedFace &&
+            isConfirmedForegroundSubject && !faceIsOnFlatSurface && !hasPrintCue && !hasToyCue && !isHairOnlyCrop &&
+            yoloPersonScore >= 0.58f && matchedPersonHeight >= 0.18f && aiSubjectSaliency >= 0.48f &&
+            (juryRealHumanProb < 0f || juryRealHumanProb >= 0.62f) &&
+            cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+            kotlin.math.abs(cand.eulerY) <= 34f && minOf(cand.width, cand.height) >= 16f &&
+            visualQualitySharpness >= 2.8f && visualQualityContrast >= 10.5f &&
+            visualQualityEdgeAcuity >= 13.0f && visualQualityMinAxisEdgeAcuity >= 7.0f &&
+            visualQualityMinAxisEdgeAcuity >= visualQualityMaxAxisEdgeAcuity * 0.45f
+        val canCheckBlurredGroupFace = canCheckShadowedDiningFace || canCheckVerifiedBackRowFace ||
+            canCheckDofGroupMember || canCheckSalientBackRowGroupFace ||
             (blurry && (hasGroupEvidence || strongForegroundPair) && confirmedFace &&
                 isConfirmedForegroundSubject && !faceIsOnFlatSurface &&
                 yoloPersonScore >= 0.65f && matchedPersonHeight >= 0.20f && juryRealHumanProb >= 0.65f &&
@@ -7565,6 +7580,7 @@ class SmartRecognitionManager(
         val groupBlurNormFloor = when {
             canCheckDofGroupMember && !canCheckShadowedDiningFace && !canCheckVerifiedBackRowFace -> 22.5f
             canCheckShadowedDiningFace -> 21f
+            canCheckSalientBackRowGroupFace && !canCheckVerifiedBackRowFace -> 19.0f
             else -> 20f
         }
         if (canCheckBlurredGroupFace && (!isFlagshipR50 || rawFeatureNorm < groupBlurNormFloor)) {
@@ -8068,8 +8084,10 @@ class SmartRecognitionManager(
             null
         }
         val hasLandmarkMlCue = hasLandmarkOrArchitectureMlCue(wholePhotoMlLabels)
-        val isLandmarkOrScenicNonPortraitScene = (incidentalSceneMargin != null && incidentalSceneMargin >= 0.015f) ||
-            (hasLandmarkMlCue && (incidentalSceneMargin == null || incidentalSceneMargin >= -0.005f))
+        val isLandmarkOrScenicNonPortraitScene = !(dedupedPrepared.size >= 5 && hasGroupEvidence) && (
+            (incidentalSceneMargin != null && incidentalSceneMargin >= 0.015f) ||
+                (hasLandmarkMlCue && (incidentalSceneMargin == null || incidentalSceneMargin >= -0.005f))
+            )
 
         val salienceInputs = ArrayList<FaceClusteringEngine.FaceSalienceInput>(
             dedupedPrepared.size + preservedHumanFaces.size

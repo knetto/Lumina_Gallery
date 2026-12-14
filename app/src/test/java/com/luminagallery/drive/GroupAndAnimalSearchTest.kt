@@ -1620,4 +1620,120 @@ class GroupAndAnimalSearchTest {
             )
         )
     }
+
+    @Test
+    fun backlitSoftBackRowMemberInCoherentGroupStaysPrimaryWhileFarRightWalkersRemainBystanders() {
+        fun member(
+            idx: Int,
+            cx: Float,
+            cy: Float,
+            w: Float,
+            h: Float,
+            sal: Float,
+            dep: Float,
+            yolo: Float,
+            pH: Float,
+            norm: Float,
+            sharp: Float,
+            edge: Float
+        ) = FaceSalienceInput(
+            index = idx,
+            box = FaceBox(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f),
+            sharpnessScore = sharp,
+            edgeAcuityScore = edge,
+            matchedPersonHeight = pH,
+            absEulerY = 8f,
+            aiSubjectSaliency = sal,
+            relMaxDim = ((w * 2560f + h * 1440f) * 0.5f) / 2560f,
+            scenePersonCount = 17,
+            aiDepthScore = dep,
+            rawFeatureNorm = norm,
+            yoloPersonScore = yolo,
+            maxScenePersonHeight = 0.60f,
+            hasLargerNonFaceForegroundPerson = true,
+            isLandmarkOrScenicNonPortraitScene = true
+        )
+
+        val hotelFaces = listOf(
+            // Front row (6)
+            member(0, 0.259f, 0.456f, 0.0429f, 0.0795f, 0.97f, 0.41f, 0.93f, 0.60f, 24.4f, 18f, 38f),
+            member(1, 0.360f, 0.493f, 0.0308f, 0.0670f, 0.99f, 0.33f, 0.73f, 0.39f, 26.0f, 18f, 38f),
+            member(2, 0.408f, 0.476f, 0.0250f, 0.0589f, 0.95f, 0.29f, 0.90f, 0.56f, 26.7f, 18f, 38f),
+            member(3, 0.502f, 0.465f, 0.0277f, 0.0587f, 0.96f, 0.29f, 0.90f, 0.56f, 26.0f, 18f, 38f),
+            member(4, 0.572f, 0.515f, 0.0229f, 0.0484f, 0.96f, 0.26f, 0.90f, 0.56f, 26.0f, 18f, 38f),
+            member(5, 0.625f, 0.485f, 0.0248f, 0.0504f, 0.96f, 0.21f, 0.90f, 0.56f, 25.5f, 18f, 38f),
+            // Mid row (5)
+            member(6, 0.342f, 0.405f, 0.0235f, 0.0446f, 0.97f, 0.18f, 0.73f, 0.41f, 26.5f, 16f, 34f),
+            member(7, 0.421f, 0.391f, 0.0206f, 0.0455f, 0.80f, 0.17f, 0.90f, 0.56f, 24.9f, 16f, 34f),
+            member(8, 0.479f, 0.425f, 0.0186f, 0.0363f, 0.95f, 0.21f, 0.90f, 0.56f, 19.5f, 12f, 26f),
+            member(9, 0.561f, 0.443f, 0.0185f, 0.0441f, 0.85f, 0.14f, 0.90f, 0.56f, 26.7f, 16f, 34f),
+            member(10, 0.599f, 0.429f, 0.0163f, 0.0387f, 0.90f, 0.10f, 0.90f, 0.56f, 20.2f, 14f, 30f),
+            // Back row (5, where #15 is the backlit softer striped-shirt member)
+            member(11, 0.379f, 0.289f, 0.0150f, 0.0343f, 0.34f, 0.11f, 0.60f, 0.21f, 20.6f, 44.1f, 75.9f),
+            member(12, 0.421f, 0.277f, 0.0169f, 0.0366f, 0.36f, 0.12f, 0.50f, 0.17f, 22.1f, 36.3f, 59.7f),
+            member(13, 0.458f, 0.292f, 0.0163f, 0.0371f, 0.55f, 0.09f, 0.55f, 0.22f, 23.5f, 25.6f, 42.6f),
+            member(14, 0.519f, 0.293f, 0.0167f, 0.0363f, 0.37f, 0.08f, 0.60f, 0.21f, 24.9f, 29.6f, 49.5f),
+            member(15, 0.580f, 0.323f, 0.0170f, 0.0384f, 0.64f, 0.08f, 0.90f, 0.56f, 20.3f, 3.0f, 14.3f),
+            // Two far-right un-huddled walking bystanders
+            member(98, 0.821f, 0.374f, 0.0119f, 0.0274f, 0.00f, 0.03f, 0.77f, 0.21f, 23.6f, 18f, 34f),
+            member(99, 0.877f, 0.354f, 0.0151f, 0.0288f, 0.00f, 0.02f, 0.77f, 0.23f, 25.1f, 18f, 34f)
+        )
+
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(hotelFaces)
+        for (i in 0..15) {
+            val d = decisions.getValue(i)
+            assertEquals("Group photo must classify as COHERENT_GROUP", PhotoSceneType.COHERENT_GROUP, d.sceneType)
+            assertEquals("Group member #$i must stay PRIMARY_SUBJECT", FaceSalienceTier.PRIMARY_SUBJECT, d.tier)
+            assertTrue("Group member #$i must be posed group member", d.isPosedGroupMember)
+            assertFalse("Group member #$i must not be flagged distant bystander", d.isDistantBystander)
+        }
+        for (bystanderId in listOf(98, 99)) {
+            assertEquals(
+                "Far-right walker #$bystanderId must stay BACKGROUND_PASSERBY",
+                FaceSalienceTier.BACKGROUND_PASSERBY,
+                decisions.getValue(bystanderId).tier
+            )
+        }
+
+        // Backlit salient high-norm back-row member must NOT be downgraded to unclear-blurry attach-only,
+        // while a low-saliency bystander or truly blurred low-norm face still is!
+        assertFalse(
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 43.3f, faceHeightPx = 55.4f, imageWidthPx = 2560f,
+                sharpnessScore = 3.0f, contrastScore = 12.4f, edgeAcuityScore = 14.3f,
+                minAxisEdgeAcuity = 8.5f, maxAxisEdgeAcuity = 12.3f, meanLuma = 128f,
+                rawFeatureNorm = 20.3f, isFlagshipR50OrR100 = true, isFlagshipR100 = true,
+                scrfdConfidence = 0.769f, aiSubjectSaliency = 0.64f
+            )
+        )
+        assertTrue(
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 43.3f, faceHeightPx = 55.4f, imageWidthPx = 2560f,
+                sharpnessScore = 3.0f, contrastScore = 12.4f, edgeAcuityScore = 14.3f,
+                minAxisEdgeAcuity = 8.5f, maxAxisEdgeAcuity = 12.3f, meanLuma = 128f,
+                rawFeatureNorm = 20.3f, isFlagshipR50OrR100 = true, isFlagshipR100 = true,
+                scrfdConfidence = 0.769f, aiSubjectSaliency = 0.05f
+            )
+        )
+        assertTrue(
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 43.3f, faceHeightPx = 55.4f, imageWidthPx = 2560f,
+                sharpnessScore = 3.0f, contrastScore = 12.4f, edgeAcuityScore = 14.3f,
+                minAxisEdgeAcuity = 8.5f, maxAxisEdgeAcuity = 12.3f, meanLuma = 128f,
+                rawFeatureNorm = 16.0f, isFlagshipR50OrR100 = true, isFlagshipR100 = true,
+                scrfdConfidence = 0.769f, aiSubjectSaliency = 0.64f
+            )
+        )
+
+        // Salient member inside COHERENT_GROUP is never vetoed by semantic role tie-breaker
+        assertEquals(
+            SemanticGroupRoleAction.NONE,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = hotelFaces[15],
+                decision = decisions.getValue(15).copy(isPosedGroupMember = false),
+                maxPhotoRelWidth = 0.0429f,
+                roleMargin = -0.025f
+            )
+        )
+    }
 }

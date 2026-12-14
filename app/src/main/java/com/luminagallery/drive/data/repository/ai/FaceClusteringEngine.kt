@@ -1968,6 +1968,17 @@ object FaceClusteringEngine {
             ) {
                 return false
             }
+            val salientHighNormGroupFace = !isMessengerMedia &&
+                aiSubjectSaliency >= 0.48f &&
+                rawFeatureNorm >= 19.5f &&
+                (scrfdConfidence ?: 0f) >= 0.72f &&
+                (sharpnessScore <= 0f || sharpnessScore >= 2.8f) &&
+                (contrastScore <= 0f || contrastScore >= 10.5f) &&
+                (edgeAcuityScore <= 0f || edgeAcuityScore >= 13.0f) &&
+                (minAxisEdgeAcuity <= 0f || maxAxisEdgeAcuity < 15f || minAxisEdgeAcuity >= maxAxisEdgeAcuity * 0.45f)
+            if (isFlagshipR100 && salientHighNormGroupFace) {
+                return false
+            }
         }
 
         // 2. Soft-focus / out-of-focus smudge (especially when foreground relaxation bypassed the hard drop gate)
@@ -2086,6 +2097,7 @@ object FaceClusteringEngine {
     ): Boolean {
         if (decision.tier != FaceSalienceTier.PRIMARY_SUBJECT) return false
         if (decision.isPosedGroupMember) return false
+        if (decision.sceneType == PhotoSceneType.COHERENT_GROUP && face.aiSubjectSaliency >= 0.45f) return false
         if (face.ageBand.isYouth) return false
         if (face.box.width >= 0.056f) return false
         return face.isLandmarkOrScenicNonPortraitScene ||
@@ -2754,7 +2766,8 @@ object FaceClusteringEngine {
                 !f.ageBand.isYouth &&
                 !hasSamePlaneSalientPeer(f, faces) &&
                 !isInBacklitBackRowChain(f, faces)
-            val dwarfedBehindNonFacePerson = f.hasLargerNonFaceForegroundPerson &&
+            val dwarfedBehindNonFacePerson = !isCoherentGroupScene &&
+                f.hasLargerNonFaceForegroundPerson &&
                 f.maxScenePersonHeight >= 0.32f &&
                 relW < 0.056f &&
                 (f.matchedPersonHeight <= 0f || f.matchedPersonHeight < f.maxScenePersonHeight * 0.58f) &&
@@ -2852,12 +2865,20 @@ object FaceClusteringEngine {
                 relW >= 0.032f && relH >= 0.032f &&
                     (medianGroupGeomScale <= 0f || geomScale >= medianGroupGeomScale * 0.44f)
             }
+            val backlitSalientGroupMember = f.aiSubjectSaliency >= 0.48f &&
+                f.rawFeatureNorm >= 19.0f &&
+                (f.sharpnessScore <= 0f || f.sharpnessScore >= 2.8f)
+            val disconnectedLowSalBystander = f.aiSubjectSaliency in 0f..0.12f &&
+                (f.aiDepthScore in 0f..0.15f || nearOuterBorder) &&
+                !hasSamePlaneSalientPeer(f, faces) &&
+                !isInBacklitBackRowChain(f, faces)
             val isPosedGroupMember = !distantBystander && (inConnectedGroup ||
-                (isPosedMultiRowGroupPhoto &&
+                (!disconnectedLowSalBystander &&
+                    isPosedMultiRowGroupPhoto &&
                     isSpatiallyClusteredInGroup &&
                     posedGroupYawOk &&
                     posedGroupSizeOk &&
-                    (f.sharpnessScore <= 0f || f.sharpnessScore >= 7.5f || f.rawFeatureNorm >= 21.0f)) ||
+                    (f.sharpnessScore <= 0f || f.sharpnessScore >= 7.5f || f.rawFeatureNorm >= 21.0f || backlitSalientGroupMember)) ||
                 (f.index in selfieCompanionIds))
 
             // 0A. AI Foreground Subject Saliency (U2-Net-P) + 3D Depth Separation (Depth Anything V2):
@@ -2957,7 +2978,8 @@ object FaceClusteringEngine {
             //    ceiling `< 12.0f` on the non-edge clause + foreground subject saliency guard!).
             val sharpPosedBackRowProtection = isPosedGroupMember && (
                 f.sharpnessScore >= 8.5f ||
-                    (f.rawFeatureNorm >= 23.0f && f.edgeAcuityScore >= 22f)
+                    (f.rawFeatureNorm >= 23.0f && f.edgeAcuityScore >= 22f) ||
+                    backlitSalientGroupMember
                 )
             val bokehBlurredBackground = !aiConfirmedForegroundSubject &&
                 !sharpPosedBackRowProtection &&
