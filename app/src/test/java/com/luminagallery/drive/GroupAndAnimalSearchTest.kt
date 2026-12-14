@@ -7,9 +7,11 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalie
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceInput
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceTier
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoSceneType
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.Point2D
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.SemanticGroupRoleAction
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.ScrfdFaceDecoder
 import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary.SearchTerm
@@ -1400,6 +1402,221 @@ class GroupAndAnimalSearchTest {
                 photoActiveFaceCount = 1,
                 isUncuratedUnnamedHuman = true,
                 isUserProtected = true
+            )
+        )
+    }
+
+    @Test
+    fun scrfdYawEstimatorHandlesCollapsedEyeLeftAndRightProfilesSymmetrically() {
+        // Real SCRFD collapsed-eye 5-point landmarks from the studio painting photo:
+        // Boy facing right: eyes collapsed (0.80px apart), nose points right
+        val boyYaw = ScrfdFaceDecoder.estimateYawFromFivePoints(
+            eyeA = Point2D(131.1f, 269.4f),
+            eyeB = Point2D(131.6f, 270.1f),
+            nose = Point2D(132.1f, 277.5f),
+            mouthMid = Point2D(122.4f, 279.65f)
+        )
+        // Lady facing left: eyes collapsed (1.11px apart), nose points left (previously misread as -8.7 deg!)
+        val ladyYaw = ScrfdFaceDecoder.estimateYawFromFivePoints(
+            eyeA = Point2D(339.0f, 250.9f),
+            eyeB = Point2D(340.0f, 251.5f),
+            nose = Point2D(334.7f, 258.1f),
+            mouthMid = Point2D(339.55f, 264.75f)
+        )
+        assertTrue("Right-facing collapsed-eye boy must stay steep positive profile (>= +46 deg), got $boyYaw", boyYaw >= 46f)
+        assertTrue("Left-facing collapsed-eye lady must stay steep negative profile (<= -46 deg), got $ladyYaw", ladyYaw <= -46f)
+
+        // Normal 3/4 turn (eyeSpan >= 0.32 * vSpan) retains projective atan scale (~35..54 deg)
+        val threeQuarterYaw = ScrfdFaceDecoder.estimateYawFromFivePoints(
+            eyeA = Point2D(100f, 100f),
+            eyeB = Point2D(126f, 100f),
+            nose = Point2D(127f, 118f),
+            mouthMid = Point2D(120f, 134f)
+        )
+        assertTrue("3/4 turn must stay in 32..54 deg, got $threeQuarterYaw", threeQuarterYaw in 32f..54f)
+    }
+
+    @Test
+    fun downwardGazeSideProfilePassesNeuralGeometryWhileRejectingInvertedMouth() {
+        // 84x98px face with collapsed eyes looking slightly downward (nose-to-mouth vertical gap = 0.045h)
+        assertTrue(
+            "Downward-gaze collapsed-eye foreground profile (dNM = 0.045h) must pass neural profile geometry",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 236f,
+                bboxTop = 403f,
+                bboxRight = 320f,
+                bboxBottom = 501f,
+                imageWidthPx = 1413f,
+                imageHeightPx = 1890f,
+                eulerY = 58f,
+                eulerX = 0f,
+                eyeA = Point2D(297.5f, 451.0f),
+                eyeB = Point2D(299.0f, 453.0f),
+                nose = Point2D(300.0f, 475.0f),
+                mouth = Point2D(272.0f, 479.5f),
+                hasClassification = true,
+                minFacePx = 26f,
+                allowPartialForegroundLandmarks = true,
+                allowNeuralProfileGeometry = true
+            )
+        )
+        // Inverted mouth (above nose) must still be rejected
+        assertFalse(
+            "Collapsed-eye candidate with mouth above nose must be rejected",
+            FaceClusteringEngine.isHumanFaceGeometryValid(
+                bboxLeft = 236f,
+                bboxTop = 403f,
+                bboxRight = 320f,
+                bboxBottom = 501f,
+                imageWidthPx = 1413f,
+                imageHeightPx = 1890f,
+                eulerY = 58f,
+                eulerX = 0f,
+                eyeA = Point2D(297.5f, 451.0f),
+                eyeB = Point2D(299.0f, 453.0f),
+                nose = Point2D(300.0f, 475.0f),
+                mouth = Point2D(272.0f, 470.0f),
+                hasClassification = true,
+                minFacePx = 26f,
+                allowPartialForegroundLandmarks = true,
+                allowNeuralProfileGeometry = true
+            )
+        )
+    }
+
+    @Test
+    fun foregroundSubjectProfileRecoveryAcceptsMainSubjectsAndRejectsCrowdsAndLowNormBlobs() {
+        assertTrue(
+            "2-person studio subject leaning over table (matchedPersonHeight=0.23, norm=15.8) must recover cleanly",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 58f,
+                relWidth = 0.058f,
+                minSidePx = 64f,
+                scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.88f,
+                matchedPersonHeight = 0.23f,
+                juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.72f,
+                aiDepthScore = 0.65f,
+                rawFeatureNorm = 15.8f,
+                sharpnessScore = 14.0f,
+                edgeAcuityScore = 26.0f,
+                scenePersonCount = 2,
+                isBackgroundPasserby = false,
+                isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false,
+                isFlagshipR50OrR100 = true
+            )
+        )
+        // Sharp profile flagged `isUnclearBlurryOnly = true` by frontal norm floor (`14.0f`–`18.5f`) still recovers cleanly
+        assertTrue(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 58f, relWidth = 0.044f, minSidePx = 61f, scrfdConfidence = 0.76f,
+                yoloPersonScore = 0.93f, matchedPersonHeight = 0.56f, juryRealHumanProb = 0.83f,
+                aiSubjectSaliency = 0.68f, aiDepthScore = 0.60f, rawFeatureNorm = 14.0f,
+                sharpnessScore = 14.0f, edgeAcuityScore = 26.0f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = true,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true
+            )
+        )
+        // Table-occluded 2-person indoor subject (sal=0.00, dep=0.10, yolo=0.95, pH=0.31, norm=18.5) recovers cleanly
+        assertTrue(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 61.2f, relWidth = 0.059f, minSidePx = 83f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.88f,
+                aiSubjectSaliency = 0.00f, aiDepthScore = 0.10f, rawFeatureNorm = 18.5f,
+                sharpnessScore = 9.0f, edgeAcuityScore = 26.5f, scenePersonCount = 2,
+                isBackgroundPasserby = true, isUnclearBlurryOnly = true,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.059f, hasCloserPrimaryFace = false
+            )
+        )
+        // Standing studio subject (`isBackgroundPasserby = false`, `sal=0.04`, `dep=0.09`, `yolo=0.93`, `pH=0.56`, `norm=14.0`) ALSO recovers cleanly
+        assertTrue(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 56.9f, relWidth = 0.044f, minSidePx = 61.9f, scrfdConfidence = 0.76f,
+                yoloPersonScore = 0.93f, matchedPersonHeight = 0.56f, juryRealHumanProb = 0.83f,
+                aiSubjectSaliency = 0.04f, aiDepthScore = 0.09f, rawFeatureNorm = 14.0f,
+                sharpnessScore = 18.4f, edgeAcuityScore = 56.4f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = true,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.059f, hasCloserPrimaryFace = false
+            )
+        )
+        // Background bystander behind a close-up portrait (`hasCloserPrimaryFace` or dwarfed width) stays rejected
+        assertFalse(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 61.2f, relWidth = 0.059f, minSidePx = 83f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.88f,
+                aiSubjectSaliency = 0.00f, aiDepthScore = 0.10f, rawFeatureNorm = 18.5f,
+                sharpnessScore = 9.0f, edgeAcuityScore = 26.5f, scenePersonCount = 2,
+                isBackgroundPasserby = true, isUnclearBlurryOnly = true,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.14f, hasCloserPrimaryFace = true
+            )
+        )
+        // Optically blurry crop (`sharp = 6.0f`, `edge = 14.0f`) stays rejected
+        assertFalse(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 58f, relWidth = 0.058f, minSidePx = 64f, scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.88f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.72f, aiDepthScore = 0.65f, rawFeatureNorm = 15.8f,
+                sharpnessScore = 6.0f, edgeAcuityScore = 14.0f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = true,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true
+            )
+        )
+        // Rejects large street crowds (scenePersonCount >= 5)
+        assertFalse(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 58f, relWidth = 0.058f, minSidePx = 64f, scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.88f, matchedPersonHeight = 0.23f, juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.72f, aiDepthScore = 0.65f, rawFeatureNorm = 15.8f,
+                sharpnessScore = 14.0f, edgeAcuityScore = 26.0f, scenePersonCount = 8,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true
+            )
+        )
+        // Rejects landmark/scenic scenes and tiny distant passersby
+        assertFalse(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 58f, relWidth = 0.058f, minSidePx = 64f, scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.88f, matchedPersonHeight = 0.23f, juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.72f, aiDepthScore = 0.65f, rawFeatureNorm = 15.8f,
+                sharpnessScore = 14.0f, edgeAcuityScore = 26.0f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = true, isFlagshipR50OrR100 = true
+            )
+        )
+        assertFalse(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 58f, relWidth = 0.030f, minSidePx = 30f, scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.88f, matchedPersonHeight = 0.16f, juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.00f, aiDepthScore = 0.10f, rawFeatureNorm = 15.8f,
+                sharpnessScore = 14.0f, edgeAcuityScore = 26.0f, scenePersonCount = 2,
+                isBackgroundPasserby = true, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true
+            )
+        )
+        // Rejects low-norm ear-only blobs (norm = 12.5) and statues/posters (juryRealHumanProb = 0.45)
+        assertFalse(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 58f, relWidth = 0.058f, minSidePx = 64f, scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.88f, matchedPersonHeight = 0.23f, juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.72f, aiDepthScore = 0.65f, rawFeatureNorm = 12.5f,
+                sharpnessScore = 14.0f, edgeAcuityScore = 26.0f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true
+            )
+        )
+        assertFalse(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 58f, relWidth = 0.058f, minSidePx = 64f, scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.88f, matchedPersonHeight = 0.23f, juryRealHumanProb = 0.45f,
+                aiSubjectSaliency = 0.72f, aiDepthScore = 0.65f, rawFeatureNorm = 15.8f,
+                sharpnessScore = 14.0f, edgeAcuityScore = 26.0f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true
             )
         )
     }

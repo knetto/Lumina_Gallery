@@ -988,7 +988,7 @@ object FaceClusteringEngine {
                 val mDist = hypot((m.x - midEyeX).toDouble(), (m.y - midEyeY).toDouble()).toFloat()
                 return nDist >= downSpan * 0.06f && mDist > nDist + downSpan * 0.05f
             }
-            return n.y > midEyeY + h * 0.06f && m.y > n.y + h * 0.05f && m.y < bboxBottom + h * 0.10f
+            return n.y > midEyeY + h * 0.06f && m.y > n.y + h * 0.03f && m.y > midEyeY + h * 0.14f && m.y < bboxBottom + h * 0.10f
         }
         if (eyeDist < 4f) return false
         val ux = ex / eyeDist
@@ -1226,6 +1226,57 @@ object FaceClusteringEngine {
         if (!profileSizeOk) return false
         if (!profileJuryOk) return false
         return true
+    }
+
+    /**
+     * Zero-drift visibility recovery for clear foreground side-profile subjects in small scenes
+     * (1–4 YOLO people, e.g. two studio/atelier subjects in ~60–90° profile facing each other)
+     * whose landmarks are corroborated by SCRFD + YOLO + SigLIP 2 real-human jury, keeping
+     * crowds, scenic/landmark bystanders, blurry specs, and low-norm ear blobs suppressed.
+     */
+    internal fun shouldShowForegroundSubjectProfile(
+        absEulerY: Float,
+        relWidth: Float,
+        minSidePx: Float,
+        scrfdConfidence: Float,
+        yoloPersonScore: Float,
+        matchedPersonHeight: Float,
+        juryRealHumanProb: Float,
+        aiSubjectSaliency: Float,
+        aiDepthScore: Float,
+        rawFeatureNorm: Float,
+        sharpnessScore: Float,
+        edgeAcuityScore: Float,
+        scenePersonCount: Int,
+        isBackgroundPasserby: Boolean,
+        isUnclearBlurryOnly: Boolean,
+        isLandmarkOrScenicNonPortraitScene: Boolean,
+        isFlagshipR50OrR100: Boolean,
+        maxRelWidth: Float = 0f,
+        hasCloserPrimaryFace: Boolean = false
+    ): Boolean {
+        if (isLandmarkOrScenicNonPortraitScene) return false
+        if (!isFlagshipR50OrR100) return false
+        if (scenePersonCount !in 1..4) return false
+        if (absEulerY !in 45f..68f) return false
+        if (rawFeatureNorm < 13.5f || sharpnessScore < 8.5f || edgeAcuityScore < 20.0f) return false
+        val strongForegroundBodyFallback = !hasCloserPrimaryFace &&
+            (maxRelWidth <= 0f || relWidth >= maxRelWidth * 0.52f) &&
+            scrfdConfidence >= 0.72f &&
+            minSidePx >= 44f &&
+            relWidth >= 0.040f &&
+            yoloPersonScore >= 0.85f &&
+            matchedPersonHeight >= 0.25f &&
+            juryRealHumanProb >= 0.78f
+        if (strongForegroundBodyFallback) return true
+        if (isBackgroundPasserby) return false
+        return scrfdConfidence >= 0.70f &&
+            minSidePx >= 32f &&
+            relWidth >= 0.038f &&
+            yoloPersonScore >= 0.78f &&
+            matchedPersonHeight >= 0.20f &&
+            juryRealHumanProb >= 0.72f &&
+            (aiSubjectSaliency >= 0.45f || aiDepthScore >= 0.50f)
     }
 
     /**

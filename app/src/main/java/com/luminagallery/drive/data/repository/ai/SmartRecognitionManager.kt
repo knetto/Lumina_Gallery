@@ -4021,6 +4021,7 @@ class SmartRecognitionManager(
         val juryRealHumanProb: Float = -1f,
         val isUnclearBlurryOnly: Boolean = false,
         val isViewerOnlyRecovery: Boolean = false,
+        val isForegroundProfileRecovery: Boolean = false,
         val recoveredShadowDetail: Boolean = false,
         val requiresStrongIdentityMatch: Boolean = false,
         val isVerifiedGroupPeer: Boolean = false,
@@ -7464,7 +7465,16 @@ class SmartRecognitionManager(
         val recoveredGroupBlur = canCheckBlurredGroupFace
         val recoveredShadowDetail = canCheckShadowedDiningFace
 
-        if (!isUserExplicitAnchor && isFlagshipR50 &&
+        val allowSharpForegroundProfileNorm = isSideProfileOnly &&
+            rawFeatureNorm >= 13.5f &&
+            (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+            yoloPersonScore >= 0.82f &&
+            matchedPersonHeight >= 0.25f &&
+            juryRealHumanProb >= 0.78f &&
+            visualQualitySharpness >= 8.5f &&
+            visualQualityEdgeAcuity >= 20.0f &&
+            (activeScene?.persons?.size ?: 0) in 1..4
+        if (!isUserExplicitAnchor && isFlagshipR50 && !allowSharpForegroundProfileNorm &&
             FaceClusteringEngine.isArcFaceR50NormUnrecognizable(
                 rawFeatureNorm = rawFeatureNorm,
                 scrfdConfidence = cand.scrfdConfidence,
@@ -8191,13 +8201,42 @@ class SmartRecognitionManager(
                         kotlin.math.abs(other.box.centerY - pf.box.centerY) <= 0.12f &&
                         other.box.width in (pf.box.width * 0.72f)..(pf.box.width * 1.4f)
                 }
+            val hasCloserPrimaryFace = salienceInputs.any { other ->
+                other.index != pf.faceIndex &&
+                    other.box.width >= pf.box.width * 1.9f &&
+                    other.aiSubjectSaliency >= 0.55f
+            }
+            val showForegroundProfile = pf.isSideProfileOnly && !promoteThreeQuarter && !recoverGroupProfile &&
+                !recoverDiningProfile && !showGroupProfile &&
+                FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                    absEulerY = pf.absEulerY,
+                    relWidth = pf.box.width,
+                    minSidePx = pf.minSidePx,
+                    scrfdConfidence = pf.scrfdConfidence,
+                    yoloPersonScore = pf.yoloPersonScore,
+                    matchedPersonHeight = pf.matchedPersonHeight,
+                    juryRealHumanProb = pf.juryRealHumanProb,
+                    aiSubjectSaliency = pf.aiSubjectSaliency,
+                    aiDepthScore = pf.aiDepthScore,
+                    rawFeatureNorm = pf.rawFeatureNorm,
+                    sharpnessScore = pf.sharpnessScore,
+                    edgeAcuityScore = pf.edgeAcuityScore,
+                    scenePersonCount = scenePersonCount,
+                    isBackgroundPasserby = isPasserby,
+                    isUnclearBlurryOnly = pf.isUnclearBlurryOnly,
+                    isLandmarkOrScenicNonPortraitScene = isLandmarkOrScenicNonPortraitScene,
+                    isFlagshipR50OrR100 = pf.isFlagshipR50OrR100,
+                    maxRelWidth = maxPreparedRelWidth,
+                    hasCloserPrimaryFace = hasCloserPrimaryFace
+                )
             val useStrictIdentityMatch = pf.requiresStrongIdentityMatch || isSemanticRescued || recoverGroupProfile || recoverSeatedPeer ||
-                recoverDiningProfile || recoverVerifiedPeer || showGroupProfile
+                recoverDiningProfile || recoverVerifiedPeer || showGroupProfile || showForegroundProfile
             pf.copy(
-                isViewerOnlyRecovery = pf.isViewerOnlyRecovery || showGroupProfile,
-                isBackgroundPasserby = isPasserby && !recoverVerifiedPeer,
+                isViewerOnlyRecovery = pf.isViewerOnlyRecovery || showGroupProfile || showForegroundProfile,
+                isForegroundProfileRecovery = pf.isForegroundProfileRecovery || showForegroundProfile,
+                isBackgroundPasserby = isPasserby && !recoverVerifiedPeer && !showForegroundProfile,
                 isSideProfileOnly = pf.isSideProfileOnly && !promoteThreeQuarter && !recoverGroupProfile && !recoverDiningProfile,
-                isUnclearBlurryOnly = pf.isUnclearBlurryOnly && !recoverDiningShadow,
+                isUnclearBlurryOnly = pf.isUnclearBlurryOnly && !recoverDiningShadow && !showForegroundProfile,
                 isDegradedNoDrift = pf.isDegradedNoDrift || useStrictIdentityMatch || (promoteThreeQuarter && pf.absEulerY >= 45f),
                 requiresStrongIdentityMatch = useStrictIdentityMatch,
                 isVerifiedGroupPeer = recoverVerifiedPeer
@@ -8664,7 +8703,8 @@ class SmartRecognitionManager(
                         shouldShowUnlinkedBackgroundFace(
                             hasAssignedPerson = false,
                             isVideo = item.isVideo,
-                            isDistantBystander = salienceByFaceIdx[pf.faceIndex]?.isDistantBystander == true,
+                            isDistantBystander = !pf.isForegroundProfileRecovery &&
+                                (salienceByFaceIdx[pf.faceIndex]?.isDistantBystander == true),
                             sceneType = salienceByFaceIdx[pf.faceIndex]?.sceneType
                                 ?: FaceClusteringEngine.PhotoSceneType.STANDARD_OR_CROWD,
                             isViewerOnlyRecovery = pf.isViewerOnlyRecovery,
@@ -8755,7 +8795,8 @@ class SmartRecognitionManager(
             val showUnlinkedBackground = shouldShowUnlinkedBackgroundFace(
                 hasAssignedPerson = pid != null,
                 isVideo = item.isVideo,
-                isDistantBystander = faceDecision?.isDistantBystander == true,
+                isDistantBystander = !pf.isForegroundProfileRecovery &&
+                    (faceDecision?.isDistantBystander == true),
                 sceneType = faceDecision?.sceneType ?: FaceClusteringEngine.PhotoSceneType.STANDARD_OR_CROWD,
                 isViewerOnlyRecovery = pf.isViewerOnlyRecovery,
                 isBackgroundPasserby = pf.isBackgroundPasserby,
@@ -19441,7 +19482,7 @@ class SmartRecognitionManager(
         // Advance by two when face detections need refreshing. The next value records SigLIP 2 availability.
         // v2.3.18 started recording the revision of the group-aware scan on each photo.
         private const val MIN_VERIFIED_CROWD_FACE_SCAN_REVISION = 2
-        private const val CURRENT_FACE_SCAN_REVISION = 16
+        private const val CURRENT_FACE_SCAN_REVISION = 18
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 3

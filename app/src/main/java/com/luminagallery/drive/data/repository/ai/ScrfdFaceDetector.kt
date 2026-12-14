@@ -198,12 +198,30 @@ internal object ScrfdFaceDecoder {
         val ex = eyeB.x - eyeA.x
         val ey = eyeB.y - eyeA.y
         val eyeSpan = hypot(ex, ey).coerceAtLeast(1f)
-        val ux = ex / eyeSpan
-        val uy = ey / eyeSpan
         val vSpan = hypot(mouthMid.x - midEyeX, mouthMid.y - midEyeY).coerceAtLeast(1f)
-        val noseProj = (nose.x - midEyeX) * ux + (nose.y - midEyeY) * uy
         val denom = maxOf(eyeSpan * 0.55f, vSpan * 0.24f).coerceAtLeast(1f)
-        return Math.toDegrees(kotlin.math.atan((noseProj / denom).toDouble())).toFloat().coerceIn(-68f, 68f)
+        if (eyeSpan >= vSpan * 0.32f) {
+            val ux = ex / eyeSpan
+            val uy = ey / eyeSpan
+            val noseProj = (nose.x - midEyeX) * ux + (nose.y - midEyeY) * uy
+            return Math.toDegrees(kotlin.math.atan((noseProj / denom).toDouble())).toFloat().coerceIn(-68f, 68f)
+        }
+        // In steep side profiles, both predicted eyes collapse onto the same point so `(eyeB - eyeA)`
+        // tilts vertically or flips sign asymmetrically. Project nose onto the roll-invariant axis
+        // perpendicular to the eye-to-mouth midline instead!
+        val vx = (mouthMid.x - midEyeX) / vSpan
+        val vy = (mouthMid.y - midEyeY) / vSpan
+        val hx = vy
+        val hy = -vx
+        val noseProj = (nose.x - midEyeX) * hx + (nose.y - midEyeY) * hy
+        val noseYaw = Math.toDegrees(kotlin.math.atan((noseProj / denom).toDouble())).toFloat()
+        if (eyeSpan < vSpan * 0.25f) {
+            val collapseRatio = ((0.25f - eyeSpan / vSpan) / 0.25f).coerceIn(0f, 1f)
+            val minCollapsedYaw = 46f + collapseRatio * 16f
+            val sign = if (noseProj < 0f) -1f else 1f
+            return (sign * maxOf(kotlin.math.abs(noseYaw), minCollapsedYaw)).coerceIn(-68f, 68f)
+        }
+        return noseYaw.coerceIn(-68f, 68f)
     }
 
     /**
