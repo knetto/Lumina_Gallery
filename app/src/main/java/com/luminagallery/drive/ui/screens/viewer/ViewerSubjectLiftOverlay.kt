@@ -21,6 +21,7 @@ import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -31,6 +32,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -45,6 +47,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -62,21 +65,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.AddCircleOutline
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.AutoFixOff
 import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentCut
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.Photo
-import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -84,7 +81,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -100,6 +97,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -111,6 +109,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -127,7 +127,6 @@ import com.luminagallery.drive.data.repository.ai.LiftedSubjectCutout
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.StickerBorderStyle
 import com.luminagallery.drive.domain.model.MediaItem
-import com.luminagallery.drive.ui.components.LuminaSlidingSegmentBar
 import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.oneUiClickable
 import kotlinx.coroutines.Dispatchers
@@ -138,6 +137,7 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.PI
 import kotlin.math.ceil
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -148,24 +148,6 @@ internal data class SubjectLiftRequest(
     val tapNormY: Float?,
     val requestId: Long = System.nanoTime()
 )
-
-private enum class CutoutStudioTab(val label: String, val icon: ImageVector) {
-    CUTOUT("Cutout", Icons.Rounded.ContentCut),
-    STICKER("Sticker", Icons.Rounded.AutoAwesome),
-    REFINE("Refine", Icons.Rounded.Brush)
-}
-
-private enum class RefineTool(
-    val label: String,
-    val icon: ImageVector,
-    val isBrush: Boolean,
-    val isAdd: Boolean
-) {
-    BRUSH_ADD("Brush +", Icons.Rounded.Brush, isBrush = true, isAdd = true),
-    BRUSH_ERASE("Erase −", Icons.Rounded.AutoFixOff, isBrush = true, isAdd = false),
-    SMART_ADD("Smart +", Icons.Rounded.AddCircleOutline, isBrush = false, isAdd = true),
-    SMART_ERASE("Smart −", Icons.Rounded.RemoveCircleOutline, isBrush = false, isAdd = false)
-}
 
 /**
  * Pure-Kotlin geometry & interaction math for the in-place Lift Subject / Cutout Studio overlay
@@ -283,17 +265,28 @@ internal object SubjectLiftOverlayGeometry {
         2 -> 0.052f
         else -> 0.080f
     }
+
+    /** Maps a continuous slider fraction `[0f..1f]` to a normalized brush radius. */
+    fun brushRadiusNormForFraction(fraction: Float): Float {
+        val t = fraction.coerceIn(0f, 1f)
+        return 0.014f + t * (0.085f - 0.014f)
+    }
+
+    /** Translates a photo-local rect into full-screen overlay coordinates. */
+    fun translateRectByOffset(rect: Rect, offset: Offset): Rect =
+        rect.translate(offset.x, offset.y)
 }
 
 /**
  * In-place **Cutout & Sticker Studio** overlay:
  *  - Keeps the lifted object floating in place with iridescent shine sweep & 3D silhouette shadow,
- *    with an optional darkroom checkerboard backdrop to inspect fine edges and transparency.
- *  - Uses a clean **PhotoEditor-style Darkroom Top Bar** (`Close`, `Undo / Redo`, hold-to-compare
- *    `Original`, `Save`) and an **Anchored Bottom Studio Footer Deck** (`Cutout` · `Sticker` · `Refine`)
- *    powered by [LuminaSlidingSegmentBar] — leaving the cutout 100% unobstructed!
- *  - Provides precision **Manual Brush + / Erase −** alongside **Smart + / Smart −** AI tapping and
- *    instant Hold-to-Combine.
+ *    with a quick-toggle darkroom checkerboard & hold-to-compare Original capsule.
+ *  - Uses a clean **Darkroom Top Bar** (`Close`, contextual `Undo | Redo`, `[Grid | Original]`,
+ *    and WCAG high-contrast `Save`) paired with an edge-to-edge **Anchored Bottom Studio Sheet**
+ *    flush to the gesture safe area.
+ *  - Main Studio surfaces live visual sticker style thumbnails alongside primary `Copy`, `Share`,
+ *    and `Refine` actions; focused Refine mode swaps cleanly to `+ Add / − Erase`, `Brush / AI Tap`,
+ *    a continuous brush size slider with live canvas preview, and `Done`.
  */
 @Composable
 internal fun ViewerSubjectLiftOverlay(
@@ -301,6 +294,7 @@ internal fun ViewerSubjectLiftOverlay(
     imageRect: Rect,
     viewportWidthPx: Float,
     viewportHeightPx: Float,
+    photoViewportOrigin: Offset = Offset.Zero,
     onLiftAtNewPoint: (normX: Float, normY: Float) -> Unit,
     onCompletedMessage: (String) -> Unit,
     onDismiss: () -> Unit
@@ -311,18 +305,21 @@ internal fun ViewerSubjectLiftOverlay(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val accentColor = MaterialTheme.colorScheme.primary
+    val onAccentColor = MaterialTheme.colorScheme.onPrimary
 
     var cutout by remember(request.requestId) { mutableStateOf<LiftedSubjectCutout?>(null) }
     var undoStack by remember(request.requestId) { mutableStateOf<List<LiftedSubjectCutout>>(emptyList()) }
     var redoStack by remember(request.requestId) { mutableStateOf<List<LiftedSubjectCutout>>(emptyList()) }
 
-    var activeTab by remember(request.requestId) { mutableStateOf(CutoutStudioTab.CUTOUT) }
+    var isRefineMode by remember(request.requestId) { mutableStateOf(false) }
     var useStickerOutline by remember(request.requestId) { mutableStateOf(false) }
     var stickerStyle by remember(request.requestId) { mutableStateOf(StickerBorderStyle.CLASSIC_WHITE) }
     var showCheckerboardBg by remember(request.requestId) { mutableStateOf(false) }
 
-    var refineTool by remember(request.requestId) { mutableStateOf(RefineTool.BRUSH_ADD) }
-    var brushSizeIdx by remember(request.requestId) { mutableIntStateOf(1) }
+    var refineIsAdd by remember(request.requestId) { mutableStateOf(true) }
+    var refineIsBrush by remember(request.requestId) { mutableStateOf(true) }
+    var brushSizeFraction by remember(request.requestId) { mutableFloatStateOf(0.28f) }
+    var isAdjustingBrushSize by remember(request.requestId) { mutableStateOf(false) }
     var activeBrushStrokeScreen by remember(request.requestId) { mutableStateOf<List<Offset>>(emptyList()) }
     var activeBrushCursorScreen by remember(request.requestId) { mutableStateOf<Offset?>(null) }
 
@@ -382,11 +379,9 @@ internal fun ViewerSubjectLiftOverlay(
         }
     }
 
-    val isRefineMode = activeTab == CutoutStudioTab.REFINE
-
     BackHandler(enabled = true) {
         if (isRefineMode) {
-            activeTab = if (useStickerOutline) CutoutStudioTab.STICKER else CutoutStudioTab.CUTOUT
+            isRefineMode = false
         } else {
             dismissAnimated()
         }
@@ -457,6 +452,43 @@ internal fun ViewerSubjectLiftOverlay(
     var styledStickerCache by remember(activeCutout) {
         mutableStateOf<Map<StickerBorderStyle, Bitmap>>(emptyMap())
     }
+    var previewCleanBitmap by remember(activeCutout) { mutableStateOf<Bitmap?>(null) }
+    var styleThumbnails by remember(activeCutout) {
+        mutableStateOf<Map<StickerBorderStyle, Bitmap>>(emptyMap())
+    }
+    LaunchedEffect(activeCutout) {
+        val cur = activeCutout ?: return@LaunchedEffect
+        val rendered = withContext(Dispatchers.Default) {
+            val clean = cur.cleanBitmap
+            if (clean.isRecycled || clean.width <= 0 || clean.height <= 0) return@withContext null
+            val maxSide = max(clean.width, clean.height).coerceAtLeast(1)
+            val thumbMax = 96
+            val scale = thumbMax.toFloat() / maxSide.toFloat()
+            val tw = (clean.width * scale).roundToInt().coerceIn(8, thumbMax)
+            val th = (clean.height * scale).roundToInt().coerceIn(8, thumbMax)
+            val smallClean = if (maxSide > thumbMax) {
+                Bitmap.createScaledBitmap(clean, tw, th, true)
+            } else {
+                clean.copy(Bitmap.Config.ARGB_8888, false)
+            }
+            val scaledRadius = (cur.baseOutlineRadiusPx.toFloat() * scale).roundToInt().coerceAtLeast(3)
+            val map = buildMap<StickerBorderStyle, Bitmap> {
+                for (style in StickerBorderStyle.entries) {
+                    val bmp = AiCreativeBitmapRenderer.renderStyledStickerBitmap(
+                        cleanBitmap = smallClean,
+                        baseOutlineRadiusPx = scaledRadius,
+                        style = style
+                    )
+                    if (bmp != null) put(style, bmp)
+                }
+            }
+            smallClean to map
+        }
+        if (rendered != null) {
+            previewCleanBitmap = rendered.first
+            styleThumbnails = rendered.second
+        }
+    }
     LaunchedEffect(activeCutout, useStickerOutline, stickerStyle) {
         val cur = activeCutout ?: return@LaunchedEffect
         if (!useStickerOutline || stickerStyle == StickerBorderStyle.CLASSIC_WHITE) return@LaunchedEffect
@@ -481,15 +513,24 @@ internal fun ViewerSubjectLiftOverlay(
     val stickerImg = remember(activeStickerBitmap) { activeStickerBitmap?.asImageBitmap() }
     val alphaMaskImg = remember(activeCutout) { activeCutout?.alphaMaskBitmap?.asImageBitmap() }
     val edgeGlowImg = remember(activeCutout) { activeCutout?.edgeGlowBitmap?.asImageBitmap() }
+    val previewCleanImg = remember(previewCleanBitmap) {
+        previewCleanBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+    }
+    val styleThumbnailImgs = remember(styleThumbnails) {
+        styleThumbnails.mapNotNull { (style, bmp) ->
+            if (!bmp.isRecycled) style to bmp.asImageBitmap() else null
+        }.toMap()
+    }
 
-    val effectiveImageRect = remember(activeCutout, imageRect, viewportWidthPx, viewportHeightPx) {
+    val effectiveImageRect = remember(activeCutout, imageRect, viewportWidthPx, viewportHeightPx, photoViewportOrigin) {
         val srcAspect = activeCutout?.sourceAspectRatio ?: 0f
-        SubjectLiftOverlayGeometry.computeAlignedImageRect(
+        val localAligned = SubjectLiftOverlayGeometry.computeAlignedImageRect(
             imageRect = imageRect,
             sourceAspectRatio = srcAspect,
             viewportWidthPx = viewportWidthPx,
             viewportHeightPx = viewportHeightPx
         )
+        SubjectLiftOverlayGeometry.translateRectByOffset(localAligned, photoViewportOrigin)
     }
 
     val baseCutoutRect = remember(activeCutout, effectiveImageRect) {
@@ -500,15 +541,7 @@ internal fun ViewerSubjectLiftOverlay(
         activeCutout.fullFrameAlphaSize >= 64 &&
         container.smartRecognitionManager.isSubjectCutoutAvailable
 
-    val availableTabs = remember(canRefine) {
-        if (canRefine) {
-            listOf(CutoutStudioTab.CUTOUT, CutoutStudioTab.STICKER, CutoutStudioTab.REFINE)
-        } else {
-            listOf(CutoutStudioTab.CUTOUT, CutoutStudioTab.STICKER)
-        }
-    }
-
-    val brushRadiusNorm = SubjectLiftOverlayGeometry.brushRadiusNormForSizeIndex(brushSizeIdx)
+    val brushRadiusNorm = SubjectLiftOverlayGeometry.brushRadiusNormForFraction(brushSizeFraction)
     val brushRadiusScreenPx = remember(brushRadiusNorm, effectiveImageRect) {
         val shortSide = min(effectiveImageRect.width, effectiveImageRect.height).coerceAtLeast(100f)
         (brushRadiusNorm * shortSide).coerceAtLeast(8f)
@@ -666,7 +699,7 @@ internal fun ViewerSubjectLiftOverlay(
         }
     }
 
-    val isManualBrushActive = isRefineMode && refineTool.isBrush && canRefine && !isComparingOriginal
+    val isManualBrushActive = isRefineMode && refineIsBrush && canRefine && !isComparingOriginal
 
     Box(
         modifier = Modifier
@@ -677,7 +710,8 @@ internal fun ViewerSubjectLiftOverlay(
                         request.requestId,
                         effectiveImageRect,
                         activeCutout,
-                        refineTool,
+                        refineIsAdd,
+                        refineIsBrush,
                         brushRadiusNorm,
                         isDismissing,
                         isRefiningTap
@@ -720,7 +754,7 @@ internal fun ViewerSubjectLiftOverlay(
                             activeBrushStrokeScreen = emptyList()
                             activeBrushCursorScreen = null
                             if (normPts.isNotEmpty()) {
-                                commitManualBrushStroke(normPts, addMode = refineTool.isAdd)
+                                commitManualBrushStroke(normPts, addMode = refineIsAdd)
                             }
                         }
                     }
@@ -733,7 +767,8 @@ internal fun ViewerSubjectLiftOverlay(
                         canRefine,
                         isDismissing,
                         isRefineMode,
-                        refineTool,
+                        refineIsAdd,
+                        refineIsBrush,
                         isRefiningTap,
                         useStickerOutline,
                         activeStickerBitmap,
@@ -742,10 +777,10 @@ internal fun ViewerSubjectLiftOverlay(
                         detectTapGestures(
                             onTap = { tapOffset ->
                                 if (isDismissing || isComparingOriginal) return@detectTapGestures
-                                if (isRefineMode && !refineTool.isBrush) {
+                                if (isRefineMode && !refineIsBrush) {
                                     triggerRefineAtScreenPoint(
                                         screenPos = tapOffset,
-                                        addMode = refineTool.isAdd,
+                                        addMode = refineIsAdd,
                                         fromHoldCombine = false
                                     )
                                     return@detectTapGestures
@@ -779,7 +814,7 @@ internal fun ViewerSubjectLiftOverlay(
                                     SubjectLiftOverlayGeometry.LiftLongPressAction.REFINE_IN_MODE -> {
                                         triggerRefineAtScreenPoint(
                                             screenPos = pressOffset,
-                                            addMode = refineTool.isAdd,
+                                            addMode = refineIsAdd,
                                             fromHoldCombine = false
                                         )
                                     }
@@ -1032,9 +1067,29 @@ internal fun ViewerSubjectLiftOverlay(
                 }
             }
 
-            // Live manual brush trail & cursor ring
+            // Live manual brush trail, precision dual-stroke cursor & slider size preview
+            val brushAccent = if (refineIsAdd) Color(0xFF4ADE80) else Color(0xFFFF7B72)
+            if (isAdjustingBrushSize && isRefineMode && refineIsBrush && !isComparingOriginal) {
+                val previewCenter = baseCutoutRect.center
+                drawCircle(
+                    color = brushAccent.copy(alpha = 0.24f),
+                    radius = brushRadiusScreenPx,
+                    center = previewCenter
+                )
+                drawCircle(
+                    color = Color.Black.copy(alpha = 0.55f),
+                    radius = brushRadiusScreenPx,
+                    center = previewCenter,
+                    style = Stroke(width = 3.2.dp.toPx())
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.94f),
+                    radius = brushRadiusScreenPx,
+                    center = previewCenter,
+                    style = Stroke(width = 1.8.dp.toPx())
+                )
+            }
             if (activeBrushStrokeScreen.isNotEmpty()) {
-                val brushAccent = if (refineTool.isAdd) Color(0xFF6CE5B1) else Color(0xFFFF8A80)
                 if (activeBrushStrokeScreen.size == 1) {
                     drawCircle(
                         color = brushAccent.copy(alpha = 0.42f),
@@ -1061,10 +1116,31 @@ internal fun ViewerSubjectLiftOverlay(
                 val cursor = activeBrushCursorScreen
                 if (cursor != null) {
                     drawCircle(
-                        color = Color.White.copy(alpha = 0.90f),
+                        color = Color.Black.copy(alpha = 0.55f),
                         radius = brushRadiusScreenPx,
                         center = cursor,
-                        style = Stroke(width = 1.6.dp.toPx())
+                        style = Stroke(width = 3.2.dp.toPx())
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.95f),
+                        radius = brushRadiusScreenPx,
+                        center = cursor,
+                        style = Stroke(width = 1.8.dp.toPx())
+                    )
+                    val arm = 5.dp.toPx()
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.85f),
+                        start = Offset(cursor.x - arm, cursor.y),
+                        end = Offset(cursor.x + arm, cursor.y),
+                        strokeWidth = 1.2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.85f),
+                        start = Offset(cursor.x, cursor.y - arm),
+                        end = Offset(cursor.x, cursor.y + arm),
+                        strokeWidth = 1.2.dp.toPx(),
+                        cap = StrokeCap.Round
                     )
                 }
             }
@@ -1241,7 +1317,7 @@ internal fun ViewerSubjectLiftOverlay(
                 }
             }
 
-            // 3A. Minimalist Darkroom Top Bar (Close | Undo/Redo + Original | Save)
+            // 3A. Minimalist Darkroom Top Bar (Close | Undo/Redo or Spinner | [Grid | Original] + Save)
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -1260,16 +1336,15 @@ internal fun ViewerSubjectLiftOverlay(
                             }
                         }
                     },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 // Left: Frosted Close button
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
-                        .background(Color(0xD814161D))
-                        .border(0.7.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                        .background(Color(0xD815171F))
+                        .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
                         .oneUiClickable(enabled = !isActionBusy && !isDismissing, pressedScale = 0.86f) {
                             dismissAnimated()
                         },
@@ -1283,168 +1358,220 @@ internal fun ViewerSubjectLiftOverlay(
                     )
                 }
 
-                // Center: Refining spinner OR Undo/Redo + Hold-to-Compare "Original"
-                if (isRefiningTap) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xE014161D),
-                        modifier = Modifier.border(0.7.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(50))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                color = accentColor,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = if (isRefineMode) {
-                                    if (refineTool.isAdd) "Adding area…" else "Removing area…"
-                                } else {
-                                    "Combining…"
-                                },
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-                } else {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (undoStack.isNotEmpty() || redoStack.isNotEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xD814161D))
-                                    .border(
-                                        0.65.dp,
-                                        Color.White.copy(alpha = if (undoStack.isNotEmpty()) 0.16f else 0.06f),
-                                        CircleShape
-                                    )
-                                    .oneUiClickable(
-                                        enabled = !isActionBusy && !isDismissing && undoStack.isNotEmpty(),
-                                        pressedScale = 0.86f,
-                                        onClick = ::performUndo
-                                    ),
-                                contentAlignment = Alignment.Center
+                // Center: Contextual busy spinner OR Undo/Redo capsule
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        isRefiningTap -> {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xE015171F),
+                                modifier = Modifier.border(0.75.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(50))
                             ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Undo,
-                                    contentDescription = "Undo",
-                                    tint = Color.White.copy(alpha = if (undoStack.isNotEmpty()) 0.94f else 0.28f),
-                                    modifier = Modifier.size(17.dp)
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xD814161D))
-                                    .border(
-                                        0.65.dp,
-                                        Color.White.copy(alpha = if (redoStack.isNotEmpty()) 0.16f else 0.06f),
-                                        CircleShape
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        color = accentColor,
+                                        modifier = Modifier.size(14.dp)
                                     )
-                                    .oneUiClickable(
-                                        enabled = !isActionBusy && !isDismissing && redoStack.isNotEmpty(),
-                                        pressedScale = 0.86f,
-                                        onClick = ::performRedo
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Redo,
-                                    contentDescription = "Redo",
-                                    tint = Color.White.copy(alpha = if (redoStack.isNotEmpty()) 0.94f else 0.28f),
-                                    modifier = Modifier.size(17.dp)
-                                )
+                                    Text(
+                                        text = if (isRefineMode) {
+                                            if (refineIsAdd) "Adding…" else "Removing…"
+                                        } else {
+                                            "Combining…"
+                                        },
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
 
-                        val compareBg by animateColorAsState(
-                            targetValue = if (isComparingOriginal) accentColor else Color(0xD814161D),
-                            animationSpec = tween(160),
-                            label = "cutoutCompareBg"
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = compareBg,
-                            modifier = Modifier
-                                .border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
-                                .clip(RoundedCornerShape(50))
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onPress = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            isComparingOriginal = true
-                                            tryAwaitRelease()
-                                            isComparingOriginal = false
-                                        }
-                                    )
-                                }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        undoStack.isNotEmpty() || redoStack.isNotEmpty() -> {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xD815171F),
+                                modifier = Modifier.border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Compare,
-                                    contentDescription = "Compare original",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Text(
-                                    text = "Original",
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .height(38.dp)
+                                        .padding(horizontal = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .oneUiClickable(
+                                                enabled = !isActionBusy && !isDismissing && undoStack.isNotEmpty(),
+                                                pressedScale = 0.86f,
+                                                onClick = ::performUndo
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.Undo,
+                                            contentDescription = "Undo",
+                                            tint = Color.White.copy(alpha = if (undoStack.isNotEmpty()) 0.94f else 0.28f),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(16.dp)
+                                            .background(Color.White.copy(alpha = 0.14f))
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .oneUiClickable(
+                                                enabled = !isActionBusy && !isDismissing && redoStack.isNotEmpty(),
+                                                pressedScale = 0.86f,
+                                                onClick = ::performRedo
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.Redo,
+                                            contentDescription = "Redo",
+                                            tint = Color.White.copy(alpha = if (redoStack.isNotEmpty()) 0.94f else 0.28f),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                // Right: Accent Save pill (matching PhotoEditorScreen)
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = accentColor,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .oneUiClickable(enabled = !isActionBusy && !isDismissing && !isRefiningTap, pressedScale = 0.92f) {
-                            triggerSave()
-                        }
+                // Right: Canvas View Capsule [Grid | Original] + High-Contrast Save pill
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    val compareBg by animateColorAsState(
+                        targetValue = if (isComparingOriginal) accentColor else Color.Transparent,
+                        animationSpec = tween(160),
+                        label = "cutoutCompareBg"
+                    )
+                    val gridBg by animateColorAsState(
+                        targetValue = if (showCheckerboardBg) accentColor else Color.Transparent,
+                        animationSpec = tween(160),
+                        label = "cutoutGridBg"
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xD815171F),
+                        modifier = Modifier.border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
                     ) {
-                        if (isActionBusy) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                color = Color.White,
-                                modifier = Modifier.size(13.dp)
+                        Row(
+                            modifier = Modifier
+                                .height(38.dp)
+                                .padding(horizontal = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(gridBg)
+                                    .oneUiClickable(
+                                        enabled = !isActionBusy && !isDismissing,
+                                        pressedScale = 0.86f
+                                    ) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showCheckerboardBg = !showCheckerboardBg
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (showCheckerboardBg) Icons.Rounded.Photo else Icons.Rounded.GridOn,
+                                    contentDescription = if (showCheckerboardBg) "Show photo backdrop" else "Show checkerboard grid",
+                                    tint = if (showCheckerboardBg) onAccentColor else Color.White.copy(alpha = 0.90f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(16.dp)
+                                    .background(Color.White.copy(alpha = 0.14f))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(compareBg)
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(
+                                            onPress = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                isComparingOriginal = true
+                                                tryAwaitRelease()
+                                                isComparingOriginal = false
+                                            }
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Compare,
+                                    contentDescription = "Hold to compare original",
+                                    tint = if (isComparingOriginal) onAccentColor else Color.White.copy(alpha = 0.90f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = accentColor,
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(50))
+                            .oneUiClickable(enabled = !isActionBusy && !isDismissing && !isRefiningTap, pressedScale = 0.92f) {
+                                triggerSave()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            if (isActionBusy) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = onAccentColor,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            Text(
+                                text = "Save",
+                                color = onAccentColor,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
-                        Text(
-                            text = "Save",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
                     }
                 }
             }
 
-            // 3B. Anchored Bottom Studio Footer Deck (matching PhotoEditorScreen.kt)
+            // 3B. Anchored Edge-to-Edge Bottom Studio Sheet
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -1453,9 +1580,15 @@ internal fun ViewerSubjectLiftOverlay(
                         alpha = barProgress.coerceIn(0f, 1f)
                         translationY = (1f - barProgress) * with(density) { 48.dp.toPx() }
                     }
-                    .background(Color(0xF50A0A0D))
+                    .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                    .background(Color(0xF2101116))
+                    .border(
+                        width = 0.8.dp,
+                        color = Color.White.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+                    )
                     .pointerInput(Unit) {
-                        // Consume all touches & drags on footer so events never leak onto the canvas behind
+                        // Consume all touches & drags on sheet so events never leak onto the canvas behind
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             down.consume()
@@ -1467,16 +1600,10 @@ internal fun ViewerSubjectLiftOverlay(
                         }
                     }
                     .navigationBarsPadding()
-                    .padding(bottom = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(top = 14.dp, bottom = 12.dp)
             ) {
-                HorizontalDivider(
-                    thickness = 0.65.dp,
-                    color = Color.White.copy(alpha = 0.09f)
-                )
-
                 AnimatedContent(
-                    targetState = activeTab,
+                    targetState = isRefineMode,
                     transitionSpec = {
                         (slideInVertically(tween(240, easing = OneUiMotion.FluidEasing)) { 24 } +
                             fadeIn(tween(180, easing = OneUiMotion.FluidEasing)))
@@ -1485,301 +1612,232 @@ internal fun ViewerSubjectLiftOverlay(
                                     fadeOut(tween(120))
                             )
                     },
-                    label = "cutoutStudioPanel"
-                ) { tab ->
-                    when (tab) {
-                        CutoutStudioTab.CUTOUT -> {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                    label = "cutoutStudioSheetContent"
+                ) { refining ->
+                    if (!refining) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            // Row 1: Live Visual Sticker Style Carousel
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 20.dp),
-                                    horizontalArrangement = Arrangement.SpaceEvenly
-                                ) {
-                                    CutoutStudioActionButton(
-                                        icon = Icons.Rounded.ContentCopy,
-                                        label = "Copy",
-                                        active = false,
-                                        enabled = !isActionBusy && !isDismissing,
-                                        onClick = ::triggerCopy
-                                    )
-                                    CutoutStudioActionButton(
-                                        icon = Icons.Rounded.Share,
-                                        label = "Share",
-                                        active = false,
-                                        enabled = !isActionBusy && !isDismissing,
-                                        onClick = ::triggerShare
-                                    )
-                                    CutoutStudioActionButton(
-                                        icon = Icons.Rounded.Download,
-                                        label = "Save",
-                                        active = false,
-                                        enabled = !isActionBusy && !isDismissing,
-                                        onClick = ::triggerSave
-                                    )
-                                    CutoutStudioActionButton(
-                                        icon = if (showCheckerboardBg) Icons.Rounded.Photo else Icons.Rounded.GridOn,
-                                        label = if (showCheckerboardBg) "Photo" else "Grid",
-                                        active = showCheckerboardBg,
+                                item(key = "clean") {
+                                    StickerStylePreviewCard(
+                                        label = "Clean",
+                                        selected = !useStickerOutline,
+                                        thumbnail = previewCleanImg,
+                                        fallbackBorderColor = null,
                                         accentColor = accentColor,
                                         enabled = !isActionBusy && !isDismissing,
                                         onClick = {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            showCheckerboardBg = !showCheckerboardBg
+                                            useStickerOutline = false
                                         }
                                     )
                                 }
-                                Text(
-                                    text = if (canRefine) {
-                                        "Hold another object to combine · Drag cutout to float"
-                                    } else {
-                                        "Drag cutout to float · Tap Sticker to add a die-cut border"
-                                    },
-                                    color = Color.White.copy(alpha = 0.50f),
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                items(StickerBorderStyle.entries, key = { it.name }) { style ->
+                                    val selected = useStickerOutline && stickerStyle == style
+                                    val thumb = styleThumbnailImgs[style] ?: previewCleanImg
+                                    StickerStylePreviewCard(
+                                        label = style.label,
+                                        selected = selected,
+                                        thumbnail = thumb,
+                                        fallbackBorderColor = if (styleThumbnailImgs[style] == null) {
+                                            Color(0xFF000000L or style.borderRgb.toLong())
+                                        } else {
+                                            null
+                                        },
+                                        accentColor = accentColor,
+                                        enabled = !isActionBusy && !isDismissing,
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            useStickerOutline = true
+                                            stickerStyle = style
+                                        }
+                                    )
+                                }
+                            }
+
+                            // Row 2: Ergonomic 48dp Thumb Action Row (Copy | Share | Refine)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                StudioPrimaryActionPill(
+                                    icon = Icons.Rounded.ContentCopy,
+                                    label = "Copy",
+                                    accentColor = accentColor,
+                                    isPrimary = true,
+                                    enabled = !isActionBusy && !isDismissing,
+                                    modifier = Modifier.weight(1.15f),
+                                    onClick = ::triggerCopy
                                 )
+                                StudioPrimaryActionPill(
+                                    icon = Icons.Rounded.Share,
+                                    label = "Share",
+                                    accentColor = accentColor,
+                                    isPrimary = false,
+                                    enabled = !isActionBusy && !isDismissing,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = ::triggerShare
+                                )
+                                if (canRefine) {
+                                    StudioPrimaryActionPill(
+                                        icon = Icons.Rounded.Brush,
+                                        label = "Refine",
+                                        accentColor = accentColor,
+                                        isPrimary = false,
+                                        enabled = !isActionBusy && !isDismissing,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            isRefineMode = true
+                                        }
+                                    )
+                                }
                             }
                         }
-
-                        CutoutStudioTab.STICKER -> {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                    } else {
+                        val addAccent = Color(0xFF4ADE80)
+                        val eraseAccent = Color(0xFFFF7B72)
+                        val activeModeAccent = if (refineIsAdd) addAccent else eraseAccent
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            // Row 1: 2-Axis Tool Selector (+ Add / - Erase | Brush / AI Tap)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 16.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    item(key = "none") {
-                                        val selected = !useStickerOutline
-                                        Surface(
-                                            shape = RoundedCornerShape(50),
-                                            color = if (selected) accentColor.copy(alpha = 0.22f) else Color(0xFF1A1B23),
+                                DualAxisSegmentToggle(
+                                    leftLabel = "+ Add",
+                                    rightLabel = "− Erase",
+                                    isLeftSelected = refineIsAdd,
+                                    leftAccent = addAccent,
+                                    rightAccent = eraseAccent,
+                                    enabled = !isRefiningTap && !isDismissing,
+                                    modifier = Modifier.weight(1.15f),
+                                    onSelectLeft = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        refineIsAdd = true
+                                    },
+                                    onSelectRight = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        refineIsAdd = false
+                                    }
+                                )
+                                DualAxisSegmentToggle(
+                                    leftLabel = "Brush",
+                                    rightLabel = "AI Tap",
+                                    isLeftSelected = refineIsBrush,
+                                    leftAccent = accentColor,
+                                    rightAccent = accentColor,
+                                    enabled = !isRefiningTap && !isDismissing,
+                                    modifier = Modifier.weight(1f),
+                                    onSelectLeft = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        refineIsBrush = true
+                                    },
+                                    onSelectRight = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        refineIsBrush = false
+                                    }
+                                )
+                            }
+
+                            // Row 2: Continuous Brush Size Slider (or AI Tap hint) + Done commit pill
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .padding(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (refineIsBrush) {
+                                    RefineBrushSizeSlider(
+                                        fraction = brushSizeFraction,
+                                        accentColor = activeModeAccent,
+                                        enabled = !isRefiningTap && !isDismissing,
+                                        modifier = Modifier.weight(1f),
+                                        onFractionChange = { brushSizeFraction = it },
+                                        onAdjustingChanged = { adjusting ->
+                                            if (adjusting && !isAdjustingBrushSize) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            isAdjustingBrushSize = adjusting
+                                        }
+                                    )
+                                } else {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = Color(0xFF181A22),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(42.dp)
+                                            .border(0.75.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+                                    ) {
+                                        Box(
                                             modifier = Modifier
-                                                .border(
-                                                    width = if (selected) 1.1.dp else 0.7.dp,
-                                                    color = if (selected) accentColor else Color.White.copy(alpha = 0.12f),
-                                                    shape = RoundedCornerShape(50)
-                                                )
-                                                .clip(RoundedCornerShape(50))
-                                                .oneUiClickable(enabled = !isActionBusy && !isDismissing) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    useStickerOutline = false
-                                                }
+                                                .fillMaxSize()
+                                                .padding(horizontal = 12.dp),
+                                            contentAlignment = Alignment.CenterStart
                                         ) {
                                             Text(
-                                                text = "None",
-                                                color = if (selected) Color.White else Color.White.copy(alpha = 0.76f),
+                                                text = if (refineIsAdd) {
+                                                    "Tap photo to restore part with AI"
+                                                } else {
+                                                    "Tap photo to remove part with AI"
+                                                },
+                                                color = Color.White.copy(alpha = 0.72f),
                                                 fontSize = 12.sp,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }
-                                    items(StickerBorderStyle.entries) { style ->
-                                        val selected = useStickerOutline && stickerStyle == style
-                                        val swatchColor = Color(0xFF000000L or style.borderRgb.toLong())
-                                        Surface(
-                                            shape = RoundedCornerShape(50),
-                                            color = if (selected) accentColor.copy(alpha = 0.22f) else Color(0xFF1A1B23),
-                                            modifier = Modifier
-                                                .border(
-                                                    width = if (selected) 1.1.dp else 0.7.dp,
-                                                    color = if (selected) accentColor else Color.White.copy(alpha = 0.12f),
-                                                    shape = RoundedCornerShape(50)
-                                                )
-                                                .clip(RoundedCornerShape(50))
-                                                .oneUiClickable(enabled = !isActionBusy && !isDismissing) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    useStickerOutline = true
-                                                    stickerStyle = style
-                                                }
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(if (style == StickerBorderStyle.BOLD_VINYL) 12.dp else 10.dp)
-                                                        .clip(CircleShape)
-                                                        .background(swatchColor)
-                                                        .border(
-                                                            width = if (style == StickerBorderStyle.THIN_CRISP) 0.7.dp else 1.2.dp,
-                                                            color = if (style == StickerBorderStyle.DARK_INK) {
-                                                                Color.White.copy(alpha = 0.72f)
-                                                            } else {
-                                                                Color.Black.copy(alpha = 0.28f)
-                                                            },
-                                                            shape = CircleShape
-                                                        )
-                                                )
-                                                Text(
-                                                    text = style.label,
-                                                    color = if (selected) Color.White else Color.White.copy(alpha = 0.84f),
-                                                    fontSize = 12.sp,
-                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                                                )
-                                            }
-                                        }
-                                    }
                                 }
 
-                                // Quick Copy / Share / Backdrop Grid pills right inside Sticker tab
-                                Row(
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = accentColor,
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 20.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    StickerQuickPill(
-                                        icon = Icons.Rounded.ContentCopy,
-                                        label = "Copy",
-                                        enabled = !isActionBusy && !isDismissing,
-                                        onClick = ::triggerCopy
-                                    )
-                                    StickerQuickPill(
-                                        icon = Icons.Rounded.Share,
-                                        label = "Share",
-                                        enabled = !isActionBusy && !isDismissing,
-                                        onClick = ::triggerShare
-                                    )
-                                    StickerQuickPill(
-                                        icon = if (showCheckerboardBg) Icons.Rounded.Photo else Icons.Rounded.GridOn,
-                                        label = if (showCheckerboardBg) "Photo" else "Grid",
-                                        active = showCheckerboardBg,
-                                        accentColor = accentColor,
-                                        enabled = !isActionBusy && !isDismissing,
-                                        onClick = {
+                                        .height(42.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .oneUiClickable(enabled = !isRefiningTap && !isDismissing, pressedScale = 0.92f) {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            showCheckerboardBg = !showCheckerboardBg
+                                            isAdjustingBrushSize = false
+                                            isRefineMode = false
                                         }
-                                    )
-                                }
-                            }
-                        }
-
-                        CutoutStudioTab.REFINE -> {
-                            val addAccent = Color(0xFF6CE5B1)
-                            val eraseAccent = Color(0xFFFF8A80)
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                // Tool selector row: Brush + | Erase - | Smart + | Smart -
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 18.dp),
-                                    horizontalArrangement = Arrangement.SpaceEvenly
                                 ) {
-                                    RefineTool.entries.forEach { tool ->
-                                        val isActive = refineTool == tool
-                                        val toolAccent = if (tool.isAdd) {
-                                            if (tool.isBrush) addAccent else accentColor
-                                        } else {
-                                            eraseAccent
-                                        }
-                                        CutoutStudioActionButton(
-                                            icon = tool.icon,
-                                            label = tool.label,
-                                            active = isActive,
-                                            accentColor = toolAccent,
-                                            enabled = !isRefiningTap && !isDismissing,
-                                            onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                refineTool = tool
-                                            }
-                                        )
-                                    }
-                                }
-
-                                if (refineTool.isBrush) {
-                                    val sizeLabels = listOf("S", "M", "L", "XL")
-                                    val dotSizes = listOf(6.dp, 9.dp, 12.dp, 15.dp)
-                                    val brushTint = if (refineTool.isAdd) addAccent else eraseAccent
                                     Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 20.dp),
+                                        modifier = Modifier.padding(horizontal = 16.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
-                                        Text(
-                                            text = if (refineTool.isAdd) "Paint to restore" else "Paint to erase",
-                                            color = Color.White.copy(alpha = 0.62f),
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Medium
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Done refining",
+                                            tint = onAccentColor,
+                                            modifier = Modifier.size(16.dp)
                                         )
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            sizeLabels.forEachIndexed { idx, lbl ->
-                                                val chosen = brushSizeIdx == idx
-                                                Surface(
-                                                    shape = RoundedCornerShape(50),
-                                                    color = if (chosen) brushTint.copy(alpha = 0.22f) else Color(0xFF1A1B23),
-                                                    modifier = Modifier
-                                                        .border(
-                                                            width = if (chosen) 1.dp else 0.7.dp,
-                                                            color = if (chosen) brushTint else Color.White.copy(alpha = 0.12f),
-                                                            shape = RoundedCornerShape(50)
-                                                        )
-                                                        .clip(RoundedCornerShape(50))
-                                                        .oneUiClickable(enabled = !isRefiningTap && !isDismissing) {
-                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            brushSizeIdx = idx
-                                                        }
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(dotSizes[idx])
-                                                                .clip(CircleShape)
-                                                                .background(if (chosen) brushTint else Color.White.copy(alpha = 0.68f))
-                                                        )
-                                                        Text(
-                                                            text = lbl,
-                                                            color = if (chosen) Color.White else Color.White.copy(alpha = 0.75f),
-                                                            fontSize = 11.sp,
-                                                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(30.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
                                         Text(
-                                            text = if (refineTool.isAdd) {
-                                                "Tap any object or missing ear to add with AI"
-                                            } else {
-                                                "Tap an unwanted area to remove with AI"
-                                            },
-                                            color = Color.White.copy(alpha = 0.62f),
-                                            fontSize = 11.5.sp
+                                            text = "Done",
+                                            color = onAccentColor,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
                                         )
                                     }
                                 }
@@ -1787,125 +1845,319 @@ internal fun ViewerSubjectLiftOverlay(
                         }
                     }
                 }
-
-                // Spring-gliding Floating Mode Switcher Pill (matching PhotoEditorScreen.kt)
-                LuminaSlidingSegmentBar(
-                    items = availableTabs,
-                    selectedItem = activeTab,
-                    onSelect = { tab ->
-                        activeTab = tab
-                        if (tab == CutoutStudioTab.STICKER && !useStickerOutline) {
-                            useStickerOutline = true
-                        }
-                    },
-                    labelOf = { it.label },
-                    iconOf = { it.icon },
-                    activeIconTint = accentColor,
-                    modifier = Modifier.padding(horizontal = 12.dp)
-                )
             }
         }
     }
 }
 
 @Composable
-private fun CutoutStudioActionButton(
-    icon: ImageVector,
+private fun StickerStylePreviewCard(
     label: String,
-    active: Boolean,
-    accentColor: Color = MaterialTheme.colorScheme.primary,
-    enabled: Boolean = true,
+    selected: Boolean,
+    thumbnail: ImageBitmap?,
+    fallbackBorderColor: Color?,
+    accentColor: Color,
+    enabled: Boolean,
     onClick: () -> Unit
 ) {
-    val bgColor by animateColorAsState(
-        targetValue = if (active) accentColor.copy(alpha = 0.22f) else Color(0xFF1A1B23),
-        animationSpec = tween(180),
-        label = "cutoutBtnBg"
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1.04f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        label = "stickerStyleScale"
     )
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
+            .width(64.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(RoundedCornerShape(14.dp))
-            .oneUiClickable(enabled = enabled, pressedScale = 0.88f, hoveredScale = 1.05f, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .oneUiClickable(enabled = enabled, pressedScale = 0.90f, onClick = onClick)
     ) {
         Box(
             modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(bgColor)
+                .size(56.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (selected) accentColor.copy(alpha = 0.14f) else Color(0xFF1A1C24))
                 .border(
-                    width = 0.8.dp,
-                    color = if (active) accentColor else Color.White.copy(alpha = 0.12f),
-                    shape = CircleShape
+                    width = if (selected) 1.8.dp else 0.75.dp,
+                    color = if (selected) accentColor else Color.White.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp)
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = when {
-                    !enabled -> Color.White.copy(alpha = 0.35f)
-                    active -> accentColor
-                    else -> Color.White
-                },
-                modifier = Modifier.size(20.dp)
-            )
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val tilePx = 7.dp.toPx()
+                val cols = ceil(size.width / tilePx).toInt()
+                val rows = ceil(size.height / tilePx).toInt()
+                val light = Color.White.copy(alpha = 0.055f)
+                for (r in 0 until rows) {
+                    var c = if (r % 2 == 0) 0 else 1
+                    while (c < cols) {
+                        drawRect(
+                            color = light,
+                            topLeft = Offset(c * tilePx, r * tilePx),
+                            size = Size(tilePx, tilePx)
+                        )
+                        c += 2
+                    }
+                }
+            }
+            if (thumbnail != null) {
+                Image(
+                    bitmap = thumbnail,
+                    contentDescription = label,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(5.dp)
+                )
+            }
+            if (fallbackBorderColor != null) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .padding(5.dp)
+                        .border(1.4.dp, fallbackBorderColor.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                )
+            }
         }
         Text(
             text = label,
-            color = when {
-                !enabled -> Color.White.copy(alpha = 0.35f)
-                active -> accentColor
-                else -> Color.White.copy(alpha = 0.76f)
-            },
+            color = if (selected) Color.White else Color.White.copy(alpha = 0.68f),
             fontSize = 11.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
 
 @Composable
-private fun StickerQuickPill(
+private fun StudioPrimaryActionPill(
     icon: ImageVector,
     label: String,
-    active: Boolean = false,
-    accentColor: Color = MaterialTheme.colorScheme.primary,
-    enabled: Boolean = true,
+    accentColor: Color,
+    isPrimary: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    val bgColor = when {
+        !enabled -> Color(0xFF181A22).copy(alpha = 0.6f)
+        isPrimary -> accentColor.copy(alpha = 0.20f)
+        else -> Color(0xFF1B1D26)
+    }
+    val borderColor = if (isPrimary && enabled) {
+        accentColor.copy(alpha = 0.48f)
+    } else {
+        Color.White.copy(alpha = 0.10f)
+    }
+    val contentTint = when {
+        !enabled -> Color.White.copy(alpha = 0.35f)
+        isPrimary -> accentColor
+        else -> Color.White.copy(alpha = 0.92f)
+    }
     Surface(
-        shape = RoundedCornerShape(50),
-        color = if (active) accentColor.copy(alpha = 0.20f) else Color(0xFF1A1B23),
-        modifier = Modifier
-            .border(
-                width = 0.7.dp,
-                color = if (active) accentColor else Color.White.copy(alpha = 0.12f),
-                shape = RoundedCornerShape(50)
-            )
-            .clip(RoundedCornerShape(50))
-            .oneUiClickable(enabled = enabled, pressedScale = 0.90f, onClick = onClick)
+        shape = RoundedCornerShape(16.dp),
+        color = bgColor,
+        modifier = modifier
+            .height(48.dp)
+            .border(0.85.dp, borderColor, RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .oneUiClickable(enabled = enabled, pressedScale = 0.93f, onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+            modifier = Modifier.fillMaxSize(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (active) accentColor else Color.White.copy(alpha = 0.90f),
-                modifier = Modifier.size(14.dp)
+                tint = contentTint,
+                modifier = Modifier.size(18.dp)
             )
             Text(
                 text = label,
-                color = if (active) accentColor else Color.White.copy(alpha = 0.88f),
-                fontSize = 11.5.sp,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                color = if (enabled) Color.White else Color.White.copy(alpha = 0.38f),
+                fontSize = 13.sp,
+                fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
             )
         }
+    }
+}
+
+@Composable
+private fun DualAxisSegmentToggle(
+    leftLabel: String,
+    rightLabel: String,
+    isLeftSelected: Boolean,
+    leftAccent: Color,
+    rightAccent: Color,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onSelectLeft: () -> Unit,
+    onSelectRight: () -> Unit
+) {
+    val leftBg by animateColorAsState(
+        targetValue = if (isLeftSelected) leftAccent.copy(alpha = 0.22f) else Color.Transparent,
+        animationSpec = tween(160),
+        label = "dualLeftBg"
+    )
+    val rightBg by animateColorAsState(
+        targetValue = if (!isLeftSelected) rightAccent.copy(alpha = 0.22f) else Color.Transparent,
+        animationSpec = tween(160),
+        label = "dualRightBg"
+    )
+    Row(
+        modifier = modifier
+            .height(42.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF181A22))
+            .border(0.75.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(11.dp))
+                .background(leftBg)
+                .then(
+                    if (isLeftSelected) {
+                        Modifier.border(0.8.dp, leftAccent.copy(alpha = 0.55f), RoundedCornerShape(11.dp))
+                    } else Modifier
+                )
+                .oneUiClickable(enabled = enabled, pressedScale = 0.94f, onClick = onSelectLeft),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = leftLabel,
+                color = if (isLeftSelected) Color.White else Color.White.copy(alpha = 0.60f),
+                fontSize = 12.5.sp,
+                fontWeight = if (isLeftSelected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(11.dp))
+                .background(rightBg)
+                .then(
+                    if (!isLeftSelected) {
+                        Modifier.border(0.8.dp, rightAccent.copy(alpha = 0.55f), RoundedCornerShape(11.dp))
+                    } else Modifier
+                )
+                .oneUiClickable(enabled = enabled, pressedScale = 0.94f, onClick = onSelectRight),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = rightLabel,
+                color = if (!isLeftSelected) Color.White else Color.White.copy(alpha = 0.60f),
+                fontSize = 12.5.sp,
+                fontWeight = if (!isLeftSelected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun RefineBrushSizeSlider(
+    fraction: Float,
+    accentColor: Color,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onFractionChange: (Float) -> Unit,
+    onAdjustingChanged: (Boolean) -> Unit
+) {
+    var trackWidthPx by remember { mutableFloatStateOf(1f) }
+    val clamped = fraction.coerceIn(0f, 1f)
+    Row(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF181A22))
+            .border(0.75.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(5.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.55f))
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .onSizeChanged { trackWidthPx = it.width.toFloat().coerceAtLeast(1f) }
+                .pointerInput(enabled) {
+                    if (!enabled) return@pointerInput
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        onAdjustingChanged(true)
+                        onFractionChange((down.position.x / trackWidthPx).coerceIn(0f, 1f))
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                            onFractionChange((change.position.x / trackWidthPx).coerceIn(0f, 1f))
+                        }
+                        onAdjustingChanged(false)
+                    }
+                },
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White.copy(alpha = 0.16f))
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(clamped.coerceAtLeast(0.02f))
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(accentColor)
+            )
+            val thumbSizeDp = 18.dp
+            val thumbOffsetPx = with(LocalDensity.current) {
+                ((trackWidthPx - thumbSizeDp.toPx()).coerceAtLeast(1f) * clamped).roundToInt()
+            }
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(thumbOffsetPx, 0) }
+                    .size(thumbSizeDp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .border(2.dp, accentColor, CircleShape)
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.72f))
+        )
     }
 }
 

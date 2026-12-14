@@ -107,6 +107,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -130,7 +131,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -614,6 +617,10 @@ fun ViewerScreen(
         }
     }
     var latestViewportHeight by remember { mutableStateOf(0f) }
+    var photoViewportOrigin by remember { mutableStateOf(Offset.Zero) }
+    var latestPhotoFittedRect by remember { mutableStateOf(Rect.Zero) }
+    var latestPhotoViewportWidth by remember { mutableFloatStateOf(0f) }
+    var latestPhotoViewportHeight by remember { mutableFloatStateOf(0f) }
 
     Box(
         modifier = Modifier
@@ -628,6 +635,7 @@ fun ViewerScreen(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { coords -> photoViewportOrigin = coords.positionInParent() }
                 .navigationBarsPadding()
                 .padding(bottom = bottomDockClearance.coerceAtLeast(0.dp))
                 .viewerVerticalGestures(
@@ -665,6 +673,9 @@ fun ViewerScreen(
 
             SideEffect {
                 latestViewportHeight = viewportHeight
+                latestPhotoFittedRect = fittedRect
+                latestPhotoViewportWidth = viewportWidth
+                latestPhotoViewportHeight = viewportHeight
                 val backdropFn: () -> Float = { dismissDrag.backdropAlpha(viewportHeight) }
                 val rectFn: () -> Rect? = { dismissDrag.transform(fittedRect, viewportCenter) }
                 val cornerFn: () -> Float = { dismissDrag.cornerRadiusPx(viewportHeight, densityScale) }
@@ -1078,26 +1089,6 @@ fun ViewerScreen(
                             activeLiveText = null
                             liveTextInitialWordIdx = null
                         }
-                    )
-                }
-            }
-
-            activeSubjectLift?.let { liftReq ->
-                if (!currentItem.isVideo && liftReq.item.id == currentItem.id) {
-                    ViewerSubjectLiftOverlay(
-                        request = liftReq,
-                        imageRect = fittedRect,
-                        viewportWidthPx = viewportWidth,
-                        viewportHeightPx = viewportHeight,
-                        onLiftAtNewPoint = { nx, ny ->
-                            activeSubjectLift = SubjectLiftRequest(
-                                item = currentItem,
-                                tapNormX = nx,
-                                tapNormY = ny
-                            )
-                        },
-                        onCompletedMessage = viewModel::showMessage,
-                        onDismiss = { activeSubjectLift = null }
                     )
                 }
             }
@@ -1715,6 +1706,31 @@ fun ViewerScreen(
             }
         }
 
+        activeSubjectLift?.let { liftReq ->
+            if (!currentItem.isVideo &&
+                liftReq.item.id == currentItem.id &&
+                latestPhotoViewportWidth > 1f &&
+                latestPhotoViewportHeight > 1f
+            ) {
+                ViewerSubjectLiftOverlay(
+                    request = liftReq,
+                    imageRect = latestPhotoFittedRect,
+                    viewportWidthPx = latestPhotoViewportWidth,
+                    viewportHeightPx = latestPhotoViewportHeight,
+                    photoViewportOrigin = photoViewportOrigin,
+                    onLiftAtNewPoint = { nx, ny ->
+                        activeSubjectLift = SubjectLiftRequest(
+                            item = currentItem,
+                            tapNormX = nx,
+                            tapNormY = ny
+                        )
+                    },
+                    onCompletedMessage = viewModel::showMessage,
+                    onDismiss = { activeSubjectLift = null }
+                )
+            }
+        }
+
         LuminaSnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
@@ -1722,6 +1738,7 @@ fun ViewerScreen(
                 .navigationBarsPadding()
                 .padding(
                     bottom = when {
+                        isSubjectLiftActive -> 182.dp
                         currentItem.isVideo && showChromeNow -> if (showFilmstrip) 228.dp else 170.dp
                         else -> 132.dp
                     }

@@ -984,6 +984,26 @@ class MotionPolishTest {
     }
 
     @Test
+    fun subjectLiftOverlayGeometry_translateRectAndBrushFraction() {
+        val base = Rect(10f, 40f, 410f, 640f)
+        val shifted = SubjectLiftOverlayGeometry.translateRectByOffset(base, Offset(12f, 88f))
+        assertEquals(22f, shifted.left, 0.001f)
+        assertEquals(128f, shifted.top, 0.001f)
+        assertEquals(base.width, shifted.width, 0.001f)
+        assertEquals(base.height, shifted.height, 0.001f)
+
+        val fBelow = SubjectLiftOverlayGeometry.brushRadiusNormForFraction(-0.5f)
+        val fMin = SubjectLiftOverlayGeometry.brushRadiusNormForFraction(0f)
+        val fMid = SubjectLiftOverlayGeometry.brushRadiusNormForFraction(0.5f)
+        val fMax = SubjectLiftOverlayGeometry.brushRadiusNormForFraction(1f)
+        val fAbove = SubjectLiftOverlayGeometry.brushRadiusNormForFraction(1.5f)
+        assertEquals(fMin, fBelow, 0.0001f)
+        assertEquals(fMax, fAbove, 0.0001f)
+        assertTrue("Continuous brush radius must increase monotonically", fMin < fMid && fMid < fMax)
+        assertTrue("Brush radius must stay within normalized [0.01..0.09] range", fMin >= 0.01f && fMax <= 0.09f)
+    }
+
+    @Test
     fun backNavigationGuard_popsImmediatelyWithoutDoublePoppingOrQueueing() {
         val guard = BackNavigationGuard(sameEntryCooldownMs = 350L, minInterPopMs = 140L)
 
