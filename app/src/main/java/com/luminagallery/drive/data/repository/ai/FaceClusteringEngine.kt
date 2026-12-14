@@ -1968,15 +1968,14 @@ object FaceClusteringEngine {
             ) {
                 return false
             }
-            val salientHighNormGroupFace = !isMessengerMedia &&
-                aiSubjectSaliency >= 0.48f &&
-                rawFeatureNorm >= 19.5f &&
+            val salientHighNormGroupFace = aiSubjectSaliency >= (if (isMessengerMedia) 0.55f else 0.50f) &&
+                rawFeatureNorm >= (if (isFlagshipR100) (if (isMessengerMedia) 19.5f else 19.0f) else 18.5f) &&
                 (scrfdConfidence ?: 0f) >= 0.72f &&
-                (sharpnessScore <= 0f || sharpnessScore >= 2.8f) &&
-                (contrastScore <= 0f || contrastScore >= 10.5f) &&
-                (edgeAcuityScore <= 0f || edgeAcuityScore >= 13.0f) &&
+                (sharpnessScore <= 0f || sharpnessScore >= 2.2f) &&
+                (contrastScore <= 0f || contrastScore >= 9.5f) &&
+                (edgeAcuityScore <= 0f || edgeAcuityScore >= 9.5f) &&
                 (minAxisEdgeAcuity <= 0f || maxAxisEdgeAcuity < 15f || minAxisEdgeAcuity >= maxAxisEdgeAcuity * 0.45f)
-            if (isFlagshipR100 && salientHighNormGroupFace) {
+            if (isFlagshipR50OrR100 && salientHighNormGroupFace) {
                 return false
             }
         }
@@ -2865,9 +2864,9 @@ object FaceClusteringEngine {
                 relW >= 0.032f && relH >= 0.032f &&
                     (medianGroupGeomScale <= 0f || geomScale >= medianGroupGeomScale * 0.44f)
             }
-            val backlitSalientGroupMember = f.aiSubjectSaliency >= 0.48f &&
+            val backlitSalientGroupMember = f.aiSubjectSaliency >= 0.50f &&
                 f.rawFeatureNorm >= 19.0f &&
-                (f.sharpnessScore <= 0f || f.sharpnessScore >= 2.8f)
+                (f.sharpnessScore <= 0f || f.sharpnessScore >= 2.2f)
             val disconnectedLowSalBystander = f.aiSubjectSaliency in 0f..0.12f &&
                 (f.aiDepthScore in 0f..0.15f || nearOuterBorder) &&
                 !hasSamePlaneSalientPeer(f, faces) &&

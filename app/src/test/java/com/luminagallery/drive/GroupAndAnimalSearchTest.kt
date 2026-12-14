@@ -1736,4 +1736,100 @@ class GroupAndAnimalSearchTest {
             )
         )
     }
+
+    @Test
+    fun rescan2560pxAndOccludedYoloBackRowFaceSurvivesUnclearGateAndStaysPrimary() {
+        // Exact shipped model readings measured on the back-right striped-shirt woman at 2560x1440 Rescan
+        // (sharp=3.6, contrast=11.81, edge=12.26, minAx=7.05, maxAx=10.7, sal=0.736, norm=20.41/19.62):
+        assertFalse(
+            "2560px Rescan R100 camera photo must keep high-norm salient back-row member eligible",
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 43.4f, faceHeightPx = 55.4f, imageWidthPx = 2560f,
+                sharpnessScore = 3.60f, contrastScore = 11.81f, edgeAcuityScore = 12.26f,
+                minAxisEdgeAcuity = 7.05f, maxAxisEdgeAcuity = 10.70f, meanLuma = 128.1f,
+                rawFeatureNorm = 20.41f, isFlagshipR50OrR100 = true, isFlagshipR100 = true,
+                scrfdConfidence = 0.762f, isMessengerMedia = false, aiSubjectSaliency = 0.736f
+            )
+        )
+        assertFalse(
+            "WhatsApp/Messenger copy must also keep high-norm salient back-row member eligible",
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 43.4f, faceHeightPx = 55.4f, imageWidthPx = 2560f,
+                sharpnessScore = 3.60f, contrastScore = 11.81f, edgeAcuityScore = 12.26f,
+                minAxisEdgeAcuity = 7.05f, maxAxisEdgeAcuity = 10.70f, meanLuma = 128.1f,
+                rawFeatureNorm = 20.41f, isFlagshipR50OrR100 = true, isFlagshipR100 = true,
+                scrfdConfidence = 0.762f, isMessengerMedia = true, aiSubjectSaliency = 0.736f
+            )
+        )
+        assertFalse(
+            "Bundled R50 fallback at norm=19.62 must also keep salient back-row member eligible",
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 43.4f, faceHeightPx = 55.4f, imageWidthPx = 2560f,
+                sharpnessScore = 3.60f, contrastScore = 11.81f, edgeAcuityScore = 12.26f,
+                minAxisEdgeAcuity = 7.05f, maxAxisEdgeAcuity = 10.70f, meanLuma = 128.1f,
+                rawFeatureNorm = 19.62f, isFlagshipR50OrR100 = true, isFlagshipR100 = false,
+                scrfdConfidence = 0.762f, isMessengerMedia = false, aiSubjectSaliency = 0.736f
+            )
+        )
+        // Low-saliency walker and genuinely low-norm blur must STILL be rejected/demoted
+        assertTrue(
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 43.4f, faceHeightPx = 55.4f, imageWidthPx = 2560f,
+                sharpnessScore = 3.60f, contrastScore = 11.81f, edgeAcuityScore = 12.26f,
+                minAxisEdgeAcuity = 7.05f, maxAxisEdgeAcuity = 10.70f, meanLuma = 128.1f,
+                rawFeatureNorm = 20.41f, isFlagshipR50OrR100 = true, isFlagshipR100 = true,
+                scrfdConfidence = 0.762f, isMessengerMedia = false, aiSubjectSaliency = 0.001f
+            )
+        )
+        assertTrue(
+            FaceClusteringEngine.isUnclearBlurryAttachOnlyFace(
+                faceWidthPx = 43.4f, faceHeightPx = 55.4f, imageWidthPx = 2560f,
+                sharpnessScore = 3.60f, contrastScore = 11.81f, edgeAcuityScore = 12.26f,
+                minAxisEdgeAcuity = 7.05f, maxAxisEdgeAcuity = 10.70f, meanLuma = 128.1f,
+                rawFeatureNorm = 16.50f, isFlagshipR50OrR100 = true, isFlagshipR100 = true,
+                scrfdConfidence = 0.762f, isMessengerMedia = false, aiSubjectSaliency = 0.736f
+            )
+        )
+
+        // Salience check with exact occluded YOLO11s (0.340) & YOLO11m (0.551) scores and 2560px quality
+        fun rescanInput(idx: Int, cx: Float, cy: Float, w: Float, h: Float, sal: Float, dep: Float, yolo: Float, pH: Float, norm: Float, sharp: Float, edge: Float) =
+            FaceSalienceInput(
+                index = idx,
+                box = FaceBox(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f),
+                sharpnessScore = sharp, edgeAcuityScore = edge, matchedPersonHeight = pH, absEulerY = 2.2f,
+                aiSubjectSaliency = sal, relMaxDim = ((w * 2560f + h * 1440f) * 0.5f) / 2560f,
+                scenePersonCount = 16, aiDepthScore = dep, rawFeatureNorm = norm, yoloPersonScore = yolo,
+                maxScenePersonHeight = 0.60f, hasLargerNonFaceForegroundPerson = true,
+                isLandmarkOrScenicNonPortraitScene = true
+            )
+
+        for (occludedYolo in listOf(0.551f, 0.340f)) {
+            val faces = listOf(
+                rescanInput(0, 0.259f, 0.456f, 0.0429f, 0.0795f, 0.97f, 0.41f, 0.93f, 0.60f, 24.4f, 18f, 38f),
+                rescanInput(1, 0.360f, 0.493f, 0.0308f, 0.0670f, 0.99f, 0.33f, 0.73f, 0.39f, 26.0f, 18f, 38f),
+                rescanInput(2, 0.408f, 0.476f, 0.0250f, 0.0589f, 0.95f, 0.29f, 0.90f, 0.56f, 26.7f, 18f, 38f),
+                rescanInput(3, 0.502f, 0.465f, 0.0277f, 0.0587f, 0.96f, 0.29f, 0.90f, 0.56f, 26.0f, 18f, 38f),
+                rescanInput(4, 0.572f, 0.515f, 0.0229f, 0.0484f, 0.96f, 0.26f, 0.90f, 0.56f, 26.0f, 18f, 38f),
+                rescanInput(5, 0.625f, 0.485f, 0.0248f, 0.0504f, 0.96f, 0.21f, 0.90f, 0.56f, 25.5f, 18f, 38f),
+                rescanInput(6, 0.342f, 0.405f, 0.0235f, 0.0446f, 0.97f, 0.18f, 0.73f, 0.41f, 26.5f, 16f, 34f),
+                rescanInput(7, 0.421f, 0.391f, 0.0206f, 0.0455f, 0.85f, 0.17f, 0.90f, 0.56f, 24.9f, 16f, 34f),
+                rescanInput(8, 0.479f, 0.425f, 0.0186f, 0.0363f, 0.93f, 0.21f, 0.90f, 0.56f, 23.6f, 12f, 26f),
+                rescanInput(9, 0.561f, 0.443f, 0.0185f, 0.0441f, 0.85f, 0.14f, 0.90f, 0.56f, 26.7f, 16f, 34f),
+                rescanInput(10, 0.599f, 0.429f, 0.0163f, 0.0387f, 0.90f, 0.10f, 0.90f, 0.56f, 20.2f, 14f, 30f),
+                rescanInput(11, 0.379f, 0.289f, 0.0150f, 0.0343f, 0.63f, 0.11f, 0.60f, 0.21f, 20.6f, 28f, 48f),
+                rescanInput(12, 0.421f, 0.277f, 0.0169f, 0.0366f, 0.59f, 0.12f, 0.50f, 0.17f, 22.1f, 24f, 42f),
+                rescanInput(13, 0.458f, 0.292f, 0.0163f, 0.0371f, 0.80f, 0.09f, 0.55f, 0.22f, 23.5f, 22f, 38f),
+                rescanInput(14, 0.519f, 0.293f, 0.0167f, 0.0363f, 0.52f, 0.08f, 0.60f, 0.21f, 24.9f, 24f, 40f),
+                rescanInput(15, 0.580f, 0.323f, 0.0170f, 0.0384f, 0.736f, 0.08f, occludedYolo, 0.182f, 20.41f, 3.60f, 12.26f),
+                rescanInput(98, 0.821f, 0.374f, 0.0119f, 0.0274f, 0.001f, 0.02f, 0.77f, 0.21f, 24.1f, 18f, 34f),
+                rescanInput(99, 0.877f, 0.354f, 0.0151f, 0.0288f, 0.001f, 0.01f, 0.77f, 0.23f, 25.1f, 18f, 34f)
+            )
+            val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(faces)
+            for (i in 0..15) {
+                assertEquals("Member #$i (yolo=$occludedYolo) must stay PRIMARY_SUBJECT", FaceSalienceTier.PRIMARY_SUBJECT, decisions.getValue(i).tier)
+            }
+            assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, decisions.getValue(98).tier)
+            assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, decisions.getValue(99).tier)
+        }
+    }
 }

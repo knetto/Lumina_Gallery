@@ -6121,6 +6121,7 @@ class SmartRecognitionManager(
         val isFlagshipR50: Boolean,
         val isUnclearBlurryOnly: Boolean,
         val recoveredGroupBlur: Boolean,
+        val salientHighNormGroupRecovery: Boolean = false,
         val isViewerOnlyRecovery: Boolean,
         val recoveredShadowDetail: Boolean,
         val cropPath: String?
@@ -6625,6 +6626,7 @@ class SmartRecognitionManager(
         var isFlagshipR50 = false
         var isUnclearBlurryOnly = false
         var recoveredGroupBlur = false
+        var salientHighNormGroupRecovery = false
         var isViewerOnlyRecovery = false
         var recoveredShadowDetail = false
         var deferredPrimateVeto = false
@@ -6787,8 +6789,12 @@ class SmartRecognitionManager(
                     return dropped()
                 }
                 val strongForegroundYoloScrfd = (cand.scrfdConfidence ?: 0f) >= 0.68f &&
-                    yoloPersonScore >= 0.62f &&
-                    (aiSubjectSaliency >= 0.60f || aiDepthScore >= 0.50f)
+                    ((yoloPersonScore >= 0.62f && (aiSubjectSaliency >= 0.60f || aiDepthScore >= 0.50f)) ||
+                        (confirmedHumanGroupScene &&
+                            cand.landmarkCompletenessCount >= 4 &&
+                            (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+                            aiSubjectSaliency >= 0.50f &&
+                            yoloPersonScore >= 0.30f))
                 confirmedFace = cand.meshConfirmed ||
                     (cand.hasStrongNeuralDetector && (cand.corroborated || verified == true)) ||
                     strongForegroundYoloScrfd
@@ -7131,6 +7137,16 @@ class SmartRecognitionManager(
                     faceIsOnFlatSurface = juryGate.faceIsOnFlatSurface
                     siglipAgeAssessment = juryGate.siglipAgeAssessment
                     confirmedFace = juryGate.confirmedFace
+                    if (!confirmedFace &&
+                        confirmedHumanGroupScene &&
+                        cand.hasStrongNeuralDetector &&
+                        cand.landmarkCompletenessCount >= 4 &&
+                        (cand.scrfdConfidence ?: 0f) >= 0.70f &&
+                        juryRealHumanProb >= 0.62f &&
+                        (yoloPersonScore >= 0.30f || aiSubjectSaliency >= 0.50f)
+                    ) {
+                        confirmedFace = true
+                    }
                     smallFaceJuryCorroborated = juryGate.smallFaceJuryCorroborated
                     usedSmallFaceJuryRecovery = juryGate.usedSmallFaceJuryRecovery
                 }
@@ -7262,6 +7278,7 @@ class SmartRecognitionManager(
                 isFlagshipR50 = embedGate.isFlagshipR50
                 isUnclearBlurryOnly = embedGate.isUnclearBlurryOnly
                 recoveredGroupBlur = embedGate.recoveredGroupBlur
+                salientHighNormGroupRecovery = embedGate.salientHighNormGroupRecovery
                 isViewerOnlyRecovery = embedGate.isViewerOnlyRecovery
                 recoveredShadowDetail = embedGate.recoveredShadowDetail
                 cropPath = embedGate.cropPath
@@ -7321,7 +7338,7 @@ class SmartRecognitionManager(
                     isUnclearBlurryOnly = isUnclearBlurryOnly,
                     isViewerOnlyRecovery = isViewerOnlyRecovery,
                     recoveredShadowDetail = recoveredShadowDetail,
-                    requiresStrongIdentityMatch = isViewerOnlyRecovery || recoveredGroupBlur || deferredPrimateVeto,
+                    requiresStrongIdentityMatch = isViewerOnlyRecovery || (recoveredGroupBlur && !salientHighNormGroupRecovery) || deferredPrimateVeto,
                     scrfdConfidence = cand.scrfdConfidence ?: 0f
                 )
             )
@@ -7410,8 +7427,8 @@ class SmartRecognitionManager(
                     (juryRealHumanProb < 0f || juryRealHumanProb >= 0.78f)) ||
                 ((cand.scrfdConfidence ?: 0f) >= 0.72f &&
                     cand.landmarkCompletenessCount >= 4 &&
-                    yoloPersonScore >= 0.58f &&
-                    aiSubjectSaliency >= 0.48f &&
+                    yoloPersonScore >= 0.30f &&
+                    aiSubjectSaliency >= 0.50f &&
                     (juryRealHumanProb < 0f || juryRealHumanProb >= 0.62f))
             )
         val isConfirmedForegroundSubject = (
@@ -7471,12 +7488,12 @@ class SmartRecognitionManager(
             visualQualityMinAxisEdgeAcuity >= visualQualityMaxAxisEdgeAcuity * 0.45f
         val canCheckSalientBackRowGroupFace = blurry && confirmedHumanGroupScene && confirmedFace &&
             isConfirmedForegroundSubject && !faceIsOnFlatSurface && !hasPrintCue && !hasToyCue && !isHairOnlyCrop &&
-            yoloPersonScore >= 0.58f && matchedPersonHeight >= 0.18f && aiSubjectSaliency >= 0.48f &&
+            yoloPersonScore >= 0.30f && matchedPersonHeight >= 0.14f && aiSubjectSaliency >= 0.50f &&
             (juryRealHumanProb < 0f || juryRealHumanProb >= 0.62f) &&
             cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
             kotlin.math.abs(cand.eulerY) <= 34f && minOf(cand.width, cand.height) >= 16f &&
-            visualQualitySharpness >= 2.8f && visualQualityContrast >= 10.5f &&
-            visualQualityEdgeAcuity >= 13.0f && visualQualityMinAxisEdgeAcuity >= 7.0f &&
+            visualQualitySharpness >= 2.2f && visualQualityContrast >= 9.5f &&
+            visualQualityEdgeAcuity >= 9.5f && visualQualityMinAxisEdgeAcuity >= 5.0f &&
             visualQualityMinAxisEdgeAcuity >= visualQualityMaxAxisEdgeAcuity * 0.45f
         val canCheckBlurredGroupFace = canCheckShadowedDiningFace || canCheckVerifiedBackRowFace ||
             canCheckDofGroupMember || canCheckSalientBackRowGroupFace ||
@@ -7657,6 +7674,7 @@ class SmartRecognitionManager(
             isFlagshipR50 = isFlagshipR50,
             isUnclearBlurryOnly = isUnclearBlurryOnly,
             recoveredGroupBlur = recoveredGroupBlur,
+            salientHighNormGroupRecovery = canCheckSalientBackRowGroupFace && rawFeatureNorm >= 19.5f,
             isViewerOnlyRecovery = isViewerOnlyRecovery,
             recoveredShadowDetail = recoveredShadowDetail,
             cropPath = cropPath
