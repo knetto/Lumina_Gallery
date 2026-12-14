@@ -1202,4 +1202,205 @@ class GroupAndAnimalSearchTest {
         assertTrue("Erased center must drop <= 0.05", erased[50 * sz + 50] <= 0.05f)
         assertTrue("Outside erase radius must stay solid", erased[35 * sz + 35] >= 0.95f)
     }
+
+    @Test
+    fun arcDeTriompheBackTurnedSubjectSuppressesTinyShoulderTouristWhileKeepingFullSizePeer() {
+        // Photo A: back-turned brown-hoodie photographer (height=0.40) has no detected face,
+        // while a tiny red-jacket tourist peeks past his shoulder with saliency/depth bleed.
+        val tinyShoulderTourist = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.50f, 0.715f, 0.518f, 0.733f),
+            sharpnessScore = 18f,
+            aiSubjectSaliency = 0.85f, // U2-Net-P saliency bleed from hoodie
+            aiDepthScore = 0.72f,
+            matchedPersonHeight = 0.17f,
+            scenePersonCount = 9,
+            maxScenePersonHeight = 0.40f,
+            hasLargerNonFaceForegroundPerson = true,
+            isLandmarkOrScenicNonPortraitScene = true
+        )
+        val touristDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(tinyShoulderTourist))
+        val touristDecision = touristDecisions.getValue(0)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, touristDecision.tier)
+        assertTrue(touristDecision.isDistantBystander)
+        assertEquals(PhotoSceneType.NON_FACE_MAIN_SUBJECT, touristDecision.sceneType)
+
+        // Contrast: a real full-size friend standing beside a back-turned friend stays PRIMARY_SUBJECT!
+        val fullSizeFriend = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.30f, 0.25f, 0.40f, 0.39f),
+            sharpnessScore = 22f,
+            aiSubjectSaliency = 0.90f,
+            aiDepthScore = 0.80f,
+            matchedPersonHeight = 0.42f,
+            scenePersonCount = 2,
+            maxScenePersonHeight = 0.45f,
+            hasLargerNonFaceForegroundPerson = true,
+            isLandmarkOrScenicNonPortraitScene = false
+        )
+        val friendDecision = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(fullSizeFriend)).getValue(0)
+        assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, friendDecision.tier)
+        assertFalse(friendDecision.isDistantBystander)
+    }
+
+    @Test
+    fun arcDeTriompheMonumentBottomCrowdStripSuppressesHighDepthTourist() {
+        // Photo B: monument fills top 90%; tourists along bottom strip (centerY=0.93, pH=0.10)
+        // get Depth Anything V2 = 0.98 because they are the lowest vertical pixels.
+        val bottomStripTourist = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.452f, 0.916f, 0.484f, 0.952f),
+            sharpnessScore = 16f,
+            aiSubjectSaliency = 0.06f,
+            aiDepthScore = 0.98f,
+            matchedPersonHeight = 0.10f,
+            scenePersonCount = 11,
+            maxScenePersonHeight = 0.12f,
+            hasLargerNonFaceForegroundPerson = false,
+            isLandmarkOrScenicNonPortraitScene = true
+        )
+        val decision = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(bottomStripTourist)).getValue(0)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, decision.tier)
+        assertTrue(decision.isDistantBystander)
+    }
+
+    @Test
+    fun unlinkedBackgroundPolicyBlocksStandardCrowdPasserbyWhileKeepingCoherentGroupPeer() {
+        fun check(sceneType: PhotoSceneType, sal: Float = 0.72f, depth: Float = 0.85f) =
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = sceneType,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = true,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = false,
+                aiSubjectSaliency = sal,
+                aiDepthScore = depth,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false
+            )
+
+        assertFalse(
+            "STANDARD_OR_CROWD passerby must NEVER leak into viewer/Unnamed clusters even with high sal/depth",
+            check(PhotoSceneType.STANDARD_OR_CROWD)
+        )
+        assertFalse(check(PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS))
+        assertFalse(check(PhotoSceneType.NON_FACE_MAIN_SUBJECT))
+        assertTrue(
+            "COHERENT_GROUP salient peer remains visible in viewer",
+            check(PhotoSceneType.COHERENT_GROUP)
+        )
+    }
+
+    @Test
+    fun semanticRoleTieBreakerVetoesLoneSmallLandmarkTouristWhileProtectingPosedFriend() {
+        val smallLandmarkTourist = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.50f, 0.68f, 0.535f, 0.73f),
+            sharpnessScore = 18f,
+            aiSubjectSaliency = 0.55f,
+            aiDepthScore = 0.70f,
+            matchedPersonHeight = 0.22f,
+            scenePersonCount = 6,
+            isLandmarkOrScenicNonPortraitScene = true
+        )
+        val primaryDecision = FaceSalienceDecision(
+            tier = FaceSalienceTier.PRIMARY_SUBJECT,
+            isPosedGroupMember = false,
+            sceneType = PhotoSceneType.STANDARD_OR_CROWD
+        )
+        assertEquals(
+            SemanticGroupRoleAction.VETO_AS_BYSTANDER,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = smallLandmarkTourist,
+                decision = primaryDecision,
+                maxPhotoRelWidth = 0.035f,
+                roleMargin = -0.004f
+            )
+        )
+
+        // Posed friend in a group (isPosedGroupMember = true) is protected from veto
+        val posedFriend = smallLandmarkTourist.copy(box = FaceBox(0.42f, 0.38f, 0.46f, 0.44f))
+        assertEquals(
+            SemanticGroupRoleAction.NONE,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = posedFriend,
+                decision = primaryDecision.copy(isPosedGroupMember = true, sceneType = PhotoSceneType.COHERENT_GROUP),
+                maxPhotoRelWidth = 0.04f,
+                roleMargin = -0.020f
+            )
+        )
+    }
+
+    @Test
+    fun staleLoneMicroscopicStrangerPruneProtectsGroupPhotosAndNamedPeople() {
+        val tinyBox = FaceBox(0.50f, 0.715f, 0.518f, 0.733f) // 1.8% width
+        assertTrue(
+            SmartRecognitionManager.shouldPruneStaleLoneMicroscopicStranger(
+                faceId = "item1_face0",
+                box = tinyBox,
+                ownerSampleCount = 1,
+                photoActiveFaceCount = 1,
+                isUncuratedUnnamedHuman = true,
+                isUserProtected = false
+            )
+        )
+        // Protects multi-person group photos (>= 3 active faces)
+        assertFalse(
+            SmartRecognitionManager.shouldPruneStaleLoneMicroscopicStranger(
+                faceId = "item1_face0",
+                box = tinyBox,
+                ownerSampleCount = 1,
+                photoActiveFaceCount = 5,
+                isUncuratedUnnamedHuman = true,
+                isUserProtected = false
+            )
+        )
+        // Protects named/curated people & multi-photo clusters
+        assertFalse(
+            SmartRecognitionManager.shouldPruneStaleLoneMicroscopicStranger(
+                faceId = "item1_face0",
+                box = tinyBox,
+                ownerSampleCount = 1,
+                photoActiveFaceCount = 1,
+                isUncuratedUnnamedHuman = false,
+                isUserProtected = false
+            )
+        )
+        assertFalse(
+            SmartRecognitionManager.shouldPruneStaleLoneMicroscopicStranger(
+                faceId = "item1_face0",
+                box = tinyBox,
+                ownerSampleCount = 3,
+                photoActiveFaceCount = 1,
+                isUncuratedUnnamedHuman = true,
+                isUserProtected = false
+            )
+        )
+        // Protects manual/tap tags & user anchors
+        assertFalse(
+            SmartRecognitionManager.shouldPruneStaleLoneMicroscopicStranger(
+                faceId = "item1_tap_0",
+                box = tinyBox,
+                ownerSampleCount = 1,
+                photoActiveFaceCount = 1,
+                isUncuratedUnnamedHuman = true,
+                isUserProtected = false
+            )
+        )
+        assertFalse(
+            SmartRecognitionManager.shouldPruneStaleLoneMicroscopicStranger(
+                faceId = "item1_face0",
+                box = tinyBox,
+                ownerSampleCount = 1,
+                photoActiveFaceCount = 1,
+                isUncuratedUnnamedHuman = true,
+                isUserProtected = true
+            )
+        )
+    }
 }

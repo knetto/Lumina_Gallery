@@ -187,7 +187,10 @@ object FaceClusteringEngine {
         val aiDepthScore: Float = -1f,
         val rawFeatureNorm: Float = 0f,
         val yoloPersonScore: Float = -1f,
-        val sceneForegroundDepth: Float = -1f
+        val sceneForegroundDepth: Float = -1f,
+        val maxScenePersonHeight: Float = 0f,
+        val hasLargerNonFaceForegroundPerson: Boolean = false,
+        val isLandmarkOrScenicNonPortraitScene: Boolean = false
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -1995,10 +1998,18 @@ object FaceClusteringEngine {
         if (face.matchedPersonHeight > 0f && face.matchedPersonHeight < 0.25f) return false
         if (face.box.centerX !in 0.14f..0.86f) return false
         if (face.aiDepthScore in 0f..0.099f) return false
+        if (face.isLandmarkOrScenicNonPortraitScene && face.box.width < 0.044f && face.matchedPersonHeight in 0.001f..0.24f) {
+            return false
+        }
+        if (face.hasLargerNonFaceForegroundPerson && face.maxScenePersonHeight >= 0.32f &&
+            face.matchedPersonHeight < face.maxScenePersonHeight * 0.55f
+        ) {
+            return false
+        }
         return true
     }
 
-    internal fun isSemanticGroupRoleVetoCandidate(
+    private fun isDeepLowSaliencyVetoCandidate(
         face: FaceSalienceInput,
         decision: FaceSalienceDecision,
         maxPhotoRelWidth: Float
@@ -2018,6 +2029,26 @@ object FaceClusteringEngine {
         return nearEdgeOrSmallBody || softSmallOrSceneDeep
     }
 
+    private fun isSmallIncidentalRoleVetoCandidate(
+        face: FaceSalienceInput,
+        decision: FaceSalienceDecision
+    ): Boolean {
+        if (decision.tier != FaceSalienceTier.PRIMARY_SUBJECT) return false
+        if (decision.isPosedGroupMember) return false
+        if (face.ageBand.isYouth) return false
+        if (face.box.width >= 0.056f) return false
+        return face.isLandmarkOrScenicNonPortraitScene ||
+            face.hasLargerNonFaceForegroundPerson ||
+            (face.matchedPersonHeight in 0.001f..0.24f && face.scenePersonCount >= 4)
+    }
+
+    internal fun isSemanticGroupRoleVetoCandidate(
+        face: FaceSalienceInput,
+        decision: FaceSalienceDecision,
+        maxPhotoRelWidth: Float
+    ): Boolean = isDeepLowSaliencyVetoCandidate(face, decision, maxPhotoRelWidth) ||
+        isSmallIncidentalRoleVetoCandidate(face, decision)
+
     internal fun evaluateSemanticGroupRoleTieBreaker(
         face: FaceSalienceInput,
         decision: FaceSalienceDecision,
@@ -2026,7 +2057,10 @@ object FaceClusteringEngine {
     ): SemanticGroupRoleAction = when {
         isSemanticGroupRoleRescueCandidate(face, decision, maxPhotoRelWidth) && roleMargin >= 0.012f ->
             SemanticGroupRoleAction.RESCUE_AS_PRIMARY
-        isSemanticGroupRoleVetoCandidate(face, decision, maxPhotoRelWidth) && roleMargin <= -0.002f ->
+        isDeepLowSaliencyVetoCandidate(face, decision, maxPhotoRelWidth) && roleMargin <= -0.002f ->
+            SemanticGroupRoleAction.VETO_AS_BYSTANDER
+        isSmallIncidentalRoleVetoCandidate(face, decision) &&
+            roleMargin <= if (face.isLandmarkOrScenicNonPortraitScene) -0.002f else -0.005f ->
             SemanticGroupRoleAction.VETO_AS_BYSTANDER
         else -> SemanticGroupRoleAction.NONE
     }
@@ -2563,9 +2597,16 @@ object FaceClusteringEngine {
                 depthSeparated || noDepthSeparated
             }.mapTo(HashSet()) { it.index }
         } else emptySet()
+        val allDwarfedByNonFacePerson = faces.isNotEmpty() && faces.all { f ->
+            f.hasLargerNonFaceForegroundPerson &&
+                f.maxScenePersonHeight >= 0.32f &&
+                f.box.width < 0.056f &&
+                (f.matchedPersonHeight <= 0f || f.matchedPersonHeight < f.maxScenePersonHeight * 0.58f)
+        }
         val sceneType = when {
             isCoherentGroupScene -> PhotoSceneType.COHERENT_GROUP
-            isNonFaceMainSubjectScene -> PhotoSceneType.NON_FACE_MAIN_SUBJECT
+            isNonFaceMainSubjectScene || (!isCoherentGroupScene && allDwarfedByNonFacePerson) ->
+                PhotoSceneType.NON_FACE_MAIN_SUBJECT
             foregroundSceneBystanderIds.isNotEmpty() -> PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS
             else -> PhotoSceneType.STANDARD_OR_CROWD
         }
@@ -2662,11 +2703,22 @@ object FaceClusteringEngine {
                 !f.ageBand.isYouth &&
                 !hasSamePlaneSalientPeer(f, faces) &&
                 !isInBacklitBackRowChain(f, faces)
+            val dwarfedBehindNonFacePerson = f.hasLargerNonFaceForegroundPerson &&
+                f.maxScenePersonHeight >= 0.32f &&
+                relW < 0.056f &&
+                (f.matchedPersonHeight <= 0f || f.matchedPersonHeight < f.maxScenePersonHeight * 0.58f) &&
+                !f.ageBand.isYouth
+            val bottomCrowdStripHead = f.box.centerY >= 0.85f &&
+                relW < 0.062f &&
+                f.matchedPersonHeight in 0.001f..0.19f &&
+                (f.scenePersonCount >= 4 || f.isLandmarkOrScenicNonPortraitScene || f.aiSubjectSaliency in 0f..0.35f)
             val inConnectedGroup = f.index in connectedGroupMemberIds
             val distantBystander = !inConnectedGroup && (isDistantBystander(f, faces) ||
                 (f.index in foregroundSceneBystanderIds) ||
                 nonFaceSceneBystander ||
-                deepGroupEdgeBystander)
+                deepGroupEdgeBystander ||
+                dwarfedBehindNonFacePerson ||
+                (!isPosedMultiRowGroupPhoto && bottomCrowdStripHead))
             val isProminentFullBodySubject = !distantBystander &&
                 !f.hasNoForegroundSubject &&
                 !strongDepthAndSaliencyBg &&
@@ -2699,12 +2751,18 @@ object FaceClusteringEngine {
             // 3D Depth + U2-Net-P Foreground Protection: Depth Anything V2 rescues genuine foreground
             // co-subjects standing in the closest 3D plane even when U2-Net-P dips near frame edges,
             // while never rescuing bottom/edge turned-away silhouettes walking past the camera!
-            val depthConfirmedForeground = f.aiDepthScore >= 0.62f &&
+            val microscopicBleedOnly = relW < 0.034f && maxRelAxis < 0.040f && f.matchedPersonHeight < 0.24f
+            val depthConfirmedForeground = !dwarfedBehindNonFacePerson &&
+                !bottomCrowdStripHead &&
+                f.aiDepthScore >= 0.62f &&
                 (maxPhotoDepth <= 0f || (maxPhotoDepth - f.aiDepthScore) <= 0.20f) &&
                 (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.25f ||
                     relW >= maxRelWidth * 0.60f || f.matchedPersonHeight >= 0.24f) &&
                 !edgeTurnedSilhouette
-            val aiConfirmedForegroundSubject = f.aiSubjectSaliency >= 0.68f ||
+            val aiConfirmedForegroundSubject = (!microscopicBleedOnly &&
+                !dwarfedBehindNonFacePerson &&
+                !bottomCrowdStripHead &&
+                f.aiSubjectSaliency >= 0.68f) ||
                 (depthConfirmedForeground && (relW >= 0.055f || (maxRelAxis >= 0.046f && f.matchedPersonHeight >= 0.24f))) ||
                 isSamePlaneForegroundPeer ||
                 isFullBodyForeground ||
