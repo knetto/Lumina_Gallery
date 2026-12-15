@@ -180,6 +180,8 @@ import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
+import com.luminagallery.drive.data.repository.ai.formatScanEta
+import com.luminagallery.drive.data.repository.ai.scanPercent
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
@@ -2522,8 +2524,13 @@ private fun SmartScanProgressBanner(
                                     "${progress.totalIndexedPhotos}/${progress.totalEligiblePhotos} indexed · Stays paused until you resume"
                                 progress.isPausedByUser && !progress.isIndexing ->
                                     "Automatic background scans paused until you resume"
-                                else ->
-                                    "${progress.totalIndexedPhotos}/${progress.totalEligiblePhotos} indexed · Local & Drive · Locked skipped"
+                                progress.isIndexing && progress.totalEligiblePhotos > 0 -> {
+                                    val percent = scanPercent(progress.totalIndexedPhotos, progress.totalEligiblePhotos)
+                                    val eta = progress.estimatedRemainingMs?.let(::formatScanEta)
+                                        ?: if (progress.remainingPhotos == 0) "Finishing…" else "Estimating time…"
+                                    "$percent% · $eta · ${progress.totalIndexedPhotos}/${progress.totalEligiblePhotos}"
+                                }
+                                else -> "${progress.totalIndexedPhotos}/${progress.totalEligiblePhotos} indexed"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

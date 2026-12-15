@@ -27,6 +27,8 @@ import com.luminagallery.drive.data.repository.OcrIndexerManager
 import com.luminagallery.drive.data.repository.OfflineMediaManager
 import com.luminagallery.drive.data.repository.VideoTrimmer
 import com.luminagallery.drive.data.repository.ai.AiModelPackManager
+import com.luminagallery.drive.data.repository.ai.AiModelPackState
+import com.luminagallery.drive.data.repository.sync.SmartScanScheduler
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.sync.DriveSyncScheduler
 import com.luminagallery.drive.domain.usecase.ExportMediaUseCase
@@ -36,6 +38,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
@@ -156,8 +161,36 @@ class AppContainer(context: Context) {
         networkMonitor = networkMonitor,
         onModelsUpdated = {
             smartRecognitionManager.onFlagshipModelPackUpdated()
-        }
+        },
+        onAdaFaceUpdated = smartRecognitionManager::onAdaFaceUpdated
     )
+
+    // WorkManager's configuration reads LuminaApplication.container, so start after assignment.
+    fun startRecognitionSettings() {
+        val preferences = preferencesManager.preferencesFlow
+        aiModelPackManager.observeOptionalPack(true, preferences.map { it.qwenSceneReasoningEnabled })
+        aiModelPackManager.observeOptionalPack(false, preferences.map { it.adaFaceEnabled == true })
+
+        // A viewer rescan can enqueue a review without ever starting the library scan worker.
+        // Schedule before the charger is connected. WorkManager waits for the constraint.
+        appScope.launch {
+            combine(
+                preferences.map { it.qwenSceneReasoningEnabled to it.qwenChargingOnly }.distinctUntilChanged(),
+                aiModelPackManager.qwenState.map { it is AiModelPackState.Ready }.distinctUntilChanged(),
+                smartRecognitionManager.offlineReviewWork.distinctUntilChanged(),
+                smartRecognitionManager.progress.map { it.isPausedByUser || it.isIndexing }.distinctUntilChanged()
+            ) { (enabled, charging), ready, pending, busy ->
+                if (enabled && ready && !busy) charging to pending else null
+            }.distinctUntilChanged().collect { request ->
+                val (chargingOnly, pending) = request ?: return@collect
+                if (pending || smartRecognitionManager.hasPendingQwenReviewsForCharging()) {
+                    SmartScanScheduler.scheduleQwenRoleReviewPass(
+                        appContext, requireCharging = chargingOnly || !pending, keepExisting = true
+                    )
+                }
+            }
+        }
+    }
 
     init {
         // Immediately scrub cached faces & object tags whenever an album is locked or hidden

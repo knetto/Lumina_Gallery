@@ -26,6 +26,7 @@ import com.luminagallery.drive.LuminaApplication
 import com.luminagallery.drive.MainActivity
 import com.luminagallery.drive.R
 import com.luminagallery.drive.data.remote.NetworkMonitor
+import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import kotlinx.coroutines.CancellationException
@@ -39,8 +40,8 @@ import java.util.concurrent.TimeUnit
  * Google Drive libraries reliably overnight while charging on Wi-Fi — even with the screen off!
  *
  * Key overnight-reliability guarantees for 30,000+ photo libraries:
- *  - Holds BOTH `PARTIAL_WAKE_LOCK` and `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY` /
- *    `WIFI_MODE_FULL_HIGH_PERF`) while scanning so Android/HyperOS keeps CPU + Wi-Fi alive.
+ *  - Holds a `PARTIAL_WAKE_LOCK` while scanning. A `WifiLock` is only taken before Android 10: later
+ *    versions ignore the low-latency lock with the screen off and only burn extra power with it on.
  *  - Separates OS/JobScheduler preemption (`SYSTEM_INTERRUPTED`) from user Pause (`PAUSED_BY_USER`)
  *    so OS timeouts NEVER falsely mark the scan "done".
  *  - Self-chains fresh continuation slices (resetting `runAttemptCount` cleanly) on OS timeouts,
@@ -69,11 +70,14 @@ class SmartLibraryScanWorker(
             return Result.success()
         }
         if (isQwenPassOnly) {
-            return runQwenPassOnlyWork(ignoreCharging = ignoreCharging)
+            return runQwenPassOnlyWork(
+                ignoreCharging = ignoreCharging,
+                attempt = inputData.getInt(KEY_QWEN_ATTEMPT, 0)
+            )
         }
         if (isWatchdog && !smartRecognitionManager.isFullLibraryScanPending) {
             if (smartRecognitionManager.hasPendingQwenReviewsForCharging()) {
-                return runQwenPassOnlyWork(ignoreCharging = false)
+                return runQwenPassOnlyWork(ignoreCharging = false, attempt = 0)
             }
             return Result.success()
         }
@@ -104,8 +108,8 @@ class SmartLibraryScanWorker(
                     indexed = 0,
                     total = 0,
                     statusText = when {
-                        isChargingNow && liveNet.isUnmeteredWifi ->
-                            "Scanning overnight on Wi-Fi & charger…"
+                        isChargingNow ->
+                            "Scanning while charging…"
                         requireWifi -> "Scanning on Wi-Fi in background…"
                         else -> "Scanning local photos in background…"
                     },
@@ -127,18 +131,15 @@ class SmartLibraryScanWorker(
 
         val wifiManager = applicationContext.applicationContext
             .getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val wifiLock = runCatching {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
+        val wifiLock = if (requireWifi && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            runCatching {
                 @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifiManager?.createWifiLock(mode, "LuminaGallery:SmartLibraryWifiScan")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }.getOrNull()
+                wifiManager?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LuminaGallery:SmartLibraryWifiScan")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
+        } else null
 
         var lastWakeLockRenewMs = System.currentTimeMillis()
         var lastOutcome: SmartRecognitionManager.ScanRunOutcome? = null
@@ -172,7 +173,8 @@ class SmartLibraryScanWorker(
             ) {
                 SmartScanScheduler.scheduleQwenRoleReviewPass(
                     context = applicationContext,
-                    requireCharging = true,
+                    requireCharging = smartRecognitionManager.qwenChargingOnly,
+                    keepExisting = true,
                     initialDelayMinutes = 0L
                 )
             }
@@ -231,7 +233,7 @@ class SmartLibraryScanWorker(
         }
     }
 
-    private suspend fun runQwenPassOnlyWork(ignoreCharging: Boolean): Result {
+    private suspend fun runQwenPassOnlyWork(ignoreCharging: Boolean, attempt: Int): Result {
         ensureNotificationChannel()
         runCatching {
             setForeground(
@@ -278,30 +280,36 @@ class SmartLibraryScanWorker(
                     }
                 }
             )
-            if (stats.remainingPending > 0 && !smartRecognitionManager.isScanPausedByUser) {
-                when (stats.outcome) {
-                    SmartRecognitionManager.QwenPassOutcome.PAUSED_THERMAL ->
-                        SmartScanScheduler.scheduleQwenRoleReviewPass(
-                            context = applicationContext,
-                            requireCharging = !ignoreCharging,
-                            initialDelayMinutes = 15L,
-                            ignoreCharging = ignoreCharging
-                        )
-                    SmartRecognitionManager.QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING ->
-                        SmartScanScheduler.scheduleQwenRoleReviewPass(
-                            context = applicationContext,
-                            requireCharging = true,
-                            initialDelayMinutes = 1L,
-                            ignoreCharging = false
-                        )
-                    SmartRecognitionManager.QwenPassOutcome.COMPLETED_ALL ->
-                        SmartScanScheduler.scheduleQwenRoleReviewPass(
-                            context = applicationContext,
-                            requireCharging = !ignoreCharging,
-                            initialDelayMinutes = 0L,
-                            ignoreCharging = ignoreCharging
-                        )
-                    else -> Unit
+            if (!isStopped && !smartRecognitionManager.isScanPausedByUser) {
+                val next = QwenRoleReasonerCore.planNextPass(
+                    end = when (stats.outcome) {
+                        SmartRecognitionManager.QwenPassOutcome.COMPLETED_ALL -> QwenRoleReasonerCore.PassEnd.FINISHED
+                        SmartRecognitionManager.QwenPassOutcome.PAUSED_THERMAL -> QwenRoleReasonerCore.PassEnd.THERMAL
+                        SmartRecognitionManager.QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING ->
+                            QwenRoleReasonerCore.PassEnd.BATTERY_OR_CHARGING
+                        SmartRecognitionManager.QwenPassOutcome.PAUSED_LOW_MEMORY -> QwenRoleReasonerCore.PassEnd.LOW_MEMORY
+                        SmartRecognitionManager.QwenPassOutcome.STOPPED_BY_USER_OR_SYSTEM ->
+                            QwenRoleReasonerCore.PassEnd.INTERRUPTED
+                        SmartRecognitionManager.QwenPassOutcome.SESSION_UNAVAILABLE ->
+                            QwenRoleReasonerCore.PassEnd.SESSION_FAILED
+                        SmartRecognitionManager.QwenPassOutcome.SKIPPED_DISABLED_OR_INELIGIBLE ->
+                            QwenRoleReasonerCore.PassEnd.DISABLED
+                    },
+                    readyCount = stats.readyCount,
+                    retryCount = stats.retryCount,
+                    waitingForWifiCount = stats.waitingForWifiCount,
+                    attempt = attempt,
+                    requireCharging = !ignoreCharging && smartRecognitionManager.qwenChargingOnly
+                )
+                if (next != null) {
+                    SmartScanScheduler.scheduleQwenRoleReviewPass(
+                        context = applicationContext,
+                        requireCharging = next.needsCharging,
+                        initialDelayMinutes = next.delayMinutes,
+                        ignoreCharging = ignoreCharging && !next.needsCharging,
+                        requireWifi = next.needsWifi,
+                        attempt = next.attempt
+                    )
                 }
             }
             Result.success()
@@ -326,6 +334,7 @@ class SmartLibraryScanWorker(
         val pendingFullScan = smartRecognitionManager.isFullLibraryScanPending
         val isCharging = smartRecognitionManager.isDeviceCharging()
         val isOnWifi = networkMonitor.refreshNow().isUnmeteredWifi
+        val batteryTooLow = smartRecognitionManager.isBatteryTooLowForBackgroundScan()
 
         val plan = planOvernightContinuation(
             outcome = outcome,
@@ -333,7 +342,8 @@ class SmartLibraryScanWorker(
             isFullScanPending = pendingFullScan,
             isCharging = isCharging,
             isOnWifi = isOnWifi,
-            requireWifi = requireWifi
+            requireWifi = requireWifi,
+            isBatteryTooLow = batteryTooLow
         )
 
         when (plan.action) {
@@ -373,7 +383,7 @@ class SmartLibraryScanWorker(
                     wifiOnly = requireWifi,
                     initialDelayMinutes = 15L
                 )
-                return if (isWatchdog) Result.success() else resultForFullScan(outcome, runAttemptCount, isPausedByUser = false)
+                return if (isWatchdog || batteryTooLow) Result.success() else resultForFullScan(outcome, runAttemptCount, isPausedByUser = false)
             }
         }
     }
@@ -385,15 +395,17 @@ class SmartLibraryScanWorker(
         val total = progress.totalEligiblePhotos.coerceAtLeast(progress.totalInRun)
         val indexed = progress.totalIndexedPhotos.coerceIn(0, total.coerceAtLeast(1))
         val charging = smartRecognitionManager.isDeviceCharging()
-        val onWifi = networkMonitor.networkState.value.isUnmeteredWifi
         val text = if (total > 0) {
             val suffix = when {
-                charging && onWifi -> " · Charging & Wi-Fi"
-                requireWifi || onWifi -> " · Wi-Fi"
+                requireWifi -> " · Wi-Fi"
                 charging -> " · Charging"
                 else -> ""
             }
-            "${numberFormat.format(indexed)} / ${numberFormat.format(total)} scanned$suffix"
+            val eta = progress.estimatedRemainingMs?.let {
+                " · " + com.luminagallery.drive.data.repository.ai.formatScanEta(it)
+            }
+            val percent = com.luminagallery.drive.data.repository.ai.scanPercent(indexed, total)
+            "$percent% · ${numberFormat.format(indexed)} / ${numberFormat.format(total)}${eta ?: suffix}"
         } else {
             progress.statusText ?: "Scanning photos & videos…"
         }
@@ -526,14 +538,15 @@ class SmartLibraryScanWorker(
             isFullScanPending: Boolean,
             isCharging: Boolean,
             isOnWifi: Boolean,
-            requireWifi: Boolean
+            requireWifi: Boolean,
+            isBatteryTooLow: Boolean = false
         ): OvernightContinuationPlan {
             if (isPausedByUser || outcome == SmartRecognitionManager.ScanRunOutcome.PAUSED_BY_USER ||
                 outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL
             ) {
                 return OvernightContinuationPlan(OvernightContinuationAction.CLEAR_AND_STOP, 0L)
             }
-            if (!isFullScanPending) {
+            if (!isFullScanPending || isBatteryTooLow) {
                 return OvernightContinuationPlan(OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI, 0L)
             }
             return when (outcome) {
@@ -586,10 +599,12 @@ class SmartLibraryScanWorker(
         const val UNIQUE_WORK_NAME = "lumina_smart_ai_library_scan"
         const val OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME = "lumina_smart_ai_overnight_charging_watchdog"
         const val QWEN_ROLE_REVIEW_WORK_NAME = "lumina_qwen_role_review_pass"
+        const val QWEN_DRIVE_WORK_NAME = "lumina_qwen_drive_review_pass"
         const val KEY_REQUIRE_WIFI = "require_wifi"
         const val KEY_IS_OVERNIGHT_WATCHDOG = "is_overnight_watchdog"
         const val KEY_IS_QWEN_PASS_ONLY = "is_qwen_pass_only"
         const val KEY_IGNORE_CHARGING = "ignore_charging"
+        const val KEY_QWEN_ATTEMPT = "qwen_attempt"
         private const val CHANNEL_ID = "lumina_ai_library_scan"
         private const val NOTIFICATION_ID = 4108
         private const val PAUSE_ACTION_REQUEST_CODE = 4109
@@ -625,16 +640,10 @@ class SmartScanActionReceiver : BroadcastReceiver() {
 object SmartScanScheduler {
 
     /**
-     * Enqueues a background/locked-screen full library scan via WorkManager Foreground Service
-     * AND arms the charging + Wi-Fi overnight watchdog so plugging the phone in for the night
-     * keeps scanning continuously with the screen off until 100% of the library is complete!
-     *  - Does NOT require `batteryNotLow` so plugging in a low-battery phone for the night starts
-     *    scanning right away.
-     *  - Uses `NetworkType.CONNECTED` when an active VPN tunnel is detected (while the worker
-     *    verifies real underlying unmetered Wi-Fi via [NetworkMonitor]), avoiding Android's
-     *    WorkManager + VPN `UNMETERED` stall bug.
+     * Local and pinned photos scan offline. Gate Drive fetches per item.
      */
-    fun startBackgroundLibraryScan(context: Context, wifiOnly: Boolean) {
+    fun startBackgroundLibraryScan(context: Context) {
+        val wifiOnly = false
         val appContext = context.applicationContext
         SmartRecognitionManager.persistFullLibraryScanPending(
             context = appContext,
@@ -726,7 +735,7 @@ object SmartScanScheduler {
         }
         val constraints = Constraints.Builder()
             .setRequiresCharging(true)
-            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiredNetworkType(if (wifiOnly) NetworkType.CONNECTED else NetworkType.NOT_REQUIRED)
             .build()
         val input = Data.Builder()
             .putBoolean(SmartLibraryScanWorker.KEY_REQUIRE_WIFI, wifiOnly)
@@ -759,7 +768,7 @@ object SmartScanScheduler {
         ) {
             return
         }
-        val wifiOnly = SmartRecognitionManager.isFullLibraryScanWifiOnly(appContext)
+        val wifiOnly = false // Discard the old network constraint on upgrade.
         scheduleOvernightChargingWatchdog(
             context = appContext,
             wifiOnly = wifiOnly,
@@ -768,8 +777,7 @@ object SmartScanScheduler {
         val app = appContext as? LuminaApplication
         if (app != null) {
             val isCharging = runCatching { app.container.smartRecognitionManager.isDeviceCharging() }.getOrDefault(false)
-            val isOnWifi = runCatching { app.container.networkMonitor.isOnUnmeteredWifi() }.getOrDefault(false)
-            if (isCharging && (!wifiOnly || isOnWifi)) {
+            if (isCharging) {
                 scheduleContinuationSlice(
                     context = appContext,
                     wifiOnly = wifiOnly,
@@ -788,16 +796,21 @@ object SmartScanScheduler {
         context: Context,
         requireCharging: Boolean,
         initialDelayMinutes: Long = 0L,
-        ignoreCharging: Boolean = false
+        ignoreCharging: Boolean = false,
+        requireWifi: Boolean = false,
+        attempt: Int = 0,
+        keepExisting: Boolean = false
     ) {
         val appContext = context.applicationContext
         if (SmartRecognitionManager.isUserScanPaused(appContext)) return
         val constraints = Constraints.Builder()
             .setRequiresCharging(requireCharging)
+            .setRequiredNetworkType(resolveWorkNetworkType(appContext, wifiOnly = requireWifi))
             .build()
         val input = Data.Builder()
             .putBoolean(SmartLibraryScanWorker.KEY_IS_QWEN_PASS_ONLY, true)
             .putBoolean(SmartLibraryScanWorker.KEY_IGNORE_CHARGING, ignoreCharging)
+            .putInt(SmartLibraryScanWorker.KEY_QWEN_ATTEMPT, attempt)
             .build()
         val requestBuilder = OneTimeWorkRequestBuilder<SmartLibraryScanWorker>()
             .setConstraints(constraints)
@@ -806,15 +819,16 @@ object SmartScanScheduler {
             requestBuilder.setInitialDelay(initialDelayMinutes, TimeUnit.MINUTES)
         }
         WorkManager.getInstance(appContext).enqueueUniqueWork(
-            SmartLibraryScanWorker.QWEN_ROLE_REVIEW_WORK_NAME,
-            ExistingWorkPolicy.REPLACE,
+            if (requireWifi) SmartLibraryScanWorker.QWEN_DRIVE_WORK_NAME else SmartLibraryScanWorker.QWEN_ROLE_REVIEW_WORK_NAME,
+            if (keepExisting) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE,
             requestBuilder.build()
         )
     }
 
     fun cancelQwenRoleReviewPass(context: Context) {
-        WorkManager.getInstance(context.applicationContext)
-            .cancelUniqueWork(SmartLibraryScanWorker.QWEN_ROLE_REVIEW_WORK_NAME)
+        val wm = WorkManager.getInstance(context.applicationContext)
+        wm.cancelUniqueWork(SmartLibraryScanWorker.QWEN_ROLE_REVIEW_WORK_NAME)
+        wm.cancelUniqueWork(SmartLibraryScanWorker.QWEN_DRIVE_WORK_NAME)
     }
 
     fun cancelActiveScan(context: Context) {
@@ -827,6 +841,7 @@ object SmartScanScheduler {
         wm.cancelUniqueWork(SmartLibraryScanWorker.UNIQUE_WORK_NAME)
         wm.cancelUniqueWork(SmartLibraryScanWorker.OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME)
         wm.cancelUniqueWork(SmartLibraryScanWorker.QWEN_ROLE_REVIEW_WORK_NAME)
+        wm.cancelUniqueWork(SmartLibraryScanWorker.QWEN_DRIVE_WORK_NAME)
         SmartLibraryScanWorker.cancelNotification(appContext)
     }
 

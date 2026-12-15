@@ -546,4 +546,182 @@ class QwenRoleReasonerTest {
             )
         )
     }
+
+    @Test
+    fun narrowGate_skipsPhotosWhoseOnlyDoubtIsAClearlyStandingOutKeptFace() {
+        val sure = makeFaceEvidence(0, gate = QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_S, beforePrimary = true)
+        val keptProminent = makeFaceEvidence(1, beforePrimary = true).copy(aiSaliency = 0.60f)
+        val keptFaint = keptProminent.copy(aiSaliency = 0.20f)
+        val keptUnknown = keptProminent.copy(aiSaliency = -1f)
+        val keptNaN = keptProminent.copy(aiSaliency = Float.NaN)
+        fun enqueue(face: QwenRoleReasonerCore.VlmFaceEvidence, poster: Boolean = false) =
+            QwenRoleReasonerCore.shouldEnqueuePhotoForReview(listOf(sure, face), poster, hasNoFg = false, scenePersonCount = 2)
+        assertFalse(enqueue(keptProminent))
+        assertTrue(enqueue(keptProminent, poster = true))
+        assertTrue(enqueue(keptFaint))
+        assertTrue(enqueue(keptUnknown))
+        assertTrue(enqueue(keptNaN))
+        assertTrue(enqueue(makeFaceEvidence(1, beforePrimary = false).copy(aiSaliency = 0.90f)))
+    }
+
+    @Test
+    fun smallKeptPairGetsAConservativeReviewEvenWhenSalient() {
+        val core = QwenRoleReasonerCore
+        val central = makeFaceEvidence(0, left = .47f, right = .525f,
+            gate = QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_S, beforePrimary = true).copy(aiSaliency = .85f)
+        val edge = makeFaceEvidence(1, left = .04f, right = .10f, beforePrimary = true)
+        val pair = listOf(central, edge)
+        assertFalse(core.shouldEnqueuePhotoForReview(pair, false, false, 2))
+        val review = core.withSmallFaceReview(pair, false, false, 2) { true }
+        assertTrue(core.shouldEnqueuePhotoForReview(review, false, false, 2))
+        for (face in review) {
+            assertTrue(face.secondLook)
+            assertEquals(QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER, core.reviewDecision(face, .10f))
+            for (p in listOf(.16f, .5f, .95f, Float.NaN, -1f)) {
+                assertEquals(QwenRoleReasonerCore.VlmRoleDecision.KEEP, core.reviewDecision(face, p))
+            }
+        }
+        assertEquals(pair, core.withSmallFaceReview(pair, false, false, 2) { false })
+        assertEquals(listOf(central), core.withSmallFaceReview(listOf(central), false, false, 1) { true })
+        val mixed = core.withSmallFaceReview(pair, false, false, 2) { it.faceIndex == 1 }
+        assertEquals(central, mixed.first())
+        assertTrue(mixed.last().secondLook)
+        val normal = listOf(edge, edge.copy(faceIndex = 2, beforePrimary = false))
+        assertEquals(normal, core.withSmallFaceReview(normal, false, false, 2) { true })
+        assertEquals(QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER, core.reviewDecision(edge, .4f))
+    }
+
+    @Test
+    fun focusedCheckOnlyRestoresComparableDisputedFacesWithTwoPositiveAnswers() {
+        val core = QwenRoleReasonerCore
+        val primary = makeFaceEvidence(2, beforePrimary = true).copy(relW = .12f)
+        val eligible = makeFaceEvidence(6, gate = QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_B)
+        val tiny = eligible.copy(faceIndex = 5, left = .01f, relW = .02f)
+        val scene = QwenRoleReasonerCore.VlmPhotoReviewPayload("x", 3, 5, false, false,
+            listOf(primary, eligible, tiny))
+        val first = mapOf(2 to .95f, 6 to .78f, 5 to .99f)
+        val request = requireNotNull(core.focusedRequest(scene, first))
+        assertEquals(listOf(5, 6), request.faces.map { it.faceIndex })
+        assertEquals(listOf(1, 2), request.faces.map { it.somNumber })
+        assertEquals(setOf(6), core.focusedRescues(scene, request, mapOf(1 to .99f, 2 to .90f)))
+        for (score in listOf(.89f, Float.NaN, 1.1f)) {
+            assertTrue(core.focusedRescues(scene, request, mapOf(2 to score)).isEmpty())
+        }
+        assertTrue(core.focusedRescues(scene, request, emptyMap()).isEmpty())
+        assertEquals(null, core.focusedRequest(scene.copy(posterCue = true), first))
+        assertEquals(null, core.focusedRequest(scene.copy(seededFromLibrary = true), first))
+        assertEquals(null, core.focusedRequest(scene.copy(faces = listOf(eligible, tiny)), first))
+        assertEquals(null, core.focusedRequest(scene, first + (6 to .69f)))
+    }
+
+    @Test
+    fun incompleteRepliesRetryOnlyMissingTargetsWithStableFaceIndices() {
+        val core = QwenRoleReasonerCore
+        val faces = listOf(makeFaceEvidence(9, 1), makeFaceEvidence(14, 2),
+            makeFaceEvidence(18, 3, gate = QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_B))
+        val payload = QwenRoleReasonerCore.VlmPhotoReviewPayload("x", 3, 3, false, false, faces)
+        val remaining = core.unanswered(payload, mapOf(9 to .9f, 14 to Float.NaN))
+        assertEquals(listOf(faces[1].copy(somNumber = 1)), remaining)
+        assertTrue(core.unanswered(payload, mapOf(9 to .9f, 14 to .01f)).isEmpty())
+        assertEquals(2, core.unanswered(payload, emptyMap()).size)
+    }
+
+    @Test
+    fun failedPhotos_retryTwiceThenStop() {
+        assertEquals(QwenRoleReasonerCore.STATUS_FAILED_ONCE, QwenRoleReasonerCore.statusAfterFailure(QwenRoleReasonerCore.STATUS_PENDING))
+        assertEquals(QwenRoleReasonerCore.STATUS_FAILED_ONCE, QwenRoleReasonerCore.statusAfterFailure(QwenRoleReasonerCore.STATUS_WAITING_FOR_WIFI))
+        assertEquals(QwenRoleReasonerCore.STATUS_FAILED_TWICE, QwenRoleReasonerCore.statusAfterFailure(QwenRoleReasonerCore.STATUS_FAILED_ONCE))
+        assertEquals(QwenRoleReasonerCore.STATUS_SKIPPED, QwenRoleReasonerCore.statusAfterFailure(QwenRoleReasonerCore.STATUS_FAILED_TWICE))
+    }
+
+    @Test
+    fun planNextPass_neverLoopsForever() {
+        fun plan(e: QwenRoleReasonerCore.PassEnd, ready: Int = 5, retry: Int = 0, wifi: Int = 0, attempt: Int = 0) =
+            QwenRoleReasonerCore.planNextPass(e, ready, retry, wifi, attempt, requireCharging = true)
+        // Nothing left -> stop
+        assertEquals(null, plan(QwenRoleReasonerCore.PassEnd.FINISHED, ready = 0))
+        assertEquals(null, plan(QwenRoleReasonerCore.PassEnd.DISABLED))
+        // More work ready -> continue at once; only delayed retries -> wait 30 min
+        assertEquals(0L, plan(QwenRoleReasonerCore.PassEnd.FINISHED)?.delayMinutes)
+        assertEquals(30L, plan(QwenRoleReasonerCore.PassEnd.FINISHED, ready = 0, retry = 3)?.delayMinutes)
+        val wifiOnly = plan(QwenRoleReasonerCore.PassEnd.FINISHED, ready = 0, wifi = 2)
+        assertEquals(true, wifiOnly?.needsWifi)
+        // Low battery -> wait for the charger instead of polling
+        assertEquals(true, plan(QwenRoleReasonerCore.PassEnd.BATTERY_OR_CHARGING)?.needsCharging)
+        // Failures back off 20, 40, 80, 160 min then give up
+        var attempt = 0
+        val delays = mutableListOf<Long>()
+        while (true) {
+            val next = plan(QwenRoleReasonerCore.PassEnd.SESSION_FAILED, attempt = attempt) ?: break
+            delays += next.delayMinutes
+            attempt = next.attempt
+            assertTrue(delays.size <= 10)
+        }
+        assertEquals(listOf(20L, 40L, 80L, 160L), delays)
+        assertEquals(null, plan(QwenRoleReasonerCore.PassEnd.LOW_MEMORY, attempt = 4))
+    }
+
+    @Test
+    fun corrections_disableVetoesOnceTheUserUndoesThem() {
+        val veto = QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER.name
+        val rescue = QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY.name
+        var s = QwenRoleReasonerCore.CorrectionStats()
+        assertTrue(s.vetoesTrusted)
+        s = QwenRoleReasonerCore.recordCorrection(s, rescue, QwenRoleReasonerCore.UserFaceState.CONFIRMED_OR_ADDED)
+        s = QwenRoleReasonerCore.recordCorrection(s, rescue, QwenRoleReasonerCore.UserFaceState.EXCLUDED)
+        s = QwenRoleReasonerCore.recordCorrection(s, rescue, QwenRoleReasonerCore.UserFaceState.UNTOUCHED)
+        assertEquals(1, s.confirmedRescues)
+        assertEquals(1, s.rejectedRescues)
+        repeat(2) { s = QwenRoleReasonerCore.recordCorrection(s, veto, QwenRoleReasonerCore.UserFaceState.CONFIRMED_OR_ADDED) }
+        assertTrue(s.vetoesTrusted)
+        s = QwenRoleReasonerCore.recordCorrection(s, veto, QwenRoleReasonerCore.UserFaceState.CONFIRMED_OR_ADDED)
+        assertEquals(3, s.rejectedVetoes)
+        assertFalse(s.vetoesTrusted)
+        // Three undone out of many hundreds stays trusted
+        assertTrue(QwenRoleReasonerCore.CorrectionStats(appliedVetoes = 40, rejectedVetoes = 3).vetoesTrusted)
+        assertEquals(s, QwenRoleReasonerCore.recordCorrection(s, null, QwenRoleReasonerCore.UserFaceState.EXCLUDED))
+    }
+
+    @Test
+    fun seededLibraryGate_onlyAsksAboutRecognizableSizes() {
+        assertEquals(QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_S, QwenRoleReasonerCore.classifySeededFaceGate(true, isUserConfirmed = true, relW = 0.01f))
+        assertEquals(QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN, QwenRoleReasonerCore.classifySeededFaceGate(true, false, 0.05f))
+        assertEquals(QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_S, QwenRoleReasonerCore.classifySeededFaceGate(true, false, 0.095f))
+        assertEquals(QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN, QwenRoleReasonerCore.classifySeededFaceGate(false, false, 0.028f))
+        assertEquals(QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_B, QwenRoleReasonerCore.classifySeededFaceGate(false, false, 0.027f))
+    }
+
+    @Test
+    fun recurringPeople_areProtectedLikeNamedPeople() {
+        fun allow(days: Int, poster: Boolean = false, p: Float = 0.05f) = QwenRoleReasonerCore.shouldAllowVetoOnExistingFace(
+            isUserConfirmed = false, isManualFace = false, isNamedOrFavoriteOwner = false,
+            posterCue = poster, pSubject = p, ownerDistinctDays = days
+        )
+        assertTrue(allow(0))
+        assertTrue(allow(2))
+        assertFalse(allow(3))
+        assertFalse(allow(10, poster = true, p = 0.30f))
+        assertTrue(allow(10, poster = true, p = 0.10f))
+    }
+
+    @Test
+    fun inSessionMemoryFloor_isLowerThanTheStartFloor() {
+        val evaluate = { avail: Long, floor: Long ->
+            QwenRoleReasonerCore.VlmThermalPolicy.evaluate(
+                batteryTempTenthsC = 300, thermalStatus = 0, isCharging = true, batteryPercent = 90,
+                isPowerSaveMode = false, requireCharging = true, availMemBytes = avail,
+                totalMemBytes = 8_000_000_000L, minAvailMemBytes = floor
+            )
+        }
+        // 900 MB free while Qwen itself is loaded must not stop the pass ...
+        assertEquals(
+            QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed,
+            evaluate(900_000_000L, QwenRoleReasonerCore.MIN_AVAILABLE_RAM_IN_SESSION_BYTES)
+        )
+        // ... but the same figure blocks starting a new session.
+        assertEquals(
+            QwenRoleReasonerCore.VlmRunAllowance.PauseLowMemory,
+            evaluate(900_000_000L, QwenRoleReasonerCore.MIN_AVAILABLE_RAM_BYTES)
+        )
+    }
 }

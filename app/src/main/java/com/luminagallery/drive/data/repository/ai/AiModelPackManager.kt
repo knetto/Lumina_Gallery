@@ -14,6 +14,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -208,7 +213,8 @@ sealed interface AiModelPackState {
 class AiModelPackManager(
     private val context: Context,
     private val networkMonitor: NetworkMonitor,
-    private val onModelsUpdated: () -> Unit = {}
+    private val onModelsUpdated: () -> Unit = {},
+    private val onAdaFaceUpdated: () -> Unit = {}
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -234,11 +240,20 @@ class AiModelPackManager(
     @Volatile
     private var activeCall: Call? = null
 
-    @Volatile
-    private var activeQwenJob: Job? = null
+    private val _adaState = MutableStateFlow<AiModelPackState>(AiModelPackState.Checking)
+    val adaState = _adaState.asStateFlow()
+    private val qwenRetry = MutableStateFlow(0)
+    private val adaRetry = MutableStateFlow(0)
 
-    @Volatile
-    private var activeQwenCall: Call? = null
+    fun retryOptionalPack(qwen: Boolean) {
+        val retry = if (qwen) qwenRetry else adaRetry
+        retry.value++
+    }
+
+    private val adaSpecs = listOf(AiModelFileSpec(
+        AdaFaceVerifier.MODEL, "AdaFace", AdaFaceVerifier.BYTES, AdaFaceVerifier.SHA256,
+        "https://huggingface.co/yakhyo/uniface-weights/resolve/main/adaface_ir_50.onnx"
+    ))
 
     private val modelsDir: File
         get() = AiModelStorage.modelsDir(context)
@@ -246,139 +261,62 @@ class AiModelPackManager(
     private val verifiedIndexFile: File
         get() = File(modelsDir, VERIFIED_MANIFEST_FILE)
 
-    /** Optional local import. A failed or interrupted copy leaves any working model intact. */
-    suspend fun importAdaFace(uri: android.net.Uri): Boolean = withContext(Dispatchers.IO) {
-        val temp = File.createTempFile("adaface-", ".part", modelsDir)
-        try {
-            val source = context.contentResolver.openInputStream(uri) ?: return@withContext false
-            source.use { input ->
-                temp.outputStream().use { output ->
-                    val buffer = ByteArray(128 * 1024)
-                    var remaining = AdaFaceVerifier.BYTES
-                    while (remaining > 0) {
-                        val read = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                        if (read <= 0) return@withContext false
-                        output.write(buffer, 0, read)
-                        remaining -= read
-                    }
-                    if (input.read() != -1) return@withContext false
+    // Each model has its own lifecycle. A connection change cancels the HTTP call before
+    // collectLatest waits for the old writer, so two jobs never append to the same partial file.
+    fun observeOptionalPack(qwen: Boolean, enabled: Flow<Boolean>) {
+        val state = if (qwen) _qwenState else _adaState
+        val specs = if (qwen) QwenRoleReasonerEngine.QWEN_PACK_SPECS else adaSpecs
+        val call = java.util.concurrent.atomic.AtomicReference<Call?>()
+        val missingFiles: (List<AiModelFileSpec>) -> List<AiModelFileSpec> =
+            if (qwen) ::findMissingQwenModels else ::findMissingModels
+        val bytes: (List<AiModelFileSpec>) -> Long = { files ->
+            if (qwen) installedQwenTotalBytes(files) else AdaFaceVerifier.BYTES
+        }
+        scope.launch {
+            combine(enabled, networkMonitor.networkState, if (qwen) qwenRetry else adaRetry) { requested, net, attempt ->
+                Triple(requested, requested && net.isOnline && net.isUnmeteredWifi, attempt)
+            }.distinctUntilChanged().onEach { call.get()?.cancel() }.collectLatest { (requested, online) ->
+                if (!qwen && !requested) onAdaFaceUpdated()
+                val missing = missingFiles(specs)
+                if (missing.isEmpty()) {
+                    state.value = AiModelPackState.Ready(specs.size, specs.size, bytes(specs))
+                } else if (!online) {
+                    state.value = AiModelPackState.NeedsDownload(
+                        specs.size - missing.size, specs.size, missing.size, missing.sumOf { it.sizeBytes }, requested
+                    )
+                } else {
+                    downloadSpecsInternal(
+                        targetState = state, assignCall = call::set, currentCall = call::get,
+                        allSpecs = specs, missing = missing,
+                        storageLabel = if (qwen) "Qwen" else "AdaFace",
+                        findMissing = missingFiles, computeTotalBytes = bytes,
+                        // Optional models do not replace the scan backbone. In particular,
+                        // installing AdaFace must not tear down an active Qwen session.
+                        activate = { if (!qwen) onAdaFaceUpdated() }
+                    )
                 }
             }
-            if (computeSha256(temp)?.equals(AdaFaceVerifier.SHA256, ignoreCase = true) != true) return@withContext false
-            val target = File(modelsDir, AdaFaceVerifier.MODEL)
-            if (target.exists()) target.delete()
-            if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            }
-            AdaFaceVerifier.writeVerifiedStamp(modelsDir, target)
-            onModelsUpdated()
-            true
-        } finally {
-            temp.delete()
         }
     }
 
-    /** Removes the optional AdaFace model and its verification stamp so users can reclaim 174 MB. */
-    suspend fun removeAdaFace(): Boolean = withContext(Dispatchers.IO) {
-        val target = File(modelsDir, AdaFaceVerifier.MODEL)
-        val removed = !target.exists() || target.delete()
-        AdaFaceVerifier.deleteVerifiedStamp(modelsDir)
-        onModelsUpdated()
-        removed
-    }
-
-    /** Evaluates local installation status of the optional Qwen3.5-2B Group & Bystander pack. */
-    suspend fun refreshQwenStatusOnly() = withContext(Dispatchers.IO) {
-        if (activeQwenJob?.isActive == true && _qwenState.value is AiModelPackState.Downloading) return@withContext
-        val specs = QwenRoleReasonerEngine.QWEN_PACK_SPECS
-        val missing = findMissingQwenModels(specs)
-        if (missing.isEmpty()) {
-            _qwenState.value = AiModelPackState.Ready(
-                installedCount = specs.size,
-                totalCount = specs.size,
-                totalBytes = installedQwenTotalBytes(specs)
-            )
-        } else {
-            val net = networkMonitor.networkState.value
-            val missingBytes = missing.sumOf { it.sizeBytes }
-            _qwenState.value = AiModelPackState.NeedsDownload(
-                installedCount = specs.size - missing.size,
-                totalCount = specs.size,
-                missingCount = missing.size,
-                missingBytes = missingBytes,
-                waitingForWifi = net.isOnline && !net.isUnmeteredWifi
-            )
-        }
-    }
-
-    fun startQwenDownload() {
-        if (activeQwenJob?.isActive == true) return
-        activeQwenJob = scope.launch {
-            val specs = QwenRoleReasonerEngine.QWEN_PACK_SPECS
-            if (!networkMonitor.isOnline()) {
-                val missing = findMissingQwenModels(specs)
-                _qwenState.value = AiModelPackState.Error(
-                    message = "No internet connection",
-                    installedCount = specs.size - missing.size,
-                    totalCount = specs.size,
-                    missingBytes = missing.sumOf { it.sizeBytes }
-                )
-                return@launch
-            }
-            _qwenState.value = AiModelPackState.Checking
-            val missing = findMissingQwenModels(specs)
-            if (missing.isEmpty()) {
-                _qwenState.value = AiModelPackState.Ready(
-                    installedCount = specs.size,
-                    totalCount = specs.size,
-                    totalBytes = installedQwenTotalBytes(specs)
-                )
-                onModelsUpdated()
-                return@launch
-            }
-            downloadSpecsInternal(
-                targetState = _qwenState,
-                assignCall = { activeQwenCall = it },
-                currentCall = { activeQwenCall },
-                allSpecs = specs,
-                missing = missing,
-                storageLabel = "Qwen3.5-2B Group Reasoning",
-                findMissing = ::findMissingQwenModels,
-                computeTotalBytes = ::installedQwenTotalBytes
-            )
-        }
-    }
-
-    fun cancelQwenDownload() {
-        activeQwenCall?.cancel()
-        activeQwenCall = null
-        activeQwenJob?.cancel()
-        activeQwenJob = null
-        scope.launch {
-            refreshQwenStatusOnly()
-        }
-    }
-
-    suspend fun removeQwenPack(): Boolean = withContext(Dispatchers.IO) {
-        cancelQwenDownload()
-        val verifiedMap = readVerifiedCache()
-        var allRemoved = true
-        for (name in listOf(
-            QwenRoleReasonerEngine.MODEL_FILE_NAME,
-            QwenRoleReasonerEngine.MMPROJ_FILE_NAME,
-            QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME
-        )) {
+    /** Settings exposes this only for disabled packs. Keep user choices and review rows. */
+    suspend fun removeOptionalPack(qwen: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val state = if (qwen) _qwenState else _adaState
+        if (state.value !is AiModelPackState.Ready) return@withContext false
+        val files = if (qwen) QwenRoleReasonerEngine.QWEN_PACK_SPECS else adaSpecs
+        val names = files.map { it.fileName } + if (qwen) listOf(QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME) else emptyList()
+        val removed = names.map { name ->
+            File(modelsDir, "$name.dlpart").delete()
             val f = File(modelsDir, name)
-            val part = File(modelsDir, "$name.dlpart")
-            if (part.exists()) runCatching { part.delete() }
-            if (f.exists() && !f.delete()) allRemoved = false
-            verifiedMap.remove(name)
-        }
-        writeVerifiedCache(verifiedMap)
-        refreshQwenStatusOnly()
-        onModelsUpdated()
-        allRemoved
+            !f.exists() || f.delete()
+        }.all { it }
+        if (!qwen) AdaFaceVerifier.deleteVerifiedStamp(modelsDir)
+        val missing = if (qwen) findMissingQwenModels(files) else findMissingModels(files)
+        if (missing.isNotEmpty()) state.value = AiModelPackState.NeedsDownload(
+            files.size - missing.size, files.size, missing.size, missing.sumOf { it.sizeBytes }, false
+        )
+        if (!qwen) onAdaFaceUpdated()
+        removed
     }
 
     private fun installedQwenTotalBytes(specs: List<AiModelFileSpec>): Long {
@@ -551,7 +489,11 @@ class AiModelPackManager(
         }
 
         if (cacheDirty) {
-            writeVerifiedCache(verifiedMap)
+            synchronized(this) {
+                val latest = readVerifiedCache()
+                for (spec in specs) verifiedMap[spec.fileName]?.let { latest[spec.fileName] = it }
+                writeVerifiedCache(latest)
+            }
         }
         // Download smallest missing models first so Selfie Multiclass, YOLO11m & tokenizer activate immediately
         return missing.sortedBy { it.sizeBytes }
@@ -577,11 +519,11 @@ class AiModelPackManager(
         missing: List<AiModelFileSpec>,
         storageLabel: String,
         findMissing: (List<AiModelFileSpec>) -> List<AiModelFileSpec> = ::findMissingModels,
-        computeTotalBytes: (List<AiModelFileSpec>) -> Long = { list -> list.sumOf { it.sizeBytes } }
+        computeTotalBytes: (List<AiModelFileSpec>) -> Long = { list -> list.sumOf { it.sizeBytes } },
+        activate: () -> Unit = onModelsUpdated
     ) = withContext(Dispatchers.IO) {
         val totalDownloadBytes = missing.sumOf { it.sizeBytes }
         val baseInstalledCount = allSpecs.size - missing.size
-        val verifiedMap = readVerifiedCache()
         var completedBytesBeforeCurrent = 0L
         var completedNewCount = 0
         var anyActivated = false
@@ -672,6 +614,7 @@ class AiModelPackManager(
                     throw IOException("${spec.displayName} size mismatch — please retry")
                 }
                 val actualSha = computeSha256(partFile)
+                if (!isActive) throw CancellationException("AI model download cancelled")
                 if (actualSha == null || !actualSha.equals(spec.sha256, ignoreCase = true)) {
                     runCatching { partFile.delete() }
                     throw IOException("${spec.displayName} integrity check failed — please retry")
@@ -682,14 +625,20 @@ class AiModelPackManager(
                     partFile.copyTo(targetFile, overwrite = true)
                     partFile.delete()
                 }
-                verifiedMap[spec.fileName] = "${spec.sizeBytes}:${targetFile.lastModified()}:${spec.sha256}"
-                writeVerifiedCache(verifiedMap)
+                if (spec.fileName == AdaFaceVerifier.MODEL) {
+                    AdaFaceVerifier.writeVerifiedStamp(modelsDir, targetFile)
+                }
+                synchronized(this@AiModelPackManager) {
+                    val latest = readVerifiedCache()
+                    latest[spec.fileName] = "${spec.sizeBytes}:${targetFile.lastModified()}:${spec.sha256}"
+                    writeVerifiedCache(latest)
+                }
 
                 completedBytesBeforeCurrent += spec.sizeBytes
                 completedNewCount++
                 anyActivated = true
                 // Activate freshly downloaded model immediately so engines pick it up live!
-                runCatching { onModelsUpdated() }
+                runCatching { activate() }
             }
 
             targetState.value = AiModelPackState.Ready(
@@ -712,11 +661,12 @@ class AiModelPackManager(
                 missingBytes = remainingMissing.sumOf { it.sizeBytes }
             )
             if (anyActivated) {
-                runCatching { onModelsUpdated() }
+                runCatching { activate() }
             }
         }
     }
 
+    @Synchronized
     private fun readVerifiedCache(): MutableMap<String, String> = runCatching {
         if (!verifiedIndexFile.isFile) return@runCatching HashMap()
         val obj = JSONObject(verifiedIndexFile.readText(Charsets.UTF_8))

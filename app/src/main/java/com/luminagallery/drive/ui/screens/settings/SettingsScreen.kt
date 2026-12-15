@@ -100,6 +100,10 @@ import com.luminagallery.drive.data.repository.AppUpdateState
 import com.luminagallery.drive.data.repository.InstalledGalleryApp
 import com.luminagallery.drive.data.repository.ai.AiModelPackState
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
+import com.luminagallery.drive.data.repository.ai.formatScanEta
+import com.luminagallery.drive.data.repository.ai.scanPercent
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.rotate
 import com.luminagallery.drive.domain.model.AlbumSortMode
 import com.luminagallery.drive.domain.model.CredentialSource
 import com.luminagallery.drive.domain.model.MainTab
@@ -150,6 +154,7 @@ fun SettingsScreen(
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val aiModelPackState by viewModel.aiModelPackState.collectAsStateWithLifecycle()
     val qwenModelPackState by viewModel.qwenModelPackState.collectAsStateWithLifecycle()
+    val adaPack by viewModel.adaFaceState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val appContainer = LocalAppContainer.current
@@ -185,9 +190,6 @@ fun SettingsScreen(
         if (uri != null) viewModel.exportLocalProfileBackup(uri)
     }
 
-    val adaFaceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) viewModel.importAdaFace(uri)
-    }
     val importBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -350,12 +352,14 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
             contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 40.dp),
-            verticalArrangement = Arrangement.spacedBy(22.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // 1. CLOUD & SYNC (Samsung "Cloud sync" style top card — NO JSON Import)
             item(key = "section_cloud") {
                 OneUiSettingsSection(
-                    title = "Cloud sync",
+                    title = "Google Drive",
+                    summary = if (!isSignedIn) "Connect an account or restore a backup"
+                        else if (prefs.backgroundSyncEnabled) "Automatic sync on · Account and backups" else "Manual sync · Account and backups",
                     modifier = Modifier.luminaStaggeredReveal(
                         key = "section_cloud",
                         index = 0,
@@ -443,8 +447,8 @@ fun SettingsScreen(
                     OneUiDivider()
 
                     OneUiToggleRow(
-                        title = "Background delta sync",
-                        subtitle = "Sync automatically only while charging on unmetered Wi-Fi",
+                        title = "Automatic sync",
+                        subtitle = "Sync changes while charging on Wi-Fi",
                         checked = prefs.backgroundSyncEnabled,
                         enabled = isSignedIn,
                         onCheckedChange = viewModel::setBackgroundSyncEnabled
@@ -471,6 +475,7 @@ fun SettingsScreen(
             item(key = "section_privacy") {
                 OneUiSettingsSection(
                     title = "Privacy & security",
+                    summary = if (prefs.lockHiddenAlbums) "Hidden albums locked" else "Hidden albums and file access",
                     modifier = Modifier.luminaStaggeredReveal(
                         key = "section_privacy",
                         index = 1,
@@ -548,9 +553,8 @@ fun SettingsScreen(
             // 1C. ON-DEVICE SMART RECOGNITION (People, Pets, Objects & Text progress)
             item(key = "section_smart_recognition") {
                 val smartProg = uiState.smartProgress
-                val ocrProg = uiState.ocrProgress
                 OneUiSettingsSection(
-                    title = "Smart recognition",
+                    title = "Library scan",
                     modifier = Modifier.luminaStaggeredReveal(
                         key = "section_ai",
                         index = 2,
@@ -568,6 +572,198 @@ fun SettingsScreen(
                         petsCount = uiState.recognizedPetsCount
                     )
 
+                    OneUiDivider()
+                    val paused = smartProg.isPausedByUser
+                    val active = smartProg.isIndexing && !paused
+                    OneUiActionRow(
+                        title = when {
+                            paused -> "Resume scanning"
+                            active -> "Pause scanning"
+                            smartProg.totalEligiblePhotos > 0 && smartProg.remainingPhotos == 0 -> "Check for new photos"
+                            else -> "Scan library"
+                        },
+                        subtitle = when {
+                            paused -> "Continue from the last saved photo"
+                            active -> "Progress is saved when you pause"
+                            else -> "Local photos scan offline. Drive downloads use your data settings."
+                        },
+                        enabled = !smartProg.isDownloadingModels,
+                        subtitleAccent = active || paused,
+                        onClick = when {
+                            paused -> viewModel::resumeSmartScan
+                            active -> viewModel::pauseSmartScan
+                            else -> viewModel::startFullSmartScan
+                        }
+                    )
+                }
+            }
+
+            item(key = "recognition_options") {
+                val adaOn = prefs.adaFaceEnabled ?: (adaPack is AiModelPackState.Ready)
+                val hasFaceModel = uiState.aiDiagnostics.activeModelsSummary.contains("ArcFace R100")
+                OneUiSettingsSection(title = "People & groups") {
+                    OptionalRecognitionRow(
+                        title = "Group photos · Qwen",
+                        description = "Checks who belongs in People and who is a bystander.",
+                        unavailable = if (!uiState.isQwenDeviceEligible) "Requires a 64-bit ARM phone with at least 8 GB of RAM." else null,
+                        state = qwenModelPackState,
+                        checked = prefs.qwenSceneReasoningEnabled,
+                        onRetry = { viewModel.retryOptionalModel(true) },
+                        onChange = viewModel::setQwenSceneReasoningEnabled
+                    )
+                    if (prefs.qwenSceneReasoningEnabled && uiState.isQwenDeviceEligible) {
+                        val count = uiState.pendingVlmReviewCount
+                        val queue = when {
+                            uiState.isQwenReviewRunning -> uiState.qwenReviewStatus ?: "Reviewing photos…"
+                            count == 0 -> "No photos waiting"
+                            uiState.smartProgress.isPausedByUser -> "$count queued · scanning paused"
+                            qwenModelPackState !is AiModelPackState.Ready -> "$count queued · waiting for download"
+                            else -> "$count queued"
+                        }
+                        OneUiToggleRow(
+                            title = "Review only while charging",
+                            subtitle = queue + if (uiState.isQwenReviewRunning) "" else if (prefs.qwenChargingOnly)
+                                " · New photos wait for power" else " · Can run on battery",
+                            checked = prefs.qwenChargingOnly,
+                            onCheckedChange = viewModel::setQwenChargingOnly
+                        )
+                    }
+                    OneUiDivider()
+                    OptionalRecognitionRow(
+                        title = "Small faces · AdaFace",
+                        description = "Double-checks matches for named and favorite people.",
+                        unavailable = when {
+                            !viewModel.isAdaFaceEligible -> "This device has too little memory for AdaFace."
+                            !hasFaceModel -> "Requires the face model in the recognition pack below."
+                            else -> null
+                        },
+                        state = adaPack,
+                        checked = adaOn,
+                        onRetry = { viewModel.retryOptionalModel(false) },
+                        onChange = viewModel::setAdaFaceEnabled
+                    )
+                    OneUiDivider()
+                    OneUiToggleRow(
+                        title = "Hide unnamed babies and toddlers",
+                        subtitle = "Children you name still appear in People.",
+                        checked = prefs.skipYoungChildrenInPeople,
+                        onCheckedChange = viewModel::setSkipYoungChildrenInPeople
+                    )
+                }
+            }
+
+            item(key = "recognition_tools") {
+                val smartProg = uiState.smartProgress
+                val ocrProg = uiState.ocrProgress
+                OneUiSettingsSection(
+                    title = "Recognition tools",
+                    summary = when (val pack = aiModelPackState) {
+                        is AiModelPackState.Downloading -> "Recognition pack · ${(pack.progress * 100).toInt()}%"
+                        is AiModelPackState.NeedsDownload -> "Recognition pack · ${FormatUtils.formatFileSize(pack.missingBytes)} to download"
+                        is AiModelPackState.Error -> "Recognition pack needs attention"
+                        else -> "Model storage, corrections and rescanning"
+                    }
+                ) {
+                    when (val pack = aiModelPackState) {
+                        is AiModelPackState.Checking -> {
+                            OneUiActionRow(
+                                title = "Recognition pack",
+                                subtitle = "Checking installed on-device AI models…",
+                                enabled = false,
+                                onClick = {}
+                            )
+                        }
+                        is AiModelPackState.Ready -> {
+                            OneUiActionRow(
+                                title = "Recognition pack",
+                                subtitle = "Installed · ${FormatUtils.formatFileSize(pack.totalBytes)}",
+                                subtitleAccent = true,
+                                enabled = true,
+                                onClick = viewModel::refreshAiDiagnostics
+                            )
+                        }
+                        is AiModelPackState.NeedsDownload -> {
+                            val wifiHint = if (pack.waitingForWifi) " · waiting for Wi-Fi" else ""
+                            OneUiActionRow(
+                                title = "Recognition pack",
+                                subtitle = "${pack.installedCount}/${pack.totalCount} ready · ${FormatUtils.formatFileSize(pack.missingBytes)} missing$wifiHint",
+                                subtitleAccent = true,
+                                trailingContent = {
+                                    TextButton(onClick = viewModel::downloadAiModelPack) {
+                                        Text("Download", fontWeight = FontWeight.SemiBold)
+                                    }
+                                },
+                                onClick = viewModel::downloadAiModelPack
+                            )
+                        }
+                        is AiModelPackState.Downloading -> {
+                            val pct = (pack.progress * 100f).toInt().coerceIn(0, 100)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Downloading recognition pack (${pack.completedCount}/${pack.totalCount})",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "${pack.currentModelName} · ${FormatUtils.formatFileSize(pack.downloadedBytes)} / ${FormatUtils.formatFileSize(pack.totalBytes)} ($pct%)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    TextButton(onClick = viewModel::cancelAiModelPackDownload) {
+                                        Text("Cancel", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                LinearProgressIndicator(
+                                    progress = { pack.progress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                )
+                            }
+                        }
+                        is AiModelPackState.Error -> {
+                            OneUiActionRow(
+                                title = "Recognition pack",
+                                subtitle = "${pack.message} (${pack.installedCount}/${pack.totalCount} ready)",
+                                trailingContent = {
+                                    TextButton(onClick = viewModel::downloadAiModelPack) {
+                                        Text("Retry", fontWeight = FontWeight.SemiBold)
+                                    }
+                                },
+                                onClick = viewModel::downloadAiModelPack
+                            )
+                        }
+                    }
+                    if (!prefs.qwenSceneReasoningEnabled && qwenModelPackState is AiModelPackState.Ready) {
+                        OneUiDivider()
+                        OneUiActionRow("Remove Qwen download", "Free up space. Queued photos are kept.") {
+                            viewModel.removeOptionalModel(true)
+                        }
+                    }
+                    if (prefs.adaFaceEnabled == false && adaPack is AiModelPackState.Ready) {
+                        OneUiDivider()
+                        OneUiActionRow("Remove AdaFace download", "Free up space without changing People.") {
+                            viewModel.removeOptionalModel(false)
+                        }
+                    }
+                    uiState.qwenCorrectionSummary?.let { summary ->
+                        OneUiDivider()
+                        OneUiActionRow("Qwen corrections", summary, enabled = false, dimWhenDisabled = false) {}
+                    }
                     if (uiState.aiDiagnostics.activeModelsSummary.isNotBlank()) {
                         val diag = uiState.aiDiagnostics
                         OneUiDivider()
@@ -588,272 +784,6 @@ fun SettingsScreen(
                             enabled = true,
                             onClick = viewModel::refreshAiDiagnostics
                         )
-                    }
-
-                    // Persistent Decoupled Flagship AI Model Pack (stored once across app updates!)
-                    run {
-                        OneUiDivider()
-                        when (val pack = aiModelPackState) {
-                            is AiModelPackState.Checking -> {
-                                OneUiActionRow(
-                                    title = "Flagship AI model pack",
-                                    subtitle = "Checking installed on-device AI models…",
-                                    enabled = false,
-                                    onClick = {}
-                                )
-                            }
-                            is AiModelPackState.Ready -> {
-                                OneUiActionRow(
-                                    title = "Flagship AI model pack",
-                                    subtitle = "All ${pack.installedCount} flagship models ready (${FormatUtils.formatFileSize(pack.totalBytes)}) · kept permanently across app updates",
-                                    subtitleAccent = true,
-                                    enabled = true,
-                                    onClick = viewModel::refreshAiDiagnostics
-                                )
-                            }
-                            is AiModelPackState.NeedsDownload -> {
-                                val wifiHint = if (pack.waitingForWifi) " · waiting for Wi-Fi" else ""
-                                OneUiActionRow(
-                                    title = "Flagship AI model pack",
-                                    subtitle = "${pack.installedCount}/${pack.totalCount} ready · ${FormatUtils.formatFileSize(pack.missingBytes)} missing$wifiHint",
-                                    subtitleAccent = true,
-                                    trailingContent = {
-                                        TextButton(onClick = viewModel::downloadAiModelPack) {
-                                            Text("Download", fontWeight = FontWeight.SemiBold)
-                                        }
-                                    },
-                                    onClick = viewModel::downloadAiModelPack
-                                )
-                            }
-                            is AiModelPackState.Downloading -> {
-                                val pct = (pack.progress * 100f).toInt().coerceIn(0, 100)
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "Syncing Flagship AI pack (${pack.completedCount}/${pack.totalCount})",
-                                                style = MaterialTheme.typography.bodyLarge,
-                                                fontWeight = FontWeight.Medium,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                            Text(
-                                                text = "${pack.currentModelName} · ${FormatUtils.formatFileSize(pack.downloadedBytes)} / ${FormatUtils.formatFileSize(pack.totalBytes)} ($pct%)",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                        TextButton(onClick = viewModel::cancelAiModelPackDownload) {
-                                            Text("Cancel", fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                    LinearProgressIndicator(
-                                        progress = { pack.progress },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(RoundedCornerShape(3.dp))
-                                    )
-                                }
-                            }
-                            is AiModelPackState.Error -> {
-                                OneUiActionRow(
-                                    title = "Flagship AI model pack",
-                                    subtitle = "${pack.message} (${pack.installedCount}/${pack.totalCount} ready)",
-                                    trailingContent = {
-                                        TextButton(onClick = viewModel::downloadAiModelPack) {
-                                            Text("Retry", fontWeight = FontWeight.SemiBold)
-                                        }
-                                    },
-                                    onClick = viewModel::downloadAiModelPack
-                                )
-                            }
-                        }
-                        if (aiModelPackState is AiModelPackState.Ready ||
-                            uiState.aiDiagnostics.activeModelsSummary.contains("ArcFace R100")
-                        ) {
-                            val installed = uiState.aiDiagnostics.activeModelsSummary.contains("AdaFace IR50")
-                            OneUiDivider()
-                            OneUiActionRow(
-                                title = "AdaFace second opinion",
-                                subtitle = if (installed) "Installed · checks small faces against named or favorite people"
-                                else "Optional · select adaface_ir_50.onnx (174 MB) to check small faces on this device",
-                                enabled = !installed,
-                                trailingContent = if (installed) {
-                                    {
-                                        TextButton(onClick = viewModel::removeAdaFace) {
-                                            Text("Remove", fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                } else null,
-                                onClick = { adaFaceLauncher.launch(arrayOf("*/*")) }
-                            )
-                        }
-                    }
-
-                    // Optional Qwen3.5-2B Set-of-Mark Group & Bystander Reasoning
-                    run {
-                        OneUiDivider()
-                        if (!uiState.isQwenDeviceEligible) {
-                            OneUiActionRow(
-                                title = "Group & bystander AI (Qwen3.5-2B)",
-                                subtitle = "Requires 64-bit ARM device with 8 GB+ RAM",
-                                enabled = false,
-                                onClick = {}
-                            )
-                        } else {
-                            when (val qwenPack = qwenModelPackState) {
-                                is AiModelPackState.Checking -> {
-                                    OneUiActionRow(
-                                        title = "Group & bystander AI (Qwen3.5-2B)",
-                                        subtitle = "Checking optional Qwen3.5-2B pack…",
-                                        enabled = false,
-                                        onClick = {}
-                                    )
-                                }
-                                is AiModelPackState.Ready -> {
-                                    OneUiActionRow(
-                                        title = "Group & bystander AI (Qwen3.5-2B)",
-                                        subtitle = "Installed (${FormatUtils.formatFileSize(qwenPack.totalBytes)}) · refines ambiguous group & crowd roles",
-                                        subtitleAccent = true,
-                                        trailingContent = {
-                                            TextButton(onClick = viewModel::removeQwenModelPack) {
-                                                Text("Remove", fontWeight = FontWeight.SemiBold)
-                                            }
-                                        },
-                                        onClick = viewModel::refreshAiDiagnostics
-                                    )
-                                }
-                                is AiModelPackState.NeedsDownload -> {
-                                    val wifiHint = if (qwenPack.waitingForWifi) " · waiting for Wi-Fi" else ""
-                                    OneUiActionRow(
-                                        title = "Group & bystander AI (Qwen3.5-2B)",
-                                        subtitle = "Optional · ${FormatUtils.formatFileSize(qwenPack.missingBytes)} download$wifiHint to rescue tricky group members & drop crowd strangers",
-                                        trailingContent = {
-                                            TextButton(onClick = viewModel::downloadQwenModelPack) {
-                                                Text("Download", fontWeight = FontWeight.SemiBold)
-                                            }
-                                        },
-                                        onClick = viewModel::downloadQwenModelPack
-                                    )
-                                }
-                                is AiModelPackState.Downloading -> {
-                                    val pct = (qwenPack.progress * 100f).toInt().coerceIn(0, 100)
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "Downloading Qwen3.5-2B (${qwenPack.completedCount}/${qwenPack.totalCount})",
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = MaterialTheme.colorScheme.onSurface
-                                                )
-                                                Text(
-                                                    text = "${qwenPack.currentModelName} · ${FormatUtils.formatFileSize(qwenPack.downloadedBytes)} / ${FormatUtils.formatFileSize(qwenPack.totalBytes)} ($pct%)",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
-                                            }
-                                            TextButton(onClick = viewModel::cancelQwenModelPackDownload) {
-                                                Text("Cancel", fontWeight = FontWeight.SemiBold)
-                                            }
-                                        }
-                                        LinearProgressIndicator(
-                                            progress = { qwenPack.progress },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(6.dp)
-                                                .clip(RoundedCornerShape(3.dp))
-                                        )
-                                    }
-                                }
-                                is AiModelPackState.Error -> {
-                                    OneUiActionRow(
-                                        title = "Group & bystander AI (Qwen3.5-2B)",
-                                        subtitle = "${qwenPack.message} (${qwenPack.installedCount}/${qwenPack.totalCount} ready)",
-                                        trailingContent = {
-                                            TextButton(onClick = viewModel::downloadQwenModelPack) {
-                                                Text("Retry", fontWeight = FontWeight.SemiBold)
-                                            }
-                                        },
-                                        onClick = viewModel::downloadQwenModelPack
-                                    )
-                                }
-                            }
-
-                            if (qwenModelPackState is AiModelPackState.Ready) {
-                                OneUiDivider()
-                                OneUiToggleRow(
-                                    title = "AI group & bystander reasoning",
-                                    subtitle = if (prefs.qwenSceneReasoningEnabled) {
-                                        "Queued ambiguous multi-person photos are refined offline by Qwen3.5-2B"
-                                    } else {
-                                        "Off · enable to review ambiguous group members and printed posters"
-                                    },
-                                    checked = prefs.qwenSceneReasoningEnabled,
-                                    onCheckedChange = viewModel::setQwenSceneReasoningEnabled
-                                )
-                                if (prefs.qwenSceneReasoningEnabled) {
-                                    OneUiDivider()
-                                    OneUiToggleRow(
-                                        title = "Run Qwen3.5-2B only while charging",
-                                        subtitle = if (prefs.qwenChargingOnly) {
-                                            "Runs automatically when plugged in and cool"
-                                        } else {
-                                            "May also run on battery above 35% when cool"
-                                        },
-                                        checked = prefs.qwenChargingOnly,
-                                        onCheckedChange = viewModel::setQwenChargingOnly
-                                    )
-                                    if (uiState.pendingVlmReviewCount > 0 || uiState.isQwenReviewRunning) {
-                                        OneUiDivider()
-                                        OneUiActionRow(
-                                            title = if (uiState.isQwenReviewRunning) {
-                                                "Refining group roles…"
-                                            } else {
-                                                "${uiState.pendingVlmReviewCount} photo(s) queued for Qwen review"
-                                            },
-                                            subtitle = uiState.qwenReviewStatus ?: "Tap Review now to refine pending scenes immediately",
-                                            subtitleAccent = uiState.isQwenReviewRunning,
-                                            enabled = !uiState.isQwenReviewRunning,
-                                            trailingContent = if (uiState.isQwenReviewRunning) {
-                                                {
-                                                    CircularProgressIndicator(
-                                                        modifier = Modifier.size(18.dp),
-                                                        strokeWidth = 2.dp,
-                                                        color = MaterialTheme.colorScheme.primary
-                                                    )
-                                                }
-                                            } else {
-                                                {
-                                                    TextButton(onClick = viewModel::runPendingQwenReviewsNow) {
-                                                        Text("Review now", fontWeight = FontWeight.SemiBold)
-                                                    }
-                                                }
-                                            },
-                                            onClick = viewModel::runPendingQwenReviewsNow
-                                        )
-                                    }
-                                }
-                            }
-                        }
                     }
 
                     uiState.lastCrashReport?.let { crashText ->
@@ -878,61 +808,6 @@ fun SettingsScreen(
                     }
 
                     OneUiDivider()
-
-                    OneUiToggleRow(
-                        title = "Pause library scan",
-                        subtitle = when {
-                            smartProg.isPausedByUser -> "Paused · won't scan automatically until you unpause"
-                            smartProg.isIndexing -> "Scanning now · turn on to pause immediately"
-                            else -> "Pause all automatic & background People, Pets & Objects scans"
-                        },
-                        checked = smartProg.isPausedByUser,
-                        onCheckedChange = { paused ->
-                            if (paused) viewModel.pauseSmartScan() else viewModel.resumeSmartScan()
-                        }
-                    )
-
-                    OneUiDivider()
-
-                    if (smartProg.isIndexing) {
-                        OneUiActionRow(
-                            title = "Pause recognition scan",
-                            subtitle = "Stops immediately · stays paused until you unpause",
-                            subtitleAccent = true,
-                            trailingContent = {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            },
-                            onClick = viewModel::pauseSmartScan
-                        )
-                    } else if (smartProg.isPausedByUser) {
-                        OneUiActionRow(
-                            title = "Resume library scan",
-                            subtitle = "Unpauses and continues scanning from saved progress",
-                            subtitleAccent = true,
-                            enabled = !smartProg.isDownloadingModels,
-                            onClick = viewModel::startFullSmartScan
-                        )
-                    } else {
-                        val hasRemaining = smartProg.remainingPhotos > 0 || smartProg.totalEligiblePhotos == 0
-                        OneUiActionRow(
-                            title = if (hasRemaining) "Scan library in background" else "Check for new photos",
-                            subtitle = if (hasRemaining) {
-                                "Runs 100% on-device on Wi-Fi · safe to lock screen"
-                            } else {
-                                "All eligible local & Drive items are indexed"
-                            },
-                            subtitleAccent = hasRemaining,
-                            enabled = !smartProg.isDownloadingModels,
-                            onClick = viewModel::startFullSmartScan
-                        )
-                    }
-
-                    OneUiDivider()
-
                     OneUiActionRow(
                         title = "Text in photos (OCR)",
                         subtitle = if (ocrProg.isIndexing) {
@@ -959,22 +834,9 @@ fun SettingsScreen(
 
                     OneUiDivider()
 
-                    OneUiToggleRow(
-                        title = "Skip babies & toddlers in People",
-                        subtitle = if (prefs.skipYoungChildrenInPeople) {
-                            "Unnamed infant & toddler faces are excluded (named children stay visible)"
-                        } else {
-                            "Smart youth-safe protection active to prevent misgrouping young kids"
-                        },
-                        checked = prefs.skipYoungChildrenInPeople,
-                        onCheckedChange = viewModel::setSkipYoungChildrenInPeople
-                    )
-
-                    OneUiDivider()
-
                     OneUiActionRow(
                         title = if (uiState.isOptimizingPeople) "Optimizing People & Pets…" else "Optimize People & Pets",
-                        subtitle = "Global graph regrouping on saved AI embeddings (~3s, zero rescan, preserves all names & rejections)",
+                        subtitle = "Regroup similar faces without rescanning. Names and rejected matches are kept.",
                         enabled = !smartProg.isIndexing && !uiState.isOptimizingPeople,
                         trailingContent = if (uiState.isOptimizingPeople) {
                             {
@@ -1020,6 +882,7 @@ fun SettingsScreen(
             item(key = "section_display") {
                 OneUiSettingsSection(
                     title = "View & layout",
+                    summary = "Theme, start tab and photo grids",
                     modifier = Modifier.luminaStaggeredReveal(
                         key = "section_display",
                         index = 3,
@@ -1114,6 +977,7 @@ fun SettingsScreen(
                 val widgetScope = rememberCoroutineScope()
                 OneUiSettingsSection(
                     title = "Home screen widgets",
+                    summary = "Customize widgets and shuffle photos",
                     modifier = Modifier.luminaStaggeredReveal(
                         key = "section_widgets",
                         index = 4,
@@ -1155,7 +1019,8 @@ fun SettingsScreen(
             // 3. VIEWER & VIDEO PLAYBACK (Signature Samsung Gallery viewer controls)
             item(key = "section_viewer") {
                 OneUiSettingsSection(
-                    title = "Viewer & video playback",
+                    title = "Photo viewer & video",
+                    summary = "Playback, brightness and gestures",
                     modifier = Modifier.luminaStaggeredReveal(
                         key = "section_viewer",
                         index = 5,
@@ -1251,6 +1116,7 @@ fun SettingsScreen(
             item(key = "section_storage") {
                 OneUiSettingsSection(
                     title = "Storage & cache",
+                    summary = "Thumbnails, offline photos and cleanup",
                     modifier = Modifier.luminaStaggeredReveal(
                         key = "section_storage",
                         index = 6,
@@ -1336,7 +1202,8 @@ fun SettingsScreen(
             // 5. GENERAL & ABOUT
             item(key = "section_about") {
                 OneUiSettingsSection(
-                    title = "General",
+                    title = "Updates & about",
+                    summary = "Version ${BuildConfig.VERSION_NAME} · Updates and reset",
                     modifier = Modifier.luminaStaggeredReveal(
                         key = "section_about",
                         index = 7,
@@ -1969,10 +1836,12 @@ fun SettingsScreen(
 private fun OneUiSettingsSection(
     title: String,
     modifier: Modifier = Modifier,
+    summary: String? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
     Column(modifier = modifier.fillMaxWidth()) {
-        Text(
+        if (summary == null) Text(
             text = title,
             style = MaterialTheme.typography.labelMedium.copy(
                 fontSize = 12.5.sp,
@@ -1988,10 +1857,25 @@ private fun OneUiSettingsSection(
             border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.24f)),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                content = content
-            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (summary != null) {
+                    OneUiActionRow(
+                        title = title,
+                        subtitle = summary,
+                        trailingContent = {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = if (expanded) "Collapse" else "Expand",
+                                modifier = Modifier.rotate(if (expanded) 90f else 0f),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        onClick = { expanded = !expanded }
+                    )
+                    if (expanded) OneUiDivider()
+                }
+                if (summary == null || expanded) content()
+            }
         }
     }
 }
@@ -2103,6 +1987,47 @@ private fun OneUiAccountRow(
 }
 
 @Composable
+private fun OptionalRecognitionRow(
+    title: String,
+    description: String,
+    unavailable: String?,
+    state: AiModelPackState,
+    checked: Boolean,
+    onRetry: () -> Unit,
+    onChange: (Boolean) -> Unit
+) {
+    val status = when {
+        unavailable != null -> unavailable
+        state is AiModelPackState.Checking -> "Checking installation…"
+        state is AiModelPackState.Downloading -> "Downloading ${(100 * state.progress).toInt()}% · ${FormatUtils.formatFileSize(state.totalBytes)}"
+        state is AiModelPackState.Ready -> if (checked) "Active on this device" else "Downloaded · Off"
+        state is AiModelPackState.NeedsDownload -> {
+            val size = FormatUtils.formatFileSize(state.missingBytes)
+            if (checked) "Waiting for Wi-Fi · $size" else "$size download on Wi-Fi"
+        }
+        state is AiModelPackState.Error -> state.message
+        else -> ""
+    }
+    OneUiToggleRow(
+        title = title,
+        subtitle = if (unavailable != null) status else "$description\n$status",
+        checked = checked,
+        enabled = checked || (unavailable == null && state !is AiModelPackState.Checking),
+        onCheckedChange = onChange
+    )
+    if (state is AiModelPackState.Error && checked && unavailable == null) {
+        TextButton(onClick = onRetry, modifier = Modifier.padding(horizontal = 12.dp)) {
+            Text("Retry download")
+        }
+    } else if (state is AiModelPackState.Downloading) {
+        LinearProgressIndicator(
+            progress = { state.progress },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
 private fun OneUiToggleRow(
     title: String,
     subtitle: String,
@@ -2137,8 +2062,7 @@ private fun OneUiToggleRow(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Clip
             )
         }
 
@@ -2342,26 +2266,29 @@ private fun OneUiSmartRecognitionMeterBlock(
     petsCount: Int
 ) {
     val total = progress.totalEligiblePhotos.coerceAtLeast(0)
-    val indexed = progress.totalIndexedPhotos.coerceIn(0, total.coerceAtLeast(progress.totalIndexedPhotos))
+    val indexed = progress.totalIndexedPhotos.coerceIn(0, total)
     val ratio = if (total > 0) (indexed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
     val animatedRatio by animateFloatAsState(
         targetValue = ratio,
         animationSpec = OneUiMotion.fluidSpring(),
         label = "oneUiSmartAiBar"
     )
-    val percent = (ratio * 100f).toInt().coerceIn(0, 100)
+    val percent = scanPercent(indexed, total)
 
     val titleText = when {
         progress.isDownloadingModels -> "Downloading AI models…"
-        progress.isIndexing -> "Recognizing people, pets & objects"
+        progress.isIndexing -> "Scanning library"
         progress.isPausedByUser -> "Library scan paused"
         total > 0 && progress.remainingPhotos == 0 -> "Recognition up to date"
-        total > 0 -> "$percent% indexed"
+        total > 0 -> "Library scan"
         else -> "People, pets & objects"
     }
     val subtitleText = when {
         progress.isDownloadingModels -> "Downloading on-device models via Google Play Services"
-        progress.isIndexing -> progress.statusText ?: "Scanning local & Drive · 100% on-device"
+        progress.isIndexing && total > 0 -> "$indexed of $total · " +
+            (progress.estimatedRemainingMs?.let(::formatScanEta)
+                ?: if (progress.remainingPhotos == 0) "Finishing…" else "Estimating time…")
+        progress.isIndexing -> progress.statusText ?: "Preparing scan…"
         progress.isPausedByUser && total > 0 && progress.remainingPhotos > 0 ->
             "${progress.remainingPhotos} remaining · stays paused until you unpause"
         progress.isPausedByUser ->
@@ -2414,7 +2341,7 @@ private fun OneUiSmartRecognitionMeterBlock(
                     }
                 ) {
                     Text(
-                        text = "$indexed / $total",
+                        text = "$percent%",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = FontWeight.SemiBold,
                             fontFeatureSettings = "tnum"

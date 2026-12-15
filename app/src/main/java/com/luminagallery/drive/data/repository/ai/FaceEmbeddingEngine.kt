@@ -718,32 +718,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                 ?: IntArray(planeSize).also { reusablePixels = it }
             resized.getPixels(rawPixels, 0, w, 0, 0, w, h)
             val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
-            val invStd = 1f / 127.5f
-
-            val base0 = batchIndex * singleSize
-            for (y in 0 until h) {
-                val rowStart = y * w
-                for (x in 0 until w) {
-                    val px = pixels[rowStart + x]
-                    val dst = base0 + rowStart + x
-                    dstBuf.put(dst, (((px shr 16) and 0xFF) - 127.5f) * invStd)
-                    dstBuf.put(dst + planeSize, (((px shr 8) and 0xFF) - 127.5f) * invStd)
-                    dstBuf.put(dst + 2 * planeSize, ((px and 0xFF) - 127.5f) * invStd)
-                }
-            }
-            if (includeFlip) {
-                val base1 = (batchIndex + 1) * singleSize
-                for (y in 0 until h) {
-                    val rowStart = y * w
-                    for (x in 0 until w) {
-                        val px = pixels[rowStart + (w - 1 - x)]
-                        val dst = base1 + rowStart + x
-                        dstBuf.put(dst, (((px shr 16) and 0xFF) - 127.5f) * invStd)
-                        dstBuf.put(dst + planeSize, (((px shr 8) and 0xFF) - 127.5f) * invStd)
-                        dstBuf.put(dst + 2 * planeSize, ((px and 0xFF) - 127.5f) * invStd)
-                    }
-                }
-            }
+            writeFaceViews(pixels, w, h, dstBuf, batchIndex * singleSize, includeFlip)
         } finally {
             if (resized !== bitmap) resized.recycle()
         }
@@ -849,8 +824,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val singleSize = 3 * planeSize
                 if (supportsDynamicBatch) {
                     val batched = ensureDirectFloatBuffer(reusableNchw2, 2 * singleSize).also { reusableNchw2 = it }
-                    fillNchw(batched, 0, flipHorizontal = false)
-                    fillNchw(batched, singleSize, flipHorizontal = true)
+                    writeFaceViews(pixels, w, h, batched, 0, true)
                     batched.position(0)
                     val batchOk = runCatching {
                         val shape = longArrayOf(2L, 3L, h.toLong(), w.toLong())
@@ -946,6 +920,33 @@ class FaceEmbeddingEngine(private val context: Context) {
     )
 
     companion object {
+        /** Normalize each pixel once, writing its mirrored position into the next batch slot. */
+        internal fun writeFaceViews(
+            pixels: IntArray, w: Int, h: Int, dst: FloatBuffer, offset: Int, includeFlip: Boolean
+        ) {
+            val plane = w * h
+            val invStd = 1f / 127.5f
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    val px = pixels[row + x]
+                    val r = (((px shr 16) and 255) - 127.5f) * invStd
+                    val g = (((px shr 8) and 255) - 127.5f) * invStd
+                    val b = ((px and 255) - 127.5f) * invStd
+                    val i = offset + row + x
+                    dst.put(i, r)
+                    dst.put(i + plane, g)
+                    dst.put(i + 2 * plane, b)
+                    if (includeFlip) {
+                        val j = offset + 3 * plane + row + w - 1 - x
+                        dst.put(j, r)
+                        dst.put(j + plane, g)
+                        dst.put(j + 2 * plane, b)
+                    }
+                }
+            }
+        }
+
         internal const val FLAGSHIP_R100_MODEL_ASSET_NAME = "glintr100.onnx"
         internal const val FLAGSHIP_MODEL_ASSET_NAME = "w600k_r50.onnx"
         internal const val MODEL_ASSET_NAME = "w600k_mbf.onnx"

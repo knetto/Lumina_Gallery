@@ -614,5 +614,7 @@ data class UserPreferences(
     val lockHiddenAlbums: Boolean = false,
     val skipYoungChildrenInPeople: Boolean = false,
     val qwenSceneReasoningEnabled: Boolean = false,
-    val qwenChargingOnly: Boolean = true
+    val qwenChargingOnly: Boolean = true,
+    // Null preserves previously imported AdaFace models without opting new installs in.
+    val adaFaceEnabled: Boolean? = null
 )

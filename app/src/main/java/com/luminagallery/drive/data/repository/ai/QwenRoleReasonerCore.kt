@@ -19,7 +19,8 @@ import kotlin.math.exp
  *  - Verified `v1_json` Set-of-Mark prompt (`768px` max edge)
  *  - Token-level JSON `logprobs` parser (extracting `P(Subject)` from `choices[0].logprobs.content`
  *    plus resilient JSON / regex fallback over truncated completions)
- *  - DEV-calibrated rescue/veto decision thresholds (`rescue >= 0.70`, `veto <= 0.50`)
+ *  - Calibrated rescue/veto decision thresholds (`rescue >= 0.70`, `veto <= 0.50`). A stricter
+ *    0.40 veto looked better on the calibration photos but lost on the sealed test set, so it was not adopted
  *  - Battery-temperature & OS-thermal safety policy (`VlmThermalPolicy`)
  *  - Per-album burst keyframe deduplication (`selectBurstKeyframesAndSiblings`)
  */
@@ -35,11 +36,31 @@ object QwenRoleReasonerCore {
 
     const val MIN_DEVICE_TOTAL_RAM_BYTES: Long = 7_000_000_000L
     const val MIN_AVAILABLE_RAM_BYTES: Long = 1_800_000_000L
+    /** Floor once the ~1.9 GB model is already loaded; [MIN_AVAILABLE_RAM_BYTES] only applies before that. */
+    const val MIN_AVAILABLE_RAM_IN_SESSION_BYTES: Long = 350_000_000L
     const val MIN_ON_BATTERY_PERCENT: Int = 35
     const val MAX_CHARGING_BATTERY_TEMP_TENTHS_C: Int = 375   // 37.5 C
     const val MAX_UNPLUGGED_BATTERY_TEMP_TENTHS_C: Int = 385  // 38.5 C
     const val WARM_HIGH_PACING_TEMP_TENTHS_C: Int = 360       // 36.0 C
     const val WARM_LOW_PACING_TEMP_TENTHS_C: Int = 345        // 34.5 C
+
+    /** Kept faces that stand out at least this much do not justify a Qwen run on their own. */
+    const val KEPT_FACE_REVIEW_MAX_SALIENCY: Float = 0.35f
+    /** Unnamed people seen on this many different days are treated as someone the user knows. */
+    const val RECURRING_PERSON_MIN_DAYS: Int = 3
+    const val MAX_CONSECUTIVE_FAILURES: Int = 3
+    const val SEEDED_MIN_BACKGROUND_REL_WIDTH: Float = 0.028f
+    const val SEEDED_MAX_KEPT_REL_WIDTH: Float = 0.095f
+    const val MIN_CORRECTIONS_TO_DISABLE_VETO: Int = 3
+
+    // `pending_vlm_role_reviews.status` values. Retry states reuse the column, so no migration is needed.
+    const val STATUS_PENDING: Int = 0
+    const val STATUS_REVIEWED: Int = 1
+    const val STATUS_SKIPPED: Int = 2
+    const val STATUS_FAILED_ONCE: Int = 3
+    const val STATUS_FAILED_TWICE: Int = 4
+    const val STATUS_WAITING_FOR_WIFI: Int = 5
+    const val RETRY_DELAY_MS: Long = 30L * 60L * 1000L
 
     const val SYSTEM_PROMPT: String = "You are a photo gallery assistant."
 
@@ -77,7 +98,11 @@ object QwenRoleReasonerCore {
         val aiSaliency: Float,
         val matchedPersonHeight: Float,
         val sharpness: Float,
-        val absEulerY: Float
+        val absEulerY: Float,
+        /** Filled in after review so later user corrections can be compared with Qwen's answer. */
+        val pSubject: Float? = null,
+        val appliedDecision: String? = null,
+        val secondLook: Boolean = false
     )
 
     @Serializable
@@ -87,7 +112,9 @@ object QwenRoleReasonerCore {
         val scenePersonCount: Int,
         val hasNoFg: Boolean,
         val posterCue: Boolean,
-        val faces: List<VlmFaceEvidence>
+        val faces: List<VlmFaceEvidence>,
+        /** Built from stored faces of an already indexed photo, without saliency/depth evidence. */
+        val seededFromLibrary: Boolean = false
     )
 
     sealed interface VlmRunAllowance {
@@ -168,6 +195,14 @@ object QwenRoleReasonerCore {
             "There are $totalFaces numbered face boxes labeled 1 to $totalFaces.\n" +
             "Respond with ONLY valid JSON (no markdown, no explanation) with a brief scene description (max 8 words) and a role (\"S\" or \"B\") for EVERY number from 1 to $totalFaces:\n" +
             "{\"scene\":\"...\",\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"
+
+    fun focusedPrompt(n: Int): String = """
+        Only some faces have numbered boxes. For each number check whether that person belongs to the main group, considering all the unmarked people too.
+        S = intentionally photographed subject. Count everyone posing together in a group portrait, including distant rows, teammates on the field and members of the same family group.
+        B = bystander. Exclude spectators, people behind the main group, unrelated passersby, background staff and printed people on posters or screens. In an anonymous crowd with no clear group the numbered people can all be B.
+        Return only JSON with a short scene description and a role for each number from 1 to $n:
+        {"scene":"...","roles":{"1":"S","2":"B"}}
+    """.trimIndent()
 
     fun maxCompletionTokensFor(totalFaces: Int): Int =
         maxOf(96, totalFaces * 10 + 48).coerceAtMost(320)
@@ -298,24 +333,165 @@ object QwenRoleReasonerCore {
         }
     }
 
+    // Unknown identity alone says nothing about intent. Require a wider scene too.
+    // Leave existing review decisions and the ordinary rescue path unchanged.
+    fun withSmallFaceReview(
+        faces: List<VlmFaceEvidence>, posterCue: Boolean, hasNoFg: Boolean, scenePersonCount: Int,
+        eligible: (VlmFaceEvidence) -> Boolean
+    ): List<VlmFaceEvidence> {
+        if (posterCue || faces.isEmpty()) return faces
+        fun small(face: VlmFaceEvidence) = face.relW >= SEEDED_MIN_BACKGROUND_REL_WIDTH &&
+            face.relW < SEEDED_MAX_KEPT_REL_WIDTH
+        if (scenePersonCount < 4 && faces.count { small(it) } < 2) return faces
+        val alreadyQueued = shouldEnqueuePhotoForReview(faces, posterCue, hasNoFg, scenePersonCount)
+        return faces.map { face ->
+            if (face.beforePrimary && small(face) &&
+                (!alreadyQueued || face.gate == VlmFaceGate.CONFIDENT_S.name) && eligible(face)
+            ) face.copy(gate = VlmFaceGate.UNCERTAIN.name, secondLook = true)
+            else face
+        }
+    }
+
+    // On a partial reply, preserve the original face indices but renumber only unanswered marks.
+    fun unanswered(payload: VlmPhotoReviewPayload, answers: Map<Int, Float>): List<VlmFaceEvidence> =
+        payload.faces.filter {
+            it.gate == VlmFaceGate.UNCERTAIN.name && (answers[it.faceIndex] ?: Float.NaN) !in 0f..1f
+        }.mapIndexed { i, face -> face.copy(somNumber = i + 1) }
+
+    // Keep every disputed box in the prompt for context. Only comparable faces can be restored.
+    fun focusedRequest(payload: VlmPhotoReviewPayload, scores: Map<Int, Float>): VlmPhotoReviewPayload? {
+        val faces = payload.faces
+        if (payload.posterCue || payload.seededFromLibrary || faces.isEmpty() ||
+            faces.count { it.beforePrimary } * 3 < faces.size) return null
+        val minWidth = .35f * faces.maxOf { it.relW }
+        val disputed = faces.filter {
+            !it.beforePrimary && it.gate == VlmFaceGate.CONFIDENT_B.name &&
+                (scores[it.faceIndex] ?: Float.NaN) in DEFAULT_TAU_RESCUE..1f
+        }.sortedBy { it.left }.mapIndexed { i, face -> face.copy(somNumber = i + 1) }
+        if (disputed.none { it.relW >= minWidth }) return null
+        return payload.copy(totalFaces = disputed.size, faces = disputed)
+    }
+
+    fun focusedRescues(
+        payload: VlmPhotoReviewPayload, request: VlmPhotoReviewPayload, reply: Map<Int, Float>
+    ): Set<Int> {
+        val minWidth = .35f * payload.faces.maxOf { it.relW }
+        return request.faces.filter {
+            it.relW >= minWidth && (reply[it.somNumber] ?: Float.NaN) in .90f..1f
+        }.mapTo(HashSet()) { it.faceIndex }
+    }
+
+    fun reviewDecision(face: VlmFaceEvidence, probability: Float): VlmRoleDecision {
+        if (face.gate != VlmFaceGate.UNCERTAIN.name || probability !in 0f..1f) return VlmRoleDecision.KEEP
+        return decideAction(face.beforePrimary, probability, tauVeto = if (face.secondLook) 0.15f else DEFAULT_TAU_VETO)
+    }
+
     fun shouldEnqueuePhotoForReview(
         faces: List<VlmFaceEvidence>,
         posterCue: Boolean,
         hasNoFg: Boolean,
         scenePersonCount: Int
     ): Boolean = faces.isNotEmpty() &&
-        faces.any { it.gate == VlmFaceGate.UNCERTAIN.name } &&
-        (faces.size >= 2 || posterCue || hasNoFg || scenePersonCount >= 2)
+        (faces.size >= 2 || posterCue || hasNoFg || scenePersonCount >= 2) &&
+        faces.any {
+            it.gate == VlmFaceGate.UNCERTAIN.name &&
+                // Photos whose only doubt is a kept face that clearly stands out gained nothing from Qwen.
+                (posterCue || it.secondLook || !it.beforePrimary || !(it.aiSaliency >= KEPT_FACE_REVIEW_MAX_SALIENCY))
+        }
+
+    /** Next queue status after a failed attempt: two delayed retries, then the photo is skipped. */
+    fun statusAfterFailure(current: Int): Int = when (current) {
+        STATUS_FAILED_ONCE -> STATUS_FAILED_TWICE
+        STATUS_FAILED_TWICE -> STATUS_SKIPPED
+        else -> STATUS_FAILED_ONCE
+    }
+
+    enum class PassEnd { FINISHED, THERMAL, BATTERY_OR_CHARGING, LOW_MEMORY, INTERRUPTED, SESSION_FAILED, DISABLED }
+
+    data class NextPass(val delayMinutes: Long, val needsCharging: Boolean, val needsWifi: Boolean, val attempt: Int)
+
+    /**
+     * Decides whether and when to run Qwen again. [readyCount] photos can run now, [retryCount] wait
+     * for their retry delay and [waitingForWifiCount] need Wi-Fi. Failures back off and stop after
+     * four attempts; the 6-hourly index worker picks the queue up again later.
+     */
+    fun planNextPass(
+        end: PassEnd,
+        readyCount: Int,
+        retryCount: Int,
+        waitingForWifiCount: Int,
+        attempt: Int,
+        requireCharging: Boolean
+    ): NextPass? {
+        val total = readyCount + retryCount + waitingForWifiCount
+        if (total <= 0 || end == PassEnd.DISABLED) return null
+        val onlyWifi = readyCount + retryCount == 0
+        return when (end) {
+            PassEnd.FINISHED -> when {
+                readyCount > 0 -> NextPass(0L, requireCharging, needsWifi = false, attempt = 0)
+                onlyWifi -> NextPass(30L, requireCharging, needsWifi = true, attempt = 0)
+                else -> NextPass(30L, requireCharging, needsWifi = false, attempt = 0)
+            }
+            PassEnd.THERMAL -> NextPass(15L, requireCharging, needsWifi = onlyWifi, attempt = 0)
+            PassEnd.BATTERY_OR_CHARGING -> NextPass(1L, needsCharging = true, needsWifi = onlyWifi, attempt = 0)
+            PassEnd.INTERRUPTED -> NextPass(15L, requireCharging, needsWifi = onlyWifi, attempt = attempt)
+            PassEnd.LOW_MEMORY, PassEnd.SESSION_FAILED ->
+                if (attempt >= 4) null
+                else NextPass(20L shl attempt.coerceIn(0, 4), requireCharging, needsWifi = onlyWifi, attempt = attempt + 1)
+            PassEnd.DISABLED -> null
+        }
+    }
+
+    data class CorrectionStats(
+        val confirmedRescues: Int = 0,
+        val rejectedRescues: Int = 0,
+        val appliedVetoes: Int = 0,
+        val rejectedVetoes: Int = 0
+    ) {
+        /** The user's own photos outrank the benchmark: stop removing people once removals prove wrong. */
+        val vetoesTrusted: Boolean
+            get() = rejectedVetoes < MIN_CORRECTIONS_TO_DISABLE_VETO || rejectedVetoes * 10 < appliedVetoes
+    }
+
+    enum class UserFaceState { CONFIRMED_OR_ADDED, EXCLUDED, UNTOUCHED }
+
+    /** Adds one reviewed face to [stats]. Rescues the user never touched say nothing and are ignored. */
+    fun recordCorrection(stats: CorrectionStats, appliedDecision: String?, userState: UserFaceState): CorrectionStats =
+        when (appliedDecision) {
+            VlmRoleDecision.RESCUE_TO_PRIMARY.name -> when (userState) {
+                UserFaceState.CONFIRMED_OR_ADDED -> stats.copy(confirmedRescues = stats.confirmedRescues + 1)
+                UserFaceState.EXCLUDED -> stats.copy(rejectedRescues = stats.rejectedRescues + 1)
+                UserFaceState.UNTOUCHED -> stats
+            }
+            VlmRoleDecision.VETO_TO_BYSTANDER.name -> stats.copy(
+                appliedVetoes = stats.appliedVetoes + 1,
+                rejectedVetoes = stats.rejectedVetoes + if (userState == UserFaceState.CONFIRMED_OR_ADDED) 1 else 0
+            )
+            else -> stats
+        }
+
+    /**
+     * Gate for photos indexed before Qwen was enabled. Saliency and depth were never stored for them,
+     * so only background faces large enough to recognize and smaller unconfirmed people are reviewed.
+     */
+    fun classifySeededFaceGate(beforePrimary: Boolean, isUserConfirmed: Boolean, relW: Float): VlmFaceGate = when {
+        isUserConfirmed -> VlmFaceGate.CONFIDENT_S
+        beforePrimary -> if (relW < SEEDED_MAX_KEPT_REL_WIDTH) VlmFaceGate.UNCERTAIN else VlmFaceGate.CONFIDENT_S
+        else -> if (relW >= SEEDED_MIN_BACKGROUND_REL_WIDTH) VlmFaceGate.UNCERTAIN else VlmFaceGate.CONFIDENT_B
+    }
 
     fun shouldAllowVetoOnExistingFace(
         isUserConfirmed: Boolean,
         isManualFace: Boolean,
         isNamedOrFavoriteOwner: Boolean,
         posterCue: Boolean,
-        pSubject: Float
+        pSubject: Float,
+        ownerDistinctDays: Int = 0
     ): Boolean {
         if (isUserConfirmed || isManualFace) return false
-        if (isNamedOrFavoriteOwner) return posterCue && pSubject <= 0.15f
+        if (isNamedOrFavoriteOwner || ownerDistinctDays >= RECURRING_PERSON_MIN_DAYS) {
+            return posterCue && pSubject <= 0.15f
+        }
         return true
     }
 
@@ -333,9 +509,16 @@ object QwenRoleReasonerCore {
         )
         val keyframeIds = ArrayList<String>(sorted.size)
         val siblingMap = LinkedHashMap<String, Pair<String, Map<Int, Int>>>()
-        val activeBursts = ArrayList<BurstReviewCandidate>()
+        val activeBursts = ArrayDeque<BurstReviewCandidate>()
 
         for (cand in sorted) {
+            // Sorted by album and time. Expired keyframes can never match a later photo.
+            while (activeBursts.isNotEmpty()) {
+                val first = activeBursts.first()
+                if (first.albumId == cand.albumId && first.photoEpochMs > 0L &&
+                    cand.photoEpochMs - first.photoEpochMs <= BURST_TIME_WINDOW_MS) break
+                activeBursts.removeFirst()
+            }
             val matchedKf = activeBursts.lastOrNull { kf ->
                 kf.albumId == cand.albumId &&
                     cand.albumId.isNotBlank() &&
@@ -399,12 +582,13 @@ object QwenRoleReasonerCore {
             isPowerSaveMode: Boolean,
             requireCharging: Boolean,
             availMemBytes: Long,
-            totalMemBytes: Long
+            totalMemBytes: Long,
+            minAvailMemBytes: Long = MIN_AVAILABLE_RAM_BYTES
         ): VlmRunAllowance {
             if (totalMemBytes in 1L until MIN_DEVICE_TOTAL_RAM_BYTES) {
                 return VlmRunAllowance.IneligibleDevice
             }
-            if (availMemBytes in 1L until MIN_AVAILABLE_RAM_BYTES) {
+            if (availMemBytes in 1L until minAvailMemBytes) {
                 return VlmRunAllowance.PauseLowMemory
             }
             if (requireCharging && !isCharging) {

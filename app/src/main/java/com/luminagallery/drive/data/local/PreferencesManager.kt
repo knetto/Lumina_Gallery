@@ -68,7 +68,8 @@ class PreferencesManager(private val context: Context) {
             lockHiddenAlbums = prefs[KEY_LOCK_HIDDEN_ALBUMS] ?: false,
             skipYoungChildrenInPeople = prefs[KEY_SKIP_YOUNG_CHILDREN_IN_PEOPLE] ?: false,
             qwenSceneReasoningEnabled = prefs[KEY_QWEN_SCENE_REASONING_ENABLED] ?: false,
-            qwenChargingOnly = prefs[KEY_QWEN_CHARGING_ONLY] ?: true
+            qwenChargingOnly = prefs[KEY_QWEN_CHARGING_ONLY] ?: true,
+            adaFaceEnabled = prefs[KEY_ADAFACE_ENABLED]
         ).also { latestPreferences = it }
     }
 
@@ -228,6 +229,10 @@ class PreferencesManager(private val context: Context) {
         context.galleryDataStore.edit { prefs ->
             prefs[KEY_SKIP_YOUNG_CHILDREN_IN_PEOPLE] = enabled
         }
+    }
+
+    suspend fun setAdaFaceEnabled(enabled: Boolean) {
+        context.galleryDataStore.edit { it[KEY_ADAFACE_ENABLED] = enabled }
     }
 
     suspend fun setQwenSceneReasoningEnabled(enabled: Boolean) {
@@ -399,6 +404,7 @@ class PreferencesManager(private val context: Context) {
         private val KEY_SKIP_YOUNG_CHILDREN_IN_PEOPLE = booleanPreferencesKey("skip_young_children_in_people")
         private val KEY_QWEN_SCENE_REASONING_ENABLED = booleanPreferencesKey("qwen_scene_reasoning_enabled")
         private val KEY_QWEN_CHARGING_ONLY = booleanPreferencesKey("qwen_charging_only")
+        private val KEY_ADAFACE_ENABLED = booleanPreferencesKey("adaface_enabled")
         private val KEY_DISMISSED_UPDATE_SHA = stringPreferencesKey("dismissed_update_sha")
         private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
         private val KEY_RECENT_SEARCHES = stringPreferencesKey("recent_searches")

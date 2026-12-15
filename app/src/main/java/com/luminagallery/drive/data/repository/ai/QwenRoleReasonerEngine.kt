@@ -61,6 +61,11 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     @Volatile
     private var activePort: Int = -1
 
+    /** Set by [requestStop]; the review pass must end instead of loading the model again. */
+    @Volatile
+    var stopRequested: Boolean = false
+        private set
+
     private var logDrainThread: Thread? = null
     private val recentLogs = ArrayDeque<String>(32)
 
@@ -92,8 +97,23 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     val isReady: Boolean
         get() = isDeviceEligible() && isModelPackInstalled()
 
+    /** Call once at the start of a review pass, before [startSession]. */
+    fun clearStopRequest() {
+        stopRequested = false
+    }
+
+    /**
+     * Ends the native process immediately without waiting for a running photo. Safe on the main
+     * thread: [evaluatePhoto] holds this object's lock for up to 90 s, so this must never lock.
+     */
+    fun requestStop() {
+        stopRequested = true
+        runCatching { activeProcess?.destroyForcibly() }
+    }
+
     @Synchronized
     fun startSession(): Boolean {
+        if (stopRequested) return false
         val existing = activeProcess
         if (existing != null && existing.isAlive && activePort > 0 && isServerHealthy(activePort)) {
             return true
@@ -135,8 +155,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
 
             val deadline = System.currentTimeMillis() + SERVER_BOOT_TIMEOUT_MS
             while (System.currentTimeMillis() < deadline) {
-                if (!proc.isAlive) {
-                    Log.w(TAG, "llama-server exited early: ${recentLogSummary()}")
+                if (stopRequested || !proc.isAlive) {
+                    Log.w(TAG, "llama-server stopped early: ${recentLogSummary()}")
                     stopSession()
                     return false
                 }
@@ -159,7 +179,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     @Synchronized
     fun evaluatePhoto(
         sourceBitmap: Bitmap,
-        payload: QwenRoleReasonerCore.VlmPhotoReviewPayload
+        payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
+        focused: Boolean = false
     ): Map<Int, Float>? {
         if (payload.faces.isEmpty() || sourceBitmap.isRecycled) return null
         val port = activePort
@@ -209,7 +230,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                                     add(
                                         buildJsonObject {
                                             put("type", "text")
-                                            put("text", QwenRoleReasonerCore.buildUserPrompt(totalFaces))
+                                            put("text", if (focused) QwenRoleReasonerCore.focusedPrompt(totalFaces)
+                                                else QwenRoleReasonerCore.buildUserPrompt(totalFaces))
                                         }
                                     )
                                 }

@@ -469,7 +469,7 @@ data class PendingVlmRoleReviewEntity(
     val dHash64: Long = 0L,
     val isDriveItem: Boolean = false,
     val payloadJson: String,
-    /** 0 = pending, 1 = applied, 2 = skipped/cancelled */
+    /** See `QwenRoleReasonerCore.STATUS_*`: 0 pending, 1 reviewed, 2 skipped, 3/4 failed once/twice, 5 needs Wi-Fi */
     val status: Int = 0,
     val updatedAtEpochMs: Long
 )

@@ -1,5 +1,6 @@
 package com.luminagallery.drive.ui.screens.settings
 
+import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
 import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
@@ -78,6 +79,7 @@ data class SettingsUiState(
     val aiDiagnostics: AiEngineDiagnostics = AiEngineDiagnostics(),
     val ignoredSignatures: List<IgnoredFaceSignatureEntity> = emptyList(),
     val isOptimizingPeople: Boolean = false,
+    val qwenCorrectionSummary: String? = null,
     val isQwenDeviceEligible: Boolean = false,
     val pendingVlmReviewCount: Int = 0,
     val isQwenReviewRunning: Boolean = false,
@@ -114,7 +116,8 @@ class SettingsViewModel(
     private val aiDiagnosticsFlow = MutableStateFlow(AiEngineDiagnostics())
     private val lastCrashReportFlow = MutableStateFlow<String?>(null)
     private val snackbarFlow = MutableStateFlow<String?>(null)
-    private val isAdaFaceBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    val adaFaceState = aiModelPackManager.adaState
+    val isAdaFaceEligible = appContext.getSystemService(ActivityManager::class.java)?.isLowRamDevice == false
 
     private val storageStatsFlow = combine(
         coilCacheManager.diskUsageBytesFlow,
@@ -196,9 +199,10 @@ class SettingsViewModel(
     private val qwenStatusFlow = combine(
         smartRecognitionManager.pendingVlmReviewCountFlow,
         smartRecognitionManager.isQwenReviewRunningFlow,
-        smartRecognitionManager.qwenReviewStatusFlow
-    ) { pendingCount, isRunning, statusText ->
-        Triple(pendingCount, isRunning, statusText)
+        smartRecognitionManager.qwenReviewStatusFlow,
+        smartRecognitionManager.qwenCorrectionStatsFlow
+    ) { pendingCount, isRunning, statusText, corrections ->
+        QwenStatusSnapshot(pendingCount, isRunning, statusText, qwenCorrectionSummary(corrections))
     }
 
     val uiState: StateFlow<SettingsUiState> = combine(
@@ -226,9 +230,10 @@ class SettingsViewModel(
                 ignoredSignatures = ignoredSigs,
                 isOptimizingPeople = optimizing,
                 lastCrashReport = crashReport,
-                pendingVlmReviewCount = qwen.first,
-                isQwenReviewRunning = qwen.second,
-                qwenReviewStatus = qwen.third
+                pendingVlmReviewCount = qwen.pendingCount,
+                isQwenReviewRunning = qwen.isRunning,
+                qwenReviewStatus = qwen.statusText,
+                qwenCorrectionSummary = qwen.correctionSummary
             )
         }
     ) { account, prefs, stats, local, bundle ->
@@ -257,6 +262,7 @@ class SettingsViewModel(
             pendingVlmReviewCount = bundle.pendingVlmReviewCount,
             isQwenReviewRunning = bundle.isQwenReviewRunning,
             qwenReviewStatus = bundle.qwenReviewStatus,
+            qwenCorrectionSummary = bundle.qwenCorrectionSummary,
             lastCrashReport = bundle.lastCrashReport,
             snackbarMessage = local.snackbarMessage
         )
@@ -277,7 +283,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             smartRecognitionManager.refreshProgressSnapshot()
             aiModelPackManager.refreshLocalStatusOnly()
-            aiModelPackManager.refreshQwenStatusOnly()
+            runCatching { smartRecognitionManager.refreshQwenCorrectionStats() }
             refreshAiDiagnostics()
         }
         viewModelScope.launch {
@@ -288,10 +294,10 @@ class SettingsViewModel(
             }
         }
         viewModelScope.launch {
-            aiModelPackManager.qwenState.collect { qwenState ->
-                if (qwenState is AiModelPackState.Ready) {
-                    refreshAiDiagnostics()
-                }
+            combine(qwenModelPackState, adaFaceState) { qwen, ada ->
+                qwen is AiModelPackState.Ready || ada is AiModelPackState.Ready
+            }.collect { ready ->
+                if (ready) refreshAiDiagnostics()
             }
         }
     }
@@ -300,140 +306,39 @@ class SettingsViewModel(
         aiModelPackManager.startManualDownload()
     }
 
-    fun downloadQwenModelPack() {
-        if (!qwenDeviceEligible) {
-            snackbarFlow.value = "Qwen3.5-2B requires a 64-bit ARM device with 8 GB+ RAM"
-            return
-        }
-        aiModelPackManager.startQwenDownload()
-    }
-
-    fun cancelQwenModelPackDownload() {
-        aiModelPackManager.cancelQwenDownload()
-    }
-
-    fun removeQwenModelPack() {
-        viewModelScope.launch {
-            SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
-            preferencesManager.setQwenSceneReasoningEnabled(false)
-            if (aiModelPackManager.removeQwenPack()) {
-                refreshAiDiagnostics()
-                snackbarFlow.value = "Removed Qwen3.5-2B pack (~1.8 GB freed)"
-            } else {
-                snackbarFlow.value = "Could not remove Qwen3.5-2B model files"
-            }
-        }
-    }
-
     fun setQwenSceneReasoningEnabled(enabled: Boolean) {
-        if (enabled && !qwenDeviceEligible) {
-            snackbarFlow.value = "Qwen3.5-2B requires a 64-bit ARM device with 8 GB+ RAM"
-            return
-        }
+        if (enabled && !qwenDeviceEligible) return
         viewModelScope.launch {
             preferencesManager.setQwenSceneReasoningEnabled(enabled)
-            if (enabled) {
-                if (smartRecognitionManager.hasPendingQwenReviewsForCharging()) {
-                    SmartScanScheduler.scheduleQwenRoleReviewPass(
-                        context = appContext,
-                        requireCharging = preferencesManager.latestPreferences.qwenChargingOnly,
-                        initialDelayMinutes = 0L
-                    )
-                }
-                snackbarFlow.value = if (preferencesManager.latestPreferences.qwenChargingOnly) {
-                    "Qwen3.5-2B group & bystander reasoning enabled (runs while charging)"
-                } else {
-                    "Qwen3.5-2B group & bystander reasoning enabled"
-                }
-            } else {
-                SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
-                snackbarFlow.value = "Qwen3.5-2B group & bystander reasoning turned off"
-            }
+            if (!enabled) SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
         }
     }
 
     fun setQwenChargingOnly(enabled: Boolean) {
         viewModelScope.launch {
             preferencesManager.setQwenChargingOnly(enabled)
-            if (preferencesManager.latestPreferences.qwenSceneReasoningEnabled &&
-                smartRecognitionManager.hasPendingQwenReviewsForCharging()
-            ) {
-                SmartScanScheduler.scheduleQwenRoleReviewPass(
-                    context = appContext,
-                    requireCharging = enabled,
-                    initialDelayMinutes = 0L
-                )
-            }
-            snackbarFlow.value = if (enabled) {
-                "Qwen3.5-2B will run only while charging"
-            } else {
-                "Qwen3.5-2B may run on battery when above 35% and cool"
-            }
+            if (preferencesManager.getCurrentPreferences().qwenSceneReasoningEnabled &&
+                qwenModelPackState.value is AiModelPackState.Ready
+            ) SmartScanScheduler.scheduleQwenRoleReviewPass(appContext, requireCharging = enabled)
         }
     }
 
-    fun runPendingQwenReviewsNow() {
-        if (!qwenDeviceEligible) {
-            snackbarFlow.value = "Qwen3.5-2B requires a 64-bit ARM device with 8 GB+ RAM"
-            return
-        }
-        if (aiModelPackManager.qwenState.value !is AiModelPackState.Ready) {
-            snackbarFlow.value = "Download the Qwen3.5-2B model pack first"
-            return
-        }
-        if (uiState.value.pendingVlmReviewCount <= 0) {
-            snackbarFlow.value = "No ambiguous group photos queued for Qwen review"
-            return
-        }
-        SmartScanScheduler.scheduleQwenRoleReviewPass(
-            context = appContext,
-            requireCharging = false,
-            initialDelayMinutes = 0L,
-            ignoreCharging = true
-        )
-        snackbarFlow.value = "Started Qwen3.5-2B review in background"
+    fun setAdaFaceEnabled(enabled: Boolean) {
+        if (enabled && !isAdaFaceEligible) return
+        viewModelScope.launch { preferencesManager.setAdaFaceEnabled(enabled) }
     }
 
-    fun importAdaFace(uri: Uri) {
-        if (!isAdaFaceBusy.compareAndSet(false, true)) return
-        val am = appContext.getSystemService(ActivityManager::class.java)
-        if (am == null || am.isLowRamDevice) {
-            isAdaFaceBusy.set(false)
-            snackbarFlow.value = "AdaFace requires more memory than this device supports."
-            return
-        }
+    fun retryOptionalModel(qwen: Boolean) = aiModelPackManager.retryOptionalPack(qwen)
+
+    fun removeOptionalModel(qwen: Boolean) {
         viewModelScope.launch {
-            snackbarFlow.value = "Verifying AdaFace…"
-            try {
-                if (aiModelPackManager.importAdaFace(uri)) {
-                    refreshAiDiagnostics()
-                    snackbarFlow.value = "AdaFace installed for small faces. Rescan a photo to try it."
-                } else {
-                    snackbarFlow.value = "Model verification failed. Choose Lumina’s adaface_ir_50.onnx file."
-                }
-            } catch (_: java.io.IOException) {
-                snackbarFlow.value = "Could not install AdaFace. Check the file and available storage."
-            } catch (_: SecurityException) {
-                snackbarFlow.value = "Could not read the selected model file."
-            } finally {
-                isAdaFaceBusy.set(false)
-            }
-        }
-    }
-
-    fun removeAdaFace() {
-        if (!isAdaFaceBusy.compareAndSet(false, true)) return
-        viewModelScope.launch {
-            try {
-                if (aiModelPackManager.removeAdaFace()) {
-                    refreshAiDiagnostics()
-                    snackbarFlow.value = "Removed AdaFace model (174 MB freed)."
-                } else {
-                    snackbarFlow.value = "Could not remove AdaFace model file."
-                }
-            } finally {
-                isAdaFaceBusy.set(false)
-            }
+            val prefs = preferencesManager.getCurrentPreferences()
+            val active = if (qwen) prefs.qwenSceneReasoningEnabled else prefs.adaFaceEnabled != false
+            if (active) return@launch
+            snackbarFlow.value = if (aiModelPackManager.removeOptionalPack(qwen)) {
+                refreshAiDiagnostics()
+                "Model files removed"
+            } else "Could not remove model files"
         }
     }
 
@@ -459,14 +364,8 @@ class SettingsViewModel(
     fun startFullSmartScan() {
         val wasPaused = smartRecognitionManager.isScanPausedByUser
         smartRecognitionManager.resumeLibraryScan()
-        val onWifi = networkMonitor.isOnUnmeteredWifi()
-        SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
-        snackbarFlow.value = when {
-            wasPaused && onWifi -> "Resumed library scan on Wi-Fi · continues overnight while charging"
-            wasPaused -> "Resumed local library scan · connect to Wi-Fi for Drive"
-            onWifi -> "Scanning people, pets & objects on Wi-Fi · keeps going overnight while charging"
-            else -> "Scanning local photos in background · connect to Wi-Fi for Drive"
-        }
+        SmartScanScheduler.startBackgroundLibraryScan(appContext)
+        snackbarFlow.value = if (wasPaused) "Library scan resumed" else "Scanning library in background"
     }
 
     fun resumeSmartScan() {
@@ -562,8 +461,7 @@ class SettingsViewModel(
                 smartRecognitionManager.resetAllIndexData(preserveNames = true)
             }
             smartRecognitionManager.resumeLibraryScan()
-            val onWifi = networkMonitor.isOnUnmeteredWifi()
-            SmartScanScheduler.startBackgroundLibraryScan(appContext, wifiOnly = onWifi)
+            SmartScanScheduler.startBackgroundLibraryScan(appContext)
         }
     }
 
@@ -932,6 +830,7 @@ class SettingsViewModel(
             preferencesManager.setAutoCheckUpdates(defaults.autoCheckUpdates)
             preferencesManager.setSkipYoungChildrenInPeople(defaults.skipYoungChildrenInPeople)
             preferencesManager.setQwenSceneReasoningEnabled(defaults.qwenSceneReasoningEnabled)
+            preferencesManager.setAdaFaceEnabled(false)
             preferencesManager.setQwenChargingOnly(defaults.qwenChargingOnly)
             SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
             // Never reset `lockHiddenAlbums` here — turning off biometric lock must always require
@@ -979,8 +878,27 @@ class SettingsViewModel(
         val lastCrashReport: String?,
         val pendingVlmReviewCount: Int = 0,
         val isQwenReviewRunning: Boolean = false,
-        val qwenReviewStatus: String? = null
+        val qwenReviewStatus: String? = null,
+        val qwenCorrectionSummary: String? = null
     )
+
+    private data class QwenStatusSnapshot(
+        val pendingCount: Int,
+        val isRunning: Boolean,
+        val statusText: String?,
+        val correctionSummary: String?
+    )
+
+    private fun qwenCorrectionSummary(stats: QwenRoleReasonerCore.CorrectionStats): String? {
+        val rescues = stats.confirmedRescues + stats.rejectedRescues
+        val vetoes = stats.appliedVetoes
+        if (rescues == 0 && vetoes == 0) return null
+        val parts = mutableListOf<String>()
+        if (rescues > 0) parts += "Added people: you kept ${stats.confirmedRescues} of $rescues you checked"
+        if (vetoes > 0) parts += "Removed people: you put back ${stats.rejectedVetoes} of $vetoes"
+        if (!stats.vetoesTrusted) parts += "Removing people is paused because you undid several"
+        return parts.joinToString(" · ")
+    }
 
     private data class SettingsAiStatus(
         val smartProgress: SmartIndexProgress,

@@ -34,6 +34,20 @@ data class ClusterFaceRow(
 
 data class FaceEmbeddingRow(val faceId: String, val embeddingBlob: ByteArray)
 
+// Queue preparation only needs geometry and flags. Avoid materializing identity and search vectors.
+data class ReviewFaceRow(
+    val itemId: String, val faceId: String, val personId: String?, val photoEpochMs: Long,
+    val isExcludedByUser: Boolean, val isUserConfirmed: Boolean, val qualityScore: Float,
+    val bboxLeft: Float, val bboxTop: Float, val bboxRight: Float, val bboxBottom: Float
+)
+
+data class ReviewBackgroundRow(
+    val itemId: String, val bgFaceId: String, val qualityScore: Float,
+    val bboxLeft: Float, val bboxTop: Float, val bboxRight: Float, val bboxBottom: Float
+)
+
+data class ReviewIndexRow(val itemId: String, val isDriveItem: Boolean, val labelsCsv: String)
+
 data class EventParticipant(val itemId: String, val personId: String, val photoEpochMs: Long)
 
 data class RecoveryFrameRow(
@@ -492,14 +506,87 @@ interface SmartRecognitionDao {
     @Upsert
     suspend fun upsertPendingVlmReviews(rows: List<PendingVlmRoleReviewEntity>)
 
-    @Query("SELECT * FROM pending_vlm_role_reviews WHERE status = 0 ORDER BY photoEpochMs DESC LIMIT :limit")
-    suspend fun getPendingVlmReviews(limit: Int): List<PendingVlmRoleReviewEntity>
+    // A partial backfill must not replace a full review, previous decision or scheduled retry.
+    @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
+    suspend fun insertNewBackfillReviews(rows: List<PendingVlmRoleReviewEntity>)
 
-    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status = 0")
+    /** Photos that can run now: new ones, retries whose delay passed, and Wi-Fi-only ones while on Wi-Fi. */
+    @Query("SELECT * FROM pending_vlm_role_reviews WHERE (status = 0 OR (status IN (3, 4) AND updatedAtEpochMs <= :retryBefore) OR (status = 5 AND :hasWifi)) ORDER BY photoEpochMs DESC LIMIT :limit")
+    suspend fun getReadyVlmReviews(limit: Int, retryBefore: Long, hasWifi: Boolean): List<PendingVlmRoleReviewEntity>
+
+    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE (status = 0 OR (status IN (3, 4) AND updatedAtEpochMs <= :retryBefore) OR (status = 5 AND :hasWifi))")
+    suspend fun countReadyVlmReviews(retryBefore: Long, hasWifi: Boolean): Int
+
+    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status IN (3, 4) AND updatedAtEpochMs > :retryBefore")
+    suspend fun countDelayedVlmRetries(retryBefore: Long): Int
+
+    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status = 5")
+    suspend fun countVlmReviewsWaitingForWifi(): Int
+
+    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status IN (0, 3, 4, 5)")
     suspend fun countPendingVlmReviews(): Int
 
-    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status = 0")
+    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status IN (0, 3, 4, 5)")
     fun observePendingVlmReviewCount(): Flow<Int>
+
+    // A Drive-only wait must not mask a newly queued local photo.
+    @Query("SELECT EXISTS(SELECT 1 FROM pending_vlm_role_reviews WHERE status IN (0, 3, 4))")
+    fun observeOfflineReviewWork(): Flow<Boolean>
+
+    @Query("UPDATE pending_vlm_role_reviews SET status = 1, payloadJson = :payloadJson, updatedAtEpochMs = :updatedAt WHERE itemId = :itemId")
+    suspend fun completeVlmReview(itemId: String, payloadJson: String, updatedAt: Long)
+
+    @Query("SELECT * FROM pending_vlm_role_reviews WHERE status = 1 AND payloadJson LIKE '%\"appliedDecision\":\"%' ORDER BY updatedAtEpochMs DESC LIMIT :limit")
+    suspend fun getVlmReviewsWithChanges(limit: Int): List<PendingVlmRoleReviewEntity>
+
+    /** Indexed photos with a skipped background face that Qwen has never looked at, newest first. */
+    @Query(
+        "SELECT b.itemId FROM background_face_memory b " +
+            "INNER JOIN photo_smart_index p ON p.itemId = b.itemId " +
+            "WHERE p.faceCount >= 1 AND (b.bboxRight - b.bboxLeft) >= :minRelWidth " +
+            "AND NOT EXISTS (SELECT 1 FROM pending_vlm_role_reviews r WHERE r.itemId = b.itemId) " +
+            "GROUP BY b.itemId ORDER BY MAX(b.photoEpochMs) DESC LIMIT :limit"
+    )
+    suspend fun getUnreviewedBackgroundFacePhotoIds(minRelWidth: Float, limit: Int): List<String>
+
+    @Query("SELECT itemId, faceId, personId, photoEpochMs, isExcludedByUser, isUserConfirmed, " +
+        "qualityScore, bboxLeft, bboxTop, bboxRight, bboxBottom FROM detected_faces WHERE itemId IN (:ids)")
+    suspend fun getReviewFaces(ids: List<String>): List<ReviewFaceRow>
+
+    @Query("SELECT itemId, bgFaceId, qualityScore, bboxLeft, bboxTop, bboxRight, bboxBottom " +
+        "FROM background_face_memory WHERE itemId IN (:ids)")
+    suspend fun getReviewBackgrounds(ids: List<String>): List<ReviewBackgroundRow>
+
+    @Query("SELECT itemId, isDriveItem, labelsCsv FROM photo_smart_index WHERE itemId IN (:ids)")
+    suspend fun getReviewIndexes(ids: List<String>): List<ReviewIndexRow>
+
+    // Charging-only catch-up for wide photos with no rejected face to seed the usual queue.
+    @Query("""
+        SELECT p.itemId FROM photo_smart_index p
+        WHERE p.faceCount >= 2
+          AND NOT EXISTS (SELECT 1 FROM pending_vlm_role_reviews r WHERE r.itemId = p.itemId)
+          AND (SELECT COUNT(*) FROM detected_faces f JOIN person_clusters c ON c.personId = f.personId
+               WHERE f.itemId = p.itemId AND f.isExcludedByUser = 0 AND f.isUserConfirmed = 0
+                 AND f.bboxRight - f.bboxLeft >= :minWidth AND f.bboxRight - f.bboxLeft < :maxWidth
+                 AND c.entityKind = 'HUMAN' AND c.sampleCount = 1 AND c.memoryId IS NULL
+                 AND c.isHidden = 0 AND c.isFavorite = 0 AND TRIM(c.name) = '') >= 2
+        LIMIT :limit
+    """)
+    suspend fun getUnreviewedSmallFacePhotos(minWidth: Float, maxWidth: Float, limit: Int): List<String>
+
+    @Query("""
+        SELECT f.faceId FROM detected_faces f JOIN person_clusters c ON c.personId = f.personId
+        WHERE f.itemId IN (:itemIds) AND f.isExcludedByUser = 0 AND f.isUserConfirmed = 0
+          AND c.entityKind = 'HUMAN' AND c.sampleCount = 1 AND c.memoryId IS NULL
+          AND c.isHidden = 0 AND c.isFavorite = 0 AND TRIM(c.name) = ''
+    """)
+    suspend fun getSmallFaceReviewCandidates(itemIds: List<String>): List<String>
+
+    @Query(
+        "SELECT COUNT(DISTINCT photoEpochMs / 86400000) FROM detected_faces " +
+            "WHERE personId = :personId AND isExcludedByUser = 0 AND photoEpochMs > 0"
+    )
+    suspend fun countDistinctPhotoDaysForPerson(personId: String): Int
 
     @Query("UPDATE pending_vlm_role_reviews SET status = :status, updatedAtEpochMs = :updatedAt WHERE itemId = :itemId")
     suspend fun updatePendingVlmReviewStatus(itemId: String, status: Int, updatedAt: Long)

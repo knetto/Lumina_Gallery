@@ -41,6 +41,14 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     private var dinoInitAttempted: Boolean = false
     private var dinoChannels: FloatBuffer? = null
     private var dinoChannels2: FloatBuffer? = null
+    // Both inference paths hold inferenceLock. Pooling returns a separate vector before reuse.
+    private var tokenScratch: FloatArray? = null
+
+    private fun readView(buffer: FloatBuffer, size: Int): FloatArray {
+        val view = tokenScratch?.takeIf { it.size == size } ?: FloatArray(size).also { tokenScratch = it }
+        buffer.get(view)
+        return view
+    }
     private var dinoSupportsDynamicBatch: Boolean? = null
     private var interpreter: Interpreter? = null
     private var inputWidth: Int = DEFAULT_INPUT_SIZE
@@ -69,6 +77,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 runCatching { dinoSession?.close() }
                 dinoSession = null
                 loadedDinoModelName = null
+                tokenScratch = null
                 dinoSupportsDynamicBatch = null
             }
             if (dinoSession == null) {
@@ -209,7 +218,6 @@ class PetVisualEmbeddingEngine(private val context: Context) {
 
     private fun extractDinoTokenEmbedding(
         allTokens: FloatArray,
-        tokenOffset: Int,
         numTokens: Int,
         dim: Int,
         w: Int,
@@ -221,7 +229,6 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         val patchCount = patchGrid * patchGrid
         val validTokenLayout = (numTokens == 1 + patchCount || numTokens == 1 + 4 + patchCount)
         if (validTokenLayout && pixelAlpha != null && w == DEFAULT_INPUT_SIZE && h == DEFAULT_INPUT_SIZE) {
-            val viewTokens = if (tokenOffset == 0) allTokens else allTokens.copyOfRange(tokenOffset, tokenOffset + numTokens * dim)
             val patchWeights = computeFlippedPatchAlphaWeights(
                 pixelAlpha = pixelAlpha,
                 width = w,
@@ -230,14 +237,14 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 flipHorizontal = flipHorizontal
             )
             return poolDinoClsAndMaskedPatches(
-                allTokens = viewTokens,
+                allTokens = allTokens,
                 numTokens = numTokens,
                 dim = dim,
                 patchWeights = patchWeights,
                 patchBlendWeight = MASKED_PATCH_POOL_WEIGHT
             )
         }
-        val cls = FloatArray(dim) { d -> allTokens[tokenOffset + d] }
+        val cls = allTokens.copyOf(dim)
         return zeroCenterAndNormalizeStatic(cls)
     }
 
@@ -271,10 +278,9 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         if (shape.size < 2 || shape[0] != 2L || tokensPerView < 1 || totalFloats < 2 * tokensPerView * dim) {
                             return@runCatching null
                         }
-                        val allTokens = FloatArray(2 * tokensPerView * dim)
-                        fb.get(allTokens)
-                        val v1 = extractDinoTokenEmbedding(allTokens, 0, tokensPerView, dim, w, h, false, pixelAlpha)
-                        val v2 = extractDinoTokenEmbedding(allTokens, tokensPerView * dim, tokensPerView, dim, w, h, true, pixelAlpha)
+                        val size = tokensPerView * dim
+                        val v1 = extractDinoTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, false, pixelAlpha)
+                        val v2 = extractDinoTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, true, pixelAlpha)
                         dinoSupportsDynamicBatch = true
                         FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
                     }
@@ -323,8 +329,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 // Supports both vanilla dinov2-base (1 + 256 = 257 tokens) and dinov2-with-registers (1 + 4 + 256 = 261 tokens)!
                 val validTokenLayout = (numTokens == 1 + patchCount || numTokens == 1 + 4 + patchCount)
                 if (validTokenLayout && pixelAlpha != null && w == DEFAULT_INPUT_SIZE && h == DEFAULT_INPUT_SIZE) {
-                    val allTokens = FloatArray(numTokens * dim)
-                    fb.get(allTokens)
+                    val allTokens = readView(fb, numTokens * dim)
                     val patchWeights = computeFlippedPatchAlphaWeights(
                         pixelAlpha = pixelAlpha,
                         width = w,
@@ -655,6 +660,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             dinoSupportsDynamicBatch = null
             dinoChannels = null
             dinoChannels2 = null
+            tokenScratch = null
             runCatching { interpreter?.close() }
             interpreter = null
             initAttempted = false
