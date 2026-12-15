@@ -89,6 +89,16 @@ class MediaIndexWorker(
                 shouldStop = { isStopped || smartRecognitionManager.isScanPausedByUser }
             )
         }
+        if (!isStopped && !smartRecognitionManager.isScanPausedByUser &&
+            smartRecognitionManager.hasPendingQwenReviewsForCharging()
+        ) {
+            runCatching {
+                smartRecognitionManager.runDeferredQwenRoleReviewPass(
+                    maxPhotosPerRun = 40,
+                    shouldStop = { isStopped || smartRecognitionManager.isScanPausedByUser }
+                )
+            }
+        }
         return Result.success()
     }
 }

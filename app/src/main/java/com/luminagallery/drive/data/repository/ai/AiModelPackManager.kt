@@ -225,11 +225,20 @@ class AiModelPackManager(
     private val _state = MutableStateFlow<AiModelPackState>(AiModelPackState.Checking)
     val state: StateFlow<AiModelPackState> = _state.asStateFlow()
 
+    private val _qwenState = MutableStateFlow<AiModelPackState>(AiModelPackState.Checking)
+    val qwenState: StateFlow<AiModelPackState> = _qwenState.asStateFlow()
+
     @Volatile
     private var activeJob: Job? = null
 
     @Volatile
     private var activeCall: Call? = null
+
+    @Volatile
+    private var activeQwenJob: Job? = null
+
+    @Volatile
+    private var activeQwenCall: Call? = null
 
     private val modelsDir: File
         get() = AiModelStorage.modelsDir(context)
@@ -277,6 +286,120 @@ class AiModelPackManager(
         AdaFaceVerifier.deleteVerifiedStamp(modelsDir)
         onModelsUpdated()
         removed
+    }
+
+    /** Evaluates local installation status of the optional Qwen3.5-2B Group & Bystander pack. */
+    suspend fun refreshQwenStatusOnly() = withContext(Dispatchers.IO) {
+        if (activeQwenJob?.isActive == true && _qwenState.value is AiModelPackState.Downloading) return@withContext
+        val specs = QwenRoleReasonerEngine.QWEN_PACK_SPECS
+        val missing = findMissingQwenModels(specs)
+        if (missing.isEmpty()) {
+            _qwenState.value = AiModelPackState.Ready(
+                installedCount = specs.size,
+                totalCount = specs.size,
+                totalBytes = installedQwenTotalBytes(specs)
+            )
+        } else {
+            val net = networkMonitor.networkState.value
+            val missingBytes = missing.sumOf { it.sizeBytes }
+            _qwenState.value = AiModelPackState.NeedsDownload(
+                installedCount = specs.size - missing.size,
+                totalCount = specs.size,
+                missingCount = missing.size,
+                missingBytes = missingBytes,
+                waitingForWifi = net.isOnline && !net.isUnmeteredWifi
+            )
+        }
+    }
+
+    fun startQwenDownload() {
+        if (activeQwenJob?.isActive == true) return
+        activeQwenJob = scope.launch {
+            val specs = QwenRoleReasonerEngine.QWEN_PACK_SPECS
+            if (!networkMonitor.isOnline()) {
+                val missing = findMissingQwenModels(specs)
+                _qwenState.value = AiModelPackState.Error(
+                    message = "No internet connection",
+                    installedCount = specs.size - missing.size,
+                    totalCount = specs.size,
+                    missingBytes = missing.sumOf { it.sizeBytes }
+                )
+                return@launch
+            }
+            _qwenState.value = AiModelPackState.Checking
+            val missing = findMissingQwenModels(specs)
+            if (missing.isEmpty()) {
+                _qwenState.value = AiModelPackState.Ready(
+                    installedCount = specs.size,
+                    totalCount = specs.size,
+                    totalBytes = installedQwenTotalBytes(specs)
+                )
+                onModelsUpdated()
+                return@launch
+            }
+            downloadSpecsInternal(
+                targetState = _qwenState,
+                assignCall = { activeQwenCall = it },
+                currentCall = { activeQwenCall },
+                allSpecs = specs,
+                missing = missing,
+                storageLabel = "Qwen3.5-2B Group Reasoning",
+                findMissing = ::findMissingQwenModels,
+                computeTotalBytes = ::installedQwenTotalBytes
+            )
+        }
+    }
+
+    fun cancelQwenDownload() {
+        activeQwenCall?.cancel()
+        activeQwenCall = null
+        activeQwenJob?.cancel()
+        activeQwenJob = null
+        scope.launch {
+            refreshQwenStatusOnly()
+        }
+    }
+
+    suspend fun removeQwenPack(): Boolean = withContext(Dispatchers.IO) {
+        cancelQwenDownload()
+        val verifiedMap = readVerifiedCache()
+        var allRemoved = true
+        for (name in listOf(
+            QwenRoleReasonerEngine.MODEL_FILE_NAME,
+            QwenRoleReasonerEngine.MMPROJ_FILE_NAME,
+            QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME
+        )) {
+            val f = File(modelsDir, name)
+            val part = File(modelsDir, "$name.dlpart")
+            if (part.exists()) runCatching { part.delete() }
+            if (f.exists() && !f.delete()) allRemoved = false
+            verifiedMap.remove(name)
+        }
+        writeVerifiedCache(verifiedMap)
+        refreshQwenStatusOnly()
+        onModelsUpdated()
+        allRemoved
+    }
+
+    private fun installedQwenTotalBytes(specs: List<AiModelFileSpec>): Long {
+        val q8File = File(modelsDir, QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME)
+        val hasQ8 = q8File.isFile && q8File.length() == QwenRoleReasonerEngine.MMPROJ_Q8_BYTES
+        return specs.sumOf { spec ->
+            if (hasQ8 && spec.fileName == QwenRoleReasonerEngine.MMPROJ_FILE_NAME) {
+                QwenRoleReasonerEngine.MMPROJ_Q8_BYTES
+            } else {
+                spec.sizeBytes
+            }
+        }
+    }
+
+    private fun findMissingQwenModels(specs: List<AiModelFileSpec>): List<AiModelFileSpec> {
+        val q8File = File(modelsDir, QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME)
+        val hasQ8 = q8File.isFile && q8File.length() == QwenRoleReasonerEngine.MMPROJ_Q8_BYTES
+        val effectiveSpecs = specs.filterNot {
+            hasQ8 && it.fileName == QwenRoleReasonerEngine.MMPROJ_FILE_NAME
+        }
+        return findMissingModels(effectiveSpecs)
     }
 
     /**
@@ -437,6 +560,24 @@ class AiModelPackManager(
     private suspend fun downloadMissingModels(
         allSpecs: List<AiModelFileSpec>,
         missing: List<AiModelFileSpec>
+    ) = downloadSpecsInternal(
+        targetState = _state,
+        assignCall = { activeCall = it },
+        currentCall = { activeCall },
+        allSpecs = allSpecs,
+        missing = missing,
+        storageLabel = "Flagship AI models"
+    )
+
+    private suspend fun downloadSpecsInternal(
+        targetState: MutableStateFlow<AiModelPackState>,
+        assignCall: (Call?) -> Unit,
+        currentCall: () -> Call?,
+        allSpecs: List<AiModelFileSpec>,
+        missing: List<AiModelFileSpec>,
+        storageLabel: String,
+        findMissing: (List<AiModelFileSpec>) -> List<AiModelFileSpec> = ::findMissingModels,
+        computeTotalBytes: (List<AiModelFileSpec>) -> Long = { list -> list.sumOf { it.sizeBytes } }
     ) = withContext(Dispatchers.IO) {
         val totalDownloadBytes = missing.sumOf { it.sizeBytes }
         val baseInstalledCount = allSpecs.size - missing.size
@@ -449,8 +590,8 @@ class AiModelPackManager(
         val needBytes = totalDownloadBytes + 96L * 1024L * 1024L
         if (freeBytes in 1L until needBytes) {
             val needMb = (needBytes / (1024L * 1024L)).coerceAtLeast(1L)
-            _state.value = AiModelPackState.Error(
-                message = "Need ~${needMb} MB free storage for Flagship AI models",
+            targetState.value = AiModelPackState.Error(
+                message = "Need ~${needMb} MB free storage for $storageLabel",
                 installedCount = baseInstalledCount,
                 totalCount = allSpecs.size,
                 missingBytes = totalDownloadBytes
@@ -470,7 +611,7 @@ class AiModelPackManager(
                     0L
                 }
 
-                _state.value = AiModelPackState.Downloading(
+                targetState.value = AiModelPackState.Downloading(
                     currentModelName = spec.displayName,
                     completedCount = baseInstalledCount + completedNewCount,
                     totalCount = allSpecs.size,
@@ -485,7 +626,7 @@ class AiModelPackManager(
                     reqBuilder.header("Range", "bytes=$existingPartBytes-")
                 }
                 val call = httpClient.newCall(reqBuilder.build())
-                activeCall = call
+                assignCall(call)
                 try {
                     call.execute().use { resp ->
                         if (!resp.isSuccessful && resp.code != 206) {
@@ -508,7 +649,7 @@ class AiModelPackManager(
                                     val now = System.currentTimeMillis()
                                     if (now - lastEmit >= 120L || fileDownloaded >= spec.sizeBytes) {
                                         lastEmit = now
-                                        _state.value = AiModelPackState.Downloading(
+                                        targetState.value = AiModelPackState.Downloading(
                                             currentModelName = spec.displayName,
                                             completedCount = baseInstalledCount + completedNewCount,
                                             totalCount = allSpecs.size,
@@ -522,7 +663,7 @@ class AiModelPackManager(
                         }
                     }
                 } finally {
-                    if (activeCall === call) activeCall = null
+                    if (currentCall() === call) assignCall(null)
                 }
 
                 // Verify exact byte size + SHA-256 before atomically replacing target
@@ -551,10 +692,10 @@ class AiModelPackManager(
                 runCatching { onModelsUpdated() }
             }
 
-            _state.value = AiModelPackState.Ready(
+            targetState.value = AiModelPackState.Ready(
                 installedCount = allSpecs.size,
                 totalCount = allSpecs.size,
-                totalBytes = allSpecs.sumOf { it.sizeBytes }
+                totalBytes = computeTotalBytes(allSpecs)
             )
         }
 
@@ -562,9 +703,9 @@ class AiModelPackManager(
             if (err is CancellationException) {
                 throw err
             }
-            Log.w(TAG, "Flagship AI model pack sync interrupted: ${err.message}")
-            val remainingMissing = findMissingModels(allSpecs)
-            _state.value = AiModelPackState.Error(
+            Log.w(TAG, "$storageLabel sync interrupted: ${err.message}")
+            val remainingMissing = findMissing(allSpecs)
+            targetState.value = AiModelPackState.Error(
                 message = err.localizedMessage ?: "AI model download paused — tap to resume",
                 installedCount = allSpecs.size - remainingMissing.size,
                 totalCount = allSpecs.size,

@@ -49,6 +49,7 @@ import com.luminagallery.drive.data.local.entity.BackgroundFaceMemoryEntity
 import com.luminagallery.drive.data.local.entity.UNLINKED_BACKGROUND_FACE_SUFFIX
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
+import com.luminagallery.drive.data.local.entity.PendingVlmRoleReviewEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
@@ -317,8 +318,46 @@ class SmartRecognitionManager(
     private val studioMattingEngine = StudioMattingEngine(context)
     private val objectEngine = ImageNetObjectEngine(context)
     private val pixelMaskCache = android.util.LruCache<String, SubjectPixelMask>(18)
+    private val qwenRoleReasonerEngine = QwenRoleReasonerEngine(context)
     private val metaPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val profileJson = Json { ignoreUnknownKeys = true }
+    private val vlmJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    val pendingVlmReviewCountFlow: Flow<Int> = smartDao.observePendingVlmReviewCount()
+    private val _isQwenReviewRunning = MutableStateFlow(false)
+    val isQwenReviewRunningFlow: StateFlow<Boolean> = _isQwenReviewRunning.asStateFlow()
+    private val _qwenReviewStatus = MutableStateFlow<String?>(null)
+    val qwenReviewStatusFlow: StateFlow<String?> = _qwenReviewStatus.asStateFlow()
+
+    enum class QwenPassOutcome {
+        COMPLETED_ALL,
+        SKIPPED_DISABLED_OR_INELIGIBLE,
+        PAUSED_THERMAL,
+        PAUSED_BATTERY_OR_CHARGING,
+        PAUSED_LOW_MEMORY,
+        STOPPED_BY_USER_OR_SYSTEM,
+        SESSION_UNAVAILABLE
+    }
+
+    data class QwenPassStats(
+        val outcome: QwenPassOutcome,
+        val reviewedPhotos: Int = 0,
+        val burstPropagatedPhotos: Int = 0,
+        val rescuedFaces: Int = 0,
+        val vetoedFaces: Int = 0,
+        val remainingPending: Int = 0
+    )
+
+    fun isQwenDeviceEligible(): Boolean = qwenRoleReasonerEngine.isDeviceEligible()
+
+    suspend fun hasPendingQwenReviewsForCharging(): Boolean = withContext(Dispatchers.IO) {
+        preferencesManager.latestPreferences.qwenSceneReasoningEnabled &&
+            qwenRoleReasonerEngine.isReady &&
+            smartDao.countPendingVlmReviews() > 0
+    }
 
     private val scanMutex = Mutex()
     // Accessed under scanMutex so a run of bad files cannot monopolize every limited scan.
@@ -599,6 +638,7 @@ class SmartRecognitionManager(
         subjectHighlightMaskEngine.close()
         studioMattingEngine.close()
         semanticSearchEngine.close()
+        runCatching { qwenRoleReasonerEngine.stopSession() }
     }
 
     /**
@@ -624,8 +664,606 @@ class SmartRecognitionManager(
             runCatching { semanticSearchEngine.releaseVisionEncoder() }
             runCatching { blazeFaceDetector.close() }
             runCatching { objectEngine.close() }
+            runCatching { qwenRoleReasonerEngine.stopSession() }
         }
         releaseHeavyAiModelsIfIdle()
+    }
+
+    /**
+     * Releases all Pass-1 ONNX Runtime & TFLite native interpreters unconditionally before
+     * launching the isolated `Qwen3.5-2B` child process so total device RAM stays safe on 8 GB phones.
+     */
+    private fun releaseAllPass1ModelsForVlmPass() {
+        runCatching { faceEngine.close() }
+        runCatching { adaFace.close(resetFailure = false) }
+        runCatching { petVisualEngine.close() }
+        runCatching { semanticSegmentationEngine.close() }
+        runCatching { objectEngine.close() }
+        runCatching { blazeFaceDetector.close() }
+        runCatching { scrfdDetector.close() }
+        runCatching { groupDetector.close() }
+        runCatching { yuNetDetector.close() }
+        runCatching { faceOutlineDetector.close() }
+        runCatching { subjectSaliencyEngine.close() }
+        runCatching { depthSubjectEngine.close() }
+        runCatching { subjectHighlightMaskEngine.close() }
+        runCatching { studioMattingEngine.close() }
+        runCatching { semanticSearchEngine.close() }
+        runCatching { faceContourCache.evictAll() }
+        runCatching { pixelMaskCache.evictAll() }
+    }
+
+    private fun evaluateCurrentVlmRunAllowance(requireCharging: Boolean): QwenRoleReasonerCore.VlmRunAllowance {
+        val batteryIntent = runCatching {
+            context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val rawTemp = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300
+        val batteryTempTenthsC = if (rawTemp > 0) rawTemp else 300
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val batteryPercent = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else 100
+        val isCharging = isDeviceCharging()
+
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val thermalStatus = if (pm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { pm.currentThermalStatus }.getOrDefault(0)
+        } else {
+            0
+        }
+        val isPowerSaveMode = pm?.isPowerSaveMode == true
+
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        if (am != null) {
+            runCatching { am.getMemoryInfo(memInfo) }
+        }
+        return QwenRoleReasonerCore.VlmThermalPolicy.evaluate(
+            batteryTempTenthsC = batteryTempTenthsC,
+            thermalStatus = thermalStatus,
+            isCharging = isCharging,
+            batteryPercent = batteryPercent,
+            isPowerSaveMode = isPowerSaveMode,
+            requireCharging = requireCharging,
+            availMemBytes = memInfo.availMem,
+            totalMemBytes = memInfo.totalMem
+        )
+    }
+
+    /**
+     * Pass-2 deferred `Qwen3.5-2B` Set-of-Mark role review pass.
+     * Releases all Pass-1 native models, launches the isolated `libllama_server.so` child process,
+     * runs burst-deduplicated Set-of-Mark reasoning under thermal/RAM/charging guardrails, kills
+     * the child process in a `finally` block to return 100% of model RSS, and reconciles clusters.
+     */
+    suspend fun runDeferredQwenRoleReviewPass(
+        maxPhotosPerRun: Int = 60,
+        ignoreChargingRequirement: Boolean = false,
+        shouldStop: () -> Boolean = { false },
+        onProgressUpdate: (suspend (reviewed: Int, total: Int, statusText: String) -> Unit)? = null
+    ): QwenPassStats = withContext(Dispatchers.IO) {
+        if (!preferencesManager.latestPreferences.qwenSceneReasoningEnabled || !qwenRoleReasonerEngine.isReady) {
+            return@withContext QwenPassStats(
+                outcome = QwenPassOutcome.SKIPPED_DISABLED_OR_INELIGIBLE,
+                remainingPending = runCatching { smartDao.countPendingVlmReviews() }.getOrDefault(0)
+            )
+        }
+        val initialPending = smartDao.countPendingVlmReviews()
+        if (initialPending <= 0) {
+            return@withContext QwenPassStats(outcome = QwenPassOutcome.COMPLETED_ALL, remainingPending = 0)
+        }
+
+        val requireCharging = !ignoreChargingRequirement && preferencesManager.latestPreferences.qwenChargingOnly
+        when (evaluateCurrentVlmRunAllowance(requireCharging)) {
+            QwenRoleReasonerCore.VlmRunAllowance.IneligibleDevice ->
+                return@withContext QwenPassStats(QwenPassOutcome.SKIPPED_DISABLED_OR_INELIGIBLE, remainingPending = initialPending)
+            QwenRoleReasonerCore.VlmRunAllowance.PauseLowMemory ->
+                return@withContext QwenPassStats(QwenPassOutcome.PAUSED_LOW_MEMORY, remainingPending = initialPending)
+            QwenRoleReasonerCore.VlmRunAllowance.PauseBatteryOrCharging ->
+                return@withContext QwenPassStats(QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING, remainingPending = initialPending)
+            QwenRoleReasonerCore.VlmRunAllowance.PauseThermal ->
+                return@withContext QwenPassStats(QwenPassOutcome.PAUSED_THERMAL, remainingPending = initialPending)
+            QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed,
+            is QwenRoleReasonerCore.VlmRunAllowance.AllowPaced -> Unit
+        }
+
+        if (!scanMutex.tryLock()) {
+            return@withContext QwenPassStats(
+                outcome = QwenPassOutcome.STOPPED_BY_USER_OR_SYSTEM,
+                remainingPending = smartDao.countPendingVlmReviews()
+            )
+        }
+
+        var reviewedPhotos = 0
+        var burstPropagatedPhotos = 0
+        var rescuedFaces = 0
+        var vetoedFaces = 0
+        var outcome = QwenPassOutcome.COMPLETED_ALL
+
+        beginAiUsage()
+        _isQwenReviewRunning.value = true
+        _qwenReviewStatus.value = "Preparing Qwen3.5-2B review…"
+        try {
+            val rows = smartDao.getPendingVlmReviews(maxPhotosPerRun.coerceAtLeast(1))
+            if (rows.isEmpty()) {
+                return@withContext QwenPassStats(outcome = QwenPassOutcome.COMPLETED_ALL, remainingPending = 0)
+            }
+
+            val blockedFolders = computeBlockedFolderIdsFromDb()
+            val mediaById = HashMap<String, MediaItem>()
+            if (localMediaRepository.hasMediaPermission()) {
+                val locals = localMediaRepository.getCachedAllMedia().ifEmpty {
+                    runCatching { localMediaRepository.observeAllLocalMedia().first() }.getOrDefault(emptyList())
+                }
+                for (m in locals) {
+                    if (m.parentId !in blockedFolders && !m.isRaw &&
+                        !HiddenLockedFolderManager.isHiddenFileUri(m.localContentUri)
+                    ) {
+                        mediaById[m.id] = m
+                    }
+                }
+            }
+            for (d in eligibleDriveItems(blockedFolders)) {
+                mediaById.putIfAbsent(d.id, d)
+            }
+
+            val rowById = HashMap<String, PendingVlmRoleReviewEntity>(rows.size)
+            val payloadById = HashMap<String, QwenRoleReasonerCore.VlmPhotoReviewPayload>(rows.size)
+            val candidates = ArrayList<QwenRoleReasonerCore.BurstReviewCandidate>(rows.size)
+            val nowInvalid = System.currentTimeMillis()
+            for (row in rows) {
+                val payload = runCatching {
+                    vlmJson.decodeFromString(QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(), row.payloadJson)
+                }.getOrNull()
+                if (payload == null || payload.faces.isEmpty() || row.itemId !in mediaById) {
+                    smartDao.updatePendingVlmReviewStatus(row.itemId, status = 2, updatedAt = nowInvalid)
+                    continue
+                }
+                rowById[row.itemId] = row
+                payloadById[row.itemId] = payload
+                candidates.add(
+                    QwenRoleReasonerCore.BurstReviewCandidate(
+                        itemId = row.itemId,
+                        albumId = row.albumId,
+                        photoEpochMs = row.photoEpochMs,
+                        dHash64 = row.dHash64,
+                        payload = payload
+                    )
+                )
+            }
+
+            val burstPlan = QwenRoleReasonerCore.selectBurstKeyframesAndSiblings(candidates)
+            if (burstPlan.keyframeItemIds.isEmpty()) {
+                return@withContext QwenPassStats(
+                    outcome = QwenPassOutcome.COMPLETED_ALL,
+                    remainingPending = smartDao.countPendingVlmReviews()
+                )
+            }
+
+            val siblingsByKeyframe = HashMap<String, MutableList<Pair<String, Map<Int, Int>>>>()
+            for ((sibId, kfPair) in burstPlan.siblingToKeyframeFaceMap) {
+                siblingsByKeyframe.getOrPut(kfPair.first) { ArrayList() }.add(sibId to kfPair.second)
+            }
+            val totalBatch = candidates.size
+
+            // Unload all Pass-1 ONNX / TFLite models BEFORE spawning Qwen3.5-2B llama-server!
+            releaseAllPass1ModelsForVlmPass()
+
+            try {
+                if (!qwenRoleReasonerEngine.startSession()) {
+                    return@withContext QwenPassStats(
+                        outcome = QwenPassOutcome.SESSION_UNAVAILABLE,
+                        remainingPending = smartDao.countPendingVlmReviews()
+                    )
+                }
+
+                for (kfId in burstPlan.keyframeItemIds) {
+                    currentCoroutineContext().ensureActive()
+                    if (isScanStopRequested(shouldStop)) {
+                        outcome = QwenPassOutcome.STOPPED_BY_USER_OR_SYSTEM
+                        break
+                    }
+                    when (val allowance = evaluateCurrentVlmRunAllowance(requireCharging)) {
+                        QwenRoleReasonerCore.VlmRunAllowance.IneligibleDevice -> {
+                            outcome = QwenPassOutcome.SKIPPED_DISABLED_OR_INELIGIBLE
+                            break
+                        }
+                        QwenRoleReasonerCore.VlmRunAllowance.PauseLowMemory -> {
+                            outcome = QwenPassOutcome.PAUSED_LOW_MEMORY
+                            break
+                        }
+                        QwenRoleReasonerCore.VlmRunAllowance.PauseBatteryOrCharging -> {
+                            outcome = QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING
+                            break
+                        }
+                        QwenRoleReasonerCore.VlmRunAllowance.PauseThermal -> {
+                            outcome = QwenPassOutcome.PAUSED_THERMAL
+                            break
+                        }
+                        is QwenRoleReasonerCore.VlmRunAllowance.AllowPaced -> {
+                            if (pauseAwareDelay(allowance.delayMs, shouldStop)) {
+                                outcome = QwenPassOutcome.STOPPED_BY_USER_OR_SYSTEM
+                                break
+                            }
+                        }
+                        QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed -> Unit
+                    }
+
+                    val mediaItem = mediaById[kfId]
+                    val payload = payloadById[kfId]
+                    if (mediaItem == null || payload == null) {
+                        smartDao.updatePendingVlmReviewStatus(kfId, status = 2, updatedAt = System.currentTimeMillis())
+                        continue
+                    }
+
+                    val bitmap = decodeScanBitmap(mediaItem, requireWifiForDownload = true)
+                    if (bitmap == null) {
+                        if (mediaItem.isLocal) {
+                            smartDao.updatePendingVlmReviewStatus(kfId, status = 2, updatedAt = System.currentTimeMillis())
+                        }
+                        continue
+                    }
+
+                    val somProbs: Map<Int, Float>? = try {
+                        qwenRoleReasonerEngine.evaluatePhoto(bitmap, payload)
+                    } catch (ce: CancellationException) {
+                        bitmap.recycle()
+                        throw ce
+                    } catch (e: Exception) {
+                        Log.w("SmartRecognition", "Qwen review error on $kfId", e)
+                        null
+                    }
+
+                    if (somProbs == null) {
+                        bitmap.recycle()
+                        if (!qwenRoleReasonerEngine.isReady) {
+                            outcome = QwenPassOutcome.SESSION_UNAVAILABLE
+                            break
+                        }
+                        continue
+                    }
+
+                    val kfProbsByFaceIdx = HashMap<Int, Float>(payload.faces.size)
+                    for (ev in payload.faces) {
+                        val p = somProbs[ev.somNumber]
+                        if (p != null && p.isFinite()) {
+                            kfProbsByFaceIdx[ev.faceIndex] = p
+                        }
+                    }
+
+                    try {
+                        val (rDelta, vDelta) = applyVlmRoleDecisionsForPhoto(
+                            itemId = kfId,
+                            payload = payload,
+                            probsByFaceIndex = kfProbsByFaceIdx,
+                            sourceBitmap = bitmap
+                        )
+                        rescuedFaces += rDelta
+                        vetoedFaces += vDelta
+                    } finally {
+                        bitmap.recycle()
+                    }
+                    smartDao.updatePendingVlmReviewStatus(kfId, status = 1, updatedAt = System.currentTimeMillis())
+                    reviewedPhotos++
+
+                    for ((sibId, sibToKfFaceIdx) in siblingsByKeyframe[kfId].orEmpty()) {
+                        if (isScanStopRequested(shouldStop)) break
+                        val sibPayload = payloadById[sibId] ?: continue
+                        val sibMedia = mediaById[sibId] ?: continue
+                        val sibProbsByFaceIdx = HashMap<Int, Float>(sibPayload.faces.size)
+                        for (sf in sibPayload.faces) {
+                            val kfFaceIdx = sibToKfFaceIdx[sf.faceIndex] ?: continue
+                            val p = kfProbsByFaceIdx[kfFaceIdx] ?: continue
+                            sibProbsByFaceIdx[sf.faceIndex] = p
+                        }
+                        val needsSibBitmap = sibPayload.faces.any { sf ->
+                            sf.gate == QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name &&
+                                !sf.beforePrimary &&
+                                sf.bgFaceId != null &&
+                                QwenRoleReasonerCore.decideAction(
+                                    beforePrimary = false,
+                                    pSubject = sibProbsByFaceIdx[sf.faceIndex] ?: Float.NaN
+                                ) == QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY
+                        }
+                        val sibBitmap = if (needsSibBitmap) {
+                            decodeScanBitmap(sibMedia, requireWifiForDownload = true)
+                        } else null
+                        try {
+                            val (sr, sv) = applyVlmRoleDecisionsForPhoto(
+                                itemId = sibId,
+                                payload = sibPayload,
+                                probsByFaceIndex = sibProbsByFaceIdx,
+                                sourceBitmap = sibBitmap
+                            )
+                            rescuedFaces += sr
+                            vetoedFaces += sv
+                        } finally {
+                            sibBitmap?.recycle()
+                        }
+                        smartDao.updatePendingVlmReviewStatus(sibId, status = 1, updatedAt = System.currentTimeMillis())
+                        burstPropagatedPhotos++
+                    }
+
+                    val done = reviewedPhotos + burstPropagatedPhotos
+                    val statusText = "Refining scenes with Qwen3.5-2B ($done/$totalBatch)…"
+                    _qwenReviewStatus.value = statusText
+                    onProgressUpdate?.invoke(done, totalBatch, statusText)
+                }
+            } finally {
+                runCatching { qwenRoleReasonerEngine.stopSession() }
+            }
+
+            if (rescuedFaces > 0 || vetoedFaces > 0) {
+                clusterMutationEpoch.incrementAndGet()
+                runCatching { reconcileSavedPersonMemoriesLocked() }
+                runCatching { consolidateSplitClusters() }
+            }
+
+            QwenPassStats(
+                outcome = outcome,
+                reviewedPhotos = reviewedPhotos,
+                burstPropagatedPhotos = burstPropagatedPhotos,
+                rescuedFaces = rescuedFaces,
+                vetoedFaces = vetoedFaces,
+                remainingPending = smartDao.countPendingVlmReviews()
+            )
+        } finally {
+            _isQwenReviewRunning.value = false
+            _qwenReviewStatus.value = null
+            endAiUsage()
+            scanMutex.unlock()
+        }
+    }
+
+    private suspend fun applyVlmRoleDecisionsForPhoto(
+        itemId: String,
+        payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
+        probsByFaceIndex: Map<Int, Float>,
+        sourceBitmap: Bitmap?
+    ): Pair<Int, Int> {
+        if (probsByFaceIndex.isEmpty()) return 0 to 0
+        val existingFaces = smartDao.getFacesForPhotos(listOf(itemId))
+        val bgMemories = smartDao.getBackgroundFaceMemoriesForItem(itemId)
+        val faceById = existingFaces.associateBy { it.faceId }
+        val bgById = bgMemories.associateBy { it.bgFaceId }
+
+        val rescueRequests = ArrayList<Pair<QwenRoleReasonerCore.VlmFaceEvidence, Float>>()
+        val vetoRequests = ArrayList<Pair<QwenRoleReasonerCore.VlmFaceEvidence, Float>>()
+        for (ev in payload.faces) {
+            if (ev.gate != QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name) continue
+            val pSubject = probsByFaceIndex[ev.faceIndex] ?: continue
+            when (QwenRoleReasonerCore.decideAction(ev.beforePrimary, pSubject)) {
+                QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY -> rescueRequests.add(ev to pSubject)
+                QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER -> vetoRequests.add(ev to pSubject)
+                QwenRoleReasonerCore.VlmRoleDecision.KEEP -> Unit
+            }
+        }
+        if (rescueRequests.isEmpty() && vetoRequests.isEmpty()) return 0 to 0
+
+        var rescuedCount = 0
+        var vetoedCount = 0
+        val now = System.currentTimeMillis()
+        val cropPathsToMaybeDelete = ArrayList<String>()
+
+        if (rescueRequests.isNotEmpty()) {
+            val allHumans = smartDao.getAllPersons().filter { !it.isHidden && !it.isPet }
+            val humanCandidates = if (allHumans.isNotEmpty()) {
+                buildClusterCandidatesForConsolidation(allHumans).toMutableList()
+            } else {
+                ArrayList()
+            }
+            val rejectedPairs = getAllEffectiveRejectedPairKeys()
+            val usedPersonIdsInPhoto = existingFaces.mapNotNullTo(HashSet()) { f ->
+                if (!f.isExcludedByUser && !f.faceId.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX)) f.personId else null
+            }
+
+            for ((ev, _) in rescueRequests) {
+                val existingUnlinked = ev.faceId?.let { faceById[it] }
+                val bgRow = ev.bgFaceId?.let { bgById[it] }
+                if (existingUnlinked != null) {
+                    if (existingUnlinked.isExcludedByUser ||
+                        existingUnlinked.personId != null ||
+                        !existingUnlinked.faceId.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX)
+                    ) {
+                        continue
+                    }
+                } else if (bgRow == null) {
+                    continue
+                }
+
+                val targetBox = if (existingUnlinked != null) {
+                    PersonMemoryEngine.FaceBox(
+                        existingUnlinked.bboxLeft,
+                        existingUnlinked.bboxTop,
+                        existingUnlinked.bboxRight,
+                        existingUnlinked.bboxBottom
+                    )
+                } else {
+                    PersonMemoryEngine.FaceBox(bgRow!!.bboxLeft, bgRow.bboxTop, bgRow.bboxRight, bgRow.bboxBottom)
+                }
+                val overlapsActive = existingFaces.any { ex ->
+                    ex.faceId != existingUnlinked?.faceId &&
+                        !ex.isExcludedByUser &&
+                        !isPetFaceId(ex.faceId) &&
+                        PersonMemoryEngine.isSameFaceLocation(
+                            targetBox,
+                            PersonMemoryEngine.FaceBox(ex.bboxLeft, ex.bboxTop, ex.bboxRight, ex.bboxBottom),
+                            singleFaceInPhoto = false
+                        )
+                }
+                if (overlapsActive) continue
+
+                val embBlob = existingUnlinked?.embeddingBlob ?: bgRow?.embeddingBlob ?: continue
+                val emb = FaceClusteringEngine.decodeEmbedding(embBlob)
+                if (emb.isEmpty()) continue
+                val ageKey = existingUnlinked?.ageBand ?: bgRow?.ageBand ?: PersonClusterEntity.AGE_STANDARD
+                val ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(ageKey)
+                val quality = existingUnlinked?.qualityScore ?: bgRow?.qualityScore ?: 0.55f
+                val photoEpochMs = existingUnlinked?.photoEpochMs ?: bgRow?.photoEpochMs ?: 0L
+
+                val match = FaceClusteringEngine.findBestMatchingCluster(
+                    embedding = emb,
+                    candidates = humanCandidates,
+                    forbiddenPersonIds = usedPersonIdsInPhoto,
+                    faceAgeBand = ageBand,
+                    faceQuality = quality,
+                    photoEpochMs = photoEpochMs,
+                    rejectedPairs = rejectedPairs
+                )
+
+                val promotedFaceId = "${itemId}_vlmr_${ev.faceIndex}_${UUID.randomUUID().toString().take(6)}"
+                var cropPath: String? = existingUnlinked?.cropPath
+                if (cropPath.isNullOrBlank() && sourceBitmap != null && !sourceBitmap.isRecycled) {
+                    val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
+                        source = sourceBitmap,
+                        bboxLeft = targetBox.left,
+                        bboxTop = targetBox.top,
+                        bboxRight = targetBox.right,
+                        bboxBottom = targetBox.bottom
+                    )
+                    if (crop != null) {
+                        try {
+                            cropPath = faceEngine.saveAvatarBitmap(crop, "${promotedFaceId}_v2")
+                        } finally {
+                            crop.recycle()
+                        }
+                    }
+                }
+
+                var newCluster: PersonClusterEntity? = null
+                val targetPid = match?.personId ?: run {
+                    val newId = "person_${UUID.randomUUID().toString().take(12)}"
+                    val validEpoch = photoEpochMs.coerceAtLeast(0L)
+                    val initialPrototypes = listOf(
+                        FaceClusteringEngine.FacePrototype(
+                            embedding = FaceClusteringEngine.l2Normalize(emb),
+                            ageBand = ageBand,
+                            minEpochMs = validEpoch,
+                            maxEpochMs = validEpoch,
+                            sampleCount = 1
+                        )
+                    )
+                    newCluster = PersonClusterEntity(
+                        personId = newId,
+                        name = "",
+                        isHidden = false,
+                        isFavorite = false,
+                        coverFaceId = promotedFaceId,
+                        coverPhotoId = itemId,
+                        coverCropPath = cropPath,
+                        centroidBlob = FaceClusteringEngine.encodeEmbedding(emb),
+                        sampleCount = 1,
+                        updatedAtEpochMs = now,
+                        entityKind = PersonClusterEntity.KIND_HUMAN,
+                        ageBand = ageBand.storageKey,
+                        minPhotoEpochMs = validEpoch,
+                        maxPhotoEpochMs = validEpoch,
+                        prototypesBlob = FaceClusteringEngine.encodePrototypes(initialPrototypes)
+                    )
+                    newId
+                }
+
+                val promotedFace = DetectedFaceEntity(
+                    faceId = promotedFaceId,
+                    itemId = itemId,
+                    personId = targetPid,
+                    embeddingBlob = embBlob,
+                    bboxLeft = targetBox.left,
+                    bboxTop = targetBox.top,
+                    bboxRight = targetBox.right,
+                    bboxBottom = targetBox.bottom,
+                    qualityScore = quality,
+                    cropPath = cropPath,
+                    isExcludedByUser = false,
+                    detectedAtEpochMs = now,
+                    ageBand = ageBand.storageKey,
+                    photoEpochMs = photoEpochMs,
+                    isUserConfirmed = false,
+                    isNoDrift = true
+                )
+
+                val committed = database.withTransaction {
+                    if (newCluster == null && smartDao.getPersonById(targetPid) == null) {
+                        return@withTransaction false
+                    }
+                    if (existingUnlinked != null) {
+                        smartDao.deleteFacesByIds(listOf(existingUnlinked.faceId))
+                    }
+                    if (bgRow != null) {
+                        smartDao.deleteBackgroundFaceMemoriesByIds(listOf(bgRow.bgFaceId))
+                    }
+                    newCluster?.let { smartDao.upsertPerson(it) }
+                    smartDao.upsertFaces(listOf(promotedFace))
+                    recalculateClusterAfterRemoval(targetPid)
+                    smartDao.refreshHumanFaceCounts(listOf(itemId))
+                    true
+                }
+                if (committed) {
+                    usedPersonIdsInPhoto.add(targetPid)
+                    val createdCluster = newCluster
+                    if (createdCluster != null) {
+                        buildClusterCandidatesForConsolidation(listOf(createdCluster)).firstOrNull()?.let {
+                            humanCandidates.add(it)
+                        }
+                    }
+                    rescuedCount++
+                } else if (cropPath != null && cropPath != existingUnlinked?.cropPath) {
+                    cropPathsToMaybeDelete.add(cropPath)
+                }
+            }
+        }
+
+        if (vetoRequests.isNotEmpty()) {
+            for ((ev, pSubject) in vetoRequests) {
+                val existingFace = ev.faceId?.let { faceById[it] } ?: continue
+                if (existingFace.isExcludedByUser) continue
+                val owner = existingFace.personId?.let { smartDao.getPersonById(it) }
+                val isNamedOrFavorite = owner != null && (owner.name.isNotBlank() || owner.isFavorite)
+                if (!QwenRoleReasonerCore.shouldAllowVetoOnExistingFace(
+                        isUserConfirmed = existingFace.isUserConfirmed,
+                        isManualFace = existingFace.faceId.contains("_manual_"),
+                        isNamedOrFavoriteOwner = isNamedOrFavorite,
+                        posterCue = payload.posterCue,
+                        pSubject = pSubject
+                    )
+                ) {
+                    continue
+                }
+                database.withTransaction {
+                    if (!payload.posterCue && existingFace.embeddingBlob.isNotEmpty()) {
+                        persistBackgroundMemories(
+                            listOf(
+                                BackgroundFaceMemoryEntity(
+                                    bgFaceId = "${itemId}_vlmbg_${ev.faceIndex}",
+                                    itemId = itemId,
+                                    embeddingBlob = existingFace.embeddingBlob,
+                                    bboxLeft = existingFace.bboxLeft,
+                                    bboxTop = existingFace.bboxTop,
+                                    bboxRight = existingFace.bboxRight,
+                                    bboxBottom = existingFace.bboxBottom,
+                                    qualityScore = existingFace.qualityScore,
+                                    ageBand = existingFace.ageBand,
+                                    photoEpochMs = existingFace.photoEpochMs,
+                                    detectedAtEpochMs = now
+                                )
+                            )
+                        )
+                    }
+                    smartDao.deleteFacesByIds(listOf(existingFace.faceId))
+                    existingFace.personId?.let { recalculateClusterAfterRemoval(it) }
+                    smartDao.refreshHumanFaceCounts(listOf(itemId))
+                }
+                existingFace.cropPath?.let { cropPathsToMaybeDelete.add(it) }
+                vetoedCount++
+            }
+        }
+
+        if (cropPathsToMaybeDelete.isNotEmpty()) {
+            val distinctPaths = cropPathsToMaybeDelete.distinct()
+            val referenced = smartDao.getReferencedCropPaths(distinctPaths).toHashSet()
+            distinctPaths.filterNot { it in referenced }.forEach(faceEngine::deleteCropFile)
+        }
+
+        return rescuedCount to vetoedCount
     }
 
     private fun maybeReleaseTransientModelsUnderMemoryPressure() {
@@ -707,6 +1345,7 @@ class SmartRecognitionManager(
         semanticSearchEngine.onModelPackUpdated()
         subjectHighlightMaskEngine.onModelPackUpdated()
         studioMattingEngine.onModelPackUpdated()
+        runCatching { qwenRoleReasonerEngine.stopSession() }
         pruneUnusedCachedModelFiles()
     }
 
@@ -729,6 +1368,9 @@ class SmartRecognitionManager(
             if (studioMattingEngine.isAvailable) add(StudioMattingEngine.MODEL_ASSET_NAME)
             addAll(subjectHighlightMaskEngine.activeModelAssetNames)
             addAll(semanticSearchEngine.activeModelAssetNames)
+            add(QwenRoleReasonerEngine.MODEL_FILE_NAME)
+            add(QwenRoleReasonerEngine.MMPROJ_FILE_NAME)
+            add(QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME)
         }
         listStaleModelFilesToDelete(modelsDir, activeModels).forEach { stale ->
             runCatching { stale.delete() }
@@ -1674,6 +2316,7 @@ class SmartRecognitionManager(
             if (subjectHighlightMaskEngine.isEdgeSamAvailable) add("EdgeSAM")
             if (studioMattingEngine.isAvailable) add("RMBG-1.4")
             if (subjectHighlightMaskEngine.isSelfieMulticlassAvailable) add("SelfieSeg")
+            if (qwenRoleReasonerEngine.isReady) add("Qwen3.5-2B")
         }
         fun dirSizeBytes(dir: File): Long {
             if (!dir.exists()) return 0L
@@ -1872,6 +2515,7 @@ class SmartRecognitionManager(
                     )
                     val processedHumanFaces: List<DetectedFaceEntity>
                     val photoBgMemories = ArrayList<BackgroundFaceMemoryEntity>(4)
+                    val photoVlmReviews = ArrayList<PendingVlmRoleReviewEntity>(1)
                     try {
                         processedHumanFaces = processPhotoFaces(
                             bitmap = groupDetection.workingBitmap,
@@ -1889,6 +2533,7 @@ class SmartRecognitionManager(
                             sceneOverview = sceneOverview,
                             precomputedSaliencyMap = groupDetection.precomputedSaliencyMap,
                             outBackgroundMemories = photoBgMemories,
+                            outPendingVlmReviews = photoVlmReviews,
                             mediaProvenance = mediaProvenance,
                             semanticBlob = semanticBlob
                         )
@@ -1961,6 +2606,8 @@ class SmartRecognitionManager(
                         if (newFaces.isNotEmpty()) smartDao.upsertFaces(newFaces)
                         smartDao.deleteBackgroundFaceMemoriesForPhotos(listOf(item.id))
                         persistBackgroundMemories(photoBgMemories)
+                        smartDao.deletePendingVlmReviewsForItems(listOf(item.id))
+                        if (photoVlmReviews.isNotEmpty()) smartDao.upsertPendingVlmReviews(photoVlmReviews)
                         smartDao.upsertSmartIndex(listOf(indexEntry))
                     }
                     if (clustersToWrite.any { !it.isPet && !it.isHidden && (it.name.isNotBlank() || it.isFavorite || it.sampleCount >= 2) } &&
@@ -2238,6 +2885,7 @@ class SmartRecognitionManager(
                 smartDao.clearAllPersons()
                 smartDao.clearAllSmartIndex()
                 smartDao.clearAllBackgroundFaceMemories()
+                smartDao.clearPendingVlmReviews()
             }
             faceEngine.clearAllCropFiles()
             clearAllContourCacheFiles()
@@ -3388,14 +4036,16 @@ class SmartRecognitionManager(
             val pendingIndexBatch = ArrayList<PhotoSmartIndexEntity>(BATCH_WRITE_SIZE)
             val pendingFacesBatch = ArrayList<DetectedFaceEntity>(BATCH_WRITE_SIZE * 2)
             val pendingBgMemoriesBatch = ArrayList<BackgroundFaceMemoryEntity>(BATCH_WRITE_SIZE * 2)
+            val pendingVlmReviewsBatch = ArrayList<PendingVlmRoleReviewEntity>(BATCH_WRITE_SIZE)
             val dirtyClusterIds = LinkedHashSet<String>()
 
             var milestonePending = false
             suspend fun flushPending() {
-                if (pendingIndexBatch.isEmpty() && pendingFacesBatch.isEmpty() && pendingBgMemoriesBatch.isEmpty() && dirtyClusterIds.isEmpty()) return
+                if (pendingIndexBatch.isEmpty() && pendingFacesBatch.isEmpty() && pendingBgMemoriesBatch.isEmpty() && pendingVlmReviewsBatch.isEmpty() && dirtyClusterIds.isEmpty()) return
                 val indicesToWrite = pendingIndexBatch.toList()
                 val rawFacesToWrite = pendingFacesBatch.toList()
                 val bgMemoriesToWrite = pendingBgMemoriesBatch.toList()
+                val vlmReviewsToWrite = pendingVlmReviewsBatch.toList()
                 val rawClustersToWrite = dirtyClusterIds.mapNotNull { inMemoryClusters[it]?.entity }
                 if (!milestonePending) {
                     val additions = rawFacesToWrite.filterNot { it.isNoDrift }.groupingBy { it.personId }.eachCount()
@@ -3511,6 +4161,7 @@ class SmartRecognitionManager(
                         if (safeClusters.isNotEmpty()) smartDao.upsertPersons(safeClusters)
                         if (safeFaces.isNotEmpty()) smartDao.upsertFaces(safeFaces)
                         persistBackgroundMemories(bgMemoriesToWrite)
+                        if (vlmReviewsToWrite.isNotEmpty()) smartDao.upsertPendingVlmReviews(vlmReviewsToWrite)
                         if (indicesToWrite.isNotEmpty()) smartDao.upsertSmartIndex(indicesToWrite)
                         for (targetPid in (remapPersonIds.values + liveEditedIdsToRecalc).distinct()) {
                             recalculateClusterAfterRemoval(targetPid)
@@ -3519,12 +4170,14 @@ class SmartRecognitionManager(
                         if (rawClustersToWrite.isNotEmpty()) smartDao.upsertPersons(rawClustersToWrite)
                         if (rawFacesToWrite.isNotEmpty()) smartDao.upsertFaces(rawFacesToWrite)
                         persistBackgroundMemories(bgMemoriesToWrite)
+                        if (vlmReviewsToWrite.isNotEmpty()) smartDao.upsertPendingVlmReviews(vlmReviewsToWrite)
                         if (indicesToWrite.isNotEmpty()) smartDao.upsertSmartIndex(indicesToWrite)
                     }
                 }
                 pendingIndexBatch.clear()
                 pendingFacesBatch.clear()
                 pendingBgMemoriesBatch.clear()
+                pendingVlmReviewsBatch.clear()
                 dirtyClusterIds.clear()
                 if (needReloadFromDb) {
                     val epochBeforeReload = clusterMutationEpoch.get()
@@ -3734,6 +4387,7 @@ class SmartRecognitionManager(
                                     sceneOverview = sceneOverview,
                                     precomputedSaliencyMap = groupDetection.precomputedSaliencyMap,
                                     outBackgroundMemories = pendingBgMemoriesBatch,
+                                    outPendingVlmReviews = pendingVlmReviewsBatch,
                                     mediaProvenance = mediaProvenance,
                                     semanticBlob = semanticBlob
                                 )
@@ -6098,7 +6752,10 @@ class SmartRecognitionManager(
         val prepared: List<PreparedPhotoFace>,
         val salienceByFaceIdx: Map<Int, FaceClusteringEngine.FaceSalienceDecision>,
         val isPrintedPortraitLayout: Boolean,
-        val isNonCameraClutterPhoto: Boolean
+        val isNonCameraClutterPhoto: Boolean,
+        val hasNoForegroundSubject: Boolean = false,
+        val scenePersonCount: Int = 0,
+        val posterCue: Boolean = false
     )
 
     private data class FaceJuryGateResult(
@@ -6157,6 +6814,7 @@ class SmartRecognitionManager(
         sceneOverview: SemanticSegmentationEngine.SceneOverview? = null,
         precomputedSaliencyMap: SubjectSaliencyEngine.SaliencyMap? = null,
         outBackgroundMemories: MutableList<BackgroundFaceMemoryEntity>? = null,
+        outPendingVlmReviews: MutableList<PendingVlmRoleReviewEntity>? = null,
         preservedHumanFaces: List<DetectedFaceEntity> = emptyList(),
         mediaProvenance: FaceClusteringEngine.MediaProvenance,
         crowdPeerCandidates: List<FaceEmbeddingEngine.DetectedFaceCandidate> = candidates,
@@ -6337,6 +6995,7 @@ class SmartRecognitionManager(
             previousFramePersonIds = previousFramePersonIds,
             stagedCrops = stagedCrops,
             outBackgroundMemories = outBackgroundMemories,
+            outPendingVlmReviews = outPendingVlmReviews,
             mediaProvenance = mediaProvenance,
             prepared = salienceResult.prepared,
             salienceByFaceIdx = salienceResult.salienceByFaceIdx,
@@ -6344,7 +7003,10 @@ class SmartRecognitionManager(
             isNonCameraClutterPhoto = salienceResult.isNonCameraClutterPhoto,
             hasNamedHuman = hasNamedHuman,
             hasGroupEvidence = hasGroupEvidence,
-            singleFaceInPhoto = singleFaceInPhoto
+            singleFaceInPhoto = singleFaceInPhoto,
+            hasNoForegroundSubject = salienceResult.hasNoForegroundSubject,
+            scenePersonCount = salienceResult.scenePersonCount,
+            posterCue = salienceResult.posterCue
         )
     }
 
@@ -8437,11 +9099,28 @@ class SmartRecognitionManager(
                 isVerifiedGroupPeer = recoverVerifiedPeer
             )
         }
+        val posterCue = isPrintedPortraitLayout ||
+            wholePhotoMlLabels.any { (lbl, score) ->
+                score >= 0.65f && (
+                    lbl.equals("Poster", true) ||
+                        lbl.equals("Advertising", true) ||
+                        lbl.equals("Billboard", true) ||
+                        lbl.equals("Magazine", true) ||
+                        lbl.equals("Book", true) ||
+                        lbl.equals("Painting", true) ||
+                        lbl.equals("Art", true) ||
+                        lbl.equals("Comics", true)
+                    )
+            } ||
+            (hasPrintCue && rejectedDepictions > 0)
         return SalienceClassificationResult(
             prepared = prepared,
             salienceByFaceIdx = adjustedSalienceByFaceIdx,
             isPrintedPortraitLayout = isPrintedPortraitLayout,
-            isNonCameraClutterPhoto = isNonCameraClutterPhoto
+            isNonCameraClutterPhoto = isNonCameraClutterPhoto,
+            hasNoForegroundSubject = hasNoForegroundSubject,
+            scenePersonCount = scenePersonCount,
+            posterCue = posterCue
         )
     }
 
@@ -8460,6 +9139,7 @@ class SmartRecognitionManager(
         previousFramePersonIds: Set<String>,
         stagedCrops: MutableSet<String>?,
         outBackgroundMemories: MutableList<BackgroundFaceMemoryEntity>?,
+        outPendingVlmReviews: MutableList<PendingVlmRoleReviewEntity>? = null,
         mediaProvenance: FaceClusteringEngine.MediaProvenance,
         prepared: List<PreparedPhotoFace>,
         salienceByFaceIdx: Map<Int, FaceClusteringEngine.FaceSalienceDecision>,
@@ -8467,7 +9147,10 @@ class SmartRecognitionManager(
         isNonCameraClutterPhoto: Boolean,
         hasNamedHuman: Boolean,
         hasGroupEvidence: Boolean,
-        singleFaceInPhoto: Boolean
+        singleFaceInPhoto: Boolean,
+        hasNoForegroundSubject: Boolean = false,
+        scenePersonCount: Int = 0,
+        posterCue: Boolean = false
     ): List<DetectedFaceEntity> {
 
         val photoEpochMs = item.createdTimeEpochMs
@@ -8983,6 +9666,7 @@ class SmartRecognitionManager(
         }
 
         val unmatchedReadableBackgrounds = ArrayList<PreparedPhotoFace>()
+        val resultFaceByFaceIdx = HashMap<Int, DetectedFaceEntity>(prepared.size)
         val resultFaces = prepared.mapNotNull { pf ->
             val pid = assignedPersonByFaceIdx[pf.faceIndex]
             val faceDecision = salienceByFaceIdx[pf.faceIndex]
@@ -9042,7 +9726,7 @@ class SmartRecognitionManager(
                     return@mapNotNull null
                 }
             }
-            DetectedFaceEntity(
+            val entity = DetectedFaceEntity(
                 faceId = when {
                     showUnlinkedBackground -> pf.faceId + UNLINKED_BACKGROUND_FACE_SUFFIX
                     pf.isBackgroundPasserby && pid != null -> "${pf.faceId}_bg_"
@@ -9068,28 +9752,134 @@ class SmartRecognitionManager(
                     pf.isUnclearBlurryOnly ||
                     pf.isDegradedNoDrift
             )
+            resultFaceByFaceIdx[pf.faceIndex] = entity
+            entity
         }
+        val bgRowByFaceIdx = HashMap<Int, BackgroundFaceMemoryEntity>(unmatchedReadableBackgrounds.size)
         if (outBackgroundMemories != null && unmatchedReadableBackgrounds.isNotEmpty()) {
             unmatchedReadableBackgrounds
                 .sortedByDescending { it.quality }
                 .take(MAX_BACKGROUND_MEMORY_PER_PHOTO)
                 .forEach { pf ->
-                    outBackgroundMemories.add(
-                        BackgroundFaceMemoryEntity(
-                            bgFaceId = "${item.id}_bg${pf.faceIndex}$frameSuffix",
-                            itemId = item.id,
-                            embeddingBlob = FaceClusteringEngine.encodeEmbedding(pf.embedding),
-                            bboxLeft = pf.box.left,
-                            bboxTop = pf.box.top,
-                            bboxRight = pf.box.right,
-                            bboxBottom = pf.box.bottom,
-                            qualityScore = pf.quality,
-                            ageBand = pf.ageBand.storageKey,
-                            photoEpochMs = photoEpochMs,
-                            detectedAtEpochMs = now
-                        )
+                    val bgEntity = BackgroundFaceMemoryEntity(
+                        bgFaceId = "${item.id}_bg${pf.faceIndex}$frameSuffix",
+                        itemId = item.id,
+                        embeddingBlob = FaceClusteringEngine.encodeEmbedding(pf.embedding),
+                        bboxLeft = pf.box.left,
+                        bboxTop = pf.box.top,
+                        bboxRight = pf.box.right,
+                        bboxBottom = pf.box.bottom,
+                        qualityScore = pf.quality,
+                        ageBand = pf.ageBand.storageKey,
+                        photoEpochMs = photoEpochMs,
+                        detectedAtEpochMs = now
+                    )
+                    outBackgroundMemories.add(bgEntity)
+                    bgRowByFaceIdx[pf.faceIndex] = bgEntity
+                }
+        }
+        if (outPendingVlmReviews != null &&
+            !item.isVideo &&
+            mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
+            preferencesManager.latestPreferences.qwenSceneReasoningEnabled &&
+            qwenRoleReasonerEngine.isDeviceEligible()
+        ) {
+            val rawEvidence = ArrayList<QwenRoleReasonerCore.VlmFaceEvidence>(prepared.size)
+            for (pf in prepared) {
+                if (pf.isDepictedIdentityOnly) continue
+                val resultFace = resultFaceByFaceIdx[pf.faceIndex]
+                val bgRow = bgRowByFaceIdx[pf.faceIndex]
+                if (resultFace == null && bgRow == null) continue
+                val isUnlinkedViewerBg = resultFace != null &&
+                    resultFace.faceId.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX) &&
+                    resultFace.personId == null
+                val beforePrimary = resultFace != null && !isUnlinkedViewerBg
+                val faceDecision = salienceByFaceIdx[pf.faceIndex]
+                val gate = if (resultFace?.isUserConfirmed == true) {
+                    QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_S
+                } else {
+                    QwenRoleReasonerCore.classifyFaceGate(
+                        beforePrimary = beforePrimary,
+                        isPosedGroup = faceDecision?.isPosedGroupMember == true,
+                        isDistantBystander = !pf.isForegroundProfileRecovery && (faceDecision?.isDistantBystander == true),
+                        relW = pf.box.width,
+                        aiSaliency = pf.aiSubjectSaliency,
+                        aiDepth = pf.aiDepthScore,
+                        sharpness = pf.sharpnessScore,
+                        matchedPersonHeight = pf.matchedPersonHeight,
+                        hasNoFg = hasNoForegroundSubject,
+                        posterCue = posterCue
                     )
                 }
+                rawEvidence.add(
+                    QwenRoleReasonerCore.VlmFaceEvidence(
+                        faceIndex = pf.faceIndex,
+                        somNumber = 0,
+                        faceId = resultFace?.faceId,
+                        bgFaceId = bgRow?.bgFaceId,
+                        left = pf.box.left,
+                        top = pf.box.top,
+                        right = pf.box.right,
+                        bottom = pf.box.bottom,
+                        gate = gate.name,
+                        beforePrimary = beforePrimary,
+                        relW = pf.box.width,
+                        aiDepth = pf.aiDepthScore,
+                        aiSaliency = pf.aiSubjectSaliency,
+                        matchedPersonHeight = pf.matchedPersonHeight,
+                        sharpness = pf.sharpnessScore,
+                        absEulerY = pf.absEulerY
+                    )
+                )
+            }
+            val cappedEvidence = if (rawEvidence.size > QwenRoleReasonerCore.MAX_VLM_FACES_PER_PHOTO) {
+                rawEvidence.sortedWith(
+                    compareByDescending<QwenRoleReasonerCore.VlmFaceEvidence> {
+                        it.gate == QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name
+                    }.thenByDescending { it.relW }
+                ).take(QwenRoleReasonerCore.MAX_VLM_FACES_PER_PHOTO)
+            } else {
+                rawEvidence
+            }
+            val orderedEvidence = cappedEvidence
+                .sortedWith(
+                    compareBy<QwenRoleReasonerCore.VlmFaceEvidence> { it.left }
+                        .thenBy { it.top }
+                        .thenBy { it.faceIndex }
+                )
+                .mapIndexed { idx, ev -> ev.copy(somNumber = idx + 1) }
+            if (QwenRoleReasonerCore.shouldEnqueuePhotoForReview(
+                    faces = orderedEvidence,
+                    posterCue = posterCue,
+                    hasNoFg = hasNoForegroundSubject,
+                    scenePersonCount = scenePersonCount
+                )
+            ) {
+                val payload = QwenRoleReasonerCore.VlmPhotoReviewPayload(
+                    itemId = item.id,
+                    totalFaces = orderedEvidence.size,
+                    scenePersonCount = scenePersonCount,
+                    hasNoFg = hasNoForegroundSubject,
+                    posterCue = posterCue,
+                    faces = orderedEvidence
+                )
+                val payloadJson = vlmJson.encodeToString(
+                    QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
+                    payload
+                )
+                outPendingVlmReviews.add(
+                    PendingVlmRoleReviewEntity(
+                        itemId = item.id,
+                        photoEpochMs = photoEpochMs,
+                        albumId = item.parentId.orEmpty(),
+                        dHash64 = computeBitmapPerceptualDHash64(sourceBitmap),
+                        isDriveItem = !item.isLocal,
+                        payloadJson = payloadJson,
+                        status = 0,
+                        updatedAtEpochMs = now
+                    )
+                )
+            }
         }
         return resultFaces
     }
@@ -16705,6 +17495,7 @@ class SmartRecognitionManager(
                 )
                 val freshFaces = ArrayList<DetectedFaceEntity>(groupDetection.candidates.size + 4)
                 val rescanBgMemories = ArrayList<BackgroundFaceMemoryEntity>(4)
+                val rescanVlmReviews = ArrayList<PendingVlmRoleReviewEntity>(1)
                 val processedHumanFaces: List<DetectedFaceEntity>
                 try {
                     val width = groupDetection.workingBitmap.width.toFloat()
@@ -16738,6 +17529,7 @@ class SmartRecognitionManager(
                         sceneOverview = sceneOverview,
                         precomputedSaliencyMap = groupDetection.precomputedSaliencyMap,
                         outBackgroundMemories = rescanBgMemories,
+                        outPendingVlmReviews = rescanVlmReviews,
                         preservedHumanFaces = preservedHumans,
                         mediaProvenance = mediaProvenance,
                         crowdPeerCandidates = groupDetection.candidates,
@@ -16911,9 +17703,15 @@ class SmartRecognitionManager(
                             smartDao.upsertFaces(freshFaces)
                         }
                     }
-                    if (!refreshStaleOnly) smartDao.deleteBackgroundFaceMemoriesForPhotos(listOf(item.id))
+                    if (!refreshStaleOnly) {
+                        smartDao.deleteBackgroundFaceMemoriesForPhotos(listOf(item.id))
+                        smartDao.deletePendingVlmReviewsForItems(listOf(item.id))
+                    }
                     if (rescanBgMemories.isNotEmpty()) {
                         persistBackgroundMemories(rescanBgMemories)
+                    }
+                    if (rescanVlmReviews.isNotEmpty()) {
+                        smartDao.upsertPendingVlmReviews(rescanVlmReviews)
                     }
                     smartDao.upsertSmartIndex(listOf(index))
                     // Recalculate any previously or concurrently touched clusters directly from Room
@@ -18489,6 +19287,7 @@ class SmartRecognitionManager(
                 database.withTransaction {
                     smartDao.deleteFacesForPhotos(chunk)
                     smartDao.deleteBackgroundFaceMemoriesForPhotos(chunk)
+                    smartDao.deletePendingVlmReviewsForItems(chunk)
                     smartDao.deleteSmartIndexForPhotos(chunk)
                     smartDao.deleteAnchorsForItems(chunk)
                     smartDao.clearSavedCoverForItems(chunk, now)

@@ -60,13 +60,21 @@ class SmartLibraryScanWorker(
 
     override suspend fun doWork(): Result {
         val isWatchdog = inputData.getBoolean(KEY_IS_OVERNIGHT_WATCHDOG, false)
+        val isQwenPassOnly = inputData.getBoolean(KEY_IS_QWEN_PASS_ONLY, false)
+        val ignoreCharging = inputData.getBoolean(KEY_IGNORE_CHARGING, false)
         val requireWifi = inputData.getBoolean(KEY_REQUIRE_WIFI, false)
 
         if (smartRecognitionManager.isScanPausedByUser) {
             SmartScanScheduler.cancelActiveScan(applicationContext)
             return Result.success()
         }
+        if (isQwenPassOnly) {
+            return runQwenPassOnlyWork(ignoreCharging = ignoreCharging)
+        }
         if (isWatchdog && !smartRecognitionManager.isFullLibraryScanPending) {
+            if (smartRecognitionManager.hasPendingQwenReviewsForCharging()) {
+                return runQwenPassOnlyWork(ignoreCharging = false)
+            }
             return Result.success()
         }
 
@@ -158,6 +166,16 @@ class SmartLibraryScanWorker(
                 userInitiatedResume = false
             )
             lastOutcome = outcome
+            if (outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL &&
+                !smartRecognitionManager.isScanPausedByUser &&
+                smartRecognitionManager.hasPendingQwenReviewsForCharging()
+            ) {
+                SmartScanScheduler.scheduleQwenRoleReviewPass(
+                    context = applicationContext,
+                    requireCharging = true,
+                    initialDelayMinutes = 0L
+                )
+            }
             handleCompletedSlice(
                 outcome = outcome,
                 requireWifi = requireWifi,
@@ -210,6 +228,92 @@ class SmartLibraryScanWorker(
             ) {
                 cancelNotification(applicationContext)
             }
+        }
+    }
+
+    private suspend fun runQwenPassOnlyWork(ignoreCharging: Boolean): Result {
+        ensureNotificationChannel()
+        runCatching {
+            setForeground(
+                buildForegroundInfo(
+                    indexed = 0,
+                    total = 0,
+                    statusText = "Refining People & Groups with Qwen3.5-2B…",
+                    indeterminate = true,
+                    title = "Refining People & Groups"
+                )
+            )
+        }
+        val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = runCatching {
+            powerManager?.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "LuminaGallery:QwenRoleReview"
+            )?.apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_SLICE_MS)
+            }
+        }.getOrNull()
+
+        return try {
+            val stats = smartRecognitionManager.runDeferredQwenRoleReviewPass(
+                maxPhotosPerRun = 60,
+                ignoreChargingRequirement = ignoreCharging,
+                shouldStop = { isStopped || smartRecognitionManager.isScanPausedByUser },
+                onProgressUpdate = { reviewed, total, statusText ->
+                    val now = System.currentTimeMillis()
+                    if ((now - lastNotificationUpdateMs) >= NOTIFICATION_UPDATE_INTERVAL_MS) {
+                        lastNotificationUpdateMs = now
+                        runCatching {
+                            setForeground(
+                                buildForegroundInfo(
+                                    indexed = reviewed,
+                                    total = total,
+                                    statusText = statusText,
+                                    indeterminate = total <= 0,
+                                    title = "Refining People & Groups"
+                                )
+                            )
+                        }
+                    }
+                }
+            )
+            if (stats.remainingPending > 0 && !smartRecognitionManager.isScanPausedByUser) {
+                when (stats.outcome) {
+                    SmartRecognitionManager.QwenPassOutcome.PAUSED_THERMAL ->
+                        SmartScanScheduler.scheduleQwenRoleReviewPass(
+                            context = applicationContext,
+                            requireCharging = !ignoreCharging,
+                            initialDelayMinutes = 15L,
+                            ignoreCharging = ignoreCharging
+                        )
+                    SmartRecognitionManager.QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING ->
+                        SmartScanScheduler.scheduleQwenRoleReviewPass(
+                            context = applicationContext,
+                            requireCharging = true,
+                            initialDelayMinutes = 1L,
+                            ignoreCharging = false
+                        )
+                    SmartRecognitionManager.QwenPassOutcome.COMPLETED_ALL ->
+                        SmartScanScheduler.scheduleQwenRoleReviewPass(
+                            context = applicationContext,
+                            requireCharging = !ignoreCharging,
+                            initialDelayMinutes = 0L,
+                            ignoreCharging = ignoreCharging
+                        )
+                    else -> Unit
+                }
+            }
+            Result.success()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            Result.success()
+        } finally {
+            runCatching {
+                if (wakeLock?.isHeld == true) wakeLock.release()
+            }
+            cancelNotification(applicationContext)
         }
     }
 
@@ -309,13 +413,15 @@ class SmartLibraryScanWorker(
         indexed: Int,
         total: Int,
         statusText: String,
-        indeterminate: Boolean
+        indeterminate: Boolean,
+        title: String = "Scanning People & Objects"
     ): ForegroundInfo {
         val notification = buildNotification(
             indexed = indexed,
             total = total,
             statusText = statusText,
-            indeterminate = indeterminate
+            indeterminate = indeterminate,
+            title = title
         )
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(
@@ -332,7 +438,8 @@ class SmartLibraryScanWorker(
         indexed: Int,
         total: Int,
         statusText: String,
-        indeterminate: Boolean
+        indeterminate: Boolean,
+        title: String = "Scanning People & Objects"
     ): Notification {
         val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -355,7 +462,7 @@ class SmartLibraryScanWorker(
 
         return NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Scanning People & Objects")
+            .setContentTitle(title)
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -478,8 +585,11 @@ class SmartLibraryScanWorker(
 
         const val UNIQUE_WORK_NAME = "lumina_smart_ai_library_scan"
         const val OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME = "lumina_smart_ai_overnight_charging_watchdog"
+        const val QWEN_ROLE_REVIEW_WORK_NAME = "lumina_qwen_role_review_pass"
         const val KEY_REQUIRE_WIFI = "require_wifi"
         const val KEY_IS_OVERNIGHT_WATCHDOG = "is_overnight_watchdog"
+        const val KEY_IS_QWEN_PASS_ONLY = "is_qwen_pass_only"
+        const val KEY_IGNORE_CHARGING = "ignore_charging"
         private const val CHANNEL_ID = "lumina_ai_library_scan"
         private const val NOTIFICATION_ID = 4108
         private const val PAUSE_ACTION_REQUEST_CODE = 4109
@@ -674,6 +784,39 @@ object SmartScanScheduler {
             .cancelUniqueWork(SmartLibraryScanWorker.OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME)
     }
 
+    fun scheduleQwenRoleReviewPass(
+        context: Context,
+        requireCharging: Boolean,
+        initialDelayMinutes: Long = 0L,
+        ignoreCharging: Boolean = false
+    ) {
+        val appContext = context.applicationContext
+        if (SmartRecognitionManager.isUserScanPaused(appContext)) return
+        val constraints = Constraints.Builder()
+            .setRequiresCharging(requireCharging)
+            .build()
+        val input = Data.Builder()
+            .putBoolean(SmartLibraryScanWorker.KEY_IS_QWEN_PASS_ONLY, true)
+            .putBoolean(SmartLibraryScanWorker.KEY_IGNORE_CHARGING, ignoreCharging)
+            .build()
+        val requestBuilder = OneTimeWorkRequestBuilder<SmartLibraryScanWorker>()
+            .setConstraints(constraints)
+            .setInputData(input)
+        if (initialDelayMinutes > 0L) {
+            requestBuilder.setInitialDelay(initialDelayMinutes, TimeUnit.MINUTES)
+        }
+        WorkManager.getInstance(appContext).enqueueUniqueWork(
+            SmartLibraryScanWorker.QWEN_ROLE_REVIEW_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            requestBuilder.build()
+        )
+    }
+
+    fun cancelQwenRoleReviewPass(context: Context) {
+        WorkManager.getInstance(context.applicationContext)
+            .cancelUniqueWork(SmartLibraryScanWorker.QWEN_ROLE_REVIEW_WORK_NAME)
+    }
+
     fun cancelActiveScan(context: Context) {
         val appContext = context.applicationContext
         SmartRecognitionManager.persistFullLibraryScanPending(appContext, pending = false)
@@ -683,6 +826,7 @@ object SmartScanScheduler {
         val wm = WorkManager.getInstance(appContext)
         wm.cancelUniqueWork(SmartLibraryScanWorker.UNIQUE_WORK_NAME)
         wm.cancelUniqueWork(SmartLibraryScanWorker.OVERNIGHT_CHARGING_WATCHDOG_WORK_NAME)
+        wm.cancelUniqueWork(SmartLibraryScanWorker.QWEN_ROLE_REVIEW_WORK_NAME)
         SmartLibraryScanWorker.cancelNotification(appContext)
     }
 

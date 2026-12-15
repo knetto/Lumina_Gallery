@@ -6,6 +6,7 @@ import androidx.room.Upsert
 import com.luminagallery.drive.data.local.entity.BackgroundFaceMemoryEntity
 import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
+import com.luminagallery.drive.data.local.entity.PendingVlmRoleReviewEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
@@ -480,4 +481,32 @@ interface SmartRecognitionDao {
 
     @Query("DELETE FROM background_face_memory")
     suspend fun clearAllBackgroundFaceMemories()
+
+    @Query("SELECT * FROM background_face_memory WHERE itemId = :itemId")
+    suspend fun getBackgroundFaceMemoriesForItem(itemId: String): List<BackgroundFaceMemoryEntity>
+
+    // Deferred Qwen3.5-2B Set-of-Mark Role Reviews
+    @Upsert
+    suspend fun upsertPendingVlmReview(row: PendingVlmRoleReviewEntity)
+
+    @Upsert
+    suspend fun upsertPendingVlmReviews(rows: List<PendingVlmRoleReviewEntity>)
+
+    @Query("SELECT * FROM pending_vlm_role_reviews WHERE status = 0 ORDER BY photoEpochMs DESC LIMIT :limit")
+    suspend fun getPendingVlmReviews(limit: Int): List<PendingVlmRoleReviewEntity>
+
+    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status = 0")
+    suspend fun countPendingVlmReviews(): Int
+
+    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status = 0")
+    fun observePendingVlmReviewCount(): Flow<Int>
+
+    @Query("UPDATE pending_vlm_role_reviews SET status = :status, updatedAtEpochMs = :updatedAt WHERE itemId = :itemId")
+    suspend fun updatePendingVlmReviewStatus(itemId: String, status: Int, updatedAt: Long)
+
+    @Query("DELETE FROM pending_vlm_role_reviews WHERE itemId IN (:itemIds)")
+    suspend fun deletePendingVlmReviewsForItems(itemIds: List<String>)
+
+    @Query("DELETE FROM pending_vlm_role_reviews")
+    suspend fun clearPendingVlmReviews()
 }

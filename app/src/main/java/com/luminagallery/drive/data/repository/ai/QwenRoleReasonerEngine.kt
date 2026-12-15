@@ -1,0 +1,464 @@
+package com.luminagallery.drive.data.repository.ai
+
+import android.app.ActivityManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.os.Build
+import android.util.Base64
+import android.util.Log
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStreamReader
+import java.net.ServerSocket
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+
+/**
+ * Manages an isolated on-device `llama.cpp` (`libllama_server.so` + `libmtmd.so`) loopback
+ * inference process for optional Pass-2 `Qwen3.5-2B` Set-of-Mark group vs. bystander reasoning.
+ *
+ * Isolating `llama-server` into its own native child process ensures that calling `stopSession()`
+ * returns 100% of the ~1.6–2.3 GB model RSS back to Android immediately after Pass 2 finishes,
+ * preventing native heap fragmentation or LMK kills alongside ONNX/TFLite sessions.
+ */
+internal class QwenRoleReasonerEngine(private val context: Context) {
+
+    private val jsonParser = Json { ignoreUnknownKeys = true }
+
+    private val loopbackClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    @Volatile
+    private var activeProcess: Process? = null
+
+    @Volatile
+    private var activePort: Int = -1
+
+    private var logDrainThread: Thread? = null
+    private val recentLogs = ArrayDeque<String>(32)
+
+    fun isRuntimeBinaryPresent(): Boolean {
+        if (!Build.SUPPORTED_ABIS.any { it.equals("arm64-v8a", ignoreCase = true) }) return false
+        val serverBin = File(context.applicationInfo.nativeLibraryDir, SERVER_LIB_NAME)
+        return serverBin.isFile && serverBin.canExecute()
+    }
+
+    fun isDeviceEligible(): Boolean {
+        if (!isRuntimeBinaryPresent()) return false
+        val am = context.getSystemService(ActivityManager::class.java) ?: return false
+        if (am.isLowRamDevice) return false
+        val info = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
+        return info.totalMem >= QwenRoleReasonerCore.MIN_DEVICE_TOTAL_RAM_BYTES
+    }
+
+    fun resolveInstalledModelPair(): Pair<File, File>? {
+        val dir = AiModelStorage.modelsDir(context)
+        val model = File(dir, MODEL_FILE_NAME).takeIf { it.isFile && it.length() == MODEL_BYTES } ?: return null
+        val mmprojQ8 = File(dir, MMPROJ_Q8_FILE_NAME).takeIf { it.isFile && it.length() == MMPROJ_Q8_BYTES }
+        val mmprojF16 = File(dir, MMPROJ_FILE_NAME).takeIf { it.isFile && it.length() == MMPROJ_BYTES }
+        val mmproj = mmprojQ8 ?: mmprojF16 ?: return null
+        return model to mmproj
+    }
+
+    fun isModelPackInstalled(): Boolean = resolveInstalledModelPair() != null
+
+    val isReady: Boolean
+        get() = isDeviceEligible() && isModelPackInstalled()
+
+    @Synchronized
+    fun startSession(): Boolean {
+        val existing = activeProcess
+        if (existing != null && existing.isAlive && activePort > 0 && isServerHealthy(activePort)) {
+            return true
+        }
+        stopSession()
+
+        if (!isDeviceEligible()) return false
+        val (modelFile, mmprojFile) = resolveInstalledModelPair() ?: return false
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        val serverBin = File(nativeDir, SERVER_LIB_NAME)
+        if (!serverBin.isFile || !serverBin.canExecute()) return false
+
+        val port = runCatching { ServerSocket(0).use { it.localPort } }.getOrElse { return false }
+        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+
+        val pb = ProcessBuilder(
+            serverBin.absolutePath,
+            "-m", modelFile.absolutePath,
+            "--mmproj", mmprojFile.absolutePath,
+            "--host", "127.0.0.1",
+            "--port", port.toString(),
+            "-c", "3072",
+            "-np", "1",
+            "-t", threads.toString(),
+            "--reasoning", "off",
+            "--reasoning-budget", "0",
+            "--no-webui",
+            "--flash-attn", "auto"
+        )
+        pb.redirectErrorStream(true)
+        pb.environment()["LD_LIBRARY_PATH"] = nativeDir
+
+        return try {
+            synchronized(recentLogs) { recentLogs.clear() }
+            val proc = pb.start()
+            activeProcess = proc
+            activePort = port
+            startLogDrain(proc)
+
+            val deadline = System.currentTimeMillis() + SERVER_BOOT_TIMEOUT_MS
+            while (System.currentTimeMillis() < deadline) {
+                if (!proc.isAlive) {
+                    Log.w(TAG, "llama-server exited early: ${recentLogSummary()}")
+                    stopSession()
+                    return false
+                }
+                if (isServerHealthy(port)) {
+                    Log.i(TAG, "Qwen3.5-2B session ready on 127.0.0.1:$port (threads=$threads)")
+                    return true
+                }
+                Thread.sleep(300L)
+            }
+            Log.w(TAG, "llama-server boot timed out: ${recentLogSummary()}")
+            stopSession()
+            false
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to launch Qwen3.5-2B session", e)
+            stopSession()
+            false
+        }
+    }
+
+    @Synchronized
+    fun evaluatePhoto(
+        sourceBitmap: Bitmap,
+        payload: QwenRoleReasonerCore.VlmPhotoReviewPayload
+    ): Map<Int, Float>? {
+        if (payload.faces.isEmpty() || sourceBitmap.isRecycled) return null
+        val port = activePort
+        val proc = activeProcess
+        if (proc == null || !proc.isAlive || port <= 0) {
+            if (!startSession()) return null
+        }
+        val activePortNow = activePort
+        if (activePortNow <= 0) return null
+
+        val jpegBytes = renderSetOfMarkJpeg(sourceBitmap, payload.faces) ?: return null
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val totalFaces = payload.faces.size
+        val requestJson = buildJsonObject {
+            put("model", "local")
+            put("temperature", 0.0)
+            put("max_tokens", QwenRoleReasonerCore.maxCompletionTokensFor(totalFaces))
+            put("cache_prompt", true)
+            put("logprobs", true)
+            put("top_logprobs", 6)
+            put(
+                "messages",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("role", "system")
+                            put("content", QwenRoleReasonerCore.SYSTEM_PROMPT)
+                        }
+                    )
+                    add(
+                        buildJsonObject {
+                            put("role", "user")
+                            put(
+                                "content",
+                                buildJsonArray {
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "image_url")
+                                            put(
+                                                "image_url",
+                                                buildJsonObject {
+                                                    put("url", "data:image/jpeg;base64,$b64")
+                                                }
+                                            )
+                                        }
+                                    )
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "text")
+                                            put("text", QwenRoleReasonerCore.buildUserPrompt(totalFaces))
+                                        }
+                                    )
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+        }
+
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$activePortNow/v1/chat/completions")
+            .post(requestJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        return try {
+            loopbackClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "VLM HTTP ${resp.code} on ${payload.itemId}")
+                    return null
+                }
+                val rawBody = resp.body?.string().orEmpty()
+                if (rawBody.isBlank()) return null
+                val root = jsonParser.parseToJsonElement(rawBody).jsonObject
+                val firstChoice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return null
+                val msg = firstChoice["message"]?.jsonObject ?: return null
+                val content = (msg["content"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val lpContent: JsonArray? = runCatching {
+                    firstChoice["logprobs"]?.jsonObject?.get("content")?.jsonArray
+                }.getOrNull()
+                QwenRoleReasonerCore.parseJsonLogprobsResponse(
+                    content = content,
+                    logprobsContent = lpContent,
+                    expectedCount = totalFaces
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "VLM inference error on ${payload.itemId}: ${e.message}")
+            if (activeProcess?.isAlive != true) {
+                stopSession()
+            }
+            null
+        }
+    }
+
+    @Synchronized
+    fun stopSession() {
+        val proc = activeProcess
+        activeProcess = null
+        activePort = -1
+        if (proc != null) {
+            runCatching { proc.destroy() }
+            runCatching {
+                if (!proc.waitFor(2, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                    proc.waitFor(1, TimeUnit.SECONDS)
+                }
+            }
+        }
+        runCatching { logDrainThread?.interrupt() }
+        logDrainThread = null
+    }
+
+    private fun isServerHealthy(port: Int): Boolean = runCatching {
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$port/health")
+            .get()
+            .build()
+        loopbackClient.newCall(req).execute().use { it.isSuccessful }
+    }.getOrDefault(false)
+
+    private fun startLogDrain(proc: Process) {
+        val t = Thread {
+            runCatching {
+                BufferedReader(InputStreamReader(proc.inputStream)).use { br ->
+                    while (!Thread.currentThread().isInterrupted) {
+                        val line = br.readLine() ?: break
+                        synchronized(recentLogs) {
+                            if (recentLogs.size >= 30) recentLogs.removeFirst()
+                            recentLogs.addLast(line)
+                        }
+                    }
+                }
+            }
+        }.apply {
+            name = "LuminaQwenServerLogDrain"
+            isDaemon = true
+            start()
+        }
+        logDrainThread = t
+    }
+
+    private fun recentLogSummary(): String = synchronized(recentLogs) {
+        recentLogs.takeLast(8).joinToString(" | ")
+    }
+
+    private fun renderSetOfMarkJpeg(
+        source: Bitmap,
+        faces: List<QwenRoleReasonerCore.VlmFaceEvidence>
+    ): ByteArray? {
+        val srcW = source.width
+        val srcH = source.height
+        if (srcW < 32 || srcH < 32 || faces.isEmpty()) return null
+        val maxEdge = QwenRoleReasonerCore.adaptiveResolutionFor(faces.size)
+        val scale = minOf(1.0f, maxEdge.toFloat() / maxOf(srcW, srcH).toFloat())
+        val nw = (srcW * scale).roundToInt().coerceAtLeast(16)
+        val nh = (srcH * scale).roundToInt().coerceAtLeast(16)
+
+        val canvasBitmap = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = Canvas(canvasBitmap)
+            val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(source, null, Rect(0, 0, nw, nh), bitmapPaint)
+
+            val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = Color.BLACK
+                strokeWidth = 3.5f
+            }
+            val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2.2f
+            }
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+            }
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                textSize = if (faces.size >= 10) 13f else 15f
+            }
+            val placedBadges = ArrayList<RectF>(faces.size)
+            val textBounds = Rect()
+
+            val ordered = faces.sortedBy { it.somNumber }
+            for ((idx, f) in ordered.withIndex()) {
+                val color = PALETTE[idx % PALETTE.size]
+                val x0 = (f.left * nw).coerceIn(1f, (nw - 3).toFloat())
+                val y0 = (f.top * nh).coerceIn(1f, (nh - 3).toFloat())
+                val x1 = (f.right * nw).coerceIn(x0 + 2f, (nw - 1).toFloat())
+                val y1 = (f.bottom * nh).coerceIn(y0 + 2f, (nh - 1).toFloat())
+
+                canvas.drawRect(x0, y0, x1, y1, haloPaint)
+                boxPaint.color = color
+                canvas.drawRect(x0, y0, x1, y1, boxPaint)
+
+                val label = f.somNumber.toString()
+                textPaint.getTextBounds(label, 0, label.length, textBounds)
+                val padX = 4f
+                val padY = 3f
+                val bw = textBounds.width() + padX * 2f
+                val bh = textBounds.height() + padY * 2f
+
+                val candidates = arrayOf(
+                    floatArrayOf(x0, y0 - bh - 1f),
+                    floatArrayOf(x0, y1 + 2f),
+                    floatArrayOf(x1 - bw, y0 - bh - 1f),
+                    floatArrayOf(x1 - bw, y1 + 2f),
+                    floatArrayOf(x0 - bw - 1f, y0),
+                    floatArrayOf(x1 + 2f, y0)
+                )
+                var chosen: RectF? = null
+                for (c in candidates) {
+                    val cx = c[0].coerceIn(0f, (nw - bw).coerceAtLeast(0f))
+                    val cy = c[1].coerceIn(0f, (nh - bh).coerceAtLeast(0f))
+                    val rect = RectF(cx, cy, cx + bw, cy + bh)
+                    if (placedBadges.none { RectF.intersects(it, rect) }) {
+                        chosen = rect
+                        break
+                    }
+                }
+                val badge = chosen ?: run {
+                    val cx = x0.coerceIn(0f, (nw - bw).coerceAtLeast(0f))
+                    val cy = (if (y0 >= bh + 1f) y0 - bh - 1f else y1 + 2f).coerceIn(0f, (nh - bh).coerceAtLeast(0f))
+                    RectF(cx, cy, cx + bw, cy + bh)
+                }
+                placedBadges.add(badge)
+
+                fillPaint.color = color
+                canvas.drawRect(badge, fillPaint)
+                canvas.drawRect(badge, haloPaint.apply { strokeWidth = 1f })
+                haloPaint.strokeWidth = 3.5f
+
+                val lum = 0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)
+                textPaint.color = if (lum > 155f) Color.BLACK else Color.WHITE
+                canvas.drawText(
+                    label,
+                    badge.left + padX - textBounds.left,
+                    badge.top + padY - textBounds.top,
+                    textPaint
+                )
+            }
+
+            ByteArrayOutputStream(48 * 1024).use { bos ->
+                canvasBitmap.compress(Bitmap.CompressFormat.JPEG, 88, bos)
+                bos.toByteArray()
+            }
+        } finally {
+            canvasBitmap.recycle()
+        }
+    }
+
+    companion object {
+        private const val TAG = "QwenRoleReasoner"
+        private const val SERVER_LIB_NAME = "libllama_server.so"
+        private const val SERVER_BOOT_TIMEOUT_MS = 45_000L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        const val MODEL_FILE_NAME = "qwen35_2b_q4_0.gguf"
+        const val MODEL_BYTES = 1_214_873_856L
+        const val MODEL_SHA256 = "cd70221bebaee0503e0f6717e174250cd7825aa88438b3aabec9ad55731d9bb1"
+        const val MODEL_DOWNLOAD_URL =
+            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_0.gguf"
+
+        const val MMPROJ_FILE_NAME = "qwen35_2b_mmproj_f16.gguf"
+        const val MMPROJ_BYTES = 668_227_264L
+        const val MMPROJ_SHA256 = "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7"
+        const val MMPROJ_DOWNLOAD_URL =
+            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf"
+
+        const val MMPROJ_Q8_FILE_NAME = "qwen35_2b_mmproj_q8_0.gguf"
+        const val MMPROJ_Q8_BYTES = 361_518_784L
+        const val MMPROJ_Q8_SHA256 = "3dc9c77a3323342e6a08b85cf715bf8d8d20704fb50723ba2458487703cb9c24"
+
+        val QWEN_PACK_SPECS: List<AiModelFileSpec> = listOf(
+            AiModelFileSpec(
+                fileName = MMPROJ_FILE_NAME,
+                displayName = "Qwen3.5-2B Vision Projector",
+                sizeBytes = MMPROJ_BYTES,
+                sha256 = MMPROJ_SHA256,
+                downloadUrl = MMPROJ_DOWNLOAD_URL
+            ),
+            AiModelFileSpec(
+                fileName = MODEL_FILE_NAME,
+                displayName = "Qwen3.5-2B Reasoner (Q4_0)",
+                sizeBytes = MODEL_BYTES,
+                sha256 = MODEL_SHA256,
+                downloadUrl = MODEL_DOWNLOAD_URL
+            )
+        )
+
+        private val PALETTE = intArrayOf(
+            Color.rgb(255, 59, 48),
+            Color.rgb(0, 122, 255),
+            Color.rgb(52, 199, 89),
+            Color.rgb(255, 149, 0),
+            Color.rgb(175, 82, 222),
+            Color.rgb(0, 199, 190),
+            Color.rgb(255, 45, 85),
+            Color.rgb(255, 204, 0)
+        )
+    }
+}

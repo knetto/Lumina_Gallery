@@ -78,6 +78,10 @@ data class SettingsUiState(
     val aiDiagnostics: AiEngineDiagnostics = AiEngineDiagnostics(),
     val ignoredSignatures: List<IgnoredFaceSignatureEntity> = emptyList(),
     val isOptimizingPeople: Boolean = false,
+    val isQwenDeviceEligible: Boolean = false,
+    val pendingVlmReviewCount: Int = 0,
+    val isQwenReviewRunning: Boolean = false,
+    val qwenReviewStatus: String? = null,
     val lastCrashReport: String? = null,
     val snackbarMessage: String? = null
 )
@@ -102,7 +106,9 @@ class SettingsViewModel(
 
     val updateState: StateFlow<AppUpdateState> = appUpdateManager.state
     val aiModelPackState: StateFlow<AiModelPackState> = aiModelPackManager.state
+    val qwenModelPackState: StateFlow<AiModelPackState> = aiModelPackManager.qwenState
 
+    private val qwenDeviceEligible: Boolean = smartRecognitionManager.isQwenDeviceEligible()
     private val isClearingCacheFlow = MutableStateFlow(false)
     private val isOptimizingPeopleFlow = MutableStateFlow(false)
     private val aiDiagnosticsFlow = MutableStateFlow(AiEngineDiagnostics())
@@ -187,6 +193,14 @@ class SettingsViewModel(
         )
     }
 
+    private val qwenStatusFlow = combine(
+        smartRecognitionManager.pendingVlmReviewCountFlow,
+        smartRecognitionManager.isQwenReviewRunningFlow,
+        smartRecognitionManager.qwenReviewStatusFlow
+    ) { pendingCount, isRunning, statusText ->
+        Triple(pendingCount, isRunning, statusText)
+    }
+
     val uiState: StateFlow<SettingsUiState> = combine(
         credentialStore.state,
         preferencesManager.preferencesFlow,
@@ -197,9 +211,25 @@ class SettingsViewModel(
             smartStatusFlow,
             aiDiagnosticsFlow,
             smartRecognitionManager.allIgnoredSignaturesFlow,
-            combine(isOptimizingPeopleFlow, lastCrashReportFlow) { optimizing, crashReport -> optimizing to crashReport }
-        ) { cloud, ai, diag, ignoredSigs, (optimizing, crashReport) ->
-            SettingsAiBundle(cloud, ai, diag, ignoredSigs, optimizing, crashReport)
+            combine(
+                isOptimizingPeopleFlow,
+                lastCrashReportFlow,
+                qwenStatusFlow
+            ) { optimizing, crashReport, qwen ->
+                Triple(optimizing, crashReport, qwen)
+            }
+        ) { cloud, ai, diag, ignoredSigs, (optimizing, crashReport, qwen) ->
+            SettingsAiBundle(
+                cloudSync = cloud,
+                aiStatus = ai,
+                diagnostics = diag,
+                ignoredSignatures = ignoredSigs,
+                isOptimizingPeople = optimizing,
+                lastCrashReport = crashReport,
+                pendingVlmReviewCount = qwen.first,
+                isQwenReviewRunning = qwen.second,
+                qwenReviewStatus = qwen.third
+            )
         }
     ) { account, prefs, stats, local, bundle ->
         val aiStatus = bundle.aiStatus
@@ -223,6 +253,10 @@ class SettingsViewModel(
             aiDiagnostics = bundle.diagnostics,
             ignoredSignatures = bundle.ignoredSignatures,
             isOptimizingPeople = bundle.isOptimizingPeople,
+            isQwenDeviceEligible = qwenDeviceEligible,
+            pendingVlmReviewCount = bundle.pendingVlmReviewCount,
+            isQwenReviewRunning = bundle.isQwenReviewRunning,
+            qwenReviewStatus = bundle.qwenReviewStatus,
             lastCrashReport = bundle.lastCrashReport,
             snackbarMessage = local.snackbarMessage
         )
@@ -233,7 +267,8 @@ class SettingsViewModel(
             serviceAccountState = credentialStore.state.value,
             networkState = networkMonitor.networkState.value,
             smartProgress = smartRecognitionManager.progress.value,
-            ocrProgress = ocrIndexerManager.progress.value
+            ocrProgress = ocrIndexerManager.progress.value,
+            isQwenDeviceEligible = qwenDeviceEligible
         )
     )
 
@@ -242,6 +277,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             smartRecognitionManager.refreshProgressSnapshot()
             aiModelPackManager.refreshLocalStatusOnly()
+            aiModelPackManager.refreshQwenStatusOnly()
             refreshAiDiagnostics()
         }
         viewModelScope.launch {
@@ -251,10 +287,111 @@ class SettingsViewModel(
                 }
             }
         }
+        viewModelScope.launch {
+            aiModelPackManager.qwenState.collect { qwenState ->
+                if (qwenState is AiModelPackState.Ready) {
+                    refreshAiDiagnostics()
+                }
+            }
+        }
     }
 
     fun downloadAiModelPack() {
         aiModelPackManager.startManualDownload()
+    }
+
+    fun downloadQwenModelPack() {
+        if (!qwenDeviceEligible) {
+            snackbarFlow.value = "Qwen3.5-2B requires a 64-bit ARM device with 8 GB+ RAM"
+            return
+        }
+        aiModelPackManager.startQwenDownload()
+    }
+
+    fun cancelQwenModelPackDownload() {
+        aiModelPackManager.cancelQwenDownload()
+    }
+
+    fun removeQwenModelPack() {
+        viewModelScope.launch {
+            SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
+            preferencesManager.setQwenSceneReasoningEnabled(false)
+            if (aiModelPackManager.removeQwenPack()) {
+                refreshAiDiagnostics()
+                snackbarFlow.value = "Removed Qwen3.5-2B pack (~1.8 GB freed)"
+            } else {
+                snackbarFlow.value = "Could not remove Qwen3.5-2B model files"
+            }
+        }
+    }
+
+    fun setQwenSceneReasoningEnabled(enabled: Boolean) {
+        if (enabled && !qwenDeviceEligible) {
+            snackbarFlow.value = "Qwen3.5-2B requires a 64-bit ARM device with 8 GB+ RAM"
+            return
+        }
+        viewModelScope.launch {
+            preferencesManager.setQwenSceneReasoningEnabled(enabled)
+            if (enabled) {
+                if (smartRecognitionManager.hasPendingQwenReviewsForCharging()) {
+                    SmartScanScheduler.scheduleQwenRoleReviewPass(
+                        context = appContext,
+                        requireCharging = preferencesManager.latestPreferences.qwenChargingOnly,
+                        initialDelayMinutes = 0L
+                    )
+                }
+                snackbarFlow.value = if (preferencesManager.latestPreferences.qwenChargingOnly) {
+                    "Qwen3.5-2B group & bystander reasoning enabled (runs while charging)"
+                } else {
+                    "Qwen3.5-2B group & bystander reasoning enabled"
+                }
+            } else {
+                SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
+                snackbarFlow.value = "Qwen3.5-2B group & bystander reasoning turned off"
+            }
+        }
+    }
+
+    fun setQwenChargingOnly(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesManager.setQwenChargingOnly(enabled)
+            if (preferencesManager.latestPreferences.qwenSceneReasoningEnabled &&
+                smartRecognitionManager.hasPendingQwenReviewsForCharging()
+            ) {
+                SmartScanScheduler.scheduleQwenRoleReviewPass(
+                    context = appContext,
+                    requireCharging = enabled,
+                    initialDelayMinutes = 0L
+                )
+            }
+            snackbarFlow.value = if (enabled) {
+                "Qwen3.5-2B will run only while charging"
+            } else {
+                "Qwen3.5-2B may run on battery when above 35% and cool"
+            }
+        }
+    }
+
+    fun runPendingQwenReviewsNow() {
+        if (!qwenDeviceEligible) {
+            snackbarFlow.value = "Qwen3.5-2B requires a 64-bit ARM device with 8 GB+ RAM"
+            return
+        }
+        if (aiModelPackManager.qwenState.value !is AiModelPackState.Ready) {
+            snackbarFlow.value = "Download the Qwen3.5-2B model pack first"
+            return
+        }
+        if (uiState.value.pendingVlmReviewCount <= 0) {
+            snackbarFlow.value = "No ambiguous group photos queued for Qwen review"
+            return
+        }
+        SmartScanScheduler.scheduleQwenRoleReviewPass(
+            context = appContext,
+            requireCharging = false,
+            initialDelayMinutes = 0L,
+            ignoreCharging = true
+        )
+        snackbarFlow.value = "Started Qwen3.5-2B review in background"
     }
 
     fun importAdaFace(uri: Uri) {
@@ -794,6 +931,9 @@ class SettingsViewModel(
             preferencesManager.setExternalGallery(defaults.externalGalleryPackage, defaults.externalGalleryLabel)
             preferencesManager.setAutoCheckUpdates(defaults.autoCheckUpdates)
             preferencesManager.setSkipYoungChildrenInPeople(defaults.skipYoungChildrenInPeople)
+            preferencesManager.setQwenSceneReasoningEnabled(defaults.qwenSceneReasoningEnabled)
+            preferencesManager.setQwenChargingOnly(defaults.qwenChargingOnly)
+            SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
             // Never reset `lockHiddenAlbums` here — turning off biometric lock must always require
             // explicit biometric authentication in Privacy & Security.
             preferencesManager.setBackgroundSyncEnabled(defaults.backgroundSyncEnabled)
@@ -836,7 +976,10 @@ class SettingsViewModel(
         val diagnostics: AiEngineDiagnostics,
         val ignoredSignatures: List<IgnoredFaceSignatureEntity>,
         val isOptimizingPeople: Boolean,
-        val lastCrashReport: String?
+        val lastCrashReport: String?,
+        val pendingVlmReviewCount: Int = 0,
+        val isQwenReviewRunning: Boolean = false,
+        val qwenReviewStatus: String? = null
     )
 
     private data class SettingsAiStatus(

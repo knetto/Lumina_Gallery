@@ -612,5 +612,7 @@ data class UserPreferences(
     val autoCheckUpdates: Boolean = true,
     val stripLocationOnShare: Boolean = true,
     val lockHiddenAlbums: Boolean = false,
-    val skipYoungChildrenInPeople: Boolean = false
+    val skipYoungChildrenInPeople: Boolean = false,
+    val qwenSceneReasoningEnabled: Boolean = false,
+    val qwenChargingOnly: Boolean = true
 )

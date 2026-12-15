@@ -45,6 +45,9 @@ if (-not $UseExistingApk) {
         if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE" }
     }
 
+    Write-Host '==> Staging stripped arm64-v8a llama.cpp runtime...' -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot 'fetch-llama-android-runtime.ps1')
+
     $flagshipFlag = if ($IncludeFlagshipModels) { 'true' } else { 'false' }
     if ($IncludeFlagshipModels) {
         Write-Host '==> Staging monolithic flagship AI models into APK...' -ForegroundColor Cyan

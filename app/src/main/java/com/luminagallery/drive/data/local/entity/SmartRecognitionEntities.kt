@@ -449,3 +449,27 @@ data class BackgroundFaceMemoryEntity(
         return result
     }
 }
+
+/**
+ * Deferred Pass-2 review queue for multi-person / ambiguous photos awaiting optional on-device
+ * `Qwen3.5-2B` Set-of-Mark role reasoning while the device is cool and (by default) charging.
+ */
+@Entity(
+    tableName = "pending_vlm_role_reviews",
+    indices = [
+        Index(value = ["status", "photoEpochMs"]),
+        Index(value = ["albumId", "photoEpochMs"])
+    ]
+)
+data class PendingVlmRoleReviewEntity(
+    @PrimaryKey
+    val itemId: String,
+    val photoEpochMs: Long = 0L,
+    val albumId: String = "",
+    val dHash64: Long = 0L,
+    val isDriveItem: Boolean = false,
+    val payloadJson: String,
+    /** 0 = pending, 1 = applied, 2 = skipped/cancelled */
+    val status: Int = 0,
+    val updatedAtEpochMs: Long
+)

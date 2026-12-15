@@ -149,6 +149,7 @@ fun SettingsScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val aiModelPackState by viewModel.aiModelPackState.collectAsStateWithLifecycle()
+    val qwenModelPackState by viewModel.qwenModelPackState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val appContainer = LocalAppContainer.current
@@ -695,6 +696,163 @@ fun SettingsScreen(
                                 } else null,
                                 onClick = { adaFaceLauncher.launch(arrayOf("*/*")) }
                             )
+                        }
+                    }
+
+                    // Optional Qwen3.5-2B Set-of-Mark Group & Bystander Reasoning
+                    run {
+                        OneUiDivider()
+                        if (!uiState.isQwenDeviceEligible) {
+                            OneUiActionRow(
+                                title = "Group & bystander AI (Qwen3.5-2B)",
+                                subtitle = "Requires 64-bit ARM device with 8 GB+ RAM",
+                                enabled = false,
+                                onClick = {}
+                            )
+                        } else {
+                            when (val qwenPack = qwenModelPackState) {
+                                is AiModelPackState.Checking -> {
+                                    OneUiActionRow(
+                                        title = "Group & bystander AI (Qwen3.5-2B)",
+                                        subtitle = "Checking optional Qwen3.5-2B pack…",
+                                        enabled = false,
+                                        onClick = {}
+                                    )
+                                }
+                                is AiModelPackState.Ready -> {
+                                    OneUiActionRow(
+                                        title = "Group & bystander AI (Qwen3.5-2B)",
+                                        subtitle = "Installed (${FormatUtils.formatFileSize(qwenPack.totalBytes)}) · refines ambiguous group & crowd roles",
+                                        subtitleAccent = true,
+                                        trailingContent = {
+                                            TextButton(onClick = viewModel::removeQwenModelPack) {
+                                                Text("Remove", fontWeight = FontWeight.SemiBold)
+                                            }
+                                        },
+                                        onClick = viewModel::refreshAiDiagnostics
+                                    )
+                                }
+                                is AiModelPackState.NeedsDownload -> {
+                                    val wifiHint = if (qwenPack.waitingForWifi) " · waiting for Wi-Fi" else ""
+                                    OneUiActionRow(
+                                        title = "Group & bystander AI (Qwen3.5-2B)",
+                                        subtitle = "Optional · ${FormatUtils.formatFileSize(qwenPack.missingBytes)} download$wifiHint to rescue tricky group members & drop crowd strangers",
+                                        trailingContent = {
+                                            TextButton(onClick = viewModel::downloadQwenModelPack) {
+                                                Text("Download", fontWeight = FontWeight.SemiBold)
+                                            }
+                                        },
+                                        onClick = viewModel::downloadQwenModelPack
+                                    )
+                                }
+                                is AiModelPackState.Downloading -> {
+                                    val pct = (qwenPack.progress * 100f).toInt().coerceIn(0, 100)
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Downloading Qwen3.5-2B (${qwenPack.completedCount}/${qwenPack.totalCount})",
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                                Text(
+                                                    text = "${qwenPack.currentModelName} · ${FormatUtils.formatFileSize(qwenPack.downloadedBytes)} / ${FormatUtils.formatFileSize(qwenPack.totalBytes)} ($pct%)",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            TextButton(onClick = viewModel::cancelQwenModelPackDownload) {
+                                                Text("Cancel", fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = { qwenPack.progress },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(3.dp))
+                                        )
+                                    }
+                                }
+                                is AiModelPackState.Error -> {
+                                    OneUiActionRow(
+                                        title = "Group & bystander AI (Qwen3.5-2B)",
+                                        subtitle = "${qwenPack.message} (${qwenPack.installedCount}/${qwenPack.totalCount} ready)",
+                                        trailingContent = {
+                                            TextButton(onClick = viewModel::downloadQwenModelPack) {
+                                                Text("Retry", fontWeight = FontWeight.SemiBold)
+                                            }
+                                        },
+                                        onClick = viewModel::downloadQwenModelPack
+                                    )
+                                }
+                            }
+
+                            if (qwenModelPackState is AiModelPackState.Ready) {
+                                OneUiDivider()
+                                OneUiToggleRow(
+                                    title = "AI group & bystander reasoning",
+                                    subtitle = if (prefs.qwenSceneReasoningEnabled) {
+                                        "Queued ambiguous multi-person photos are refined offline by Qwen3.5-2B"
+                                    } else {
+                                        "Off · enable to review ambiguous group members and printed posters"
+                                    },
+                                    checked = prefs.qwenSceneReasoningEnabled,
+                                    onCheckedChange = viewModel::setQwenSceneReasoningEnabled
+                                )
+                                if (prefs.qwenSceneReasoningEnabled) {
+                                    OneUiDivider()
+                                    OneUiToggleRow(
+                                        title = "Run Qwen3.5-2B only while charging",
+                                        subtitle = if (prefs.qwenChargingOnly) {
+                                            "Runs automatically when plugged in and cool"
+                                        } else {
+                                            "May also run on battery above 35% when cool"
+                                        },
+                                        checked = prefs.qwenChargingOnly,
+                                        onCheckedChange = viewModel::setQwenChargingOnly
+                                    )
+                                    if (uiState.pendingVlmReviewCount > 0 || uiState.isQwenReviewRunning) {
+                                        OneUiDivider()
+                                        OneUiActionRow(
+                                            title = if (uiState.isQwenReviewRunning) {
+                                                "Refining group roles…"
+                                            } else {
+                                                "${uiState.pendingVlmReviewCount} photo(s) queued for Qwen review"
+                                            },
+                                            subtitle = uiState.qwenReviewStatus ?: "Tap Review now to refine pending scenes immediately",
+                                            subtitleAccent = uiState.isQwenReviewRunning,
+                                            enabled = !uiState.isQwenReviewRunning,
+                                            trailingContent = if (uiState.isQwenReviewRunning) {
+                                                {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(18.dp),
+                                                        strokeWidth = 2.dp,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            } else {
+                                                {
+                                                    TextButton(onClick = viewModel::runPendingQwenReviewsNow) {
+                                                        Text("Review now", fontWeight = FontWeight.SemiBold)
+                                                    }
+                                                }
+                                            },
+                                            onClick = viewModel::runPendingQwenReviewsNow
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 

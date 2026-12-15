@@ -21,6 +21,12 @@ replay_pid*.log
 # Large flagship AI models (>100 MB) bundled into GitHub Releases APKs via -Plumina.flagshipModels=true
 app/src/main/flagship_assets/
 
+# Stripped universal arm64-v8a llama.cpp runtime staged by tools/fetch-llama-android-runtime.ps1
+app/src/main/jniLibs/arm64-v8a/libllama*
+app/src/main/jniLibs/arm64-v8a/libmtmd*
+app/src/main/jniLibs/arm64-v8a/libggml*
+app/src/main/jniLibs/arm64-v8a/.llama-runtime-stamp
+
 # Python bytecode cache
 __pycache__/
 *.pyc

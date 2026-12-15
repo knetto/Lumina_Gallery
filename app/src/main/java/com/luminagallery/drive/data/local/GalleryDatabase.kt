@@ -27,6 +27,7 @@ import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
 import com.luminagallery.drive.data.local.entity.LockedAlbumEntity
 import com.luminagallery.drive.data.local.entity.MediaAnnotationEntity
 import com.luminagallery.drive.data.local.entity.OfflinePinnedEntity
+import com.luminagallery.drive.data.local.entity.PendingVlmRoleReviewEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.PhotoLocationEntity
 import com.luminagallery.drive.data.local.entity.PhotoOcrEntity
@@ -62,9 +63,10 @@ import com.luminagallery.drive.data.local.entity.SyncStateEntity
         SavedPersonAnchorEntity::class,
         SavedRejectedMergeEntity::class,
         IgnoredFaceSignatureEntity::class,
-        BackgroundFaceMemoryEntity::class
+        BackgroundFaceMemoryEntity::class,
+        PendingVlmRoleReviewEntity::class
     ],
-    version = 23,
+    version = 24,
     exportSchema = true
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -527,6 +529,32 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_vlm_role_reviews` (
+                        `itemId` TEXT NOT NULL,
+                        `photoEpochMs` INTEGER NOT NULL,
+                        `albumId` TEXT NOT NULL,
+                        `dHash64` INTEGER NOT NULL,
+                        `isDriveItem` INTEGER NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `status` INTEGER NOT NULL,
+                        `updatedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`itemId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_vlm_role_reviews_status_photoEpochMs` ON `pending_vlm_role_reviews` (`status`, `photoEpochMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_vlm_role_reviews_albumId_photoEpochMs` ON `pending_vlm_role_reviews` (`albumId`, `photoEpochMs`)"
+                )
+            }
+        }
+
         fun build(context: Context): GalleryDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -555,7 +583,8 @@ abstract class GalleryDatabase : RoomDatabase() {
                     MIGRATION_19_20,
                     MIGRATION_20_21,
                     MIGRATION_21_22,
-                    MIGRATION_22_23
+                    MIGRATION_22_23,
+                    MIGRATION_23_24
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
