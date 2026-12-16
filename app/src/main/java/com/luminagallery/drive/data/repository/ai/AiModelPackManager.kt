@@ -1,5 +1,6 @@
 package com.luminagallery.drive.data.repository.ai
 
+import android.app.ActivityManager
 import android.content.Context
 import android.util.Log
 import androidx.compose.runtime.Immutable
@@ -242,6 +243,85 @@ class AiModelPackManager(
 
     private val _adaState = MutableStateFlow<AiModelPackState>(AiModelPackState.Checking)
     val adaState = _adaState.asStateFlow()
+
+    // Independent of the automatic flagship pack. Only an explicit editor action
+    // starts this download, and installing it must not restart gallery scans.
+    // Select once by physical RAM, never by fluctuating free memory. Both variants
+    // have a 640px input, but the smaller decoder uses much less native scratch space.
+    private val highDetailReflection by lazy {
+        val memory = ActivityManager.MemoryInfo()
+        val manager = context.getSystemService(ActivityManager::class.java)
+        manager?.getMemoryInfo(memory)
+        manager?.isLowRamDevice == false && android.os.Process.is64Bit() &&
+            memory.totalMem >= 7_000_000_000L
+    }
+    private val reflectionSpec by lazy {
+        val large = highDetailReflection
+        val side = if (large) 640 else 320
+        AiModelFileSpec(
+            "reflection_dinov3_${side}_v1.onnx", "Reflection removal",
+            if (large) 89_281_486L else 89_242_337L,
+            if (large) "f22232f1cc5b35f3395742bfbb3cf8dfcc9608ab72442835bcdfd62dc04ecc7f"
+            else "99b197b7579f2022a38d8570ed94d972037304e5e689c51ba774e03f1f884b48",
+            "https://github.com/PINTO0309/reflection-removal/releases/download/onnx/" +
+                "dinov3_vits16_disthyper_residual_gennerator_640x640_${side}x$side.onnx"
+        )
+    }
+
+    internal fun reflectionMemoryAvailable(): Boolean {
+        val info = ActivityManager.MemoryInfo()
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return true
+        manager.getMemoryInfo(info)
+        val needed = if (highDetailReflection) 1_500_000_000L else 550_000_000L
+        return !info.lowMemory && info.availMem - info.threshold >= needed
+    }
+    private val reflectionStatus = MutableStateFlow<AiModelPackState>(AiModelPackState.Checking)
+    internal val reflectionState = reflectionStatus.asStateFlow()
+    private var reflectionJob: Job? = null
+    @Volatile private var reflectionCall: Call? = null
+
+    @Synchronized
+    internal fun prepareReflectionModel(download: Boolean) {
+        if (reflectionJob?.isActive == true) return
+        reflectionStatus.value = AiModelPackState.Checking
+        reflectionJob = scope.launch {
+            val specs = listOf(reflectionSpec)
+            val missing = findMissingModels(specs)
+            if (missing.isEmpty()) {
+                reflectionStatus.value = AiModelPackState.Ready(1, 1, reflectionSpec.sizeBytes)
+            } else if (!download) {
+                reflectionStatus.value = AiModelPackState.NeedsDownload(0, 1, 1, reflectionSpec.sizeBytes, false)
+            } else {
+                downloadSpecsInternal(
+                    targetState = reflectionStatus, assignCall = { reflectionCall = it },
+                    currentCall = { reflectionCall }, allSpecs = specs, missing = missing,
+                    storageLabel = reflectionSpec.displayName, activate = {}
+                )
+            }
+        }
+    }
+
+    @Synchronized
+    internal fun cancelReflectionDownload() {
+        if (reflectionStatus.value !is AiModelPackState.Downloading) return
+        val job = reflectionJob ?: return
+        job.cancel()
+        reflectionCall?.cancel()
+        job.invokeOnCompletion {
+            synchronized(this) {
+                if (reflectionJob === job) prepareReflectionModel(download = false)
+            }
+        }
+    }
+
+    internal fun verifiedReflectionModel(): File {
+        if (findMissingModels(listOf(reflectionSpec)).isNotEmpty()) {
+            reflectionStatus.value = AiModelPackState.NeedsDownload(0, 1, 1, reflectionSpec.sizeBytes, false)
+            throw IOException("Download the reflection model again.")
+        }
+        return File(modelsDir, reflectionSpec.fileName)
+    }
+
     private val qwenRetry = MutableStateFlow(0)
     private val adaRetry = MutableStateFlow(0)
 
