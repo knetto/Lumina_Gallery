@@ -3,17 +3,20 @@ package com.luminagallery.drive
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.ClusterCandidate
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceAgeBand
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceDecision
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceInput
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceTier
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.MergeSuggestionReason
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoFaceForAssignment
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoMatchContext
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoSceneType
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.Point2D
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.RecentPhotoMoment
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.RetroactiveFaceCandidate
 import com.luminagallery.drive.data.repository.ai.FaceSecondOpinion
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.ui.screens.people.PeopleViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -350,5 +353,232 @@ class GroupDetectionAndBorderlinePromptTest {
             rejectedPairs = emptySet()
         ) { 0.60f }
         assertNull("0.44 background passerby must remain below 0.445 band", bgAt044Blocked)
+    }
+
+    @Test
+    fun darkClothingSunglassesCompanionStaysPrimaryEvenWhenSaliencyCollapses() {
+        val f0TopRight = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.829f, 0.280f, 0.962f, 0.378f),
+            sharpnessScore = 18.0f,
+            edgeAcuityScore = 32.0f,
+            matchedPersonHeight = 0.300f,
+            absEulerY = 5.0f,
+            aiSubjectSaliency = 0.97f,
+            relMaxDim = 0.13f,
+            scenePersonCount = 4,
+            aiDepthScore = 0.26f,
+            rawFeatureNorm = 23.0f,
+            yoloPersonScore = 0.84f
+        )
+        val baseDarkSunglasses = FaceSalienceInput(
+            index = 1,
+            box = FaceBox(0.145f, 0.323f, 0.259f, 0.404f),
+            sharpnessScore = 15.8f,
+            edgeAcuityScore = 26.86f,
+            matchedPersonHeight = 0.252f,
+            absEulerY = 5.0f,
+            aiSubjectSaliency = 0.16f,
+            relMaxDim = 0.09f,
+            scenePersonCount = 4,
+            aiDepthScore = 0.186f,
+            rawFeatureNorm = 22.66f,
+            yoloPersonScore = 0.902f
+        )
+        val f2ForegroundSelfie = FaceSalienceInput(
+            index = 2,
+            box = FaceBox(0.758f, 0.436f, 1.000f, 0.727f),
+            sharpnessScore = 22.0f,
+            edgeAcuityScore = 38.0f,
+            matchedPersonHeight = 0.617f,
+            absEulerY = 10.0f,
+            aiSubjectSaliency = 0.99f,
+            relMaxDim = 0.26f,
+            scenePersonCount = 4,
+            aiDepthScore = 0.89f,
+            rawFeatureNorm = 24.0f,
+            yoloPersonScore = 0.93f
+        )
+        val f3LeftEdge = FaceSalienceInput(
+            index = 3,
+            box = FaceBox(0.000f, 0.426f, 0.102f, 0.617f),
+            sharpnessScore = 16.0f,
+            edgeAcuityScore = 30.0f,
+            matchedPersonHeight = 0.639f,
+            absEulerY = 18.0f,
+            aiSubjectSaliency = 0.97f,
+            relMaxDim = 0.15f,
+            scenePersonCount = 4,
+            aiDepthScore = 0.67f,
+            rawFeatureNorm = 21.0f,
+            yoloPersonScore = 0.95f
+        )
+
+        for (collapsedSal in listOf(0.16f, 0.025f)) {
+            val d = FaceClusteringEngine.classifyFaceSalienceDetailed(
+                listOf(f0TopRight, baseDarkSunglasses.copy(aiSubjectSaliency = collapsedSal), f2ForegroundSelfie, f3LeftEdge)
+            )[1]
+            assertEquals("Sal=$collapsedSal companion must stay PRIMARY_SUBJECT", FaceSalienceTier.PRIMARY_SUBJECT, d?.tier)
+            assertFalse("Sal=$collapsedSal companion must not be marked distant bystander", d?.isDistantBystander == true)
+        }
+
+        val blurry = baseDarkSunglasses.copy(sharpnessScore = 6.7f)
+        val turned = baseDarkSunglasses.copy(absEulerY = 32f)
+        val small = baseDarkSunglasses.copy(box = FaceBox(0.15f, 0.32f, 0.21f, 0.39f))
+        val weakYolo = baseDarkSunglasses.copy(yoloPersonScore = 0.50f)
+        val denseCrowd = baseDarkSunglasses.copy(scenePersonCount = 8)
+        for ((name, variant) in listOf(
+            "blurry" to blurry,
+            "turned" to turned,
+            "small" to small,
+            "weakYolo" to weakYolo,
+            "denseCrowd" to denseCrowd
+        )) {
+            val d = FaceClusteringEngine.classifyFaceSalienceDetailed(
+                listOf(f0TopRight, variant, f2ForegroundSelfie, f3LeftEdge)
+            )[1]
+            assertEquals("Variant '$name' must stay BACKGROUND_PASSERBY", FaceSalienceTier.BACKGROUND_PASSERBY, d?.tier)
+        }
+    }
+
+    @Test
+    fun semanticGroupRoleRescueCandidateAcceptsStrongYoloSupportAtLowSaliency() {
+        val candidate = FaceSalienceInput(
+            index = 1,
+            box = FaceBox(0.145f, 0.323f, 0.259f, 0.404f),
+            sharpnessScore = 15.8f,
+            edgeAcuityScore = 26.86f,
+            matchedPersonHeight = 0.24f,
+            absEulerY = 5.0f,
+            aiSubjectSaliency = 0.16f,
+            scenePersonCount = 4,
+            aiDepthScore = 0.186f,
+            rawFeatureNorm = 22.66f,
+            yoloPersonScore = 0.879f
+        )
+        val decision = FaceSalienceDecision(
+            tier = FaceSalienceTier.BACKGROUND_PASSERBY,
+            isPosedGroupMember = false,
+            isDistantBystander = false,
+            sceneType = PhotoSceneType.STANDARD_OR_CROWD
+        )
+        assertTrue(
+            "Strong YOLO body support (0.88) + 0.24 height must qualify for SigLIP role tie-breaker rescue even when U2-Net dips to 0.16",
+            FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(candidate, decision, maxPhotoRelWidth = 0.242f)
+        )
+    }
+
+    @Test
+    fun manualRescanVisibilityKeepsLowSaliencyYoloBackedCompanionInClutterPhoto() {
+        assertTrue(
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = PhotoSceneType.STANDARD_OR_CROWD,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = true,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = false,
+                aiSubjectSaliency = 0.16f,
+                aiDepthScore = 0.186f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = true,
+                isPrintedPortraitLayout = false,
+                isManualUserRescan = true,
+                yoloPersonScore = 0.90f,
+                relWidth = 0.114f,
+                absEulerY = 5.0f
+            )
+        )
+        assertFalse(
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = PhotoSceneType.STANDARD_OR_CROWD,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = true,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = false,
+                aiSubjectSaliency = 0.16f,
+                aiDepthScore = 0.186f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = true,
+                isPrintedPortraitLayout = false,
+                isManualUserRescan = false,
+                yoloPersonScore = 0.90f,
+                relWidth = 0.114f,
+                absEulerY = 5.0f
+            )
+        )
+        assertFalse(
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = PhotoSceneType.STANDARD_OR_CROWD,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = true,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = false,
+                aiSubjectSaliency = 0.16f,
+                aiDepthScore = 0.186f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = true,
+                isPrintedPortraitLayout = false,
+                isManualUserRescan = true,
+                yoloPersonScore = 0.50f,
+                relWidth = 0.055f,
+                absEulerY = 5.0f
+            )
+        )
+    }
+
+    @Test
+    fun boatScreenshotWithVehicleLabelRescuedWithoutPosterCueWhilePostersStayBlocked() {
+        val boatLabels = listOf("Person" to 0.92f, "Vehicle" to 0.82f, "Boat" to 0.78f, "Water" to 0.88f)
+        assertTrue(
+            "Screenshot-saved boat photo with Vehicle label and zero poster cues must be rescued",
+            FaceClusteringEngine.isRealPhotoInsideScreenshot(
+                fileName = "Screenshot_20250615_Snapchat.jpg",
+                relativePath = "DCIM/Screenshots",
+                mimeType = "image/jpeg",
+                screenshotSceneScore = 0.0663f,
+                wholePhotoMlLabels = boatLabels,
+                hasLivingForegroundFace = true,
+                isPrintedPortraitLayout = false,
+                hasPosterCue = false
+            )
+        )
+        assertFalse(
+            "Explicit poster cue must continue blocking screenshot rescue",
+            FaceClusteringEngine.isRealPhotoInsideScreenshot(
+                fileName = "Screenshot_20250615_Snapchat.jpg",
+                relativePath = "DCIM/Screenshots",
+                mimeType = "image/jpeg",
+                screenshotSceneScore = 0.0663f,
+                wholePhotoMlLabels = boatLabels,
+                hasLivingForegroundFace = true,
+                isPrintedPortraitLayout = false,
+                hasPosterCue = true
+            )
+        )
+        assertFalse(
+            "UI screenshot score >= 0.22 must stay blocked",
+            FaceClusteringEngine.isRealPhotoInsideScreenshot(
+                fileName = "Screenshot_20250615.png",
+                relativePath = "DCIM/Screenshots",
+                mimeType = "image/png",
+                screenshotSceneScore = 0.22f,
+                wholePhotoMlLabels = boatLabels,
+                hasLivingForegroundFace = true,
+                isPrintedPortraitLayout = false,
+                hasPosterCue = false
+            )
+        )
     }
 }

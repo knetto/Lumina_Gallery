@@ -2119,7 +2119,9 @@ object FaceClusteringEngine {
         if (face.absEulerY > 26f) return false
         if (face.sharpnessScore > 0f && face.sharpnessScore < 10f) return false
         if (face.rawFeatureNorm > 0f && face.rawFeatureNorm < 22.0f) return false
-        val minMatchedPersonH = if (face.box.width >= 0.085f && face.aiSubjectSaliency >= 0.35f) 0.20f else 0.25f
+        val minMatchedPersonH = if (face.box.width >= 0.085f &&
+            (face.aiSubjectSaliency >= 0.35f || face.yoloPersonScore >= 0.75f)
+        ) 0.20f else 0.25f
         if (face.matchedPersonHeight > 0f && face.matchedPersonHeight < minMatchedPersonH) return false
         if (face.box.centerX !in 0.14f..0.86f) return false
         if (face.aiDepthScore in 0f..0.099f) return false
@@ -2893,7 +2895,17 @@ object FaceClusteringEngine {
                 (!f.ageBand.isYouth || hasDeepNonFaceFgDepth || (relW < 0.050f && f.aiDepthScore in 0f..0.38f)) &&
                 ((f.aiDepthScore in 0f..0.44f) || (f.aiDepthScore < 0f && f.matchedPersonHeight < 0.34f))) ||
                 nonFaceEdgeOrSoftBystander
-            val deepGroupEdgeBystander = maxPhotoSaliency >= 0.65f &&
+            val prominentBodyBackedCompanion = relW >= 0.095f &&
+                f.absEulerY <= 24f &&
+                (f.sharpnessScore <= 0f || f.sharpnessScore >= 12f) &&
+                f.yoloPersonScore >= 0.78f &&
+                f.matchedPersonHeight >= 0.20f &&
+                !f.hasNoForegroundSubject &&
+                !f.isLandmarkOrScenicNonPortraitScene &&
+                faces.size in 2..6 &&
+                f.scenePersonCount <= 6
+            val deepGroupEdgeBystander = !prominentBodyBackedCompanion &&
+                maxPhotoSaliency >= 0.65f &&
                 f.aiSubjectSaliency in 0f..0.12f &&
                 f.aiDepthScore in 0f..0.20f &&
                 maxPhotoDepth >= 0.45f &&
@@ -3032,12 +3044,14 @@ object FaceClusteringEngine {
                             (f.matchedPersonHeight <= 0f || maxForegroundPersonHeight <= 0f ||
                                 f.matchedPersonHeight < maxForegroundPersonHeight * 0.82f || nearMotionEdge))
                     )
-            val prominentSalientCompanion = f.aiSubjectSaliency >= 0.35f &&
-                relW >= 0.085f &&
-                f.absEulerY <= 28f &&
-                (f.sharpnessScore <= 0f || f.sharpnessScore >= 12f) &&
-                (f.matchedPersonHeight >= 0.20f || f.yoloPersonScore >= 0.72f) &&
-                !f.isLandmarkOrScenicNonPortraitScene
+            val prominentSalientCompanion = prominentBodyBackedCompanion || (
+                f.aiSubjectSaliency >= 0.35f &&
+                    relW >= 0.085f &&
+                    f.absEulerY <= 28f &&
+                    (f.sharpnessScore <= 0f || f.sharpnessScore >= 12f) &&
+                    (f.matchedPersonHeight >= 0.20f || f.yoloPersonScore >= 0.72f) &&
+                    !f.isLandmarkOrScenicNonPortraitScene
+                )
             val aiDepthBackgroundBystander = !aiConfirmedForegroundSubject &&
                 !f.inCameraSubjectArea &&
                 ((!prominentSalientCompanion &&
