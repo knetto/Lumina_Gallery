@@ -1055,11 +1055,14 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 hasStaticShape = true,
                 minimizeMemory = true
             ).also { samEncoder = it }
+            // EdgeSAM decoder has dynamic `num_points` inputs and opset-11 `Softmax` (axis=3).
+            // Keep XNNPACK disabled: ORT 1.32's `xnnpack::Softmax` skips static-dim validation for
+            // opset < 13, caching `channels_ = -1` and crashing with SIGSEGV in `xnn_f32_rmax_ukernel__neon`.
             val createdDec = dec ?: OnnxRuntimeSupport.createSessionWithFallback(
                 env = env,
                 modelPath = decFile.absolutePath,
                 intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                enableXnnpack = true,
+                enableXnnpack = false,
                 enableNnapi = false,
                 isQuantizedInt8 = false,
                 hasStaticShape = false,

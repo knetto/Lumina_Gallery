@@ -383,11 +383,23 @@ internal object SubjectVerificationJury {
         claimed: PetConcept,
         hasLivestockOrZooInScene: Boolean = false,
         temperature: Float = DEFAULT_TEMPERATURE,
-        strongDualDetectorConfirmation: Boolean = false
+        strongDualDetectorConfirmation: Boolean = false,
+        isPrintedOrScreenDepiction: Boolean = false,
+        isDepthFlatPlane: Boolean = false
     ): PetVerdict {
         val n = PetConcept.entries.size
         if ((tightScores == null || tightScores.size != n) && (wideScores == null || wideScores.size != n)) {
             return PetVerdict(1f, 1f, null, 0f, reject = false, reason = "no-evidence")
+        }
+        if (isPrintedOrScreenDepiction) {
+            return PetVerdict(
+                domesticPetProb = 0f,
+                claimedSpeciesProb = 0f,
+                topNonPet = PetConcept.TOY_OR_STATUE,
+                topNonPetProb = 1f,
+                reject = true,
+                reason = "printed-or-screen"
+            )
         }
 
         // Absolute OOD cosine guard for sigmoid-trained SigLIP 2 (temperature >= 80): prevents
@@ -519,10 +531,12 @@ internal object SubjectVerificationJury {
             top == PetConcept.TOY_OR_STATUE) &&
             topP >= PET_PRIMATE_WILD_PROB && topP >= claimedP
         val lowDomestic = domestic < minDomestic
-        var reject = clearNonPet || primateOrWild || lowDomestic
+        val flatUnsure = isDepthFlatPlane && domestic < 0.72f
+        var reject = clearNonPet || primateOrWild || lowDomestic || flatUnsure
         var reason = when {
             clearNonPet -> "clear-${top?.name}"
             primateOrWild -> "wild-${top.name}"
+            flatUnsure -> "flat-depiction"
             lowDomestic -> "low-domestic"
             else -> "accept"
         }

@@ -29,8 +29,36 @@ data class ClusterFaceRow(
     val photoEpochMs: Long,
     val ageBand: String,
     val embeddingSize: Int,
-    val isNoDrift: Boolean = false
-)
+    val isNoDrift: Boolean = false,
+    val torsoBlob: ByteArray = ByteArray(0)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ClusterFaceRow) return false
+        return faceId == other.faceId &&
+            itemId == other.itemId &&
+            personId == other.personId &&
+            qualityScore == other.qualityScore &&
+            photoEpochMs == other.photoEpochMs &&
+            ageBand == other.ageBand &&
+            embeddingSize == other.embeddingSize &&
+            isNoDrift == other.isNoDrift &&
+            torsoBlob.contentEquals(other.torsoBlob)
+    }
+
+    override fun hashCode(): Int {
+        var result = faceId.hashCode()
+        result = 31 * result + itemId.hashCode()
+        result = 31 * result + personId.hashCode()
+        result = 31 * result + qualityScore.hashCode()
+        result = 31 * result + photoEpochMs.hashCode()
+        result = 31 * result + ageBand.hashCode()
+        result = 31 * result + embeddingSize
+        result = 31 * result + isNoDrift.hashCode()
+        result = 31 * result + torsoBlob.contentHashCode()
+        return result
+    }
+}
 
 data class FaceEmbeddingRow(val faceId: String, val embeddingBlob: ByteArray)
 
@@ -226,7 +254,7 @@ interface SmartRecognitionDao {
     suspend fun getFacesForPersons(personIds: List<String>): List<DetectedFaceEntity>
 
     @Query("""
-        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift
+        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob
         FROM detected_faces WHERE personId IN (:personIds) AND isExcludedByUser = 0
     """)
     suspend fun getClusterFaceRows(personIds: List<String>): List<ClusterFaceRow>
@@ -542,11 +570,12 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM pending_vlm_role_reviews WHERE status = 1 AND payloadJson LIKE '%\"appliedDecision\":\"%' ORDER BY updatedAtEpochMs DESC LIMIT :limit")
     suspend fun getVlmReviewsWithChanges(limit: Int): List<PendingVlmRoleReviewEntity>
 
-    /** Indexed photos with a skipped background face that Qwen has never looked at, newest first. */
+    /** Indexed photos with a skipped background face that Qwen has never looked at, newest first.
+     *  Includes `faceCount == 0` photos so cases where ALL true subjects were demoted still get reviewed! */
     @Query(
         "SELECT b.itemId FROM background_face_memory b " +
             "INNER JOIN photo_smart_index p ON p.itemId = b.itemId " +
-            "WHERE p.faceCount >= 1 AND (b.bboxRight - b.bboxLeft) >= :minRelWidth " +
+            "WHERE (b.bboxRight - b.bboxLeft) >= :minRelWidth " +
             "AND NOT EXISTS (SELECT 1 FROM pending_vlm_role_reviews r WHERE r.itemId = b.itemId) " +
             "GROUP BY b.itemId ORDER BY MAX(b.photoEpochMs) DESC LIMIT :limit"
     )
@@ -571,7 +600,8 @@ interface SmartRecognitionDao {
           AND (SELECT COUNT(*) FROM detected_faces f JOIN person_clusters c ON c.personId = f.personId
                WHERE f.itemId = p.itemId AND f.isExcludedByUser = 0 AND f.isUserConfirmed = 0
                  AND f.bboxRight - f.bboxLeft >= :minWidth AND f.bboxRight - f.bboxLeft < :maxWidth
-                 AND c.entityKind = 'HUMAN' AND c.sampleCount = 1 AND c.memoryId IS NULL
+                 AND c.entityKind = 'HUMAN' AND c.memoryId IS NULL
+                 AND (c.sampleCount = 1 OR (c.sampleCount <= 3 AND c.maxPhotoEpochMs > 0 AND (c.maxPhotoEpochMs - c.minPhotoEpochMs) < 30000))
                  AND c.isHidden = 0 AND c.isFavorite = 0 AND TRIM(c.name) = '') >= 2
         LIMIT :limit
     """)
@@ -580,7 +610,8 @@ interface SmartRecognitionDao {
     @Query("""
         SELECT f.faceId FROM detected_faces f JOIN person_clusters c ON c.personId = f.personId
         WHERE f.itemId IN (:itemIds) AND f.isExcludedByUser = 0 AND f.isUserConfirmed = 0
-          AND c.entityKind = 'HUMAN' AND c.sampleCount = 1 AND c.memoryId IS NULL
+          AND c.entityKind = 'HUMAN' AND c.memoryId IS NULL
+          AND (c.sampleCount = 1 OR (c.sampleCount <= 3 AND c.maxPhotoEpochMs > 0 AND (c.maxPhotoEpochMs - c.minPhotoEpochMs) < 30000))
           AND c.isHidden = 0 AND c.isFavorite = 0 AND TRIM(c.name) = ''
     """)
     suspend fun getSmallFaceReviewCandidates(itemIds: List<String>): List<String>

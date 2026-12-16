@@ -82,40 +82,57 @@ internal class AdaFaceVerifier(
     }
 
     @Synchronized
-    fun compare(source: Bitmap, face: FaceEmbeddingEngine.DetectedFaceCandidate, path: String): Float? {
-        if (failed || face.landmarkCompletenessCount < 4) return null
+    fun compare(source: Bitmap, face: FaceEmbeddingEngine.DetectedFaceCandidate, path: String): Float? =
+        compareAgainstReferences(source, face, listOf(path))
+
+    /**
+     * Evaluates query [face] against up to 3 reference avatar crops (reusing LRU-cached AdaFace
+     * embeddings), returning the highest cosine similarity. Recovers cleanly from transient OOM
+     * instead of permanently disabling AdaFace for the rest of the app session!
+     */
+    @Synchronized
+    fun compareAgainstReferences(
+        source: Bitmap,
+        face: FaceEmbeddingEngine.DetectedFaceCandidate,
+        paths: List<String>
+    ): Float? {
+        if (failed || face.landmarkCompletenessCount < 4 || paths.isEmpty()) return null
         return try {
             val manager = context.getSystemService(ActivityManager::class.java) ?: return null
             val memory = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
             if (manager.isLowRamDevice || memory.lowMemory || memory.availMem < 768L * 1024 * 1024) return null
-            val file = File(path)
-            if (!file.isFile || file.canonicalFile.parentFile != crops.faceCropsDir.canonicalFile) return null
-            val key = "$path:${file.length()}:${file.lastModified()}"
-            val reference = references[key] ?: run {
-                val avatar = BitmapFactory.decodeFile(path) ?: return null
-                val vector = try {
-                    // Skip multi-face covers instead of guessing which face owns the profile.
-                    val halfHits = detector.detect(
-                        avatar, minScore = .60f,
-                        contentSize = ScrfdFaceDetector.HALF_INPUT_SIZE,
-                        inputSize = ScrfdFaceDetector.HALF_INPUT_SIZE
-                    ) ?: return null
-                    val detected = if (halfHits.isNotEmpty()) halfHits else (detector.detect(avatar, minScore = .60f) ?: return null)
-                    val hit = detected.singleOrNull() ?: return null
-                    if (hit.landmarkCompletenessCount < 4 || hit.width < avatar.width * .25f) return null
-                    embed(avatar, hit) ?: return null
-                } finally {
-                    avatar.recycle()
-                }
-                if (references.size >= 32) references.remove(references.keys.first())
-                references[key] = vector
-                vector
-            }
             val query = embed(source, face) ?: return null
-            FaceClusteringEngine.cosineSimilarity(query, reference)
+            var best: Float? = null
+            for (path in paths.distinct().take(3)) {
+                val file = File(path)
+                if (!file.isFile || file.canonicalFile.parentFile != crops.faceCropsDir.canonicalFile) continue
+                val key = "$path:${file.length()}:${file.lastModified()}"
+                val reference = references[key] ?: run {
+                    val avatar = BitmapFactory.decodeFile(path) ?: continue
+                    val vector = try {
+                        // Skip multi-face covers instead of guessing which face owns the profile.
+                        val halfHits = detector.detect(
+                            avatar, minScore = .60f,
+                            contentSize = ScrfdFaceDetector.HALF_INPUT_SIZE,
+                            inputSize = ScrfdFaceDetector.HALF_INPUT_SIZE
+                        ) ?: continue
+                        val detected = if (halfHits.isNotEmpty()) halfHits else (detector.detect(avatar, minScore = .60f) ?: continue)
+                        val hit = detected.singleOrNull() ?: continue
+                        if (hit.landmarkCompletenessCount < 4 || hit.width < avatar.width * .25f) continue
+                        embed(avatar, hit) ?: continue
+                    } finally {
+                        avatar.recycle()
+                    }
+                    if (references.size >= 48) references.remove(references.keys.first())
+                    references[key] = vector
+                    vector
+                }
+                val sim = FaceClusteringEngine.cosineSimilarity(query, reference)
+                if (best == null || sim > best) best = sim
+            }
+            best
         } catch (_: OutOfMemoryError) {
-            close()
-            failed = true
+            close(resetFailure = true)
             null
         } catch (_: Exception) {
             null

@@ -107,6 +107,210 @@ internal object DepthSubjectScorer {
     }
 
     /**
+     * Mask-verified 3D depth score for a face + its own YOLO11-seg person mask: samples the torso
+     * strictly inside `person.mask >= 0.45f` so a background head behind a foreground shoulder
+     * never inherits the foreground person's close depth.
+     */
+    fun scoreFaceDepthWithMask(
+        depthMap: FloatArray,
+        mapWidth: Int,
+        mapHeight: Int,
+        box: PersonMemoryEngine.FaceBox,
+        person: SemanticSegmentationEngine.ScenePerson?
+    ): Float {
+        if (person == null || person.mask == null || person.maskWidth < 4 || person.maskHeight < 4) {
+            return scoreFaceDepth(depthMap, mapWidth, mapHeight, box)
+        }
+        if (mapWidth <= 0 || mapHeight <= 0 || depthMap.size < mapWidth * mapHeight || !box.isValidBox) {
+            return -1f
+        }
+        val faceDepth = quantileInRect(
+            map = depthMap,
+            mw = mapWidth,
+            mh = mapHeight,
+            left = box.left,
+            top = box.top,
+            right = box.right,
+            bottom = box.bottom,
+            quantile = 0.65f
+        )
+        val pMask = person.mask
+        val pmW = person.maskWidth
+        val pmH = person.maskHeight
+        val pBox = person.box
+        val samples = FloatArray(pmW * pmH)
+        var count = 0
+        val torsoMaxY = (box.bottom + box.height * 2.2f).coerceAtMost(1f)
+        for (my in 0 until pmH) {
+            val ny = pBox.top + ((my + 0.5f) / pmH) * pBox.height
+            if (ny < box.bottom || ny > torsoMaxY) continue
+            val dy = (ny * mapHeight).toInt().coerceIn(0, mapHeight - 1)
+            val dRow = dy * mapWidth
+            val mRow = my * pmW
+            for (mx in 0 until pmW) {
+                if (pMask[mRow + mx] < 0.45f) continue
+                val nx = pBox.left + ((mx + 0.5f) / pmW) * pBox.width
+                val dx = (nx * mapWidth).toInt().coerceIn(0, mapWidth - 1)
+                val v = depthMap[dRow + dx]
+                if (v.isFinite()) samples[count++] = v
+            }
+        }
+        val torsoDepth = if (count >= 4) {
+            samples.sort(0, count)
+            samples[((count - 1) * 0.65f).toInt().coerceIn(0, count - 1)]
+        } else {
+            faceDepth
+        }
+        return maxOf(faceDepth, minOf(torsoDepth, faceDepth + 0.12f)).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Person-relative 3D depth plane analysis across all detected faces in a photo.
+     *
+     * Eliminates global `[p2..p98]` depth compression caused by a close foreground table, railing,
+     * wine glass, or sky: when all group members sit on a tight depth plane (`span <= 0.18f`),
+     * `relativeDepths` stays high (`~0.85..1.0`) and `planeGap` stays small even if raw absolute
+     * depth was compressed down to `0.10..0.24`! When a photo genuinely splits into foreground
+     * subjects vs distant background passersby, 1D Otsu variance maximization locates the exact
+     * depth split plane and reports `planeGap = meanFg - meanBg`.
+     */
+    data class PersonRelativeDepthAnalysis(
+        val relativeDepths: FloatArray,
+        val inForegroundPlane: BooleanArray,
+        val planeGap: Float,
+        val splitThreshold: Float,
+        val depthSpan: Float
+    )
+
+    fun analyzePersonRelativeDepthPlanes(faceDepths: FloatArray): PersonRelativeDepthAnalysis {
+        val n = faceDepths.size
+        val rel = FloatArray(n) { -1f }
+        val inFg = BooleanArray(n) { true }
+        if (n == 0) return PersonRelativeDepthAnalysis(rel, inFg, 0f, 0f, 0f)
+        var minD = Float.POSITIVE_INFINITY
+        var maxD = Float.NEGATIVE_INFINITY
+        var validCount = 0
+        for (d in faceDepths) {
+            if (d in 0f..1f) {
+                if (d < minD) minD = d
+                if (d > maxD) maxD = d
+                validCount++
+            }
+        }
+        if (validCount == 0) return PersonRelativeDepthAnalysis(rel, inFg, 0f, 0f, 0f)
+        val span = (maxD - minD).coerceAtLeast(0f)
+        if (validCount == 1 || span < 0.08f) {
+            for (i in 0 until n) if (faceDepths[i] in 0f..1f) rel[i] = 1f
+            return PersonRelativeDepthAnalysis(rel, inFg, 0f, minD, span)
+        }
+        // Normalize face depths across people (`[0..1]` when span is large; compressed smoothly when
+        // everyone shares the same tight plane so a 0.14 span isn't stretched into fake background!)
+        val effectiveSpan = maxOf(span, 0.24f)
+        for (i in 0 until n) {
+            val d = faceDepths[i]
+            if (d in 0f..1f) {
+                rel[i] = (1f - ((maxD - d) / effectiveSpan)).coerceIn(0f, 1f)
+            }
+        }
+        // 1D Otsu split across sorted valid face depths to find the sharpest foreground/background plane gap
+        val sorted = FloatArray(validCount)
+        var k = 0
+        for (d in faceDepths) if (d in 0f..1f) sorted[k++] = d
+        sorted.sort()
+        var totalSum = 0.0
+        for (d in sorted) totalSum += d.toDouble()
+        var bestBetweenVar = -1.0
+        var bestSplitIdx = -1
+        var prefixSum = 0.0
+        for (i in 0 until validCount - 1) {
+            prefixSum += sorted[i].toDouble()
+            if (sorted[i + 1] - sorted[i] < 1e-4f) continue
+            val wBg = (i + 1).toDouble() / validCount.toDouble()
+            val wFg = 1.0 - wBg
+            val meanBg = prefixSum / (i + 1).toDouble()
+            val meanFg = (totalSum - prefixSum) / (validCount - i - 1).toDouble()
+            val diff = meanFg - meanBg
+            val betweenVar = wBg * wFg * diff * diff
+            if (betweenVar > bestBetweenVar) {
+                bestBetweenVar = betweenVar
+                bestSplitIdx = i
+            }
+        }
+        if (bestSplitIdx < 0) {
+            return PersonRelativeDepthAnalysis(rel, inFg, 0f, minD, span)
+        }
+        var bgSum = 0.0
+        for (i in 0..bestSplitIdx) bgSum += sorted[i].toDouble()
+        val meanBg = (bgSum / (bestSplitIdx + 1).toDouble()).toFloat()
+        val meanFg = ((totalSum - bgSum) / (validCount - bestSplitIdx - 1).toDouble()).toFloat()
+        val gap = (meanFg - meanBg).coerceAtLeast(0f)
+        val splitTh = 0.5f * (sorted[bestSplitIdx] + sorted[bestSplitIdx + 1])
+        val bimodal = gap >= 0.18f && (sorted[bestSplitIdx + 1] - sorted[bestSplitIdx]) >= 0.05f
+        if (bimodal) {
+            for (i in 0 until n) {
+                val d = faceDepths[i]
+                if (d in 0f..1f && d < splitTh) {
+                    inFg[i] = false
+                }
+            }
+        }
+        return PersonRelativeDepthAnalysis(
+            relativeDepths = rel,
+            inForegroundPlane = inFg,
+            planeGap = if (bimodal) gap else 0f,
+            splitThreshold = splitTh,
+            depthSpan = span
+        )
+    }
+
+    /** Estimates the median depth inside a YOLO person's pixel mask (or upper torso fallback). */
+    fun estimatePersonMaskDepth(
+        depthMap: FloatArray,
+        mapWidth: Int,
+        mapHeight: Int,
+        person: SemanticSegmentationEngine.ScenePerson
+    ): Float {
+        if (mapWidth <= 0 || mapHeight <= 0 || depthMap.size < mapWidth * mapHeight || !person.box.isValidBox) {
+            return -1f
+        }
+        val pMask = person.mask
+        val pmW = person.maskWidth
+        val pmH = person.maskHeight
+        if (pMask != null && pmW >= 4 && pmH >= 4 && pMask.size >= pmW * pmH) {
+            val samples = FloatArray(pmW * pmH)
+            var count = 0
+            val b = person.box
+            for (my in 0 until pmH) {
+                val ny = b.top + ((my + 0.5f) / pmH) * b.height
+                val dy = (ny * mapHeight).toInt().coerceIn(0, mapHeight - 1)
+                val dRow = dy * mapWidth
+                val mRow = my * pmW
+                for (mx in 0 until pmW) {
+                    if (pMask[mRow + mx] < 0.45f) continue
+                    val nx = b.left + ((mx + 0.5f) / pmW) * b.width
+                    val dx = (nx * mapWidth).toInt().coerceIn(0, mapWidth - 1)
+                    val v = depthMap[dRow + dx]
+                    if (v.isFinite()) samples[count++] = v
+                }
+            }
+            if (count >= 4) {
+                samples.sort(0, count)
+                return samples[((count - 1) * 0.60f).toInt().coerceIn(0, count - 1)].coerceIn(0f, 1f)
+            }
+        }
+        return quantileInRect(
+            map = depthMap,
+            mw = mapWidth,
+            mh = mapHeight,
+            left = person.box.left,
+            top = person.box.top,
+            right = person.box.right,
+            bottom = (person.box.top + person.box.height * 0.65f).coerceAtMost(person.box.bottom),
+            quantile = 0.60f
+        )
+    }
+
+    /**
      * Estimates the 3D depth of the main non-face foreground subject (e.g., foreground pets, birds,
      * hands, or held objects) by taking the 65th percentile of depth pixels where the AI saliency
      * mask exceeds `0.55f`. Returns `-1f` if fewer than 12 salient foreground samples exist or inputs
@@ -447,6 +651,14 @@ internal class DepthSubjectEngine(private val context: Context) {
     ) {
         fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
             DepthSubjectScorer.scoreFaceDepth(values, width, height, box)
+
+        fun scoreFaceWithPerson(
+            box: PersonMemoryEngine.FaceBox,
+            person: SemanticSegmentationEngine.ScenePerson?
+        ): Float = DepthSubjectScorer.scoreFaceDepthWithMask(values, width, height, box, person)
+
+        fun estimatePersonDepth(person: SemanticSegmentationEngine.ScenePerson): Float =
+            DepthSubjectScorer.estimatePersonMaskDepth(values, width, height, person)
 
         fun measureFlatness(box: PersonMemoryEngine.FaceBox): DepthSubjectScorer.DepthFlatnessMetrics? =
             DepthSubjectScorer.measureFaceFlatness(values, width, height, box)

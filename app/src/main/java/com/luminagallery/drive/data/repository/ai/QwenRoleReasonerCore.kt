@@ -29,10 +29,12 @@ object QwenRoleReasonerCore {
     const val DEFAULT_TAU_RESCUE: Float = 0.70f
     const val DEFAULT_TAU_VETO: Float = 0.50f
     const val VERIFIED_MAX_EDGE: Int = 768
+    const val HIGH_DETAIL_MAX_EDGE: Int = 1024
     const val MAX_VLM_FACES_PER_PHOTO: Int = 24
     const val BURST_TIME_WINDOW_MS: Long = 15_000L
     const val BURST_MAX_DHASH_HAMMING: Int = 10
     const val SIBLING_MIN_IOU: Float = 0.35f
+    const val SIBLING_SUBSET_MIN_IOU: Float = 0.32f
 
     const val MIN_DEVICE_TOTAL_RAM_BYTES: Long = 7_000_000_000L
     const val MIN_AVAILABLE_RAM_BYTES: Long = 1_800_000_000L
@@ -102,7 +104,24 @@ object QwenRoleReasonerCore {
         /** Filled in after review so later user corrections can be compared with Qwen's answer. */
         val pSubject: Float? = null,
         val appliedDecision: String? = null,
-        val secondLook: Boolean = false
+        val secondLook: Boolean = false,
+        /** Person-relative 3D depth normalized across faces in the photo (`[0..1]`, `-1f` if unknown). */
+        val relativeDepth: Float = -1f,
+        val inForegroundDepthPlane: Boolean = true
+    )
+
+    /**
+     * Personal-gallery prior computed right before calling Qwen (never persisted stale) so the VLM
+     * knows who the user already knows, who appeared in the same outing/burst, and who is an
+     * unknown 1-time face!
+     */
+    data class FaceGalleryPrior(
+        val isNamedOrFavorite: Boolean = false,
+        val knownPhotoCount: Int = 0,
+        val distinctDays: Int = 0,
+        val isOutingCompanion: Boolean = false,
+        val burstAppearances: Int = 1,
+        val burstTotalFrames: Int = 1
     )
 
     @Serializable
@@ -157,7 +176,9 @@ object QwenRoleReasonerCore {
         sharpness: Float,
         matchedPersonHeight: Float,
         hasNoFg: Boolean,
-        posterCue: Boolean
+        posterCue: Boolean,
+        relativeDepth: Float = -1f,
+        inForegroundDepthPlane: Boolean = true
     ): VlmFaceGate {
         if (posterCue) return VlmFaceGate.UNCERTAIN
         return if (beforePrimary) {
@@ -173,6 +194,15 @@ object QwenRoleReasonerCore {
                 relW >= 0.045f
             if (confidentForeground || confidentPosedGroup) VlmFaceGate.CONFIDENT_S else VlmFaceGate.UNCERTAIN
         } else {
+            // Foreground-table depth compression guard: when a sharp face sits on the SAME
+            // person-relative 3D plane as the rest of the group (even if a close foreground table
+            // compressed absolute depth below 0.25), keep it UNCERTAIN so Qwen can rescue it!
+            val sharpInGroupPlane = relativeDepth >= 0.65f &&
+                inForegroundDepthPlane &&
+                sharpness >= 14.0f &&
+                relW >= 0.014f &&
+                !hasNoFg
+            if (sharpInGroupPlane && !isDistantBystander) return VlmFaceGate.UNCERTAIN
             val tinyLowSal = relW < 0.028f && aiSaliency < 0.25f
             val distantDeepLowSal = aiSaliency in 0.0f..0.16f &&
                 aiDepth in 0.0f..0.34f &&
@@ -188,6 +218,14 @@ object QwenRoleReasonerCore {
 
     fun adaptiveResolutionFor(@Suppress("UNUSED_PARAMETER") totalFaces: Int): Int = VERIFIED_MAX_EDGE
 
+    /**
+     * Verified optimal resolution for Qwen3.5-2B Set-of-Mark (`768px`): DEV ablation proved
+     * `1024px` costs +36% latency/battery and increases bystander false positives (+12 FP) by
+     * magnifying distant crowd faces, so `768px` stays both faster and more accurate.
+     */
+    fun adaptiveResolutionForFaces(@Suppress("UNUSED_PARAMETER") faces: List<VlmFaceEvidence>): Int =
+        VERIFIED_MAX_EDGE
+
     fun buildUserPrompt(totalFaces: Int): String =
         "You are a photo gallery assistant classifying numbered faces in this photo as either:\n" +
             "- \"S\" (Subject / Group Member): the main person(s), family, friends, teammates, speakers, performers, or ceremony participants this photo is about. In a group photo, ALL members of the group (front and back rows) are \"S\".\n" +
@@ -195,6 +233,55 @@ object QwenRoleReasonerCore {
             "There are $totalFaces numbered face boxes labeled 1 to $totalFaces.\n" +
             "Respond with ONLY valid JSON (no markdown, no explanation) with a brief scene description (max 8 words) and a role (\"S\" or \"B\") for EVERY number from 1 to $totalFaces:\n" +
             "{\"scene\":\"...\",\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"
+
+    /**
+     * Gallery-aware prompt enriching the Set-of-Mark image ONLY with real cross-photo personal-gallery
+     * identity recurrence & burst persistence cues (information Qwen cannot observe in a single frame).
+     *
+     * Intentionally omits single-photo 3D depth/sharpness text labels: real V2 benchmarking proved
+     * injecting `"far background (depth ...)"` overrides Qwen3.5-2B's own vision on back-row group
+     * members (`97.4% -> 57.1%` recall!). When no gallery priors exist, returns the clean base prompt.
+     */
+    fun buildUserPromptWithContext(
+        faces: List<VlmFaceEvidence>,
+        galleryPriors: Map<Int, FaceGalleryPrior> = emptyMap(),
+        @Suppress("UNUSED_PARAMETER") hasZoomedCropStrip: Boolean = false
+    ): String {
+        val totalFaces = faces.size
+        val base = buildUserPrompt(totalFaces)
+        if (faces.isEmpty() || galleryPriors.isEmpty()) return base
+        val hintLines = ArrayList<String>(faces.size)
+        val ordered = faces.sortedBy { it.somNumber }
+        for (f in ordered) {
+            val prior = galleryPriors[f.faceIndex] ?: continue
+            val parts = ArrayList<String>(2)
+            when {
+                prior.isNamedOrFavorite -> parts.add("known saved person (${prior.knownPhotoCount.coerceAtLeast(1)} photos)")
+                prior.distinctDays >= RECURRING_PERSON_MIN_DAYS -> parts.add("known recurring person (${prior.knownPhotoCount} photos)")
+                prior.isOutingCompanion -> parts.add("companion seen in this outing")
+                prior.knownPhotoCount >= 2 -> parts.add("seen in ${prior.knownPhotoCount} photos")
+                else -> parts.add("unknown 1-time face")
+            }
+            if (prior.burstTotalFrames >= 3) {
+                if (prior.burstAppearances == 1) {
+                    parts.add("transient in burst (1/${prior.burstTotalFrames} frames)")
+                } else if (prior.burstAppearances >= prior.burstTotalFrames - 1) {
+                    parts.add("steady across burst (${prior.burstAppearances}/${prior.burstTotalFrames})")
+                }
+            }
+            if (parts.isNotEmpty()) {
+                hintLines.add("#${f.somNumber}: ${parts.joinToString(", ")}")
+            }
+        }
+        if (hintLines.isEmpty()) return base
+        val sb = StringBuilder(base.length + hintLines.size * 56 + 160)
+        sb.append(base)
+        sb.append("\n\nPersonal gallery context (use alongside the photo; a known person posing/interacting with others anchors the main group, while unknown transient faces are usually B):\n")
+        for (line in hintLines) {
+            sb.append("- ").append(line).append('\n')
+        }
+        return sb.toString().trimEnd()
+    }
 
     fun focusedPrompt(n: Int): String = """
         Only some faces have numbered boxes. For each number check whether that person belongs to the main group, considering all the unmarked people too.
@@ -533,7 +620,7 @@ object QwenRoleReasonerCore {
                     cand.photoEpochMs - first.photoEpochMs <= BURST_TIME_WINDOW_MS) break
                 activeBursts.removeFirst()
             }
-            val matchedKf = activeBursts.lastOrNull { kf ->
+            val compatibleBursts = activeBursts.filter { kf ->
                 kf.albumId == cand.albumId &&
                     cand.albumId.isNotBlank() &&
                     kf.photoEpochMs > 0L &&
@@ -541,15 +628,37 @@ object QwenRoleReasonerCore {
                     abs(cand.photoEpochMs - kf.photoEpochMs) <= BURST_TIME_WINDOW_MS &&
                     kf.dHash64 != 0L &&
                     cand.dHash64 != 0L &&
-                    java.lang.Long.bitCount(kf.dHash64 xor cand.dHash64) <= BURST_MAX_DHASH_HAMMING &&
-                    kf.payload.faces.size == cand.payload.faces.size
+                    java.lang.Long.bitCount(kf.dHash64 xor cand.dHash64) <= BURST_MAX_DHASH_HAMMING
             }
-            if (matchedKf != null) {
-                val faceMap = mapFacesByIoU(cand.payload.faces, matchedKf.payload.faces)
+            // Tier 1: exact same face count (zero ambiguity, fast path)
+            val exactKf = compatibleBursts.lastOrNull { it.payload.faces.size == cand.payload.faces.size }
+            if (exactKf != null) {
+                val faceMap = mapFacesByIoU(cand.payload.faces, exactKf.payload.faces, SIBLING_MIN_IOU)
                 if (faceMap.size == cand.payload.faces.size) {
-                    siblingMap[cand.itemId] = matchedKf.itemId to faceMap
+                    siblingMap[cand.itemId] = exactKf.itemId to faceMap
                     continue
                 }
+            }
+            // Tier 2 (flickering bystander burst dedup — huge speed/battery win): when a background
+            // passerby flickers in or out by 1-2 faces between burst shots, reuse the keyframe if
+            // EVERY `UNCERTAIN` face in `cand` maps cleanly (IoU >= 0.32) to a face in `kf`!
+            val uncertainIds = cand.payload.faces
+                .filter { it.gate == VlmFaceGate.UNCERTAIN.name }
+                .mapTo(HashSet()) { it.faceIndex }
+            var matchedSubset: Pair<String, Map<Int, Int>>? = null
+            if (uncertainIds.isNotEmpty()) {
+                for (kf in compatibleBursts.asReversed()) {
+                    if (abs(kf.payload.faces.size - cand.payload.faces.size) > 3) continue
+                    val faceMap = mapFacesByIoU(cand.payload.faces, kf.payload.faces, SIBLING_SUBSET_MIN_IOU)
+                    if (uncertainIds.all { it in faceMap }) {
+                        matchedSubset = kf.itemId to faceMap
+                        break
+                    }
+                }
+            }
+            if (matchedSubset != null) {
+                siblingMap[cand.itemId] = matchedSubset
+                continue
             }
             keyframeIds.add(cand.itemId)
             activeBursts.add(cand)
@@ -562,14 +671,15 @@ object QwenRoleReasonerCore {
 
     private fun mapFacesByIoU(
         siblingFaces: List<VlmFaceEvidence>,
-        keyframeFaces: List<VlmFaceEvidence>
+        keyframeFaces: List<VlmFaceEvidence>,
+        minIoU: Float = SIBLING_MIN_IOU
     ): Map<Int, Int> {
         val result = LinkedHashMap<Int, Int>(siblingFaces.size)
         val usedKf = HashSet<Int>(keyframeFaces.size)
         for (sf in siblingFaces) {
             val sBox = PersonMemoryEngine.FaceBox(sf.left, sf.top, sf.right, sf.bottom)
             var bestKfIdx = -1
-            var bestIoU = SIBLING_MIN_IOU
+            var bestIoU = minIoU
             for (kf in keyframeFaces) {
                 if (kf.faceIndex in usedKf) continue
                 val kBox = PersonMemoryEngine.FaceBox(kf.left, kf.top, kf.right, kf.bottom)

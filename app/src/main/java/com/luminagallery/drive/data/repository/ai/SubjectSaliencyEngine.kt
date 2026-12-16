@@ -124,6 +124,55 @@ internal object SubjectSaliencyScorer {
         return maxOf(faceMean, torsoContribution).coerceIn(0f, 1f)
     }
 
+    /**
+     * Mask-verified face + torso saliency: when YOLO11-seg supplies an instance pixel mask for the
+     * face's matched person, samples torso saliency strictly inside the person's own pixel mask
+     * rather than a fixed rectangle below the chin, eliminating shoulder-bleed from foreground peers!
+     */
+    fun scoreFaceSubjectSaliencyWithMask(
+        mask: FloatArray,
+        maskWidth: Int,
+        maskHeight: Int,
+        box: PersonMemoryEngine.FaceBox,
+        person: SemanticSegmentationEngine.ScenePerson?
+    ): Float {
+        if (person == null || person.mask == null || person.maskWidth < 4 || person.maskHeight < 4) {
+            return scoreFaceSubjectSaliency(mask, maskWidth, maskHeight, box)
+        }
+        if (maskWidth <= 0 || maskHeight <= 0 || mask.size < maskWidth * maskHeight || !box.isValidBox) {
+            return -1f
+        }
+        val faceMean = meanInRect(mask, maskWidth, maskHeight, box.left, box.top, box.right, box.bottom)
+        val pMask = person.mask
+        val pmW = person.maskWidth
+        val pmH = person.maskHeight
+        val pBox = person.box
+        var sum = 0.0
+        var wSum = 0.0
+        for (my in 0 until pmH) {
+            val ny = pBox.top + ((my + 0.5f) / pmH) * pBox.height
+            if (ny < box.bottom || ny > (box.bottom + box.height * 2.6f).coerceAtMost(1f)) continue
+            val sy = (ny * maskHeight).toInt().coerceIn(0, maskHeight - 1)
+            val sRow = sy * maskWidth
+            val mRow = my * pmW
+            for (mx in 0 until pmW) {
+                val prob = pMask[mRow + mx]
+                if (prob < 0.45f) continue
+                val nx = pBox.left + ((mx + 0.5f) / pmW) * pBox.width
+                val sx = (nx * maskWidth).toInt().coerceIn(0, maskWidth - 1)
+                sum += mask[sRow + sx].toDouble() * prob.toDouble()
+                wSum += prob.toDouble()
+            }
+        }
+        val torsoMean = if (wSum >= 3.0) (sum / wSum).toFloat() else faceMean
+        val torsoContribution = if (faceMean >= 0.22f) {
+            torsoMean * 0.92f
+        } else {
+            minOf(torsoMean * 0.45f, faceMean * 2.0f + 0.08f)
+        }
+        return maxOf(faceMean, torsoContribution).coerceIn(0f, 1f)
+    }
+
     /** Fraction of pixels in a normalized `[0..1]` saliency mask that belong to the salient foreground (`>= 0.50`). */
     fun foregroundCoverageFraction(mask: FloatArray): Float {
         if (mask.isEmpty()) return 0f
@@ -182,6 +231,13 @@ internal class SubjectSaliencyEngine(private val context: Context) {
         fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
             if (hasNoForegroundSubject) 0f
             else SubjectSaliencyScorer.scoreFaceSubjectSaliency(values, width, height, box)
+
+        fun scoreFaceWithPerson(
+            box: PersonMemoryEngine.FaceBox,
+            person: SemanticSegmentationEngine.ScenePerson?
+        ): Float =
+            if (hasNoForegroundSubject) 0f
+            else SubjectSaliencyScorer.scoreFaceSubjectSaliencyWithMask(values, width, height, box, person)
     }
 
     private val env get() = OrtEnvironment.getEnvironment()
@@ -246,17 +302,21 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                 unavailable = true
                 return null
             }
-            OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(
-                    opts,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    minimizeMemory = true
-                )
-                val created = env.createSession(file.absolutePath, opts)
-                inputName = created.inputNames.firstOrNull() ?: "input.1"
-                session = created
-                created
-            }
+            // Enable CPU arena on normal-RAM devices (~21.5% faster U2-Net-P: 463ms -> 363ms) while
+            // staying low-RSS on low-RAM phones and avoiding XNNPACK on bilinear Resize graphs.
+            val created = OnnxRuntimeSupport.createSessionWithFallback(
+                env = env,
+                modelPath = file.absolutePath,
+                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                enableXnnpack = false,
+                enableNnapi = false,
+                isQuantizedInt8 = false,
+                hasStaticShape = true,
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+            )
+            inputName = created.inputNames.firstOrNull() ?: "input.1"
+            session = created
+            created
         } catch (oom: OutOfMemoryError) {
             Log.w("SubjectSaliency", "U2NetP OOM — falling back to geometric salience", oom)
             null

@@ -6752,27 +6752,39 @@ class SmartRecognitionTest {
         )
 
         // 6. Guard ORT 1.32.0 selective XNNPACK & NNAPI gates:
-        //    - Float models without dynamic Resize (e.g. glintr100_fp16, EdgeSAM) use XNNPACK;
-        //    - Dynamic-Resize models (SCRFD, RMBG) keep enableXnnpack=false;
+        //    - Static-shape float models without dynamic Resize/Softmax (e.g. edge_sam_3x_encoder) use XNNPACK;
+        //    - Dynamic-shape models (edge_sam_3x_decoder opset-11 Softmax, SCRFD, RMBG, glintr100 dynamic batch)
+        //      must stay off XNNPACK to avoid native SIGSEGV/SIGABRT in XNNPACK kernels;
         //    - INT8 models stay on ARM64 MLAS CPU EP; NNAPI requires static float + API 29..34.
         assertTrue(
             com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldAttachXnnpack(
                 enableXnnpack = true,
-                isQuantizedInt8 = false
+                isQuantizedInt8 = false,
+                hasStaticShape = true
+            )
+        )
+        assertFalse(
+            "Dynamic-shape models (e.g. edge_sam_3x_decoder opset-11 Softmax) must never attach XNNPACK",
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldAttachXnnpack(
+                enableXnnpack = true,
+                isQuantizedInt8 = false,
+                hasStaticShape = false
             )
         )
         assertFalse(
             "Dynamic-Resize opt-out models (SCRFD-10G / RMBG-1.4) must stay off XNNPACK",
             com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldAttachXnnpack(
                 enableXnnpack = false,
-                isQuantizedInt8 = false
+                isQuantizedInt8 = false,
+                hasStaticShape = true
             )
         )
         assertFalse(
             "INT8 QDQ models must stay on ARM64 MLAS CPU EP",
             com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldAttachXnnpack(
                 enableXnnpack = true,
-                isQuantizedInt8 = true
+                isQuantizedInt8 = true,
+                hasStaticShape = true
             )
         )
         assertTrue(

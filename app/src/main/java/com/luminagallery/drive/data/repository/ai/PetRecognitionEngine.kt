@@ -883,7 +883,10 @@ object PetRecognitionEngine {
             return null
         }
 
-        // Universal wild-species, farm-livestock & plush teddy-bear vetoes
+        // Universal wild-species, farm-livestock & plush teddy-bear vetoes.
+        // When SigLIP 2 PetJury will verify a localized YOLO cat/dog crop, defer moderate plush-teddy
+        // spillover (fluffy Poodles/Bichons/Pomeranians/Persians) and moderate SMALL_MAMMAL spillover
+        // (sleek Dachshunds/Whippets/Sphynx cats) to SigLIP 2 instead of hard-killing pre-Jury!
         if (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_HORSE ||
             semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_SHEEP ||
             semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_COW ||
@@ -892,7 +895,10 @@ object PetRecognitionEngine {
             semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_ZEBRA ||
             semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_GIRAFFE
         ) return null
-        if (probs.size > 850 && probs[850] >= 0.25f) return null
+        val teddyVetoCeil = if (deferWildToJury && isLocalizedCrop && semIsDomesticMammal &&
+            semanticScore >= 0.40f && (dogMass + catMass) >= 0.16f
+        ) 0.58f else 0.25f
+        if (probs.size > 850 && probs[850] >= teddyVetoCeil) return null
         val minorWildCeil = if (juryVerifiedStrongDomesticCatOrDog) minorSpilloverCap else 0.05f
         val minorReptileBirdCeil = if (juryVerifiedStrongDomesticCatOrDog) minorSpilloverCap else 0.08f
         val primateVetoCeil = when {
@@ -902,7 +908,10 @@ object PetRecognitionEngine {
         }
         if (analysis.primateMass >= primateVetoCeil) return null
         if (analysis.massOf(AnimalTaxonomy.Group.HOOFED) >= 0.05f) return null
-        if (analysis.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) >= 0.06f) return null
+        val smallMammalVetoCeil = if (deferWildToJury && isLocalizedCrop && semIsDomesticMammal &&
+            semanticScore >= 0.42f && (dogMass + catMass) >= 0.28f
+        ) 0.22f else 0.06f
+        if (analysis.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) >= smallMammalVetoCeil) return null
         if (analysis.massOf(AnimalTaxonomy.Group.PANDA) >= minorWildCeil) return null
         if (analysis.massOf(AnimalTaxonomy.Group.HORSE) >= minorWildCeil) return null
         if (analysis.massOf(AnimalTaxonomy.Group.MARINE_MAMMAL) >= minorWildCeil) return null
@@ -1198,15 +1207,33 @@ object PetRecognitionEngine {
             }
 
             AnimalTaxonomy.Group.BIRD -> {
-                // ONLY accept domestic pet parrots (African grey, macaw, cockatoo, lorikeet);
-                // strictly reject wild birds, ducks, gulls, raptors, owls, and pigeons!
+                // Accept domestic pet parrots (African grey, macaw, cockatoo, lorikeet) and — when
+                // SigLIP 2 PetJury is active on a localized YOLO bird crop — allow small colorful pet
+                // cage/shoulder birds (budgies, parakeets, cockatiels, lovebirds, canaries) whose
+                // ImageNet probability spreads across parrot + small finch/bee-eater classes, while
+                // keeping wild raptors, waterfowl, poultry, crows, owls, gulls, and waders strictly vetoed!
                 var parrotMass = 0f
                 for (idx in PARROT_INDEX_START..PARROT_INDEX_END) parrotMass += probs[idx].coerceAtLeast(0f)
                 val nonParrotBirdMass = (birdMass - parrotMass).coerceAtLeast(0f)
+                val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.48f && lbl in BIRD_CONFIRM_MLKIT_LABELS }
+                if (deferWildToJury && isLocalizedCrop && semIsBird && semanticScore >= 0.34f) {
+                    var smallCageBirdPlausibleMass = parrotMass
+                    for (idx in 11..16) smallCageBirdPlausibleMass += probs[idx].coerceAtLeast(0f)
+                    smallCageBirdPlausibleMass += probs[92].coerceAtLeast(0f) +
+                        probs[94].coerceAtLeast(0f) + probs[95].coerceAtLeast(0f)
+                    val explicitWildOutdoorBirdMass = (birdMass - smallCageBirdPlausibleMass).coerceAtLeast(0f)
+                    val plausiblePetBird = explicitWildOutdoorBirdMass < 0.10f && (
+                        parrotMass >= 0.14f ||
+                            (birdMass >= 0.28f && parrotMass >= 0.05f) ||
+                            (birdMass >= 0.36f && mlConfirmed)
+                        )
+                    if (plausiblePetBird) {
+                        return PetDetection(PetSpecies.BIRD, max(parrotMass, birdMass * 0.72f))
+                    }
+                }
                 val minParrotShare = if (isLocalizedCrop && semIsBird) 0.66f else 0.72f
                 val maxNonParrot = if (isLocalizedCrop && semIsBird) 0.15f else 0.12f
                 if (nonParrotBirdMass >= maxNonParrot || analysis.parrotShareOfBirds < minParrotShare) return null
-                val mlConfirmed = lowerMl.any { (lbl, conf) -> conf >= 0.48f && lbl in BIRD_CONFIRM_MLKIT_LABELS }
                 val minRequired = when {
                     isLocalizedCrop && semIsBird && hasConfirmedSameSpeciesPeer -> 0.28f
                     isLocalizedCrop && semIsBird && semanticScore >= 0.30f -> 0.36f
@@ -2553,7 +2580,7 @@ object PetRecognitionEngine {
         return zeroMismatchedBreedSlice(embedding)
     }
 
-    private fun isCrossDimMammalPair(aDim: Int, bDim: Int): Boolean =
+    internal fun isCrossDimMammalPair(aDim: Int, bDim: Int): Boolean =
         (aDim == PET_DINOV2_EMBEDDING_DIM && isHybridPetEmbedding(bDim)) ||
             (bDim == PET_DINOV2_EMBEDDING_DIM && isHybridPetEmbedding(aDim))
 

@@ -1824,7 +1824,7 @@ internal class SemanticSearchEngine(private val context: Context) {
                 env = env,
                 modelPath = file.absolutePath,
                 intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                enableXnnpack = !isSigLip2Active,
+                enableXnnpack = false,
                 enableNnapi = false,
                 isQuantizedInt8 = isSigLip2Active,
                 hasStaticShape = false,
@@ -2156,7 +2156,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         val tightScores: FloatArray?,
         val wideScores: FloatArray?,
         val temperature: Float,
-        val ageAssessment: SubjectVerificationJury.FaceAgeAssessment? = null
+        val ageAssessment: SubjectVerificationJury.FaceAgeAssessment? = null,
+        val isBackOfHeadHair: Boolean = false
     ) {
         fun reevaluateWithDepth(
             isDepthFlatPlane: Boolean,
@@ -2248,6 +2249,17 @@ internal class SemanticSearchEngine(private val context: Context) {
         } else {
             null
         }
+        // Zero-cost back-of-head / hair-blob check reusing `tightVec` (eliminates a redundant
+        // ~158 ms SigLIP 2 vision pass on every weak/non-SCRFD candidate!).
+        val isBackOfHeadHair = if (tightVec != null) {
+            val realVec = cachedRealFacePromptVec
+            val hairVec = cachedBackOfHeadHairPromptVec
+            if (realVec != null && hairVec != null) {
+                val realScore = FaceClusteringEngine.cosineSimilarity(tightVec, realVec)
+                val hairScore = FaceClusteringEngine.cosineSimilarity(tightVec, hairVec)
+                SemanticEmbeddingCodec.isBackOfHeadHairScore(realScore, hairScore, isSigLip2 = isSigLip2Active)
+            } else false
+        } else false
         val skipWideCrop = allowTightFastPath &&
             !isDepthFlatPlane &&
             hasStrongLivingCorroboration &&
@@ -2266,7 +2278,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             hasStrongLivingCorroboration = hasStrongLivingCorroboration,
             temperature = temp
         )
-        return FaceJuryEvaluation(verdict, tightScores, wideScores, temp, ageAssessment)
+        return FaceJuryEvaluation(verdict, tightScores, wideScores, temp, ageAssessment, isBackOfHeadHair)
     }
 
     /**
@@ -2334,6 +2346,40 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
+     * Zero-cost (`~0.01 ms`) SigLIP 2 whole-photo printed-depiction / poster / TV screen scene cue
+     * scored directly from the already-computed [semanticBlob], wiring `QwenRoleReasonerCore.isPosterCue`
+     * with real semantic evidence instead of ML Kit labels alone.
+     */
+    fun isPrintedDepictionSceneFromBlob(semanticBlob: ByteArray): Boolean {
+        if (!isAvailable || !isSigLip2Active || semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
+            semanticBlob.size != embeddingDim
+        ) {
+            return false
+        }
+        ensureAllStaticPromptVectors()
+        val faceBank = cachedFaceJuryVecs ?: return false
+        val pplVecs = cachedPeopleSubjectSceneVecs ?: return false
+        if (pplVecs.isEmpty()) return false
+        val printedScore = maxOf(
+            SemanticEmbeddingCodec.scoreQueryAgainstInt8(
+                faceBank[SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal], semanticBlob
+            ),
+            SemanticEmbeddingCodec.scoreQueryAgainstInt8(
+                faceBank[SubjectVerificationJury.FaceConcept.SCREEN.ordinal], semanticBlob
+            ),
+            SemanticEmbeddingCodec.scoreQueryAgainstInt8(
+                faceBank[SubjectVerificationJury.FaceConcept.ILLUSTRATION.ordinal], semanticBlob
+            )
+        )
+        var maxReal = Float.NEGATIVE_INFINITY
+        for (v in pplVecs) {
+            val s = SemanticEmbeddingCodec.scoreQueryAgainstInt8(v, semanticBlob)
+            if (s > maxReal) maxReal = s
+        }
+        return printedScore >= 0.085f && (printedScore - maxReal) >= 0.012f
+    }
+
+    /**
      * Zero-shot SigLIP 2 developmental age classifier on a single face box (used by interactive
      * tap-to-scan when [evaluateFaceWithJury] was not already invoked).
      */
@@ -2392,7 +2438,9 @@ internal class SemanticSearchEngine(private val context: Context) {
         claimedSpecies: PetRecognitionEngine.PetSpecies,
         hasLivestockOrZooInScene: Boolean = false,
         allowTightFastPath: Boolean = true,
-        strongDualDetectorConfirmation: Boolean = false
+        strongDualDetectorConfirmation: Boolean = false,
+        isOnPrintSurface: Boolean = false,
+        isDepthFlatPlane: Boolean = false
     ): SubjectVerificationJury.PetVerdict? {
         if (!isAvailable || !petBox.isValidBox) return null
         ensureAllStaticPromptVectors()
@@ -2404,6 +2452,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         val claimedConcept = SubjectVerificationJury.petConceptFor(claimedSpecies)
         val skipWideCrop = allowTightFastPath &&
             !hasLivestockOrZooInScene &&
+            !isOnPrintSurface &&
+            !isDepthFlatPlane &&
             SubjectVerificationJury.isTightPetUnmistakablyDomestic(tightScores, claimedConcept, temp)
         val wideVec = if (skipWideCrop) {
             null
@@ -2412,14 +2462,82 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
         val wideScores = wideVec?.let { scoreConceptBank(it, bank, subBanks, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT) }
         if (tightScores == null && wideScores == null) return null
+        // Zero-cost (`~0.01 ms`) printed/screen/cartoon pet check reusing the already-encoded
+        // tight & wide vectors against the cached FaceConcept depiction prompts!
+        val isPrintedOrScreenDepiction = evaluatePetDepictionFromVectors(
+            tightVec = tightVec,
+            wideVec = wideVec,
+            tightScores = tightScores,
+            wideScores = wideScores,
+            isOnPrintSurface = isOnPrintSurface,
+            isDepthFlatPlane = isDepthFlatPlane
+        )
         return SubjectVerificationJury.judgePet(
             tightScores = tightScores,
             wideScores = wideScores,
             claimed = claimedConcept,
             hasLivestockOrZooInScene = hasLivestockOrZooInScene,
             temperature = temp,
-            strongDualDetectorConfirmation = strongDualDetectorConfirmation
+            strongDualDetectorConfirmation = strongDualDetectorConfirmation,
+            isPrintedOrScreenDepiction = isPrintedOrScreenDepiction,
+            isDepthFlatPlane = isDepthFlatPlane
         )
+    }
+
+    private fun evaluatePetDepictionFromVectors(
+        tightVec: FloatArray?,
+        wideVec: FloatArray?,
+        tightScores: FloatArray?,
+        wideScores: FloatArray?,
+        isOnPrintSurface: Boolean,
+        isDepthFlatPlane: Boolean
+    ): Boolean {
+        val faceBank = cachedFaceJuryVecs ?: return isOnPrintSurface && isDepthFlatPlane
+        val subBanks = cachedFaceJurySubVecs
+        val depictionConcepts = intArrayOf(
+            SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal,
+            SubjectVerificationJury.FaceConcept.SCREEN.ordinal,
+            SubjectVerificationJury.FaceConcept.ILLUSTRATION.ordinal,
+            SubjectVerificationJury.FaceConcept.CARTOON.ordinal
+        )
+        fun maxDepictionCos(vec: FloatArray?): Float {
+            if (vec == null) return -1f
+            val faceScores = scoreConceptBank(vec, faceBank, subBanks)
+            var best = -1f
+            for (idx in depictionConcepts) {
+                if (idx < faceScores.size && faceScores[idx] > best) best = faceScores[idx]
+            }
+            return best
+        }
+        fun maxDomesticCos(scores: FloatArray?): Float {
+            if (scores == null) return -1f
+            var best = -1f
+            for (i in 0 until DOMESTIC_PET_CONCEPT_COUNT.coerceAtMost(scores.size)) {
+                if (scores[i] > best) best = scores[i]
+            }
+            return best
+        }
+        val tightDep = maxDepictionCos(tightVec)
+        val wideDep = maxDepictionCos(wideVec)
+        val tightDom = maxDomesticCos(tightScores)
+        val wideDom = maxDomesticCos(wideScores)
+        val depFloor = if (isSigLip2Active) 0.088f else 0.215f
+        val uncorroboratedDepFloor = if (isSigLip2Active) 0.115f else 0.250f
+        val marginUncorroborated = if (isSigLip2Active) 0.035f else 0.050f
+        val marginCorroborated = if (isSigLip2Active) 0.004f else 0.010f
+        // Without physical print/screen/flat-plane corroboration, NEVER let a background TV/poster in
+        // `wideDep` alone veto a 3D living pet; require the tight pet crop itself to be unmistakably
+        // a printed/cartoon/screen depiction (`+0.035` margin over domestic pet)!
+        if (tightDep >= uncorroboratedDepFloor && tightDom >= 0f && (tightDep - tightDom) >= marginUncorroborated) {
+            return true
+        }
+        if ((isOnPrintSurface || isDepthFlatPlane) &&
+            ((wideDep >= depFloor * 0.85f && wideDom >= 0f && wideDep >= wideDom + marginCorroborated) ||
+                (tightDep >= depFloor * 0.85f && tightDom >= 0f && tightDep >= tightDom + marginCorroborated))
+        ) {
+            return true
+        }
+        return isOnPrintSurface && isDepthFlatPlane && tightDom < (if (isSigLip2Active) 0.115f else 0.26f)
     }
 
     /** Single-crop Pet Jury verifier for already-cropped avatar bitmaps during cleanup migration. */

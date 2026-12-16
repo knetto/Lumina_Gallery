@@ -36,8 +36,40 @@ class SemanticSegmentationEngine(private val context: Context) {
 
     data class ScenePerson(
         val box: PersonMemoryEngine.FaceBox,
-        val score: Float
-    )
+        val score: Float,
+        val mask: FloatArray? = null,
+        val maskWidth: Int = 0,
+        val maskHeight: Int = 0
+    ) {
+        /** Mean YOLO person pixel probability inside [queryBox] (`-1f` when mask unavailable). */
+        fun maskCoverageInBox(queryBox: PersonMemoryEngine.FaceBox): Float {
+            val m = mask ?: return -1f
+            if (maskWidth < 4 || maskHeight < 4 || m.size < maskWidth * maskHeight || !box.isValidBox || !queryBox.isValidBox) {
+                return -1f
+            }
+            val bw = box.width.coerceAtLeast(1e-4f)
+            val bh = box.height.coerceAtLeast(1e-4f)
+            val u0 = ((queryBox.left - box.left) / bw).coerceIn(0f, 1f)
+            val v0 = ((queryBox.top - box.top) / bh).coerceIn(0f, 1f)
+            val u1 = ((queryBox.right - box.left) / bw).coerceIn(0f, 1f)
+            val v1 = ((queryBox.bottom - box.top) / bh).coerceIn(0f, 1f)
+            if (u1 <= u0 || v1 <= v0) return 0f
+            val x0 = (u0 * maskWidth).toInt().coerceIn(0, maskWidth - 1)
+            val y0 = (v0 * maskHeight).toInt().coerceIn(0, maskHeight - 1)
+            val x1 = kotlin.math.ceil((u1 * maskWidth).toDouble()).toInt().coerceIn(x0 + 1, maskWidth)
+            val y1 = kotlin.math.ceil((v1 * maskHeight).toDouble()).toInt().coerceIn(y0 + 1, maskHeight)
+            var sum = 0f
+            var count = 0
+            for (y in y0 until y1) {
+                val row = y * maskWidth
+                for (x in x0 until x1) {
+                    sum += m[row + x]
+                    count++
+                }
+            }
+            return if (count > 0) (sum / count).coerceIn(0f, 1f) else 0f
+        }
+    }
 
     data class SceneAnimal(
         val box: PersonMemoryEngine.FaceBox,
@@ -65,7 +97,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val cocoClassId: Int = COCO_CLASS_DOG,
         val foregroundMask: FloatArray? = null,
         val maskWidth: Int = 0,
-        val maskHeight: Int = 0
+        val maskHeight: Int = 0,
+        val rawProtoMaxDimPx: Float = 0f
     )
 
     data class TracedAnimalResult(
@@ -1331,10 +1364,40 @@ class SemanticSegmentationEngine(private val context: Context) {
         }
     }
 
+    private fun decodeCompactPersonMaskLocked(
+        snap: InferenceSnapshot,
+        inst: RawInstance,
+        gridSize: Int = PERSON_COMPACT_MASK_GRID
+    ): FloatArray? {
+        val b = inst.origBox
+        if (!b.isValidBox || gridSize < 4) return null
+        val out = FloatArray(gridSize * gridSize)
+        val pW = snap.protoW
+        val pH = snap.protoH
+        val pC = snap.protoChannels
+        val invIn = 1f / snap.inputSize.toFloat().coerceAtLeast(1f)
+        for (gy in 0 until gridSize) {
+            val ny = b.top + ((gy + 0.5f) / gridSize) * b.height
+            val py = (((snap.padY + ny * snap.drawH) * invIn) * pH).toInt().coerceIn(0, pH - 1)
+            val rowOff = gy * gridSize
+            for (gx in 0 until gridSize) {
+                val nx = b.left + ((gx + 0.5f) / gridSize) * b.width
+                val px = (((snap.padX + nx * snap.drawW) * invIn) * pW).toInt().coerceIn(0, pW - 1)
+                val base = (py * pW + px) * pC
+                var logit = 0f
+                for (c in 0 until pC) {
+                    logit += inst.maskCoefs[c] * readDequantized(snap.protosBuf, snap.protosSpec, base + c)
+                }
+                out[rowOff + gx] = (1f / (1f + exp(-logit.coerceIn(-12f, 12f))))
+            }
+        }
+        return out
+    }
+
     /**
-     * Runs a single fast YOLOv8n-seg scene pass returning all detected `person`, `animal`, and
-     * `teddy bear / plush` instances. Cached weakly on [bitmap] so an immediately following
-     * [detectAnimalRegions] call on the same photo reuses the exact tensors in 0ms!
+     * Runs a single fast YOLO11-seg scene pass returning all detected `person` (with lightweight
+     * `24×24` pixel instance masks decoded in `< 0.04 ms/person` from the already-computed proto
+     * tensor), `animal`, and `teddy bear / plush` instances. Cached weakly on [bitmap]!
      */
     fun analyzeScene(bitmap: Bitmap): SceneOverview? {
         if (bitmap.width < 48 || bitmap.height < 48) return null
@@ -1347,7 +1410,16 @@ class SemanticSegmentationEngine(private val context: Context) {
                 minTeddyScore = 0.35f
             ) ?: return null
             return SceneOverview(
-                persons = snap.persons.map { ScenePerson(it.origBox, it.score) },
+                persons = snap.persons.map { inst ->
+                    val pMask = decodeCompactPersonMaskLocked(snap, inst)
+                    ScenePerson(
+                        box = inst.origBox,
+                        score = inst.score,
+                        mask = pMask,
+                        maskWidth = if (pMask != null) PERSON_COMPACT_MASK_GRID else 0,
+                        maskHeight = if (pMask != null) PERSON_COMPACT_MASK_GRID else 0
+                    )
+                },
                 animals = snap.animals.map { SceneAnimal(it.origBox, it.score, it.classId) },
                 teddyBears = snap.teddyBears.map { ScenePerson(it.origBox, it.score) }
             )
@@ -1369,9 +1441,21 @@ class SemanticSegmentationEngine(private val context: Context) {
         val objects = if (allowTeddySurfaceVeto) snap.printSurfaces + snap.teddyBears else snap.printSurfaces
         for (surface in objects) {
             val box = surface.origBox
+            val isScreenOrBookSurface = surface.classId == COCO_CLASS_TV ||
+                surface.classId == COCO_CLASS_LAPTOP ||
+                surface.classId == COCO_CLASS_CELL_PHONE ||
+                surface.classId == COCO_CLASS_BOOK
             val covered = faces.filter { face ->
-                if (bestPersonScoreForFace(face, persons) >= 0.45f || !face.isValidBox ||
-                    boxIntersectionArea(face, box) < face.area * 0.95f) return@filter false
+                if (!face.isValidBox || boxIntersectionArea(face, box) < face.area * 0.95f) return@filter false
+                // A living person standing IN FRONT of a TV/book extends well outside the screen bezel,
+                // whereas a TV actor or book-cover portrait's YOLO person box sits inside the surface!
+                val matchingLivingOutsideSurface = persons.any { p ->
+                    p.score >= 0.45f &&
+                        faceMatchesPersonHeadZone(face, p.box) &&
+                        (!isScreenOrBookSurface ||
+                            (boxIntersectionArea(p.box, box) / p.box.area.coerceAtLeast(1e-6f)) < 0.82f)
+                }
+                if (matchingLivingOutsideSurface) return@filter false
                 // Sample foreground pixels across the face. The enclosing rectangle can
                 // also contain people standing beside the object or crossing in front of it.
                 var logitSum = 0f
@@ -1407,6 +1491,56 @@ class SemanticSegmentationEngine(private val context: Context) {
     }
 
     /**
+     * Reuses the cached YOLO11-seg snapshot (`0 ms` neural cost) to flag pets depicted inside a
+     * TV, laptop, phone screen, or printed book/poster surface so screen/calendar animals never
+     * pollute the user's real Pets clusters.
+     */
+    internal fun findPetsOnPrintSurfaces(
+        bitmap: Bitmap,
+        petBoxes: List<PersonMemoryEngine.FaceBox>
+    ): Set<PersonMemoryEngine.FaceBox> = synchronized(inferenceLock) {
+        if (petBoxes.isEmpty() || !ensureInitialized()) return@synchronized emptySet()
+        val snap = runInferenceLocked(bitmap, 0.22f, 0.30f, 0.28f) ?: return@synchronized emptySet()
+        val surfaces = snap.printSurfaces.filter {
+            it.classId == COCO_CLASS_TV ||
+                it.classId == COCO_CLASS_LAPTOP ||
+                it.classId == COCO_CLASS_CELL_PHONE ||
+                it.classId == COCO_CLASS_BOOK
+        }
+        if (surfaces.isEmpty()) return@synchronized emptySet()
+        val found = mutableSetOf<PersonMemoryEngine.FaceBox>()
+        for (surface in surfaces) {
+            val sBox = surface.origBox
+            for (pet in petBoxes) {
+                if (!pet.isValidBox) continue
+                val containment = boxIntersectionArea(pet, sBox) / pet.area.coerceAtLeast(1e-6f)
+                if (containment < 0.86f) continue
+                var logitSum = 0f
+                var positive = 0
+                var total = 0
+                for (u in SURFACE_SAMPLES) for (v in SURFACE_SAMPLES) {
+                    val x = pet.left + u * pet.width
+                    val y = pet.top + v * pet.height
+                    val px = ((snap.padX + x * snap.drawW) * snap.protoW / snap.inputSize).toInt().coerceIn(0, snap.protoW - 1)
+                    val py = ((snap.padY + y * snap.drawH) * snap.protoH / snap.inputSize).toInt().coerceIn(0, snap.protoH - 1)
+                    val base = (py * snap.protoW + px) * snap.protoChannels
+                    var logit = 0f
+                    for (c in surface.maskCoefs.indices) {
+                        logit += surface.maskCoefs[c] * readDequantized(snap.protosBuf, snap.protosSpec, base + c)
+                    }
+                    if (logit >= 0f) positive++
+                    logitSum += logit
+                    total++
+                }
+                if (positive >= total - 1 && (logitSum / total.coerceAtLeast(1)) >= 0.85f) {
+                    found.add(pet)
+                }
+            }
+        }
+        found
+    }
+
+    /**
      * Locates pixel-tight individual animal bounding boxes on [bitmap], cleanly separated from
      * any human owners (`COCO person=0`), peer pets, and high-contrast background rims!
      */
@@ -1430,6 +1564,10 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val traced = decodeAndTraceInstanceLocked(snap, bitmap, inst, humanFaceBoxes)
                 val box = traced?.tightBox ?: inst.origBox
                 if (!box.isValidBox || box.width < 0.045f || box.height < 0.045f) continue
+                val rawProtoMax = max(
+                    box.width * snap.drawW * snap.protoW / snap.inputSize.toFloat().coerceAtLeast(1f),
+                    box.height * snap.drawH * snap.protoH / snap.inputSize.toFloat().coerceAtLeast(1f)
+                )
                 out.add(
                     SemanticAnimalRegion(
                         box = box,
@@ -1440,7 +1578,8 @@ class SemanticSegmentationEngine(private val context: Context) {
                         cocoClassId = inst.classId,
                         foregroundMask = traced?.foregroundMask,
                         maskWidth = traced?.maskWidth ?: 0,
-                        maskHeight = traced?.maskHeight ?: 0
+                        maskHeight = traced?.maskHeight ?: 0,
+                        rawProtoMaxDimPx = rawProtoMax
                     )
                 )
             }
@@ -1847,12 +1986,17 @@ class SemanticSegmentationEngine(private val context: Context) {
     }
 
     companion object {
+        private const val PERSON_COMPACT_MASK_GRID = 24
         private const val COCO_CLASS_BUS = 5
         private const val COCO_CLASS_BOTTLE = 39
         private const val COCO_CLASS_CUP = 41
+        private const val COCO_CLASS_TV = 62
+        private const val COCO_CLASS_LAPTOP = 63
         private const val COCO_CLASS_CELL_PHONE = 67
+        private const val COCO_CLASS_BOOK = 73
         private val PRINT_SURFACE_CLASSES = intArrayOf(
-            COCO_CLASS_BUS, COCO_CLASS_BOTTLE, COCO_CLASS_CUP, 62, 63, COCO_CLASS_CELL_PHONE, 73
+            COCO_CLASS_BUS, COCO_CLASS_BOTTLE, COCO_CLASS_CUP,
+            COCO_CLASS_TV, COCO_CLASS_LAPTOP, COCO_CLASS_CELL_PHONE, COCO_CLASS_BOOK
         ) // bus, bottle, cup, TV, laptop, cell phone, book
         private val SURFACE_SAMPLES = floatArrayOf(0.20f, 0.50f, 0.80f)
 
@@ -1967,9 +2111,133 @@ class SemanticSegmentationEngine(private val context: Context) {
         }
 
         /**
-         * Returns the normalized body height of the best YOLOv8n-seg `person` wrapping [faceBox],
-         * allowing foreground salience to separate full-height primary subjects from tiny distant
-         * crowd bystanders peeking behind shoulders!
+         * Result of 1-to-1 mask-verified, depth-consistent face-to-person matching: prevents a tiny
+         * distant background head peeking over a foreground subject's shoulder from stealing the
+         * foreground person's `matchedPersonHeight` or `yoloPersonScore`!
+         */
+        data class FacePersonMatch(
+            val person: ScenePerson,
+            val maskCoverage: Float,
+            val fitScore: Float
+        )
+
+        /**
+         * Computes an optimal 1-to-1 greedy-bipartite matching between all detected [faceBoxes]
+         * (keyed by face index) and YOLO11-seg [persons], enforcing:
+         *  - Anatomical head-to-body ratio (`ph / faceH <= 11.2f` upright; rejecting 15-heads-tall giants),
+         *  - Pixel-mask ownership (`person.maskCoverageInBox(face) >= 0.20f` when pixel masks exist),
+         *  - 3D depth consistency (`|faceDepth - personDepth| <= 0.26f` when depth map is available),
+         *  - Strict 1-to-1 exclusivity so each YOLO person belongs to at most ONE face!
+         */
+        internal fun matchFacesToScenePersons(
+            faceBoxes: Map<Int, PersonMemoryEngine.FaceBox>,
+            persons: List<ScenePerson>,
+            depthMap: DepthSubjectEngine.DepthMap? = null,
+            upsideDownFaceIds: Set<Int> = emptySet()
+        ): Map<Int, FacePersonMatch> {
+            if (faceBoxes.isEmpty() || persons.isEmpty()) return emptyMap()
+            val personDepths = if (depthMap != null) {
+                FloatArray(persons.size) { i -> depthMap.estimatePersonDepth(persons[i]) }
+            } else null
+            val faceDepths = if (depthMap != null) {
+                faceBoxes.mapValues { (_, b) -> depthMap.scoreFace(b) }
+            } else emptyMap()
+
+            data class CandidateEdge(
+                val faceIdx: Int,
+                val personIdx: Int,
+                val maskCov: Float,
+                val fitScore: Float
+            )
+            val edges = ArrayList<CandidateEdge>(faceBoxes.size * 2)
+            for ((faceIdx, faceBox) in faceBoxes) {
+                if (!faceBox.isValidBox) continue
+                val faceW = faceBox.width.coerceAtLeast(1e-4f)
+                val faceH = faceBox.height.coerceAtLeast(1e-4f)
+                val isUpsideDown = faceIdx in upsideDownFaceIds
+                val fDepth = faceDepths[faceIdx] ?: -1f
+                for (pIdx in persons.indices) {
+                    val p = persons[pIdx]
+                    if (!faceMatchesPersonHeadZone(faceBox, p.box, isUpsideDown)) continue
+                    val pw = p.box.width.coerceAtLeast(1e-4f)
+                    val ph = p.box.height.coerceAtLeast(1e-4f)
+                    val maskCov = p.maskCoverageInBox(faceBox)
+                    if (maskCov in 0f..0.18f) continue
+
+                    val isHorizontalBody = pw > ph * 1.15f
+                    val heightRatio = ph / faceH
+                    // SCRFD tight face boxes are ~70% of full head height, so full-length standing
+                    // adults naturally span 8..13.5x face height when their YOLO pixel mask confirms
+                    // the head (maskCov >= 0.45); keep unmasked/weak-mask boxes tighter at 11.5x!
+                    val maxHeightRatio = if (maskCov >= 0.45f) 14.5f else 11.5f
+                    if (!isHorizontalBody && heightRatio > maxHeightRatio) continue
+                    val widthRatio = pw / faceW
+                    if (!isHorizontalBody && widthRatio > 9.5f) continue
+
+                    val pDepth = personDepths?.get(pIdx) ?: -1f
+                    var depthFactor = 1.0f
+                    if (fDepth in 0f..1f && pDepth in 0f..1f) {
+                        val depthGap = abs(fDepth - pDepth)
+                        // A background face peeking behind a foreground torso (weak/absent mask fit)
+                        // cannot own that closer torso; when the person's own pixel mask strongly
+                        // covers the face (maskCov >= 0.45), allow extended arms/foreground legs
+                        // without hard-dropping the person's own body!
+                        if (maskCov < 0.45f && depthGap > 0.28f && pDepth > fDepth + 0.22f) continue
+                        depthFactor = when {
+                            depthGap <= 0.10f -> 1.10f
+                            depthGap <= 0.20f -> 0.95f
+                            else -> 0.72f
+                        }
+                    }
+
+                    val dxNorm = abs(faceBox.centerX - p.box.centerX) / pw
+                    val xFit = if (faceBox.centerX !in p.box.left..p.box.right) 0.25f
+                        else (1f - dxNorm * 1.15f).coerceIn(0.35f, 1.0f)
+                    val yFit = if (isHorizontalBody || isUpsideDown || heightRatio <= 3.5f) {
+                        1.0f
+                    } else {
+                        val yRel = (faceBox.centerY - p.box.top) / ph
+                        val baseY = when {
+                            yRel < 0f -> 0.35f
+                            yRel <= 0.24f -> 1.0f
+                            yRel <= 0.38f -> 0.80f
+                            else -> 0.45f
+                        }
+                        if (faceBox.top < p.box.top - faceH * 0.25f) baseY * 0.45f else baseY
+                    }
+                    val scaleFit = if (isHorizontalBody) {
+                        1.0f
+                    } else {
+                        val hFit = when {
+                            heightRatio in 1.2f..8.8f -> 1.0f
+                            heightRatio <= 10.2f -> 0.78f
+                            else -> 0.48f
+                        }
+                        if (widthRatio > 6.8f) hFit * 0.55f else hFit
+                    }
+                    val maskFactor = if (maskCov >= 0f) (0.55f + 0.55f * maskCov) else 1.0f
+                    // Prefer anatomical scale match + pixel mask fit + depth agreement over raw tall box size
+                    val fit = p.score * xFit * yFit * scaleFit * maskFactor * depthFactor
+                    edges.add(CandidateEdge(faceIdx, pIdx, maskCov, fit))
+                }
+            }
+            edges.sortByDescending { it.fitScore }
+            val usedFaces = HashSet<Int>(faceBoxes.size)
+            val usedPersons = HashSet<Int>(persons.size)
+            val result = HashMap<Int, FacePersonMatch>(faceBoxes.size)
+            for (e in edges) {
+                if (e.faceIdx in usedFaces || e.personIdx in usedPersons) continue
+                usedFaces.add(e.faceIdx)
+                usedPersons.add(e.personIdx)
+                result[e.faceIdx] = FacePersonMatch(persons[e.personIdx], e.maskCov, e.fitScore)
+            }
+            return result
+        }
+
+        /**
+         * Returns the normalized body height of the best YOLO11-seg `person` wrapping [faceBox],
+         * checking pixel-mask coverage when available and enforcing anatomical face-to-body proportions
+         * so tiny distant crowd bystanders peeking behind shoulders never steal foreground heights!
          */
         internal fun matchedPersonHeightForFace(
             faceBox: PersonMemoryEngine.FaceBox,
@@ -1985,9 +2253,12 @@ class SemanticSegmentationEngine(private val context: Context) {
                 if (!faceMatchesPersonHeadZone(faceBox, p.box, isUpsideDown)) continue
                 val pw = p.box.width.coerceAtLeast(1e-4f)
                 val ph = p.box.height.coerceAtLeast(1e-4f)
+                val maskCov = p.maskCoverageInBox(faceBox)
+                if (maskCov in 0f..0.18f) continue
                 val isHorizontalBody = pw > ph * 1.15f
                 val heightRatio = ph / faceH
-                if (!isHorizontalBody && heightRatio > 15.5f) continue
+                val maxHeightRatio = if (maskCov >= 0.45f) 14.5f else 11.5f
+                if (!isHorizontalBody && heightRatio > maxHeightRatio) continue
                 val widthRatio = pw / faceW
                 val dxNorm = abs(faceBox.centerX - p.box.centerX) / pw
                 val xFit = if (faceBox.centerX !in p.box.left..p.box.right) {
@@ -2011,13 +2282,14 @@ class SemanticSegmentationEngine(private val context: Context) {
                     1.0f
                 } else {
                     val hFit = when {
-                        heightRatio <= 10.5f -> 1.0f
-                        heightRatio <= 13.0f -> 0.75f
-                        else -> 0.45f
+                        heightRatio <= 9.2f -> 1.0f
+                        heightRatio <= 10.5f -> 0.72f
+                        else -> 0.42f
                     }
-                    if (widthRatio > 7.5f) hFit * 0.55f else hFit
+                    if (widthRatio > 7.2f) hFit * 0.55f else hFit
                 }
-                val rank = p.score * xFit * yFit * scaleFit * (0.85f + 0.15f * ph.coerceAtMost(1f))
+                val maskFactor = if (maskCov >= 0f) (0.55f + 0.55f * maskCov) else 1.0f
+                val rank = p.score * xFit * yFit * scaleFit * maskFactor * (0.85f + 0.15f * ph.coerceAtMost(1f))
                 if (rank > bestScore) {
                     bestScore = rank
                     bestHeight = p.box.height
@@ -2696,6 +2968,45 @@ class SemanticSegmentationEngine(private val context: Context) {
                 if (cy + 1 < height) {
                     val n = cur + width
                     if (!kept[n] && mask[n] >= threshold) { kept[n] = true; queue[tail++] = n }
+                }
+            }
+            val primaryPixels = tail
+            // Occluded multi-pet guard: when a foreground pet's torso bisects a background pet
+            // into two major halves (e.g. head + hindquarters), keep substantial secondary
+            // components (>= 18% of primary area, >= 20 pixels, high mean confidence >= 0.55)
+            // instead of amputating half the pet, while still rejecting tiny corner neighbor specks!
+            if (primaryPixels >= 32) {
+                val visited = kept.copyOf()
+                val minSecondaryPixels = max(20, (primaryPixels * 0.18f).toInt())
+                val compBuf = IntArray(total)
+                for (idx in 0 until total) {
+                    if (visited[idx] || mask[idx] < threshold) continue
+                    var cHead = 0
+                    var cTail = 0
+                    var probSum = 0f
+                    visited[idx] = true
+                    compBuf[cTail++] = idx
+                    while (cHead < cTail) {
+                        val cur = compBuf[cHead++]
+                        probSum += mask[cur]
+                        val cx = cur % width
+                        val cy = cur / width
+                        if (cx > 0 && !visited[cur - 1] && mask[cur - 1] >= threshold) {
+                            visited[cur - 1] = true; compBuf[cTail++] = cur - 1
+                        }
+                        if (cx + 1 < width && !visited[cur + 1] && mask[cur + 1] >= threshold) {
+                            visited[cur + 1] = true; compBuf[cTail++] = cur + 1
+                        }
+                        if (cy > 0 && !visited[cur - width] && mask[cur - width] >= threshold) {
+                            visited[cur - width] = true; compBuf[cTail++] = cur - width
+                        }
+                        if (cy + 1 < height && !visited[cur + width] && mask[cur + width] >= threshold) {
+                            visited[cur + width] = true; compBuf[cTail++] = cur + width
+                        }
+                    }
+                    if (cTail >= minSecondaryPixels && (probSum / cTail) >= 0.55f) {
+                        for (k in 0 until cTail) kept[compBuf[k]] = true
+                    }
                 }
             }
             // Dilate kept mask by 1 pixel so soft exterior fur alpha transitions stay smooth

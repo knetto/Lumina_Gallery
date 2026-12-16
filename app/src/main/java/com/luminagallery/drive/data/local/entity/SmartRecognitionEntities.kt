@@ -37,7 +37,9 @@ data class PersonClusterEntity(
     val minPhotoEpochMs: Long = 0L,
     val maxPhotoEpochMs: Long = 0L,
     val prototypesBlob: ByteArray = ByteArray(0),
-    val negativePrototypesBlob: ByteArray = ByteArray(0)
+    val negativePrototypesBlob: ByteArray = ByteArray(0),
+    @ColumnInfo(defaultValue = "0")
+    val embeddingModelVersion: Int = 0
 ) {
     val isPet: Boolean get() = entityKind != KIND_HUMAN
     val isInfantOrToddler: Boolean get() = ageBand == AGE_INFANT_OR_TODDLER
@@ -62,7 +64,8 @@ data class PersonClusterEntity(
             minPhotoEpochMs == other.minPhotoEpochMs &&
             maxPhotoEpochMs == other.maxPhotoEpochMs &&
             prototypesBlob.contentEquals(other.prototypesBlob) &&
-            negativePrototypesBlob.contentEquals(other.negativePrototypesBlob)
+            negativePrototypesBlob.contentEquals(other.negativePrototypesBlob) &&
+            embeddingModelVersion == other.embeddingModelVersion
     }
 
     override fun hashCode(): Int {
@@ -83,6 +86,7 @@ data class PersonClusterEntity(
         result = 31 * result + maxPhotoEpochMs.hashCode()
         result = 31 * result + prototypesBlob.contentHashCode()
         result = 31 * result + negativePrototypesBlob.contentHashCode()
+        result = 31 * result + embeddingModelVersion
         return result
     }
 
@@ -131,7 +135,11 @@ data class DetectedFaceEntity(
     val ageBand: String = PersonClusterEntity.AGE_STANDARD,
     val photoEpochMs: Long = 0L,
     val isUserConfirmed: Boolean = false,
-    val isNoDrift: Boolean = false
+    val isNoDrift: Boolean = false,
+    @ColumnInfo(defaultValue = "X''")
+    val torsoBlob: ByteArray = ByteArray(0),
+    @ColumnInfo(defaultValue = "0")
+    val embeddingModelVersion: Int = 0
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -151,7 +159,9 @@ data class DetectedFaceEntity(
             ageBand == other.ageBand &&
             photoEpochMs == other.photoEpochMs &&
             isUserConfirmed == other.isUserConfirmed &&
-            isNoDrift == other.isNoDrift
+            isNoDrift == other.isNoDrift &&
+            torsoBlob.contentEquals(other.torsoBlob) &&
+            embeddingModelVersion == other.embeddingModelVersion
     }
 
     override fun hashCode(): Int {
@@ -171,6 +181,8 @@ data class DetectedFaceEntity(
         result = 31 * result + photoEpochMs.hashCode()
         result = 31 * result + isUserConfirmed.hashCode()
         result = 31 * result + isNoDrift.hashCode()
+        result = 31 * result + torsoBlob.contentHashCode()
+        result = 31 * result + embeddingModelVersion
         return result
     }
 }
@@ -416,7 +428,11 @@ data class BackgroundFaceMemoryEntity(
     val qualityScore: Float,
     val ageBand: String = PersonClusterEntity.AGE_STANDARD,
     val photoEpochMs: Long = 0L,
-    val detectedAtEpochMs: Long
+    val detectedAtEpochMs: Long,
+    @ColumnInfo(defaultValue = "X''")
+    val torsoBlob: ByteArray = ByteArray(0),
+    @ColumnInfo(defaultValue = "0")
+    val embeddingModelVersion: Int = 0
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -431,7 +447,9 @@ data class BackgroundFaceMemoryEntity(
             qualityScore == other.qualityScore &&
             ageBand == other.ageBand &&
             photoEpochMs == other.photoEpochMs &&
-            detectedAtEpochMs == other.detectedAtEpochMs
+            detectedAtEpochMs == other.detectedAtEpochMs &&
+            torsoBlob.contentEquals(other.torsoBlob) &&
+            embeddingModelVersion == other.embeddingModelVersion
     }
 
     override fun hashCode(): Int {
@@ -446,6 +464,8 @@ data class BackgroundFaceMemoryEntity(
         result = 31 * result + ageBand.hashCode()
         result = 31 * result + photoEpochMs.hashCode()
         result = 31 * result + detectedAtEpochMs.hashCode()
+        result = 31 * result + torsoBlob.contentHashCode()
+        result = 31 * result + embeddingModelVersion
         return result
     }
 }

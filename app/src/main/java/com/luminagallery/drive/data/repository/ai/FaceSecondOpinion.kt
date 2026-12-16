@@ -15,8 +15,11 @@ internal object FaceSecondOpinion {
         rejectedPairs: Set<String>,
         verify: (String) -> Float?
     ): FaceClusteringEngine.MatchResult? {
-        if (face.ageBand.isYouth || face.isBackgroundPasserby || face.isUnclearBlurryOnly ||
-            face.isSideProfileOnly || face.embedding.size != 512) return null
+        // AdaFace excels specifically on low-res/blurry faces & readable background cameos where
+        // GlintR100 degrades; allow narrow-miss verification for blurry & background cameos too
+        // (with a stricter AdaFace cutoff when blurry/background!) while keeping youth/profile strict.
+        if (face.ageBand.isYouth || face.isSideProfileOnly || face.embedding.size != 512) return null
+        val isDegradedOrBg = face.isBackgroundPasserby || face.isUnclearBlurryOnly
         val engine = FaceClusteringEngine
         var leader: ClusterCandidate? = null
         var best = -1f
@@ -32,9 +35,10 @@ internal object FaceSecondOpinion {
         }
         val winner = leader ?: return null
         val id = winner.personId
-        val floor = engine.ARCFACE_CLUSTER_MATCH_THRESHOLD
-        if (best < floor - engine.MAX_CALIBRATION_RELAXATION || best >= floor ||
-            best - runnerUp < .09f || id in unavailable || id in face.forbiddenPersonIds ||
+        val floor = if (isDegradedOrBg) engine.ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM else engine.ARCFACE_CLUSTER_MATCH_THRESHOLD
+        val minBand = if (isDegradedOrBg) floor - 0.055f else floor - engine.MAX_CALIBRATION_RELAXATION
+        if (best < minBand || best >= floor ||
+            best - runnerUp < (if (isDegradedOrBg) .10f else .09f) || id in unavailable || id in face.forbiddenPersonIds ||
             winner.ageBand.isYouth || winner.prototypes.any { it.ageBand.isYouth } ||
             winner.sampleCount < 3 || !(winner.isNamed || winner.isFavorite) ||
             winner.centroid.size != 512 || engine.cosineSimilarity(face.embedding, winner.centroid) < .38f ||
@@ -45,19 +49,21 @@ internal object FaceSecondOpinion {
         val original = calibrate(winner)
         if (original.thresholdDelta > 0f || original.extraAmbiguityMargin > 0f) return null
         // Run all the usual negative-prototype, ambiguity and calibration checks before inference.
+        val relaxDelta = if (isDegradedOrBg) -0.055f else -engine.MAX_CALIBRATION_RELAXATION
         val match = engine.findBestMatchingCluster(
             embedding = face.embedding, candidates = candidates,
             forbiddenPersonIds = face.forbiddenPersonIds + unavailable,
             faceAgeBand = face.ageBand, faceQuality = face.qualityScore, photoEpochMs = face.photoEpochMs,
             context = face.context, rejectedPairs = rejectedPairs,
             calibrations = { candidate ->
-                if (candidate.personId == id) original.copy(thresholdDelta = -engine.MAX_CALIBRATION_RELAXATION)
+                if (candidate.personId == id) original.copy(thresholdDelta = relaxDelta)
                 else calibrate(candidate)
             }
         ) ?: return null
-        if (match.personId != id || match.rawVisualSimilarity < floor - engine.MAX_CALIBRATION_RELAXATION) return null
+        if (match.personId != id || match.rawVisualSimilarity < minBand) return null
         val second = verify(id) ?: return null
-        return match.takeIf { second in MIN_SECOND_OPINION_SIM..1.00001f }
+        val requiredSecond = if (isDegradedOrBg) MIN_SECOND_OPINION_SIM + 0.04f else MIN_SECOND_OPINION_SIM
+        return match.takeIf { second in requiredSecond..1.00001f }
     }
 
     private fun similarity(face: PhotoFaceForAssignment, person: ClusterCandidate): Float {

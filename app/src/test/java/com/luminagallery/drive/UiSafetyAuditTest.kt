@@ -234,6 +234,10 @@ class UiSafetyAuditTest {
             "GalleryDatabase must define explicit MIGRATION_23_24",
             dbText.contains("MIGRATION_23_24")
         )
+        assertTrue(
+            "GalleryDatabase must define explicit MIGRATION_24_25",
+            dbText.contains("MIGRATION_24_25")
+        )
         assertFalse(
             "GalleryDatabase must never use fallbackToDestructiveMigration",
             dbText.contains("fallbackToDestructiveMigration")
@@ -325,6 +329,35 @@ class UiSafetyAuditTest {
         assertFalse(
             "AndroidManifest must disable live predictive back page dragging while pulling the Android edge arrow",
             manifest.contains("android:enableOnBackInvokedCallback=\"true\"")
+        )
+    }
+
+    @Test
+    fun edgeSamDecoder_andDynamicOnnxSessions_neverAttachXnnpack() {
+        val ortSupport = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/data/repository/ai/OnnxRuntimeSupport.kt"
+        ).readText()
+        val xnnGateBlock = ortSupport.substringAfter("internal fun shouldAttachXnnpack(")
+            .substringBefore("internal fun shouldTryNnapi(")
+        assertTrue(
+            "OnnxRuntimeSupport.shouldAttachXnnpack must gate on hasStaticShape to prevent native SIGSEGV in XNNPACK Softmax/Resize",
+            xnnGateBlock.contains("hasStaticShape")
+        )
+
+        val maskEngine = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/data/repository/ai/SubjectHighlightMaskEngine.kt"
+        ).readText()
+        val decBlock = maskEngine.substringAfter("val createdDec = dec ?: OnnxRuntimeSupport.createSessionWithFallback(")
+            .substringBefore(").also { samDecoder = it }")
+        assertTrue(
+            "EdgeSAM decoder (opset-11 dynamic Softmax) must explicitly keep enableXnnpack = false",
+            decBlock.contains("enableXnnpack = false")
+        )
+        assertFalse(
+            "EdgeSAM decoder must never set enableXnnpack = true",
+            decBlock.contains("enableXnnpack = true")
         )
     }
 }

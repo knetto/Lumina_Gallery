@@ -469,25 +469,34 @@ object PersonMemoryEngine {
                 .mapTo(HashSet()) { it.memoryId }
             if (validIdsForKind.isEmpty()) continue
             val voteCounts = HashMap<String, Int>()
+            val userAssignedVotes = HashSet<String>()
             var totalAnchored = 0
             for (face in clusterFaces) {
                 val itemAnchors = anchorsByItem[face.itemId].orEmpty()
                 if (itemAnchors.isEmpty()) continue
                 val singleFace = (facesByItemCount[face.itemId] ?: 1) == 1
                 val excluded = findExcludedMemoryIds(face.box, itemAnchors, singleFaceInPhoto = singleFace)
-                val bestMem = findBestPositiveMemoryId(
+                val bestAnchor = findBestPositiveMemoryMatch(
                     detected = face.box,
                     anchorsForItem = itemAnchors,
                     validMemoryIds = validIdsForKind,
                     excludedMemoryIds = excluded,
                     singleFaceInPhoto = singleFace
                 ) ?: continue
-                voteCounts[bestMem] = (voteCounts[bestMem] ?: 0) + 1
+                voteCounts[bestAnchor.memoryId] = (voteCounts[bestAnchor.memoryId] ?: 0) + 1
+                if (bestAnchor.isUserAssigned) userAssignedVotes.add(bestAnchor.memoryId)
                 totalAnchored++
             }
             if (totalAnchored > 0) {
                 val winner = voteCounts.maxByOrNull { it.value }
-                if (winner != null && winner.value.toFloat() / totalAnchored.toFloat() >= 0.60f) {
+                // Guard against a single stale auto-snapshotted anchor (1/1) hijacking a large
+                // 8+ photo cluster: require >= 2 anchor votes or an explicit user assignment on big clusters.
+                val hasStrongSupport = winner != null && (
+                    winner.value >= 2 ||
+                        winner.key in userAssignedVotes ||
+                        clusterFaces.size < 8
+                    )
+                if (hasStrongSupport && winner != null && winner.value.toFloat() / totalAnchored.toFloat() >= 0.60f) {
                     clusterToMemory[cluster.personId] = winner.key
                 }
             }

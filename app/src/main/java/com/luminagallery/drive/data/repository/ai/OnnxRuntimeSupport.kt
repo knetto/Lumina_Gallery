@@ -12,9 +12,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Centralized ONNX Runtime (`1.32.0`) session configuration for safe, fast, low-RSS Android execution:
- *  - Selective XNNPACK EP (`enableXnnpack && !isQuantizedInt8`): enabled for safe float/FP16 models
- *    without dynamic `Resize` upsampling (`glintr100_fp16.onnx`, `edge_sam_3x`, float Vision encoders),
- *    while kept disabled on dynamic-`Resize` models (`face_detection_scrfd_10g.onnx`, `rmbg_1_4_uint8.onnx`)
+ *  - Selective XNNPACK EP (`enableXnnpack && !isQuantizedInt8 && hasStaticShape`): enabled ONLY for
+ *    static-shape float/FP16 models that explicitly opt in (e.g. `edge_sam_3x_encoder.onnx`),
+ *    while kept disabled on dynamic-shape models (`edge_sam_3x_decoder.onnx` opset-11 dynamic
+ *    `Softmax` triggers a deterministic native `SIGSEGV` in `xnn_f32_rmax_ukernel__neon` because
+ *    ORT's `xnnpack::Softmax` caches `channels_ = -1` at session creation; dynamic `Resize` graphs
+ *    like `face_detection_scrfd_10g.onnx` / `rmbg_1_4_uint8.onnx` crash in `IsResizeSupported`)
  *    and QDQ/INT8 models where ORT's ARM64 MLAS `i8mm`/`dotprod` kernels run fastest without extra RSS.
  *  - Selective NNAPI FP16 EP (`Build.VERSION_CODES.Q..VANILLA_ICE_CREAM`, static float shapes only)
  *    with automatic fallback to XNNPACK -> CPU MLAS if initialization fails.
@@ -36,13 +39,15 @@ internal object OnnxRuntimeSupport {
     ): Int = if (availableCores >= 4) 4 else availableCores.coerceIn(1, 2)
 
     /**
-     * Selective XNNPACK switch on ORT 1.32.0: enabled ONLY for float/FP16 models that opt in
-     * (never for dynamic-`Resize` graphs like SCRFD/RMBG or INT8 quantized models that use MLAS).
+     * Selective XNNPACK switch on ORT 1.32.0: enabled ONLY for static-shape float/FP16 models that
+     * opt in (never for dynamic-shape models like `edge_sam_3x_decoder.onnx` / `scrfd_10g` / `rmbg_1_4`
+     * where ORT's XNNPACK `Softmax`/`Resize` kernels crash on dynamic dimensions, or INT8 models).
      */
     internal fun shouldAttachXnnpack(
         enableXnnpack: Boolean,
-        isQuantizedInt8: Boolean
-    ): Boolean = enableXnnpack && !isQuantizedInt8
+        isQuantizedInt8: Boolean,
+        hasStaticShape: Boolean = true
+    ): Boolean = enableXnnpack && !isQuantizedInt8 && hasStaticShape
 
     /**
      * Selective NNAPI FP16 switch (Android 10..15 / API 29..34, static float shapes only).
@@ -73,6 +78,7 @@ internal object OnnxRuntimeSupport {
         intraOpThreads: Int = optimalInferenceThreads(),
         enableXnnpack: Boolean = false,
         isQuantizedInt8: Boolean = false,
+        hasStaticShape: Boolean = true,
         minimizeMemory: Boolean = false
     ) {
         val threads = intraOpThreads.coerceIn(1, 4)
@@ -84,7 +90,12 @@ internal object OnnxRuntimeSupport {
             runCatching { opts.setCPUArenaAllocator(false) }
             runCatching { opts.setMemoryPatternOptimization(false) }
         }
-        if (shouldAttachXnnpack(enableXnnpack = enableXnnpack, isQuantizedInt8 = isQuantizedInt8)) {
+        if (shouldAttachXnnpack(
+                enableXnnpack = enableXnnpack,
+                isQuantizedInt8 = isQuantizedInt8,
+                hasStaticShape = hasStaticShape
+            )
+        ) {
             val attached = try {
                 opts.setIntraOpNumThreads(1)
                 opts.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
@@ -178,7 +189,12 @@ internal object OnnxRuntimeSupport {
             }
         }
 
-        if (shouldAttachXnnpack(enableXnnpack = enableXnnpack, isQuantizedInt8 = isQuantizedInt8)) {
+        if (shouldAttachXnnpack(
+                enableXnnpack = enableXnnpack,
+                isQuantizedInt8 = isQuantizedInt8,
+                hasStaticShape = hasStaticShape
+            )
+        ) {
             try {
                 return OrtSession.SessionOptions().use { opts ->
                     configureSessionOptions(
@@ -186,6 +202,7 @@ internal object OnnxRuntimeSupport {
                         intraOpThreads = intraOpThreads,
                         enableXnnpack = true,
                         isQuantizedInt8 = isQuantizedInt8,
+                        hasStaticShape = hasStaticShape,
                         minimizeMemory = minimizeMemory
                     )
                     factory(opts)

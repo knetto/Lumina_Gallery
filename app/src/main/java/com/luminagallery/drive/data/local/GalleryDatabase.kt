@@ -66,7 +66,7 @@ import com.luminagallery.drive.data.local.entity.SyncStateEntity
         BackgroundFaceMemoryEntity::class,
         PendingVlmRoleReviewEntity::class
     ],
-    version = 24,
+    version = 25,
     exportSchema = true
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -555,6 +555,16 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `person_clusters` ADD COLUMN `embeddingModelVersion` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `detected_faces` ADD COLUMN `torsoBlob` BLOB NOT NULL DEFAULT X''")
+                db.execSQL("ALTER TABLE `detected_faces` ADD COLUMN `embeddingModelVersion` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `background_face_memory` ADD COLUMN `torsoBlob` BLOB NOT NULL DEFAULT X''")
+                db.execSQL("ALTER TABLE `background_face_memory` ADD COLUMN `embeddingModelVersion` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun build(context: Context): GalleryDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -584,7 +594,8 @@ abstract class GalleryDatabase : RoomDatabase() {
                     MIGRATION_20_21,
                     MIGRATION_21_22,
                     MIGRATION_22_23,
-                    MIGRATION_23_24
+                    MIGRATION_23_24,
+                    MIGRATION_24_25
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

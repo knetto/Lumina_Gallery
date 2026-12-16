@@ -217,7 +217,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     fun evaluatePhoto(
         sourceBitmap: Bitmap,
         payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
-        focused: Boolean = false
+        focused: Boolean = false,
+        galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior> = emptyMap()
     ): Map<Int, Float>? {
         if (payload.faces.isEmpty() || sourceBitmap.isRecycled) return null
         val port = activePort
@@ -232,6 +233,14 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val totalFaces = payload.faces.size
         val grammar = QwenRoleReasonerCore.buildRoleGrammar(totalFaces)
+        val promptText = if (focused) {
+            QwenRoleReasonerCore.focusedPrompt(totalFaces)
+        } else {
+            QwenRoleReasonerCore.buildUserPromptWithContext(
+                faces = payload.faces,
+                galleryPriors = galleryPriors
+            )
+        }
         val requestJson = buildJsonObject {
             put("model", "local")
             put("temperature", 0.0)
@@ -269,8 +278,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                                     add(
                                         buildJsonObject {
                                             put("type", "text")
-                                            put("text", if (focused) QwenRoleReasonerCore.focusedPrompt(totalFaces)
-                                                else QwenRoleReasonerCore.buildUserPrompt(totalFaces))
+                                            put("text", promptText)
                                         }
                                     )
                                 }
@@ -376,7 +384,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val srcW = source.width
         val srcH = source.height
         if (srcW < 32 || srcH < 32 || faces.isEmpty()) return null
-        val maxEdge = QwenRoleReasonerCore.adaptiveResolutionFor(faces.size)
+        val maxEdge = QwenRoleReasonerCore.adaptiveResolutionForFaces(faces)
         val scale = minOf(1.0f, maxEdge.toFloat() / maxOf(srcW, srcH).toFloat())
         val nw = (srcW * scale).roundToInt().coerceAtLeast(16)
         val nh = (srcH * scale).roundToInt().coerceAtLeast(16)
@@ -390,62 +398,94 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
                 color = Color.BLACK
-                strokeWidth = 3.5f
+                strokeWidth = 2.8f
             }
             val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = 2.2f
+                strokeWidth = 1.8f
             }
             val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
             }
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = Typeface.DEFAULT_BOLD
-                textSize = if (faces.size >= 10) 13f else 15f
+                textSize = if (faces.size >= 10) 12.5f else 14.5f
             }
             val placedBadges = ArrayList<RectF>(faces.size)
             val textBounds = Rect()
 
             val ordered = faces.sortedBy { it.somNumber }
+            // Precompute all face rects so badge placement avoids covering ANY neighbor's face!
+            val allFaceRects = ordered.map { f ->
+                val fx0 = (f.left * nw).coerceIn(1f, (nw - 3).toFloat())
+                val fy0 = (f.top * nh).coerceIn(1f, (nh - 3).toFloat())
+                val fx1 = (f.right * nw).coerceIn(fx0 + 2f, (nw - 1).toFloat())
+                val fy1 = (f.bottom * nh).coerceIn(fy0 + 2f, (nh - 1).toFloat())
+                RectF(fx0, fy0, fx1, fy1)
+            }
             for ((idx, f) in ordered.withIndex()) {
                 val color = PALETTE[idx % PALETTE.size]
-                val x0 = (f.left * nw).coerceIn(1f, (nw - 3).toFloat())
-                val y0 = (f.top * nh).coerceIn(1f, (nh - 3).toFloat())
-                val x1 = (f.right * nw).coerceIn(x0 + 2f, (nw - 1).toFloat())
-                val y1 = (f.bottom * nh).coerceIn(y0 + 2f, (nh - 1).toFloat())
+                val rawRect = allFaceRects[idx]
+                val facePxW = rawRect.width()
+                val facePxH = rawRect.height()
+                // Outward-pad small faces by 2.0px with a crisp thin closed stroke so 100% of face
+                // pixels stay visible while giving Qwen3.5-2B clear box boundaries at 768px.
+                val pad = if (minOf(facePxW, facePxH) < 34f) 2.0f else 0.5f
+                val x0 = (rawRect.left - pad).coerceIn(1f, (nw - 3).toFloat())
+                val y0 = (rawRect.top - pad).coerceIn(1f, (nh - 3).toFloat())
+                val x1 = (rawRect.right + pad).coerceIn(x0 + 2f, (nw - 1).toFloat())
+                val y1 = (rawRect.bottom + pad).coerceIn(y0 + 2f, (nh - 1).toFloat())
 
+                val isTiny = facePxW < 26f
+                haloPaint.strokeWidth = if (isTiny) 2.4f else 3.0f
                 canvas.drawRect(x0, y0, x1, y1, haloPaint)
                 boxPaint.color = color
+                boxPaint.strokeWidth = if (isTiny) 1.3f else 2.0f
                 canvas.drawRect(x0, y0, x1, y1, boxPaint)
 
                 val label = f.somNumber.toString()
                 textPaint.getTextBounds(label, 0, label.length, textBounds)
-                val padX = 4f
-                val padY = 3f
+                val padX = 3.5f
+                val padY = 2.5f
                 val bw = textBounds.width() + padX * 2f
                 val bh = textBounds.height() + padY * 2f
 
                 val candidates = arrayOf(
-                    floatArrayOf(x0, y0 - bh - 1f),
+                    floatArrayOf(x0, y0 - bh - 1.5f),
                     floatArrayOf(x0, y1 + 2f),
-                    floatArrayOf(x1 - bw, y0 - bh - 1f),
+                    floatArrayOf(x1 - bw, y0 - bh - 1.5f),
                     floatArrayOf(x1 - bw, y1 + 2f),
-                    floatArrayOf(x0 - bw - 1f, y0),
+                    floatArrayOf(x0 - bw - 1.5f, y0),
                     floatArrayOf(x1 + 2f, y0)
                 )
+                // Pass 1: avoid BOTH previously placed badges AND all neighbor face rects
                 var chosen: RectF? = null
                 for (c in candidates) {
                     val cx = c[0].coerceIn(0f, (nw - bw).coerceAtLeast(0f))
                     val cy = c[1].coerceIn(0f, (nh - bh).coerceAtLeast(0f))
                     val rect = RectF(cx, cy, cx + bw, cy + bh)
-                    if (placedBadges.none { RectF.intersects(it, rect) }) {
+                    if (placedBadges.none { RectF.intersects(it, rect) } &&
+                        allFaceRects.none { RectF.intersects(it, rect) }
+                    ) {
                         chosen = rect
                         break
                     }
                 }
+                // Pass 2: avoid previously placed badges only
+                if (chosen == null) {
+                    for (c in candidates) {
+                        val cx = c[0].coerceIn(0f, (nw - bw).coerceAtLeast(0f))
+                        val cy = c[1].coerceIn(0f, (nh - bh).coerceAtLeast(0f))
+                        val rect = RectF(cx, cy, cx + bw, cy + bh)
+                        if (placedBadges.none { RectF.intersects(it, rect) }) {
+                            chosen = rect
+                            break
+                        }
+                    }
+                }
                 val badge = chosen ?: run {
                     val cx = x0.coerceIn(0f, (nw - bw).coerceAtLeast(0f))
-                    val cy = (if (y0 >= bh + 1f) y0 - bh - 1f else y1 + 2f).coerceIn(0f, (nh - bh).coerceAtLeast(0f))
+                    val cy = (if (y0 >= bh + 1.5f) y0 - bh - 1.5f else y1 + 2f).coerceIn(0f, (nh - bh).coerceAtLeast(0f))
                     RectF(cx, cy, cx + bw, cy + bh)
                 }
                 placedBadges.add(badge)
@@ -453,7 +493,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 fillPaint.color = color
                 canvas.drawRect(badge, fillPaint)
                 canvas.drawRect(badge, haloPaint.apply { strokeWidth = 1f })
-                haloPaint.strokeWidth = 3.5f
+                haloPaint.strokeWidth = 2.8f
 
                 val lum = 0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)
                 textPaint.color = if (lum > 155f) Color.BLACK else Color.WHITE

@@ -113,11 +113,13 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val modelFile = CANDIDATE_MODEL_ASSETS.firstNotNullOfOrNull { materializeModelFile(it) }
                     ?: return@runCatching
                 val env = OrtEnvironment.getEnvironment()
+                // Dynamic batch ('None' -> batch 1 or 2) + PRelu/BN layers run natively on ARM64
+                // MLAS FP16/FP32 without XNNPACK NCHW<->NHWC transposes or weight-repack RSS bloat.
                 val session = OnnxRuntimeSupport.createSessionWithFallback(
                     env = env,
                     modelPath = modelFile.absolutePath,
                     intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    enableXnnpack = true,
+                    enableXnnpack = false,
                     enableNnapi = false,
                     isQuantizedInt8 = false,
                     hasStaticShape = false,
