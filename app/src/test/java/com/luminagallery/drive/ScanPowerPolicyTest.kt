@@ -5,7 +5,9 @@ import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager.Companion.MemoryTrimAction
 import com.luminagallery.drive.data.repository.sync.SmartLibraryScanWorker
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScanPowerPolicyTest {
@@ -55,5 +57,41 @@ class ScanPowerPolicyTest {
             isBatteryTooLow = true
         )
         assertEquals(SmartLibraryScanWorker.OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI, plan.action)
+    }
+
+    @Test
+    fun waitingForWifi_defersCleanlyWithoutInfiniteRetrySpin() {
+        assertTrue(
+            SmartLibraryScanWorker.shouldDeferToNetworkConstrainedResume(
+                outcome = SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI,
+                pendingFullScan = true,
+                pausedByUser = false,
+                batteryTooLow = false
+            )
+        )
+        assertFalse(
+            SmartLibraryScanWorker.shouldDeferToNetworkConstrainedResume(
+                outcome = SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI,
+                pendingFullScan = true,
+                pausedByUser = true,
+                batteryTooLow = false
+            )
+        )
+        assertFalse(
+            SmartLibraryScanWorker.shouldDeferToNetworkConstrainedResume(
+                outcome = SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI,
+                pendingFullScan = true,
+                pausedByUser = false,
+                batteryTooLow = true
+            )
+        )
+        assertFalse(
+            SmartLibraryScanWorker.shouldDeferToNetworkConstrainedResume(
+                outcome = SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
+                pendingFullScan = true,
+                pausedByUser = false,
+                batteryTooLow = false
+            )
+        )
     }
 }

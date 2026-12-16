@@ -147,7 +147,7 @@ object MediaIndexScheduler {
         // Periodically scans ONLY new/unindexed photos while on Wi-Fi & battery not low
         // so once the full library is scanned, new photos stay automatically up to date!
         val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.UNMETERED)
+            .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
             .setRequiresBatteryNotLow(true)
             .build()
         val request = PeriodicWorkRequestBuilder<MediaIndexWorker>(

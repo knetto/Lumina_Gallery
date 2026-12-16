@@ -15,6 +15,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.luminagallery.drive.data.local.GalleryDatabase
+import com.luminagallery.drive.data.local.HiddenLockedFolderManager
 import com.luminagallery.drive.data.local.entity.PhotoOcrEntity
 import com.luminagallery.drive.data.remote.DriveApiService
 import com.luminagallery.drive.domain.model.MediaItem
@@ -482,7 +483,25 @@ class OcrIndexerManager(
     ) = withContext(Dispatchers.IO) {
         if (!indexMutex.tryLock()) return@withContext
         try {
-            val localPhotos = items.filter { it.isLocal && !it.isVideo && !it.isRaw && !it.localContentUri.isNullOrBlank() }
+            val blockedAlbums = (extrasDao.getAllHiddenAlbumIds() + extrasDao.getAllLockedAlbumIds()).toHashSet()
+            val blockedItemIds = if (blockedAlbums.isEmpty()) {
+                items.filter { HiddenLockedFolderManager.isHiddenFileUri(it.localContentUri) }.map { it.id }
+            } else {
+                items.filter {
+                    it.parentId in blockedAlbums || HiddenLockedFolderManager.isHiddenFileUri(it.localContentUri)
+                }.map { it.id }
+            }
+            if (blockedItemIds.isNotEmpty()) {
+                for (chunk in blockedItemIds.chunked(400)) {
+                    extrasDao.deleteOcrEntries(chunk)
+                }
+            }
+
+            val localPhotos = items.filter {
+                it.isLocal && !it.isVideo && !it.isRaw && !it.localContentUri.isNullOrBlank() &&
+                    it.parentId !in blockedAlbums &&
+                    !HiddenLockedFolderManager.isHiddenFileUri(it.localContentUri)
+            }
             if (localPhotos.isEmpty()) {
                 _progress.value = OcrIndexProgress()
                 return@withContext
@@ -805,20 +824,23 @@ class OcrIndexerManager(
                     }
 
                     val fullText = blockTexts.joinToString("\n\n")
-                    extrasDao.upsertOcrEntry(
-                        PhotoOcrEntity(
-                            itemId = item.id,
-                            dateModifiedMs = item.createdTimeEpochMs,
-                            extractedText = normalizeSearchText(fullText),
-                            hasText = fullText.isNotBlank()
+                    val isBlocked = isBlockedForOcrPersistence(item)
+                    if (!isBlocked) {
+                        extrasDao.upsertOcrEntry(
+                            PhotoOcrEntity(
+                                itemId = item.id,
+                                dateModifiedMs = item.createdTimeEpochMs,
+                                extractedText = normalizeSearchText(fullText),
+                                hasText = fullText.isNotBlank()
+                            )
                         )
-                    )
+                    }
                     LiveTextResult(
                         itemId = item.id,
                         fullText = fullText,
                         words = words,
                         lines = lines
-                    ).also { liveTextCache.put(cacheKey, it) }
+                    ).also { if (!isBlocked) liveTextCache.put(cacheKey, it) }
                 } finally {
                     bitmap.recycle()
                 }
@@ -1024,5 +1046,26 @@ class OcrIndexerManager(
 
         internal fun normalizeSearchText(raw: String): String =
             raw.replace(Regex("\\s+"), " ").trim().take(MAX_STORED_CHARS)
+    }
+
+    private suspend fun isBlockedForOcrPersistence(item: MediaItem): Boolean {
+        if (HiddenLockedFolderManager.isHiddenFileUri(item.localContentUri)) return true
+        val parent = item.parentId?.takeIf { it.isNotBlank() } ?: return false
+        val blockedAlbums = (extrasDao.getAllHiddenAlbumIds() + extrasDao.getAllLockedAlbumIds()).toHashSet()
+        return parent in blockedAlbums
+    }
+
+    suspend fun purgeBlockedOcrEntries(allItems: List<MediaItem>) = withContext(Dispatchers.IO) {
+        liveTextCache.evictAll()
+        if (allItems.isEmpty()) return@withContext
+        val blockedAlbums = (extrasDao.getAllHiddenAlbumIds() + extrasDao.getAllLockedAlbumIds()).toHashSet()
+        val blockedIds = allItems.filter {
+            it.parentId in blockedAlbums || HiddenLockedFolderManager.isHiddenFileUri(it.localContentUri)
+        }.map { it.id }
+        if (blockedIds.isNotEmpty()) {
+            for (chunk in blockedIds.chunked(400)) {
+                extrasDao.deleteOcrEntries(chunk)
+            }
+        }
     }
 }

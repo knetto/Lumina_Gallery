@@ -386,19 +386,21 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
                 unavailable = true
                 return null
             }
-            OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(
-                    opts,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    minimizeMemory = true
-                )
-                val created = env.createSession(file.absolutePath, opts)
-                inputName = created.inputNames.firstOrNull() ?: "input.1"
-                outputNames = created.outputNames.toList()
-                loadedModelName = file.name
-                session = created
-                created
-            }
+            val created = OnnxRuntimeSupport.createSessionWithFallback(
+                env = env,
+                modelPath = file.absolutePath,
+                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                enableXnnpack = false,
+                enableNnapi = false,
+                isQuantizedInt8 = false,
+                hasStaticShape = false,
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+            )
+            inputName = created.inputNames.firstOrNull() ?: "input.1"
+            outputNames = created.outputNames.toList()
+            loadedModelName = file.name
+            session = created
+            created
         } catch (oom: OutOfMemoryError) {
             Log.w("ScrfdFace", "SCRFD OOM — falling back to YuNet/BlazeFace", oom)
             null

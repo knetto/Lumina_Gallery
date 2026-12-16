@@ -157,6 +157,7 @@ import com.luminagallery.drive.data.repository.DriveThumbnailRequest
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
+import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.domain.model.MediaItem
@@ -216,6 +217,7 @@ fun PersonDetailScreen(
     var showUncertainFacesSheet by remember { mutableStateOf(false) }
     var showHighlightsStory by remember { mutableStateOf(false) }
     var showCollagePdfSheet by remember { mutableStateOf(false) }
+    var folderSuggestionPreview by remember { mutableStateOf<Pair<PersonMergeSuggestionUi, Int>?>(null) }
 
     BackHandler(enabled = uiState.isSelectionMode) {
         viewModel.clearSelection()
@@ -787,6 +789,34 @@ fun PersonDetailScreen(
                                         }
                                     }
 
+                                    // Confident folder-level "Same person?" / "Same pet?" combine prompt
+                                    AnimatedVisibility(
+                                        visible = !uiState.isSelectionMode && uiState.folderMergeSuggestions.isNotEmpty(),
+                                        enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(220, easing = OneUiMotion.FluidEasing)),
+                                        exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(160)),
+                                        modifier = Modifier.padding(horizontal = 10.dp)
+                                    ) {
+                                        val topFolderSuggestion = uiState.folderMergeSuggestions.firstOrNull()
+                                        if (topFolderSuggestion != null) {
+                                            MergeSuggestionCard(
+                                                suggestion = topFolderSuggestion,
+                                                totalCount = uiState.folderMergeSuggestions.size,
+                                                onInspectPerson = { displayed, pickedIdx ->
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    folderSuggestionPreview = displayed to pickedIdx
+                                                },
+                                                onCombine = { displayed ->
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    viewModel.acceptFolderMergeSuggestion(displayed)
+                                                },
+                                                onDismiss = { displayed ->
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    viewModel.dismissFolderMergeSuggestion(displayed)
+                                                }
+                                            )
+                                        }
+                                    }
+
                                     // Active-learning "Review possible matches" banner card
                                     AnimatedVisibility(
                                         visible = uiState.possibleMatches.isNotEmpty() && !uiState.possibleMatchesDismissed,
@@ -1253,6 +1283,15 @@ fun PersonDetailScreen(
                 }
             )
         }
+    }
+
+    folderSuggestionPreview?.let { (displayed, pickedIdx) ->
+        PersonFullPhotoPreviewDialog(
+            people = listOf(displayed.target, displayed.source),
+            initialPersonIndex = pickedIdx,
+            getPhotosForPerson = viewModel::getPhotosForPerson,
+            onDismiss = { folderSuggestionPreview = null }
+        )
     }
 
     // Active-learning "Review possible matches" Bottom Sheet

@@ -292,7 +292,17 @@ class AiModelPackManager(
                         findMissing = missingFiles, computeTotalBytes = bytes,
                         // Optional models do not replace the scan backbone. In particular,
                         // installing AdaFace must not tear down an active Qwen session.
-                        activate = { if (!qwen) onAdaFaceUpdated() }
+                        activate = {
+                            if (qwen) {
+                                val q8File = File(modelsDir, QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME)
+                                if (q8File.isFile && q8File.length() == QwenRoleReasonerEngine.MMPROJ_Q8_BYTES) {
+                                    File(modelsDir, QwenRoleReasonerEngine.MMPROJ_FILE_NAME).delete()
+                                    File(modelsDir, "${QwenRoleReasonerEngine.MMPROJ_FILE_NAME}.dlpart").delete()
+                                }
+                            } else {
+                                onAdaFaceUpdated()
+                            }
+                        }
                     )
                 }
             }
@@ -304,7 +314,11 @@ class AiModelPackManager(
         val state = if (qwen) _qwenState else _adaState
         if (state.value !is AiModelPackState.Ready) return@withContext false
         val files = if (qwen) QwenRoleReasonerEngine.QWEN_PACK_SPECS else adaSpecs
-        val names = files.map { it.fileName } + if (qwen) listOf(QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME) else emptyList()
+        val names = (files.map { it.fileName } + if (qwen) {
+            listOf(QwenRoleReasonerEngine.MMPROJ_FILE_NAME, QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME)
+        } else {
+            emptyList()
+        }).distinct()
         val removed = names.map { name ->
             File(modelsDir, "$name.dlpart").delete()
             val f = File(modelsDir, name)
@@ -322,11 +336,15 @@ class AiModelPackManager(
     private fun installedQwenTotalBytes(specs: List<AiModelFileSpec>): Long {
         val q8File = File(modelsDir, QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME)
         val hasQ8 = q8File.isFile && q8File.length() == QwenRoleReasonerEngine.MMPROJ_Q8_BYTES
+        val f16File = File(modelsDir, QwenRoleReasonerEngine.MMPROJ_FILE_NAME)
+        val hasF16 = f16File.isFile && f16File.length() == QwenRoleReasonerEngine.MMPROJ_BYTES
         return specs.sumOf { spec ->
-            if (hasQ8 && spec.fileName == QwenRoleReasonerEngine.MMPROJ_FILE_NAME) {
-                QwenRoleReasonerEngine.MMPROJ_Q8_BYTES
-            } else {
-                spec.sizeBytes
+            when {
+                hasQ8 && spec.fileName == QwenRoleReasonerEngine.MMPROJ_FILE_NAME ->
+                    QwenRoleReasonerEngine.MMPROJ_Q8_BYTES
+                !hasQ8 && hasF16 && spec.fileName == QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME ->
+                    QwenRoleReasonerEngine.MMPROJ_BYTES
+                else -> spec.sizeBytes
             }
         }
     }
@@ -520,7 +538,8 @@ class AiModelPackManager(
         storageLabel: String,
         findMissing: (List<AiModelFileSpec>) -> List<AiModelFileSpec> = ::findMissingModels,
         computeTotalBytes: (List<AiModelFileSpec>) -> Long = { list -> list.sumOf { it.sizeBytes } },
-        activate: () -> Unit = onModelsUpdated
+        activate: () -> Unit = onModelsUpdated,
+        activatePerFile: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val totalDownloadBytes = missing.sumOf { it.sizeBytes }
         val baseInstalledCount = allSpecs.size - missing.size
@@ -637,10 +656,14 @@ class AiModelPackManager(
                 completedBytesBeforeCurrent += spec.sizeBytes
                 completedNewCount++
                 anyActivated = true
-                // Activate freshly downloaded model immediately so engines pick it up live!
-                runCatching { activate() }
+                if (activatePerFile) {
+                    runCatching { activate() }
+                }
             }
 
+            if (anyActivated && !activatePerFile) {
+                runCatching { activate() }
+            }
             targetState.value = AiModelPackState.Ready(
                 installedCount = allSpecs.size,
                 totalCount = allSpecs.size,
@@ -660,7 +683,7 @@ class AiModelPackManager(
                 totalCount = allSpecs.size,
                 missingBytes = remainingMissing.sumOf { it.sizeBytes }
             )
-            if (anyActivated) {
+            if (anyActivated && !activatePerFile) {
                 runCatching { activate() }
             }
         }
@@ -782,6 +805,13 @@ class AiModelPackManager(
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_dinov2_small_int8.onnx"
             ),
             AiModelFileSpec(
+                fileName = "pet_embedder_megadescriptor_t_224_int8.onnx",
+                displayName = "MegaDescriptor-T Cat/Bird Re-ID",
+                sizeBytes = 30_844_065L,
+                sha256 = "3f9a69dd9fb2ef5ff2507398ce08a509af0eb439cf21fdcc666dfbcaa7608d12",
+                downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_megadescriptor_t_224_int8.onnx"
+            ),
+            AiModelFileSpec(
                 fileName = "siglip2_base_256_vision_int8.onnx",
                 displayName = "SigLIP 2 Vision Search",
                 sizeBytes = 94_737_653L,
@@ -789,11 +819,11 @@ class AiModelPackManager(
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/siglip2_base_256_vision_int8.onnx"
             ),
             AiModelFileSpec(
-                fileName = "glintr100.onnx",
-                displayName = "ArcFace GlintR100 Face Re-ID",
-                sizeBytes = 260_665_334L,
-                sha256 = "4ab1d6435d639628a6f3e5008dd4f929edf4c4124b1a7169e1048f9fef534cdf",
-                downloadUrl = "$MODEL_DOWNLOAD_BASE/glintr100.onnx"
+                fileName = "glintr100_fp16.onnx",
+                displayName = "ArcFace GlintR100 Face Re-ID (FP16)",
+                sizeBytes = 130_362_307L,
+                sha256 = "094580d53be8ebf287b0fd8bcd78fc9b4521a66262c8f49fd2cef01eacc7788c",
+                downloadUrl = "$MODEL_DOWNLOAD_BASE/glintr100_fp16.onnx"
             ),
             AiModelFileSpec(
                 fileName = "siglip2_base_256_text_int8.onnx",

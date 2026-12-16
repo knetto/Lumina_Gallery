@@ -330,10 +330,10 @@ interface SmartRecognitionDao {
     @Query("SELECT COUNT(*) FROM photo_smart_index")
     suspend fun countSmartIndex(): Int
 
-    @Query("SELECT COUNT(*) FROM photo_smart_index WHERE length(semanticEmbeddingBlob) = 512")
+    @Query("SELECT COUNT(*) FROM photo_smart_index WHERE length(semanticEmbeddingBlob) IN (512, 768)")
     suspend fun countSemanticIndexed(): Int
 
-    @Query("SELECT itemId, semanticEmbeddingBlob FROM photo_smart_index WHERE itemId IN (:itemIds) AND length(semanticEmbeddingBlob) = 512")
+    @Query("SELECT itemId, semanticEmbeddingBlob FROM photo_smart_index WHERE itemId IN (:itemIds) AND length(semanticEmbeddingBlob) IN (512, 768)")
     suspend fun getSemanticEmbeddingsForItems(itemIds: List<String>): List<SemanticEmbeddingRow>
 
     @Query("SELECT * FROM photo_smart_index WHERE itemId = :itemId LIMIT 1")
@@ -364,6 +364,9 @@ interface SmartRecognitionDao {
 
     @Query("SELECT itemId FROM photo_smart_index WHERE length(semanticEmbeddingBlob) < 512")
     suspend fun getItemIdsMissingSemanticEmbedding(): List<String>
+
+    @Query("SELECT itemId FROM photo_smart_index WHERE length(semanticEmbeddingBlob) != :expectedBytes")
+    suspend fun getItemIdsNeedingSemanticEmbedding(expectedBytes: Int): List<String>
 
     @Query("DELETE FROM photo_smart_index WHERE itemId IN (:itemIds)")
     suspend fun deleteSmartIndexForPhotos(itemIds: List<String>)

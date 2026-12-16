@@ -1820,18 +1820,19 @@ internal class SemanticSearchEngine(private val context: Context) {
                 visionUnavailable = true
                 return null
             }
-            OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(
-                    opts,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    isQuantizedInt8 = isSigLip2Active,
-                    minimizeMemory = true
-                )
-                val created = env.createSession(file.absolutePath, opts)
-                visionInputName = created.inputNames.firstOrNull() ?: "pixel_values"
-                visionSession = created
-                created
-            }
+            val created = OnnxRuntimeSupport.createSessionWithFallback(
+                env = env,
+                modelPath = file.absolutePath,
+                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                enableXnnpack = !isSigLip2Active,
+                enableNnapi = false,
+                isQuantizedInt8 = isSigLip2Active,
+                hasStaticShape = false,
+                minimizeMemory = true
+            )
+            visionInputName = created.inputNames.firstOrNull() ?: "pixel_values"
+            visionSession = created
+            created
         } catch (oom: OutOfMemoryError) {
             Log.w(TAG, "$displayModelName vision encoder OOM — skipping for now", oom)
             null
@@ -1867,18 +1868,19 @@ internal class SemanticSearchEngine(private val context: Context) {
                     textUnavailable = true
                     return null
                 }
-                OrtSession.SessionOptions().use { opts ->
-                    OnnxRuntimeSupport.configureSessionOptions(
-                        opts,
-                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                        isQuantizedInt8 = true,
-                        minimizeMemory = true
-                    )
-                    val created = env.createSession(file.absolutePath, opts)
-                    textInputName = created.inputNames.firstOrNull() ?: "input_ids"
-                    textSession = created
-                    created
-                }
+                val created = OnnxRuntimeSupport.createSessionWithFallback(
+                    env = env,
+                    modelPath = file.absolutePath,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    enableXnnpack = false,
+                    enableNnapi = false,
+                    isQuantizedInt8 = true,
+                    hasStaticShape = false,
+                    minimizeMemory = true
+                )
+                textInputName = created.inputNames.firstOrNull() ?: "input_ids"
+                textSession = created
+                created
             }
         } catch (oom: OutOfMemoryError) {
             Log.w(TAG, "$displayModelName text encoder OOM — releasing text session", oom)
@@ -3222,11 +3224,12 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
     }
 
-    private fun encodePaddedBoxCropFloat(
+    internal fun encodePaddedBoxCropFloat(
         source: Bitmap,
         box: PersonMemoryEngine.FaceBox,
         padFraction: Float
     ): FloatArray? {
+        if (!isAvailable || !box.isValidBox) return null
         val imgW = source.width
         val imgH = source.height
         if (imgW < 32 || imgH < 32) return null

@@ -2,11 +2,16 @@ package com.luminagallery.drive.data.repository.ai
 
 import com.luminagallery.drive.data.local.dao.EventParticipant
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** Evidence on both sides of a missed photo. No inferred links are fed back into this index. */
 internal class EventEvidence(
     participants: List<EventParticipant>,
-    blockedItems: Set<String> = emptySet()
+    blockedItems: Set<String> = emptySet(),
+    private val gpsByItemId: Map<String, Pair<Double, Double>> = emptyMap()
 ) {
     private val photos = participants.asSequence()
         .filter { it.photoEpochMs > 0 && it.itemId !in blockedItems }
@@ -21,25 +26,81 @@ internal class EventEvidence(
     fun supports(item: String, epoch: Long, person: String): Boolean {
         val companions = photos[item] ?: return false
         if (epoch <= 0 || companions.size !in 1..7 || person in companions) return false
+        val itemGps = gpsByItemId[item]
         for (companion in companions) {
             val rows = byCompanion[companion] ?: continue
-            val start = rows.binarySearchBy(epoch - WINDOW) { it.photoEpochMs }
+            val maxWin = if (itemGps != null) GPS_OUTING_WINDOW else OUTING_WINDOW
+            val start = rows.binarySearchBy(epoch - maxWin) { it.photoEpochMs }
             var i = if (start < 0) -start - 1 else start
-            while (i > 0 && rows[i - 1].photoEpochMs >= epoch - WINDOW) i--
-            var first = 0L
+            while (i > 0 && rows[i - 1].photoEpochMs >= epoch - maxWin) i--
+            var firstNear = 0L
+            var firstOuting = 0L
+            var lastOuting = 0L
+            var outingDistinctPhotos = 0
+            var prevOutingItem: String? = null
+            var firstGpsOuting = 0L
+            var lastGpsOuting = 0L
+            var gpsOutingDistinctPhotos = 0
+            var prevGpsItem: String? = null
             while (i < rows.size) {
                 val other = rows[i++]
-                if (other.photoEpochMs > epoch + WINDOW) break
+                if (other.photoEpochMs > epoch + maxWin) break
                 if (other.itemId == item || person !in photos[other.itemId].orEmpty()) continue
-                if (first == 0L) first = other.photoEpochMs
-                if (other.photoEpochMs - first >= FaceClusteringEngine.RECURRING_PERSON_MIN_SPAN_MS) return true
+                val dt = abs(other.photoEpochMs - epoch)
+                if (dt <= WINDOW) {
+                    if (firstNear == 0L) firstNear = other.photoEpochMs
+                    if (other.photoEpochMs - firstNear >= FaceClusteringEngine.RECURRING_PERSON_MIN_SPAN_MS) return true
+                }
+                if (dt <= OUTING_WINDOW) {
+                    if (firstOuting == 0L) firstOuting = other.photoEpochMs
+                    lastOuting = other.photoEpochMs
+                    if (other.itemId != prevOutingItem) {
+                        prevOutingItem = other.itemId
+                        outingDistinctPhotos++
+                    }
+                    if (outingDistinctPhotos >= OUTING_MIN_CO_PHOTOS && lastOuting - firstOuting >= OUTING_MIN_SPAN_MS) {
+                        return true
+                    }
+                }
+                val otherGps = if (itemGps != null) gpsByItemId[other.itemId] else null
+                if (itemGps != null && otherGps != null &&
+                    haversineMeters(itemGps.first, itemGps.second, otherGps.first, otherGps.second) <= GPS_SAME_VENUE_METERS
+                ) {
+                    if (firstGpsOuting == 0L) firstGpsOuting = other.photoEpochMs
+                    lastGpsOuting = other.photoEpochMs
+                    if (other.itemId != prevGpsItem) {
+                        prevGpsItem = other.itemId
+                        gpsOutingDistinctPhotos++
+                    }
+                    if (gpsOutingDistinctPhotos >= GPS_OUTING_MIN_CO_PHOTOS &&
+                        lastGpsOuting - firstGpsOuting >= OUTING_MIN_SPAN_MS
+                    ) {
+                        return true
+                    }
+                }
             }
         }
         return false
     }
 
+    private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val r = 6_371_000.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = sin(dLat * 0.5) * sin(dLat * 0.5) +
+            cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+            sin(dLon * 0.5) * sin(dLon * 0.5)
+        return r * 2.0 * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+    }
+
     private companion object {
         const val WINDOW = 10 * 60_000L
+        const val OUTING_WINDOW = 4 * 60 * 60_000L
+        const val GPS_OUTING_WINDOW = 6 * 60 * 60_000L
+        const val GPS_SAME_VENUE_METERS = 250.0
+        const val OUTING_MIN_SPAN_MS = 10 * 60_000L
+        const val OUTING_MIN_CO_PHOTOS = 3
+        const val GPS_OUTING_MIN_CO_PHOTOS = 2
     }
 }
 
@@ -54,6 +115,14 @@ internal object RecognitionRecovery {
 
     fun needsGroupDetail(deep: Boolean, video: Boolean, longEdge: Float, heapBytes: Long, people: Int) =
         deep && !video && longEdge >= 960f && heapBytes >= 384L * 1024 * 1024 && people >= 3
+
+    fun needsStandardGroupDetail(
+        video: Boolean,
+        longEdge: Float,
+        heapBytes: Long,
+        people: Int,
+        hasSmallFaces: Boolean
+    ): Boolean = !video && longEdge >= 960f && heapBytes >= 384L * 1024 * 1024 && people >= 5 && hasSmallFaces
 
     // Only the original pass may provide neighbours. Extra detections cannot validate each other.
     fun nearGroup(

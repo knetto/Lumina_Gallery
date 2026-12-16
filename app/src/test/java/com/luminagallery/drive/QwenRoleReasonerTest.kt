@@ -724,4 +724,80 @@ class QwenRoleReasonerTest {
             evaluate(900_000_000L, QwenRoleReasonerCore.MIN_AVAILABLE_RAM_BYTES)
         )
     }
+
+    @Test
+    fun buildRoleGrammar_enforcesExactFaceKeysAndSbRoles() {
+        assertEquals("", QwenRoleReasonerCore.buildRoleGrammar(0))
+        val g1 = QwenRoleReasonerCore.buildRoleGrammar(1)
+        assertTrue(g1.contains("\\\"1\\\":\\\""))
+        assertTrue(g1.contains("role ::= \"S\" | \"B\""))
+        assertFalse(g1.contains("\\\"2\\\":\\\""))
+
+        val g3 = QwenRoleReasonerCore.buildRoleGrammar(3)
+        assertTrue(g3.contains("\\\"1\\\":\\\""))
+        assertTrue(g3.contains("\\\"2\\\":\\\""))
+        assertTrue(g3.contains("\\\"3\\\":\\\""))
+        assertTrue(g3.contains("scene ::= [^\"\\\\\\r\\n]{1,60}"))
+    }
+
+    @Test
+    fun recurringGroupedOwner_isProtectedFromVetoUnlessHighConfidencePoster() {
+        assertFalse(
+            QwenRoleReasonerCore.shouldAllowVetoOnExistingFace(
+                isUserConfirmed = false,
+                isManualFace = false,
+                isNamedOrFavoriteOwner = false,
+                posterCue = false,
+                pSubject = 0.02f,
+                ownerDistinctDays = 0,
+                isRecurringGroupedOwner = true
+            )
+        )
+        assertFalse(
+            QwenRoleReasonerCore.shouldAllowVetoOnExistingFace(
+                isUserConfirmed = false,
+                isManualFace = false,
+                isNamedOrFavoriteOwner = false,
+                posterCue = true,
+                pSubject = 0.30f,
+                ownerDistinctDays = 0,
+                isRecurringGroupedOwner = true
+            )
+        )
+        assertTrue(
+            QwenRoleReasonerCore.shouldAllowVetoOnExistingFace(
+                isUserConfirmed = false,
+                isManualFace = false,
+                isNamedOrFavoriteOwner = false,
+                posterCue = true,
+                pSubject = 0.10f,
+                ownerDistinctDays = 0,
+                isRecurringGroupedOwner = true
+            )
+        )
+    }
+
+    @Test
+    fun buildServerCommandArgs_switchesBetweenVulkanGpuAndCpuFallback() {
+        val vkArgs = QwenRoleReasonerCore.buildServerCommandArgs(
+            serverPath = "/native/libllama_server.so",
+            modelPath = "/models/qwen.gguf",
+            mmprojPath = "/models/mmproj.gguf",
+            port = 8081,
+            threads = 4,
+            useVulkanGpu = true
+        )
+        assertTrue(vkArgs.containsAll(listOf("-ngl", "99", "-t", "4", "--port", "8081")))
+        assertFalse(vkArgs.contains("--device"))
+
+        val cpuArgs = QwenRoleReasonerCore.buildServerCommandArgs(
+            serverPath = "/native/libllama_server.so",
+            modelPath = "/models/qwen.gguf",
+            mmprojPath = "/models/mmproj.gguf",
+            port = 8082,
+            threads = 3,
+            useVulkanGpu = false
+        )
+        assertTrue(cpuArgs.containsAll(listOf("-ngl", "0", "--device", "none", "-t", "3", "--port", "8082")))
+    }
 }

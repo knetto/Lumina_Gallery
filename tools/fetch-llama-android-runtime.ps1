@@ -16,6 +16,14 @@ $tarPath = Join-Path $repoRoot "build\tmp\$assetName"
 $stampPath = Join-Path $jniDir '.llama-runtime-stamp'
 $expectedStamp = "${tag}:$expectedSha256"
 
+$vulkanLibPath = Join-Path $jniDir 'libggml-vulkan.so'
+if ((Test-Path $vulkanLibPath) -and (Test-Path $stampPath) -and ((Get-Content $stampPath -Raw).Trim() -match '-vulkan-')) {
+    $vkStamp = (Get-Content $stampPath -Raw).Trim()
+    $vkTotalMb = [math]::Round(((Get-ChildItem -Path $jniDir -File -Filter '*.so' | Measure-Object -Property Length -Sum).Sum) / 1MB, 2)
+    Write-Host "[OK] Preserving custom Vulkan llama.cpp runtime ($vkStamp, $vkTotalMb MB raw)." -ForegroundColor Green
+    exit 0
+}
+
 $requiredFiles = @(
     'libllama_server.so',
     'libllama-server-impl.so',

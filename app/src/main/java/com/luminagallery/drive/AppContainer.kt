@@ -199,6 +199,7 @@ class AppContainer(context: Context) {
                 .drop(1)
                 .collect {
                     runCatching { smartRecognitionManager.purgeBlockedItemsFromCache() }
+                    runCatching { ocrIndexerManager.purgeBlockedOcrEntries(localMediaRepository.getCachedAllMedia()) }
                 }
         }
     }

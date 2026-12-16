@@ -220,7 +220,14 @@ class SearchViewModel(
         smartRecognitionManager.smartIndexMapFlow,
         smartRecognitionManager.progress
     ) { persons, faces, smartMap, smartProg ->
-        SmartAiEnrichment(persons, faces, smartMap, smartProg)
+        val validBlobs = HashMap<String, ByteArray>(smartMap.size)
+        for ((itemId, entry) in smartMap) {
+            val blob = entry.semanticEmbeddingBlob
+            if (SemanticEmbeddingCodec.isValidEmbeddingDim(blob.size)) {
+                validBlobs[itemId] = blob
+            }
+        }
+        SmartAiEnrichment(persons, faces, smartMap, validBlobs, smartProg)
     }.flowOn(Dispatchers.Default)
 
     private val enrichmentFlow = combine(
@@ -241,6 +248,7 @@ class SearchViewModel(
             persons = smartAi.persons,
             faces = smartAi.faces,
             smartIndexByItem = smartAi.smartIndexByItem,
+            semanticBlobsByItem = smartAi.semanticBlobsByItem,
             smartProgress = smartAi.smartProgress
         )
     }.flowOn(Dispatchers.Default)
@@ -393,10 +401,15 @@ class SearchViewModel(
             true
         }
 
-        val visibleSemanticBlobs = HashMap<String, ByteArray>()
-        for ((itemId, entry) in enrich.smartIndexByItem) {
-            if (itemId in visibleIds && SemanticEmbeddingCodec.isValidEmbeddingDim(entry.semanticEmbeddingBlob.size)) {
-                visibleSemanticBlobs[itemId] = entry.semanticEmbeddingBlob
+        val visibleSemanticBlobs = if (visibleIds.size == enrich.semanticBlobsByItem.size &&
+            enrich.semanticBlobsByItem.keys.all { it in visibleIds }
+        ) {
+            enrich.semanticBlobsByItem
+        } else {
+            HashMap<String, ByteArray>(enrich.semanticBlobsByItem.size).apply {
+                for ((itemId, blob) in enrich.semanticBlobsByItem) {
+                    if (itemId in visibleIds) put(itemId, blob)
+                }
             }
         }
         val hasSemanticEmbeddings = smartRecognitionManager.isSemanticSearchAvailable &&
@@ -1124,6 +1137,7 @@ class SearchViewModel(
         val persons: List<PersonClusterEntity>,
         val faces: List<LightFaceRow>,
         val smartIndexByItem: Map<String, PhotoSmartIndexEntity>,
+        val semanticBlobsByItem: Map<String, ByteArray>,
         val smartProgress: SmartIndexProgress
     )
 
@@ -1136,6 +1150,7 @@ class SearchViewModel(
         val persons: List<PersonClusterEntity>,
         val faces: List<LightFaceRow>,
         val smartIndexByItem: Map<String, PhotoSmartIndexEntity>,
+        val semanticBlobsByItem: Map<String, ByteArray>,
         val smartProgress: SmartIndexProgress
     )
 

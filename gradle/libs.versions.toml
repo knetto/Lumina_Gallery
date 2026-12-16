@@ -34,7 +34,7 @@ mlkitFaceDetection = "16.1.7"
 mlkitImageLabeling = "17.0.9"
 mlkitObjectDetection = "17.0.2"
 litert = "1.4.1"
-onnxruntime = "1.20.0"
+onnxruntime = "1.32.0"
 
 [libraries]
 # AndroidX Core & Lifecycle

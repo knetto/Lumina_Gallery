@@ -504,18 +504,19 @@ internal class DepthSubjectEngine(private val context: Context) {
                 unavailable = true
                 return null
             }
-            OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(
-                    opts,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    isQuantizedInt8 = true,
-                    minimizeMemory = true
-                )
-                val created = env.createSession(file.absolutePath, opts)
-                inputName = created.inputNames.firstOrNull() ?: "pixel_values"
-                session = created
-                created
-            }
+            val created = OnnxRuntimeSupport.createSessionWithFallback(
+                env = env,
+                modelPath = file.absolutePath,
+                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                enableXnnpack = false,
+                enableNnapi = false,
+                isQuantizedInt8 = true,
+                hasStaticShape = false,
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+            )
+            inputName = created.inputNames.firstOrNull() ?: "pixel_values"
+            session = created
+            created
         } catch (oom: OutOfMemoryError) {
             Log.w("DepthSubject", "Depth Anything V2 Small OOM — falling back to U2-Net-P", oom)
             null

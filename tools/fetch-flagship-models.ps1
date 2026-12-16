@@ -16,10 +16,10 @@ $models = @(
         MinBytes = 15000000
     },
     @{
-        Name = 'glintr100.onnx'
-        Cache = Join-Path $cacheDir 'glintr100.onnx'
-        Url = 'https://huggingface.co/DIAMONIK7777/antelopev2/resolve/main/glintr100.onnx'
-        MinBytes = 240000000
+        Name = 'glintr100_fp16.onnx'
+        Cache = Join-Path $cacheDir 'glintr100_fp16.onnx'
+        Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/glintr100_fp16.onnx'
+        MinBytes = 120000000
     },
     @{
         Name = 'depth_anything_v2_vits_int8.onnx'
@@ -38,6 +38,12 @@ $models = @(
         Cache = Join-Path $cacheDir 'dinov2_small_uint8.onnx'
         Url = 'https://huggingface.co/onnx-community/dinov2-small-ONNX/resolve/main/onnx/model_uint8.onnx'
         MinBytes = 20000000
+    },
+    @{
+        Name = 'pet_embedder_megadescriptor_t_224_int8.onnx'
+        Cache = Join-Path $cacheDir 'pet_embedder_megadescriptor_t_224_int8.onnx'
+        Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/pet_embedder_megadescriptor_t_224_int8.onnx'
+        MinBytes = 25000000
     },
     @{
         Name = 'siglip2_base_256_vision_int8.onnx'

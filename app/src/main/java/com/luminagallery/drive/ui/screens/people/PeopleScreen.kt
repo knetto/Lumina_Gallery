@@ -259,16 +259,23 @@ fun PeopleScreen(
     var pendingDragCombinePair by remember { mutableStateOf<Pair<PersonSummary, PersonSummary>?>(null) }
     var autoScrollSpeed by remember { mutableFloatStateOf(0f) }
 
-    BackHandler(enabled = uiState.isSelectionMode || draggedPerson != null || isPeopleSearchActive) {
+    BackHandler(
+        enabled = uiState.isSelectionMode || draggedPerson != null || isPeopleSearchActive ||
+            uiState.showSinglePhotoSection || uiState.showHiddenSection
+    ) {
         if (draggedPerson != null) {
             draggedPerson = null
             hoveredMergeTargetId = null
             autoScrollSpeed = 0f
         } else if (uiState.isSelectionMode) {
             viewModel.clearSelection()
-        } else {
+        } else if (isPeopleSearchActive) {
             isPeopleSearchActive = false
             peopleSearchQuery = ""
+        } else if (uiState.showSinglePhotoSection) {
+            viewModel.toggleShowSinglePhotoSection()
+        } else {
+            viewModel.toggleShowHidden()
         }
     }
 
@@ -278,10 +285,14 @@ fun PeopleScreen(
         viewModel.clearSnackbar()
     }
 
-    val rawActiveList = if (uiState.showHiddenSection) uiState.hiddenPersons else uiState.visiblePersons
+    val rawActiveList = when {
+        uiState.showHiddenSection -> uiState.hiddenPersons
+        uiState.showSinglePhotoSection -> uiState.singlePhotoPersons
+        else -> uiState.visiblePersons
+    }
     val humanCount = remember(rawActiveList) { rawActiveList.count { !it.isPet } }
     val petCount = remember(rawActiveList) { rawActiveList.count { it.isPet } }
-    val showCategoryChips = !uiState.showHiddenSection && humanCount > 0 && petCount > 0
+    val showCategoryChips = !uiState.showHiddenSection && !uiState.showSinglePhotoSection && humanCount > 0 && petCount > 0
     val effectiveFilter = if (showCategoryChips) categoryFilter else 0
     val filteredMergeSuggestions = remember(uiState.mergeSuggestions, effectiveFilter) {
         when (effectiveFilter) {
@@ -310,7 +321,7 @@ fun PeopleScreen(
     val activeById = remember(activeList) { activeList.associateBy { it.personId } }
 
     val returnMorphMarginPx = remember(density) { with(density) { 12.dp.roundToPx() } }
-    LaunchedEffect(lastViewedPersonId, activeList, uiState.showHiddenSection, uiState.isSelectionMode, uiState.mergeSuggestions, uiState.progress, showCategoryChips) {
+    LaunchedEffect(lastViewedPersonId, activeList, uiState.showHiddenSection, uiState.showSinglePhotoSection, uiState.isSelectionMode, uiState.mergeSuggestions, uiState.progress, showCategoryChips) {
         val targetId = lastViewedPersonId ?: return@LaunchedEffect
         val visibleIdx = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == targetId }?.index
         val targetIndex = visibleIdx ?: run {
@@ -318,27 +329,12 @@ fun PeopleScreen(
             var offset = 0
             if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0 || prog.isPausedByUser) offset += 1
             if (showCategoryChips) offset += 1
-            val hasTopReviewCard = !uiState.showHiddenSection && !uiState.isSelectionMode &&
-                uiState.mergeSuggestions.isNotEmpty()
+            val hasTopReviewCard = !uiState.showHiddenSection && !uiState.showSinglePhotoSection &&
+                !uiState.isSelectionMode && filteredMergeSuggestions.isNotEmpty()
             if (hasTopReviewCard) offset += 1
-            val recurring = if (uiState.showHiddenSection) {
-                activeList
-            } else {
-                val primary = activeList.filter { it.isNamed || it.isFavorite || it.photoCount >= 2 }
-                if (primary.isNotEmpty()) primary else activeList
-            }
-            val rIdx = recurring.indexOfFirst { it.personId == targetId }
-            if (rIdx >= 0) {
-                offset + rIdx
-            } else {
-                val singles = if (uiState.showHiddenSection || recurring.size == activeList.size) {
-                    emptyList()
-                } else {
-                    activeList.filterNot { it.isNamed || it.isFavorite || it.photoCount >= 2 }
-                }
-                val sIdx = singles.indexOfFirst { it.personId == targetId }
-                if (sIdx >= 0) offset + recurring.size + 1 + sIdx else -1
-            }
+            if (uiState.showSinglePhotoSection && activeList.isNotEmpty()) offset += 1
+            val idx = activeList.indexOfFirst { it.personId == targetId }
+            if (idx >= 0) offset + idx else -1
         }
         if (targetIndex >= 0) {
             gridState.revealItemForReturnMorph(targetIndex, returnMorphMarginPx)
@@ -423,18 +419,21 @@ fun PeopleScreen(
             TopAppBar(
                 title = {
                     val modeKey = when {
-                        uiState.isSelectionMode -> 2
-                        uiState.showHiddenSection -> 1
+                        uiState.isSelectionMode -> 3
+                        uiState.showHiddenSection -> 2
+                        uiState.showSinglePhotoSection -> 1
                         else -> 0
                     }
                     val titleStr = when (modeKey) {
-                        2 -> "${uiState.selectedPersonIds.size} selected"
-                        1 -> "Hidden people & pets"
+                        3 -> "${uiState.selectedPersonIds.size} selected"
+                        2 -> "Hidden people & pets"
+                        1 -> "Single-photo faces & pets"
                         else -> "People & pets"
                     }
                     val subtitleStr = when {
                         uiState.isSelectionMode -> "Tap people to combine or manage"
                         uiState.showHiddenSection -> "${uiState.hiddenPersons.size} hidden"
+                        uiState.showSinglePhotoSection -> "${uiState.singlePhotoPersons.size} single-photo · drag to combine"
                         uiState.visiblePersons.size >= 2 -> "${uiState.visiblePersons.size} groups · Drag onto another to combine"
                         uiState.visiblePersons.size == 1 -> "1 group · Local & Drive"
                         else -> "Local & Drive"
@@ -474,6 +473,8 @@ fun PeopleScreen(
                                 viewModel.clearSelection()
                             } else if (uiState.showHiddenSection) {
                                 viewModel.toggleShowHidden()
+                            } else if (uiState.showSinglePhotoSection) {
+                                viewModel.toggleShowSinglePhotoSection()
                             } else {
                                 onNavigateBack()
                             }
@@ -533,6 +534,20 @@ fun PeopleScreen(
                                         viewModel.toggleShowHidden()
                                     }
                                 )
+                                if (uiState.singlePhotoPersons.isNotEmpty() || uiState.showSinglePhotoSection) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (uiState.showSinglePhotoSection) "Show grouped people"
+                                                else "Single-photo (${uiState.singlePhotoPersons.size})"
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            viewModel.toggleShowSinglePhotoSection()
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = {
                                         Text(
@@ -821,7 +836,9 @@ fun PeopleScreen(
 
                 // Clean merge suggestion card (filtered automatically to match People / Pets tab!)
                 val topSuggestion = filteredMergeSuggestions.firstOrNull()
-                if (!uiState.showHiddenSection && !uiState.isSelectionMode && peopleSearchQuery.isBlank() && topSuggestion != null) {
+                if (!uiState.showHiddenSection && !uiState.showSinglePhotoSection &&
+                    !uiState.isSelectionMode && peopleSearchQuery.isBlank() && topSuggestion != null
+                ) {
                     item(key = "merge_suggestion_card", span = { GridItemSpan(maxLineSpan) }) {
                         Box(
                             modifier = Modifier.animateItem(
@@ -857,28 +874,54 @@ fun PeopleScreen(
                     item(key = "people_empty_state", span = { GridItemSpan(maxLineSpan) }) {
                         PeopleEmptyState(
                             isHiddenView = uiState.showHiddenSection,
+                            isSinglePhotoView = uiState.showSinglePhotoSection,
+                            singlePhotoCount = uiState.singlePhotoPersons.size,
                             isScanning = prog.isIndexing || prog.isDownloadingModels,
                             isPaused = prog.isPausedByUser && !prog.isIndexing,
-                            onScanNow = startBackgroundScan
+                            onScanNow = startBackgroundScan,
+                            onViewSinglePhoto = viewModel::toggleShowSinglePhotoSection
                         )
                     }
                 } else {
-                    // Show named, pinned & recurring (2+ photos) people first, followed by
-                    // single-photo faces separated below a clean divider (always visible).
-                    val recurringPeople = if (uiState.showHiddenSection) {
-                        activeList
-                    } else {
-                        val primary = activeList.filter { it.isNamed || it.isFavorite || it.photoCount >= 2 }
-                        if (primary.isNotEmpty()) primary else activeList
-                    }
-                    val singlePhotoFaces = if (uiState.showHiddenSection || recurringPeople.size == activeList.size) {
-                        emptyList()
-                    } else {
-                        activeList.filterNot { it.isNamed || it.isFavorite || it.photoCount >= 2 }
+                    if (uiState.showSinglePhotoSection) {
+                        item(key = "single_photo_header", span = { GridItemSpan(maxLineSpan) }) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Single-photo faces & pets",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                val unnamedSingleHumanIds = remember(activeList) {
+                                    activeList.filter { !it.isPet && !it.isNamed && !it.isFavorite }.map { it.personId }
+                                }
+                                if (!uiState.isSelectionMode && unnamedSingleHumanIds.size >= 3) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable { showHideSingleUnnamedDialog = unnamedSingleHumanIds }
+                                    ) {
+                                        Text(
+                                            text = "Hide all (${unnamedSingleHumanIds.size})",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     gridItemsIndexed(
-                        items = recurringPeople,
+                        items = activeList,
                         key = { _, person -> person.personId }
                     ) { index, person ->
                         val isSelected = person.personId in uiState.selectedPersonIds
@@ -914,87 +957,6 @@ fun PeopleScreen(
                                     placementSpec = OneUiMotion.smoothPlacementSpring()
                                 )
                         )
-                    }
-
-                    if (singlePhotoFaces.isNotEmpty()) {
-                        item(key = "other_faces_header", span = { GridItemSpan(maxLineSpan) }) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 12.dp, bottom = 2.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                HorizontalDivider(
-                                    thickness = 0.8.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "Other faces",
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    val unnamedSingleHumanIds = remember(singlePhotoFaces) {
-                                        singlePhotoFaces.filter { !it.isPet && !it.isNamed && !it.isFavorite }.map { it.personId }
-                                    }
-                                    if (!uiState.isSelectionMode && unnamedSingleHumanIds.size >= 3) {
-                                        Surface(
-                                            shape = RoundedCornerShape(50),
-                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(50))
-                                                .clickable { showHideSingleUnnamedDialog = unnamedSingleHumanIds }
-                                        ) {
-                                            Text(
-                                                text = "Hide all (${unnamedSingleHumanIds.size})",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                            )
-                                        }
-                                    } else {
-                                        Text(
-                                            text = "${singlePhotoFaces.size}",
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        items(
-                            items = singlePhotoFaces,
-                            key = { it.personId }
-                        ) { person ->
-                            val isSelected = person.personId in uiState.selectedPersonIds
-                            PersonGridCard(
-                                person = person,
-                                isSelected = isSelected,
-                                isBeingDragged = draggedPerson?.personId == person.personId,
-                                isDropTarget = hoveredMergeTargetId == person.personId,
-                                onClick = {
-                                    if (draggedPerson != null) return@PersonGridCard
-                                    if (uiState.isSelectionMode) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        viewModel.togglePersonSelected(person.personId)
-                                    } else {
-                                        onOpenPerson(person.personId)
-                                    }
-                                },
-                                modifier = Modifier.animateItem(
-                                fadeInSpec = tween(180, easing = OneUiMotion.FluidEasing),
-                                fadeOutSpec = tween(140),
-                                placementSpec = OneUiMotion.smoothPlacementSpring()
-                            )
-                            )
-                        }
                     }
                 }
             }
@@ -1139,8 +1101,8 @@ fun PeopleScreen(
                             }
                         } else if (count == 1) {
                             val single = activeList.firstOrNull { it.personId in uiState.selectedPersonIds }
-                            val hasCombineTargets = remember(single, uiState.visiblePersons) {
-                                single != null && uiState.visiblePersons.any {
+                            val hasCombineTargets = remember(single, uiState.visiblePersons, uiState.singlePhotoPersons) {
+                                single != null && (uiState.visiblePersons + uiState.singlePhotoPersons).any {
                                     it.personId != single.personId && it.isPet == single.isPet
                                 }
                             }
@@ -2191,7 +2153,7 @@ private fun PersonGridCard(
 }
 
 @Composable
-private fun MergeSuggestionCard(
+internal fun MergeSuggestionCard(
     suggestion: PersonMergeSuggestionUi,
     totalCount: Int,
     onInspectPerson: (suggestion: PersonMergeSuggestionUi, index: Int) -> Unit,
@@ -2594,9 +2556,12 @@ private fun SmartScanProgressBanner(
 @Composable
 private fun PeopleEmptyState(
     isHiddenView: Boolean,
+    isSinglePhotoView: Boolean = false,
+    singlePhotoCount: Int = 0,
     isScanning: Boolean,
     isPaused: Boolean = false,
-    onScanNow: () -> Unit
+    onScanNow: () -> Unit,
+    onViewSinglePhoto: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -2622,6 +2587,7 @@ private fun PeopleEmptyState(
         Text(
             text = when {
                 isHiddenView -> "No hidden people"
+                isSinglePhotoView -> "No single-photo faces or pets"
                 isScanning -> "Finding faces on your device…"
                 isPaused -> "Library scan paused"
                 else -> "No people grouped yet"
@@ -2630,16 +2596,21 @@ private fun PeopleEmptyState(
             color = MaterialTheme.colorScheme.onSurface
         )
         Text(
-            text = if (isHiddenView) {
-                "People you hide from the main People list will appear here so you can restore them anytime."
-            } else {
-                "Lumina recognizes faces and objects 100% locally across your phone and connected Google Drive folders — your photos never leave your device."
+            text = when {
+                isHiddenView ->
+                    "People you hide from the main People list will appear here so you can restore them anytime."
+                isSinglePhotoView ->
+                    "1-photo detections stay tucked away here until they group into 2+ photos or get named."
+                singlePhotoCount > 0 ->
+                    "1-photo detections stay hidden until a person or pet appears in 2+ photos. Confident matches still appear as Combine suggestions."
+                else ->
+                    "Lumina recognizes faces and objects 100% locally across your phone and connected Google Drive folders — your photos never leave your device."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
         )
-        if (!isHiddenView) {
+        if (!isHiddenView && !isSinglePhotoView) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2659,6 +2630,11 @@ private fun PeopleEmptyState(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            if (singlePhotoCount > 0) {
+                FilledTonalButton(onClick = onViewSinglePhoto, shape = RoundedCornerShape(20.dp)) {
+                    Text("View $singlePhotoCount single-photo faces & pets", fontWeight = FontWeight.SemiBold)
+                }
             }
             if (!isScanning) {
                 Spacer(Modifier.height(4.dp))

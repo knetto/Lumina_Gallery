@@ -50,6 +50,11 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         return view
     }
     private var dinoSupportsDynamicBatch: Boolean? = null
+    private var megaSession: OrtSession? = null
+    private var megaInputName: String = "pixel_values"
+    private var megaInitAttempted: Boolean = false
+    private var megaSupportsDynamicBatch: Boolean? = null
+    private var loadedMegaModelName: String? = null
     private var interpreter: Interpreter? = null
     private var inputWidth: Int = DEFAULT_INPUT_SIZE
     private var inputHeight: Int = DEFAULT_INPUT_SIZE
@@ -70,6 +75,15 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             else -> MODEL_ASSET_NAME
         }
 
+    val isMegaDescriptorInstalled: Boolean
+        get() = AiModelStorage.hasModel(context, MEGADESCRIPTOR_ASSET_NAME, minBytes = 10_000_000L)
+
+    val isHybridReIdActive: Boolean
+        get() = isDinoPreferred && !isDinoBaseActive && isMegaDescriptorInstalled
+
+    val modelFingerprintComponent: String
+        get() = if (isHybridReIdActive) "$DINOV2_ASSET_NAME+$MEGADESCRIPTOR_ASSET_NAME" else activeModelAssetName
+
     fun onModelPackUpdated() {
         synchronized(inferenceLock) {
             val desired = activeModelAssetName
@@ -82,6 +96,16 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             }
             if (dinoSession == null) {
                 dinoInitAttempted = false
+            }
+            val wantMega = isHybridReIdActive
+            if (megaSession != null && (!wantMega || loadedMegaModelName != MEGADESCRIPTOR_ASSET_NAME)) {
+                runCatching { megaSession?.close() }
+                megaSession = null
+                loadedMegaModelName = null
+                megaSupportsDynamicBatch = null
+            }
+            if (megaSession == null) {
+                megaInitAttempted = false
             }
         }
     }
@@ -109,30 +133,48 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         return AiModelStorage.resolveModelFile(context, assetName, minBytes = 5_000_000L)
     }
 
+    private fun openInt8OrtSession(file: File, logName: String): OrtSession? = runCatching {
+        val env = OrtEnvironment.getEnvironment()
+        OnnxRuntimeSupport.createSessionWithFallback(
+            env = env,
+            modelPath = file.absolutePath,
+            intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+            enableXnnpack = false,
+            enableNnapi = false,
+            isQuantizedInt8 = true,
+            hasStaticShape = false,
+            minimizeMemory = true
+        ).also {
+            android.util.Log.d("PetVisualEmbed", "Loaded $logName session: ${file.name}")
+        }
+    }.onFailure { err ->
+        android.util.Log.w("PetVisualEmbed", "$logName session init failed: ${err.message}", err)
+    }.getOrNull()
+
     private fun ensureDinoSession(): OrtSession? {
         if (dinoSession != null) return dinoSession
         if (dinoInitAttempted) return null
         dinoInitAttempted = true
-        runCatching {
-            val file = materializeDinoModel() ?: return@runCatching
-            val env = OrtEnvironment.getEnvironment()
-            OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(
-                    opts,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    isQuantizedInt8 = true,
-                    minimizeMemory = true
-                )
-                val created = env.createSession(file.absolutePath, opts)
-                dinoInputName = created.inputNames.firstOrNull() ?: "pixel_values"
-                dinoSession = created
-                loadedDinoModelName = file.name
-                android.util.Log.d("PetVisualEmbed", "Loaded DINOv2 session: ${file.name}")
-            }
-        }.onFailure { err ->
-            android.util.Log.w("PetVisualEmbed", "DINOv2 session init failed: ${err.message}", err)
-        }
+        val file = materializeDinoModel() ?: return null
+        val created = openInt8OrtSession(file, "DINOv2") ?: return null
+        dinoInputName = created.inputNames.firstOrNull() ?: "pixel_values"
+        dinoSession = created
+        loadedDinoModelName = file.name
         return dinoSession
+    }
+
+    private fun ensureMegaSession(): OrtSession? {
+        if (!isHybridReIdActive) return null
+        if (megaSession != null) return megaSession
+        if (megaInitAttempted) return null
+        megaInitAttempted = true
+        val file = AiModelStorage.resolveModelFile(context, MEGADESCRIPTOR_ASSET_NAME, minBytes = 10_000_000L)
+            ?: return null
+        val created = openInt8OrtSession(file, "MegaDescriptor") ?: return null
+        megaInputName = created.inputNames.firstOrNull() ?: "pixel_values"
+        megaSession = created
+        loadedMegaModelName = file.name
+        return megaSession
     }
 
     private data class LetterboxedCrop(
@@ -216,14 +258,15 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         }
     }
 
-    private fun extractDinoTokenEmbedding(
+    private fun extractVisionTokenEmbedding(
         allTokens: FloatArray,
         numTokens: Int,
         dim: Int,
         w: Int,
         h: Int,
         flipHorizontal: Boolean,
-        pixelAlpha: FloatArray?
+        pixelAlpha: FloatArray?,
+        zeroCenter: Boolean
     ): FloatArray {
         val patchGrid = w / DINO_PATCH_SIZE
         val patchCount = patchGrid * patchGrid
@@ -244,19 +287,23 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 patchBlendWeight = MASKED_PATCH_POOL_WEIGHT
             )
         }
-        val cls = allTokens.copyOf(dim)
-        return zeroCenterAndNormalizeStatic(cls)
+        val feat = allTokens.copyOf(dim)
+        return if (zeroCenter) zeroCenterAndNormalizeStatic(feat) else FaceClusteringEngine.l2Normalize(feat)
     }
 
-    private fun runDinoFlippedPair(
+    private fun runVisionFlippedPair(
         session: OrtSession,
+        inName: String,
+        supportsDynamicBatch: Boolean?,
+        onDynamicBatchDetected: (Boolean) -> Unit,
         pixels: IntArray,
         w: Int,
         h: Int,
         pixelAlpha: FloatArray?,
-        chromaticGains: FloatArray?
+        chromaticGains: FloatArray?,
+        zeroCenter: Boolean
     ): FloatArray? {
-        if (dinoSupportsDynamicBatch != false) {
+        if (supportsDynamicBatch != false) {
             val singleFloats = w * h * 3
             val buf2 = dinoChannels2?.takeIf { it.capacity() == singleFloats * 2 }
                 ?: ByteBuffer.allocateDirect(singleFloats * 2 * Float.SIZE_BYTES)
@@ -267,7 +314,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             val batched = runCatching {
                 val env = OrtEnvironment.getEnvironment()
                 OnnxTensor.createTensor(env, buf2, longArrayOf(2L, 3L, h.toLong(), w.toLong())).use { tensor ->
-                    session.run(mapOf(dinoInputName to tensor)).use { result ->
+                    session.run(mapOf(inName to tensor)).use { result ->
                         val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@runCatching null
                         val shape = outTensor.info.shape
                         val dim = if (shape.isNotEmpty()) shape.last().toInt() else expectedDinoDim
@@ -279,18 +326,18 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                             return@runCatching null
                         }
                         val size = tokensPerView * dim
-                        val v1 = extractDinoTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, false, pixelAlpha)
-                        val v2 = extractDinoTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, true, pixelAlpha)
-                        dinoSupportsDynamicBatch = true
+                        val v1 = extractVisionTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, false, pixelAlpha, zeroCenter)
+                        val v2 = extractVisionTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, true, pixelAlpha, zeroCenter)
+                        onDynamicBatchDetected(true)
                         FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
                     }
                 }
             }.getOrNull()
             if (batched != null) return batched
-            dinoSupportsDynamicBatch = false
+            onDynamicBatchDetected(false)
         }
-        val v1 = runDinoSinglePass(session, pixels, w, h, flipHorizontal = false, pixelAlpha = pixelAlpha)
-        val v2 = runDinoSinglePass(session, pixels, w, h, flipHorizontal = true, pixelAlpha = pixelAlpha, chromaticGains = chromaticGains)
+        val v1 = runVisionSinglePass(session, inName, pixels, w, h, flipHorizontal = false, pixelAlpha = pixelAlpha, zeroCenter = zeroCenter)
+        val v2 = runVisionSinglePass(session, inName, pixels, w, h, flipHorizontal = true, pixelAlpha = pixelAlpha, chromaticGains = chromaticGains, zeroCenter = zeroCenter)
         return when {
             v1 != null && v2 != null -> FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
             v1 != null -> v1
@@ -298,14 +345,16 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         }
     }
 
-    private fun runDinoSinglePass(
+    private fun runVisionSinglePass(
         session: OrtSession,
+        inName: String,
         pixels: IntArray,
         w: Int,
         h: Int,
         flipHorizontal: Boolean,
         pixelAlpha: FloatArray? = null,
-        chromaticGains: FloatArray? = null
+        chromaticGains: FloatArray? = null,
+        zeroCenter: Boolean = true
     ): FloatArray? = runCatching {
         val plane = w * h
         val buf = dinoChannels?.takeIf { it.capacity() == plane * 3 }
@@ -315,7 +364,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         buf.rewind()
         val env = OrtEnvironment.getEnvironment()
         OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, h.toLong(), w.toLong())).use { tensor ->
-            session.run(mapOf(dinoInputName to tensor)).use { result ->
+            session.run(mapOf(inName to tensor)).use { result ->
                 val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@runCatching null
                 val shape = outTensor.info.shape
                 val dim = if (shape.isNotEmpty()) shape.last().toInt() else expectedDinoDim
@@ -324,35 +373,12 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 val totalFloats = fb.remaining()
                 if (totalFloats < dim) return@runCatching null
                 val numTokens = totalFloats / dim
-                val patchGrid = w / DINO_PATCH_SIZE
-                val patchCount = patchGrid * patchGrid
-                // Supports both vanilla dinov2-base (1 + 256 = 257 tokens) and dinov2-with-registers (1 + 4 + 256 = 261 tokens)!
-                val validTokenLayout = (numTokens == 1 + patchCount || numTokens == 1 + 4 + patchCount)
-                if (validTokenLayout && pixelAlpha != null && w == DEFAULT_INPUT_SIZE && h == DEFAULT_INPUT_SIZE) {
-                    val allTokens = readView(fb, numTokens * dim)
-                    val patchWeights = computeFlippedPatchAlphaWeights(
-                        pixelAlpha = pixelAlpha,
-                        width = w,
-                        height = h,
-                        patchSize = DINO_PATCH_SIZE,
-                        flipHorizontal = flipHorizontal
-                    )
-                    poolDinoClsAndMaskedPatches(
-                        allTokens = allTokens,
-                        numTokens = numTokens,
-                        dim = dim,
-                        patchWeights = patchWeights,
-                        patchBlendWeight = MASKED_PATCH_POOL_WEIGHT
-                    )
-                } else {
-                    val cls = FloatArray(dim)
-                    fb.get(cls)
-                    zeroCenterAndNormalizeStatic(cls)
-                }
+                val allTokens = readView(fb, numTokens * dim)
+                extractVisionTokenEmbedding(allTokens, numTokens, dim, w, h, flipHorizontal, pixelAlpha, zeroCenter)
             }
         }
     }.onFailure { err ->
-        android.util.Log.w("PetVisualEmbed", "DINOv2 single-pass failed: ${err.message}")
+        android.util.Log.w("PetVisualEmbed", "Vision single-pass failed: ${err.message}")
     }.getOrNull()
 
     private fun ensureInterpreter(): Interpreter? {
@@ -416,7 +442,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         maskWidth: Int = 0,
         maskHeight: Int = 0,
         auxiliaryEmbedding: FloatArray? = null,
-        preScaledBody224: Bitmap? = null
+        preScaledBody224: Bitmap? = null,
+        allowHybridMegaDescriptor: Boolean = true
     ): FloatArray? = synchronized(inferenceLock) {
         // Primary flagship path: DINOv2-Base/Small INT8 (CLS + Mask-Weighted Foreground Patch Pooling!)
         val dino = ensureDinoSession()
@@ -467,9 +494,48 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         linearToMildSrgbGain(wbGains[2], 0.72f, 1.48f)
                     )
                 } else null
-                val bodyVec = runDinoFlippedPair(dino, pixels, w, h, pixelAlpha = bodyAlpha, chromaticGains = mildFlipGains)
+                val mega = if (allowHybridMegaDescriptor) ensureMegaSession() else null
+                fun embedPreparedView(alpha: FloatArray?): FloatArray? {
+                    val dinoVec = runVisionFlippedPair(
+                        session = dino,
+                        inName = dinoInputName,
+                        supportsDynamicBatch = dinoSupportsDynamicBatch,
+                        onDynamicBatchDetected = { dinoSupportsDynamicBatch = it },
+                        pixels = pixels,
+                        w = w,
+                        h = h,
+                        pixelAlpha = alpha,
+                        chromaticGains = mildFlipGains,
+                        zeroCenter = true
+                    ) ?: return null
+                    if (mega == null) return dinoVec
+                    val megaVec = runVisionFlippedPair(
+                        session = mega,
+                        inName = megaInputName,
+                        supportsDynamicBatch = megaSupportsDynamicBatch,
+                        onDynamicBatchDetected = { megaSupportsDynamicBatch = it },
+                        pixels = pixels,
+                        w = w,
+                        h = h,
+                        pixelAlpha = alpha,
+                        chromaticGains = mildFlipGains,
+                        zeroCenter = false
+                    )
+                    return if (megaVec != null &&
+                        dinoVec.size == DINOV2_DIM &&
+                        megaVec.size == PetRecognitionEngine.PET_MEGADESCRIPTOR_VISUAL_SLOTS
+                    ) {
+                        fuseHybridDinoAndMega(dinoVec, megaVec)
+                    } else {
+                        dinoVec
+                    }
+                }
+
+                val bodyVec = embedPreparedView(bodyAlpha)
                 val targetDim = expectedDinoDim
-                if (bodyVec != null && (bodyVec.size == targetDim || bodyVec.size == DINOV2_BASE_DIM || bodyVec.size == DINOV2_DIM)) {
+                if (bodyVec != null && (bodyVec.size == targetDim || bodyVec.size == DINOV2_BASE_DIM ||
+                        bodyVec.size == DINOV2_DIM || bodyVec.size == PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS)
+                ) {
                     val actualDim = bodyVec.size
                     // Dual-crop Mask-Anchored Head/Upper-Body + Whole-Body DINOv2 Fusion: run ONLY
                     // on portrait/square crops (`h >= 0.85 * w`) so horizontal/lying pets aren't cropped
@@ -512,7 +578,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                                     normRight = headBox.right,
                                     normBottom = headBox.bottom
                                 )
-                                runDinoFlippedPair(dino, pixels, w, h, pixelAlpha = headAlpha, chromaticGains = mildFlipGains)
+                                embedPreparedView(headAlpha)
                             } finally {
                                 if (headPrep.ownsBitmap) headPrep.bitmap.recycle()
                             }
@@ -658,6 +724,11 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             dinoSession = null
             dinoInitAttempted = false
             dinoSupportsDynamicBatch = null
+            runCatching { megaSession?.close() }
+            megaSession = null
+            megaInitAttempted = false
+            megaSupportsDynamicBatch = null
+            loadedMegaModelName = null
             dinoChannels = null
             dinoChannels2 = null
             tokenScratch = null
@@ -674,6 +745,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     companion object {
         internal const val DINOV2_BASE_ASSET_NAME = "pet_embedder_dinov2_base_int8.onnx"
         internal const val DINOV2_ASSET_NAME = "pet_embedder_dinov2_small_int8.onnx"
+        internal const val MEGADESCRIPTOR_ASSET_NAME = "pet_embedder_megadescriptor_t_224_int8.onnx"
         private const val MODEL_ASSET_NAME = "pet_embedder_mobilenet_v3_small.tflite"
         const val DINOV2_BASE_DIM = 768
         const val DINOV2_DIM = 384
@@ -1095,6 +1167,24 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 bottom = (top + minSpan).coerceAtMost(1f)
             }
             return PersonMemoryEngine.FaceBox(left, top, right, bottom)
+        }
+
+        /**
+         * Fuses 384-d DINOv2-Small (`75%` energy) and 768-d MegaDescriptor-T-224 (`25%` energy)
+         * into a single L2-normalized `1,152`-dim Hybrid Animal Re-ID vector.
+         */
+        internal fun fuseHybridDinoAndMega(
+            dinoVec: FloatArray,
+            megaVec: FloatArray,
+            megaEnergyWeight: Float = 0.25f
+        ): FloatArray {
+            val wMega = sqrt(megaEnergyWeight.coerceIn(0f, 1f))
+            val wDino = sqrt((1f - megaEnergyWeight).coerceIn(0f, 1f))
+            val out = FloatArray(dinoVec.size + megaVec.size)
+            for (i in dinoVec.indices) out[i] = dinoVec[i] * wDino
+            val off = dinoVec.size
+            for (i in megaVec.indices) out[off + i] = megaVec[i] * wMega
+            return FaceClusteringEngine.l2Normalize(out)
         }
 
         /**

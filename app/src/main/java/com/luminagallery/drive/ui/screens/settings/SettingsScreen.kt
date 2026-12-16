@@ -78,7 +78,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import coil3.compose.AsyncImage
+import java.io.File
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -1628,23 +1631,50 @@ fun SettingsScreen(
                                 DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
                                     .format(Date(rule.createdAtEpochMs))
                             }
+                            val thumbFile = remember(rule.cropPath) {
+                                rule.cropPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                if (thumbFile != null) {
+                                    AsyncImage(
+                                        model = thumbFile,
+                                        contentDescription = title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    )
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(title)
-                                    Text(created, style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        text = if (rule.matchCount > 1) "Blocked ${rule.matchCount}× · $created" else created,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
                                 }
                                 TextButton(onClick = { viewModel.removeIgnoredSignature(rule.signatureId) }) {
-                                    Text("Remove rule")
+                                    Text("Remove")
                                 }
                             }
                         }
                     }
                 }
             },
+            dismissButton = if (uiState.ignoredSignatures.isNotEmpty()) {
+                {
+                    TextButton(
+                        onClick = {
+                            viewModel.clearAllIgnoredSignatures()
+                            showIgnoredDetections = false
+                        }
+                    ) { Text("Clear all") }
+                }
+            } else null,
             confirmButton = {
                 TextButton(onClick = { showIgnoredDetections = false }) { Text("Done") }
             }

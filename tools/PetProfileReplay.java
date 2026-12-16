@@ -21,7 +21,9 @@ class PetProfileReplay {
         for (String file : args) {
             var bytes = Files.readAllBytes(Path.of(file));
             int features = Integer.getInteger("lumina.features", 384);
-            if (features != 384 && features != 768) throw new IllegalArgumentException("Expected 384 or 768 features");
+            if (features != 384 && features != 768 && features != 1152) {
+                throw new IllegalArgumentException("Expected 384, 768, or 1152 features");
+            }
             int stride = VIEWS * features * Float.BYTES;
             if (bytes.length == 0 || bytes.length % stride != 0) throw new IllegalArgumentException(file);
             var data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();

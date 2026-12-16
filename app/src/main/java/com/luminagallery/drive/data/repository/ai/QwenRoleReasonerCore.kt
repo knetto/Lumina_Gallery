@@ -208,6 +208,19 @@ object QwenRoleReasonerCore {
         maxOf(96, totalFaces * 10 + 48).coerceAtMost(320)
 
     /**
+     * Constrains `llama-server` completions to exact `{"scene":"...","roles":{"1":"S",...}}`
+     * schema matching `benchmark_qwen_upgrades.py`, eliminating missing/truncated keys and
+     * guaranteeing calibrated `S`/`B` logprobs on every numbered face.
+     */
+    fun buildRoleGrammar(totalFaces: Int): String {
+        if (totalFaces <= 0) return ""
+        val rolesExpr = (1..totalFaces).joinToString(" \",\"") { i -> " \"\\\"$i\\\":\\\"\" role \"\\\"\"" }
+        return "root ::= \"{\\\"scene\\\":\\\"\" scene \"\\\",\\\"roles\\\":{\" $rolesExpr \"}}\"\n" +
+            "scene ::= [^\"\\\\\\r\\n]{1,60}\n" +
+            "role ::= \"S\" | \"B\"\n"
+    }
+
+    /**
      * Extracts exact per-face `P(Subject)` probabilities in `[0f..1f]` from `v1_json` JSON output
      * and `llama-server` `choices[0].logprobs.content`, with a tolerant JSON + regex fallback
      * over [content] (`0.95f` for `"S"`, `0.05f` for `"B"`).
@@ -486,10 +499,11 @@ object QwenRoleReasonerCore {
         isNamedOrFavoriteOwner: Boolean,
         posterCue: Boolean,
         pSubject: Float,
-        ownerDistinctDays: Int = 0
+        ownerDistinctDays: Int = 0,
+        isRecurringGroupedOwner: Boolean = false
     ): Boolean {
         if (isUserConfirmed || isManualFace) return false
-        if (isNamedOrFavoriteOwner || ownerDistinctDays >= RECURRING_PERSON_MIN_DAYS) {
+        if (isNamedOrFavoriteOwner || isRecurringGroupedOwner || ownerDistinctDays >= RECURRING_PERSON_MIN_DAYS) {
             return posterCue && pSubject <= 0.15f
         }
         return true
@@ -614,6 +628,34 @@ object QwenRoleReasonerCore {
             }
             return VlmRunAllowance.AllowFullSpeed
         }
+    }
+
+    fun buildServerCommandArgs(
+        serverPath: String,
+        modelPath: String,
+        mmprojPath: String,
+        port: Int,
+        threads: Int,
+        useVulkanGpu: Boolean
+    ): List<String> = buildList {
+        add(serverPath)
+        add("-m"); add(modelPath)
+        add("--mmproj"); add(mmprojPath)
+        add("--host"); add("127.0.0.1")
+        add("--port"); add(port.toString())
+        add("-c"); add("3072")
+        add("-np"); add("1")
+        add("-t"); add(threads.toString())
+        if (useVulkanGpu) {
+            add("-ngl"); add("99")
+        } else {
+            add("-ngl"); add("0")
+            add("--device"); add("none")
+        }
+        add("--reasoning"); add("off")
+        add("--reasoning-budget"); add("0")
+        add("--no-webui")
+        add("--flash-attn"); add("auto")
     }
 
     private val CODE_FENCE_START_REGEX = Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE)

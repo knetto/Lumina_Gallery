@@ -6751,12 +6751,68 @@ class SmartRecognitionTest {
             0.0001f
         )
 
-        // 6. Guard against ORT 1.20 XNNPACK gsl::narrowing_error SIGABRT on dynamic Resize models (SCRFD-10G / 2.5G)
-        assertFalse(
-            "ORT 1.20 XNNPACK EP must stay disabled to prevent native gsl::narrowing_error SIGABRT during ScrfdFaceDetector.createSession",
+        // 6. Guard ORT 1.32.0 selective XNNPACK & NNAPI gates:
+        //    - Float models without dynamic Resize (e.g. glintr100_fp16, EdgeSAM) use XNNPACK;
+        //    - Dynamic-Resize models (SCRFD, RMBG) keep enableXnnpack=false;
+        //    - INT8 models stay on ARM64 MLAS CPU EP; NNAPI requires static float + API 29..34.
+        assertTrue(
             com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldAttachXnnpack(
                 enableXnnpack = true,
                 isQuantizedInt8 = false
+            )
+        )
+        assertFalse(
+            "Dynamic-Resize opt-out models (SCRFD-10G / RMBG-1.4) must stay off XNNPACK",
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldAttachXnnpack(
+                enableXnnpack = false,
+                isQuantizedInt8 = false
+            )
+        )
+        assertFalse(
+            "INT8 QDQ models must stay on ARM64 MLAS CPU EP",
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldAttachXnnpack(
+                enableXnnpack = true,
+                isQuantizedInt8 = true
+            )
+        )
+        assertTrue(
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldTryNnapi(
+                sdkInt = 34,
+                enableNnapi = true,
+                isQuantizedInt8 = false,
+                hasStaticShape = true
+            )
+        )
+        assertFalse(
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldTryNnapi(
+                sdkInt = 28,
+                enableNnapi = true,
+                isQuantizedInt8 = false,
+                hasStaticShape = true
+            )
+        )
+        assertFalse(
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldTryNnapi(
+                sdkInt = 35,
+                enableNnapi = true,
+                isQuantizedInt8 = false,
+                hasStaticShape = true
+            )
+        )
+        assertFalse(
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldTryNnapi(
+                sdkInt = 33,
+                enableNnapi = true,
+                isQuantizedInt8 = false,
+                hasStaticShape = false
+            )
+        )
+        assertFalse(
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.shouldTryNnapi(
+                sdkInt = 33,
+                enableNnapi = true,
+                isQuantizedInt8 = true,
+                hasStaticShape = true
             )
         )
     }

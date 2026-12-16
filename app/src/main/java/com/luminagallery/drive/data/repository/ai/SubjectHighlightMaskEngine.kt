@@ -1045,22 +1045,26 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 samUnavailable = true
                 return null
             }
-            val createdEnc = enc ?: OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(
-                    opts,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    minimizeMemory = true
-                )
-                env.createSession(encFile.absolutePath, opts).also { samEncoder = it }
-            }
-            val createdDec = dec ?: OrtSession.SessionOptions().use { opts ->
-                OnnxRuntimeSupport.configureSessionOptions(
-                    opts,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    minimizeMemory = true
-                )
-                env.createSession(decFile.absolutePath, opts).also { samDecoder = it }
-            }
+            val createdEnc = enc ?: OnnxRuntimeSupport.createSessionWithFallback(
+                env = env,
+                modelPath = encFile.absolutePath,
+                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                enableXnnpack = true,
+                enableNnapi = true,
+                isQuantizedInt8 = false,
+                hasStaticShape = true,
+                minimizeMemory = true
+            ).also { samEncoder = it }
+            val createdDec = dec ?: OnnxRuntimeSupport.createSessionWithFallback(
+                env = env,
+                modelPath = decFile.absolutePath,
+                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                enableXnnpack = true,
+                enableNnapi = false,
+                isQuantizedInt8 = false,
+                hasStaticShape = false,
+                minimizeMemory = true
+            ).also { samDecoder = it }
             createdEnc to createdDec
         } catch (oom: OutOfMemoryError) {
             Log.w(TAG, "EdgeSAM OOM — releasing sessions", oom)

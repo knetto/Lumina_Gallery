@@ -60,11 +60,16 @@ class FaceEmbeddingEngine(private val context: Context) {
     val isFlagshipR50Active: Boolean
         get() {
             val effective = loadedModelName ?: activeModelAssetName
-            return effective == FLAGSHIP_R100_MODEL_ASSET_NAME || effective == FLAGSHIP_MODEL_ASSET_NAME
+            return effective == FLAGSHIP_R100_QUANT_ASSET_NAME ||
+                effective == FLAGSHIP_R100_MODEL_ASSET_NAME ||
+                effective == FLAGSHIP_MODEL_ASSET_NAME
         }
 
     val isFlagshipR100Active: Boolean
-        get() = (loadedModelName ?: activeModelAssetName) == FLAGSHIP_R100_MODEL_ASSET_NAME
+        get() {
+            val effective = loadedModelName ?: activeModelAssetName
+            return effective == FLAGSHIP_R100_QUANT_ASSET_NAME || effective == FLAGSHIP_R100_MODEL_ASSET_NAME
+        }
 
     data class EmbeddingWithNorm(
         val embedding: FloatArray,
@@ -108,14 +113,16 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val modelFile = CANDIDATE_MODEL_ASSETS.firstNotNullOfOrNull { materializeModelFile(it) }
                     ?: return@runCatching
                 val env = OrtEnvironment.getEnvironment()
-                val session = OrtSession.SessionOptions().use { opts ->
-                    OnnxRuntimeSupport.configureSessionOptions(
-                        opts,
-                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                        minimizeMemory = true
-                    )
-                    env.createSession(modelFile.absolutePath, opts)
-                }
+                val session = OnnxRuntimeSupport.createSessionWithFallback(
+                    env = env,
+                    modelPath = modelFile.absolutePath,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    enableXnnpack = true,
+                    enableNnapi = false,
+                    isQuantizedInt8 = false,
+                    hasStaticShape = false,
+                    minimizeMemory = true
+                )
                 val firstIn = session.inputNames.firstOrNull()
                 if (!firstIn.isNullOrBlank()) {
                     inputName = firstIn
@@ -947,10 +954,12 @@ class FaceEmbeddingEngine(private val context: Context) {
             }
         }
 
+        internal const val FLAGSHIP_R100_QUANT_ASSET_NAME = "glintr100_fp16.onnx"
         internal const val FLAGSHIP_R100_MODEL_ASSET_NAME = "glintr100.onnx"
         internal const val FLAGSHIP_MODEL_ASSET_NAME = "w600k_r50.onnx"
         internal const val MODEL_ASSET_NAME = "w600k_mbf.onnx"
         private val CANDIDATE_MODEL_ASSETS = listOf(
+            FLAGSHIP_R100_QUANT_ASSET_NAME,
             FLAGSHIP_R100_MODEL_ASSET_NAME,
             FLAGSHIP_MODEL_ASSET_NAME,
             MODEL_ASSET_NAME

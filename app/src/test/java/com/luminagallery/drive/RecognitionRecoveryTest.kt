@@ -14,6 +14,8 @@ import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.PetVisualEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.RecognitionRecovery
+import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -313,5 +315,133 @@ class RecognitionRecoveryTest {
         assertTrue(PetVisualEmbeddingEngine.headViewWeight(.9f, false) <
             PetVisualEmbeddingEngine.headViewWeight(.9f, true))
         assertEquals(0f, PetVisualEmbeddingEngine.headViewWeight(Float.NaN, true), 1e-6f)
+    }
+
+    @Test fun standardGroupDetailAndOutingEventEvidenceBehaveSafely() {
+        val heap = 384L * 1024 * 1024
+        assertTrue(RecognitionRecovery.needsStandardGroupDetail(false, 960f, heap, 5, true))
+        assertFalse(RecognitionRecovery.needsStandardGroupDetail(false, 960f, heap, 4, true))
+        assertFalse(RecognitionRecovery.needsStandardGroupDetail(false, 960f, heap, 5, false))
+        assertFalse(RecognitionRecovery.needsStandardGroupDetail(true, 960f, heap, 5, true))
+
+        // 4-hour 3-photo outing rule passes with >= 3 distinct co-photos spanning >= 10 min,
+        // while keeping 2-photo pair outside ±10 min rejected and rapid bursts rejected.
+        val hour = 60 * 60_000L
+        val outingRows = photo("uncertain", 4 * hour, "A") +
+            photo("p1", 1 * hour, "A", "B") +
+            photo("p2", 2 * hour, "A", "B") +
+            photo("p3", 3 * hour, "A", "B")
+        assertTrue(EventEvidence(outingRows).supports("uncertain", t + 4 * hour, "B"))
+
+        val twoPhotosOnly = photo("uncertain", 4 * hour, "A") +
+            photo("p1", 2 * hour, "A", "B") +
+            photo("p2", 3 * hour, "A", "B")
+        assertFalse(EventEvidence(twoPhotosOnly).supports("uncertain", t + 4 * hour, "B"))
+    }
+
+    @Test fun multiFaceBackgroundLinkingAcceptsRecurringUnnamedButSkipsStrangers() {
+        val recurringVec = FaceClusteringEngine.l2Normalize(FloatArray(512).apply { this[0] = 1f })
+        val strangerVec = FaceClusteringEngine.l2Normalize(FloatArray(512).apply { this[1] = 1f })
+        val recurringUnnamed = FaceClusteringEngine.ClusterCandidate(
+            personId = "unnamed_recurring",
+            centroid = recurringVec,
+            sampleCount = 3,
+            isNamed = false,
+            photoIds = setOf("p1", "p2", "p3"),
+            minPhotoEpochMs = t,
+            maxPhotoEpochMs = t + 120_000L
+        )
+        val strangerSingleton = FaceClusteringEngine.ClusterCandidate(
+            personId = "stranger_singleton",
+            centroid = strangerVec,
+            sampleCount = 1,
+            isNamed = false,
+            photoIds = setOf("s1"),
+            minPhotoEpochMs = t,
+            maxPhotoEpochMs = t
+        )
+        val matches = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                FaceClusteringEngine.PhotoFaceForAssignment(0, recurringVec, 0.85f, isBackgroundPasserby = true),
+                FaceClusteringEngine.PhotoFaceForAssignment(1, strangerVec, 0.85f, isBackgroundPasserby = true)
+            ),
+            candidates = listOf(recurringUnnamed, strangerSingleton)
+        )
+        assertEquals("unnamed_recurring", matches[0]?.personId)
+        assertNull(matches[1])
+    }
+
+    @Test fun globalIgnoredSignatureEnforcesSemanticConfidenceGates() {
+        val dummyEmb = FloatArray(512).apply { this[0] = 1f }
+        val otherEmb = FloatArray(512).apply { this[1] = 1f }
+        val clipVec = FloatArray(512).apply { this[0] = 1f }
+        val sig = FaceClusteringEngine.GlobalIgnoredSignature(
+            signatureId = "poster_sig",
+            embedding = dummyEmb,
+            semanticInt8 = SemanticEmbeddingCodec.encodeInt8(clipVec)
+        )
+        // High SCRFD or high YOLO blocks semantic fallback; low SCRFD + low YOLO allows it.
+        assertNull(
+            FaceClusteringEngine.matchGlobalIgnoredSignature(
+                embedding = otherEmb,
+                signatures = listOf(sig),
+                cropSemanticVec = clipVec,
+                scrfdConfidence = 0.85f,
+                yoloPersonScore = 0.20f
+            )
+        )
+        assertEquals(
+            "poster_sig",
+            FaceClusteringEngine.matchGlobalIgnoredSignature(
+                embedding = otherEmb,
+                signatures = listOf(sig),
+                cropSemanticVec = clipVec,
+                scrfdConfidence = 0.45f,
+                yoloPersonScore = 0.30f
+            )
+        )
+    }
+
+    @Test fun scanSchedulesAndBlazeFaceFallbackGatesMatchPolicy() {
+        assertTrue(SmartRecognitionManager.shouldRunPeriodicConsolidation(250))
+        assertTrue(SmartRecognitionManager.shouldRunPeriodicConsolidation(750))
+        assertFalse(SmartRecognitionManager.shouldRunPeriodicConsolidation(500))
+        assertTrue(SmartRecognitionManager.shouldRunPeriodicConsolidation(3_000))
+
+        assertTrue(SmartRecognitionManager.shouldRunPeriodicMilestonePromotion(125))
+        assertTrue(SmartRecognitionManager.shouldRunPeriodicMilestonePromotion(500))
+        assertTrue(SmartRecognitionManager.shouldRunPeriodicMilestonePromotion(1_125))
+        assertTrue(SmartRecognitionManager.shouldRunPeriodicMilestonePromotion(2_250))
+        assertFalse(SmartRecognitionManager.shouldRunPeriodicMilestonePromotion(750))
+
+        assertFalse(SmartRecognitionManager.shouldRunFullFrameBlazeFaceFallback(true, false, 2, true))
+        assertTrue(SmartRecognitionManager.shouldRunFullFrameBlazeFaceFallback(true, false, 0, true))
+        assertTrue(SmartRecognitionManager.shouldRunFullFrameBlazeFaceFallback(true, true, 2, true))
+    }
+
+    @Test fun gpsVenueOutingSupportsTwoDistinctCoPhotosSpanningTenMinutesUpToSixHours() {
+        val baseEpoch = 1_700_000_000_000L
+        val fiveHoursAgo = baseEpoch - 5L * 60L * 60_000L
+        val fourHoursAgo = baseEpoch - 4L * 60L * 60_000L
+        fun at(id: String, epoch: Long, vararg people: String) = people.map { EventParticipant(id, it, epoch) }
+        val rows = at("uncertain", baseEpoch, "A") +
+            at("outing1", fiveHoursAgo, "A", "B") +
+            at("outing2", fourHoursAgo, "A", "B")
+        val nearGps = mapOf(
+            "uncertain" to (52.3676 to 4.9041),
+            "outing1" to (52.3680 to 4.9042),
+            "outing2" to (52.3682 to 4.9043)
+        )
+        val farGps = nearGps + ("outing2" to (52.3750 to 4.9043))
+        // Without GPS, 2 co-photos 4-5h away are outside OUTING_WINDOW (4h) and < 3 co-photos.
+        assertFalse(EventEvidence(rows).supports("uncertain", baseEpoch, "B"))
+        // With same-venue GPS (<= 250 m), 2 co-photos >= 10 min apart up to 6h confirm identity.
+        assertTrue(EventEvidence(rows, gpsByItemId = nearGps).supports("uncertain", baseEpoch, "B"))
+        // Distant GPS (> 250 m) or tight 2-min burst must NOT confirm.
+        assertFalse(EventEvidence(rows, gpsByItemId = farGps).supports("uncertain", baseEpoch, "B"))
+        val burstRows = at("uncertain", baseEpoch, "A") +
+            at("outing1", fiveHoursAgo, "A", "B") +
+            at("outing2", fiveHoursAgo + 120_000L, "A", "B")
+        assertFalse(EventEvidence(burstRows, gpsByItemId = nearGps).supports("uncertain", baseEpoch, "B"))
     }
 }

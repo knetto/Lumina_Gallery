@@ -2,6 +2,7 @@ package com.luminagallery.drive.data.repository.ai
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -61,6 +62,12 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     @Volatile
     private var activePort: Int = -1
 
+    @Volatile
+    private var activeUsingVulkan: Boolean = false
+
+    @Volatile
+    private var vulkanGpuFailedForSession: Boolean = false
+
     /** Set by [requestStop]; the review pass must end instead of loading the model again. */
     @Volatile
     var stopRequested: Boolean = false
@@ -111,6 +118,19 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         runCatching { activeProcess?.destroyForcibly() }
     }
 
+    fun isVulkanGpuAvailable(): Boolean {
+        if (vulkanGpuFailedForSession) return false
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        if (!File(nativeDir, VULKAN_BACKEND_LIB_NAME).isFile) return false
+        return runCatching {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                context.packageManager.hasSystemFeature(
+                    PackageManager.FEATURE_VULKAN_HARDWARE_VERSION,
+                    VULKAN_MIN_VERSION_1_1
+                )
+        }.getOrDefault(false)
+    }
+
     @Synchronized
     fun startSession(): Boolean {
         if (stopRequested) return false
@@ -125,24 +145,39 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val serverBin = File(nativeDir, SERVER_LIB_NAME)
         if (!serverBin.isFile || !serverBin.canExecute()) return false
-
-        val port = runCatching { ServerSocket(0).use { it.localPort } }.getOrElse { return false }
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
 
-        val pb = ProcessBuilder(
-            serverBin.absolutePath,
-            "-m", modelFile.absolutePath,
-            "--mmproj", mmprojFile.absolutePath,
-            "--host", "127.0.0.1",
-            "--port", port.toString(),
-            "-c", "3072",
-            "-np", "1",
-            "-t", threads.toString(),
-            "--reasoning", "off",
-            "--reasoning-budget", "0",
-            "--no-webui",
-            "--flash-attn", "auto"
+        val tryVulkan = isVulkanGpuAvailable()
+        if (launchServerProcess(serverBin, modelFile, mmprojFile, nativeDir, threads, useVulkanGpu = tryVulkan)) {
+            return true
+        }
+        if (tryVulkan && !stopRequested) {
+            Log.w(TAG, "Vulkan GPU boot failed — falling back to CPU (--device none -ngl 0)")
+            vulkanGpuFailedForSession = true
+            return launchServerProcess(serverBin, modelFile, mmprojFile, nativeDir, threads, useVulkanGpu = false)
+        }
+        return false
+    }
+
+    private fun launchServerProcess(
+        serverBin: File,
+        modelFile: File,
+        mmprojFile: File,
+        nativeDir: String,
+        threads: Int,
+        useVulkanGpu: Boolean
+    ): Boolean {
+        if (stopRequested) return false
+        val port = runCatching { ServerSocket(0).use { it.localPort } }.getOrElse { return false }
+        val args = QwenRoleReasonerCore.buildServerCommandArgs(
+            serverPath = serverBin.absolutePath,
+            modelPath = modelFile.absolutePath,
+            mmprojPath = mmprojFile.absolutePath,
+            port = port,
+            threads = threads,
+            useVulkanGpu = useVulkanGpu
         )
+        val pb = ProcessBuilder(args)
         pb.redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = nativeDir
 
@@ -151,26 +186,28 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             val proc = pb.start()
             activeProcess = proc
             activePort = port
+            activeUsingVulkan = useVulkanGpu
             startLogDrain(proc)
 
             val deadline = System.currentTimeMillis() + SERVER_BOOT_TIMEOUT_MS
             while (System.currentTimeMillis() < deadline) {
                 if (stopRequested || !proc.isAlive) {
-                    Log.w(TAG, "llama-server stopped early: ${recentLogSummary()}")
+                    Log.w(TAG, "llama-server stopped early (vulkan=$useVulkanGpu): ${recentLogSummary()}")
                     stopSession()
                     return false
                 }
                 if (isServerHealthy(port)) {
-                    Log.i(TAG, "Qwen3.5-2B session ready on 127.0.0.1:$port (threads=$threads)")
+                    val backend = if (useVulkanGpu) "Vulkan GPU (-ngl 99)" else "CPU (-ngl 0)"
+                    Log.i(TAG, "Qwen3.5-2B session ready on 127.0.0.1:$port (threads=$threads, backend=$backend)")
                     return true
                 }
                 Thread.sleep(300L)
             }
-            Log.w(TAG, "llama-server boot timed out: ${recentLogSummary()}")
+            Log.w(TAG, "llama-server boot timed out (vulkan=$useVulkanGpu): ${recentLogSummary()}")
             stopSession()
             false
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to launch Qwen3.5-2B session", e)
+            Log.w(TAG, "Failed to launch Qwen3.5-2B session (vulkan=$useVulkanGpu)", e)
             stopSession()
             false
         }
@@ -194,6 +231,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val jpegBytes = renderSetOfMarkJpeg(sourceBitmap, payload.faces) ?: return null
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val totalFaces = payload.faces.size
+        val grammar = QwenRoleReasonerCore.buildRoleGrammar(totalFaces)
         val requestJson = buildJsonObject {
             put("model", "local")
             put("temperature", 0.0)
@@ -201,6 +239,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             put("cache_prompt", true)
             put("logprobs", true)
             put("top_logprobs", 6)
+            if (grammar.isNotEmpty()) put("grammar", grammar)
             put(
                 "messages",
                 buildJsonArray {
@@ -271,6 +310,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "VLM inference error on ${payload.itemId}: ${e.message}")
             if (activeProcess?.isAlive != true) {
+                if (activeUsingVulkan) vulkanGpuFailedForSession = true
                 stopSession()
             }
             null
@@ -282,6 +322,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val proc = activeProcess
         activeProcess = null
         activePort = -1
+        activeUsingVulkan = false
         if (proc != null) {
             runCatching { proc.destroy() }
             runCatching {
@@ -436,6 +477,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     companion object {
         private const val TAG = "QwenRoleReasoner"
         private const val SERVER_LIB_NAME = "libllama_server.so"
+        private const val VULKAN_BACKEND_LIB_NAME = "libggml-vulkan.so"
+        private const val VULKAN_MIN_VERSION_1_1 = 0x401000
         private const val SERVER_BOOT_TIMEOUT_MS = 45_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -454,14 +497,16 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         const val MMPROJ_Q8_FILE_NAME = "qwen35_2b_mmproj_q8_0.gguf"
         const val MMPROJ_Q8_BYTES = 361_518_784L
         const val MMPROJ_Q8_SHA256 = "3dc9c77a3323342e6a08b85cf715bf8d8d20704fb50723ba2458487703cb9c24"
+        const val MMPROJ_Q8_DOWNLOAD_URL =
+            "https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/qwen35_2b_mmproj_q8_0.gguf"
 
         val QWEN_PACK_SPECS: List<AiModelFileSpec> = listOf(
             AiModelFileSpec(
-                fileName = MMPROJ_FILE_NAME,
-                displayName = "Qwen3.5-2B Vision Projector",
-                sizeBytes = MMPROJ_BYTES,
-                sha256 = MMPROJ_SHA256,
-                downloadUrl = MMPROJ_DOWNLOAD_URL
+                fileName = MMPROJ_Q8_FILE_NAME,
+                displayName = "Qwen3.5-2B Vision Projector (Q8_0)",
+                sizeBytes = MMPROJ_Q8_BYTES,
+                sha256 = MMPROJ_Q8_SHA256,
+                downloadUrl = MMPROJ_Q8_DOWNLOAD_URL
             ),
             AiModelFileSpec(
                 fileName = MODEL_FILE_NAME,

@@ -315,7 +315,30 @@ class SmartLibraryScanWorker(
             Result.success()
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("SmartLibraryScanWorker", "Qwen role review worker failed", e)
+            if (!isStopped && !smartRecognitionManager.isScanPausedByUser &&
+                smartRecognitionManager.hasPendingQwenReviewsForCharging()
+            ) {
+                val next = QwenRoleReasonerCore.planNextPass(
+                    end = QwenRoleReasonerCore.PassEnd.SESSION_FAILED,
+                    readyCount = 1,
+                    retryCount = 0,
+                    waitingForWifiCount = 0,
+                    attempt = attempt,
+                    requireCharging = !ignoreCharging && smartRecognitionManager.qwenChargingOnly
+                )
+                if (next != null) {
+                    SmartScanScheduler.scheduleQwenRoleReviewPass(
+                        context = applicationContext,
+                        requireCharging = next.needsCharging,
+                        initialDelayMinutes = next.delayMinutes,
+                        ignoreCharging = ignoreCharging && !next.needsCharging,
+                        requireWifi = next.needsWifi,
+                        attempt = next.attempt
+                    )
+                }
+            }
             Result.success()
         } finally {
             runCatching {
@@ -378,11 +401,21 @@ class SmartLibraryScanWorker(
                 return Result.success()
             }
             OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI -> {
+                val needConnectivityForDrive = outcome == SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI
+                val effectiveWifiConstraint = requireWifi || needConnectivityForDrive
                 SmartScanScheduler.scheduleOvernightChargingWatchdog(
                     context = applicationContext,
-                    wifiOnly = requireWifi,
+                    wifiOnly = effectiveWifiConstraint,
                     initialDelayMinutes = 15L
                 )
+                if (shouldDeferToNetworkConstrainedResume(outcome, pendingFullScan, pausedByUser, batteryTooLow)) {
+                    SmartScanScheduler.scheduleContinuationSlice(
+                        context = applicationContext,
+                        wifiOnly = true,
+                        initialDelaySeconds = 60L
+                    )
+                    return Result.success()
+                }
                 return if (isWatchdog || batteryTooLow) Result.success() else resultForFullScan(outcome, runAttemptCount, isPausedByUser = false)
             }
         }
@@ -569,6 +602,14 @@ class SmartLibraryScanWorker(
                     OvernightContinuationPlan(OvernightContinuationAction.CONTINUE_FRESH_SLICE, delaySeconds = 45L)
             }
         }
+
+        internal fun shouldDeferToNetworkConstrainedResume(
+            outcome: SmartRecognitionManager.ScanRunOutcome,
+            pendingFullScan: Boolean,
+            pausedByUser: Boolean,
+            batteryTooLow: Boolean
+        ): Boolean = outcome == SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI &&
+            pendingFullScan && !pausedByUser && !batteryTooLow
 
         internal fun resultForFullScan(
             outcome: SmartRecognitionManager.ScanRunOutcome,
