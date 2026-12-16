@@ -360,4 +360,29 @@ class UiSafetyAuditTest {
             decBlock.contains("enableXnnpack = true")
         )
     }
+
+    @Test
+    fun peopleBackReturn_neverReplaysStaggerOrFlashesEmptyMergeSuggestions() {
+        val motionText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/components/OneUiMotion.kt"
+        ).readText()
+        val staggerFnBlock = motionText.substringAfter("fun rememberLuminaStaggerState(")
+            .substringBefore("fun Modifier.luminaStaggeredReveal(")
+        assertTrue(
+            "rememberLuminaStaggerState must persist across NavHost back-stack disposal via rememberSaveable",
+            staggerFnBlock.contains("rememberSaveable(")
+        )
+
+        val peopleVmText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/screens/people/PeopleViewModel.kt"
+        ).readText()
+        val rawMergeBlock = peopleVmText.substringAfter("private val rawMergeSuggestionsFlow =")
+            .substringBefore("private val mergeSuggestionsFlow =")
+        assertFalse(
+            "rawMergeSuggestionsFlow must not emit a fake empty Triple via onStart (wipes mergeQueueStateRef and bounces person circles on return)",
+            rawMergeBlock.contains(".onStart")
+        )
+    }
 }

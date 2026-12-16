@@ -1411,4 +1411,40 @@ class MotionPolishTest {
             )
         )
     }
+
+    @Test
+    fun luminaStaggerState_persistsRevealedFlagAcrossNavBackStackRestore() {
+        val saver = LuminaStaggerState.saver(windowMs = 500L)
+        val saveScope = androidx.compose.runtime.saveable.SaverScope { true }
+
+        // Fresh state starts unrevealed; once the first item claims entrance, hasStartedReveal latches true
+        val initial = LuminaStaggerState(windowMs = 500L)
+        assertFalse(initial.hasStartedReveal)
+        assertTrue(initial.claimEntrance(key = "p1", index = 0, maxAnimatedIndex = 11, nowUptimeMs = 1_000L))
+        assertTrue(initial.claimEntrance(key = "p2", index = 1, maxAnimatedIndex = 11, nowUptimeMs = 1_020L))
+        assertTrue(initial.hasStartedReveal)
+
+        // Simulating NavHost back-stack save -> restore when returning from PersonDetailScreen:
+        val savedOnce = with(saver) { saveScope.save(initial) }
+        assertEquals(true, savedOnce)
+        val restored = saver.restore(savedOnce!!)!!
+        assertTrue(restored.hasStartedReveal)
+        // Every visible card (even new keys at index 0..11) must stay rock-solid still on return
+        assertFalse(restored.claimEntrance(key = "p1", index = 0, maxAnimatedIndex = 11, nowUptimeMs = 2_000L))
+        assertFalse(restored.claimEntrance(key = "p2", index = 1, maxAnimatedIndex = 11, nowUptimeMs = 2_000L))
+        assertFalse(restored.claimEntrance(key = "p9", index = 4, maxAnimatedIndex = 11, nowUptimeMs = 2_000L))
+
+        // Repeated open -> back cycles keep saving & restoring as revealed
+        val savedTwice = with(saver) { saveScope.save(restored) }
+        assertEquals(true, savedTwice)
+        val restoredTwice = saver.restore(savedTwice!!)!!
+        assertFalse(restoredTwice.claimEntrance(key = "p3", index = 2, maxAnimatedIndex = 11, nowUptimeMs = 3_000L))
+
+        // An empty screen that never revealed any items before save still animates cleanly once items arrive
+        val emptyState = LuminaStaggerState(windowMs = 500L)
+        val savedEmpty = with(saver) { saveScope.save(emptyState) }
+        assertEquals(false, savedEmpty)
+        val restoredEmpty = saver.restore(savedEmpty!!)!!
+        assertTrue(restoredEmpty.claimEntrance(key = "p1", index = 0, maxAnimatedIndex = 11, nowUptimeMs = 4_000L))
+    }
 }

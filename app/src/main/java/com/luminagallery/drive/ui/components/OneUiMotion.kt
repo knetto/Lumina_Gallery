@@ -53,6 +53,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.AbsoluteAlignment
@@ -2110,10 +2112,15 @@ internal object LuminaStaggerMath {
  */
 @Stable
 class LuminaStaggerState(
-    private val windowMs: Long = LuminaStaggerMath.DEFAULT_REVEAL_WINDOW_MS
+    private val windowMs: Long = LuminaStaggerMath.DEFAULT_REVEAL_WINDOW_MS,
+    alreadyRevealed: Boolean = false
 ) {
     private val revealedKeys = HashSet<Any>()
     private var firstRevealUptimeMs: Long = Long.MIN_VALUE
+    private var sealed: Boolean = alreadyRevealed
+
+    val hasStartedReveal: Boolean
+        get() = sealed || firstRevealUptimeMs != Long.MIN_VALUE
 
     fun claimEntrance(
         key: Any,
@@ -2121,13 +2128,33 @@ class LuminaStaggerState(
         maxAnimatedIndex: Int,
         nowUptimeMs: Long
     ): Boolean {
+        if (sealed) return false
         if (!revealedKeys.add(key)) return false
-        if (index < 0 || index > maxAnimatedIndex) return false
+        if (index < 0 || index > maxAnimatedIndex) {
+            if (firstRevealUptimeMs == Long.MIN_VALUE) {
+                firstRevealUptimeMs = nowUptimeMs
+            }
+            return false
+        }
         if (firstRevealUptimeMs == Long.MIN_VALUE) {
             firstRevealUptimeMs = nowUptimeMs
             return true
         }
         return LuminaStaggerMath.isWithinRevealWindow(firstRevealUptimeMs, nowUptimeMs, windowMs)
+    }
+
+    companion object {
+        fun saver(
+            windowMs: Long = LuminaStaggerMath.DEFAULT_REVEAL_WINDOW_MS
+        ): Saver<LuminaStaggerState, Boolean> = Saver(
+            save = { it.hasStartedReveal },
+            restore = { restoredRevealed ->
+                LuminaStaggerState(
+                    windowMs = windowMs,
+                    alreadyRevealed = restoredRevealed
+                )
+            }
+        )
     }
 }
 
@@ -2135,7 +2162,12 @@ class LuminaStaggerState(
 fun rememberLuminaStaggerState(
     vararg keys: Any?,
     windowMs: Long = LuminaStaggerMath.DEFAULT_REVEAL_WINDOW_MS
-): LuminaStaggerState = remember(*keys) { LuminaStaggerState(windowMs = windowMs) }
+): LuminaStaggerState {
+    val saver = remember(windowMs) { LuminaStaggerState.saver(windowMs) }
+    return rememberSaveable(*keys, saver = saver) {
+        LuminaStaggerState(windowMs = windowMs)
+    }
+}
 
 /**
  * Restrained, GPU-only staggered reveal modifier:

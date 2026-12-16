@@ -593,6 +593,7 @@ fun SearchScreen(
             }
         }
     ) { innerPadding ->
+        val discoveryStagger = rememberLuminaStaggerState()
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -644,7 +645,6 @@ fun SearchScreen(
                         )
                     }
                 } else {
-                    val discoveryStagger = rememberLuminaStaggerState()
                     var sectionIdx = 0
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
