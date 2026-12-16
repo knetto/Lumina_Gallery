@@ -298,7 +298,6 @@ data class PeopleUiState(
     val mergeSuggestions: List<PersonMergeSuggestionUi> = emptyList(),
     val teachAiQueue: List<TeachAiReviewItemUi> = emptyList(),
     val teachAiDismissed: Boolean = false,
-    val isOptimizingClusters: Boolean = false,
     val isUnmeteredWifi: Boolean = true,
     val showHiddenSection: Boolean = false,
     val showSinglePhotoSection: Boolean = false,
@@ -328,7 +327,6 @@ class PeopleViewModel(
     private val teachAiQueueFlow = MutableStateFlow<List<TeachAiReviewItemUi>>(emptyList())
     private val teachAiDismissedFlow = MutableStateFlow(false)
     private val teachAiRefreshTick = MutableStateFlow(0)
-    private val isOptimizingClustersFlow = MutableStateFlow(false)
     private val mergeQueueStateRef = java.util.concurrent.atomic.AtomicReference(
         PeopleReviewQueueStabilizer.MergeQueueState<PersonMergeSuggestionUi>()
     )
@@ -474,13 +472,9 @@ class PeopleViewModel(
             networkMonitor.networkState.map { it.isUnmeteredWifi }
         ) { hidden, singlePhoto, wifi -> Triple(hidden, singlePhoto, wifi) },
         combine(selectedIdsFlow, selectionModeActiveFlow) { ids, active -> ids to active },
-        combine(
-            teachAiQueueFlow,
-            teachAiDismissedFlow,
-            isOptimizingClustersFlow
-        ) { queue, dismissed, optimizing -> Triple(queue, dismissed, optimizing) },
+        combine(teachAiQueueFlow, teachAiDismissedFlow) { queue, dismissed -> queue to dismissed },
         combine(smartRecognitionManager.progress, snackbarFlow) { progress, snackbar -> progress to snackbar }
-    ) { (allPersons, suggestions), (showHidden, showSinglePhoto, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed, optimizing), (progress, snackbar) ->
+    ) { (allPersons, suggestions), (showHidden, showSinglePhoto, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed), (progress, snackbar) ->
         val nonHidden = allPersons.filterNot { it.isHidden }
         val visible = nonHidden.filter { isPrimaryVisibleGroup(it) }
         val singlePhotoList = nonHidden.filterNot { isPrimaryVisibleGroup(it) }
@@ -492,7 +486,6 @@ class PeopleViewModel(
             mergeSuggestions = suggestions,
             teachAiQueue = teachQueue,
             teachAiDismissed = teachDismissed,
-            isOptimizingClusters = optimizing,
             isUnmeteredWifi = isWifi || !preferencesManager.latestPreferences.wifiOnlyHighRes,
             showHiddenSection = showHidden,
             showSinglePhotoSection = !showHidden && showSinglePhoto,
@@ -616,32 +609,6 @@ class PeopleViewModel(
                         }
                     }
                 }
-        }
-    }
-
-    fun optimizeAllClusters() {
-        if (isOptimizingClustersFlow.value) return
-        viewModelScope.launch(Dispatchers.IO) {
-            isOptimizingClustersFlow.value = true
-            try {
-                val res = smartRecognitionManager.optimizeAllClustersGlobally()
-                teachAiRefreshTick.update { it + 1 }
-                snackbarFlow.value = when {
-                    res.totalChanges == 0 -> "People & Pets are already cleanly grouped"
-                    res.mergedClustersCount > 0 && res.pulledFacesCount > 0 ->
-                        "Optimized · merged ${res.mergedClustersCount} split group(s) & matched ${res.pulledFacesCount} face(s)"
-                    res.mergedClustersCount > 0 ->
-                        "Optimized · merged ${res.mergedClustersCount} split group(s)"
-                    else ->
-                        "Optimized · matched ${res.pulledFacesCount} additional face(s)"
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                snackbarFlow.value = "Could not finish optimization right now — try again after scanning"
-            } finally {
-                isOptimizingClustersFlow.value = false
-            }
         }
     }
 

@@ -1742,6 +1742,7 @@ class SmartRecognitionManager(
                 runCatching { repairMisclassifiedYouthClusterAgeBandsIfNeeded() }
                 runCatching { selfHealPetClustersIfNeeded() }
                 runCatching { consolidateUpgradedGroupingIfNeeded() }
+                runCatching { pruneLowQualityUnnamedBackgroundFacesIfNeeded() }
             }
             launch { allPersonsFlow.collect {} }
             launch { allActiveLightFacesFlow.collect {} }
@@ -15724,13 +15725,40 @@ class SmartRecognitionManager(
         }
 
     /**
-     * One-tap cleanup for Settings → People & AI Recognition: removes old unnamed, unpinned 1-photo
-     * low-quality or tiny background stranger detections from pre-update scans WITHOUT touching any
-     * named/favorited people, pets, user-assigned faces, or forcing a full library rescan!
+     * One-time automatic background cleanup of old unnamed, unpinned 1-photo blurry/tiny/drawn
+     * detections from pre-update scans. Never touches named, favorited, hidden, user-assigned,
+     * or manually added people/pets, and skips cleanly if a scan is currently active.
      */
-    suspend fun pruneLowQualityUnnamedBackgroundFaces(): Int = withContext(Dispatchers.IO) {
-        if (_progress.value.isIndexing) pauseActiveScanForMaintenance()
-        scanMutex.lock()
+    private suspend fun pruneLowQualityUnnamedBackgroundFacesIfNeeded() {
+        if (metaPrefs.getInt(KEY_BLURRY_DRAWN_PRUNE_VERSION, 0) >= CURRENT_BLURRY_DRAWN_PRUNE_VERSION) {
+            return
+        }
+        if (!scanMutex.tryLock()) return
+        try {
+            if (metaPrefs.getInt(KEY_BLURRY_DRAWN_PRUNE_VERSION, 0) >= CURRENT_BLURRY_DRAWN_PRUNE_VERSION) {
+                return
+            }
+            pruneLowQualityUnnamedBackgroundFaces(alreadyHoldingScanMutex = true)
+            metaPrefs.edit()
+                .putInt(KEY_BLURRY_DRAWN_PRUNE_VERSION, CURRENT_BLURRY_DRAWN_PRUNE_VERSION)
+                .apply()
+        } finally {
+            scanMutex.unlock()
+        }
+    }
+
+    /**
+     * Removes old unnamed, unpinned 1-photo low-quality, tiny, or drawn background stranger
+     * detections from pre-update scans WITHOUT touching any named/favorited people, pets,
+     * user-assigned faces, or forcing a full library rescan.
+     */
+    suspend fun pruneLowQualityUnnamedBackgroundFaces(
+        alreadyHoldingScanMutex: Boolean = false
+    ): Int = withContext(Dispatchers.IO) {
+        if (!alreadyHoldingScanMutex) {
+            if (_progress.value.isIndexing) pauseActiveScanForMaintenance()
+            scanMutex.lock()
+        }
         val cropPathsToDelete = ArrayList<String>()
         var prunedCount = 0
         try {
@@ -15854,7 +15882,9 @@ class SmartRecognitionManager(
             }
             prunedCount
         } finally {
-            scanMutex.unlock()
+            if (!alreadyHoldingScanMutex) {
+                scanMutex.unlock()
+            }
         }
     }
 
@@ -21662,6 +21692,7 @@ class SmartRecognitionManager(
         private const val KEY_YOUTH_AGE_BAND_REPAIR_VERSION = "smart_youth_age_band_repair_version"
         private const val KEY_PET_SELF_HEAL_VERSION = "smart_pet_self_heal_version"
         private const val KEY_GROUPING_UPGRADE_CONSOLIDATE_VERSION = "smart_grouping_upgrade_consolidate_version"
+        private const val KEY_BLURRY_DRAWN_PRUNE_VERSION = "smart_blurry_drawn_prune_version"
         private const val KEY_V3_TOMBSTONE_RECOVERED = "smart_v3_tombstone_recovered"
         private const val KEY_FACE_DETECTION_BACKFILL_VERSION = "smart_face_detection_backfill_version"
         private const val KEY_V1_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_ms"
@@ -21717,6 +21748,7 @@ class SmartRecognitionManager(
         private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 1
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
         private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 1
+        private const val CURRENT_BLURRY_DRAWN_PRUNE_VERSION = 1
         private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 10
         private const val MAX_CONTOUR_DISK_FILES = 650
         private const val CONTOUR_DISK_TRIM_TARGET = 520

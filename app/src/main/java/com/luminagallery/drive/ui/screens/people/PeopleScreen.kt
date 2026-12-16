@@ -548,19 +548,6 @@ fun PeopleScreen(
                                         }
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            if (uiState.isOptimizingClusters) "Optimizing People & Pets…"
-                                            else "Optimize People & Pets"
-                                        )
-                                    },
-                                    enabled = !uiState.isOptimizingClusters && !uiState.progress.isIndexing,
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        viewModel.optimizeAllClusters()
-                                    }
-                                )
                                 if (uiState.progress.isPausedByUser) {
                                     DropdownMenuItem(
                                         text = { Text("Resume library scan") },

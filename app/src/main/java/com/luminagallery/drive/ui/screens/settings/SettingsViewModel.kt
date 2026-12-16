@@ -78,7 +78,6 @@ data class SettingsUiState(
     val ocrIndexedPhotoCount: Int = 0,
     val aiDiagnostics: AiEngineDiagnostics = AiEngineDiagnostics(),
     val ignoredSignatures: List<IgnoredFaceSignatureEntity> = emptyList(),
-    val isOptimizingPeople: Boolean = false,
     val qwenCorrectionSummary: String? = null,
     val isQwenDeviceEligible: Boolean = false,
     val pendingVlmReviewCount: Int = 0,
@@ -112,7 +111,6 @@ class SettingsViewModel(
 
     private val qwenDeviceEligible: Boolean = smartRecognitionManager.isQwenDeviceEligible()
     private val isClearingCacheFlow = MutableStateFlow(false)
-    private val isOptimizingPeopleFlow = MutableStateFlow(false)
     private val aiDiagnosticsFlow = MutableStateFlow(AiEngineDiagnostics())
     private val lastCrashReportFlow = MutableStateFlow<String?>(null)
     private val snackbarFlow = MutableStateFlow<String?>(null)
@@ -216,19 +214,17 @@ class SettingsViewModel(
             aiDiagnosticsFlow,
             smartRecognitionManager.allIgnoredSignaturesFlow,
             combine(
-                isOptimizingPeopleFlow,
                 lastCrashReportFlow,
                 qwenStatusFlow
-            ) { optimizing, crashReport, qwen ->
-                Triple(optimizing, crashReport, qwen)
+            ) { crashReport, qwen ->
+                crashReport to qwen
             }
-        ) { cloud, ai, diag, ignoredSigs, (optimizing, crashReport, qwen) ->
+        ) { cloud, ai, diag, ignoredSigs, (crashReport, qwen) ->
             SettingsAiBundle(
                 cloudSync = cloud,
                 aiStatus = ai,
                 diagnostics = diag,
                 ignoredSignatures = ignoredSigs,
-                isOptimizingPeople = optimizing,
                 lastCrashReport = crashReport,
                 pendingVlmReviewCount = qwen.pendingCount,
                 isQwenReviewRunning = qwen.isRunning,
@@ -257,7 +253,6 @@ class SettingsViewModel(
             ocrIndexedPhotoCount = aiStatus.ocrIndexedCount,
             aiDiagnostics = bundle.diagnostics,
             ignoredSignatures = bundle.ignoredSignatures,
-            isOptimizingPeople = bundle.isOptimizingPeople,
             isQwenDeviceEligible = qwenDeviceEligible,
             pendingVlmReviewCount = bundle.pendingVlmReviewCount,
             isQwenReviewRunning = bundle.isQwenReviewRunning,
@@ -383,50 +378,6 @@ class SettingsViewModel(
         smartRecognitionManager.pauseLibraryScan()
         SmartScanScheduler.cancelActiveScan(appContext)
         snackbarFlow.value = "Library scan paused · stays paused until you unpause"
-    }
-
-    fun pruneBlurryBackgroundFaces() {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val removed = smartRecognitionManager.pruneLowQualityUnnamedBackgroundFaces()
-                aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
-                snackbarFlow.value = when {
-                    removed <= 0 -> "No blurry background faces found to clean up"
-                    removed == 1 -> "Cleaned up 1 blurry background face"
-                    else -> "Cleaned up $removed blurry background faces"
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                snackbarFlow.value = "Could not finish cleanup right now — try again"
-            }
-        }
-    }
-
-    fun optimizePeopleClusters() {
-        if (isOptimizingPeopleFlow.value) return
-        viewModelScope.launch(Dispatchers.IO) {
-            isOptimizingPeopleFlow.value = true
-            try {
-                val res = smartRecognitionManager.optimizeAllClustersGlobally()
-                aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
-                snackbarFlow.value = when {
-                    res.totalChanges == 0 -> "People & Pets are already cleanly grouped"
-                    res.mergedClustersCount > 0 && res.pulledFacesCount > 0 ->
-                        "Optimized · merged ${res.mergedClustersCount} split group(s) & matched ${res.pulledFacesCount} face(s)"
-                    res.mergedClustersCount > 0 ->
-                        "Optimized · merged ${res.mergedClustersCount} split group(s)"
-                    else ->
-                        "Optimized · matched ${res.pulledFacesCount} additional face(s)"
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                snackbarFlow.value = "Could not finish optimization right now — try again after scanning"
-            } finally {
-                isOptimizingPeopleFlow.value = false
-            }
-        }
     }
 
     fun removeIgnoredSignature(signatureId: String) {
@@ -874,7 +825,6 @@ class SettingsViewModel(
         val aiStatus: SettingsAiStatus,
         val diagnostics: AiEngineDiagnostics,
         val ignoredSignatures: List<IgnoredFaceSignatureEntity>,
-        val isOptimizingPeople: Boolean,
         val lastCrashReport: String?,
         val pendingVlmReviewCount: Int = 0,
         val isQwenReviewRunning: Boolean = false,

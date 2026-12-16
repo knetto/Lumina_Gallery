@@ -837,33 +837,6 @@ fun SettingsScreen(
 
                     OneUiDivider()
 
-                    OneUiActionRow(
-                        title = if (uiState.isOptimizingPeople) "Optimizing People & Pets…" else "Optimize People & Pets",
-                        subtitle = "Regroup similar faces without rescanning. Names and rejected matches are kept.",
-                        enabled = !smartProg.isIndexing && !uiState.isOptimizingPeople,
-                        trailingContent = if (uiState.isOptimizingPeople) {
-                            {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        } else null,
-                        onClick = viewModel::optimizePeopleClusters
-                    )
-
-                    OneUiDivider()
-
-                    OneUiActionRow(
-                        title = "Clean up blurry & drawn faces",
-                        subtitle = "Removes unnamed 1-photo blurry, tiny, or drawn face detections without touching named or manually added people",
-                        enabled = !smartProg.isIndexing,
-                        onClick = viewModel::pruneBlurryBackgroundFaces
-                    )
-
-                    OneUiDivider()
-
                     if (uiState.ignoredSignatures.isNotEmpty()) {
                         OneUiActionRow(
                             title = "Ignored detections",
