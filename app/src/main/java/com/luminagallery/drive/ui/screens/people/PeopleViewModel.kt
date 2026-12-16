@@ -77,7 +77,8 @@ sealed interface TeachAiReviewItemUi {
         val bboxLeft: Float = 0f,
         val bboxTop: Float = 0f,
         val bboxRight: Float = 0f,
-        val bboxBottom: Float = 0f
+        val bboxBottom: Float = 0f,
+        val sourcePersonId: String = ""
     ) : TeachAiReviewItemUi
 
     @Immutable
@@ -296,6 +297,7 @@ data class PeopleUiState(
     val singlePhotoPersons: List<PersonSummary> = emptyList(),
     val hiddenPersons: List<PersonSummary> = emptyList(),
     val mergeSuggestions: List<PersonMergeSuggestionUi> = emptyList(),
+    val possibleFacePrompts: List<TeachAiReviewItemUi.PossibleMatch> = emptyList(),
     val teachAiQueue: List<TeachAiReviewItemUi> = emptyList(),
     val teachAiDismissed: Boolean = false,
     val isUnmeteredWifi: Boolean = true,
@@ -327,6 +329,9 @@ class PeopleViewModel(
     private val teachAiQueueFlow = MutableStateFlow<List<TeachAiReviewItemUi>>(emptyList())
     private val teachAiDismissedFlow = MutableStateFlow(false)
     private val teachAiRefreshTick = MutableStateFlow(0)
+    private val possibleFacePromptsFlow = MutableStateFlow<List<TeachAiReviewItemUi.PossibleMatch>>(emptyList())
+    private val handledPossiblePromptKeysFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val possiblePromptsRefreshTick = MutableStateFlow(0)
     private val mergeQueueStateRef = java.util.concurrent.atomic.AtomicReference(
         PeopleReviewQueueStabilizer.MergeQueueState<PersonMergeSuggestionUi>()
     )
@@ -344,7 +349,7 @@ class PeopleViewModel(
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = emptyMap()
+        initialValue = buildInstantVisibleMediaById()
     )
 
     private val visibleMediaIdsFlow = visibleMediaByIdFlow.map { it.keys }
@@ -409,7 +414,7 @@ class PeopleViewModel(
             val rawTarget = summaryById[m.targetPersonId] ?: return@mapNotNull null
             val rawSource = summaryById[m.sourcePersonId] ?: return@mapNotNull null
             val targetDim = entityById[rawTarget.personId]?.centroidBlob?.size?.div(4) ?: 512
-            if (!shouldSurfaceMergeSuggestion(rawTarget, rawSource, m.similarity, targetDim)) {
+            if (!shouldSurfaceMergeSuggestion(rawTarget, rawSource, m.similarity, targetDim, m.reason)) {
                 return@mapNotNull null
             }
             val (target, source) = orderMergeSuggestionPair(rawTarget, rawSource)
@@ -427,7 +432,7 @@ class PeopleViewModel(
             )
         }
         Triple(suggestions, summaryById, rejectedPairs)
-    }.flowOn(Dispatchers.Default).onStart { emit(Triple(emptyList(), emptyMap(), emptySet())) }
+    }.flowOn(Dispatchers.Default)
 
     private val mergeSuggestionsFlow = combine(
         rawMergeSuggestionsFlow,
@@ -462,7 +467,19 @@ class PeopleViewModel(
             )
         }
         updatedState.items
-    }.flowOn(Dispatchers.Default).onStart { emit(emptyList()) }
+    }.flowOn(Dispatchers.Default).onStart {
+        val blockedKeys = smartRecognitionManager.handledMergePairKeysFlow.value +
+            smartRecognitionManager.rejectedMergePairsFlow.value
+        val inFlightIds = smartRecognitionManager.inFlightMergePersonIdsFlow.value
+        val cached = mergeQueueStateRef.get().items.filterNot { item ->
+            val primaryKey = FaceClusteringEngine.canonicalPairKey(item.target.personId, item.source.personId)
+            primaryKey in blockedKeys ||
+                (item.memoryPairKey != null && item.memoryPairKey in blockedKeys) ||
+                item.target.personId in inFlightIds ||
+                item.source.personId in inFlightIds
+        }
+        emit(cached)
+    }
 
     val uiState: StateFlow<PeopleUiState> = combine(
         combine(allPersonsWithHiddenFlow, mergeSuggestionsFlow) { persons, suggs -> persons to suggs },
@@ -472,9 +489,26 @@ class PeopleViewModel(
             networkMonitor.networkState.map { it.isUnmeteredWifi }
         ) { hidden, singlePhoto, wifi -> Triple(hidden, singlePhoto, wifi) },
         combine(selectedIdsFlow, selectionModeActiveFlow) { ids, active -> ids to active },
-        combine(teachAiQueueFlow, teachAiDismissedFlow) { queue, dismissed -> queue to dismissed },
+        combine(
+            teachAiQueueFlow,
+            teachAiDismissedFlow,
+            combine(possibleFacePromptsFlow, handledPossiblePromptKeysFlow) { prompts, handled -> prompts to handled }
+        ) { queue, dismissed, (prompts, handledKeys) -> Triple(queue, dismissed, prompts to handledKeys) },
         combine(smartRecognitionManager.progress, snackbarFlow) { progress, snackbar -> progress to snackbar }
-    ) { (allPersons, suggestions), (showHidden, showSinglePhoto, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed), (progress, snackbar) ->
+    ) { (allPersons, suggestions), (showHidden, showSinglePhoto, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed, promptsAndHandled), (progress, snackbar) ->
+        val (rawPossiblePrompts, handledPromptKeys) = promptsAndHandled
+        val mergePairKeys = suggestions.mapTo(HashSet(suggestions.size)) {
+            FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId)
+        }
+        val filteredPrompts = rawPossiblePrompts.filter { prompt ->
+            val promptKey = "${prompt.targetPerson.personId}_${prompt.faceId}"
+            if (promptKey in handledPromptKeys) return@filter false
+            if (prompt.sourcePersonId.isNotBlank()) {
+                val pairKey = FaceClusteringEngine.canonicalPairKey(prompt.targetPerson.personId, prompt.sourcePersonId)
+                if (pairKey in mergePairKeys) return@filter false
+            }
+            true
+        }
         val nonHidden = allPersons.filterNot { it.isHidden }
         val visible = nonHidden.filter { isPrimaryVisibleGroup(it) }
         val singlePhotoList = nonHidden.filterNot { isPrimaryVisibleGroup(it) }
@@ -484,6 +518,7 @@ class PeopleViewModel(
             singlePhotoPersons = singlePhotoList,
             hiddenPersons = hidden,
             mergeSuggestions = suggestions,
+            possibleFacePrompts = filteredPrompts,
             teachAiQueue = teachQueue,
             teachAiDismissed = teachDismissed,
             isUnmeteredWifi = isWifi || !preferencesManager.latestPreferences.wifiOnlyHighRes,
@@ -500,15 +535,20 @@ class PeopleViewModel(
         initialValue = buildInstantInitialState()
     )
 
-    private fun buildInstantInitialState(): PeopleUiState {
+    private fun buildInstantVisibleMediaById(): Map<String, MediaItem> {
         val blocked = repository.expandBlockedFolderIds(
             extrasRepository.latestLockedAlbumIds + extrasRepository.latestHiddenAlbumIds
         )
         val local = localMediaRepository.getCachedAllMedia()
         val drive = repository.getCachedAllMedia()
-        val visibleIds = HashSet<String>(local.size + drive.size)
-        for (item in local) if (!item.isRaw && item.parentId !in blocked) visibleIds.add(item.id)
-        for (item in drive) if (!item.isRaw && item.parentId !in blocked) visibleIds.add(item.id)
+        val map = HashMap<String, MediaItem>(local.size + drive.size)
+        for (item in local) if (!item.isRaw && item.parentId !in blocked) map[item.id] = item
+        for (item in drive) if (!item.isRaw && item.parentId !in blocked) map[item.id] = item
+        return map
+    }
+
+    private fun buildInstantInitialState(): PeopleUiState {
+        val visibleIds = visibleMediaByIdFlow.value.keys
         val allPersons = smartRecognitionManager.computeVisiblePersonsSync(
             visibleIds = visibleIds,
             includeHidden = true,
@@ -579,7 +619,8 @@ class PeopleViewModel(
                                     bboxLeft = item.match.bboxLeft,
                                     bboxTop = item.match.bboxTop,
                                     bboxRight = item.match.bboxRight,
-                                    bboxBottom = item.match.bboxBottom
+                                    bboxBottom = item.match.bboxBottom,
+                                    sourcePersonId = item.match.sourcePersonId
                                 )
                             }
                             is TeachAiReviewItem.UncertainOutlier -> mediaById[item.match.itemId]?.let { media ->
@@ -609,6 +650,97 @@ class PeopleViewModel(
                         }
                     }
                 }
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            delay(500L)
+            combine(
+                allPersonsWithHiddenFlow,
+                visibleMediaByIdFlow,
+                smartRecognitionManager.progress.map { it.isIndexing }.distinctUntilChanged(),
+                possiblePromptsRefreshTick
+            ) { persons, mediaById, isIndexing, tick ->
+                Tuple4Compat(persons, mediaById, isIndexing, tick)
+            }
+                .debounce(900L)
+                .collectLatest { (persons, mediaById, isIndexing, tick) ->
+                    if (mediaById.isEmpty() || persons.isEmpty()) {
+                        possibleFacePromptsFlow.value = emptyList()
+                        return@collectLatest
+                    }
+                    if (isIndexing && tick == 0 && possibleFacePromptsFlow.value.isNotEmpty()) {
+                        return@collectLatest
+                    }
+                    val raw = runCatching {
+                        smartRecognitionManager.getLibraryPossibleMatchesForPrompts(
+                            summaries = persons,
+                            visibleItemIds = mediaById.keys,
+                            maxTotal = 24
+                        )
+                    }.getOrDefault(emptyList())
+                    val mapped = raw.mapNotNull { item ->
+                        val media = mediaById[item.match.itemId] ?: return@mapNotNull null
+                        TeachAiReviewItemUi.PossibleMatch(
+                            id = "${item.targetPerson.personId}_${item.match.faceId}",
+                            targetPerson = item.targetPerson,
+                            faceId = item.match.faceId,
+                            item = media,
+                            cropPath = item.match.cropPath,
+                            similarity = item.match.similarity,
+                            bboxLeft = item.match.bboxLeft,
+                            bboxTop = item.match.bboxTop,
+                            bboxRight = item.match.bboxRight,
+                            bboxBottom = item.match.bboxBottom,
+                            sourcePersonId = item.match.sourcePersonId
+                        )
+                    }
+                    possibleFacePromptsFlow.update { current ->
+                        PeopleReviewQueueStabilizer.stabilizeQueue(
+                            fresh = mapped,
+                            previousOrderKeys = current.map { it.id },
+                            pinnedKey = current.firstOrNull()?.id,
+                            handledKeys = handledPossiblePromptKeysFlow.value,
+                            keyOf = { it.id }
+                        )
+                    }
+                }
+        }
+    }
+
+    private data class Tuple4Compat<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+    fun confirmPossibleFacePrompt(prompt: TeachAiReviewItemUi.PossibleMatch) {
+        val key = "${prompt.targetPerson.personId}_${prompt.faceId}"
+        if (key in handledPossiblePromptKeysFlow.value) return
+        handledPossiblePromptKeysFlow.update { it + key }
+        possibleFacePromptsFlow.update { list -> list.filterNot { it.id == key } }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                smartRecognitionManager.confirmPossibleMatchForPerson(prompt.targetPerson.personId, prompt.faceId)
+                snackbarFlow.value = "Added to ${prompt.targetPerson.displayTitle}"
+                possiblePromptsRefreshTick.update { it + 1 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                snackbarFlow.value = "Could not save match — please retry"
+            }
+        }
+    }
+
+    fun rejectPossibleFacePrompt(prompt: TeachAiReviewItemUi.PossibleMatch) {
+        val key = "${prompt.targetPerson.personId}_${prompt.faceId}"
+        if (key in handledPossiblePromptKeysFlow.value) return
+        handledPossiblePromptKeysFlow.update { it + key }
+        possibleFacePromptsFlow.update { list -> list.filterNot { it.id == key } }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                smartRecognitionManager.rejectPossibleMatchForPerson(prompt.targetPerson.personId, prompt.faceId)
+                snackbarFlow.value = "Marked not ${prompt.targetPerson.displayTitle}"
+                possiblePromptsRefreshTick.update { it + 1 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                snackbarFlow.value = "Could not save feedback — please retry"
+            }
         }
     }
 
@@ -982,7 +1114,8 @@ class PeopleViewModel(
             target: PersonSummary,
             source: PersonSummary,
             similarity: Float,
-            embeddingDim: Int = 512
+            embeddingDim: Int = 512,
+            reason: FaceClusteringEngine.MergeSuggestionReason = FaceClusteringEngine.MergeSuggestionReason.SIMILAR_FACE
         ): Boolean {
             val tPrimary = isPrimaryVisibleGroup(target)
             val sPrimary = isPrimaryVisibleGroup(source)
@@ -990,7 +1123,17 @@ class PeopleViewModel(
             val isHuman = !target.isPet
             if (tPrimary || sPrimary) {
                 return if (isHuman) {
-                    similarity >= if (FaceClusteringEngine.isArcFace512(embeddingDim)) 0.43f else 0.54f
+                    val dominant = if (tPrimary) target else source
+                    val arcFace = FaceClusteringEngine.isArcFace512(embeddingDim)
+                    val minSim = when {
+                        dominant.isNamed || dominant.isFavorite -> when {
+                            reason == FaceClusteringEngine.MergeSuggestionReason.COMPANION_CONTEXT ->
+                                if (arcFace) 0.35f else 0.46f
+                            else -> if (arcFace) 0.37f else 0.48f
+                        }
+                        else -> if (arcFace) 0.41f else 0.52f
+                    }
+                    similarity >= minSim
                 } else {
                     val dominant = if (tPrimary) target else source
                     val species = PetRecognitionEngine.PetSpecies.fromEntityKind(dominant.entityKind)
@@ -1352,7 +1495,7 @@ class PersonDetailViewModel(
                     }
                     val otherId = if (m.targetPersonId == current.personId) m.sourcePersonId else m.targetPersonId
                     val otherSummary = summaryMap[otherId] ?: return@mapNotNull null
-                    if (!PeopleViewModel.shouldSurfaceMergeSuggestion(current, otherSummary, m.similarity, dim)) {
+                    if (!PeopleViewModel.shouldSurfaceMergeSuggestion(current, otherSummary, m.similarity, dim, m.reason)) {
                         return@mapNotNull null
                     }
                     val memA = entityById[current.personId]?.memoryId?.takeIf { it.isNotBlank() }
@@ -1704,7 +1847,19 @@ class PersonDetailViewModel(
             )
         }
         updated.items
-    }.flowOn(Dispatchers.Default).onStart { emit(emptyList()) }
+    }.flowOn(Dispatchers.Default).onStart {
+        val blockedKeys = smartRecognitionManager.handledMergePairKeysFlow.value +
+            smartRecognitionManager.rejectedMergePairsFlow.value
+        val inFlightIds = smartRecognitionManager.inFlightMergePersonIdsFlow.value
+        val cached = folderMergeQueueStateRef.get().items.filterNot { item ->
+            val primaryKey = FaceClusteringEngine.canonicalPairKey(item.target.personId, item.source.personId)
+            primaryKey in blockedKeys ||
+                (item.memoryPairKey != null && item.memoryPairKey in blockedKeys) ||
+                item.target.personId in inFlightIds ||
+                item.source.personId in inFlightIds
+        }
+        emit(cached)
+    }
 
     private val interactionFlow = combine(
         selectedIdsFlow,

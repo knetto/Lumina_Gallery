@@ -933,11 +933,12 @@ object FaceClusteringEngine {
         if (imageHeightPx > 0f && relMaxDim < effectiveMinRelMaxDim) return false
         val hasAllFourLandmarks = eyeA != null && eyeB != null && nose != null && mouth != null
         val borderClippedFace = touchesHorizontalBorder && h >= 48f && hasAllFourLandmarks && (
-            isGiantCloseup || isGroupPhoto || (allowNeuralProfileGeometry && relWidth >= 0.10f && w >= 40f)
+            isGiantCloseup || isGroupPhoto ||
+                (allowNeuralProfileGeometry && (relWidth >= 0.085f || (imageHeightPx > 0f && h >= imageHeightPx * 0.14f)) && w >= 36f)
             )
         val aspect = w / h.coerceAtLeast(1f)
         val baseMinAspect = when {
-            borderClippedFace -> 0.34f
+            borderClippedFace -> 0.26f
             isGiantCloseup && touchesHorizontalBorder -> 0.40f
             allowNeuralProfileGeometry && hasAllFourLandmarks && isLargeForeground -> 0.38f
             allowNeuralProfileGeometry -> 0.44f
@@ -994,8 +995,8 @@ object FaceClusteringEngine {
         val clippedRight = allowClippedBorder && imageWidthPx > 0f && bboxRight >= imageWidthPx * 0.98f
         val clippedTop = allowClippedBorder && imageHeightPx > 0f && bboxTop <= imageHeightPx * 0.02f
         val clippedBottom = allowClippedBorder && imageHeightPx > 0f && bboxBottom >= imageHeightPx * 0.98f
-        val marginLeft = w * if (clippedLeft) 0.45f else 0.14f
-        val marginRight = w * if (clippedRight) 0.45f else 0.14f
+        val marginLeft = w * if (clippedLeft) 0.62f else 0.14f
+        val marginRight = w * if (clippedRight) 0.62f else 0.14f
         val marginTop = h * if (clippedTop) 0.30f else 0.14f
         val marginBottom = h * if (clippedBottom) 0.30f else 0.14f
         fun inBox(p: Point2D): Boolean =
@@ -1056,7 +1057,7 @@ object FaceClusteringEngine {
         val ux = ex / eyeDist
         val uy = ey / eyeDist
         val maxEyeDistRatio = when {
-            borderClippedFace -> 0.92f
+            borderClippedFace -> 1.15f
             isGiantCloseup && touchesHorizontalBorder -> 0.80f
             else -> 0.68f
         }
@@ -2118,7 +2119,8 @@ object FaceClusteringEngine {
         if (face.absEulerY > 26f) return false
         if (face.sharpnessScore > 0f && face.sharpnessScore < 10f) return false
         if (face.rawFeatureNorm > 0f && face.rawFeatureNorm < 22.0f) return false
-        if (face.matchedPersonHeight > 0f && face.matchedPersonHeight < 0.25f) return false
+        val minMatchedPersonH = if (face.box.width >= 0.085f && face.aiSubjectSaliency >= 0.35f) 0.20f else 0.25f
+        if (face.matchedPersonHeight > 0f && face.matchedPersonHeight < minMatchedPersonH) return false
         if (face.box.centerX !in 0.14f..0.86f) return false
         if (face.aiDepthScore in 0f..0.099f) return false
         if (face.isLandmarkOrScenicNonPortraitScene && face.box.width < 0.044f && face.matchedPersonHeight in 0.001f..0.24f) {
@@ -3030,9 +3032,16 @@ object FaceClusteringEngine {
                             (f.matchedPersonHeight <= 0f || maxForegroundPersonHeight <= 0f ||
                                 f.matchedPersonHeight < maxForegroundPersonHeight * 0.82f || nearMotionEdge))
                     )
+            val prominentSalientCompanion = f.aiSubjectSaliency >= 0.35f &&
+                relW >= 0.085f &&
+                f.absEulerY <= 28f &&
+                (f.sharpnessScore <= 0f || f.sharpnessScore >= 12f) &&
+                (f.matchedPersonHeight >= 0.20f || f.yoloPersonScore >= 0.72f) &&
+                !f.isLandmarkOrScenicNonPortraitScene
             val aiDepthBackgroundBystander = !aiConfirmedForegroundSubject &&
                 !f.inCameraSubjectArea &&
-                ((maxPhotoDepth >= 0.50f &&
+                ((!prominentSalientCompanion &&
+                    maxPhotoDepth >= 0.50f &&
                     f.aiDepthScore in 0f..0.44f &&
                     (maxPhotoDepth - f.aiDepthScore) >= 0.28f &&
                     relW < maxRelWidth * 0.72f &&
@@ -6773,7 +6782,7 @@ object FaceClusteringEngine {
             targetBand == FaceAgeBand.INFANT_OR_TODDLER || eval.matchedBand == FaceAgeBand.INFANT_OR_TODDLER
         val child = faceBand.isYouth || targetBand.isYouth || eval.matchedBand.isYouth
         val unnamedBump = if (isCuratedUserPerson) 0f else 0.02f
-        val minRaw = unnamedBump + when {
+        val minRawBase = when {
             infant -> if (arcFace) 0.66f else 0.78f
             child -> if (arcFace) 0.60f else 0.72f
             arcFace -> ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM
@@ -6785,6 +6794,13 @@ object FaceClusteringEngine {
             arcFace -> ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM
             else -> BACKGROUND_PASSERBY_MIN_EFF_SIM
         }
+        val strongContextAdultCorroboration = isCuratedUserPerson &&
+            !infant &&
+            !child &&
+            arcFace &&
+            (eval.effectiveSim - eval.rawSim) >= 0.035f &&
+            eval.effectiveSim >= minEffective
+        val minRaw = unnamedBump + if (strongContextAdultCorroboration) 0.46f else minRawBase
         return eval.rawSim >= minRaw && eval.effectiveSim >= minEffective
     }
 
@@ -9051,17 +9067,22 @@ object FaceClusteringEngine {
             if (face.sourcePersonId == target.personId) continue
             if (face.embedding.size != dim) continue
             if (face.itemId in target.photoIds || face.itemId in excludedPhotoIdsForTarget) continue
-            val source = clustersById[face.sourcePersonId] ?: continue
-            if (source.entityKind != target.entityKind) continue
-            if (source.isNamed) continue
-            if (isRejectedPair(target, source, rejectedPairs)) continue
-            // Skip multi-photo sources that co-occur in ANY photo with target (proven distinct companions!)
-            if (source.sampleCount >= 2 && (
-                    source.personId in target.cannotLinkPersonIds ||
-                        target.personId in source.cannotLinkPersonIds ||
-                        (target.photoIds.isNotEmpty() && source.photoIds.any { it in target.photoIds })
-                    )
-            ) {
+            val isUnclusteredBystander = face.sourcePersonId.isBlank()
+            val source = if (isUnclusteredBystander) null else (clustersById[face.sourcePersonId] ?: continue)
+            if (source != null) {
+                if (source.entityKind != target.entityKind) continue
+                if (source.isNamed) continue
+                if (isRejectedPair(target, source, rejectedPairs)) continue
+                // Skip multi-photo sources that co-occur in ANY photo with target (proven distinct companions!)
+                if (source.sampleCount >= 2 && (
+                        source.personId in target.cannotLinkPersonIds ||
+                            target.personId in source.cannotLinkPersonIds ||
+                            (target.photoIds.isNotEmpty() && source.photoIds.any { it in target.photoIds })
+                        )
+                ) {
+                    continue
+                }
+            } else if (!isHuman) {
                 continue
             }
             val arcFaceTarget = isHuman && isArcFace512(dim)
@@ -9095,7 +9116,7 @@ object FaceClusteringEngine {
                 val infantCrossFloor = if (arcFaceTarget) 0.66f else 0.76f
                 if (targetEval.rawSim < infantCrossFloor) continue
             }
-            val minRawSim = if (isHuman && face.ageBand.isYouth) {
+            val baseMinRaw = if (isHuman && face.ageBand.isYouth) {
                 val faceMin = if (face.ageBand == FaceAgeBand.INFANT_OR_TODDLER) {
                     if (arcFace) 0.53f else 0.66f
                 } else {
@@ -9105,7 +9126,12 @@ object FaceClusteringEngine {
             } else {
                 baseHumanMinRaw
             }
-            val minEffSim = if (isHuman && face.ageBand.isYouth) {
+            val minRawSim = if (isUnclusteredBystander && isHuman && arcFace && !face.ageBand.isYouth) {
+                max(baseMinRaw, 0.37f)
+            } else {
+                baseMinRaw
+            }
+            val baseMinEff = if (isHuman && face.ageBand.isYouth) {
                 val faceMin = if (face.ageBand == FaceAgeBand.INFANT_OR_TODDLER) {
                     if (arcFace) 0.55f else 0.68f
                 } else {
@@ -9114,6 +9140,11 @@ object FaceClusteringEngine {
                 max(baseHumanMinEff, faceMin)
             } else {
                 baseHumanMinEff
+            }
+            val minEffSim = if (isUnclusteredBystander && isHuman && arcFace && !face.ageBand.isYouth) {
+                max(baseMinEff, 0.39f)
+            } else {
+                baseMinEff
             }
             if (targetEval.wasNegativeVeto) continue
             if (!isHuman) {
@@ -9127,7 +9158,9 @@ object FaceClusteringEngine {
             // Skip if another distinct named or established cluster is clearly a MUCH better match!
             var eclipsedByRival = false
             for (other in sameKindClusters) {
-                if (other.personId == target.personId || other.personId == face.sourcePersonId) continue
+                if (other.personId == target.personId ||
+                    (face.sourcePersonId.isNotBlank() && other.personId == face.sourcePersonId)
+                ) continue
                 if (!other.isNamed && other.sampleCount < 2) continue
                 val otherEval = if (isHuman) {
                     evaluateFaceAgainstCandidate(
@@ -10430,6 +10463,60 @@ object FaceClusteringEngine {
             }
         }
         return MediaProvenance.CAMERA_ORIGINAL
+    }
+
+    private val NON_PHOTO_SCREENSHOT_ML_LABELS = setOf(
+        "screenshot", "text", "font", "document", "paper", "receipt",
+        "web page", "website", "cartoon", "comics", "anime", "illustration",
+        "drawing", "poster", "flyer", "brochure", "magazine", "newspaper",
+        "menu", "advertising"
+    )
+
+    /**
+     * Distinguishes a real camera/shared photo that was saved via screenshot (e.g. a Snapchat
+     * picture saved in `Screenshots/`) from actual app UI screenshots, screen recordings, memes,
+     * documents, or posters so living people inside screenshot-saved photos aren't suppressed.
+     */
+    fun isRealPhotoInsideScreenshot(
+        fileName: String,
+        relativePath: String? = null,
+        mimeType: String? = null,
+        screenshotSceneScore: Float,
+        wholePhotoMlLabels: List<Pair<String, Float>>,
+        hasLivingForegroundFace: Boolean,
+        isPrintedPortraitLayout: Boolean = false,
+        hasPosterCue: Boolean = false
+    ): Boolean {
+        if (isPrintedPortraitLayout || hasPosterCue || !hasLivingForegroundFace) return false
+        if (screenshotSceneScore !in 0.0001f..0.095f) return false
+        val nameLower = fileName.lowercase()
+        val pathLower = (relativePath ?: "").lowercase().replace('\\', '/')
+        val pathSegments = pathLower.split('/').filter { it.isNotBlank() }.toSet()
+        val mimeLower = (mimeType ?: "").lowercase()
+        val isRejectedMediaSource = mimeLower == "image/webp" ||
+            nameLower.startsWith("screen_recording") ||
+            nameLower.startsWith("screenrecorder") ||
+            nameLower.startsWith("screen-") ||
+            nameLower.startsWith("xrecorder") ||
+            nameLower.startsWith("azscreenrecorder") ||
+            nameLower.startsWith("stk-") ||
+            nameLower.contains("sticker") ||
+            pathLower.contains("sticker") ||
+            "screenrecordings" in pathSegments ||
+            "screen records" in pathSegments ||
+            "screenrecordings" in pathLower ||
+            "memes" in pathSegments ||
+            "reddit" in pathSegments ||
+            "pinterest" in pathSegments ||
+            "twitter" in pathSegments ||
+            "tiktok" in pathSegments ||
+            "9gag" in pathSegments ||
+            "thumbnails" in pathSegments
+        if (isRejectedMediaSource) return false
+        val hasUiDocOrArtworkLabel = wholePhotoMlLabels.any { (label, confidence) ->
+            confidence >= 0.60f && label.trim().lowercase() in NON_PHOTO_SCREENSHOT_ML_LABELS
+        }
+        return !hasUiDocOrArtworkLabel
     }
 
     /**

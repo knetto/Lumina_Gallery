@@ -40,7 +40,7 @@ internal object FaceSecondOpinion {
         if (best < minBand || best >= floor ||
             best - runnerUp < (if (isDegradedOrBg) .10f else .09f) || id in unavailable || id in face.forbiddenPersonIds ||
             winner.ageBand.isYouth || winner.prototypes.any { it.ageBand.isYouth } ||
-            winner.sampleCount < 3 || !(winner.isNamed || winner.isFavorite) ||
+            winner.sampleCount < 2 || !(winner.isNamed || winner.isFavorite) ||
             winner.centroid.size != 512 || engine.cosineSimilarity(face.embedding, winner.centroid) < .38f ||
             others.any { it.faceIndex != face.faceIndex && similarity(it, winner) >= best - .06f }
         ) return null

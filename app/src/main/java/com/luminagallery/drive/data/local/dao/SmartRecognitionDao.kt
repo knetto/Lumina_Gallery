@@ -530,6 +530,9 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM background_face_memory WHERE itemId = :itemId")
     suspend fun getBackgroundFaceMemoriesForItem(itemId: String): List<BackgroundFaceMemoryEntity>
 
+    @Query("SELECT * FROM background_face_memory WHERE bgFaceId = :bgFaceId LIMIT 1")
+    suspend fun getBackgroundFaceMemoryById(bgFaceId: String): BackgroundFaceMemoryEntity?
+
     // Deferred Qwen3.5-2B Set-of-Mark Role Reviews
     @Upsert
     suspend fun upsertPendingVlmReview(row: PendingVlmRoleReviewEntity)
