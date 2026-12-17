@@ -235,7 +235,8 @@ object FaceClusteringEngine {
         val inCameraSubjectArea: Boolean = false,
         val isFrontCameraSelfie: Boolean = false,
         val isAnonymousCrowdSceneCue: Boolean = false,
-        val isAnimalOrExhibitNonPortraitScene: Boolean = false
+        val isAnimalOrExhibitNonPortraitScene: Boolean = false,
+        val isStagePerformerSceneCue: Boolean = false
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -1060,6 +1061,20 @@ object FaceClusteringEngine {
             if (!inFrame(eyeA) && !inFrame(eyeB)) return false
             if (!inFrame(nose) && !inFrame(mouth)) return false
         }
+        // Reject top-edge cropped chin/mouth faces whose eyes are sliced off at the upper photo border
+        // (while keeping normal close-up portraits whose hair/forehead touches y=0 with visible eyes).
+        if (imageHeightPx > 0f && bboxTop <= imageHeightPx * 0.015f) {
+            val presentEyeYs = listOfNotNull(eyeA?.y, eyeB?.y)
+            if (presentEyeYs.isNotEmpty()) {
+                val minEyeY = presentEyeYs.min()
+                val maxEyeY = presentEyeYs.max()
+                if (maxEyeY <= imageHeightPx * 0.022f ||
+                    (minEyeY <= imageHeightPx * 0.012f && (maxEyeY - bboxTop) <= h * 0.14f)
+                ) {
+                    return false
+                }
+            }
+        }
 
         // Edge-cropped giant close-up with 1 visible eye + nose + mouth: verify vertical order cleanly
         if (eyeA == null || eyeB == null) {
@@ -1363,9 +1378,10 @@ object FaceClusteringEngine {
         isLandmarkOrScenicNonPortraitScene: Boolean,
         isFlagshipR50OrR100: Boolean,
         maxRelWidth: Float = 0f,
-        hasCloserPrimaryFace: Boolean = false
+        hasCloserPrimaryFace: Boolean = false,
+        isCrowdOrStageScene: Boolean = false
     ): Boolean {
-        if (isLandmarkOrScenicNonPortraitScene) return false
+        if (isLandmarkOrScenicNonPortraitScene || isCrowdOrStageScene) return false
         if (!isFlagshipR50OrR100) return false
         if (scenePersonCount !in 1..4) return false
         if (absEulerY !in 45f..68f) return false
@@ -2145,7 +2161,8 @@ object FaceClusteringEngine {
         val tier: FaceSalienceTier,
         val isPosedGroupMember: Boolean = false,
         val isDistantBystander: Boolean = false,
-        val sceneType: PhotoSceneType = PhotoSceneType.STANDARD_OR_CROWD
+        val sceneType: PhotoSceneType = PhotoSceneType.STANDARD_OR_CROWD,
+        val isAnonymousCrowd: Boolean = false
     )
 
     internal enum class SemanticGroupRoleAction {
@@ -2160,6 +2177,9 @@ object FaceClusteringEngine {
         maxPhotoRelWidth: Float
     ): Boolean {
         if (decision.tier != FaceSalienceTier.BACKGROUND_PASSERBY) return false
+        if (decision.isDistantBystander &&
+            (decision.isAnonymousCrowd || face.isAnonymousCrowdSceneCue || face.isStagePerformerSceneCue)
+        ) return false
         if (decision.sceneType == PhotoSceneType.NON_FACE_MAIN_SUBJECT) return false
         if (face.hasNoForegroundSubject) return false
         if (face.box.width < 0.030f || face.box.width < maxPhotoRelWidth * 0.24f) return false
@@ -2734,10 +2754,15 @@ object FaceClusteringEngine {
                     isInFocusForGroup(it, minSharp = 9.5f)
             }
         } else 0
+        val anyAnonymousCrowdCue = faces.any { it.isAnonymousCrowdSceneCue }
+        val crowdBlocksWeakGroup = anyAnonymousCrowdCue &&
+            maxRelWidth < 0.085f &&
+            faces.count { it.absEulerY <= 20f && (it.aiDepthScore < 0f || it.aiDepthScore >= 0.35f) } < 5
         // Candid/table/standing YOLO body-backed group (e.g. kids birthday table where peers turn
         // 30-52 deg toward cake, panoramic teams, or 13-person indoor gatherings).
         val isBodyBackedGroupPhoto = faces.size in 5..64 &&
             !anyHasNoForegroundSubject &&
+            !crowdBlocksWeakGroup &&
             maxGeomScale >= 0.040f &&
             bodyBackedClearGroupCount >= 5 &&
             bodyBackedClearGroupCount.toFloat() / faces.size.toFloat() >= 0.55f &&
@@ -2749,6 +2774,7 @@ object FaceClusteringEngine {
         // an altar/table instead of faces, while still rejecting zero-subject street crowds!
         val isCoherentClusteredPosedGroup = faces.size in 5..64 &&
             !anyHasNoForegroundSubject &&
+            !crowdBlocksWeakGroup &&
             maxGeomScale >= 0.036f &&
             wideSubstantialCount >= 4 &&
             wideCameraFacingMediumCount >= 5 &&
@@ -2758,6 +2784,7 @@ object FaceClusteringEngine {
         val isWideHuddledPosedGroup = isCoherentClusteredPosedGroup || isBodyBackedGroupPhoto || (
             faces.size in 6..64 &&
                 !anyHasNoForegroundSubject &&
+                !crowdBlocksWeakGroup &&
                 (maxPhotoSaliency < 0f || maxPhotoSaliency >= 0.45f) &&
                 maxGeomScale >= 0.056f &&
                 wideSubstantialCount >= 4 &&
@@ -2830,25 +2857,46 @@ object FaceClusteringEngine {
         val fFormationMemberIds = computeFFormationCohesionIds(faces)
         val isCoherentGroupScene = isPosedMultiRowGroupPhoto ||
             selfieCompanionIds.isNotEmpty() ||
-            (connectedGroupMemberIds.size >= 3 &&
+            (!crowdBlocksWeakGroup &&
+                connectedGroupMemberIds.size >= 3 &&
                 connectedGroupMemberIds.size.toFloat() / faces.size.toFloat() >= 0.50f) ||
-            (faces.size >= 4 && coherentForegroundMembers >= 4 &&
+            (!crowdBlocksWeakGroup &&
+                faces.size >= 4 && coherentForegroundMembers >= 4 &&
                 coherentForegroundMembers.toFloat() / faces.size.toFloat() >= 0.50f)
         val maxScenePersonCount = faces.maxOf { it.scenePersonCount }
-        val anyAnonymousCrowdCue = faces.any { it.isAnonymousCrowdSceneCue }
         val anyFrontSelfie = faces.any { it.isFrontCameraSelfie }
         val faceToBodyRatio = if (maxScenePersonCount > 0) faces.size.toFloat() / maxScenePersonCount.toFloat() else 1f
         val coherentGroupProtectsFromWideCrowdPhoto = !anyHasNoForegroundSubject &&
+            !crowdBlocksWeakGroup &&
             clusteredFaceCount >= 4 &&
             (wideCameraFacingMediumCount.toFloat() / faces.size.toFloat() >= 0.50f ||
                 (bodyBackedClearGroupCount >= 4 &&
                     semiFrontalSubstantialCount >= 4 &&
                     bodyBackedClearGroupCount.toFloat() / faces.size.toFloat() >= 0.50f))
+        val hasIntentionalHeroSubjectInCrowd = faces.any {
+            it.isFrontCameraSelfie ||
+                it.inCameraSubjectArea ||
+                (it.absEulerY <= 24f && abs(it.eulerX) <= 22f &&
+                    it.aiSubjectSaliency >= 0.58f &&
+                    (it.aiDepthScore < 0f || it.aiDepthScore >= 0.55f) &&
+                    it.box.width >= 0.095f) ||
+                (it.absEulerY <= 18f && abs(it.eulerX) <= 22f &&
+                    it.aiSubjectSaliency >= 0.78f &&
+                    it.aiDepthScore >= 0.50f &&
+                    it.matchedPersonHeight >= 0.44f &&
+                    it.yoloPersonScore >= 0.85f &&
+                    it.box.width >= 0.060f)
+        }
         val sparseCrowdOfBacks = !anyHasNoForegroundSubject &&
             maxScenePersonCount >= 6 &&
             (faces.size <= 2 ||
                 (faces.size == 3 && maxRelWidth < 0.065f) ||
-                (faceToBodyRatio <= 0.24f && maxPhotoDepth < 0.65f))
+                (faceToBodyRatio <= 0.24f && maxPhotoDepth < 0.65f) ||
+                (maxScenePersonCount >= 7 &&
+                    faceToBodyRatio <= 0.75f &&
+                    maxRelWidth < 0.105f &&
+                    faces.count { it.absEulerY <= 22f } * 2 < faces.size &&
+                    !hasIntentionalHeroSubjectInCrowd))
         val unposedDenseCrowd = !coherentGroupProtectsFromWideCrowdPhoto &&
             (preAnchors.isEmpty() || maxPhotoSaliency <= 0.55f) &&
             maxRelWidth < 0.115f &&
@@ -3151,7 +3199,8 @@ object FaceClusteringEngine {
                 f.isFrontCameraSelfie ||
                 heldForegroundChildInCrowd ||
                 (!nearOuterBorder &&
-                    f.absEulerY <= 28f &&
+                    f.absEulerY <= 24f &&
+                    abs(f.eulerX) <= 22f &&
                     (f.sharpnessScore <= 0f || f.sharpnessScore >= 11f) &&
                     (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.58f) &&
                     (f.aiDepthScore < 0f || f.aiDepthScore >= 0.55f) && (
@@ -3167,6 +3216,15 @@ object FaceClusteringEngine {
                                     faces.count { p -> p.box.width >= 0.058f && p.aiSubjectSaliency >= 0.58f } >= 2))
                         ))
             val anonymousCrowdPasserby = isAnonymousCrowdScene && !intentionalForegroundInCrowd
+            val stagePerformerBystander = !f.inCameraSubjectArea &&
+                !f.isFrontCameraSelfie &&
+                !isCoherentGroupScene &&
+                f.isStagePerformerSceneCue &&
+                relW < 0.085f && (
+                    f.absEulerY >= 22f ||
+                        relW < 0.062f ||
+                        f.sharpnessScore in 0.001f..13f
+                    )
             val inConnectedGroup = f.index in connectedGroupMemberIds
             val crowdPlaneBystander = f.index in crowdBehindForegroundPlaneIds
             val distantBystander = (!inConnectedGroup && (isDistantBystander(f, faces) ||
@@ -3177,6 +3235,7 @@ object FaceClusteringEngine {
                 dwarfedBehindNonFacePerson ||
                 (!isPosedMultiRowGroupPhoto && bottomCrowdStripHead))) ||
                 anonymousCrowdPasserby ||
+                stagePerformerBystander ||
                 farEdgeSmallVisitor ||
                 exhibitIncidentalBystander
             val isProminentFullBodySubject = !distantBystander &&
@@ -3475,7 +3534,8 @@ object FaceClusteringEngine {
                 tier = tier,
                 isPosedGroupMember = isPosedGroupMember,
                 isDistantBystander = distantBystander,
-                sceneType = sceneType
+                sceneType = sceneType,
+                isAnonymousCrowd = isAnonymousCrowdScene
             )
         }
         return result

@@ -9,6 +9,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalie
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceTier
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoSceneType
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.Point2D
 import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import org.junit.Assert.assertEquals
@@ -442,5 +443,180 @@ class CrowdAndForegroundIsolationTest {
         )
         val samePlaneDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(identicalPlaneCouplePlusPhotobomber)
         assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, samePlaneDecisions.getValue(2).tier)
+    }
+
+    @Test
+    fun scenario11_topEdgeEyelessCropRejectedWhileNormalForeheadCloseupPasses() {
+        // Eyeless chin/mouth clipped at top edge (eyes clamped near y <= 1.2% of image height)
+        val eyelessTopCrop = FaceClusteringEngine.isHumanFaceGeometryValid(
+            bboxLeft = 260f,
+            bboxTop = 0f,
+            bboxRight = 460f,
+            bboxBottom = 165f,
+            imageWidthPx = 1413f,
+            imageHeightPx = 1062f,
+            eulerY = 20f,
+            eulerX = 4f,
+            eyeA = Point2D(310f, 8f),
+            eyeB = Point2D(410f, 10f),
+            nose = Point2D(365f, 52f),
+            mouth = Point2D(360f, 118f),
+            hasClassification = true,
+            minFacePx = 28f,
+            allowPartialForegroundLandmarks = true,
+            allowNeuralProfileGeometry = true
+        )
+        assertFalse("Top-edge cropped chin with clamped eyes at y=0.8% must be rejected", eyelessTopCrop)
+
+        // Normal close-up portrait whose hair/forehead touches y=0 still keeps both eyes inside frame
+        val normalForeheadTouchCloseup = FaceClusteringEngine.isHumanFaceGeometryValid(
+            bboxLeft = 360f,
+            bboxTop = 0f,
+            bboxRight = 680f,
+            bboxBottom = 360f,
+            imageWidthPx = 1413f,
+            imageHeightPx = 1062f,
+            eulerY = 6f,
+            eulerX = 2f,
+            eyeA = Point2D(455f, 115f),
+            eyeB = Point2D(585f, 116f),
+            nose = Point2D(520f, 200f),
+            mouth = Point2D(520f, 285f),
+            hasClassification = true,
+            minFacePx = 28f,
+            allowPartialForegroundLandmarks = true,
+            allowNeuralProfileGeometry = true
+        )
+        assertTrue("Normal close-up with eyes visible below top border must stay valid", normalForeheadTouchCloseup)
+    }
+
+    @Test
+    fun scenario12_overheadTelephotoParadeCrowdsSuppressedAndRoleRescueBlocked() {
+        // 1. Wide street parade crowd (<=5.1% faces) with SigLIP crowd cue must NOT impersonate a posed group
+        val wideParadeFaces = (0 until 9).map { idx ->
+            val cx = 0.14f + (idx % 5) * 0.18f
+            val cy = 0.22f + (idx / 5) * 0.22f
+            FaceSalienceInput(
+                index = idx,
+                box = FaceBox(cx - 0.021f, cy - 0.020f, cx + 0.021f, cy + 0.020f),
+                sharpnessScore = 22f,
+                edgeAcuityScore = 44f,
+                matchedPersonHeight = 0.20f,
+                absEulerY = if (idx < 5) 16f else 34f,
+                aiSubjectSaliency = if (idx % 2 == 0) 0.78f else 0.18f,
+                aiDepthScore = 0.24f,
+                scenePersonCount = 13,
+                yoloPersonScore = 0.75f,
+                isAnonymousCrowdSceneCue = true
+            )
+        }
+        val wideDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(wideParadeFaces)
+        wideParadeFaces.forEach { f ->
+            val d = wideDecisions.getValue(f.index)
+            assertEquals("wide parade face ${f.index}", FaceSalienceTier.BACKGROUND_PASSERBY, d.tier)
+            assertTrue(d.isAnonymousCrowd)
+            assertFalse(
+                FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(f, d, maxPhotoRelWidth = 0.042f)
+            )
+        }
+
+        // 2. Telephoto parade spectators + brick wall (5 faces, 7 bodies) + 1 close hero portrait stays safe
+        val brickWallSpectators = listOf(
+            FaceSalienceInput(
+                0, FaceBox(0.24f, 0.15f, 0.315f, 0.224f), sharpnessScore = 23f, edgeAcuityScore = 41f,
+                matchedPersonHeight = 0.46f, absEulerY = 7f, aiSubjectSaliency = 0.92f,
+                aiDepthScore = 0.23f, scenePersonCount = 7, yoloPersonScore = 0.77f, rawFeatureNorm = 24.6f
+            ),
+            FaceSalienceInput(
+                1, FaceBox(0.76f, 0.20f, 0.838f, 0.267f), sharpnessScore = 28f, edgeAcuityScore = 57f,
+                matchedPersonHeight = 0.56f, absEulerY = 17f, aiSubjectSaliency = 0.97f,
+                aiDepthScore = 0.35f, scenePersonCount = 7, yoloPersonScore = 0.88f
+            ),
+            FaceSalienceInput(
+                2, FaceBox(0.37f, 0.70f, 0.451f, 0.775f), sharpnessScore = 6.9f, edgeAcuityScore = 22f,
+                matchedPersonHeight = 0.35f, absEulerY = 23f, aiSubjectSaliency = 0.004f,
+                aiDepthScore = 0.83f, scenePersonCount = 7, yoloPersonScore = 0.84f
+            ),
+            FaceSalienceInput(
+                3, FaceBox(0.90f, 0.84f, 0.967f, 0.924f), sharpnessScore = 19.5f, edgeAcuityScore = 32f,
+                matchedPersonHeight = 0.19f, absEulerY = 59.5f, aiSubjectSaliency = 0.001f,
+                aiDepthScore = 0.93f, scenePersonCount = 7, yoloPersonScore = 0.73f
+            ),
+            FaceSalienceInput(
+                4, FaceBox(0.57f, 0.05f, 0.627f, 0.124f), sharpnessScore = 33.9f, edgeAcuityScore = 47f,
+                matchedPersonHeight = 0.69f, absEulerY = 60.0f, aiSubjectSaliency = 0.88f,
+                aiDepthScore = 0.24f, scenePersonCount = 7, yoloPersonScore = 0.92f
+            )
+        )
+        val brickDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(brickWallSpectators)
+        brickWallSpectators.forEach { f ->
+            val d = brickDecisions.getValue(f.index)
+            assertEquals("parade spectator ${f.index}", FaceSalienceTier.BACKGROUND_PASSERBY, d.tier)
+            assertFalse(FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(f, d, maxPhotoRelWidth = 0.084f))
+        }
+    }
+
+    @Test
+    fun scenario13_distantStagePerformersSuppressedWhileCloseFrontSingerStaysPrimary() {
+        val distantBand = listOf(
+            FaceSalienceInput(
+                0, FaceBox(0.30f, 0.32f, 0.335f, 0.39f), sharpnessScore = 14f, edgeAcuityScore = 26f,
+                matchedPersonHeight = 0.54f, absEulerY = 41f, aiSubjectSaliency = 0.85f,
+                aiDepthScore = 0.65f, scenePersonCount = 4, yoloPersonScore = 0.73f,
+                rawFeatureNorm = 21f, isStagePerformerSceneCue = true
+            ),
+            FaceSalienceInput(
+                1, FaceBox(0.60f, 0.32f, 0.638f, 0.39f), sharpnessScore = 16f, edgeAcuityScore = 28f,
+                matchedPersonHeight = 0.57f, absEulerY = 35f, aiSubjectSaliency = 0.88f,
+                aiDepthScore = 0.68f, scenePersonCount = 4, yoloPersonScore = 0.80f,
+                rawFeatureNorm = 22f, isStagePerformerSceneCue = true
+            )
+        )
+        val bandDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(distantBand)
+        distantBand.forEach { f ->
+            assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, bandDecisions.getValue(f.index).tier)
+            assertTrue(bandDecisions.getValue(f.index).isDistantBystander)
+        }
+        assertFalse(
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 48f,
+                relWidth = 0.042f,
+                minSidePx = 50f,
+                scrfdConfidence = 0.80f,
+                yoloPersonScore = 0.86f,
+                matchedPersonHeight = 0.54f,
+                juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.85f,
+                aiDepthScore = 0.65f,
+                rawFeatureNorm = 21f,
+                sharpnessScore = 16f,
+                edgeAcuityScore = 28f,
+                scenePersonCount = 4,
+                isBackgroundPasserby = true,
+                isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false,
+                isFlagshipR50OrR100 = true,
+                isCrowdOrStageScene = true
+            )
+        )
+
+        val closeFrontSinger = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.42f, 0.18f, 0.54f, 0.35f),
+            sharpnessScore = 24f,
+            edgeAcuityScore = 44f,
+            matchedPersonHeight = 0.65f,
+            absEulerY = 8f,
+            aiSubjectSaliency = 0.92f,
+            aiDepthScore = 0.84f,
+            scenePersonCount = 3,
+            yoloPersonScore = 0.94f,
+            rawFeatureNorm = 25f,
+            isStagePerformerSceneCue = true
+        )
+        assertEquals(
+            FaceSalienceTier.PRIMARY_SUBJECT,
+            FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(closeFrontSinger)).getValue(0).tier
+        )
     }
 }

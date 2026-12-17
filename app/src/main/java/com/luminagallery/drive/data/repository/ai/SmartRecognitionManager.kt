@@ -10141,18 +10141,27 @@ class SmartRecognitionManager(
         } else {
             null
         }
+        val stageSceneMargin = if (semanticBlob.isNotEmpty()) {
+            semanticSearchEngine.evaluateStagePerformerSceneMarginFromBlob(semanticBlob)
+        } else {
+            null
+        }
         val exhibitSceneMargin = if (semanticBlob.isNotEmpty()) {
             semanticSearchEngine.evaluateNonPortraitExhibitSceneMarginFromBlob(semanticBlob)
         } else {
             null
         }
-        val isAnonymousCrowdSceneCue = !(dedupedPrepared.size >= 5 && hasGroupEvidence) &&
-            crowdSceneMargin != null && crowdSceneMargin >= 0.015f
+        val isAnonymousCrowdSceneCue = crowdSceneMargin != null && crowdSceneMargin >= 0.015f
+        val isStagePerformerSceneCue = !(dedupedPrepared.size >= 5 && hasGroupEvidence) &&
+            stageSceneMargin != null && stageSceneMargin >= 0.015f
         val isAnimalOrExhibitNonPortraitScene = !(dedupedPrepared.size >= 4 && hasGroupEvidence) && (
             (wholePhotoAnimal?.animalMass ?: 0f) >= 0.28f ||
                 (activeScene?.animals?.any { it.box.area >= 0.04f } == true) ||
                 (exhibitSceneMargin != null && exhibitSceneMargin >= 0.015f)
             )
+        emitTrace {
+            "SCENE_CUES inc=${incidentalSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} crowd=${crowdSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} stage=${stageSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} anon=$isAnonymousCrowdSceneCue stageCue=$isStagePerformerSceneCue grpEv=$hasGroupEvidence"
+        }
 
         // Person-relative depth plane analysis (solves foreground-table depth compression where
         // an entire seated dinner group gets compressed to raw depth 0.25..0.48 while the table
@@ -10229,7 +10238,8 @@ class SmartRecognitionManager(
                     inCameraSubjectArea = inExifSubject,
                     isFrontCameraSelfie = exifSignals.isFrontCameraSelfie,
                     isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
-                    isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene
+                    isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene,
+                    isStagePerformerSceneCue = isStagePerformerSceneCue
                 )
             )
         }
@@ -10277,7 +10287,8 @@ class SmartRecognitionManager(
                         inCameraSubjectArea = inExifSubject,
                         isFrontCameraSelfie = exifSignals.isFrontCameraSelfie,
                         isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
-                        isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene
+                        isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene,
+                        isStagePerformerSceneCue = isStagePerformerSceneCue
                     )
                 )
             }
@@ -10567,7 +10578,8 @@ class SmartRecognitionManager(
                     isLandmarkOrScenicNonPortraitScene = isLandmarkOrScenicNonPortraitScene,
                     isFlagshipR50OrR100 = pf.isFlagshipR50OrR100,
                     maxRelWidth = maxPreparedRelWidth,
-                    hasCloserPrimaryFace = hasCloserPrimaryFace
+                    hasCloserPrimaryFace = hasCloserPrimaryFace,
+                    isCrowdOrStageScene = isAnonymousCrowdSceneCue || isStagePerformerSceneCue
                 )
             // A well-resolved foreground face may seed a profile even when the head is turned.
             // Keep the no-drift restriction on subsequent matches.

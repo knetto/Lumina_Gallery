@@ -2345,13 +2345,36 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
         val landmarkMean = meanScoreForPromptVectors(incVecs, 0, 3, semanticBlob)
         val exhibitScore = meanScoreForPromptVectors(incVecs, 3, 4, semanticBlob)
-        val crowdMean = meanScoreForPromptVectors(incVecs, 4, 6, semanticBlob)
-        return maxOf(landmarkMean, exhibitScore, crowdMean) - pplMean
+        val crowdScore = when {
+            incVecs.size >= 7 -> maxOf(
+                meanScoreForPromptVectors(incVecs, 4, 6, semanticBlob),
+                meanScoreForPromptVectors(incVecs, 6, 7, semanticBlob)
+            )
+            else -> meanScoreForPromptVectors(incVecs, 4, 6, semanticBlob)
+        }
+        val stageScore = if (incVecs.size >= 8) {
+            meanScoreForPromptVectors(incVecs, 7, 8, semanticBlob)
+        } else Float.NEGATIVE_INFINITY
+        return maxOf(landmarkMean, exhibitScore, crowdScore, stageScore) - pplMean
     }
 
-    /** Zero-cost SigLIP 2 anonymous-crowd scene margin (`crowdMean - peopleSubjectMean`). */
-    fun evaluateAnonymousCrowdSceneMarginFromBlob(semanticBlob: ByteArray): Float? =
-        scoreIncidentalSubcategoryMargin(semanticBlob, startIndex = 4, endIndexExclusive = 6)
+    /** Zero-cost SigLIP 2 anonymous-crowd & parade scene margin (`crowdMean - peopleSubjectMean`). */
+    fun evaluateAnonymousCrowdSceneMarginFromBlob(semanticBlob: ByteArray): Float? {
+        val crowdMargin = scoreIncidentalSubcategoryMargin(semanticBlob, startIndex = 4, endIndexExclusive = 6)
+        val paradeMargin = if ((cachedIncidentalSceneVecs?.size ?: 0) >= 7) {
+            scoreIncidentalSubcategoryMargin(semanticBlob, startIndex = 6, endIndexExclusive = 7)
+        } else null
+        return when {
+            crowdMargin != null && paradeMargin != null -> maxOf(crowdMargin, paradeMargin)
+            else -> crowdMargin ?: paradeMargin
+        }
+    }
+
+    /** Zero-cost SigLIP 2 live stage band / concert performer margin (`stageScore - peopleSubjectMean`). */
+    fun evaluateStagePerformerSceneMarginFromBlob(semanticBlob: ByteArray): Float? {
+        if ((cachedIncidentalSceneVecs?.size ?: 0) < 8) return null
+        return scoreIncidentalSubcategoryMargin(semanticBlob, startIndex = 7, endIndexExclusive = 8)
+    }
 
     /** Zero-cost SigLIP 2 zoo/aquarium/museum exhibit margin (`exhibitScore - peopleSubjectMean`). */
     fun evaluateNonPortraitExhibitSceneMarginFromBlob(semanticBlob: ByteArray): Float? =
@@ -3572,7 +3595,11 @@ internal class SemanticSearchEngine(private val context: Context) {
             "this is a photo of a zoo animal, reptile, aquarium, or museum exhibit where visitors in the background are incidental.",
             // 4..5: candid anonymous crowd (street market, festival, concert, plaza)
             "this is a candid photo of a busy crowd of strangers walking at a street market, festival, or public plaza.",
-            "this is a wide photo of an anonymous audience, spectators, or passersby in a crowd where nobody is posing for the camera."
+            "this is a wide photo of an anonymous audience, spectators, or passersby in a crowd where nobody is posing for the camera.",
+            // 6: street parade / costumed procession / overhead spectators
+            "this is a candid photo of a street parade, costumed procession, or crowd of spectators watching an event from above.",
+            // 7: live band / musicians performing on a concert stage
+            "this is a photo of musicians or a live band performing on a concert stage with guitars and speakers."
         )
         private val PEOPLE_SUBJECT_SCENE_PROMPTS = listOf(
             "this is a portrait or close-up photo of a person posing for the camera.",
