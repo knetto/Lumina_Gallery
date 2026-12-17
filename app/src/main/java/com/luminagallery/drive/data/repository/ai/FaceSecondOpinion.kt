@@ -6,6 +6,10 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoFace
 /** Reconsider a narrow miss only when the primary matcher has a clear visual leader. */
 internal object FaceSecondOpinion {
     internal const val MIN_SECOND_OPINION_SIM = 0.48f
+    internal const val MIN_DUAL_CONSENSUS_SCORE = 0.45f
+
+    internal fun dualModelConsensusScore(glintSim: Float, adaFaceSim: Float): Float =
+        (0.55f * glintSim + 0.45f * adaFaceSim).coerceIn(-1f, 1f)
 
     fun retry(
         face: PhotoFaceForAssignment,
@@ -63,7 +67,11 @@ internal object FaceSecondOpinion {
         if (match.personId != id || match.rawVisualSimilarity < minBand) return null
         val second = verify(id) ?: return null
         val requiredSecond = if (isDegradedOrBg) MIN_SECOND_OPINION_SIM + 0.04f else MIN_SECOND_OPINION_SIM
-        return match.takeIf { second in requiredSecond..1.00001f }
+        val consensus = dualModelConsensusScore(match.rawVisualSimilarity, second)
+        val requiredConsensus = if (isDegradedOrBg) MIN_DUAL_CONSENSUS_SCORE + 0.04f else MIN_DUAL_CONSENSUS_SCORE + 0.02f
+        val accepted = second in requiredSecond..1.00001f ||
+            (second >= requiredSecond - 0.02f && consensus >= requiredConsensus)
+        return match.takeIf { accepted }
     }
 
     private fun similarity(face: PhotoFaceForAssignment, person: ClusterCandidate): Float {

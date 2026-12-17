@@ -1392,6 +1392,7 @@ internal fun ViewerFaceHighlightOverlay(
     viewportWidthPx: Float,
     viewportHeightPx: Float,
     isRescanningPhoto: Boolean,
+    isInitialScanningPhoto: Boolean = false,
     scanningFaceId: String?,
     scanningTapNorm: Offset?,
     previewLockedBox: PersonMemoryEngine.FaceBox? = null,
@@ -1419,6 +1420,7 @@ internal fun ViewerFaceHighlightOverlay(
     onZoomStateChanged: (Boolean) -> Unit = {}
 ) {
     val isBoxEditorActive = isAddBoxMode || adjustingBox != null
+    val isBusyScanning = isRescanningPhoto || isInitialScanningPhoto
     BackHandler(enabled = true) {
         if (isBoxEditorActive) onCancelAdjustBox() else onDismiss()
     }
@@ -1697,7 +1699,7 @@ internal fun ViewerFaceHighlightOverlay(
                 } else {
                     Modifier.pointerInput(
                         localizedFaces, orderedGroupFaces, faceContoursByFaceId, imageRect,
-                        viewportWidthPx, viewportHeightPx, isRescanningPhoto,
+                        viewportWidthPx, viewportHeightPx, isBusyScanning,
                         scanningFaceId, scanningTapNorm, touchPaddingPx, useGroupLayout, zoomState
                     ) {
                         val slopSq = viewConfiguration.touchSlop * viewConfiguration.touchSlop
@@ -1748,7 +1750,7 @@ internal fun ViewerFaceHighlightOverlay(
                             }
 
                             val isTap = !hadMultiplePointers && !isDrag
-                            if (isTap && !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                            if (isTap && !isBusyScanning && scanningFaceId == null && scanningTapNorm == null) {
                                 val tapTransform = zoomState?.value ?: transform
                                 val tapRect = FaceOverlayGeometry.transformImageRectForZoom(
                                     imageRect, viewportWidthPx, viewportHeightPx,
@@ -1995,7 +1997,7 @@ internal fun ViewerFaceHighlightOverlay(
                             shape = RoundedCornerShape(50)
                         )
                         .clip(RoundedCornerShape(50))
-                        .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                        .clickable(enabled = !isBusyScanning && scanningFaceId == null && scanningTapNorm == null) {
                             onTapExistingFace(item)
                         }
                 ) {
@@ -2104,7 +2106,7 @@ internal fun ViewerFaceHighlightOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        if (isRescanningPhoto || scanningTapNorm != null || scanningFaceId != null) {
+                        if (isBusyScanning || scanningTapNorm != null || scanningFaceId != null) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(14.dp),
                                 strokeWidth = 2.dp,
@@ -2123,6 +2125,7 @@ internal fun ViewerFaceHighlightOverlay(
                             isAddBoxMode && adjustingBox != null -> "Adjust square · Tap Link"
                             adjustingBox != null -> "Drag box over face"
                             isRescanningPhoto -> "Rescanning…"
+                            isInitialScanningPhoto -> "Scanning…"
                             scanningTapNorm != null -> "Scanning…"
                             scanningFaceId != null -> "Scanning…"
                             faces.isEmpty() -> "No faces yet"
@@ -2204,7 +2207,7 @@ internal fun ViewerFaceHighlightOverlay(
                             modifier = Modifier
                                 .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                                 .clip(RoundedCornerShape(50))
-                                .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                                .clickable(enabled = !isBusyScanning && scanningFaceId == null && scanningTapNorm == null) {
                                     onSwitchToLiveText()
                                 }
                         ) {
@@ -2229,7 +2232,7 @@ internal fun ViewerFaceHighlightOverlay(
                         modifier = Modifier
                             .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                             .clip(RoundedCornerShape(50))
-                            .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                            .clickable(enabled = !isBusyScanning && scanningFaceId == null && scanningTapNorm == null) {
                                 onStartAddFaceBox()
                             }
                     ) {
@@ -2262,7 +2265,7 @@ internal fun ViewerFaceHighlightOverlay(
                         modifier = Modifier
                             .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                             .clip(RoundedCornerShape(50))
-                            .clickable(enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null) {
+                            .clickable(enabled = !isBusyScanning && scanningFaceId == null && scanningTapNorm == null) {
                                 onRescanWholePhoto()
                             }
                     ) {
@@ -2455,7 +2458,7 @@ internal fun ViewerFaceHighlightOverlay(
                         selectedFaceId = highlightedGroupFaceId,
                         focusedFaceIds = setOfNotNull(activeFaceId, scanningFaceId),
                         albumFaceIds = albumFaceIds,
-                        enabled = !isRescanningPhoto && scanningFaceId == null && scanningTapNorm == null,
+                        enabled = !isBusyScanning && scanningFaceId == null && scanningTapNorm == null,
                         onTapFace = { face ->
                             requestedGroupFaceId = face.faceId
                             onTapExistingFace(face)

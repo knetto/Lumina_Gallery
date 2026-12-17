@@ -473,6 +473,7 @@ fun ViewerScreen(
     val activePhotoZoom = remember(currentItem.id) { PhotoZoomTransformState() }
     var showFaceOverlay by remember(currentItem.id) { mutableStateOf(false) }
     var isRescanningOverlayPhoto by remember(currentItem.id) { mutableStateOf(false) }
+    var isInitialScanningOverlayPhoto by remember(currentItem.id) { mutableStateOf(false) }
     var scanningOverlayFaceId by remember(currentItem.id) { mutableStateOf<String?>(null) }
     var scanningOverlayTapNorm by remember(currentItem.id) { mutableStateOf<Offset?>(null) }
     var activeTargetedFaceScan by remember(currentItem.id) { mutableStateOf<TargetedFaceScanResult?>(null) }
@@ -519,11 +520,11 @@ fun ViewerScreen(
     LaunchedEffect(showFaceOverlay, currentItem.id, flagshipReady) {
         if (!showFaceOverlay || currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
         if (appContainer.smartRecognitionManager.needsViewerFaceScan(currentItem.id)) {
-            isRescanningOverlayPhoto = true
+            isInitialScanningOverlayPhoto = true
             try {
                 appContainer.smartRecognitionManager.refreshFacesForViewer(currentItem)
             } finally {
-                isRescanningOverlayPhoto = false
+                isInitialScanningOverlayPhoto = false
             }
         }
     }
@@ -875,6 +876,7 @@ fun ViewerScreen(
                     viewportWidthPx = viewportWidth,
                     viewportHeightPx = viewportHeight,
                     isRescanningPhoto = isRescanningOverlayPhoto,
+                    isInitialScanningPhoto = isInitialScanningOverlayPhoto,
                     scanningFaceId = scanningOverlayFaceId,
                     scanningTapNorm = scanningOverlayTapNorm,
                     previewLockedBox = activeTargetedFaceScan?.box,

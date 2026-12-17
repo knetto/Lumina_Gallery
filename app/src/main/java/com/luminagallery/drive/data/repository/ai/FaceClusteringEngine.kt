@@ -288,6 +288,12 @@ object FaceClusteringEngine {
     const val TORSO_MIN_VISUAL_FLOOR: Float = 0.50f
     const val TORSO_MIN_MATCH_COSINE: Float = 0.78f
     const val TORSO_DESCRIPTOR_DIM: Int = 32
+    const val DEEP_TORSO_DINO_DIM: Int = 384
+    const val DEEP_TORSO_COMBINED_DIM: Int = DEEP_TORSO_DINO_DIM + TORSO_DESCRIPTOR_DIM // 416
+    const val DEEP_TORSO_MIN_MATCH_COSINE: Float = 0.78f
+    const val DEEP_TORSO_SHARED_OUTFIT_CONFLICT_COSINE: Float = 0.72f
+    const val MAX_DEEP_TORSO_SIMILARITY_BONUS: Float = 0.065f
+    private val DEEP_TORSO_MAGIC = byteArrayOf('D'.code.toByte(), 'V'.code.toByte(), 'T'.code.toByte(), '1'.code.toByte())
     const val INFANT_CONTEXT_VISUAL_FLOOR: Float = 0.62f
     const val CHILD_CONTEXT_VISUAL_FLOOR: Float = 0.56f
     const val GPS_SAME_VENUE_MAX_METERS: Double = 250.0
@@ -358,7 +364,7 @@ object FaceClusteringEngine {
         val qualityScore: Float = 0.6f
     )
 
-    data class PhotoMatchContext(
+    data class PhotoMatchContext @JvmOverloads constructor(
         val photoEpochMs: Long = 0L,
         val albumId: String? = null,
         val city: String? = null,
@@ -366,7 +372,8 @@ object FaceClusteringEngine {
         val torsoDescriptor: FloatArray? = null,
         val suppressParentBonus: Boolean = false,
         val latitude: Double? = null,
-        val longitude: Double? = null
+        val longitude: Double? = null,
+        val petHeadEmbedding: FloatArray? = null
     ) {
         internal val normalizedAlbumId: String? = albumId?.takeIf { it.isNotBlank() }
         internal val normalizedCity: String? = city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -453,7 +460,7 @@ object FaceClusteringEngine {
         val isRecommended: Boolean
     )
 
-    data class ClusterCandidate(
+    data class ClusterCandidate @JvmOverloads constructor(
         val personId: String,
         val centroid: FloatArray,
         val sampleCount: Int,
@@ -472,7 +479,8 @@ object FaceClusteringEngine {
         val cannotLinkPersonIds: Set<String> = emptySet(),
         val excludedPhotoIds: Set<String> = emptySet(),
         val isFavorite: Boolean = false,
-        val isUserMerged: Boolean = false
+        val isUserMerged: Boolean = false,
+        val petHeadCentroid: FloatArray? = null
     ) {
         internal val centroidInvNorm: Float = computeInvNorm(centroid)
         internal val negativeInvNorms: FloatArray = FloatArray(negativePrototypes.size) { i ->
@@ -552,7 +560,8 @@ object FaceClusteringEngine {
         val city: String? = null,
         val latitude: Double? = null,
         val longitude: Double? = null,
-        val torsoDescriptor: FloatArray? = null
+        val torsoDescriptor: FloatArray? = null,
+        val petHeadEmbedding: FloatArray? = null
     )
 
     /** One borderline or high-confidence face match candidate surfaced for a person/pet. */
@@ -5787,7 +5796,29 @@ object FaceClusteringEngine {
                 bandFaces
             }
             val effectiveSlots = slotCount.coerceIn(1, effectiveBandFaces.size)
-            val slices: List<List<FacePrototypeSeed>> = if ((band == FaceAgeBand.STANDARD || isPet) && effectiveSlots >= 2 && effectiveBandFaces.size >= effectiveSlots) {
+            val datedSpanMs = if (!isPet && band == FaceAgeBand.STANDARD) {
+                val epochs = effectiveBandFaces.mapNotNull { it.photoEpochMs.takeIf { e -> e > 0L } }
+                if (epochs.size >= 2) epochs.max() - epochs.min() else 0L
+            } else 0L
+            val slices: List<List<FacePrototypeSeed>> = if (!isPet &&
+                band == FaceAgeBand.STANDARD &&
+                effectiveSlots >= 4 &&
+                effectiveBandFaces.size >= 6 &&
+                datedSpanMs >= 540L * 24L * 3_600_000L
+            ) {
+                // Multi-year adult cluster: preserve 1 earliest-era anchor + 1 latest-era anchor
+                // AND allocate the remaining slots via farthest-point appearance diversity (glasses,
+                // beard, 3/4 profile) so aging never overwrites extreme appearance modes and vice versa.
+                val sortedDated = effectiveBandFaces.filter { it.photoEpochMs > 0L }.sortedBy { it.photoEpochMs }
+                if (sortedDated.size >= 4) {
+                    val earSlice = sortedDated.take(maxOf(2, sortedDated.size / 6))
+                    val lateSlice = sortedDated.takeLast(maxOf(2, sortedDated.size / 6))
+                    val diverse = partitionByAppearanceDiversityOrChronology(effectiveBandFaces, (effectiveSlots - 2).coerceAtLeast(2), isPet = false)
+                    listOf(earSlice, lateSlice) + diverse
+                } else {
+                    partitionByAppearanceDiversityOrChronology(effectiveBandFaces, effectiveSlots, isPet = isPet)
+                }
+            } else if ((band == FaceAgeBand.STANDARD || isPet) && effectiveSlots >= 2 && effectiveBandFaces.size >= effectiveSlots) {
                 partitionByAppearanceDiversityOrChronology(effectiveBandFaces, effectiveSlots, isPet = isPet)
             } else {
                 // Exact even chronological slicing (avoids ceiling-division slot drops like 19/18 -> 10!)
@@ -6132,8 +6163,57 @@ object FaceClusteringEngine {
      * Quantizes a non-negative L2-normalized 32-dim torso clothing descriptor into 32 unsigned bytes
      * for lightweight Room persistence (survives app restarts and powers retroactive outing Re-ID).
      */
+    internal fun isValidTorsoDescriptor(v: FloatArray?): Boolean =
+        v != null && (v.size == TORSO_DESCRIPTOR_DIM || v.size == DEEP_TORSO_COMBINED_DIM)
+
+    internal fun isDeepTorsoDescriptor(v: FloatArray?): Boolean =
+        v != null && v.size == DEEP_TORSO_COMBINED_DIM
+
+    /**
+     * Combines a normalized 384-d DINOv2-Small masked body embedding with the 32-d HSV descriptor
+     * into a 416-float representation so deep-to-deep uses DINOv2 while deep-to-legacy 32-byte
+     * rows fall back seamlessly to the 32-d HSV slice!
+     */
+    fun combineDeepAndHsvTorso(deepDino384: FloatArray, hsv32: FloatArray): FloatArray {
+        if (deepDino384.size != DEEP_TORSO_DINO_DIM) return hsv32
+        val normDeep = l2Normalize(deepDino384)
+        val normHsv = if (hsv32.size == TORSO_DESCRIPTOR_DIM) l2Normalize(hsv32) else FloatArray(TORSO_DESCRIPTOR_DIM)
+        val out = FloatArray(DEEP_TORSO_COMBINED_DIM)
+        normDeep.copyInto(out, 0)
+        normHsv.copyInto(out, DEEP_TORSO_DINO_DIM)
+        return out
+    }
+
+    /**
+     * Quantizes either a 32-d HSV torso descriptor (32 bytes) or a 416-float `"DVT1"` deep+HSV
+     * descriptor (`420` bytes: `"DVT1"` + 384 signed int8 DINOv2 slots + 32 uint8 HSV slots).
+     */
     fun encodeTorsoDescriptor(torso: FloatArray?): ByteArray {
-        if (torso == null || torso.size != TORSO_DESCRIPTOR_DIM) return ByteArray(0)
+        if (torso == null) return ByteArray(0)
+        if (torso.size == DEEP_TORSO_COMBINED_DIM) {
+            var maxAbs = 0f
+            for (i in 0 until DEEP_TORSO_DINO_DIM) {
+                val v = torso[i]
+                if (!v.isFinite()) return ByteArray(0)
+                val a = abs(v)
+                if (a > maxAbs) maxAbs = a
+            }
+            if (maxAbs <= 1e-6f) return ByteArray(0)
+            val out = ByteArray(4 + DEEP_TORSO_COMBINED_DIM)
+            DEEP_TORSO_MAGIC.copyInto(out, 0)
+            val invScale = 127f / maxAbs.coerceAtLeast(1e-4f)
+            for (i in 0 until DEEP_TORSO_DINO_DIM) {
+                out[4 + i] = (torso[i] * invScale).roundToInt().coerceIn(-127, 127).toByte()
+            }
+            for (i in 0 until TORSO_DESCRIPTOR_DIM) {
+                val v = torso[DEEP_TORSO_DINO_DIM + i]
+                out[4 + DEEP_TORSO_DINO_DIM + i] = if (v.isFinite() && v > 0f) {
+                    (v.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255).toByte()
+                } else 0
+            }
+            return out
+        }
+        if (torso.size != TORSO_DESCRIPTOR_DIM) return ByteArray(0)
         var anyNonZero = false
         val out = ByteArray(TORSO_DESCRIPTOR_DIM)
         for (i in 0 until TORSO_DESCRIPTOR_DIM) {
@@ -6146,9 +6226,20 @@ object FaceClusteringEngine {
         return if (anyNonZero) out else ByteArray(0)
     }
 
-    /** Restores a 32-dim L2-normalized torso descriptor from its 32-byte quantized (or 128-byte float) blob. */
+    /** Restores either a 416-float `"DVT1"` deep+HSV descriptor or a legacy 32-d HSV descriptor. */
     fun decodeTorsoDescriptor(blob: ByteArray?): FloatArray? {
         if (blob == null || blob.isEmpty()) return null
+        if (PetRecognitionEngine.isPetHeadBlob(blob)) return null
+        if (blob.size == 4 + DEEP_TORSO_COMBINED_DIM &&
+            blob[0] == DEEP_TORSO_MAGIC[0] &&
+            blob[1] == DEEP_TORSO_MAGIC[1] &&
+            blob[2] == DEEP_TORSO_MAGIC[2] &&
+            blob[3] == DEEP_TORSO_MAGIC[3]
+        ) {
+            val deep = FloatArray(DEEP_TORSO_DINO_DIM) { i -> blob[4 + i].toFloat() }
+            val hsv = FloatArray(TORSO_DESCRIPTOR_DIM) { i -> (blob[4 + DEEP_TORSO_DINO_DIM + i].toInt() and 0xFF) / 255f }
+            return combineDeepAndHsvTorso(deep, hsv)
+        }
         if (blob.size == TORSO_DESCRIPTOR_DIM) {
             val out = FloatArray(TORSO_DESCRIPTOR_DIM)
             var sumSq = 0f
@@ -6167,25 +6258,40 @@ object FaceClusteringEngine {
     }
 
     fun computeTorsoSimilarity(a: FloatArray?, b: FloatArray?): Float {
-        if (a == null || b == null || a.size != TORSO_DESCRIPTOR_DIM || b.size != TORSO_DESCRIPTOR_DIM) return 0f
-        return cosineSimilarity(a, b).coerceIn(0f, 1f)
+        if (!isValidTorsoDescriptor(a) || !isValidTorsoDescriptor(b) || a == null || b == null) return 0f
+        if (a.size == DEEP_TORSO_COMBINED_DIM && b.size == DEEP_TORSO_COMBINED_DIM) {
+            var dot = 0f
+            for (i in 0 until DEEP_TORSO_DINO_DIM) dot += a[i] * b[i]
+            return dot.coerceIn(-1f, 1f)
+        }
+        val aOff = if (a.size == DEEP_TORSO_COMBINED_DIM) DEEP_TORSO_DINO_DIM else 0
+        val bOff = if (b.size == DEEP_TORSO_COMBINED_DIM) DEEP_TORSO_DINO_DIM else 0
+        var dot = 0f
+        for (i in 0 until TORSO_DESCRIPTOR_DIM) dot += a[aOff + i] * b[bOff + i]
+        return dot.coerceIn(0f, 1f)
     }
+
+    internal fun torsoConflictThreshold(a: FloatArray?, b: FloatArray?): Float =
+        if (isDeepTorsoDescriptor(a) && isDeepTorsoDescriptor(b)) DEEP_TORSO_SHARED_OUTFIT_CONFLICT_COSINE
+        else TORSO_SHARED_OUTFIT_CONFLICT_COSINE
+
+    internal fun torsoMatchThreshold(a: FloatArray?, b: FloatArray?): Float =
+        if (isDeepTorsoDescriptor(a) && isDeepTorsoDescriptor(b)) DEEP_TORSO_MIN_MATCH_COSINE
+        else TORSO_MIN_MATCH_COSINE
 
     internal const val TORSO_SHARED_OUTFIT_CONFLICT_COSINE = 0.75f
 
     /**
      * Distinctiveness guard for outing clothing Re-ID: returns `true` when `>= 2` distinct people
-     * wore a very similar outfit (`torsoSim >= 0.75`) during the same outing window (e.g. siblings
-     * in matching hoodies, sports jerseys, school uniforms, or couples in matching shirts).
-     * When true, clothing is NOT unique to one individual and the torso bonus is suppressed so
-     * look-alike siblings in matching outfits are never biased onto each other's cluster!
+     * wore a very similar outfit during the same outing window (e.g. siblings in matching hoodies,
+     * sports jerseys, school uniforms, or couples in matching shirts).
      */
     fun isOutingOutfitAmbiguousAcrossPeople(
         queryTorso: FloatArray?,
         context: PhotoMatchContext,
         candidates: List<ClusterCandidate>
     ): Boolean {
-        if (queryTorso == null || queryTorso.size != TORSO_DESCRIPTOR_DIM || context.photoEpochMs <= 0L) {
+        if (!isValidTorsoDescriptor(queryTorso) || context.photoEpochMs <= 0L) {
             return false
         }
         val cleanAlbum = context.albumId?.takeIf { it.isNotBlank() }
@@ -6202,7 +6308,7 @@ object FaceClusteringEngine {
                 val sameCity = cleanCity != null && moment.city?.trim()?.lowercase(Locale.US) == cleanCity
                 val sameVenue = isSameGpsVenue(context, moment)
                 val maxWin = if (sameAlbum || sameCity || sameVenue) TORSO_ALBUM_WINDOW_MS else TORSO_OUTING_WINDOW_MS
-                if (dt <= maxWin && computeTorsoSimilarity(queryTorso, mTorso) >= TORSO_SHARED_OUTFIT_CONFLICT_COSINE) {
+                if (dt <= maxWin && computeTorsoSimilarity(queryTorso, mTorso) >= torsoConflictThreshold(queryTorso, mTorso)) {
                     matchedThisPerson = true
                     break
                 }
@@ -6235,7 +6341,7 @@ object FaceClusteringEngine {
     ): Float {
         val cleanAlbum = context.normalizedAlbumId
         val cleanCity = context.normalizedCity
-        val queryTorso = context.torsoDescriptor?.takeIf { it.size == TORSO_DESCRIPTOR_DIM }
+        val queryTorso = context.torsoDescriptor?.takeIf(::isValidTorsoDescriptor)
         val arcFace512 = isArcFace512(embeddingDim)
 
         if (!faceAgeBand.isYouth && !matchedPrototypeBand.isYouth) {
@@ -6261,18 +6367,21 @@ object FaceClusteringEngine {
                         if (b > adultBurst) adultBurst = b
                     }
 
-                    // Outing / Event Clothing & Torso Re-ID: same outfit worn within 4h (or 8h in same album/city/venue)
-                    // bridges candid turned-away, sunglasses, or cosplay photos cleanly (capped at +0.055f)!
+                    // Outing / Event Clothing & Torso Re-ID: supports both 384-d DINOv2 masked body
+                    // Re-ID ("DVT1", up to +0.065f) and legacy 32-d HSV (+0.055f)!
                     if (queryTorso != null &&
                         moment.torsoDescriptor != null &&
                         rawVisualSimilarity >= torsoFloor
                     ) {
                         val maxWin = if (sameAlbum || sameCity || sameVenue) TORSO_ALBUM_WINDOW_MS else TORSO_OUTING_WINDOW_MS
                         if (dt <= maxWin) {
+                            val minMatch = torsoMatchThreshold(queryTorso, moment.torsoDescriptor)
                             val tSim = computeTorsoSimilarity(queryTorso, moment.torsoDescriptor)
-                            if (tSim >= TORSO_MIN_MATCH_COSINE) {
-                                val frac = ((tSim - TORSO_MIN_MATCH_COSINE) / (0.94f - TORSO_MIN_MATCH_COSINE)).coerceIn(0f, 1f)
-                                val tb = 0.025f + frac * (MAX_TORSO_SIMILARITY_BONUS - 0.025f)
+                            if (tSim >= minMatch) {
+                                val bothDeep = isDeepTorsoDescriptor(queryTorso) && isDeepTorsoDescriptor(moment.torsoDescriptor)
+                                val maxTb = if (bothDeep) MAX_DEEP_TORSO_SIMILARITY_BONUS else MAX_TORSO_SIMILARITY_BONUS
+                                val frac = ((tSim - minMatch) / (0.94f - minMatch).coerceAtLeast(0.05f)).coerceIn(0f, 1f)
+                                val tb = 0.028f + frac * (maxTb - 0.028f)
                                 if (tb > torsoBonus) torsoBonus = tb
                             }
                         }
@@ -6306,11 +6415,16 @@ object FaceClusteringEngine {
                 }
             }
 
+            val maxAllowedTorso = if (torsoBonus > MAX_TORSO_SIMILARITY_BONUS) {
+                MAX_DEEP_TORSO_SIMILARITY_BONUS
+            } else {
+                MAX_TORSO_SIMILARITY_BONUS
+            }
             val temporalOrOutfit = when {
-                adultBurst > 0f && torsoBonus > 0f -> (max(adultBurst, torsoBonus) + 0.010f).coerceAtMost(MAX_TORSO_SIMILARITY_BONUS)
+                adultBurst > 0f && torsoBonus > 0f -> (max(adultBurst, torsoBonus) + 0.010f).coerceAtMost(maxAllowedTorso)
                 else -> max(adultBurst, torsoBonus)
             }
-            return (temporalOrOutfit + adultSocialBonus).coerceAtMost(MAX_TORSO_SIMILARITY_BONUS)
+            return (temporalOrOutfit + adultSocialBonus).coerceAtMost(maxAllowedTorso)
         }
         val isInfantMatch = faceAgeBand == FaceAgeBand.INFANT_OR_TODDLER ||
             matchedPrototypeBand == FaceAgeBand.INFANT_OR_TODDLER
@@ -6355,12 +6469,16 @@ object FaceClusteringEngine {
                 // Never use torso clothing Re-ID on babies/young toddlers (the box below a held
                 // infant's face frequently samples the parent's shirt or stroller blanket!).
                 val allowYouthTorso = !arcFace512 || !isInfantMatch
-                val minTorsoCos = if (arcFace512) 0.82f else TORSO_MIN_MATCH_COSINE
                 if (allowYouthTorso && queryTorso != null && moment.torsoDescriptor != null && dt <= OUTING_WINDOW_MS) {
+                    val baseYouthMin = if (arcFace512 && !(isDeepTorsoDescriptor(queryTorso) && isDeepTorsoDescriptor(moment.torsoDescriptor))) {
+                        0.82f
+                    } else {
+                        torsoMatchThreshold(queryTorso, moment.torsoDescriptor)
+                    }
                     val tSim = computeTorsoSimilarity(queryTorso, moment.torsoDescriptor)
-                    if (tSim >= minTorsoCos) {
+                    if (tSim >= baseYouthMin) {
                         val tb = if (arcFace512) {
-                            0.010f + ((tSim - minTorsoCos) / 0.14f).coerceIn(0f, 1f) * 0.010f
+                            0.010f + ((tSim - baseYouthMin) / 0.14f).coerceIn(0f, 1f) * 0.010f
                         } else {
                             0.020f + ((tSim - TORSO_MIN_MATCH_COSINE) / 0.16f).coerceIn(0f, 1f) * 0.015f
                         }
@@ -7237,7 +7355,7 @@ object FaceClusteringEngine {
             val torsoA = faces[i].context.torsoDescriptor ?: continue
             for (j in (i + 1) until faces.size) {
                 val torsoB = faces[j].context.torsoDescriptor ?: continue
-                if (computeTorsoSimilarity(torsoA, torsoB) >= TORSO_SHARED_OUTFIT_CONFLICT_COSINE) {
+                if (computeTorsoSimilarity(torsoA, torsoB) >= torsoConflictThreshold(torsoA, torsoB)) {
                     sharedOutfitFaceIndices.add(faces[i].faceIndex)
                     sharedOutfitFaceIndices.add(faces[j].faceIndex)
                 }
@@ -7943,8 +8061,13 @@ object FaceClusteringEngine {
             fastCosineSimilarity(a.centroid, a.centroidInvNorm, b.centroid, b.centroidInvNorm)
         } else -1f
         if (!isHuman) {
-            val protoSim = bestPrototypePairSimilarity(a, b)
-            return centroidSim to max(centroidSim, protoSim)
+            val rawBest = max(centroidSim, bestPrototypePairSimilarity(a, b))
+            val species = PetRecognitionEngine.PetSpecies.fromEntityKind(a.entityKind)
+            val headSim = PetRecognitionEngine.evaluateDualPetHeadPair(a, b)
+            val coatOk = a.centroid.size == b.centroid.size &&
+                PetRecognitionEngine.passesCoatAndMarkingCompatibility(species, a.centroid, b.centroid, rawBest)
+            val adj = PetRecognitionEngine.dualHeadConsolidationAdjustment(rawBest, headSim, coatOk)
+            return centroidSim to (rawBest + adj).coerceIn(-1f, 1f)
         }
         if (a.prototypes.isEmpty() && b.prototypes.isEmpty()) {
             return centroidSim to centroidSim
@@ -8380,10 +8503,15 @@ object FaceClusteringEngine {
                     } else {
                         PetRecognitionEngine.suggestMergeMinThresholdFor(effA.centroid.size, dominantSpecies)
                     }
-                    if (sim >= minSuggestFloor &&
+                    val coatOk = effA.centroid.size == effB.centroid.size &&
                         PetRecognitionEngine.passesCoatAndMarkingCompatibility(dominantSpecies, effA.centroid, effB.centroid, sim)
-                    ) {
-                        rawPairs.add(MergeSuggestion(a.personId, b.personId, sim, MergeSuggestionReason.SIMILAR_FACE))
+                    val adjSim = (sim + PetRecognitionEngine.dualHeadConsolidationAdjustment(
+                        bodySim = sim,
+                        headSim = PetRecognitionEngine.evaluateDualPetHeadPair(effA, effB),
+                        coatCompatible = coatOk
+                    )).coerceIn(-1f, 1f)
+                    if (adjSim >= minSuggestFloor && coatOk) {
+                        rawPairs.add(MergeSuggestion(a.personId, b.personId, adjSim, MergeSuggestionReason.SIMILAR_FACE))
                     }
                     continue
                 }
@@ -8444,9 +8572,20 @@ object FaceClusteringEngine {
                         rawPairs.add(MergeSuggestion(a.personId, b.personId, sim, reason))
                     }
                     // Borderline adult friend/family duplicate under sunglasses, neon, or side profile
-                    // backed by shared companions across the library (strictly non-co-occurring!)
+                    // backed by shared companions OR strong same-outing DVT1 body Re-ID (non-co-occurring!)
                     !oneInfant && !oneChild && sharedFamily >= 2 && sim >= companionBorderlineMin -> {
                         rawPairs.add(MergeSuggestion(a.personId, b.personId, sim, MergeSuggestionReason.COMPANION_CONTEXT))
+                    }
+                    !oneInfant && !oneChild && arcFace && sim >= 0.31f &&
+                        bestSameOutingDeepBodySimilarity(a, b) >= 0.78f -> {
+                        rawPairs.add(
+                            MergeSuggestion(
+                                targetPersonId = a.personId,
+                                sourcePersonId = b.personId,
+                                similarity = max(sim, 0.42f),
+                                reason = MergeSuggestionReason.COMPANION_CONTEXT
+                            )
+                        )
                     }
                     // Age-progression bridge (e.g. Baby Leo 2021 -> Toddler/Child Leo 2023) backed by shared parents.
                     // Two same-era YOUNG_CHILD siblings within 180d require full `childSuggestMin` so
@@ -8895,7 +9034,8 @@ object FaceClusteringEngine {
                 coOccurringAdultIds = face.coOccurringAdultIds,
                 torsoDescriptor = face.torsoDescriptor,
                 latitude = face.latitude,
-                longitude = face.longitude
+                longitude = face.longitude,
+                petHeadEmbedding = face.petHeadEmbedding
             )
             // Exclude the face's own tiny source cluster so it competes fairly against all real clusters
             val forbidden = setOf(face.sourcePersonId)
@@ -9003,7 +9143,8 @@ object FaceClusteringEngine {
                 coOccurringAdultIds = face.coOccurringAdultIds,
                 torsoDescriptor = face.torsoDescriptor,
                 latitude = face.latitude,
-                longitude = face.longitude
+                longitude = face.longitude,
+                petHeadEmbedding = face.petHeadEmbedding
             )
             val forbidden = if (isUnlinked) emptySet() else setOf(face.sourcePersonId)
             val bestMatch = if (isHuman) {
@@ -9141,7 +9282,8 @@ object FaceClusteringEngine {
                 coOccurringAdultIds = face.coOccurringAdultIds,
                 torsoDescriptor = face.torsoDescriptor,
                 latitude = face.latitude,
-                longitude = face.longitude
+                longitude = face.longitude,
+                petHeadEmbedding = face.petHeadEmbedding
             )
             val targetEval = if (isHuman) {
                 evaluateFaceAgainstCandidate(
@@ -9832,7 +9974,7 @@ object FaceClusteringEngine {
                         if (isHuman) {
                             if (ma.torsoDescriptor != null && mb.torsoDescriptor != null &&
                                 dt <= TORSO_OUTING_WINDOW_MS &&
-                                computeTorsoSimilarity(ma.torsoDescriptor, mb.torsoDescriptor) >= 0.80f &&
+                                computeTorsoSimilarity(ma.torsoDescriptor, mb.torsoDescriptor) >= torsoMatchThreshold(ma.torsoDescriptor, mb.torsoDescriptor) &&
                                 (sameVenue || sameAlbum || sameCity || dt <= 2L * 3_600_000L)
                             ) {
                                 bestBoost = max(bestBoost, 0.025f)
@@ -9897,17 +10039,32 @@ object FaceClusteringEngine {
                     rawImpostorMat[j][i] = rawImpostorMat[i][j]
                     if (!isHuman && !petClusterCoatCompatible(a, b, sim)) continue
                     if (isNegativeVetoed(a, b, sim)) continue
-                    simMat[i][j] = sim
-                    simMat[j][i] = sim
+                    val petSpeciesForGraph = if (!isHuman) PetRecognitionEngine.PetSpecies.fromEntityKind(entityKind) else null
+                    val dualHeadGraphMatch = !isHuman && PetRecognitionEngine.isDualHeadMatchStrong(
+                        headA = a.petHeadCentroid,
+                        headB = b.petHeadCentroid,
+                        bodyA = a.centroid,
+                        bodyB = b.centroid,
+                        species = petSpeciesForGraph,
+                        bodySim = sim
+                    )
+                    val effGraphSim = if (dualHeadGraphMatch) {
+                        val (edgeTh0, _, _) = pairThresholds(a, b)
+                        maxOf(sim, edgeTh0 + 0.015f)
+                    } else {
+                        sim
+                    }
+                    simMat[i][j] = effGraphSim
+                    simMat[j][i] = effGraphSim
                     eligibleMat[i][j] = true
                     eligibleMat[j][i] = true
 
                     val (edgeTh, exFloor, _) = pairThresholds(a, b)
                     val effEdgeTh = if (centroidSim < edgeTh) edgeTh + 0.02f else edgeTh
-                    val ctxBoost = if (sim >= effEdgeTh - 0.025f && sim < effEdgeTh) {
+                    val ctxBoost = if (effGraphSim >= effEdgeTh - 0.025f && effGraphSim < effEdgeTh) {
                         computeClusterPairOutingContextBoost(a, b)
                     } else 0f
-                    if (sim + ctxBoost >= effEdgeTh) {
+                    if (effGraphSim + ctxBoost >= effEdgeTh) {
                         val isAdultPair = isHuman && a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.STANDARD
                         val minCoh = when {
                             isAdultPair -> if (isArcFace512(a.centroid.size)) 0.45f else 0.55f
@@ -9915,7 +10072,7 @@ object FaceClusteringEngine {
                             !isHuman -> 0.52f
                             else -> 0.62f
                         }
-                        var okEx = verifyExemplarConsistency(
+                        var okEx = dualHeadGraphMatch || verifyExemplarConsistency(
                             exemplarsA = a.exemplarEmbeddings,
                             exemplarsB = b.exemplarEmbeddings,
                             minPairwiseMean = exFloor,
@@ -10986,7 +11143,123 @@ object FaceClusteringEngine {
         return (sizeScore + frontalScore + eyeScore + smileBonus + sharpnessBonus - verificationPenalty).coerceIn(0f, 1f)
     }
 
-    /** Lightweight remembered background face sighting evaluated when a user names a person. */
+    data class RefinedFaceReassignment(
+        val faceId: String,
+        val sourcePersonId: String,
+        val targetPersonId: String,
+        val score: Float
+    )
+
+    /**
+     * Face-level α-Query Expansion (α-QE, `alpha = 2.0`) re-clustering for unconfirmed human faces
+     * stranded in small clusters (`sampleCount <= 2`) after graph consolidation: builds quality- &
+     * centrality-weighted α-QE centroids from established/named anchors (`sampleCount >= 3 || isNamed`)
+     * and reassigns unambiguous matches while strictly enforcing `Cannot-Link`, `rejectedPairs`,
+     * `negativePrototypes`, `excludedPhotoIds`, and youth age-band firewalls.
+     */
+    fun refineUnconfirmedFaceAssignments(
+        anchors: List<ClusterCandidate>,
+        smallFaces: List<RetroactiveFaceCandidate>,
+        rejectedPairs: Set<String> = emptySet(),
+        excludedPhotoIdsByPerson: Map<String, Set<String>> = emptyMap(),
+        alpha: Double = 2.0
+    ): List<RefinedFaceReassignment> {
+        val validAnchors = anchors.filter {
+            it.entityKind == PersonClusterEntity.KIND_HUMAN &&
+                (it.sampleCount >= 3 || it.isNamed) &&
+                isArcFace512(it.centroid.size) &&
+                it.centroid.isNotEmpty()
+        }
+        if (validAnchors.size < 2 && validAnchors.isEmpty()) return emptyList()
+        if (smallFaces.isEmpty()) return emptyList()
+
+        // Compute α-QE weighted centroids per established anchor
+        val qeCentroids = Array(validAnchors.size) { i ->
+            val a = validAnchors[i]
+            val cUnit = l2Normalize(a.centroid)
+            val exs = if (a.exemplarEmbeddings.isNotEmpty()) a.exemplarEmbeddings else listOf(cUnit)
+            val dim = cUnit.size
+            val acc = DoubleArray(dim)
+            var wSum = 0.0
+            for (ex in exs) {
+                if (ex.size != dim) continue
+                val u = l2Normalize(ex)
+                val cos = cosineSimilarity(u, cUnit).coerceIn(0f, 1f).toDouble()
+                val w = Math.pow(cos.coerceAtLeast(0.1), alpha)
+                for (d in 0 until dim) acc[d] += u[d] * w
+                wSum += w
+            }
+            if (wSum > 1e-6) {
+                val out = FloatArray(dim) { d -> (acc[d] / wSum).toFloat() }
+                l2Normalize(out)
+            } else {
+                cUnit
+            }
+        }
+        val qeInvNorms = FloatArray(qeCentroids.size) { computeInvNorm(qeCentroids[it]) }
+        val anchorById = validAnchors.associateBy { it.personId }
+        val out = ArrayList<RefinedFaceReassignment>()
+
+        for (face in smallFaces) {
+            if (!isArcFace512(face.embedding.size) || face.ageBand.isYouth) continue
+            val qInv = computeInvNorm(face.embedding)
+            if (qInv <= 0f) continue
+            val sourceCand = anchorById[face.sourcePersonId]
+            var bestIdx = -1
+            var bestScore = -1f
+            var secondScore = -1f
+
+            for (i in validAnchors.indices) {
+                val anchor = validAnchors[i]
+                if (anchor.personId == face.sourcePersonId) continue
+                if (anchor.ageBand.isYouth) continue
+                if (anchor.centroid.size != face.embedding.size) continue
+                if (face.itemId in anchor.photoIds || face.itemId in anchor.excludedPhotoIds) continue
+                if (face.itemId in excludedPhotoIdsByPerson[anchor.personId].orEmpty()) continue
+                if (sourceCand != null && isRejectedPair(sourceCand, anchor, rejectedPairs)) continue
+                if (sourceCand != null && (anchor.personId in sourceCand.cannotLinkPersonIds || sourceCand.personId in anchor.cannotLinkPersonIds)) {
+                    continue
+                }
+
+                val qeSim = fastCosineSimilarity(face.embedding, qInv, qeCentroids[i], qeInvNorms[i])
+                val protoMax = anchor.prototypes.maxOfOrNull { p ->
+                    if (p.embedding.size == face.embedding.size && !p.ageBand.isYouth) {
+                        fastCosineSimilarity(face.embedding, qInv, p.embedding, p.invNorm)
+                    } else -1f
+                } ?: -1f
+                val eff = maxOf(qeSim, protoMax)
+                if (evaluateNegativeRepulsion(face.embedding, eff, anchor.negativePrototypes, isPet = false).isHardVeto) {
+                    continue
+                }
+                if (eff > bestScore) {
+                    secondScore = maxOf(secondScore, bestScore)
+                    bestScore = eff
+                    bestIdx = i
+                } else if (eff > secondScore) {
+                    secondScore = eff
+                }
+            }
+            if (bestIdx < 0) continue
+            val winner = validAnchors[bestIdx]
+            val bestQe = fastCosineSimilarity(face.embedding, qInv, qeCentroids[bestIdx], qeInvNorms[bestIdx])
+            val minReq = if (winner.isNamed || winner.isFavorite) 0.42f else 0.44f
+            if ((bestQe >= minReq || bestScore >= minReq + 0.02f) &&
+                (secondScore < 0f || bestScore - secondScore >= 0.05f)
+            ) {
+                out.add(
+                    RefinedFaceReassignment(
+                        faceId = face.faceId,
+                        sourcePersonId = face.sourcePersonId,
+                        targetPersonId = winner.personId,
+                        score = bestScore
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    /** Exact Room query / UI visibility gate for background memory. */
     private const val MAX_GLOBAL_GRAPH_NODES_PER_KIND: Int = 1_200
 
     data class BackgroundMemorySighting(
@@ -11060,16 +11333,94 @@ object FaceClusteringEngine {
                     usedItems.add(candItem)
                 }
             }
-            if (members.size >= minDistinctPhotos) {
+            val deepTorsoCorroboratedTwoShot = members.size == 2 &&
+                eligible[members[0]].photoEpochMs > 0L &&
+                eligible[members[1]].photoEpochMs > 0L &&
+                abs(eligible[members[1]].photoEpochMs - eligible[members[0]].photoEpochMs) in minTimeSpanMs..TORSO_ALBUM_WINDOW_MS &&
+                isDeepTorsoDescriptor(eligible[members[0]].torsoDescriptor) &&
+                isDeepTorsoDescriptor(eligible[members[1]].torsoDescriptor) &&
+                computeTorsoSimilarity(eligible[members[0]].torsoDescriptor, eligible[members[1]].torsoDescriptor) >= DEEP_TORSO_MIN_MATCH_COSINE &&
+                cosineSimilarity(unitVecs[members[0]], unitVecs[members[1]]) >= minPairSim
+            if (members.size >= minDistinctPhotos || deepTorsoCorroboratedTwoShot) {
                 val epochs = members.mapNotNull { eligible[it].photoEpochMs.takeIf { e -> e > 0L } }
                 val spanMs = if (epochs.size >= 2) (epochs.max() - epochs.min()) else 0L
-                if (spanMs >= minTimeSpanMs || members.size >= minDistinctPhotos + 2) {
+                if (deepTorsoCorroboratedTwoShot || spanMs >= minTimeSpanMs || members.size >= minDistinctPhotos + 2) {
                     for (mIdx in members) consumed[mIdx] = true
                     discovered.add(members.map { eligible[it] })
                 }
             }
         }
         return discovered
+    }
+
+    data class SingleShotBystanderCandidate(
+        val personId: String,
+        val faceId: String,
+        val itemId: String,
+        val embedding: FloatArray,
+        val bboxLeft: Float,
+        val bboxTop: Float,
+        val bboxRight: Float,
+        val bboxBottom: Float,
+        val qualityScore: Float,
+        val ageBand: FaceAgeBand = FaceAgeBand.STANDARD,
+        val photoEpochMs: Long = 0L,
+        val torsoBlob: ByteArray = ByteArray(0),
+        val isNamedOrFavorited: Boolean = false,
+        val isUserConfirmed: Boolean = false,
+        val photoActiveFaceCount: Int = 1
+    )
+
+    /**
+     * Two-Pass Gallery Social Recurrence: identifies uncorroborated 1-shot borderline human
+     * singletons (`sampleCount == 1`) spawned in crowded/multi-person scenes (`photoActiveFaceCount >= 3`,
+     * small/degraded/border-clipped) that have ZERO recurrence match (`< 0.44f`) anywhere else in
+     * the library or `background_face_memory`, so they can move cleanly into silent `background_face_memory`
+     * until a second photo corroborates them!
+     */
+    fun findUncorroboratedSingleShotBystanderClusters(
+        candidates: List<SingleShotBystanderCandidate>,
+        referenceEmbeddings: List<FloatArray>,
+        totalIndexedPhotos: Int,
+        minIndexedPhotos: Int = 20
+    ): List<SingleShotBystanderCandidate> {
+        if (totalIndexedPhotos < minIndexedPhotos || candidates.isEmpty() || referenceEmbeddings.isEmpty()) {
+            return emptyList()
+        }
+        val refs512 = referenceEmbeddings.filter { isArcFace512(it.size) }.map { l2Normalize(it) }
+        if (refs512.isEmpty()) return emptyList()
+        val refInv = FloatArray(refs512.size) { computeInvNorm(refs512[it]) }
+
+        val demote = ArrayList<SingleShotBystanderCandidate>()
+        for (c in candidates) {
+            if (c.isNamedOrFavorited || c.isUserConfirmed || c.ageBand.isYouth) continue
+            if (!isArcFace512(c.embedding.size)) continue
+            if (c.photoActiveFaceCount < 3) continue
+            val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
+            val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
+            val borderline = relW < 0.085f || c.qualityScore < 0.48f || borderClipped
+            if (!borderline) continue
+
+            val u = l2Normalize(c.embedding)
+            val uInv = computeInvNorm(u)
+            var selfMatchesSeen = 0
+            var corroborated = false
+            for (k in refs512.indices) {
+                val sim = fastCosineSimilarity(u, uInv, refs512[k], refInv[k])
+                if (sim >= 0.995f && selfMatchesSeen == 0) {
+                    selfMatchesSeen++
+                    continue
+                }
+                if (sim >= 0.44f) {
+                    corroborated = true
+                    break
+                }
+            }
+            if (!corroborated) {
+                demote.add(c)
+            }
+        }
+        return demote
     }
 
     data class BackgroundMemoryPromotion(
@@ -11332,5 +11683,113 @@ object FaceClusteringEngine {
                 perPerson.sortedByDescending { it.effectiveSimilarity }.take(maxPromotionsPerPerson)
             }
             .sortedByDescending { it.effectiveSimilarity }
+    }
+
+    data class AdaFaceConsolidationCandidate(
+        val targetPersonId: String,
+        val sourcePersonId: String,
+        val glintSimilarity: Float,
+        val hasSameOutingDeepBody: Boolean
+    )
+
+    /** Highest same-outing `"DVT1"` DINOv2 body similarity within [maxWindowMs] (`-1f` if unavailable). */
+    fun bestSameOutingDeepBodySimilarity(
+        a: ClusterCandidate,
+        b: ClusterCandidate,
+        maxWindowMs: Long = 6L * 3600L * 1000L
+    ): Float {
+        if (a.recentMoments.isEmpty() || b.recentMoments.isEmpty()) return -1f
+        var best = -1f
+        for (ma in a.recentMoments) {
+            val ta = ma.torsoDescriptor ?: continue
+            if (ma.epochMs <= 0L || !isDeepTorsoDescriptor(ta)) continue
+            for (mb in b.recentMoments) {
+                val tb = mb.torsoDescriptor ?: continue
+                if (mb.epochMs <= 0L || !isDeepTorsoDescriptor(tb)) continue
+                if (abs(ma.epochMs - mb.epochMs) > maxWindowMs) continue
+                val sim = computeTorsoSimilarity(ta, tb)
+                if (sim > best) best = sim
+            }
+        }
+        return best
+    }
+
+    /**
+     * Identifies unambiguous adult 512-d human near-miss cluster pairs (`glint in [0.405, edgeTh)`)
+     * with a strong rival margin (`>= 0.085`) for dual-model `AdaFace` second-opinion verification
+     * during global cluster consolidation.
+     */
+    fun findAdaFaceConsolidationCandidates(
+        clusters: List<ClusterCandidate>,
+        rejectedPairs: Set<String> = emptySet(),
+        maxCandidates: Int = 24
+    ): List<AdaFaceConsolidationCandidate> {
+        val humans = clusters.filter {
+            it.entityKind == PersonClusterEntity.KIND_HUMAN &&
+                isArcFace512(it.centroid.size) &&
+                !it.ageBand.isYouth &&
+                it.prototypes.none { p -> p.ageBand.isYouth }
+        }
+        if (humans.size < 2 || maxCandidates <= 0) return emptyList()
+
+        val allHumans = clusters.filter { it.entityKind == PersonClusterEntity.KIND_HUMAN && isArcFace512(it.centroid.size) }
+        val candidates = ArrayList<AdaFaceConsolidationCandidate>(maxCandidates)
+
+        for (i in humans.indices) {
+            val a = humans[i]
+            for (j in (i + 1) until humans.size) {
+                val b = humans[j]
+                if (!isAutoConsolidationPairEligible(a, b, rejectedPairs)) continue
+                val (_, glintSim) = combinedAutoConsolidationSim(a, b, isHuman = true)
+                val edgeTh = if (a.sampleCount >= 2 && b.sampleCount >= 2) 0.475f else 0.495f
+                if (glintSim < 0.405f || glintSim >= edgeTh) continue
+
+                val hasNegVeto = evaluateNegativeRepulsion(b.centroid, glintSim, a.negativePrototypes, isPet = false).isHardVeto ||
+                    evaluateNegativeRepulsion(a.centroid, glintSim, b.negativePrototypes, isPet = false).isHardVeto ||
+                    a.prototypes.any { evaluateNegativeRepulsion(it.embedding, glintSim, b.negativePrototypes, isPet = false).isHardVeto } ||
+                    b.prototypes.any { evaluateNegativeRepulsion(it.embedding, glintSim, a.negativePrototypes, isPet = false).isHardVeto }
+                if (hasNegVeto) continue
+
+                var secondBest = -1f
+                for (r in allHumans) {
+                    if (r.personId == a.personId || r.personId == b.personId) continue
+                    val sA = combinedAutoConsolidationSim(a, r, isHuman = true).second
+                    val sB = combinedAutoConsolidationSim(b, r, isHuman = true).second
+                    if (sA > secondBest) secondBest = sA
+                    if (sB > secondBest) secondBest = sB
+                }
+                if (glintSim - secondBest < 0.085f) continue
+
+                val sameOutingDeepBody = bestSameOutingDeepBodySimilarity(a, b) >= 0.80f
+                val establishedAnchor = a.sampleCount >= 2 || b.sampleCount >= 2 || a.isNamed || b.isNamed
+                if (!establishedAnchor && !sameOutingDeepBody) continue
+
+                val aWinsTarget = when {
+                    a.isNamed != b.isNamed -> a.isNamed
+                    a.sampleCount != b.sampleCount -> a.sampleCount > b.sampleCount
+                    else -> a.personId <= b.personId
+                }
+                val (target, source) = if (aWinsTarget) a to b else b to a
+                candidates.add(
+                    AdaFaceConsolidationCandidate(
+                        targetPersonId = target.personId,
+                        sourcePersonId = source.personId,
+                        glintSimilarity = glintSim,
+                        hasSameOutingDeepBody = sameOutingDeepBody
+                    )
+                )
+            }
+        }
+        return candidates.sortedByDescending { it.glintSimilarity }.take(maxCandidates)
+    }
+
+    fun shouldAutoMergeWithAdaFaceConsensus(
+        glintSim: Float,
+        adaFaceSim: Float,
+        hasSameOutingDeepBody: Boolean = false
+    ): Boolean {
+        val consensus = FaceSecondOpinion.dualModelConsensusScore(glintSim, adaFaceSim)
+        if (adaFaceSim in 0.50f..1.00001f && consensus >= 0.475f) return true
+        return hasSameOutingDeepBody && adaFaceSim in 0.47f..1.00001f && consensus >= 0.455f
     }
 }

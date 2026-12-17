@@ -118,7 +118,17 @@ class RoleClassifierReplay {
                         r.sceneFgDepth,
                         r.maxScenePh,
                         r.hasLargerNonFaceFg,
-                        isLandmarkOrScenic
+                        isLandmarkOrScenic,
+                        Float.NaN,
+                        0f,
+                        -1f,
+                        -1f,
+                        -1f,
+                        true,
+                        0f,
+                        -1f,
+                        false,
+                        false
                     ));
                 }
 

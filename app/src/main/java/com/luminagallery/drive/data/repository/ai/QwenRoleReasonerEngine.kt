@@ -234,7 +234,10 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val totalFaces = payload.faces.size
         val grammar = QwenRoleReasonerCore.buildRoleGrammar(totalFaces)
         val promptText = if (focused) {
-            QwenRoleReasonerCore.focusedPrompt(totalFaces)
+            QwenRoleReasonerCore.focusedPromptWithContext(
+                faces = payload.faces,
+                galleryPriors = galleryPriors
+            )
         } else {
             QwenRoleReasonerCore.buildUserPromptWithContext(
                 faces = payload.faces,

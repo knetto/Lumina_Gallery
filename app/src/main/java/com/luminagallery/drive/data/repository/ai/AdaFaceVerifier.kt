@@ -21,6 +21,9 @@ internal class AdaFaceVerifier(
     private var failed = false
     private var verifiedStamp: String? = null
     private val references = LinkedHashMap<String, FloatArray>(32, .75f, true)
+    private val diskCacheDir: File by lazy {
+        File(context.noBackupFilesDir, DISK_CACHE_DIR_NAME).apply { mkdirs() }
+    }
 
     fun available(): Boolean {
         val file = File(AiModelStorage.modelsDir(context), MODEL)
@@ -39,6 +42,34 @@ internal class AdaFaceVerifier(
         session = null
         if (resetFailure) {
             failed = false
+        }
+    }
+
+    private fun diskCacheFileFor(key: String): File {
+        val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        val hex = buildString(24) {
+            for (i in 0 until 12) append("%02x".format(digest[i]))
+        }
+        return File(diskCacheDir, "$hex.adf1")
+    }
+
+    private fun readDiskCachedReference(key: String): FloatArray? = runCatching {
+        val f = diskCacheFileFor(key)
+        if (!f.isFile || f.length() != DISK_CACHE_BYTES.toLong()) return@runCatching null
+        decodeDiskCacheVector(f.readBytes())
+    }.getOrNull()
+
+    private fun writeDiskCachedReference(key: String, vector: FloatArray) {
+        val encoded = encodeDiskCacheVector(vector)
+        if (encoded.isEmpty()) return
+        runCatching {
+            val files = diskCacheDir.listFiles()
+            if (files != null && files.size >= MAX_DISK_CACHE_FILES) {
+                files.sortedBy { it.lastModified() }
+                    .take((files.size - MAX_DISK_CACHE_FILES + 16).coerceAtLeast(1))
+                    .forEach { it.delete() }
+            }
+            diskCacheFileFor(key).writeBytes(encoded)
         }
     }
 
@@ -85,6 +116,43 @@ internal class AdaFaceVerifier(
     fun compare(source: Bitmap, face: FaceEmbeddingEngine.DetectedFaceCandidate, path: String): Float? =
         compareAgainstReferences(source, face, listOf(path))
 
+    private fun canRunWithinMemoryBudget(): Boolean {
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return false
+        val memory = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
+        return !manager.isLowRamDevice && !memory.lowMemory && memory.availMem >= 768L * 1024 * 1024
+    }
+
+    private fun embedCachedCropFile(path: String): FloatArray? {
+        val file = File(path)
+        if (!file.isFile || file.canonicalFile.parentFile != crops.faceCropsDir.canonicalFile) return null
+        val key = "$path:${file.length()}:${file.lastModified()}"
+        references[key]?.let { return it }
+        readDiskCachedReference(key)?.let { diskVec ->
+            if (references.size >= 64) references.remove(references.keys.first())
+            references[key] = diskVec
+            return diskVec
+        }
+        val avatar = BitmapFactory.decodeFile(path) ?: return null
+        val vector = try {
+            // Skip multi-face covers instead of guessing which face owns the profile.
+            val halfHits = detector.detect(
+                avatar, minScore = .60f,
+                contentSize = ScrfdFaceDetector.HALF_INPUT_SIZE,
+                inputSize = ScrfdFaceDetector.HALF_INPUT_SIZE
+            ) ?: return null
+            val detected = if (halfHits.isNotEmpty()) halfHits else (detector.detect(avatar, minScore = .60f) ?: return null)
+            val hit = detected.singleOrNull() ?: return null
+            if (hit.landmarkCompletenessCount < 4 || hit.width < avatar.width * .25f) return null
+            embed(avatar, hit) ?: return null
+        } finally {
+            avatar.recycle()
+        }
+        writeDiskCachedReference(key, vector)
+        if (references.size >= 64) references.remove(references.keys.first())
+        references[key] = vector
+        return vector
+    }
+
     /**
      * Evaluates query [face] against up to 3 reference avatar crops (reusing LRU-cached AdaFace
      * embeddings), returning the highest cosine similarity. Recovers cleanly from transient OOM
@@ -98,39 +166,44 @@ internal class AdaFaceVerifier(
     ): Float? {
         if (failed || face.landmarkCompletenessCount < 4 || paths.isEmpty()) return null
         return try {
-            val manager = context.getSystemService(ActivityManager::class.java) ?: return null
-            val memory = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
-            if (manager.isLowRamDevice || memory.lowMemory || memory.availMem < 768L * 1024 * 1024) return null
+            if (!canRunWithinMemoryBudget()) return null
             val query = embed(source, face) ?: return null
             var best: Float? = null
             for (path in paths.distinct().take(3)) {
-                val file = File(path)
-                if (!file.isFile || file.canonicalFile.parentFile != crops.faceCropsDir.canonicalFile) continue
-                val key = "$path:${file.length()}:${file.lastModified()}"
-                val reference = references[key] ?: run {
-                    val avatar = BitmapFactory.decodeFile(path) ?: continue
-                    val vector = try {
-                        // Skip multi-face covers instead of guessing which face owns the profile.
-                        val halfHits = detector.detect(
-                            avatar, minScore = .60f,
-                            contentSize = ScrfdFaceDetector.HALF_INPUT_SIZE,
-                            inputSize = ScrfdFaceDetector.HALF_INPUT_SIZE
-                        ) ?: continue
-                        val detected = if (halfHits.isNotEmpty()) halfHits else (detector.detect(avatar, minScore = .60f) ?: continue)
-                        val hit = detected.singleOrNull() ?: continue
-                        if (hit.landmarkCompletenessCount < 4 || hit.width < avatar.width * .25f) continue
-                        embed(avatar, hit) ?: continue
-                    } finally {
-                        avatar.recycle()
-                    }
-                    if (references.size >= 48) references.remove(references.keys.first())
-                    references[key] = vector
-                    vector
-                }
+                val reference = embedCachedCropFile(path) ?: continue
                 val sim = FaceClusteringEngine.cosineSimilarity(query, reference)
                 if (best == null || sim > best) best = sim
             }
             best
+        } catch (_: OutOfMemoryError) {
+            close(resetFailure = true)
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Pairwise AdaFace consensus comparison between two existing clusters using up to 3
+     * cached face crops per side (`embedCachedCropFile`). Zero-copy on disk cache hits.
+     */
+    @Synchronized
+    fun compareCropFiles(pathsA: List<String>, pathsB: List<String>): Float? {
+        if (failed || pathsA.isEmpty() || pathsB.isEmpty()) return null
+        return try {
+            if (!canRunWithinMemoryBudget()) return null
+            val vecsA = pathsA.distinct().take(3).mapNotNull { embedCachedCropFile(it) }
+            if (vecsA.isEmpty()) return null
+            val vecsB = pathsB.distinct().take(3).mapNotNull { embedCachedCropFile(it) }
+            if (vecsB.isEmpty()) return null
+            var best = -1f
+            for (va in vecsA) {
+                for (vb in vecsB) {
+                    val sim = FaceClusteringEngine.cosineSimilarity(va, vb)
+                    if (sim > best) best = sim
+                }
+            }
+            best.takeIf { it > -1f }
         } catch (_: OutOfMemoryError) {
             close(resetFailure = true)
             null
@@ -168,6 +241,38 @@ internal class AdaFaceVerifier(
         const val SHA256 = "9c0ae385d7362323c92d218de598d32e52a9130b78faac6a8a924091aca62c0b"
         private const val VERIFIED_STAMP_FILE = ".adaface.verified"
         private const val SIDE = 112
+        private const val DISK_CACHE_DIR_NAME = "adaface_cache"
+        private const val MAX_DISK_CACHE_FILES = 512
+        private const val EMBED_DIM = 512
+        private const val DISK_CACHE_BYTES = 4 + EMBED_DIM
+        private val CACHE_MAGIC = byteArrayOf('A'.code.toByte(), 'D'.code.toByte(), 'F'.code.toByte(), '1'.code.toByte())
+
+        internal fun encodeDiskCacheVector(vec: FloatArray): ByteArray {
+            if (vec.size != EMBED_DIM) return ByteArray(0)
+            var maxAbs = 0f
+            for (v in vec) {
+                if (!v.isFinite()) return ByteArray(0)
+                val a = kotlin.math.abs(v)
+                if (a > maxAbs) maxAbs = a
+            }
+            if (maxAbs <= 1e-6f) return ByteArray(0)
+            val out = ByteArray(DISK_CACHE_BYTES)
+            CACHE_MAGIC.copyInto(out, 0)
+            val invScale = 127f / maxAbs.coerceAtLeast(1e-4f)
+            for (i in 0 until EMBED_DIM) {
+                out[4 + i] = (vec[i] * invScale).toInt().coerceIn(-127, 127).toByte()
+            }
+            return out
+        }
+
+        internal fun decodeDiskCacheVector(bytes: ByteArray?): FloatArray? {
+            if (bytes == null || bytes.size != DISK_CACHE_BYTES) return null
+            if (bytes[0] != CACHE_MAGIC[0] || bytes[1] != CACHE_MAGIC[1] ||
+                bytes[2] != CACHE_MAGIC[2] || bytes[3] != CACHE_MAGIC[3]
+            ) return null
+            val out = FloatArray(EMBED_DIM) { i -> bytes[4 + i].toFloat() }
+            return FaceClusteringEngine.l2Normalize(out).takeIf { it.size == EMBED_DIM }
+        }
 
         private fun expectedStampFor(modelFile: File): String =
             "${modelFile.length()}:${modelFile.lastModified()}:$SHA256"

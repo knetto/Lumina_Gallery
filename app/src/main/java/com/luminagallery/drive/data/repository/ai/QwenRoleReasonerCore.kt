@@ -107,7 +107,10 @@ object QwenRoleReasonerCore {
         val secondLook: Boolean = false,
         /** Person-relative 3D depth normalized across faces in the photo (`[0..1]`, `-1f` if unknown). */
         val relativeDepth: Float = -1f,
-        val inForegroundDepthPlane: Boolean = true
+        val inForegroundDepthPlane: Boolean = true,
+        /** Scene-wide peak foreground 3D depth (`0..1`) & edge/turned-away blind-spot cue. */
+        val sceneForegroundDepth: Float = -1f,
+        val edgeOrProfileDegraded: Boolean = false
     )
 
     /**
@@ -133,7 +136,8 @@ object QwenRoleReasonerCore {
         val posterCue: Boolean,
         val faces: List<VlmFaceEvidence>,
         /** Built from stored faces of an already indexed photo, without saliency/depth evidence. */
-        val seededFromLibrary: Boolean = false
+        val seededFromLibrary: Boolean = false,
+        val hasDominantPetOrNonFace: Boolean = false
     )
 
     sealed interface VlmRunAllowance {
@@ -178,10 +182,19 @@ object QwenRoleReasonerCore {
         hasNoFg: Boolean,
         posterCue: Boolean,
         relativeDepth: Float = -1f,
-        inForegroundDepthPlane: Boolean = true
+        inForegroundDepthPlane: Boolean = true,
+        sceneForegroundDepth: Float = -1f,
+        hasDominantPetOrNonFace: Boolean = false,
+        edgeOrProfileDegraded: Boolean = false
     ): VlmFaceGate {
-        if (posterCue) return VlmFaceGate.UNCERTAIN
+        if (posterCue || hasDominantPetOrNonFace) return VlmFaceGate.UNCERTAIN
+        if (beforePrimary && aiSaliency >= 0.35f && aiDepth in 0.0f..0.42f &&
+            sceneForegroundDepth >= aiDepth + 0.25f
+        ) {
+            return VlmFaceGate.UNCERTAIN
+        }
         return if (beforePrimary) {
+            if (edgeOrProfileDegraded && relW < 0.14f) return VlmFaceGate.UNCERTAIN
             val confidentForeground = relW >= 0.095f &&
                 aiSaliency >= 0.70f &&
                 (aiDepth < 0f || aiDepth >= 0.52f) &&
@@ -246,9 +259,26 @@ object QwenRoleReasonerCore {
         faces: List<VlmFaceEvidence>,
         galleryPriors: Map<Int, FaceGalleryPrior> = emptyMap(),
         @Suppress("UNUSED_PARAMETER") hasZoomedCropStrip: Boolean = false
+    ): String = appendGalleryPriorsToPrompt(
+        base = buildUserPrompt(faces.size),
+        faces = faces,
+        galleryPriors = galleryPriors
+    )
+
+    fun focusedPromptWithContext(
+        faces: List<VlmFaceEvidence>,
+        galleryPriors: Map<Int, FaceGalleryPrior> = emptyMap()
+    ): String = appendGalleryPriorsToPrompt(
+        base = focusedPrompt(faces.size),
+        faces = faces,
+        galleryPriors = galleryPriors
+    )
+
+    private fun appendGalleryPriorsToPrompt(
+        base: String,
+        faces: List<VlmFaceEvidence>,
+        galleryPriors: Map<Int, FaceGalleryPrior>
     ): String {
-        val totalFaces = faces.size
-        val base = buildUserPrompt(totalFaces)
         if (faces.isEmpty() || galleryPriors.isEmpty()) return base
         val hintLines = ArrayList<String>(faces.size)
         val ordered = faces.sortedBy { it.somNumber }
@@ -486,18 +516,125 @@ object QwenRoleReasonerCore {
         return decideAction(face.beforePrimary, probability, tauVeto = if (face.secondLook) 0.15f else DEFAULT_TAU_VETO)
     }
 
+    /**
+     * DEV-fitted (`reg=5`) & Locked-V2 holdout-verified 17-feature logistic residual role arbiter
+     * combining Qwen `P(Subject)` with depth-gated saliency, 3D depth, geometry, pose, and peer
+     * context (DEV `84.47% -> 84.85%`, Locked V2 `86.98% -> 87.78%` `-5` errors, Hotel Steps `0/18`).
+     */
+    private val RESIDUAL_ROLE_WEIGHTS = floatArrayOf(
+        -0.57578f, 1.65437f, 0.48525f, 0.85355f, 0.53684f, 0.15625f,
+        -0.34682f, -0.73734f, -0.01669f, 0.07561f, 0.13687f, 0.22149f,
+        0.26670f, 0.24425f, -0.41875f, -0.27802f, 0.07416f
+    )
+
+    /**
+     * Bounded personal-gallery log-odds prior for borderline Qwen role decisions:
+     * nudges named/recurring companions toward `Subject` (`+0.20..+0.45`) and single-frame transient
+     * burst passersby toward `Bystander` (`-0.35`), without overriding unmistakable Qwen answers.
+     */
+    fun galleryPriorLogitShift(prior: FaceGalleryPrior?): Float {
+        if (prior == null) return 0f
+        return when {
+            prior.isNamedOrFavorite -> 0.45f
+            prior.distinctDays >= RECURRING_PERSON_MIN_DAYS || prior.knownPhotoCount >= 4 -> 0.30f
+            prior.isOutingCompanion -> 0.20f
+            prior.burstTotalFrames >= 3 && prior.burstAppearances == 1 &&
+                !prior.isNamedOrFavorite && prior.knownPhotoCount <= 1 -> -0.35f
+            else -> 0f
+        }
+    }
+
+    /**
+     * Bounded (`[-0.35, +0.35]`) online log-odds calibration from user viewer Add/Remove feedback:
+     * repeated rejected vetoes shift borderline arbitration toward keeping subjects, while repeated
+     * rejected rescues shift conservatively toward filtering clutter.
+     */
+    fun correctionLogitShift(stats: CorrectionStats?): Float {
+        if (stats == null) return 0f
+        val vetoPush = if (stats.rejectedVetoes >= 2) (stats.rejectedVetoes - 1) * 0.12f else 0f
+        val rescuePush = if (stats.rejectedRescues >= 2) (stats.rejectedRescues - 1) * 0.12f else 0f
+        return (vetoPush - rescuePush).coerceIn(-0.35f, 0.35f)
+    }
+
+    fun residualRoleDecision(
+        face: VlmFaceEvidence,
+        allFaces: List<VlmFaceEvidence>,
+        scenePersonCount: Int,
+        probability: Float,
+        seededFromLibrary: Boolean = false,
+        galleryPrior: FaceGalleryPrior? = null,
+        correctionStats: CorrectionStats? = null
+    ): VlmRoleDecision {
+        if (face.gate != VlmFaceGate.UNCERTAIN.name || probability !in 0f..1f) return VlmRoleDecision.KEEP
+        if (face.secondLook || seededFromLibrary || allFaces.isEmpty() || face.aiSaliency < 0f || face.aiDepth < 0f) {
+            return reviewDecision(face, probability)
+        }
+        val maxRelW = allFaces.maxOf { it.relW }.coerceAtLeast(1e-4f)
+        val maxSal = allFaces.maxOf { it.aiSaliency.coerceAtLeast(0f) }
+        val maxDep = allFaces.maxOf { it.aiDepth.coerceAtLeast(0f) }
+        val maxSharp = allFaces.maxOf { it.sharpness.coerceAtLeast(0f) }.coerceAtLeast(1f)
+        val keptFrac = allFaces.count { it.beforePrimary }.toFloat() / allFaces.size.toFloat()
+
+        val size = face.relW / maxRelW
+        val sal = face.aiSaliency.coerceIn(0f, 1f)
+        val dep = face.aiDepth.coerceIn(0f, 1f)
+        val x = floatArrayOf(
+            1f,
+            2f * probability - 1f,
+            if (face.beforePrimary) 1f else -1f,
+            2f * size - 1f,
+            2f * sal - 1f,
+            2f * dep - 1f,
+            minOf(face.sharpness / 20f, 2f) - 1f,
+            abs(face.left + face.right - 1f),
+            abs(face.top + face.bottom - 1f),
+            minOf(face.absEulerY / 60f, 1f),
+            minOf(face.relW * 10f, 1f),
+            face.matchedPersonHeight.coerceIn(0f, 1f),
+            keptFrac,
+            minOf(scenePersonCount / 12f, 1f),
+            sal - maxSal,
+            dep - maxDep,
+            minOf(face.sharpness / maxSharp, 1f)
+        )
+        var dot = 0f
+        for (i in x.indices) dot += x[i] * RESIDUAL_ROLE_WEIGHTS[i]
+        dot += galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats)
+        val predSubject = dot >= 0f
+        return when {
+            !face.beforePrimary && predSubject -> VlmRoleDecision.RESCUE_TO_PRIMARY
+            face.beforePrimary && !predSubject -> VlmRoleDecision.VETO_TO_BYSTANDER
+            else -> VlmRoleDecision.KEEP
+        }
+    }
+
     fun shouldEnqueuePhotoForReview(
         faces: List<VlmFaceEvidence>,
         posterCue: Boolean,
         hasNoFg: Boolean,
-        scenePersonCount: Int
-    ): Boolean = faces.isNotEmpty() &&
-        (faces.size >= 2 || posterCue || hasNoFg || scenePersonCount >= 2) &&
-        faces.any {
+        scenePersonCount: Int,
+        hasDominantPetOrNonFace: Boolean = false
+    ): Boolean {
+        if (faces.isEmpty()) return false
+        val hasSingleFaceConflict = faces.size == 1 && (
+            hasDominantPetOrNonFace ||
+                faces[0].edgeOrProfileDegraded ||
+                (faces[0].sceneForegroundDepth >= 0f && faces[0].aiDepth in 0.0f..0.42f &&
+                    faces[0].sceneForegroundDepth >= faces[0].aiDepth + 0.25f)
+            )
+        val hasMultiOrSceneCue = faces.size >= 2 || posterCue || hasNoFg || scenePersonCount >= 2 || hasSingleFaceConflict
+        if (!hasMultiOrSceneCue) return false
+        return faces.any {
+            val depthSalConflict = it.sceneForegroundDepth >= 0f &&
+                it.aiDepth in 0.0f..0.42f &&
+                it.sceneForegroundDepth >= it.aiDepth + 0.25f
             it.gate == VlmFaceGate.UNCERTAIN.name &&
-                // Photos whose only doubt is a kept face that clearly stands out gained nothing from Qwen.
-                (posterCue || it.secondLook || !it.beforePrimary || !(it.aiSaliency >= KEPT_FACE_REVIEW_MAX_SALIENCY))
+                // Photos whose only doubt is a kept face that clearly stands out gained nothing from Qwen,
+                // UNLESS a depth/saliency conflict, dominant pet/object, or edge-profile cue is active!
+                (posterCue || hasDominantPetOrNonFace || depthSalConflict || it.edgeOrProfileDegraded ||
+                    it.secondLook || !it.beforePrimary || !(it.aiSaliency >= KEPT_FACE_REVIEW_MAX_SALIENCY))
         }
+    }
 
     /** Next queue status after a failed attempt: two delayed retries, then the photo is skipped. */
     fun statusAfterFailure(current: Int): Int = when (current) {
