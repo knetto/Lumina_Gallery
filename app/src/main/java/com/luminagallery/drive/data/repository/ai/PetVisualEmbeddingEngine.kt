@@ -143,7 +143,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             enableNnapi = false,
             isQuantizedInt8 = true,
             hasStaticShape = false,
-            minimizeMemory = true
+            minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
         ).also {
             android.util.Log.d("PetVisualEmbed", "Loaded $logName session: ${file.name}")
         }

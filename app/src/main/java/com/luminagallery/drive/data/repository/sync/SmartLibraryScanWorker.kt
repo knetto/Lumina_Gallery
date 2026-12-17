@@ -358,6 +358,8 @@ class SmartLibraryScanWorker(
         val isCharging = smartRecognitionManager.isDeviceCharging()
         val isOnWifi = networkMonitor.refreshNow().isUnmeteredWifi
         val batteryTooLow = smartRecognitionManager.isBatteryTooLowForBackgroundScan()
+        val isThermallyWarm = outcome == SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH &&
+            smartRecognitionManager.isDeviceThermallyWarmForBackground()
 
         val plan = planOvernightContinuation(
             outcome = outcome,
@@ -366,7 +368,8 @@ class SmartLibraryScanWorker(
             isCharging = isCharging,
             isOnWifi = isOnWifi,
             requireWifi = requireWifi,
-            isBatteryTooLow = batteryTooLow
+            isBatteryTooLow = batteryTooLow,
+            isThermallyWarm = isThermallyWarm
         )
 
         when (plan.action) {
@@ -572,7 +575,8 @@ class SmartLibraryScanWorker(
             isCharging: Boolean,
             isOnWifi: Boolean,
             requireWifi: Boolean,
-            isBatteryTooLow: Boolean = false
+            isBatteryTooLow: Boolean = false,
+            isThermallyWarm: Boolean = false
         ): OvernightContinuationPlan {
             if (isPausedByUser || outcome == SmartRecognitionManager.ScanRunOutcome.PAUSED_BY_USER ||
                 outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL
@@ -590,10 +594,14 @@ class SmartLibraryScanWorker(
                         OvernightContinuationPlan(OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI, delaySeconds = 0L)
                     }
                 SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH ->
-                    // Thermal severe cooldown or recoverable OOM: cool down briefly, then continue fresh!
+                    // Thermal severe / battery temperature cooldown: rest 3.5-4 min so phone cools down cleanly!
                     OvernightContinuationPlan(
                         action = OvernightContinuationAction.CONTINUE_FRESH_SLICE,
-                        delaySeconds = if (isCharging) 90L else 120L
+                        delaySeconds = when {
+                            isThermallyWarm -> if (isCharging) 210L else 240L
+                            isCharging -> 90L
+                            else -> 120L
+                        }
                     )
                 SmartRecognitionManager.ScanRunOutcome.WAITING_FOR_WIFI ->
                     OvernightContinuationPlan(OvernightContinuationAction.WAIT_FOR_CHARGING_OR_WIFI, delaySeconds = 0L)

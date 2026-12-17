@@ -5,10 +5,14 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.providers.NNAPIFlags
 import android.app.ActivityManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
+import java.util.Collections
 import java.util.EnumSet
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * Centralized ONNX Runtime (`1.32.0`) session configuration for safe, fast, low-RSS Android execution:
@@ -25,11 +29,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object OnnxRuntimeSupport {
 
     private const val TAG = "OnnxRuntimeSupport"
+    private const val PREFS_ACCEL_GUARD = "lumina_ort_accel_guard"
+    private const val VULKAN_1_1_VERSION = 0x00401000
     private val xnnpackActive = AtomicBoolean(false)
     private val nnapiActive = AtomicBoolean(false)
+    private val webGpuActive = AtomicBoolean(false)
+    private val webGpuActiveModelKeys = Collections.synchronizedSet(HashSet<String>())
 
     val isXnnpackEnabled: Boolean get() = xnnpackActive.get()
     val isNnapiEnabled: Boolean get() = nnapiActive.get()
+    val isWebGpuEnabled: Boolean get() = webGpuActive.get()
+    fun isWebGpuActiveFor(modelKey: String): Boolean =
+        modelKey.isNotBlank() && webGpuActiveModelKeys.contains(modelKey)
 
     /**
      * Selects safe multi-core thread count (`4` on 4+ core CPUs, bounded `1..2` on dual-core).
@@ -58,6 +69,86 @@ internal object OnnxRuntimeSupport {
         isQuantizedInt8: Boolean,
         hasStaticShape: Boolean
     ): Boolean = sdkInt in 29..34 && enableNnapi && !isQuantizedInt8 && hasStaticShape
+
+    internal enum class AcceleratorProbeState {
+        UNTESTED,
+        PENDING,
+        VERIFIED_OK,
+        BLOCKED
+    }
+
+    internal fun shouldTryWebGpu(
+        sdkInt: Int = Build.VERSION.SDK_INT,
+        enableWebGpu: Boolean,
+        isQuantizedInt8: Boolean = false,
+        hasVulkan11: Boolean,
+        isLowRamDevice: Boolean
+    ): Boolean = sdkInt >= 29 && enableWebGpu && !isQuantizedInt8 && hasVulkan11 && !isLowRamDevice
+
+    internal fun shouldAttemptHardwareProbe(state: AcceleratorProbeState): Boolean =
+        state == AcceleratorProbeState.UNTESTED || state == AcceleratorProbeState.VERIFIED_OK
+
+    internal fun isVectorParityAcceptable(
+        cpuVec: FloatArray,
+        gpuVec: FloatArray,
+        minCosine: Float = 0.995f,
+        maxNormRelDiff: Float = 0.03f
+    ): Boolean {
+        if (cpuVec.isEmpty() || cpuVec.size != gpuVec.size) return false
+        var dot = 0.0
+        var normCpuSq = 0.0
+        var normGpuSq = 0.0
+        for (i in cpuVec.indices) {
+            val a = cpuVec[i]
+            val b = gpuVec[i]
+            if (!a.isFinite() || !b.isFinite()) return false
+            dot += a.toDouble() * b.toDouble()
+            normCpuSq += a.toDouble() * a.toDouble()
+            normGpuSq += b.toDouble() * b.toDouble()
+        }
+        val normCpu = sqrt(normCpuSq)
+        val normGpu = sqrt(normGpuSq)
+        if (normCpu <= 1e-3 || normGpu <= 1e-3) return false
+        val cos = (dot / (normCpu * normGpu)).toFloat()
+        val relNormDiff = (abs(normGpu - normCpu) / normCpu).toFloat()
+        return cos >= minCosine && relNormDiff <= maxNormRelDiff
+    }
+
+    internal fun hasVulkan11Hardware(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        if (shouldMinimizeMemoryForLightModel(context)) return false
+        return runCatching {
+            context.packageManager.hasSystemFeature(
+                PackageManager.FEATURE_VULKAN_HARDWARE_VERSION,
+                VULKAN_1_1_VERSION
+            )
+        }.getOrDefault(false)
+    }
+
+    private fun webGpuProbePrefKey(modelKey: String): String =
+        "${Build.FINGERPRINT}|$modelKey|webgpu"
+
+    private fun readWebGpuProbeState(context: Context, modelKey: String): AcceleratorProbeState {
+        val raw = runCatching {
+            context.getSharedPreferences(PREFS_ACCEL_GUARD, Context.MODE_PRIVATE)
+                .getString(webGpuProbePrefKey(modelKey), null)
+        }.getOrNull() ?: return AcceleratorProbeState.UNTESTED
+        return runCatching { AcceleratorProbeState.valueOf(raw) }
+            .getOrDefault(AcceleratorProbeState.UNTESTED)
+    }
+
+    private fun writeWebGpuProbeStateSync(
+        context: Context,
+        modelKey: String,
+        state: AcceleratorProbeState
+    ) {
+        runCatching {
+            context.getSharedPreferences(PREFS_ACCEL_GUARD, Context.MODE_PRIVATE)
+                .edit()
+                .putString(webGpuProbePrefKey(modelKey), state.name)
+                .commit()
+        }
+    }
 
     internal fun shouldMinimizeMemoryForLightModel(context: Context): Boolean {
         val am = context.getSystemService(ActivityManager::class.java)
@@ -124,14 +215,22 @@ internal object OnnxRuntimeSupport {
         enableNnapi: Boolean = false,
         isQuantizedInt8: Boolean = false,
         hasStaticShape: Boolean = false,
-        minimizeMemory: Boolean = false
+        minimizeMemory: Boolean = false,
+        enableWebGpu: Boolean = false,
+        context: Context? = null,
+        modelKey: String = "",
+        gpuVerifier: ((OrtSession) -> Boolean)? = null
     ): OrtSession = createSessionInternal(
         intraOpThreads = intraOpThreads,
         enableXnnpack = enableXnnpack,
         enableNnapi = enableNnapi,
         isQuantizedInt8 = isQuantizedInt8,
         hasStaticShape = hasStaticShape,
-        minimizeMemory = minimizeMemory
+        minimizeMemory = minimizeMemory,
+        enableWebGpu = enableWebGpu,
+        context = context,
+        modelKey = modelKey,
+        gpuVerifier = gpuVerifier
     ) { opts -> env.createSession(modelPath, opts) }
 
     fun createSessionWithFallback(
@@ -142,14 +241,22 @@ internal object OnnxRuntimeSupport {
         enableNnapi: Boolean = false,
         isQuantizedInt8: Boolean = false,
         hasStaticShape: Boolean = false,
-        minimizeMemory: Boolean = false
+        minimizeMemory: Boolean = false,
+        enableWebGpu: Boolean = false,
+        context: Context? = null,
+        modelKey: String = "",
+        gpuVerifier: ((OrtSession) -> Boolean)? = null
     ): OrtSession = createSessionInternal(
         intraOpThreads = intraOpThreads,
         enableXnnpack = enableXnnpack,
         enableNnapi = enableNnapi,
         isQuantizedInt8 = isQuantizedInt8,
         hasStaticShape = hasStaticShape,
-        minimizeMemory = minimizeMemory
+        minimizeMemory = minimizeMemory,
+        enableWebGpu = enableWebGpu,
+        context = context,
+        modelKey = modelKey,
+        gpuVerifier = gpuVerifier
     ) { opts -> env.createSession(modelBytes, opts) }
 
     private inline fun createSessionInternal(
@@ -159,8 +266,73 @@ internal object OnnxRuntimeSupport {
         isQuantizedInt8: Boolean,
         hasStaticShape: Boolean,
         minimizeMemory: Boolean,
+        enableWebGpu: Boolean = false,
+        context: Context? = null,
+        modelKey: String = "",
+        noinline gpuVerifier: ((OrtSession) -> Boolean)? = null,
         factory: (OrtSession.SessionOptions) -> OrtSession
     ): OrtSession {
+        if (enableWebGpu &&
+            context != null &&
+            modelKey.isNotBlank() &&
+            shouldTryWebGpu(
+                enableWebGpu = true,
+                isQuantizedInt8 = isQuantizedInt8,
+                hasVulkan11 = hasVulkan11Hardware(context),
+                isLowRamDevice = shouldMinimizeMemoryForLightModel(context)
+            )
+        ) {
+            val prevState = readWebGpuProbeState(context, modelKey)
+            if (shouldAttemptHardwareProbe(prevState)) {
+                if (prevState == AcceleratorProbeState.UNTESTED) {
+                    writeWebGpuProbeStateSync(context, modelKey, AcceleratorProbeState.PENDING)
+                }
+                try {
+                    val created = OrtSession.SessionOptions().use { opts ->
+                        configureSessionOptions(
+                            opts = opts,
+                            intraOpThreads = intraOpThreads,
+                            enableXnnpack = false,
+                            isQuantizedInt8 = isQuantizedInt8,
+                            hasStaticShape = hasStaticShape,
+                            minimizeMemory = minimizeMemory
+                        )
+                        opts.addWebGPU(
+                            mapOf(
+                                "preferredLayout" to "NHWC",
+                                "validationMode" to "disabled"
+                            )
+                        )
+                        factory(opts)
+                    }
+                    val verified = if (gpuVerifier != null && prevState == AcceleratorProbeState.UNTESTED) {
+                        runCatching { gpuVerifier(created) }.getOrDefault(false)
+                    } else {
+                        true
+                    }
+                    if (verified) {
+                        if (prevState != AcceleratorProbeState.VERIFIED_OK) {
+                            writeWebGpuProbeStateSync(context, modelKey, AcceleratorProbeState.VERIFIED_OK)
+                        }
+                        webGpuActive.set(true)
+                        webGpuActiveModelKeys.add(modelKey)
+                        Log.i(TAG, "Created verified ORT WebGPU Vulkan session for $modelKey")
+                        return created
+                    } else {
+                        runCatching { created.close() }
+                        writeWebGpuProbeStateSync(context, modelKey, AcceleratorProbeState.BLOCKED)
+                        Log.w(TAG, "WebGPU verifier failed for $modelKey; blocking WebGPU and using CPU")
+                    }
+                } catch (err: Throwable) {
+                    if (err is VirtualMachineError && err !is OutOfMemoryError) throw err
+                    writeWebGpuProbeStateSync(context, modelKey, AcceleratorProbeState.BLOCKED)
+                    Log.d(TAG, "WebGPU EP fallback for $modelKey (${err.message}); using CPU")
+                }
+            }
+        }
+        if (modelKey.isNotBlank()) {
+            webGpuActiveModelKeys.remove(modelKey)
+        }
         if (shouldTryNnapi(
                 enableNnapi = enableNnapi,
                 isQuantizedInt8 = isQuantizedInt8,

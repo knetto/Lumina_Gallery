@@ -299,6 +299,37 @@ internal object ScrfdFaceDecoder {
             hasScrfdGeometry = true
         )
     }
+
+    /**
+     * Only run the secondary `320×320` portrait pass when:
+     *  - full `640×640` detection found 0 faces and [allowHalfScaleOnEmpty] is true, OR
+     *  - no face crossed [DEFAULT_MIN_SCORE], OR
+     *  - a giant close-up (`>= 22%` width/height) or border-clipped close-up (`>= 12%`) exists.
+     * Skips redundant `320×320` inference on normal group and full-body photos.
+     */
+    internal fun shouldRunHalfScalePortraitPass(
+        sourceWidth: Float,
+        sourceHeight: Float,
+        fullHits: List<FaceEmbeddingEngine.DetectedFaceCandidate>,
+        allowHalfScaleOnEmpty: Boolean
+    ): Boolean {
+        if (sourceWidth <= 0f || sourceHeight <= 0f) return false
+        if (fullHits.isEmpty()) return allowHalfScaleOnEmpty
+        val hasStrongFullHit = fullHits.any { (it.scrfdConfidence ?: 0f) >= DEFAULT_MIN_SCORE }
+        if (!hasStrongFullHit) return true
+        val hasGiantCloseup = fullHits.any {
+            it.width >= sourceWidth * 0.22f || it.height >= sourceHeight * 0.22f
+        }
+        if (hasGiantCloseup) return true
+        return fullHits.any {
+            it.width >= sourceWidth * 0.12f && (
+                it.left <= sourceWidth * 0.025f ||
+                    it.right >= sourceWidth * 0.975f ||
+                    it.top <= sourceHeight * 0.025f ||
+                    it.bottom >= sourceHeight * 0.975f
+                )
+        }
+    }
 }
 
 /**
@@ -531,10 +562,15 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         allowHalfScaleOnEmpty: Boolean = true
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
         val full = detect(source, minScore = minScore, contentSize = SIZE, inputSize = SIZE) ?: return null
-        if (full.isEmpty() && !allowHalfScaleOnEmpty) return full
-        val hasStrongFullHit = full.any { (it.scrfdConfidence ?: 0f) >= ScrfdFaceDecoder.DEFAULT_MIN_SCORE }
-        val hasMidRangeSubject = full.any { it.width >= source.width * 0.14f && it.width < source.width * 0.22f }
-        if (hasStrongFullHit && hasMidRangeSubject && full.none { it.width >= source.width * 0.22f }) return full
+        if (!ScrfdFaceDecoder.shouldRunHalfScalePortraitPass(
+                sourceWidth = source.width.toFloat(),
+                sourceHeight = source.height.toFloat(),
+                fullHits = full,
+                allowHalfScaleOnEmpty = allowHalfScaleOnEmpty
+            )
+        ) {
+            return full
+        }
         val portraits = detect(
             source = source,
             minScore = minScore,

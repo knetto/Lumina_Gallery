@@ -18,6 +18,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
 import android.util.Size
@@ -583,6 +584,8 @@ class SmartRecognitionManager(
     private var fullLibraryScanPending: Boolean = metaPrefs.getBoolean(KEY_FULL_SCAN_PENDING, false)
     @Volatile
     private var activePrefetchJob: Job? = null
+    @Volatile
+    private var lastTransientMemoryReleaseMs: Long = 0L
 
     val isScanPausedByUser: Boolean
         get() = userScanPaused
@@ -1756,32 +1759,59 @@ class SmartRecognitionManager(
 
     private fun maybeReleaseTransientModelsUnderMemoryPressure() {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        var systemLow = false
-        var systemCritical = false
+        var isSystemLow = false
+        var availMemBytes = Long.MAX_VALUE
         if (am != null) {
             val info = ActivityManager.MemoryInfo()
-            runCatching { am.getMemoryInfo(info) }
-            if (info.lowMemory || info.availMem in 1L until 260L * 1024L * 1024L) {
-                systemCritical = true
-                systemLow = true
-            } else if (info.availMem in 1L until 420L * 1024L * 1024L) {
-                systemLow = true
+            runCatching {
+                am.getMemoryInfo(info)
+                isSystemLow = info.lowMemory
+                availMemBytes = info.availMem
             }
         }
         val rt = Runtime.getRuntime()
-        val usedHeap = rt.totalMemory() - rt.freeMemory()
+        val usedHeap = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)
         val maxHeap = rt.maxMemory().coerceAtLeast(1L)
-        val heapRatio = usedHeap.toDouble() / maxHeap.toDouble()
-        if (heapRatio >= 0.84) {
-            systemCritical = true
-            systemLow = true
-        } else if (heapRatio >= 0.74) {
-            systemLow = true
-        }
-        if (systemLow) {
-            onSystemMemoryPressure(critical = systemCritical)
+        when (
+            classifyScanMemoryPressure(
+                isSystemLowMemory = isSystemLow,
+                availMemBytes = availMemBytes,
+                usedHeapBytes = usedHeap,
+                maxHeapBytes = maxHeap
+            )
+        ) {
+            ScanMemoryPressureLevel.CRITICAL -> {
+                onSystemMemoryPressure(critical = true)
+                lastTransientMemoryReleaseMs = SystemClock.elapsedRealtime()
+            }
+            ScanMemoryPressureLevel.TRANSIENT -> {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastTransientMemoryReleaseMs >= 60_000L) {
+                    onSystemMemoryPressure(critical = false)
+                    lastTransientMemoryReleaseMs = nowMs
+                }
+            }
+            ScanMemoryPressureLevel.NONE -> Unit
         }
     }
+
+    private fun readOsThermalStatus(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return 0
+        return runCatching { pm.currentThermalStatus }.getOrDefault(0)
+    }
+
+    private fun readBatteryTemperatureCelsius(): Float {
+        val intent = runCatching {
+            context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull() ?: return -1f
+        val tenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
+        return if (tenths in 50..800) tenths / 10f else -1f
+    }
+
+    /** True when OS thermal status or battery temperature calls for a background cooldown pause. */
+    fun isDeviceThermallyWarmForBackground(): Boolean =
+        currentThermalThrottleDelayMs(runningInBackground = true) == THERMAL_PAUSE_SENTINEL_MS
 
     private fun currentThermalThrottleDelayMs(runningInBackground: Boolean): Long {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -1798,7 +1828,8 @@ class SmartRecognitionManager(
             isCharging = isCharging,
             isPowerSaveMode = isPowerSave,
             runningInBackground = runningInBackground,
-            batteryPercent = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+            batteryPercent = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1,
+            batteryTempC = readBatteryTemperatureCelsius()
         )
     }
 
@@ -2817,6 +2848,7 @@ class SmartRecognitionManager(
             if (studioMattingEngine.isAvailable) add("RMBG-1.4")
             if (subjectHighlightMaskEngine.isSelfieMulticlassAvailable) add("SelfieSeg")
             if (qwenRoleReasonerEngine.isReady) add("Qwen3.5-2B")
+            if (OnnxRuntimeSupport.isWebGpuEnabled) add("Vulkan GPU")
         }
         fun dirSizeBytes(dir: File): Long {
             if (!dir.exists()) return 0L
@@ -4789,6 +4821,32 @@ class SmartRecognitionManager(
             val pendingVlmReviewsBatch = ArrayList<PendingVlmRoleReviewEntity>(BATCH_WRITE_SIZE)
             val dirtyClusterIds = LinkedHashSet<String>()
 
+            // Guard before starting inference if the phone is already hot
+            if (runningInBackgroundService &&
+                currentThermalThrottleDelayMs(runningInBackground = true) == THERMAL_PAUSE_SENTINEL_MS
+            ) {
+                val warmTemp = readBatteryTemperatureCelsius()
+                val coolMsg = if (warmTemp >= 37f) {
+                    "Paused to keep phone cool (${kotlin.math.round(warmTemp).toInt()}°C) · $awaitingScan remaining"
+                } else {
+                    "Paused to keep device cool · $awaitingScan remaining"
+                }
+                val coolProgress = SmartIndexProgress(
+                    isIndexing = false,
+                    scannedInRun = 0,
+                    totalInRun = totalRun,
+                    totalIndexedPhotos = alreadyIndexed,
+                    totalEligiblePhotos = totalEligible,
+                    remainingPhotos = awaitingScan,
+                    isRunningInBackground = false,
+                    isPausedByUser = false,
+                    statusText = coolMsg
+                )
+                _progress.value = coolProgress
+                onProgressUpdate?.invoke(coolProgress)
+                return@withContext ScanRunOutcome.PARTIAL_BATCH
+            }
+
             var milestonePending = false
             suspend fun flushPending() {
                 if (pendingIndexBatch.isEmpty() && pendingFacesBatch.isEmpty() && pendingBgMemoriesBatch.isEmpty() && pendingVlmReviewsBatch.isEmpty() && dirtyClusterIds.isEmpty()) return
@@ -4948,6 +5006,7 @@ class SmartRecognitionManager(
             val activeBlockedRef = java.util.concurrent.atomic.AtomicReference(blockedFolderIds)
             val stopPrefetch = java.util.concurrent.atomic.AtomicBoolean(false)
             val driveNetworkLostMidRun = java.util.concurrent.atomic.AtomicBoolean(false)
+            var deferredSemanticInRun = false
 
             // 2-slot bounded async prefetch pipeline: decodes local JPEGs / fetches Drive =s640
             // thumbnails up to 2 items ahead on IO while the CPU runs ONNX/ML Kit inference on the
@@ -4989,12 +5048,30 @@ class SmartRecognitionManager(
                                     driveNetworkLostMidRun.set(true)
                                 }
                             }
+                            val exifSignals = if (decoded != null) {
+                                extractPhotoExifSignals(candidateItem)
+                            } else {
+                                PhotoExifSignals.EMPTY
+                            }
+                            val contentSig = if (decoded != null && !candidateItem.isVideo && !candidateItem.isRaw) {
+                                computeFastContentSignature(candidateItem)
+                            } else {
+                                null
+                            }
                             if (stopPrefetch.get() || isScanStopRequested(shouldStop)) {
                                 decoded?.recycle()
                                 break
                             }
                             try {
-                                prefetchChannel.send(PrefetchedScanItem(candidateItem, bitmap = decoded, skippedBlocked = false))
+                                prefetchChannel.send(
+                                    PrefetchedScanItem(
+                                        item = candidateItem,
+                                        bitmap = decoded,
+                                        skippedBlocked = false,
+                                        exifSignals = exifSignals,
+                                        contentSignature = contentSig
+                                    )
+                                )
                             } catch (t: Throwable) {
                                 decoded?.recycle()
                                 throw t
@@ -5005,6 +5082,23 @@ class SmartRecognitionManager(
                     }
                 }
                 activePrefetchJob = producerJob
+                var lastBurstParentId: String? = null
+                var lastBurstEpochMs = 0L
+                var lastBurstW = 0
+                var lastBurstH = 0
+                var lastBurstDHash = 0L
+                var lastBurstSemanticBlob: ByteArray? = null
+                var lastSceneBurstParentId: String? = null
+                var lastSceneBurstEpochMs = 0L
+                var lastSceneBurstW = 0
+                var lastSceneBurstH = 0
+                var lastSceneBurstDHash = 0L
+                var lastSceneBurstOverview: SemanticSegmentationEngine.SceneOverview? = null
+                var lastThermalCheckMs = SystemClock.elapsedRealtime()
+                val exactDuplicateCache = object : LinkedHashMap<String, ExactDuplicateTemplate>(256, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ExactDuplicateTemplate>?): Boolean =
+                        size > 8_000
+                }
 
                 try {
                     for (prefetched in prefetchChannel) {
@@ -5033,8 +5127,12 @@ class SmartRecognitionManager(
                             if (processedInQueue > 0 && processedInQueue % BLOCKED_REFRESH_INTERVAL == 0) {
                                 activeBlockedRef.set(computeBlockedFolderIdsFromDb())
                             }
-                            // Cooperative thermal & battery pacing checked every 4 items (zero syscall overhead)
-                            if (processedInQueue > 0 && processedInQueue % THERMAL_CHECK_INTERVAL == 0) {
+                            // Cooperative thermal & battery-temperature pacing checked every 2 items or 1.5s
+                            val thermalNowMs = SystemClock.elapsedRealtime()
+                            if (processedInQueue > 0 &&
+                                (processedInQueue % 2 == 0 || thermalNowMs - lastThermalCheckMs >= 1_500L)
+                            ) {
+                                lastThermalCheckMs = thermalNowMs
                                 val thermalDelay = currentThermalThrottleDelayMs(runningInBackgroundService)
                                 if (thermalDelay == THERMAL_PAUSE_SENTINEL_MS) {
                                     stoppedForThermal = true
@@ -5044,6 +5142,7 @@ class SmartRecognitionManager(
                                         stoppedByUserOrSystem = true
                                         break
                                     }
+                                    lastThermalCheckMs = SystemClock.elapsedRealtime()
                                 }
                             }
                             if (prefetched.skippedBlocked || item.parentId in activeBlockedRef.get()) {
@@ -5072,6 +5171,59 @@ class SmartRecognitionManager(
                                 continue
                             }
 
+                            val itemDHash = if (!item.isVideo) computeBitmapPerceptualDHash64(bitmap) else 0L
+                            val dupKey = buildExactDuplicateCacheKey(
+                                contentSignature = prefetched.contentSignature,
+                                width = bitmap.width,
+                                height = bitmap.height,
+                                dHash = itemDHash
+                            )
+                            val cachedDuplicate = if (dupKey != null) exactDuplicateCache[dupKey] else null
+                            var acceptedFaces = 0
+                            if (cachedDuplicate != null) {
+                                val nowDup = System.currentTimeMillis()
+                                val clonedFaces = cloneFacesForExactDuplicate(
+                                    sourceFaces = cachedDuplicate.faces,
+                                    targetItemId = item.id,
+                                    targetEpochMs = item.createdTimeEpochMs
+                                )
+                                for (cf in clonedFaces) {
+                                    val pid = cf.personId ?: continue
+                                    val st = inMemoryClusters[pid]
+                                    if (st != null) {
+                                        val ent = st.entity
+                                        st.entity = ent.copy(
+                                            sampleCount = ent.sampleCount + 1,
+                                            updatedAtEpochMs = maxOf(ent.updatedAtEpochMs, nowDup),
+                                            minPhotoEpochMs = if (item.createdTimeEpochMs > 0L &&
+                                                (ent.minPhotoEpochMs <= 0L || item.createdTimeEpochMs < ent.minPhotoEpochMs)
+                                            ) item.createdTimeEpochMs else ent.minPhotoEpochMs,
+                                            maxPhotoEpochMs = if (item.createdTimeEpochMs > ent.maxPhotoEpochMs) {
+                                                item.createdTimeEpochMs
+                                            } else ent.maxPhotoEpochMs
+                                        )
+                                        dirtyClusterIds.add(pid)
+                                    }
+                                }
+                                acceptedFaces = clonedFaces.count { !isPetFaceId(it.faceId) }
+                                pendingFacesBatch.addAll(clonedFaces)
+                                if (cachedDuplicate.semanticBlob.isEmpty()) {
+                                    deferredSemanticInRun = true
+                                }
+                                pendingIndexBatch.add(
+                                    PhotoSmartIndexEntity(
+                                        itemId = item.id,
+                                        dateModifiedMs = item.createdTimeEpochMs,
+                                        faceCount = acceptedFaces,
+                                        labelsCsv = cachedDuplicate.labelsCsv,
+                                        labelSearchTokens = cachedDuplicate.labelSearchTokens,
+                                        isDriveItem = !item.isLocal,
+                                        indexedAtEpochMs = nowDup,
+                                        semanticEmbeddingBlob = cachedDuplicate.semanticBlob,
+                                        faceScanRevision = currentFaceScanRevision()
+                                    )
+                                )
+                            } else {
                             val inputImage = InputImage.fromBitmap(bitmap, 0)
                             val faceTask = faceDetector.process(inputImage)
                             val labelTask = imageLabeler.process(inputImage)
@@ -5105,25 +5257,94 @@ class SmartRecognitionManager(
                             val mergedObjects = mergePhotoLabels(rawMlLabels, wholeProbs, wholeAnimal)
                             val now = System.currentTimeMillis()
                             val skipYoungChildren = preferencesManager.latestPreferences.skipYoungChildrenInPeople
-                            var acceptedFaces = 0
+                            val vlmReviewCountBefore = pendingVlmReviewsBatch.size
 
                             val nearbyChildren = if (skipYoungChildren) emptyList() else burst.nearbyBoxes(item)
-                            val exifSignals = extractPhotoExifSignals(item)
-                            val sceneOverview = if (shouldRunSceneSegmentation(
-                                    detectedFaceCount = detectedFaces.size,
-                                    rawMlLabels = rawMlLabels,
-                                    wholeAnimal = wholeAnimal,
-                                    hasNearbyChildHint = nearbyChildren.isNotEmpty()
+                            val exifSignals = prefetched.exifSignals
+                            val needSceneSeg = shouldRunSceneSegmentation(
+                                detectedFaceCount = detectedFaces.size,
+                                rawMlLabels = rawMlLabels,
+                                wholeAnimal = wholeAnimal,
+                                hasNearbyChildHint = nearbyChildren.isNotEmpty()
+                            )
+                            val expectedSemanticDim = semanticSearchEngine.embeddingDim
+                            val cachedBurstBlobCheck = lastBurstSemanticBlob
+                            val canReuseBurstSem = !item.isVideo &&
+                                cachedBurstBlobCheck != null &&
+                                canReuseBurstSemanticEmbedding(
+                                    prevParentId = lastBurstParentId,
+                                    curParentId = item.parentId,
+                                    prevEpochMs = lastBurstEpochMs,
+                                    curEpochMs = item.createdTimeEpochMs,
+                                    prevWidth = lastBurstW,
+                                    prevHeight = lastBurstH,
+                                    curWidth = bitmap.width,
+                                    curHeight = bitmap.height,
+                                    prevDHash = lastBurstDHash,
+                                    curDHash = itemDHash,
+                                    prevSemanticBlob = cachedBurstBlobCheck,
+                                    expectedDim = expectedSemanticDim
                                 )
-                            ) {
-                                semanticSegmentationEngine.analyzeScene(bitmap)
+                            val canReuseBurstScene = needSceneSeg && !item.isVideo && canReuseBurstSceneOverview(
+                                prevParentId = lastSceneBurstParentId,
+                                curParentId = item.parentId,
+                                prevEpochMs = lastSceneBurstEpochMs,
+                                curEpochMs = item.createdTimeEpochMs,
+                                prevWidth = lastSceneBurstW,
+                                prevHeight = lastSceneBurstH,
+                                curWidth = bitmap.width,
+                                curHeight = bitmap.height,
+                                prevDHash = lastSceneBurstDHash,
+                                curDHash = itemDHash,
+                                hasPrevSceneOverview = lastSceneBurstOverview != null
+                            )
+                            val overlapSemanticOnGpu = needSceneSeg &&
+                                !canReuseBurstScene &&
+                                !canReuseBurstSem &&
+                                semanticSearchEngine.isAvailable &&
+                                shouldOverlapYoloAndSemantic(
+                                    isSemanticOnGpu = OnnxRuntimeSupport.isWebGpuActiveFor(semanticSearchEngine.currentVisionModelKey),
+                                    detectedMlFaceCount = detectedFaces.size,
+                                    isVideo = item.isVideo,
+                                    thermalStatus = readOsThermalStatus(),
+                                    batteryTempC = readBatteryTemperatureCelsius()
+                                )
+                            val precomputedSemanticDeferred = if (overlapSemanticOnGpu) {
+                                val scanBitmap = bitmap
+                                async(Dispatchers.Default) {
+                                    runCatching { semanticSearchEngine.encodeImage(scanBitmap) }.getOrNull()
+                                }
                             } else {
                                 null
                             }
-                            // Compute SigLIP 2 photo embedding & Media Provenance BEFORE groupDetection
-                            // so groupDetection.workingBitmap can never leak if encodeImage throws!
-                            val semanticBlob = semanticSearchEngine.encodeImage(bitmap) ?: ByteArray(0)
-                            val mediaProvenance = mediaProvenanceFor(item, bitmap, semanticBlob, exifSignals)
+                            var precomputedSemanticBlob: ByteArray? = null
+                            val sceneOverview = try {
+                                if (needSceneSeg) {
+                                    if (canReuseBurstScene) {
+                                        lastSceneBurstOverview
+                                    } else {
+                                        semanticSegmentationEngine.analyzeScene(bitmap)?.also { overview ->
+                                            if (!item.isVideo && itemDHash != 0L) {
+                                                lastSceneBurstParentId = item.parentId
+                                                lastSceneBurstEpochMs = item.createdTimeEpochMs
+                                                lastSceneBurstW = bitmap.width
+                                                lastSceneBurstH = bitmap.height
+                                                lastSceneBurstDHash = itemDHash
+                                                lastSceneBurstOverview = overview
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    null
+                                }.also {
+                                    if (precomputedSemanticDeferred != null) {
+                                        precomputedSemanticBlob = precomputedSemanticDeferred.await()
+                                    }
+                                }
+                            } catch (t: Throwable) {
+                                precomputedSemanticDeferred?.cancel()
+                                throw t
+                            }
                             val groupDetection = detectAllFacesWithGroupPass(
                                 baseBitmap = bitmap,
                                 item = item,
@@ -5133,114 +5354,185 @@ class SmartRecognitionManager(
                                 nearbyChildBoxes = nearbyChildren,
                                 sceneOverview = sceneOverview
                             )
+                            val semanticBlob: ByteArray
                             val processedHumanFaces: List<DetectedFaceEntity>
                             try {
-                                processedHumanFaces = processPhotoFaces(
-                                    bitmap = groupDetection.workingBitmap,
+                                val needsPetCheck = PetRecognitionEngine.shouldRunMultiPetLocalization(
+                                    wholeAnimal = wholeAnimal,
+                                    rawMlLabels = rawMlLabels,
+                                    humanFaceCount = groupDetection.candidates.size,
+                                    hasSemanticAnimals = sceneOverview?.animals?.isNotEmpty() == true
+                                )
+                                val deferSemantic = precomputedSemanticBlob == null && shouldDeferWholePhotoSemanticEncoding(
+                                    totalRunSize = totalRun,
+                                    detectedCandidateCount = groupDetection.candidates.size,
+                                    needsPetProcessing = needsPetCheck,
+                                    isLocalVideo = item.isLocal && item.isVideo
+                                )
+                                semanticBlob = if (deferSemantic) {
+                                    deferredSemanticInRun = true
+                                    ByteArray(0)
+                                } else {
+                                    val expectedDim = semanticSearchEngine.embeddingDim
+                                    val cachedBurstBlob = lastBurstSemanticBlob
+                                    if (!item.isVideo &&
+                                        precomputedSemanticBlob == null &&
+                                        cachedBurstBlob != null &&
+                                        canReuseBurstSemanticEmbedding(
+                                            prevParentId = lastBurstParentId,
+                                            curParentId = item.parentId,
+                                            prevEpochMs = lastBurstEpochMs,
+                                            curEpochMs = item.createdTimeEpochMs,
+                                            prevWidth = lastBurstW,
+                                            prevHeight = lastBurstH,
+                                            curWidth = bitmap.width,
+                                            curHeight = bitmap.height,
+                                            prevDHash = lastBurstDHash,
+                                            curDHash = itemDHash,
+                                            prevSemanticBlob = cachedBurstBlob,
+                                            expectedDim = expectedDim
+                                        )
+                                    ) {
+                                        cachedBurstBlob.copyOf()
+                                    } else {
+                                        val encoded = precomputedSemanticBlob
+                                            ?: semanticSearchEngine.encodeImage(bitmap)
+                                            ?: ByteArray(0)
+                                        if (!item.isVideo && expectedDim > 0 && encoded.size == expectedDim) {
+                                            lastBurstParentId = item.parentId
+                                            lastBurstEpochMs = item.createdTimeEpochMs
+                                            lastBurstW = bitmap.width
+                                            lastBurstH = bitmap.height
+                                            lastBurstDHash = itemDHash
+                                            lastBurstSemanticBlob = encoded
+                                        }
+                                        encoded
+                                    }
+                                }
+                                val mediaProvenance = mediaProvenanceFor(item, bitmap, semanticBlob, exifSignals)
+                                processedHumanFaces = if (groupDetection.candidates.isEmpty()) {
+                                    emptyList()
+                                } else {
+                                    processPhotoFaces(
+                                        bitmap = groupDetection.workingBitmap,
+                                        item = item,
+                                        candidates = groupDetection.candidates,
+                                        isGroupScene = groupDetection.isGroupScene,
+                                        now = now,
+                                        clusters = inMemoryClusters,
+                                        dirtyClusterIds = dirtyClusterIds,
+                                        wholePhotoAnimal = wholeAnimal,
+                                        wholePhotoMlLabels = rawMlLabels,
+                                        savedMemoryLookup = savedMemoryLookup,
+                                        skipYoungChildren = skipYoungChildren,
+                                        photoCity = locByItemId[item.id]?.city,
+                                        photoLatitude = locByItemId[item.id]?.latitude,
+                                        photoLongitude = locByItemId[item.id]?.longitude,
+                                        sceneOverview = sceneOverview,
+                                        precomputedSaliencyMap = groupDetection.precomputedSaliencyMap,
+                                        outBackgroundMemories = pendingBgMemoriesBatch,
+                                        outPendingVlmReviews = pendingVlmReviewsBatch,
+                                        mediaProvenance = mediaProvenance,
+                                        semanticBlob = semanticBlob,
+                                        exifSignals = exifSignals
+                                    )
+                                }
+                                acceptedFaces = processedHumanFaces.size
+                                if (!skipYoungChildren) recordChildLocation(burst, item, processedHumanFaces, inMemoryClusters)
+                                pendingFacesBatch.addAll(processedHumanFaces)
+
+                                // Multi-pet detection (dogs, cats, bunnies, hamsters/guinea pigs, pet parrots — multiple per photo!)
+                                val humanBoxes = processedHumanFaces.map {
+                                    PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
+                                }
+                                val ownerAdultIds = processedHumanFaces.mapNotNullTo(HashSet()) { f ->
+                                    val pid = f.personId ?: return@mapNotNullTo null
+                                    val st = inMemoryClusters[pid]
+                                    if (st != null && !st.entity.isPet && !st.resolvedAgeBand().isYouth) pid else null
+                                }
+                                val processedPets = processDomesticPets(
+                                    bitmap = bitmap,
                                     item = item,
-                                    candidates = groupDetection.candidates,
-                                    isGroupScene = groupDetection.isGroupScene,
+                                    wholeProbs = wholeProbs,
+                                    wholeAnimal = wholeAnimal,
+                                    rawMlLabels = rawMlLabels,
                                     now = now,
                                     clusters = inMemoryClusters,
                                     dirtyClusterIds = dirtyClusterIds,
-                                    wholePhotoAnimal = wholeAnimal,
-                                    wholePhotoMlLabels = rawMlLabels,
                                     savedMemoryLookup = savedMemoryLookup,
-                                    skipYoungChildren = skipYoungChildren,
+                                    humanFaceBoxes = humanBoxes,
+                                    coOccurringAdultIds = ownerAdultIds,
                                     photoCity = locByItemId[item.id]?.city,
                                     photoLatitude = locByItemId[item.id]?.latitude,
                                     photoLongitude = locByItemId[item.id]?.longitude,
                                     sceneOverview = sceneOverview,
-                                    precomputedSaliencyMap = groupDetection.precomputedSaliencyMap,
-                                    outBackgroundMemories = pendingBgMemoriesBatch,
-                                    outPendingVlmReviews = pendingVlmReviewsBatch,
-                                    mediaProvenance = mediaProvenance,
-                                    semanticBlob = semanticBlob,
-                                    exifSignals = exifSignals
+                                    sceneSemanticInt8 = semanticBlob,
+                                    mediaProvenance = mediaProvenance
                                 )
-                                acceptedFaces = processedHumanFaces.size
-                                if (!skipYoungChildren) recordChildLocation(burst, item, processedHumanFaces, inMemoryClusters)
-                                pendingFacesBatch.addAll(processedHumanFaces)
+                                pendingFacesBatch.addAll(processedPets)
+
+                                var extraVideoPets: List<DetectedFaceEntity> = emptyList()
+                                // Multi-frame local video sampling catches people & pets entering mid-video!
+                                if (item.isLocal && item.isVideo) {
+                                    val seenIdsInVideo = HashSet<String>(processedHumanFaces.size + processedPets.size).apply {
+                                        processedHumanFaces.mapNotNullTo(this) { it.personId }
+                                        processedPets.mapNotNullTo(this) { it.personId }
+                                    }
+                                    val extraVideoDetections = scanAdditionalVideoFrames(
+                                        item = item,
+                                        now = now,
+                                        clusters = inMemoryClusters,
+                                        dirtyClusterIds = dirtyClusterIds,
+                                        savedMemoryLookup = savedMemoryLookup,
+                                        skipYoungChildren = skipYoungChildren,
+                                        photoCity = locByItemId[item.id]?.city,
+                                        photoLatitude = locByItemId[item.id]?.latitude,
+                                        photoLongitude = locByItemId[item.id]?.longitude,
+                                        alreadyAssignedPersonIds = seenIdsInVideo,
+                                        mediaProvenance = mediaProvenance,
+                                        openingFrameDHash = itemDHash
+                                    )
+                                    extraVideoPets = extraVideoDetections.filter { isPetFaceId(it.faceId) }
+                                    acceptedFaces += extraVideoDetections.count { !isPetFaceId(it.faceId) }
+                                    pendingFacesBatch.addAll(extraVideoDetections)
+                                }
+
+                                val finalLabels = enrichLabelsWithDetectedPets(
+                                    mergedObjects,
+                                    processedPets + extraVideoPets,
+                                    inMemoryClusters
+                                )
+                                val labelsCsv = finalLabels.displayLabels.joinToString(",")
+                                if (dupKey != null &&
+                                    !item.isVideo &&
+                                    pendingVlmReviewsBatch.size == vlmReviewCountBefore
+                                ) {
+                                    exactDuplicateCache[dupKey] = ExactDuplicateTemplate(
+                                        labelsCsv = labelsCsv,
+                                        labelSearchTokens = finalLabels.searchTokens,
+                                        semanticBlob = semanticBlob,
+                                        faces = processedHumanFaces + processedPets
+                                    )
+                                }
+                                pendingIndexBatch.add(
+                                    PhotoSmartIndexEntity(
+                                        itemId = item.id,
+                                        dateModifiedMs = item.createdTimeEpochMs,
+                                        faceCount = acceptedFaces,
+                                        labelsCsv = labelsCsv,
+                                        labelSearchTokens = finalLabels.searchTokens,
+                                        isDriveItem = !item.isLocal,
+                                        indexedAtEpochMs = now,
+                                        semanticEmbeddingBlob = semanticBlob,
+                                        faceScanRevision = currentFaceScanRevision()
+                                    )
+                                )
                             } finally {
                                 if (groupDetection.ownsWorkingBitmap) {
                                     groupDetection.workingBitmap.recycle()
                                 }
                             }
-
-                            // Multi-pet detection (dogs, cats, bunnies, hamsters/guinea pigs, pet parrots — multiple per photo!)
-                            val humanBoxes = processedHumanFaces.map {
-                                PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
                             }
-                            val ownerAdultIds = processedHumanFaces.mapNotNullTo(HashSet()) { f ->
-                                val pid = f.personId ?: return@mapNotNullTo null
-                                val st = inMemoryClusters[pid]
-                                if (st != null && !st.entity.isPet && !st.resolvedAgeBand().isYouth) pid else null
-                            }
-                            val processedPets = processDomesticPets(
-                                bitmap = bitmap,
-                                item = item,
-                                wholeProbs = wholeProbs,
-                                wholeAnimal = wholeAnimal,
-                                rawMlLabels = rawMlLabels,
-                                now = now,
-                                clusters = inMemoryClusters,
-                                dirtyClusterIds = dirtyClusterIds,
-                                savedMemoryLookup = savedMemoryLookup,
-                                humanFaceBoxes = humanBoxes,
-                                coOccurringAdultIds = ownerAdultIds,
-                                photoCity = locByItemId[item.id]?.city,
-                                photoLatitude = locByItemId[item.id]?.latitude,
-                                photoLongitude = locByItemId[item.id]?.longitude,
-                                sceneOverview = sceneOverview,
-                                sceneSemanticInt8 = semanticBlob,
-                                mediaProvenance = mediaProvenance
-                            )
-                            pendingFacesBatch.addAll(processedPets)
-
-                            var extraVideoPets: List<DetectedFaceEntity> = emptyList()
-                            // Multi-frame local video sampling catches people & pets entering mid-video!
-                            if (item.isLocal && item.isVideo) {
-                                val seenIdsInVideo = HashSet<String>(processedHumanFaces.size + processedPets.size).apply {
-                                    processedHumanFaces.mapNotNullTo(this) { it.personId }
-                                    processedPets.mapNotNullTo(this) { it.personId }
-                                }
-                                val extraVideoDetections = scanAdditionalVideoFrames(
-                                    item = item,
-                                    now = now,
-                                    clusters = inMemoryClusters,
-                                    dirtyClusterIds = dirtyClusterIds,
-                                    savedMemoryLookup = savedMemoryLookup,
-                                    skipYoungChildren = skipYoungChildren,
-                                    photoCity = locByItemId[item.id]?.city,
-                                    photoLatitude = locByItemId[item.id]?.latitude,
-                                    photoLongitude = locByItemId[item.id]?.longitude,
-                                    alreadyAssignedPersonIds = seenIdsInVideo,
-                                    mediaProvenance = mediaProvenance,
-                                    openingFrameDHash = computeBitmapPerceptualDHash64(bitmap)
-                                )
-                                extraVideoPets = extraVideoDetections.filter { isPetFaceId(it.faceId) }
-                                acceptedFaces += extraVideoDetections.count { !isPetFaceId(it.faceId) }
-                                pendingFacesBatch.addAll(extraVideoDetections)
-                            }
-
-                            val finalLabels = enrichLabelsWithDetectedPets(
-                                mergedObjects,
-                                processedPets + extraVideoPets,
-                                inMemoryClusters
-                            )
-                            pendingIndexBatch.add(
-                                PhotoSmartIndexEntity(
-                                    itemId = item.id,
-                                    dateModifiedMs = item.createdTimeEpochMs,
-                                    faceCount = acceptedFaces,
-                                    labelsCsv = finalLabels.displayLabels.joinToString(","),
-                                    labelSearchTokens = finalLabels.searchTokens,
-                                    isDriveItem = !item.isLocal,
-                                    indexedAtEpochMs = now,
-                                    semanticEmbeddingBlob = semanticBlob,
-                                    faceScanRevision = currentFaceScanRevision()
-                                )
-                            )
 
                             processedInQueue++
                             newlyIndexedCount++
@@ -5356,16 +5648,37 @@ class SmartRecognitionManager(
             val waitingForDrive = backfillOutcome.waitingForDrive ||
                 driveNetworkLostMidRun.get() ||
                 (!canFetchOnlineDrive && filteredByNetwork.size < unindexedAll.size)
+            val semanticPendingCount = if (finalRemaining == 0 &&
+                !pausedNow &&
+                !stoppedForThermal &&
+                !stoppedForWifi &&
+                !waitingForDrive &&
+                deferredSemanticInRun &&
+                semanticSearchEngine.isAvailable
+            ) {
+                smartDao.getItemIdsNeedingSemanticEmbedding(semanticSearchEngine.embeddingDim).size
+            } else {
+                0
+            }
+            val reportedRemaining = if (semanticPendingCount > 0) semanticPendingCount else finalRemaining
             val pausedByUser = userScanPaused
             val finalStatus = when {
-                pausedByUser -> buildPausedStatusText(finalRemaining)
-                stoppedForThermal && finalRemaining > 0 && isBatteryTooLowForBackgroundScan() ->
-                    "Paused · battery low, continues while charging · $finalRemaining remaining"
-                stoppedForThermal && finalRemaining > 0 -> "Paused to keep device cool · $finalRemaining remaining"
-                pausedNow && finalRemaining > 0 -> "Paused · $finalRemaining remaining"
+                pausedByUser -> buildPausedStatusText(reportedRemaining)
+                stoppedForThermal && reportedRemaining > 0 && isBatteryTooLowForBackgroundScan() ->
+                    "Paused · battery low, continues while charging · $reportedRemaining remaining"
+                stoppedForThermal && reportedRemaining > 0 -> {
+                    val tempC = readBatteryTemperatureCelsius()
+                    if (tempC >= 37f) {
+                        "Paused to keep phone cool (${kotlin.math.round(tempC).toInt()}°C) · $reportedRemaining remaining"
+                    } else {
+                        "Paused to keep device cool · $reportedRemaining remaining"
+                    }
+                }
+                pausedNow && reportedRemaining > 0 -> "Paused · $reportedRemaining remaining"
                 stoppedForWifi -> "Paused · resumes automatically on Wi-Fi"
                 waitingForDrive -> "Waiting for a connection to scan Drive items"
-                finalRemaining > 0 -> "$finalRemaining items still need scanning"
+                semanticPendingCount > 0 -> "People & pets ready · indexing visual search ($semanticPendingCount remaining)"
+                reportedRemaining > 0 -> "$reportedRemaining items still need scanning"
                 else -> null
             }
             val finalProgress = SmartIndexProgress(
@@ -5374,7 +5687,7 @@ class SmartRecognitionManager(
                 totalInRun = totalRun,
                 totalIndexedPhotos = (alreadyIndexed + newlyIndexedCount).coerceAtMost(totalEligible),
                 totalEligiblePhotos = totalEligible,
-                remainingPhotos = finalRemaining,
+                remainingPhotos = reportedRemaining,
                 isRunningInBackground = false,
                 isPausedByUser = pausedByUser,
                 statusText = finalStatus
@@ -5387,7 +5700,8 @@ class SmartRecognitionManager(
                 pausedNow -> ScanRunOutcome.SYSTEM_INTERRUPTED
                 stoppedForThermal -> ScanRunOutcome.PARTIAL_BATCH
                 stoppedForWifi || waitingForDrive -> ScanRunOutcome.WAITING_FOR_WIFI
-                finalRemaining == 0 -> ScanRunOutcome.COMPLETED_ALL
+                semanticPendingCount > 0 -> ScanRunOutcome.PARTIAL_BATCH
+                reportedRemaining == 0 -> ScanRunOutcome.COMPLETED_ALL
                 else -> ScanRunOutcome.PARTIAL_BATCH
             }
             if (finalOutcome == ScanRunOutcome.COMPLETED_ALL) {
@@ -5447,7 +5761,16 @@ class SmartRecognitionManager(
     private data class PrefetchedScanItem(
         val item: MediaItem,
         val bitmap: Bitmap?,
-        val skippedBlocked: Boolean
+        val skippedBlocked: Boolean,
+        val exifSignals: PhotoExifSignals = PhotoExifSignals.EMPTY,
+        val contentSignature: String? = null
+    )
+
+    private data class ExactDuplicateTemplate(
+        val labelsCsv: String,
+        val labelSearchTokens: String,
+        val semanticBlob: ByteArray,
+        val faces: List<DetectedFaceEntity>
     )
 
     private data class GroupDetectionResult(
@@ -5633,16 +5956,7 @@ class SmartRecognitionManager(
             }
 
             fun runBothOn(bmp: Bitmap) {
-                val mlFaces = runCatching {
-                    Tasks.await(
-                        faceDetector.process(InputImage.fromBitmap(bmp, 0)),
-                        ML_TIMEOUT_SEC,
-                        TimeUnit.SECONDS
-                    )
-                }.getOrDefault(emptyList())
-                for (face in mlFaces) {
-                    unpadAndAdd(FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.85f))
-                }
+                val mlTask = faceDetector.process(InputImage.fromBitmap(bmp, 0))
                 val blazeFaces = blazeFaceDetector.detectCandidates(
                     bitmap = bmp,
                     minScore = 0.58f,
@@ -5656,6 +5970,12 @@ class SmartRecognitionManager(
                 val scrfdFaces = scrfdDetector.detectPhoto(bmp, minScore = 0.56f).orEmpty()
                 for (sf in scrfdFaces) {
                     unpadAndAdd(sf.copy(sourceTileScale = 0.85f))
+                }
+                val mlFaces = runCatching {
+                    Tasks.await(mlTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                }.getOrDefault(emptyList())
+                for (face in mlFaces) {
+                    unpadAndAdd(FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.85f))
                 }
             }
 
@@ -5801,19 +6121,7 @@ class SmartRecognitionManager(
             val invX = sw.toFloat() / tw.toFloat()
             val invY = sh.toFloat() / th.toFloat()
             val collected = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(8)
-            val mlFaces = runCatching {
-                Tasks.await(
-                    faceDetector.process(InputImage.fromBitmap(lifted, 0)),
-                    ML_TIMEOUT_SEC,
-                    TimeUnit.SECONDS
-                )
-            }.getOrDefault(emptyList())
-            for (face in mlFaces) {
-                collected.add(
-                    FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.9f)
-                        .scaledTo(invX, invY)
-                )
-            }
+            val mlTask = faceDetector.process(InputImage.fromBitmap(lifted, 0))
             val blazeFaces = blazeFaceDetector.detectCandidates(
                 bitmap = lifted,
                 minScore = 0.60f,
@@ -5829,6 +6137,15 @@ class SmartRecognitionManager(
             ).orEmpty()
             for (sf in scrfdLifted) {
                 collected.add(sf.copy(sourceTileScale = 0.9f).scaledTo(invX, invY))
+            }
+            val mlFaces = runCatching {
+                Tasks.await(mlTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+            }.getOrDefault(emptyList())
+            for (face in mlFaces) {
+                collected.add(
+                    FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.9f)
+                        .scaledTo(invX, invY)
+                )
             }
             collected
         } finally {
@@ -5873,7 +6190,8 @@ class SmartRecognitionManager(
         stopOnFirstHit: Boolean,
         neutralizeColorCast: Boolean = false,
         paddedCanvas: Boolean = false,
-        minBlazeScore: Float = if (neutralizeColorCast) 0.54f else 0.60f
+        minBlazeScore: Float = if (neutralizeColorCast) 0.54f else 0.60f,
+        lightweightProbeFirst: Boolean = false
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate> {
         val sw = source.width
         val sh = source.height
@@ -5882,7 +6200,11 @@ class SmartRecognitionManager(
         // Sideways 90°/180° group photos (e.g. 4 friends lying sideways on grass) need higher
         // resolution (>= 1080px) so individual faces stay crisp and sunglasses faces aren't lost!
         val hasQuarterTurn = anglesDeg.any { kotlin.math.abs(it) >= 60f }
-        val targetCap = if (hasQuarterTurn) 1080f else 720f
+        val targetCap = when {
+            lightweightProbeFirst -> 640f
+            hasQuarterTurn -> 1080f
+            else -> 720f
+        }
         val scale = if (maxDim > targetCap) targetCap / maxDim else 1f
         val tw = (sw * scale).toInt().coerceAtLeast(120)
         val th = (sh * scale).toInt().coerceAtLeast(120)
@@ -5950,24 +6272,45 @@ class SmartRecognitionManager(
                             sourceTileScale = 0.9f
                         )
                     )
-                    if (kotlin.math.abs(angleDeg) == 90f) {
-                        val rotScrfd = scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
-                        if (rotScrfd != null) {
-                            rawFound.addAll(rotScrfd)
-                        } else {
-                            yuNetDetector.detectPhoto(rotated)?.map { it.copy(sourceTileScale = 0.9f) }?.let(rawFound::addAll)
+                    if (lightweightProbeFirst) {
+                        val mlFaces = runCatching {
+                            Tasks.await(mlTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                        }.getOrDefault(emptyList())
+                        for (face in mlFaces) {
+                            rawFound.add(
+                                FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.9f)
+                            )
                         }
-                    } else if (kotlin.math.abs(angleDeg) in 20f..45f || kotlin.math.abs(angleDeg) == 180f) {
-                        scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
-                            ?.let(rawFound::addAll)
-                    }
-                    val mlFaces = runCatching {
-                        Tasks.await(mlTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
-                    }.getOrDefault(emptyList())
-                    for (face in mlFaces) {
-                        rawFound.add(
-                            FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.9f)
-                        )
+                        if (rawFound.isNotEmpty() &&
+                            (kotlin.math.abs(angleDeg) == 90f || kotlin.math.abs(angleDeg) in 20f..45f || kotlin.math.abs(angleDeg) == 180f)
+                        ) {
+                            val rotScrfd = scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
+                            if (rotScrfd != null) {
+                                rawFound.addAll(rotScrfd)
+                            } else if (kotlin.math.abs(angleDeg) == 90f) {
+                                yuNetDetector.detectPhoto(rotated)?.map { it.copy(sourceTileScale = 0.9f) }?.let(rawFound::addAll)
+                            }
+                        }
+                    } else {
+                        if (kotlin.math.abs(angleDeg) == 90f) {
+                            val rotScrfd = scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
+                            if (rotScrfd != null) {
+                                rawFound.addAll(rotScrfd)
+                            } else {
+                                yuNetDetector.detectPhoto(rotated)?.map { it.copy(sourceTileScale = 0.9f) }?.let(rawFound::addAll)
+                            }
+                        } else if (kotlin.math.abs(angleDeg) in 20f..45f || kotlin.math.abs(angleDeg) == 180f) {
+                            scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
+                                ?.let(rawFound::addAll)
+                        }
+                        val mlFaces = runCatching {
+                            Tasks.await(mlTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
+                        }.getOrDefault(emptyList())
+                        for (face in mlFaces) {
+                            rawFound.add(
+                                FaceEmbeddingEngine.DetectedFaceCandidate.fromMlKitFace(face, sourceTileScale = 0.9f)
+                            )
+                        }
                     }
                     if (rawFound.isEmpty()) continue
 
@@ -6536,6 +6879,7 @@ class SmartRecognitionManager(
 
         val rescueCandidates = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(pass1Candidates.size + 10)
         rescueCandidates.addAll(pass1Candidates)
+        val hasNeonColorCast = hasExtremeColorCast(baseBitmap)
 
         // Trade network size for sampling density on distant groups. Preserve the flagship
         // portrait pass for mixed scales, deep scans, low-memory hosts and inconclusive runs.
@@ -6547,14 +6891,32 @@ class SmartRecognitionManager(
             baseBitmap, minScore = ScrfdFaceDecoder.RESCUE_MIN_SCORE,
             contentSize = ScrfdFaceDetector.GROUP_SIZE, inputSize = ScrfdFaceDetector.GROUP_SIZE
         ) else null
+        val skipScrfdAfterFastProbe = groupHits == null &&
+            shouldProbeBlazeFaceBeforeScrfd(
+                forceDeepRescue = forceDeepRescue,
+                pass1FaceCount = pass1Candidates.size,
+                scenePersonCount = sceneOverview?.persons?.size ?: 0,
+                hasBabyCue = hasBabyCue,
+                hasHumanOrGroupCue = hasHumanOrGroupCue,
+                hasDistantHumanCue = hasDistantHumanCue,
+                hasNearbyChildHint = nearbyChildBoxes.isNotEmpty(),
+                hasNeonColorCast = hasNeonColorCast,
+                rawMlLabels = wholePhotoMlLabels,
+                wholeAnimal = wholePhotoAnimal
+            ) &&
+            blazeFaceDetector.detectCandidates(baseBitmap, minScore = 0.56f).isEmpty()
         val primaryHits = groupHits?.takeIf { hits ->
             hits.count { (it.scrfdConfidence ?: 0f) >= ScrfdFaceDecoder.DEFAULT_MIN_SCORE } >= 3 &&
                 hits.none { it.width >= baseW * 0.12f }
-        } ?: scrfdDetector.detectPhoto(
-            baseBitmap,
-            minScore = ScrfdFaceDecoder.RESCUE_MIN_SCORE,
-            allowHalfScaleOnEmpty = hasHumanOrGroupCue || hasDistantHumanCue || hasBabyCue
-        )
+        } ?: if (skipScrfdAfterFastProbe) {
+            emptyList()
+        } else {
+            scrfdDetector.detectPhoto(
+                baseBitmap,
+                minScore = ScrfdFaceDecoder.RESCUE_MIN_SCORE,
+                allowHalfScaleOnEmpty = hasHumanOrGroupCue || hasDistantHumanCue || hasBabyCue
+            )
+        }
         // Deep scans retain the normal portrait pass. Standard scans also invoke the guarded 960px
         // detail pass on confirmed multi-person group photos with small faces so back rows aren't missed.
         val groupPeopleCount = maxOf(
@@ -6652,23 +7014,38 @@ class SmartRecognitionManager(
                 !hasBabyCue &&
                 (sceneOverview == null || sceneOverview.persons.isEmpty())
             )
-        val hasNeonColorCast = hasExtremeColorCast(baseBitmap)
+        val sceneRanAndFoundZeroPersons = sceneOverview != null && sceneOverview.persons.isEmpty()
         if (sceneOverview?.persons.isNullOrEmpty() && isPureNonSubjectScene(wholePhotoMlLabels) &&
             shouldSkipMultiPassFaceRescue(
                 rescueCandidates.size, forceDeepRescue, hasBabyCue, hasHumanOrGroupCue,
-                hasDistantHumanCue, nearbyChildBoxes.isNotEmpty(), hasScenePersons, false,
+                hasDistantHumanCue, nearbyChildBoxes.isNotEmpty(), hasScenePersons, sceneRanAndFoundZeroPersons,
                 hasNeonColorCast, wholePhotoMlLabels, wholePhotoAnimal
             )
         ) {
             emitTrace { "SKIP_EMPTY_ROTATIONS" }
             return GroupDetectionResult(baseBitmap, ownsWorkingBitmap = false, candidates = emptyList(), isGroupScene = false)
         }
+        val useLightweightQuarterProbe = rescueCandidates.isEmpty() &&
+            sceneRanAndFoundZeroPersons &&
+            !forceDeepRescue &&
+            !hasHumanOrGroupCue &&
+            !hasDistantHumanCue &&
+            !hasBabyCue &&
+            !hasNeonColorCast &&
+            nearbyChildBoxes.isEmpty()
         val checkedQuarterTurns = !item.isVideo && !isClearNonHumanForQuarterTurn && (
             rescueCandidates.isEmpty() ||
                 rescueCandidates.any { kotlin.math.abs(it.eulerZ) >= 55f }
             )
         if (checkedQuarterTurns) {
-            rescueCandidates.addAll(runRotatedRescueFacePass(baseBitmap, floatArrayOf(-90f, 90f), stopOnFirstHit = false))
+            rescueCandidates.addAll(
+                runRotatedRescueFacePass(
+                    source = baseBitmap,
+                    anglesDeg = floatArrayOf(-90f, 90f),
+                    stopOnFirstHit = false,
+                    lightweightProbeFirst = useLightweightQuarterProbe
+                )
+            )
         }
         if (rescueCandidates.isEmpty() && !forceDeepRescue && !hasNeonColorCast && !hasBabyCue && !hasHumanOrGroupCue && !hasDistantHumanCue &&
             SmartObjectVocabulary.isPrintedObjectOrConfectionCrop(wholePhotoMlLabels, emptyList())
@@ -6686,7 +7063,7 @@ class SmartRecognitionManager(
                 hasDistantHumanCue = hasDistantHumanCue,
                 hasNearbyChildHint = nearbyChildBoxes.isNotEmpty(),
                 hasScenePersons = hasScenePersons,
-                sceneRanAndFoundZeroPersons = false,
+                sceneRanAndFoundZeroPersons = sceneRanAndFoundZeroPersons,
                 hasNeonColorCast = hasNeonColorCast,
                 rawMlLabels = wholePhotoMlLabels,
                 wholeAnimal = wholePhotoAnimal
@@ -6729,7 +7106,6 @@ class SmartRecognitionManager(
             rescueCandidates.addAll(runShadowLiftFacePass(baseBitmap))
         }
 
-        val sceneRanAndFoundZeroPersons = sceneOverview != null && sceneOverview.persons.isEmpty()
         val hasOutdoorHumanActivity = hasScenePersons || hasHumanOrGroupCue || (
             (wholePhotoAnimal?.animalMass ?: 0f) < 0.75f &&
                 wholePhotoMlLabels.any { (lbl, conf) ->
@@ -8896,11 +9272,15 @@ class SmartRecognitionManager(
             ) + FaceClusteringEngine.neuralNormQualityBonus(rawFeatureNorm, isFlagshipR50)).coerceIn(0f, 1f)
             // Hair-occluded crops (e.g. bangs/wig covering eyes) can never beat a clean portrait for cover!
             val quality = if (isHairOnlyCrop) minOf(rawQuality, 0.18f) else rawQuality
-            val wantDeepBodyReId = !item.isVideo &&
-                mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
-                ((activeScene?.persons?.size ?: 0) >= 2 || gate1Size >= 2 || kotlin.math.abs(cand.eulerY) >= 20f ||
-                    sharpnessScore < 14f || (isFlagshipR50 && rawFeatureNorm < 20f) || positiveAnchor?.isUserAssigned == true) &&
-                petVisualEngine.ensureDinoReady()
+            val wantDeepBodyReId = shouldExtractDeepBodyReId(
+                isVideo = item.isVideo,
+                mediaProvenance = mediaProvenance,
+                absEulerY = kotlin.math.abs(cand.eulerY),
+                sharpnessScore = sharpnessScore,
+                isFlagshipR50 = isFlagshipR50,
+                rawFeatureNorm = rawFeatureNorm,
+                isSideProfileOnly = isSideProfileOnly
+            ) && petVisualEngine.ensureDinoReady()
             val torsoDescriptor = extractTorsoClothingDescriptor(
                 source = bitmap,
                 cand = cand,
@@ -9179,15 +9559,18 @@ class SmartRecognitionManager(
         }
 
         // Gate 3: Canonical 5-point InsightFace aligned ArcFace embedding + zero-cost FIQA norm.
-        val useEnhancedTta = ageBand.isYouth ||
-            cand.width < 68f ||
-            kotlin.math.abs(cand.eulerY) >= 24f ||
-            hasNeonFaceCast ||
-            !cand.hasClassification
+        val useEnhancedTta = shouldUseEnhancedFaceTta(
+            isYouth = ageBand.isYouth,
+            faceWidthPx = cand.width,
+            absEulerY = kotlin.math.abs(cand.eulerY),
+            absEulerZ = kotlin.math.abs(cand.eulerZ),
+            hasNeonFaceCast = hasNeonFaceCast,
+            isAdaFace101Active = faceEngine.isAdaFace101Active
+        )
         val alreadyHiResEnoughForAlignment = maxOf(bitmap.width, bitmap.height) >= GROUP_HI_RES_SCAN_DIMENSION_PX &&
             cand.width >= 56f
         val detail = if (confirmedFace && !faceIsOnFlatSurface && !alreadyHiResEnoughForAlignment &&
-            cand.width in 20f..96f && (gate1Size <= 8 || (gate1Size <= 20 && cand.width <= 72f)) &&
+            cand.width in 20f..64f && (gate1Size <= 8 || (gate1Size <= 20 && cand.width <= 64f)) &&
             (cand.scrfdConfidence ?: 0f) >= 0.72f
         ) decodeLocalDetail(item, bitmap, detectedBox, padding = 0.75f) else null
         val rawEmbResult = (if (detail != null) {
@@ -9397,11 +9780,20 @@ class SmartRecognitionManager(
             faceBox = detectedBox,
             isDepthFlatPlane = isDepthFlatPlane,
             hasStrongLivingCorroboration = hasStrongLivingCorroboration,
-            allowTightFastPath = hasStrongLivingCorroboration &&
-                yoloPersonScore >= 0.72f &&
-                depthProves3dRelief &&
-                !deferredDepictedVeto &&
-                !hasPrintCue,
+            allowTightFastPath = shouldAllowSiglipTightFastPath(
+                hasStrongLivingCorroboration = hasStrongLivingCorroboration,
+                yoloPersonScore = yoloPersonScore,
+                depthProves3dRelief = depthProves3dRelief,
+                hasDepthMap = depthSubjectMap != null,
+                isDepthFlatPlane = isDepthFlatPlane,
+                isFlushOrRecessedInWall = depthFlatMetrics?.isFlushOrRecessedInWall == true,
+                faceRelWidth = detectedBox.width,
+                deferredDepictedVeto = deferredDepictedVeto,
+                hasPrintCue = hasPrintCue,
+                deferredLocalToyVeto = deferredLocalToyVeto,
+                deferredNonHumanVeto = deferredNonHumanVeto,
+                deferredInsideAnimalVeto = deferredInsideAnimalVeto
+            ),
             rollDegrees = uprightJuryRollDeg
         )
         if (juryEval == null) {
@@ -13335,6 +13727,12 @@ class SmartRecognitionManager(
         scanEstimate = ScanEstimate()
         var processed = 0
         val totalEligible = allEligible.size
+        var lastBurstParentId: String? = null
+        var lastBurstEpochMs = 0L
+        var lastBurstW = 0
+        var lastBurstH = 0
+        var lastBurstDHash = 0L
+        var lastBurstSemanticBlob: ByteArray? = null
 
         suspend fun flushSemanticBatch() {
             if (pendingUpdates.isEmpty()) return
@@ -13358,8 +13756,44 @@ class SmartRecognitionManager(
 
             val bitmap = decodeScanBitmap(item) ?: continue
             try {
-                val blob = semanticSearchEngine.encodeImage(bitmap)
-                if (blob != null && blob.size == semanticSearchEngine.embeddingDim) {
+                val expectedDim = semanticSearchEngine.embeddingDim
+                val curDHash = if (!item.isVideo && expectedDim > 0) {
+                    computeBitmapPerceptualDHash64(bitmap)
+                } else {
+                    0L
+                }
+                val cachedBurstBlob = lastBurstSemanticBlob
+                val blob = if (!item.isVideo &&
+                    cachedBurstBlob != null &&
+                    canReuseBurstSemanticEmbedding(
+                        prevParentId = lastBurstParentId,
+                        curParentId = item.parentId,
+                        prevEpochMs = lastBurstEpochMs,
+                        curEpochMs = item.createdTimeEpochMs,
+                        prevWidth = lastBurstW,
+                        prevHeight = lastBurstH,
+                        curWidth = bitmap.width,
+                        curHeight = bitmap.height,
+                        prevDHash = lastBurstDHash,
+                        curDHash = curDHash,
+                        prevSemanticBlob = cachedBurstBlob,
+                        expectedDim = expectedDim
+                    )
+                ) {
+                    cachedBurstBlob.copyOf()
+                } else {
+                    semanticSearchEngine.encodeImage(bitmap)?.also { encoded ->
+                        if (!item.isVideo && expectedDim > 0 && encoded.size == expectedDim) {
+                            lastBurstParentId = item.parentId
+                            lastBurstEpochMs = item.createdTimeEpochMs
+                            lastBurstW = bitmap.width
+                            lastBurstH = bitmap.height
+                            lastBurstDHash = curDHash
+                            lastBurstSemanticBlob = encoded
+                        }
+                    }
+                }
+                if (blob != null && blob.size == expectedDim) {
                     pendingUpdates.add(item.id to blob)
                     processed++
                     if (pendingUpdates.size >= 20) flushSemanticBatch()
@@ -22049,6 +22483,64 @@ class SmartRecognitionManager(
         else -> 0
     }
 
+    private fun computeFastContentSignature(item: MediaItem): String? = runCatching {
+        if (item.isVideo || item.isRaw) return@runCatching null
+        if (item.isLocal) {
+            val uriStr = item.localContentUri?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            context.contentResolver.openAssetFileDescriptor(Uri.parse(uriStr), "r")?.use { afd ->
+                val fis = java.io.FileInputStream(afd.fileDescriptor)
+                val channel = fis.channel
+                val size = if (afd.length >= 0L) afd.length else channel.size()
+                hashChannelHeadMidTail(channel, size)
+            }
+        } else {
+            val offlinePath = offlineMediaManager.getOfflineFilePath(item.id)?.takeIf { it.isNotBlank() }
+                ?: return@runCatching null
+            val f = File(offlinePath)
+            if (!f.isFile) return@runCatching null
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                hashChannelHeadMidTail(raf.channel, raf.length())
+            }
+        }
+    }.getOrNull()
+
+    private fun hashChannelHeadMidTail(channel: java.nio.channels.FileChannel, totalSize: Long): String? {
+        if (totalSize < 512L) return null
+        val chunkBytes = 32 * 1024
+        val buf = java.nio.ByteBuffer.allocate(chunkBytes)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val sizeBuf = java.nio.ByteBuffer.allocate(8).putLong(totalSize)
+        digest.update(sizeBuf.array())
+
+        fun readChunkAt(offset: Long) {
+            buf.clear()
+            channel.position(offset.coerceIn(0L, totalSize))
+            var readTotal = 0
+            while (buf.hasRemaining()) {
+                val n = channel.read(buf)
+                if (n <= 0) break
+                readTotal += n
+            }
+            if (readTotal > 0) {
+                digest.update(buf.array(), 0, readTotal)
+            }
+        }
+
+        readChunkAt(0L)
+        if (totalSize > chunkBytes * 3L) {
+            readChunkAt((totalSize / 2L) - (chunkBytes / 2L))
+        }
+        if (totalSize > chunkBytes.toLong()) {
+            readChunkAt((totalSize - chunkBytes).coerceAtLeast(chunkBytes.toLong()))
+        }
+        val raw = digest.digest()
+        val sb = StringBuilder(24)
+        for (i in 0 until 12) {
+            sb.append(String.format(Locale.US, "%02x", raw[i].toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
+
     private fun extractPhotoExifSignals(item: MediaItem): PhotoExifSignals {
         if (item.isVideo || item.isRaw) return PhotoExifSignals.EMPTY
         if (item.isLocal) {
@@ -23675,33 +24167,51 @@ class SmartRecognitionManager(
             isCharging: Boolean,
             isPowerSaveMode: Boolean,
             runningInBackground: Boolean,
-            batteryPercent: Int = -1
+            batteryPercent: Int = -1,
+            batteryTempC: Float = -1f
         ): Long {
             // 0 and negative values mean "unknown" on some devices and never pause a scan.
             if (runningInBackground && !isCharging && batteryPercent in 1 until BACKGROUND_SCAN_MIN_BATTERY_PERCENT) {
                 return THERMAL_PAUSE_SENTINEL_MS
             }
+            val tempDelay = if (batteryTempC > 0f) {
+                if (isCharging) {
+                    when {
+                        batteryTempC >= 41.0f -> if (runningInBackground) THERMAL_PAUSE_SENTINEL_MS else 2_800L
+                        batteryTempC >= 39.0f -> 750L
+                        batteryTempC >= 37.5f -> 280L
+                        else -> 0L
+                    }
+                } else {
+                    when {
+                        batteryTempC >= 43.0f -> if (runningInBackground) THERMAL_PAUSE_SENTINEL_MS else 2_500L
+                        batteryTempC >= 40.5f -> 650L
+                        batteryTempC >= 38.5f -> 220L
+                        else -> 0L
+                    }
+                }
+            } else {
+                0L
+            }
             // PowerManager.THERMAL_STATUS_SEVERE = 3, MODERATE = 2, LIGHT = 1, NONE = 0
             // Charging while already warm accelerates lithium-ion wear, so apply extra cooldown when charging + warm.
-            if (thermalStatus >= 3) {
-                return if (runningInBackground) {
+            val osDelay = when {
+                thermalStatus >= 3 -> if (runningInBackground) {
                     THERMAL_PAUSE_SENTINEL_MS
                 } else if (isCharging) {
                     1800L
                 } else {
                     1500L
                 }
+                thermalStatus == 2 -> if (isCharging) 260L else 220L
+                isPowerSaveMode && !isCharging -> 300L
+                thermalStatus == 1 && runningInBackground -> if (isCharging) 90L else 75L
+                else -> 0L
             }
-            if (thermalStatus == 2) {
-                return if (isCharging) 260L else 220L
+            if (osDelay == THERMAL_PAUSE_SENTINEL_MS || tempDelay == THERMAL_PAUSE_SENTINEL_MS) {
+                return THERMAL_PAUSE_SENTINEL_MS
             }
-            if (isPowerSaveMode && !isCharging) {
-                return 300L
-            }
-            if (thermalStatus == 1 && runningInBackground) {
-                return if (isCharging) 90L else 75L
-            }
-            return 0L
+            return maxOf(osDelay, tempDelay)
         }
 
         /**
@@ -23747,6 +24257,200 @@ class SmartRecognitionManager(
          * foreground face yet — triggering an early `U2-Net-P` zero-subject check before running
          * 6–10 upscaled crowd tiles (~80% faster & cooler on wide crowd halls).
          */
+        internal enum class ScanMemoryPressureLevel { NONE, TRANSIENT, CRITICAL }
+
+        internal fun classifyScanMemoryPressure(
+            isSystemLowMemory: Boolean,
+            availMemBytes: Long,
+            usedHeapBytes: Long,
+            maxHeapBytes: Long
+        ): ScanMemoryPressureLevel {
+            if (isSystemLowMemory || availMemBytes in 1L until 260L * 1024L * 1024L) {
+                return ScanMemoryPressureLevel.CRITICAL
+            }
+            val heapRatio = usedHeapBytes.toDouble() / maxHeapBytes.coerceAtLeast(1L).toDouble()
+            if (heapRatio >= 0.92) {
+                return ScanMemoryPressureLevel.CRITICAL
+            }
+            if (availMemBytes in 1L until 420L * 1024L * 1024L) {
+                return ScanMemoryPressureLevel.TRANSIENT
+            }
+            return ScanMemoryPressureLevel.NONE
+        }
+
+        internal fun shouldUseEnhancedFaceTta(
+            isYouth: Boolean,
+            faceWidthPx: Float,
+            absEulerY: Float,
+            absEulerZ: Float,
+            hasNeonFaceCast: Boolean,
+            isAdaFace101Active: Boolean
+        ): Boolean {
+            if (isYouth || hasNeonFaceCast) return true
+            return if (isAdaFace101Active) {
+                faceWidthPx < 48f || absEulerY >= 28f || absEulerZ >= 24f
+            } else {
+                faceWidthPx < 64f || absEulerY >= 24f || absEulerZ >= 20f
+            }
+        }
+
+        internal fun shouldExtractDeepBodyReId(
+            isVideo: Boolean,
+            mediaProvenance: FaceClusteringEngine.MediaProvenance,
+            absEulerY: Float,
+            sharpnessScore: Float,
+            isFlagshipR50: Boolean,
+            rawFeatureNorm: Float,
+            isSideProfileOnly: Boolean
+        ): Boolean {
+            if (isVideo || mediaProvenance == FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER) {
+                return false
+            }
+            return isSideProfileOnly ||
+                absEulerY >= 26f ||
+                sharpnessScore < 13f ||
+                (isFlagshipR50 && rawFeatureNorm in 0.01f..19.5f)
+        }
+
+        internal fun shouldAllowSiglipTightFastPath(
+            hasStrongLivingCorroboration: Boolean,
+            yoloPersonScore: Float,
+            depthProves3dRelief: Boolean,
+            hasDepthMap: Boolean,
+            isDepthFlatPlane: Boolean,
+            isFlushOrRecessedInWall: Boolean,
+            faceRelWidth: Float,
+            deferredDepictedVeto: Boolean,
+            hasPrintCue: Boolean,
+            deferredLocalToyVeto: Boolean,
+            deferredNonHumanVeto: Boolean,
+            deferredInsideAnimalVeto: Boolean
+        ): Boolean = hasStrongLivingCorroboration &&
+            yoloPersonScore >= 0.72f &&
+            !deferredDepictedVeto &&
+            !hasPrintCue &&
+            !deferredLocalToyVeto &&
+            !deferredNonHumanVeto &&
+            !deferredInsideAnimalVeto &&
+            !isDepthFlatPlane &&
+            !isFlushOrRecessedInWall &&
+            (depthProves3dRelief || (!hasDepthMap && faceRelWidth >= 0.11f))
+
+        internal fun shouldProbeBlazeFaceBeforeScrfd(
+            forceDeepRescue: Boolean,
+            pass1FaceCount: Int,
+            scenePersonCount: Int,
+            hasBabyCue: Boolean,
+            hasHumanOrGroupCue: Boolean,
+            hasDistantHumanCue: Boolean,
+            hasNearbyChildHint: Boolean,
+            hasNeonColorCast: Boolean,
+            rawMlLabels: List<Pair<String, Float>>,
+            wholeAnimal: AnimalTaxonomy.Analysis?
+        ): Boolean {
+            if (forceDeepRescue || pass1FaceCount > 0 || scenePersonCount > 0) return false
+            if (hasBabyCue || hasHumanOrGroupCue || hasDistantHumanCue || hasNearbyChildHint || hasNeonColorCast) {
+                return false
+            }
+            if (wholeAnimal != null && (
+                wholeAnimal.animalMass >= 0.05f ||
+                    wholeAnimal.humanCueMass >= 0.14f ||
+                    wholeAnimal.infantCueMass >= 0.12f
+                )
+            ) {
+                return false
+            }
+            return isPureNonSubjectScene(rawMlLabels)
+        }
+
+        internal fun shouldDeferWholePhotoSemanticEncoding(
+            totalRunSize: Int,
+            detectedCandidateCount: Int,
+            needsPetProcessing: Boolean,
+            isLocalVideo: Boolean
+        ): Boolean = totalRunSize >= 25 &&
+            detectedCandidateCount == 0 &&
+            !needsPetProcessing &&
+            !isLocalVideo
+
+        internal fun canReuseBurstSemanticEmbedding(
+            prevParentId: String?,
+            curParentId: String?,
+            prevEpochMs: Long,
+            curEpochMs: Long,
+            prevWidth: Int,
+            prevHeight: Int,
+            curWidth: Int,
+            curHeight: Int,
+            prevDHash: Long,
+            curDHash: Long,
+            prevSemanticBlob: ByteArray?,
+            expectedDim: Int
+        ): Boolean {
+            if (expectedDim <= 0 || prevSemanticBlob == null || prevSemanticBlob.size != expectedDim) return false
+            if (prevParentId.isNullOrBlank() || prevParentId != curParentId) return false
+            if (curWidth <= 0 || curHeight <= 0 || prevWidth != curWidth || prevHeight != curHeight) return false
+            if (kotlin.math.abs(prevEpochMs - curEpochMs) > 3_000L) return false
+            return java.lang.Long.bitCount(prevDHash xor curDHash) <= 2
+        }
+
+        internal fun canReuseBurstSceneOverview(
+            prevParentId: String?,
+            curParentId: String?,
+            prevEpochMs: Long,
+            curEpochMs: Long,
+            prevWidth: Int,
+            prevHeight: Int,
+            curWidth: Int,
+            curHeight: Int,
+            prevDHash: Long,
+            curDHash: Long,
+            hasPrevSceneOverview: Boolean
+        ): Boolean = hasPrevSceneOverview &&
+            prevDHash != 0L &&
+            prevDHash == curDHash &&
+            !prevParentId.isNullOrBlank() &&
+            prevParentId == curParentId &&
+            curWidth > 0 && curHeight > 0 &&
+            prevWidth == curWidth && prevHeight == curHeight &&
+            kotlin.math.abs(prevEpochMs - curEpochMs) <= 2_000L
+
+        internal fun buildExactDuplicateCacheKey(
+            contentSignature: String?,
+            width: Int,
+            height: Int,
+            dHash: Long
+        ): String? {
+            if (contentSignature.isNullOrBlank() || width <= 0 || height <= 0 || dHash == 0L) return null
+            return "$contentSignature:${width}x$height:$dHash"
+        }
+
+        internal fun cloneFacesForExactDuplicate(
+            sourceFaces: List<DetectedFaceEntity>,
+            targetItemId: String,
+            targetEpochMs: Long
+        ): List<DetectedFaceEntity> = sourceFaces.mapIndexed { idx, src ->
+            val isPet = src.faceId.contains("_p")
+            src.copy(
+                faceId = if (isPet) "${targetItemId}_p$idx" else "${targetItemId}_f$idx",
+                itemId = targetItemId,
+                photoEpochMs = targetEpochMs,
+                isNoDrift = true
+            )
+        }
+
+        internal fun shouldOverlapYoloAndSemantic(
+            isSemanticOnGpu: Boolean,
+            detectedMlFaceCount: Int,
+            isVideo: Boolean,
+            thermalStatus: Int,
+            batteryTempC: Float
+        ): Boolean = isSemanticOnGpu &&
+            detectedMlFaceCount > 0 &&
+            !isVideo &&
+            thermalStatus == 0 &&
+            (batteryTempC <= 0f || batteryTempC < 37.5f)
+
         internal fun shouldRunEarlyZeroSubjectCrowdCheck(
             forceDeepRescue: Boolean,
             isVideo: Boolean,

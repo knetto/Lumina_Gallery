@@ -1770,6 +1770,9 @@ internal class SemanticSearchEngine(private val context: Context) {
             emptySet()
         }
 
+    internal val currentVisionModelKey: String
+        get() = activeVisionAssetName
+
     val displayModelName: String
         get() = when {
             isSigLip2Active -> "SigLIP 2 Base-256"
@@ -1828,7 +1831,7 @@ internal class SemanticSearchEngine(private val context: Context) {
                 enableNnapi = false,
                 isQuantizedInt8 = isSigLip2Active,
                 hasStaticShape = false,
-                minimizeMemory = true
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
             )
             visionInputName = created.inputNames.firstOrNull() ?: "pixel_values"
             visionSession = created

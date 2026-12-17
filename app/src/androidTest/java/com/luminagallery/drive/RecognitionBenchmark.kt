@@ -4,15 +4,22 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.room.Room
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import com.luminagallery.drive.data.local.GalleryDatabase
 import com.luminagallery.drive.data.local.entity.BackgroundFaceMemoryEntity
 import com.luminagallery.drive.data.local.entity.UNLINKED_BACKGROUND_FACE_SUFFIX
@@ -21,9 +28,16 @@ import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
 import com.luminagallery.drive.data.local.entity.SavedPersonMemoryEntity
+import com.luminagallery.drive.data.repository.ai.AiModelStorage
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.sqrt
 import com.luminagallery.drive.domain.model.ExifMetadata
 import com.luminagallery.drive.domain.model.MediaItem
 import com.luminagallery.drive.domain.model.MediaType
@@ -64,6 +78,15 @@ class RecognitionBenchmark : Instrumentation() {
 
     override fun onStart() {
         waitForIdleSync()
+        if (mode == "webgpuBench") {
+            val report = runCatching { runWebGpuBench() }
+                .fold({ it }, { it.stackTraceToString() })
+            Log.i("WebGpuBench", "\n$report")
+            finish(Activity.RESULT_OK, Bundle().apply {
+                putString("stream", report)
+            })
+            return
+        }
         val result = runCatching {
             when (mode) {
                 "petCrop" -> checkPetAvatarOwnership()
@@ -77,6 +100,120 @@ class RecognitionBenchmark : Instrumentation() {
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle().apply {
             putString("stream", result.fold({ "Scored $it fixtures" }, { it.stackTraceToString() }))
         })
+    }
+
+    private fun runWebGpuBench(): String {
+        val sb = StringBuilder()
+        val pm = targetContext.packageManager
+        val hasVulkan11 = pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x00401000)
+        sb.appendLine("ENV sdk=${Build.VERSION.SDK_INT} abi=${Build.SUPPORTED_ABIS.joinToString()} vulkan11=$hasVulkan11")
+        val env = OrtEnvironment.getEnvironment()
+        data class Spec(val name: String, val inputNameHint: String, val shape: LongArray, val isInt8: Boolean)
+        val specs = listOf(
+            Spec("w600k_mbf.onnx", "input.1", longArrayOf(2, 3, 112, 112), isInt8 = false),
+            Spec("face_detection_scrfd_2.5g.onnx", "input.1", longArrayOf(1, 3, 640, 640), isInt8 = false),
+            Spec("adaface_ir_101_fp16.onnx", "input", longArrayOf(2, 3, 112, 112), isInt8 = false),
+            Spec("face_detection_scrfd_10g.onnx", "input.1", longArrayOf(1, 3, 640, 640), isInt8 = false),
+            Spec("siglip2_base_256_vision_int8.onnx", "pixel_values", longArrayOf(1, 3, 256, 256), isInt8 = true),
+            Spec("depth_anything_v2_vits_int8.onnx", "pixel_values", longArrayOf(1, 3, 252, 252), isInt8 = true)
+        )
+        for (spec in specs) {
+            val tmpPush = File("/data/local/tmp/bench_models/${spec.name}")
+            val resolved = if (tmpPush.isFile && tmpPush.length() > 100_000L) tmpPush
+            else AiModelStorage.resolveModelFile(targetContext, spec.name, minBytes = 100_000L)
+            if (resolved == null) {
+                sb.appendLine("${spec.name}: MISSING")
+                continue
+            }
+            val elemCount = spec.shape.fold(1L) { a, b -> a * b }.toInt()
+            val buf = ByteBuffer.allocateDirect(elemCount * Float.SIZE_BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            for (i in 0 until elemCount) buf.put((i % 29 - 14) * 0.06f)
+
+            fun flattenFirst(sess: OrtSession): FloatArray {
+                buf.rewind()
+                val inName = sess.inputNames.firstOrNull() ?: spec.inputNameHint
+                return OnnxTensor.createTensor(env, buf, spec.shape).use { t ->
+                    sess.run(mapOf(inName to t)).use { res ->
+                        val ot = res.firstOrNull()?.value as? OnnxTensor
+                            ?: return@use FloatArray(0)
+                        val fb = ot.floatBuffer
+                        FloatArray(fb.remaining()).also { fb.get(it) }
+                    }
+                }
+            }
+
+            fun medianMs(sess: OrtSession, runs: Int = 5): Pair<Long, FloatArray> {
+                val out0 = flattenFirst(sess)
+                val times = LongArray(runs)
+                for (r in 0 until runs) {
+                    val t0 = SystemClock.elapsedRealtime()
+                    flattenFirst(sess)
+                    times[r] = SystemClock.elapsedRealtime() - t0
+                }
+                times.sort()
+                return times[runs / 2] to out0
+            }
+
+            var cpuMed = -1L
+            var cpuVec = FloatArray(0)
+            val cpuRes = runCatching {
+                OnnxRuntimeSupport.createSessionWithFallback(
+                    env = env,
+                    modelPath = resolved.absolutePath,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    enableXnnpack = false,
+                    enableNnapi = false,
+                    isQuantizedInt8 = spec.isInt8,
+                    hasStaticShape = false,
+                    minimizeMemory = false,
+                    enableWebGpu = false
+                ).use { sess ->
+                    val (m, v) = medianMs(sess)
+                    cpuMed = m
+                    cpuVec = v
+                }
+            }
+            if (cpuRes.isFailure) {
+                sb.appendLine("${spec.name}: CPU_ERR=${cpuRes.exceptionOrNull()?.message}")
+                continue
+            }
+
+            val gpuRes = runCatching {
+                OrtSession.SessionOptions().use { opts ->
+                    OnnxRuntimeSupport.configureSessionOptions(
+                        opts = opts,
+                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                        enableXnnpack = false,
+                        isQuantizedInt8 = spec.isInt8,
+                        hasStaticShape = false,
+                        minimizeMemory = false
+                    )
+                    opts.addWebGPU(mapOf("preferredLayout" to "NHWC", "validationMode" to "disabled"))
+                    env.createSession(resolved.absolutePath, opts).use { sess ->
+                        medianMs(sess)
+                    }
+                }
+            }
+            if (gpuRes.isFailure) {
+                sb.appendLine("${spec.name}: CPU=${cpuMed}ms | WebGPU=ERR(${gpuRes.exceptionOrNull()?.message})")
+            } else {
+                val (gpuMed, gpuVec) = gpuRes.getOrThrow()
+                val parity = OnnxRuntimeSupport.isVectorParityAcceptable(cpuVec, gpuVec)
+                var dot = 0.0; var na = 0.0; var nb = 0.0
+                for (i in 0 until minOf(cpuVec.size, gpuVec.size)) {
+                    val a = cpuVec[i].toDouble(); val b = gpuVec[i].toDouble()
+                    dot += a * b; na += a * a; nb += b * b
+                }
+                val cos = if (na > 0 && nb > 0) dot / (sqrt(na) * sqrt(nb)) else 0.0
+                val normDiff = if (na > 0) abs(sqrt(nb) - sqrt(na)) / sqrt(na) else 1.0
+                sb.appendLine(
+                    "${spec.name}: CPU=${cpuMed}ms | WebGPU=${gpuMed}ms | parity=$parity | cos=${
+                        String.format(Locale.US, "%.5f", cos)
+                    } | normDiff=${String.format(Locale.US, "%.4f", normDiff)}"
+                )
+            }
+        }
+        return sb.toString().trim()
     }
 
     private suspend fun checkFaceScanMigration(): Int {

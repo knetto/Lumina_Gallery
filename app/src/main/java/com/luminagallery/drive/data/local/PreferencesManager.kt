@@ -367,6 +367,32 @@ class PreferencesManager(private val context: Context) {
         }
     }
 
+    val copiedEditorRecipeJsonFlow: Flow<String> =
+        context.galleryDataStore.data.map { it[KEY_COPIED_EDITOR_RECIPE_JSON].orEmpty() }
+
+    suspend fun setCopiedEditorRecipeJson(rawJson: String) {
+        context.galleryDataStore.edit { prefs ->
+            if (rawJson.isBlank()) {
+                prefs.remove(KEY_COPIED_EDITOR_RECIPE_JSON)
+            } else {
+                prefs[KEY_COPIED_EDITOR_RECIPE_JSON] = rawJson
+            }
+        }
+    }
+
+    val customEditorPresetsJsonFlow: Flow<String> =
+        context.galleryDataStore.data.map { it[KEY_CUSTOM_EDITOR_PRESETS_JSON].orEmpty() }
+
+    suspend fun setCustomEditorPresetsJson(rawJson: String) {
+        context.galleryDataStore.edit { prefs ->
+            if (rawJson.isBlank()) {
+                prefs.remove(KEY_CUSTOM_EDITOR_PRESETS_JSON)
+            } else {
+                prefs[KEY_CUSTOM_EDITOR_PRESETS_JSON] = rawJson
+            }
+        }
+    }
+
     companion object {
         const val DEFAULT_CACHE_MB = 500
         const val DEFAULT_GRID_COLUMNS = 4
@@ -411,5 +437,7 @@ class PreferencesManager(private val context: Context) {
         private val KEY_LAST_CLOUD_PROFILE_SYNC_MS = longPreferencesKey("last_cloud_profile_sync_ms")
         private val KEY_PENDING_LOCAL_CLOUD_RULES = stringPreferencesKey("pending_local_cloud_rules")
         private val KEY_CLOUD_PROFILE_DIRTY = booleanPreferencesKey("cloud_profile_dirty")
+        private val KEY_COPIED_EDITOR_RECIPE_JSON = stringPreferencesKey("copied_editor_recipe_json")
+        private val KEY_CUSTOM_EDITOR_PRESETS_JSON = stringPreferencesKey("custom_editor_presets_json")
     }
 }

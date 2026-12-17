@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -97,6 +98,90 @@ internal fun localPreview(source: Bitmap?, edits: LocalEdits, field: ReflectionF
         }
     }
     return if (edits.active) preview ?: source else source
+}
+
+private data class GradePreviewRequest(
+    val recipe: PhotoEditRecipe,
+    val showClipping: Boolean
+)
+
+/**
+ * Two-stage non-blocking color-science preview:
+ * 1) Renders a 720px frame immediately during continuous dial/curve drags.
+ * 2) Upgrades to the full preview resolution (~2200px) once input settles for 130ms.
+ */
+@Composable
+internal fun gradedPreview(
+    source: Bitmap?,
+    recipe: PhotoEditRecipe,
+    showClipping: Boolean
+): Pair<Bitmap?, ImageHistogram?> {
+    val latest by rememberUpdatedState(GradePreviewRequest(recipe, showClipping))
+    var preview by remember(source) { mutableStateOf<Bitmap?>(null) }
+    var histogram by remember(source) { mutableStateOf<ImageHistogram?>(null) }
+
+    LaunchedEffect(source) {
+        if (source == null) {
+            preview = null
+            histogram = null
+            return@LaunchedEffect
+        }
+        var detailed: Job? = null
+        var small: Bitmap? = null
+        var baseHist: ImageHistogram? = null
+
+        snapshotFlow { latest }.conflate().collect { req ->
+            detailed?.cancelAndJoin()
+            if (req.recipe.isNeutral && !req.showClipping) {
+                val hist = baseHist ?: withContext(Dispatchers.Default) {
+                    val px = IntArray(source.width * source.height)
+                    source.getPixels(px, 0, source.width, 0, 0, source.width, source.height)
+                    computeHistogram(px, source.width, source.height)
+                }.also { baseHist = it }
+                preview = null
+                histogram = hist
+                return@collect
+            }
+
+            val frame = small ?: withContext(Dispatchers.Default) {
+                source.limitEditorSize(720)
+            }.also { small = it }
+
+            val (fastBmp, fastHist) = withContext(Dispatchers.Default) {
+                PhotoColorEngine.renderBitmap(
+                    source = frame,
+                    recipe = req.recipe,
+                    owned = false,
+                    showClippingOverlay = req.showClipping
+                )
+            }
+            preview = fastBmp
+            histogram = fastHist
+
+            if (frame !== source) {
+                detailed = launch {
+                    delay(130)
+                    try {
+                        val (hiBmp, hiHist) = withContext(Dispatchers.Default) {
+                            PhotoColorEngine.renderBitmap(
+                                source = source,
+                                recipe = req.recipe,
+                                owned = false,
+                                showClippingOverlay = req.showClipping
+                            )
+                        }
+                        preview = hiBmp
+                        histogram = hiHist
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    }
+                }
+            }
+        }
+    }
+
+    val activeBmp = if (recipe.isNeutral && !showClipping) source else (preview ?: source)
+    return activeBmp to histogram
 }
 
 internal data class LocalEdits(

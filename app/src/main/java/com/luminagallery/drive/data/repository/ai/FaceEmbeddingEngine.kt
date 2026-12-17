@@ -129,7 +129,30 @@ class FaceEmbeddingEngine(private val context: Context) {
                     enableNnapi = false,
                     isQuantizedInt8 = false,
                     hasStaticShape = false,
-                    minimizeMemory = true
+                    minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                    enableWebGpu = true,
+                    context = context,
+                    modelKey = modelFile.name,
+                    gpuVerifier = { sess ->
+                        val verifyIn = sess.inputNames.firstOrNull() ?: "input.1"
+                        val inInfo = sess.inputInfo[verifyIn]?.info as? TensorInfo
+                        val shape = inInfo?.shape
+                        val vh = shape?.getOrNull(2)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_SIZE
+                        val vw = shape?.getOrNull(3)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_SIZE
+                        val vb = if (shape != null && shape.isNotEmpty() && shape[0] > 0L) shape[0].toInt() else 2
+                        val count = vb * 3 * vh * vw
+                        val buf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                        for (i in 0 until count) buf.put((i % 19 - 9) * 0.08f)
+                        buf.rewind()
+                        OnnxTensor.createTensor(env, buf, longArrayOf(vb.toLong(), 3L, vh.toLong(), vw.toLong())).use { t ->
+                            sess.run(mapOf(verifyIn to t)).use { res ->
+                                val rows = res[0].value as? Array<*> ?: return@use false
+                                val row0 = rows.firstOrNull() as? FloatArray ?: return@use false
+                                row0.size >= 32 && row0.all { it.isFinite() } && vectorL2Norm(row0) > 0.5f
+                            }
+                        }
+                    }
                 )
                 val firstIn = session.inputNames.firstOrNull()
                 if (!firstIn.isNullOrBlank()) {
@@ -612,10 +635,12 @@ class FaceEmbeddingEngine(private val context: Context) {
         innerFaceFocus: Boolean = false
     ): EmbeddingWithNorm? {
         if (ensureSession() == null) return null
+        val yawTtaThresh = if (isAdaFace101Active) 28f else 20f
+        val rollTtaThresh = if (isAdaFace101Active) 24f else 18f
         val useMultiScaleTta = enhancedMultiScaleTta ||
             innerFaceFocus ||
-            kotlin.math.abs(candidate.eulerY) >= 20f ||
-            kotlin.math.abs(candidate.eulerZ) >= 18f
+            kotlin.math.abs(candidate.eulerY) >= yawTtaThresh ||
+            kotlin.math.abs(candidate.eulerZ) >= rollTtaThresh
         val weightedRawEmbeddings = ArrayList<Pair<FloatArray, Float>>(if (useMultiScaleTta) 4 else 2)
         val rawNorms = ArrayList<Float>(if (useMultiScaleTta) 4 else 2)
 

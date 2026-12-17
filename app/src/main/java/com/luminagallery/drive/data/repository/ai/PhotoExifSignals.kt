@@ -47,8 +47,12 @@ internal data class PhotoExifSignals(
 
 internal object PhotoExifSignalExtractor {
 
+    private const val FAST_EXIF_HEADER_BYTES = 64 * 1024
     private const val MAX_XMP_SCAN_BYTES = 512 * 1024
     private const val MAX_GDEPTH_DECODE_DIM = 192
+
+    private val fastHeaderBuf = ThreadLocal.withInitial { ByteArray(FAST_EXIF_HEADER_BYTES) }
+    private val xmpHeaderBuf = ThreadLocal.withInitial { ByteArray(MAX_XMP_SCAN_BYTES) }
 
     fun extractFromLocalUri(context: Context, uri: Uri, extractGDepth: Boolean = true): PhotoExifSignals =
         runCatching {
@@ -67,26 +71,52 @@ internal object PhotoExifSignalExtractor {
     }
 
     private fun extractFromStreamSinglePass(input: InputStream, extractGDepth: Boolean): PhotoExifSignals {
-        val header = ByteArray(MAX_XMP_SCAN_BYTES)
-        var total = 0
-        while (total < header.size) {
-            val n = input.read(header, total, header.size - total)
+        val fastBuf = fastHeaderBuf.get() ?: ByteArray(FAST_EXIF_HEADER_BYTES)
+        var firstRead = 0
+        while (firstRead < fastBuf.size) {
+            val n = input.read(fastBuf, firstRead, fastBuf.size - firstRead)
             if (n <= 0) break
-            total += n
+            firstRead += n
         }
-        if (total < 16) return PhotoExifSignals()
+        if (firstRead < 16) return PhotoExifSignals()
         val exif = runCatching {
-            ExifInterface(java.io.ByteArrayInputStream(header, 0, total))
+            ExifInterface(java.io.ByteArrayInputStream(fastBuf, 0, firstRead))
         }.getOrNull() ?: return PhotoExifSignals()
         val signals = parseExif(exif)
-        if (!extractGDepth) return signals
-        val depthMap = extractGDepthMapFromBytes(
-            header = header,
-            total = total,
-            rotationDegrees = exif.rotationDegrees,
-            isFlipped = exif.isFlipped
-        )
+        if (!extractGDepth || !containsXmpOrDepthMarker(fastBuf, firstRead)) return signals
+
+        val depthMap = if (firstRead < FAST_EXIF_HEADER_BYTES) {
+            extractGDepthMapFromBytes(
+                header = fastBuf,
+                total = firstRead,
+                rotationDegrees = exif.rotationDegrees,
+                isFlipped = exif.isFlipped
+            )
+        } else {
+            val fullBuf = xmpHeaderBuf.get() ?: ByteArray(MAX_XMP_SCAN_BYTES)
+            System.arraycopy(fastBuf, 0, fullBuf, 0, firstRead)
+            var total = firstRead
+            while (total < fullBuf.size) {
+                val n = input.read(fullBuf, total, fullBuf.size - total)
+                if (n <= 0) break
+                total += n
+            }
+            extractGDepthMapFromBytes(
+                header = fullBuf,
+                total = total,
+                rotationDegrees = exif.rotationDegrees,
+                isFlipped = exif.isFlipped
+            )
+        }
         return if (depthMap != null) signals.copy(hardwareDepthMap = depthMap) else signals
+    }
+
+    internal fun containsXmpOrDepthMarker(bytes: ByteArray, length: Int): Boolean {
+        val bounded = length.coerceIn(0, bytes.size)
+        if (bounded < 6) return false
+        return containsAsciiBytes(bytes, bounded, XMP_NS_MARKER) ||
+            containsAsciiBytes(bytes, bounded, GDEPTH_SHORT_MARKER) ||
+            containsAsciiBytes(bytes, bounded, DEPTHMAP_MARKER)
     }
 
     internal fun parseExif(exif: ExifInterface): PhotoExifSignals {
@@ -292,6 +322,9 @@ internal object PhotoExifSignalExtractor {
         return false
     }
 
+    private val XMP_NS_MARKER = "http://ns.adobe.com/xap/".toByteArray(Charsets.US_ASCII)
+    private val GDEPTH_SHORT_MARKER = "GDepth".toByteArray(Charsets.US_ASCII)
+    private val DEPTHMAP_MARKER = "DepthMap".toByteArray(Charsets.US_ASCII)
     private val GDEPTH_MARKER = "GDepth:Data".toByteArray(Charsets.US_ASCII)
     private val GDEPTH_DATA_REGEX = Regex("""GDepth:Data\s*=\s*"([A-Za-z0-9+/=\s]+)""")
 }

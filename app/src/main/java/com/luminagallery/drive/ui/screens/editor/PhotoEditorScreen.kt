@@ -5,7 +5,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -23,67 +22,31 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas as ComposeCanvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Healing
-import androidx.compose.material.icons.rounded.Brightness4
-import androidx.compose.material.icons.rounded.Brightness7
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.Role
-import androidx.compose.material.icons.rounded.BlurOn
-import androidx.compose.material.icons.rounded.Brightness6
-import androidx.compose.material.icons.rounded.Brush
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Save
-import androidx.compose.material.icons.rounded.Compare
-import androidx.compose.material.icons.rounded.Contrast
-import androidx.compose.material.icons.rounded.Crop
-import androidx.compose.material.icons.rounded.Draw
-import androidx.compose.material.icons.rounded.Exposure
-import androidx.compose.material.icons.rounded.Gradient
-import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Rotate90DegreesCcw
-import androidx.compose.material.icons.rounded.Rotate90DegreesCw
-import androidx.compose.material.icons.rounded.TextFields
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.WbSunny
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -91,17 +54,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -111,8 +64,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -131,23 +82,27 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.data.repository.ai.AiCreativeBitmapRenderer
 import com.luminagallery.drive.data.repository.ai.DepthSubjectEngine
 import com.luminagallery.drive.data.repository.ai.GlassPoint
 import com.luminagallery.drive.data.repository.ai.GlassSelection
 import com.luminagallery.drive.data.repository.ai.ReflectionField
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.ui.components.LuminaDialogActionRow
 import com.luminagallery.drive.ui.components.LuminaHyperModalDialog
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
@@ -163,14 +118,66 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import android.graphics.ColorMatrix as AndroidColorMatrix
 
 private enum class EditorTab(val label: String, val icon: ImageVector) {
     ADJUST("Adjust", Icons.Rounded.Tune),
     CROP("Crop", Icons.Rounded.Crop),
+    FILTERS("Looks", Icons.Rounded.Palette),
     RETOUCH("Retouch", Icons.Rounded.Healing),
-    FILTERS("Filters", Icons.Rounded.Palette),
     MARKUP("Markup", Icons.Rounded.Draw)
+}
+
+private enum class AdjustSubCategory(val label: String) {
+    LIGHT("Light"),
+    COLOR("Color"),
+    HSL("HSL"),
+    CURVE("Curve"),
+    GRADE("Grade"),
+    DETAIL("Detail")
+}
+
+private enum class LightTool(
+    val label: String,
+    val icon: ImageVector,
+    val range: ClosedFloatingPointRange<Float>,
+    val step: Float
+) {
+    EXPOSURE("Exposure", Icons.Rounded.Exposure, -2f..2f, 0.05f),
+    CONTRAST("Contrast", Icons.Rounded.Contrast, -1f..1f, 0.01f),
+    HIGHLIGHTS("Highlights", Icons.Rounded.Brightness7, -1f..1f, 0.01f),
+    SHADOWS("Shadows", Icons.Rounded.Brightness4, -1f..1f, 0.01f),
+    WHITES("Whites", Icons.Rounded.BrightnessHigh, -1f..1f, 0.01f),
+    BLACKS("Blacks", Icons.Rounded.Brightness2, -1f..1f, 0.01f)
+}
+
+private enum class ColorTool(val label: String, val icon: ImageVector) {
+    TEMP("Temp", Icons.Rounded.WbSunny),
+    TINT("Tint", Icons.Rounded.Tonality),
+    VIBRANCE("Vibrance", Icons.Rounded.AutoFixHigh),
+    SATURATION("Saturation", Icons.Rounded.Palette)
+}
+
+private enum class DetailTool(
+    val label: String,
+    val icon: ImageVector,
+    val range: ClosedFloatingPointRange<Float>
+) {
+    CLARITY("Clarity", Icons.Rounded.Details, -1f..1f),
+    SHARPEN("Sharpen", Icons.Rounded.CenterFocusStrong, 0f..1f),
+    DEHAZE("Dehaze", Icons.Rounded.WbCloudy, -1f..1f),
+    VIGNETTE("Vignette", Icons.Rounded.Vignette, -1f..1f),
+    GRAIN("Grain", Icons.Rounded.Grain, 0f..1f),
+    FADE("Fade", Icons.Rounded.Gradient, 0f..1f)
+}
+
+private enum class GeometryTool(
+    val label: String,
+    val range: ClosedFloatingPointRange<Float>,
+    val step: Float
+) {
+    STRAIGHTEN("Straighten", -45f..45f, 0.1f),
+    PERSPECTIVE_V("Vertical", -30f..30f, 0.2f),
+    PERSPECTIVE_H("Horizontal", -30f..30f, 0.2f)
 }
 
 private enum class RetouchTool(val title: String, val icon: ImageVector, val mode: RetouchMode? = null) {
@@ -206,21 +213,16 @@ private data class MarkupTextOverlay(
 private data class EditorSnapshot(
     val rotationDeg: Int = 0,
     val straightenDeg: Float = 0f,
+    val perspectiveV: Float = 0f,
+    val perspectiveH: Float = 0f,
     val flipH: Boolean = false,
     val flipV: Boolean = false,
-    val cropLeft: Float = 0f,
-    val cropTop: Float = 0f,
-    val cropRight: Float = 1f,
-    val cropBottom: Float = 1f,
+    val crop: CropRectNorm = CropRectNorm(),
     val activeAspect: CropAspect = CropAspect.FREE,
-    val activeFilter: PhotoFilterPreset = PhotoFilterPreset.ORIGINAL,
-    val filterStrength: Float = 1f,
-    val exposure: Float = 0f,
-    val brightness: Float = 0f,
-    val contrast: Float = 0f,
-    val saturation: Float = 0f,
-    val warmth: Float = 0f,
-    val fade: Float = 0f,
+    val aspectLandscape: Boolean = false,
+    val activeLookId: String = "original",
+    val lookStrength: Float = 1f,
+    val recipe: PhotoEditRecipe = PhotoEditRecipe(),
     val local: LocalEdits = LocalEdits(),
     val strokes: List<MarkupStroke> = emptyList(),
     val texts: List<MarkupTextOverlay> = emptyList(),
@@ -230,62 +232,7 @@ private data class EditorSnapshot(
     val portraitFocusY: Float = 0.45f
 )
 
-/**
- * Computes minimum uniform zoom scale needed to keep a rotated rectangle fully inside the image
- * frame so free-angle straightening never introduces black corner triangles.
- */
-internal fun computeStraightenFillScale(angleDeg: Float, width: Float, height: Float): Float {
-    if (abs(angleDeg) < 0.05f || width <= 0f || height <= 0f) return 1f
-    val rad = Math.toRadians(abs(angleDeg).toDouble())
-    val c = cos(rad).toFloat()
-    val s = sin(rad).toFloat()
-    val scaleW = c + s * (height / width)
-    val scaleH = c + s * (width / height)
-    return maxOf(scaleW, scaleH).coerceAtLeast(1f)
-}
-
-private enum class CropAspect(val label: String, val ratio: Float?) {
-    FREE("Free", null),
-    SQUARE("1:1", 1f),
-    FOUR_THREE("4:3", 4f / 3f),
-    THREE_FOUR("3:4", 3f / 4f),
-    SIXTEEN_NINE("16:9", 16f / 9f),
-    NINE_SIXTEEN("9:16", 9f / 16f)
-}
-
-private enum class AdjustTool(val label: String, val icon: ImageVector) {
-    EXPOSURE("Exposure", Icons.Rounded.Exposure),
-    SHADOWS("Shadows", Icons.Rounded.Brightness4),
-    HIGHLIGHTS("Highlights", Icons.Rounded.Brightness7),
-    BRIGHTNESS("Brightness", Icons.Rounded.Brightness6),
-    CONTRAST("Contrast", Icons.Rounded.Contrast),
-    SATURATION("Saturation", Icons.Rounded.Palette),
-    WARMTH("Warmth", Icons.Rounded.WbSunny),
-    FADE("Fade", Icons.Rounded.Gradient)
-}
-
-private enum class PhotoFilterPreset(
-    val label: String,
-    val exposure: Float = 0f,
-    val brightness: Float = 0f,
-    val contrast: Float = 0f,
-    val saturation: Float = 0f,
-    val warmth: Float = 0f,
-    val fade: Float = 0f
-) {
-    ORIGINAL("Original"),
-    VIVID("Vivid", contrast = 0.22f, saturation = 0.34f, brightness = 0.04f),
-    WARM("Warm", warmth = 0.45f, saturation = 0.10f, contrast = 0.08f),
-    GOLDEN("Golden", exposure = 0.08f, warmth = 0.62f, saturation = 0.16f, contrast = 0.12f),
-    COOL("Cool", warmth = -0.45f, contrast = 0.12f, saturation = 0.06f),
-    CINEMA("Cinema", contrast = 0.28f, saturation = -0.18f, warmth = -0.14f, fade = 0.18f),
-    MATTE("Matte", contrast = -0.12f, saturation = -0.14f, fade = 0.42f, warmth = 0.12f),
-    BW("Mono", saturation = -1.0f, contrast = 0.18f, brightness = 0.04f),
-    NOIR("Noir", saturation = -1.0f, contrast = 0.48f, exposure = -0.10f, fade = 0.10f)
-}
-
-private enum class CropHandle { TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, MOVE }
-
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PhotoEditorScreen(
     itemId: String,
@@ -326,7 +273,6 @@ fun PhotoEditorScreen(
     val shouldSecureWindow = isLocked || itemInLockedAlbum || sourceUri.startsWith("file://")
     SecureWindowEffect(enabled = shouldSecureWindow)
 
-    // Always keep status & navigation bar icons light on the pitch-black Darkroom canvas
     DisposableEffect(view) {
         val window = context.findActivity()?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
@@ -340,40 +286,62 @@ fun PhotoEditorScreen(
         }
     }
 
+    val copiedRecipeJson by container.preferencesManager.copiedEditorRecipeJsonFlow
+        .collectAsStateWithLifecycle(initialValue = "")
+    val customPresetsJson by container.preferencesManager.customEditorPresetsJsonFlow
+        .collectAsStateWithLifecycle(initialValue = "")
+
+    val customPresets = remember(customPresetsJson) { decodeCustomPresetsJson(customPresetsJson) }
+    val allLooks = remember(customPresets) {
+        val customLooks = customPresets.map {
+            LookPreset(id = it.id, label = it.name, category = "Saved", recipe = it.recipe, isCustom = true)
+        }
+        listOf(BUILT_IN_LOOKS.first()) + customLooks + BUILT_IN_LOOKS.drop(1)
+    }
+
     var sourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var cachedDriveSourceFile by remember { mutableStateOf<File?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var isSaving by remember { mutableStateOf(false) }
     var isComparingOriginal by remember { mutableStateOf(false) }
+    var isSplitComparing by remember { mutableStateOf(false) }
+    var showHistogram by remember { mutableStateOf(true) }
+    var showClippingOverlay by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var presetPendingDelete by remember { mutableStateOf<SavedCustomPreset?>(null) }
 
     var activeTab by remember { mutableStateOf(EditorTab.ADJUST) }
-    var activeAdjustTool by remember { mutableStateOf(AdjustTool.EXPOSURE) }
+    var adjustSubCategory by remember { mutableStateOf(AdjustSubCategory.LIGHT) }
+    var activeLightTool by remember { mutableStateOf(LightTool.EXPOSURE) }
+    var activeColorTool by remember { mutableStateOf(ColorTool.TEMP) }
+    var activeDetailTool by remember { mutableStateOf(DetailTool.CLARITY) }
+    var activeGeometryTool by remember { mutableStateOf(GeometryTool.STRAIGHTEN) }
+    var isGeometryDialDragging by remember { mutableStateOf(false) }
+
     var activeAspect by remember { mutableStateOf(CropAspect.FREE) }
-    var activeFilter by remember { mutableStateOf(PhotoFilterPreset.ORIGINAL) }
-    var filterStrength by remember { mutableFloatStateOf(1f) }
+    var aspectLandscape by remember { mutableStateOf(false) }
+    var activeLookId by remember { mutableStateOf("original") }
+    var lookStrength by remember { mutableFloatStateOf(1f) }
 
     // Transform state
     var rotationDeg by remember { mutableIntStateOf(0) }
     var straightenDeg by remember { mutableFloatStateOf(0f) }
+    var perspectiveV by remember { mutableFloatStateOf(0f) }
+    var perspectiveH by remember { mutableFloatStateOf(0f) }
     var flipH by remember { mutableStateOf(false) }
     var flipV by remember { mutableStateOf(false) }
+    var crop by remember { mutableStateOf(CropRectNorm()) }
 
-    // Normalized crop rect inside the displayed transformed image [0f..1f]
-    var cropLeft by remember { mutableFloatStateOf(0f) }
-    var cropTop by remember { mutableFloatStateOf(0f) }
-    var cropRight by remember { mutableFloatStateOf(1f) }
-    var cropBottom by remember { mutableFloatStateOf(1f) }
+    // Full Lightroom-grade non-destructive color-science recipe
+    var editRecipe by remember { mutableStateOf(PhotoEditRecipe()) }
 
-    // Tone sliders (-1f..1f where 0f is neutral)
-    var exposure by remember { mutableFloatStateOf(0f) }
-    var brightness by remember { mutableFloatStateOf(0f) }
-    var contrast by remember { mutableFloatStateOf(0f) }
-    var saturation by remember { mutableFloatStateOf(0f) }
-    var warmth by remember { mutableFloatStateOf(0f) }
-    var fade by remember { mutableFloatStateOf(0f) }
+    // Interactive Darkroom Canvas Zoom & Pan state
+    var canvasScale by remember { mutableFloatStateOf(1f) }
+    var canvasOffset by remember { mutableStateOf(Offset.Zero) }
 
-    // Markup studio state (normalized [0..1] coordinates on the transformed image)
+    // Markup studio state
     var activeMarkupTool by remember { mutableStateOf(MarkupTool.PEN) }
     var markupColor by remember { mutableStateOf(Color.White) }
     var markupBrushNorm by remember { mutableFloatStateOf(0.015f) }
@@ -382,7 +350,7 @@ fun PhotoEditorScreen(
     var markupTexts by remember { mutableStateOf<List<MarkupTextOverlay>>(emptyList()) }
     var showAddTextDialog by remember { mutableStateOf(false) }
 
-    // Depth Portrait AI state (Depth Anything V2 Tap-to-Refocus Bokeh + Color Pop)
+    // Retouch & Depth Portrait AI state
     var portraitBlur by remember { mutableFloatStateOf(0f) }
     var portraitColorPop by remember { mutableFloatStateOf(0f) }
     var portraitFocusX by remember { mutableFloatStateOf(0.5f) }
@@ -402,29 +370,39 @@ fun PhotoEditorScreen(
     val hasDepth = portraitBlur > 0f || portraitColorPop > 0f
     val depthAvailable = remember { container.smartRecognitionManager.isDepthPortraitAiAvailable }
 
+    // Reset zoom cleanly when entering Crop, Markup, or Compare mode
+    LaunchedEffect(activeTab, isSplitComparing) {
+        if (activeTab == EditorTab.CROP || activeTab == EditorTab.MARKUP || isSplitComparing) {
+            canvasScale = 1f
+            canvasOffset = Offset.Zero
+        }
+    }
 
-    // Undo / Redo history stack (up to 30 snapshots)
+    val activeLook = remember(allLooks, activeLookId) {
+        allLooks.firstOrNull { it.id == activeLookId } ?: BUILT_IN_LOOKS.first()
+    }
+    val effectiveRecipe = remember(editRecipe, activeLook, lookStrength) {
+        val s = if (activeLook.id == "original") 0f else lookStrength
+        editRecipe.combineWithLook(activeLook.recipe, s)
+    }
+
+    // Undo / Redo history stack (up to 40 snapshots)
     var undoStack by remember { mutableStateOf<List<EditorSnapshot>>(emptyList()) }
     var redoStack by remember { mutableStateOf<List<EditorSnapshot>>(emptyList()) }
 
     fun captureSnapshot(): EditorSnapshot = EditorSnapshot(
         rotationDeg = rotationDeg,
         straightenDeg = straightenDeg,
+        perspectiveV = perspectiveV,
+        perspectiveH = perspectiveH,
         flipH = flipH,
         flipV = flipV,
-        cropLeft = cropLeft,
-        cropTop = cropTop,
-        cropRight = cropRight,
-        cropBottom = cropBottom,
+        crop = crop,
         activeAspect = activeAspect,
-        activeFilter = activeFilter,
-        filterStrength = filterStrength,
-        exposure = exposure,
-        brightness = brightness,
-        contrast = contrast,
-        saturation = saturation,
-        warmth = warmth,
-        fade = fade,
+        aspectLandscape = aspectLandscape,
+        activeLookId = activeLookId,
+        lookStrength = lookStrength,
+        recipe = editRecipe,
         local = localEdits,
         strokes = markupStrokes,
         texts = markupTexts,
@@ -437,21 +415,16 @@ fun PhotoEditorScreen(
     fun restoreSnapshot(snap: EditorSnapshot) {
         rotationDeg = snap.rotationDeg
         straightenDeg = snap.straightenDeg
+        perspectiveV = snap.perspectiveV
+        perspectiveH = snap.perspectiveH
         flipH = snap.flipH
         flipV = snap.flipV
-        cropLeft = snap.cropLeft
-        cropTop = snap.cropTop
-        cropRight = snap.cropRight
-        cropBottom = snap.cropBottom
+        crop = snap.crop
         activeAspect = snap.activeAspect
-        activeFilter = snap.activeFilter
-        filterStrength = snap.filterStrength
-        exposure = snap.exposure
-        brightness = snap.brightness
-        contrast = snap.contrast
-        saturation = snap.saturation
-        warmth = snap.warmth
-        fade = snap.fade
+        aspectLandscape = snap.aspectLandscape
+        activeLookId = snap.activeLookId
+        lookStrength = snap.lookStrength
+        editRecipe = snap.recipe
         localEdits = snap.local
         markupStrokes = snap.strokes
         markupTexts = snap.texts
@@ -464,7 +437,7 @@ fun PhotoEditorScreen(
     fun pushUndoCheckpoint() {
         val snap = captureSnapshot()
         if (undoStack.lastOrNull() != snap) {
-            undoStack = (undoStack + snap).takeLast(30)
+            undoStack = (undoStack + snap).takeLast(40)
             redoStack = emptyList()
         }
     }
@@ -472,7 +445,7 @@ fun PhotoEditorScreen(
     fun performUndo() {
         val prev = undoStack.lastOrNull() ?: return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        redoStack = (redoStack + captureSnapshot()).takeLast(30)
+        redoStack = (redoStack + captureSnapshot()).takeLast(40)
         undoStack = undoStack.dropLast(1)
         restoreSnapshot(prev)
     }
@@ -480,31 +453,31 @@ fun PhotoEditorScreen(
     fun performRedo() {
         val next = redoStack.lastOrNull() ?: return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        undoStack = (undoStack + captureSnapshot()).takeLast(30)
+        undoStack = (undoStack + captureSnapshot()).takeLast(40)
         redoStack = redoStack.dropLast(1)
         restoreSnapshot(next)
     }
 
-    val isCropped = cropLeft > 0f || cropTop > 0f || cropRight < 1f || cropBottom < 1f
-    val adjusted = exposure != 0f || brightness != 0f || contrast != 0f || saturation != 0f ||
-        warmth != 0f || fade != 0f || localEdits.shadows != 0f || localEdits.highlights != 0f
-    val cropped = rotationDeg != 0 || straightenDeg != 0f || flipH || flipV || isCropped
-    val filtered = activeFilter != PhotoFilterPreset.ORIGINAL && filterStrength > 0f
+    val isCropped = crop.isCropped
+    val adjusted = !editRecipe.isNeutral || localEdits.shadows != 0f || localEdits.highlights != 0f
+    val cropped = rotationDeg != 0 || abs(straightenDeg) >= 0.05f ||
+        abs(perspectiveV) >= 0.05f || abs(perspectiveH) >= 0.05f || flipH || flipV || isCropped
+    val filtered = activeLook.id != "original" && lookStrength > 0.005f
     val retouched = localEdits.spots.isNotEmpty() || hasDepth || hasGlass
     val marked = markupStrokes.isNotEmpty() || markupTexts.isNotEmpty()
     val hasAnyEdits = adjusted || cropped || filtered || retouched || marked
 
     fun requestClose() {
         if (isSaving) return
-        if (hasAnyEdits) {
-            showDiscardDialog = true
-        } else {
-            onDismiss()
-        }
+        if (hasAnyEdits) showDiscardDialog = true else onDismiss()
     }
 
     BackHandler {
-        if (useGlass && !isSaving) retouchTool = RetouchTool.SPOT else requestClose()
+        when {
+            isSplitComparing -> isSplitComparing = false
+            useGlass && !isSaving -> retouchTool = RetouchTool.SPOT
+            else -> requestClose()
+        }
     }
 
     // Load preview bitmap once (2200px preview; full-res re-decoded on Save)
@@ -536,7 +509,6 @@ fun PhotoEditorScreen(
         }
     }
 
-    // Clean up temporary cached Drive file on exit
     DisposableEffect(Unit) {
         onDispose {
             cachedDriveSourceFile?.let { runCatching { it.delete() } }
@@ -545,23 +517,55 @@ fun PhotoEditorScreen(
     }
 
     val base = sourceBitmap
-    val transformedBitmap = androidx.compose.runtime.key(base, rotationDeg, flipH, flipV) {
+    val transformedBitmap = key(base, rotationDeg, flipH, flipV) {
         if (base == null || (rotationDeg == 0 && !flipH && !flipV)) base
-        else androidx.compose.runtime.produceState<Bitmap?>(null) {
+        else produceState<Bitmap?>(null) {
             val rotation = rotationDeg
             val h = flipH
             val v = flipV
             value = withContext(Dispatchers.Default) { applyRotateFlip(base, rotation, h, v) }
         }.value
     }
-    val filterPreviewThumb = androidx.compose.runtime.produceState<Bitmap?>(null, base) {
-        value = withContext(Dispatchers.Default) { base?.limitEditorSize(256) }
-    }.value
-    val automatic = androidx.compose.runtime.produceState<AutoTone?>(null, base) {
-        value = withContext(Dispatchers.Default) { base?.autoTone() }
+
+    val filterPreviewThumb = produceState<Bitmap?>(null, base) {
+        value = withContext(Dispatchers.Default) { base?.limitEditorSize(128) }
     }.value
 
-    // The depth model sees only the oriented source. Keep its map across tab and tone changes.
+    // Real engine-rendered thumbnails for every curated & custom Look preset
+    val lookThumbnails by produceState<Map<String, Bitmap>>(emptyMap(), filterPreviewThumb, allLooks) {
+        val thumb = filterPreviewThumb
+        if (thumb == null) {
+            value = emptyMap()
+            return@produceState
+        }
+        value = withContext(Dispatchers.Default) {
+            buildMap {
+                for (preset in allLooks) {
+                    if (preset.id == "original" || preset.recipe.isNeutral) {
+                        put(preset.id, thumb)
+                    } else {
+                        val (rendered, _) = PhotoColorEngine.renderBitmap(thumb, preset.recipe)
+                        put(preset.id, rendered)
+                    }
+                }
+            }
+        }
+    }
+
+    val automatic = produceState<PhotoEditRecipe?>(null, base) {
+        value = withContext(Dispatchers.Default) {
+            val small = base?.limitEditorSize(192) ?: return@withContext null
+            try {
+                val px = IntArray(small.width * small.height)
+                small.getPixels(px, 0, small.width, 0, 0, small.width, small.height)
+                suggestProAutoTone(px)
+            } finally {
+                if (small !== base) small.recycle()
+            }
+        }
+    }.value
+
+    // Depth Portrait AI map
     var portraitDepthMap by remember(transformedBitmap) { mutableStateOf<DepthSubjectEngine.DepthMap?>(null) }
     var depthFailed by remember(transformedBitmap) { mutableStateOf(false) }
     val needsDepth = depthAvailable && (useDepth || hasDepth)
@@ -604,7 +608,14 @@ fun PhotoEditorScreen(
         }
     }
 
-    // Precomputed real pixelated mosaic preview bitmap whenever mosaic tool or strokes are present
+    val preGradeBitmap = if (hasDepth) portraitPreview ?: working ?: transformedBitmap else working ?: transformedBitmap
+    val (gradedBitmap, liveHistogram) = gradedPreview(
+        source = preGradeBitmap,
+        recipe = if (isComparingOriginal) PhotoEditRecipe() else effectiveRecipe,
+        showClipping = showClippingOverlay && !isComparingOriginal && !isSplitComparing
+    )
+
+    // Precomputed pixelated mosaic preview bitmap for Markup
     val hasMosaicStrokes = activeMarkupTool == MarkupTool.MOSAIC ||
         markupStrokes.any { it.tool == MarkupTool.MOSAIC }
     val mosaicPreviewBitmap = remember(transformedBitmap, hasMosaicStrokes) {
@@ -613,55 +624,25 @@ fun PhotoEditorScreen(
         val blockScale = (min(bmp.width, bmp.height) / 36).coerceIn(10, 48)
         val tinyW = (bmp.width / blockScale).coerceAtLeast(4)
         val tinyH = (bmp.height / blockScale).coerceAtLeast(4)
-        val tiny = Bitmap.createScaledBitmap(bmp, tinyW, tinyH, true)
-        tiny
+        Bitmap.createScaledBitmap(bmp, tinyW, tinyH, true)
     }
 
-    // Combine active Filter preset (scaled by filterStrength) + manual Adjust sliders
-    fun buildCombinedColorMatrix(): AndroidColorMatrix {
-        val f = activeFilter
-        val s = if (f == PhotoFilterPreset.ORIGINAL) 0f else filterStrength.coerceIn(0f, 1f)
-        return buildToneColorMatrix(
-            exposure = (exposure + f.exposure * s).coerceIn(-1f, 1f),
-            brightness = (brightness + f.brightness * s).coerceIn(-1f, 1f),
-            contrast = (contrast + f.contrast * s).coerceIn(-1f, 1f),
-            saturation = (saturation + f.saturation * s).coerceIn(-1f, 1f),
-            warmth = (warmth + f.warmth * s).coerceIn(-1f, 1f),
-            fade = (fade + f.fade * s).coerceIn(0f, 1f)
-        )
-    }
-
-    val composeColorFilter = remember(
-        exposure, brightness, contrast, saturation, warmth, fade,
-        activeFilter, filterStrength, isComparingOriginal
-    ) {
-        if (isComparingOriginal) {
-            null
-        } else {
-            val androidCm = buildCombinedColorMatrix()
-            ColorFilter.colorMatrix(ColorMatrix(androidCm.array))
-        }
-    }
-
-    fun applyAspectRatio(aspect: CropAspect) {
+    fun applyAspectRatio(aspect: CropAspect, landscape: Boolean = aspectLandscape) {
         activeAspect = aspect
+        aspectLandscape = landscape
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         val bmp = transformedBitmap ?: return
-        val targetRatio = aspect.ratio ?: return
         val imgRatio = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+        val targetRatio = aspect.effectiveRatio(imgRatio, landscape) ?: return
         val normRatio = targetRatio / imgRatio
-        if (normRatio >= 1f) {
+        crop = if (normRatio >= 1f) {
             val h = (1f / normRatio).coerceIn(0.15f, 1f)
-            cropLeft = 0f
-            cropRight = 1f
-            cropTop = (1f - h) / 2f
-            cropBottom = 1f - cropTop
+            val top = (1f - h) / 2f
+            CropRectNorm(0f, top, 1f, 1f - top)
         } else {
             val w = normRatio.coerceIn(0.15f, 1f)
-            cropTop = 0f
-            cropBottom = 1f
-            cropLeft = (1f - w) / 2f
-            cropRight = 1f - cropLeft
+            val left = (1f - w) / 2f
+            CropRectNorm(left, 0f, 1f - left, 1f)
         }
     }
 
@@ -682,16 +663,6 @@ fun PhotoEditorScreen(
         portraitFocusY = y
     }
 
-    fun swapAspect() {
-        activeAspect = when (activeAspect) {
-            CropAspect.FOUR_THREE -> CropAspect.THREE_FOUR
-            CropAspect.THREE_FOUR -> CropAspect.FOUR_THREE
-            CropAspect.SIXTEEN_NINE -> CropAspect.NINE_SIXTEEN
-            CropAspect.NINE_SIXTEEN -> CropAspect.SIXTEEN_NINE
-            else -> activeAspect
-        }
-    }
-
     fun rotateViewCw90() {
         pushUndoCheckpoint()
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -699,23 +670,16 @@ fun PhotoEditorScreen(
         flipH = flipV
         flipV = oldH
         rotationDeg = (rotationDeg + 90) % 360
-        swapAspect()
+        aspectLandscape = !aspectLandscape
         remapTouchPoints { x, y -> (1f - y) to x }
-        // Transform crop rect & markup coordinates by 90° CW: (x, y) -> (1 - y, x)
-        val nl = 1f - cropBottom
-        val nt = cropLeft
-        val nr = 1f - cropTop
-        val nb = cropRight
-        cropLeft = nl.coerceIn(0f, 1f)
-        cropTop = nt.coerceIn(0f, 1f)
-        cropRight = nr.coerceIn(0f, 1f)
-        cropBottom = nb.coerceIn(0f, 1f)
-        markupStrokes = markupStrokes.map { s ->
-            s.copy(points = s.points.map { p -> Offset(1f - p.y, p.x) })
-        }
-        markupTexts = markupTexts.map { t ->
-            t.copy(normX = 1f - t.normY, normY = t.normX)
-        }
+        crop = CropRectNorm(
+            left = (1f - crop.bottom).coerceIn(0f, 1f),
+            top = crop.left.coerceIn(0f, 1f),
+            right = (1f - crop.top).coerceIn(0f, 1f),
+            bottom = crop.right.coerceIn(0f, 1f)
+        )
+        markupStrokes = markupStrokes.map { s -> s.copy(points = s.points.map { p -> Offset(1f - p.y, p.x) }) }
+        markupTexts = markupTexts.map { t -> t.copy(normX = 1f - t.normY, normY = t.normX) }
     }
 
     fun rotateViewCcw90() {
@@ -725,23 +689,16 @@ fun PhotoEditorScreen(
         flipH = flipV
         flipV = oldH
         rotationDeg = (rotationDeg + 270) % 360
-        swapAspect()
+        aspectLandscape = !aspectLandscape
         remapTouchPoints { x, y -> y to (1f - x) }
-        // Transform crop rect & markup coordinates by 90° CCW: (x, y) -> (y, 1 - x)
-        val nl = cropTop
-        val nt = 1f - cropRight
-        val nr = cropBottom
-        val nb = 1f - cropLeft
-        cropLeft = nl.coerceIn(0f, 1f)
-        cropTop = nt.coerceIn(0f, 1f)
-        cropRight = nr.coerceIn(0f, 1f)
-        cropBottom = nb.coerceIn(0f, 1f)
-        markupStrokes = markupStrokes.map { s ->
-            s.copy(points = s.points.map { p -> Offset(p.y, 1f - p.x) })
-        }
-        markupTexts = markupTexts.map { t ->
-            t.copy(normX = t.normY, normY = 1f - t.normX)
-        }
+        crop = CropRectNorm(
+            left = crop.top.coerceIn(0f, 1f),
+            top = (1f - crop.right).coerceIn(0f, 1f),
+            right = crop.bottom.coerceIn(0f, 1f),
+            bottom = (1f - crop.left).coerceIn(0f, 1f)
+        )
+        markupStrokes = markupStrokes.map { s -> s.copy(points = s.points.map { p -> Offset(p.y, 1f - p.x) }) }
+        markupTexts = markupTexts.map { t -> t.copy(normX = t.normY, normY = 1f - t.normX) }
     }
 
     fun toggleFlipH() {
@@ -749,17 +706,14 @@ fun PhotoEditorScreen(
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         flipH = !flipH
         straightenDeg = -straightenDeg
+        perspectiveH = -perspectiveH
         remapTouchPoints { x, y -> (1f - x) to y }
-        val nl = 1f - cropRight
-        val nr = 1f - cropLeft
-        cropLeft = nl.coerceIn(0f, 1f)
-        cropRight = nr.coerceIn(0f, 1f)
-        markupStrokes = markupStrokes.map { s ->
-            s.copy(points = s.points.map { p -> Offset(1f - p.x, p.y) })
-        }
-        markupTexts = markupTexts.map { t ->
-            t.copy(normX = 1f - t.normX)
-        }
+        crop = crop.copy(
+            left = (1f - crop.right).coerceIn(0f, 1f),
+            right = (1f - crop.left).coerceIn(0f, 1f)
+        )
+        markupStrokes = markupStrokes.map { s -> s.copy(points = s.points.map { p -> Offset(1f - p.x, p.y) }) }
+        markupTexts = markupTexts.map { t -> t.copy(normX = 1f - t.normX) }
     }
 
     fun toggleFlipV() {
@@ -767,87 +721,124 @@ fun PhotoEditorScreen(
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         flipV = !flipV
         straightenDeg = -straightenDeg
+        perspectiveV = -perspectiveV
         remapTouchPoints { x, y -> x to (1f - y) }
-        val nt = 1f - cropBottom
-        val nb = 1f - cropTop
-        cropTop = nt.coerceIn(0f, 1f)
-        cropBottom = nb.coerceIn(0f, 1f)
-        markupStrokes = markupStrokes.map { s ->
-            s.copy(points = s.points.map { p -> Offset(p.x, 1f - p.y) })
-        }
-        markupTexts = markupTexts.map { t ->
-            t.copy(normY = 1f - t.normY)
-        }
+        crop = crop.copy(
+            top = (1f - crop.bottom).coerceIn(0f, 1f),
+            bottom = (1f - crop.top).coerceIn(0f, 1f)
+        )
+        markupStrokes = markupStrokes.map { s -> s.copy(points = s.points.map { p -> Offset(p.x, 1f - p.y) }) }
+        markupTexts = markupTexts.map { t -> t.copy(normY = 1f - t.normY) }
     }
 
     fun resetCropOnly() {
-        cropLeft = 0f
-        cropTop = 0f
-        cropRight = 1f
-        cropBottom = 1f
+        crop = CropRectNorm()
         activeAspect = CropAspect.FREE
+        aspectLandscape = false
     }
 
     fun resetAll() {
         pushUndoCheckpoint()
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         restoreSnapshot(EditorSnapshot())
+        isSplitComparing = false
+        showClippingOverlay = false
     }
 
-    val autoApplied = automatic != null && automatic.exposure == exposure &&
-        automatic.contrast == contrast && automatic.saturation == saturation &&
-        automatic.highlights == localEdits.highlights && automatic.shadows == localEdits.shadows
+    val autoApplied = automatic != null &&
+        abs(editRecipe.exposure - automatic.exposure) < 0.01f &&
+        abs(editRecipe.contrast - automatic.contrast) < 0.01f &&
+        abs(editRecipe.shadows - automatic.shadows) < 0.01f &&
+        abs(editRecipe.highlights - automatic.highlights) < 0.01f
 
     fun enhance() {
         val suggestion = automatic ?: return
         if (autoApplied) return
         pushUndoCheckpoint()
-        exposure = suggestion.exposure
-        contrast = suggestion.contrast
-        saturation = suggestion.saturation
-        localEdits = localEdits.copy(shadows = suggestion.shadows, highlights = suggestion.highlights)
-        activeAdjustTool = AdjustTool.EXPOSURE
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        editRecipe = editRecipe.copy(
+            exposure = suggestion.exposure,
+            contrast = suggestion.contrast,
+            highlights = suggestion.highlights,
+            shadows = suggestion.shadows,
+            whites = suggestion.whites,
+            blacks = suggestion.blacks,
+            temperature = suggestion.temperature,
+            tint = suggestion.tint,
+            vibrance = suggestion.vibrance
+        )
     }
 
-    fun valueForTool(tool: AdjustTool): Float = when (tool) {
-        AdjustTool.EXPOSURE -> exposure
-        AdjustTool.SHADOWS -> localEdits.shadows
-        AdjustTool.HIGHLIGHTS -> localEdits.highlights
-        AdjustTool.BRIGHTNESS -> brightness
-        AdjustTool.CONTRAST -> contrast
-        AdjustTool.SATURATION -> saturation
-        AdjustTool.WARMTH -> warmth
-        AdjustTool.FADE -> fade
+    fun lightValue(tool: LightTool): Float = when (tool) {
+        LightTool.EXPOSURE -> editRecipe.exposure
+        LightTool.CONTRAST -> editRecipe.contrast
+        LightTool.HIGHLIGHTS -> editRecipe.highlights
+        LightTool.SHADOWS -> editRecipe.shadows
+        LightTool.WHITES -> editRecipe.whites
+        LightTool.BLACKS -> editRecipe.blacks
     }
 
-    fun setValueForTool(tool: AdjustTool, value: Float) {
-        val clamped = if (tool == AdjustTool.FADE) value.coerceIn(0f, 1f) else value.coerceIn(-1f, 1f)
-        when (tool) {
-            AdjustTool.EXPOSURE -> exposure = clamped
-            AdjustTool.SHADOWS -> localEdits = localEdits.copy(shadows = clamped)
-            AdjustTool.HIGHLIGHTS -> localEdits = localEdits.copy(highlights = clamped)
-            AdjustTool.BRIGHTNESS -> brightness = clamped
-            AdjustTool.CONTRAST -> contrast = clamped
-            AdjustTool.SATURATION -> saturation = clamped
-            AdjustTool.WARMTH -> warmth = clamped
-            AdjustTool.FADE -> fade = clamped
+    fun setLightValue(tool: LightTool, v: Float) {
+        editRecipe = when (tool) {
+            LightTool.EXPOSURE -> editRecipe.copy(exposure = v.coerceIn(-2f, 2f))
+            LightTool.CONTRAST -> editRecipe.copy(contrast = v.coerceIn(-1f, 1f))
+            LightTool.HIGHLIGHTS -> editRecipe.copy(highlights = v.coerceIn(-1f, 1f))
+            LightTool.SHADOWS -> editRecipe.copy(shadows = v.coerceIn(-1f, 1f))
+            LightTool.WHITES -> editRecipe.copy(whites = v.coerceIn(-1f, 1f))
+            LightTool.BLACKS -> editRecipe.copy(blacks = v.coerceIn(-1f, 1f))
+        }
+    }
+
+    fun colorValue(tool: ColorTool): Float = when (tool) {
+        ColorTool.TEMP -> editRecipe.temperature
+        ColorTool.TINT -> editRecipe.tint
+        ColorTool.VIBRANCE -> editRecipe.vibrance
+        ColorTool.SATURATION -> editRecipe.saturation
+    }
+
+    fun setColorValue(tool: ColorTool, v: Float) {
+        val c = v.coerceIn(-1f, 1f)
+        editRecipe = when (tool) {
+            ColorTool.TEMP -> editRecipe.copy(temperature = c)
+            ColorTool.TINT -> editRecipe.copy(tint = c)
+            ColorTool.VIBRANCE -> editRecipe.copy(vibrance = c)
+            ColorTool.SATURATION -> editRecipe.copy(saturation = c)
+        }
+    }
+
+    fun detailValue(tool: DetailTool): Float = when (tool) {
+        DetailTool.CLARITY -> editRecipe.clarity
+        DetailTool.SHARPEN -> editRecipe.sharpen
+        DetailTool.DEHAZE -> editRecipe.dehaze
+        DetailTool.VIGNETTE -> editRecipe.vignette
+        DetailTool.GRAIN -> editRecipe.grain
+        DetailTool.FADE -> editRecipe.fade
+    }
+
+    fun setDetailValue(tool: DetailTool, v: Float) {
+        editRecipe = when (tool) {
+            DetailTool.CLARITY -> editRecipe.copy(clarity = v.coerceIn(-1f, 1f))
+            DetailTool.SHARPEN -> editRecipe.copy(sharpen = v.coerceIn(0f, 1f))
+            DetailTool.DEHAZE -> editRecipe.copy(dehaze = v.coerceIn(-1f, 1f))
+            DetailTool.VIGNETTE -> editRecipe.copy(vignette = v.coerceIn(-1f, 1f))
+            DetailTool.GRAIN -> editRecipe.copy(grain = v.coerceIn(0f, 1f))
+            DetailTool.FADE -> editRecipe.copy(fade = v.coerceIn(0f, 1f))
         }
     }
 
     fun saveCopy() {
         if (transformedBitmap == null || isSaving) return
         isSaving = true
-        val finalMatrix = buildCombinedColorMatrix()
+        val finalRecipe = effectiveRecipe
         val finalRotation = rotationDeg
         val finalFlipH = flipH
         val finalFlipV = flipV
         val finalStraighten = straightenDeg
+        val finalPerspV = perspectiveV
+        val finalPerspH = perspectiveH
         val finalStrokes = markupStrokes
         val finalTexts = markupTexts
-        val finalCropLeft = cropLeft
-        val finalCropTop = cropTop
-        val finalCropRight = cropRight
-        val finalCropBottom = cropBottom
+        val finalCrop = crop
         val finalPortraitBlur = portraitBlur
         val finalPortraitColorPop = portraitColorPop
         val finalFocusX = portraitFocusX
@@ -861,7 +852,6 @@ fun PhotoEditorScreen(
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    // Preserve original EXIF metadata (camera, lens, date, GPS)
                     val offlinePath = container.offlineMediaManager.getOfflineFilePath(itemId)
                     val offlineFile = offlinePath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
                     val parsedLocalUri = if (isLocal && sourceUri.isNotBlank()) Uri.parse(sourceUri) else null
@@ -871,7 +861,6 @@ fun PhotoEditorScreen(
                         file = offlineFile ?: driveFile
                     )
 
-                    // Re-decode at high resolution (up to 6000px) so 12MP-24MP photos keep full detail
                     val hiResRaw = when {
                         offlineFile != null -> decodeEditorBitmap(offlineFile, maxPx = 6000, mutable = finalEdits.active)
                         parsedLocalUri != null -> decodeEditorBitmap(context, parsedLocalUri, maxPx = 6000, mutable = finalEdits.active)
@@ -889,45 +878,52 @@ fun PhotoEditorScreen(
                     } else null
 
                     val raw = hiResTransformed ?: fallbackPreviewBmp
-                    val baseBmp = finalEdits.render(raw, owned = hiResTransformed != null, field = finalField)
-                    if (raw !== baseBmp && hiResTransformed != null) raw.recycle()
-                    val bmp = if (finalPortraitBlur > 0f || finalPortraitColorPop > 0f) {
+                    val retouchBmp = finalEdits.render(raw, owned = hiResTransformed != null, field = finalField)
+                    if (raw !== retouchBmp && hiResTransformed != null) raw.recycle()
+
+                    val depthBmp = if (finalPortraitBlur > 0f || finalPortraitColorPop > 0f) {
                         val map = cachedDepthForExport ?: throw IOException("Depth preview is unavailable")
                         AiCreativeBitmapRenderer.renderDepthPortraitEffect(
-                            baseBmp, map, finalFocusX, finalFocusY, finalPortraitBlur, finalPortraitColorPop
-                        ).also { if (baseBmp !== fallbackPreviewBmp) baseBmp.recycle() }
-                    } else baseBmp
+                            retouchBmp, map, finalFocusX, finalFocusY, finalPortraitBlur, finalPortraitColorPop
+                        ).also { if (retouchBmp !== fallbackPreviewBmp) retouchBmp.recycle() }
+                    } else retouchBmp
+
+                    val (bmp, _) = PhotoColorEngine.renderBitmap(
+                        source = depthBmp,
+                        recipe = finalRecipe,
+                        owned = depthBmp !== fallbackPreviewBmp,
+                        showClippingOverlay = false
+                    )
+                    if (bmp !== depthBmp && depthBmp !== fallbackPreviewBmp) {
+                        depthBmp.recycle()
+                    }
 
                     try {
-                        // Render straight into the crop. Translation keeps all tools in full photo coordinates.
-                        val leftPx = (finalCropLeft * bmp.width).roundToInt().coerceIn(0, bmp.width - 1)
-                        val topPx = (finalCropTop * bmp.height).roundToInt().coerceIn(0, bmp.height - 1)
-                        val wPx = ((finalCropRight - finalCropLeft) * bmp.width).roundToInt().coerceIn(1, bmp.width - leftPx)
-                        val hPx = ((finalCropBottom - finalCropTop) * bmp.height).roundToInt().coerceIn(1, bmp.height - topPx)
+                        val leftPx = (finalCrop.left * bmp.width).roundToInt().coerceIn(0, bmp.width - 1)
+                        val topPx = (finalCrop.top * bmp.height).roundToInt().coerceIn(0, bmp.height - 1)
+                        val wPx = ((finalCrop.right - finalCrop.left) * bmp.width).roundToInt().coerceIn(1, bmp.width - leftPx)
+                        val hPx = ((finalCrop.bottom - finalCrop.top) * bmp.height).roundToInt().coerceIn(1, bmp.height - topPx)
                         val outBmp = Bitmap.createBitmap(wPx, hPx, Bitmap.Config.ARGB_8888)
                         val fullCanvas = Canvas(outBmp)
                         fullCanvas.translate(-leftPx.toFloat(), -topPx.toFloat())
-                        val tonePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                            colorFilter = ColorMatrixColorFilter(finalMatrix)
-                        }
-                        if (abs(finalStraighten) > 0.05f) {
-                            val fillScale = computeStraightenFillScale(
-                                finalStraighten,
-                                bmp.width.toFloat(),
-                                bmp.height.toFloat()
+                        val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+                        val hasGeom = abs(finalStraighten) >= 0.05f ||
+                            abs(finalPerspV) >= 0.05f || abs(finalPerspH) >= 0.05f
+                        if (hasGeom) {
+                            val geom = buildGeometryMatrix(
+                                width = bmp.width.toFloat(),
+                                height = bmp.height.toFloat(),
+                                straightenDeg = finalStraighten,
+                                perspectiveV = finalPerspV,
+                                perspectiveH = finalPerspH
                             )
-                            fullCanvas.save()
-                            fullCanvas.translate(bmp.width / 2f, bmp.height / 2f)
-                            fullCanvas.rotate(finalStraighten)
-                            fullCanvas.scale(fillScale, fillScale)
-                            fullCanvas.translate(-bmp.width / 2f, -bmp.height / 2f)
-                            fullCanvas.drawBitmap(bmp, 0f, 0f, tonePaint)
-                            fullCanvas.restore()
+                            fullCanvas.drawBitmap(bmp, geom, drawPaint)
                         } else {
-                            fullCanvas.drawBitmap(bmp, 0f, 0f, tonePaint)
+                            fullCanvas.drawBitmap(bmp, 0f, 0f, drawPaint)
                         }
 
-                        // 2. Bake Markup strokes (Pen, Highlighter, Mosaic pixelation censor) & Text overlays
+                        // Bake Markup strokes & Text overlays
                         if (finalStrokes.isNotEmpty() || finalTexts.isNotEmpty()) {
                             val hasMosaic = finalStrokes.any { it.tool == MarkupTool.MOSAIC }
                             val mosaicBmp = if (hasMosaic) {
@@ -967,7 +963,7 @@ fun PhotoEditorScreen(
                                         }
                                         fullCanvas.drawPath(path, mosaicPaint)
                                     } else {
-                                        val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                                             style = Paint.Style.STROKE
                                             color = stroke.colorArgb
                                             alpha = if (stroke.tool == MarkupTool.HIGHLIGHTER) 115 else 255
@@ -975,7 +971,7 @@ fun PhotoEditorScreen(
                                             strokeCap = Paint.Cap.ROUND
                                             strokeJoin = Paint.Join.ROUND
                                         }
-                                        fullCanvas.drawPath(path, drawPaint)
+                                        fullCanvas.drawPath(path, strokePaint)
                                     }
                                 }
 
@@ -1038,6 +1034,8 @@ fun PhotoEditorScreen(
     }
 
     val accentColor = EditorAccent
+    val copiedRecipeAvailable = remember(copiedRecipeJson) { decodeRecipeJson(copiedRecipeJson) != null }
+    val geomPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG) }
 
     Box(
         modifier = Modifier
@@ -1045,74 +1043,228 @@ fun PhotoEditorScreen(
             .background(Color.Black)
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val panelLimit = maxHeight * .42f
+            val panelLimit = maxHeight * 0.44f
             val iconSave = maxWidth < 350.dp || density.fontScale > 1.25f
+
             Column(modifier = Modifier.fillMaxSize()) {
                 val canSave = hasAnyEdits && transformedBitmap != null && !isSaving &&
                     (!hasDepth || depth != null) && (!hasGlass || orientedField != null)
+
+                // 1. Sleek Top Darkroom Bar
                 Row(
-                    Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 2.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    EditorAction(Icons.Rounded.Close, "Cancel", !isSaving, ::requestClose)
-                    EditorAction(Icons.AutoMirrored.Rounded.Undo, "Undo", undoStack.isNotEmpty(), ::performUndo)
-                    EditorAction(Icons.AutoMirrored.Rounded.Redo, "Redo", redoStack.isNotEmpty(), ::performRedo)
-                    EditorAction(Icons.Rounded.Refresh, "Reset all edits", hasAnyEdits, ::resetAll)
+                    EditorAction(Icons.Rounded.Close, "Cancel", !isSaving, onClick = ::requestClose)
+                    EditorAction(Icons.AutoMirrored.Rounded.Undo, "Undo", undoStack.isNotEmpty(), onClick = ::performUndo)
+                    EditorAction(Icons.AutoMirrored.Rounded.Redo, "Redo", redoStack.isNotEmpty(), onClick = ::performRedo)
+
+                    Spacer(Modifier.weight(1f))
+
+                    EditorAction(
+                        icon = Icons.Rounded.Equalizer,
+                        label = if (showHistogram) "Hide histogram" else "Show histogram",
+                        tint = if (showHistogram) accentColor else Color.White.copy(alpha = 0.72f)
+                    ) {
+                        showHistogram = !showHistogram
+                    }
+
+                    // Tap to toggle Split-Screen Compare; Long-press to flash Original
                     Box(
-                        Modifier.size(48.dp)
-                            .semantics {
-                                contentDescription = "Hold to compare with original"
-                                if (hasAnyEdits) onClick("Preview original for two seconds") {
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .combinedClickable(
+                                enabled = hasAnyEdits || isSplitComparing,
+                                onClick = {
+                                    isSplitComparing = !isSplitComparing
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                },
+                                onLongClick = {
                                     scope.launch {
                                         isComparingOriginal = true
-                                        kotlinx.coroutines.delay(2000)
+                                        kotlinx.coroutines.delay(1500)
                                         isComparingOriginal = false
                                     }
-                                    true
                                 }
-                            }
-                            .pointerInput(hasAnyEdits) {
-                                if (hasAnyEdits) detectTapGestures(onPress = {
-                                    isComparingOriginal = true
-                                    try { tryAwaitRelease() } finally { isComparingOriginal = false }
-                                })
-                            },
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Rounded.Compare, null, tint = when {
-                            isComparingOriginal -> accentColor
-                            hasAnyEdits -> Color.White
-                            else -> Color(0xFF626A75)
-                        })
+                        Icon(
+                            imageVector = Icons.Rounded.Compare,
+                            contentDescription = "Split compare or hold for original",
+                            tint = when {
+                                isSplitComparing || isComparingOriginal -> accentColor
+                                hasAnyEdits -> Color.White
+                                else -> Color(0xFF626A75)
+                            },
+                            modifier = Modifier.size(21.dp)
+                        )
                     }
-                    Spacer(Modifier.weight(1f))
-                    Box(Modifier.height(48.dp).clip(CircleShape)
-                        .clickable(enabled = canSave, role = Role.Button, onClick = ::saveCopy)
-                        .padding(vertical = 5.dp).background(if (canSave) accentColor else EditorSurface, CircleShape)
-                        .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+
+                    Box {
+                        EditorAction(Icons.Rounded.MoreVert, "More edit actions") {
+                            showOverflowMenu = true
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                            modifier = Modifier.background(Color(0xFF1A1F27))
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Copy edits", color = if (!effectiveRecipe.isNeutral) Color.White else EditorMuted) },
+                                leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, tint = accentColor) },
+                                enabled = !effectiveRecipe.isNeutral,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    val encoded = encodeRecipeJson(effectiveRecipe)
+                                    scope.launch {
+                                        container.preferencesManager.setCopiedEditorRecipeJson(encoded)
+                                        snackbarHostState.showSnackbar("Edits copied")
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Paste edits", color = if (copiedRecipeAvailable) Color.White else EditorMuted) },
+                                leadingIcon = { Icon(Icons.Rounded.ContentPaste, null, tint = accentColor) },
+                                enabled = copiedRecipeAvailable,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    val copied = decodeRecipeJson(copiedRecipeJson)
+                                    if (copied != null) {
+                                        pushUndoCheckpoint()
+                                        editRecipe = copied
+                                        activeLookId = "original"
+                                        lookStrength = 1f
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        scope.launch { snackbarHostState.showSnackbar("Edits pasted") }
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Save as preset", color = if (!effectiveRecipe.isNeutral) Color.White else EditorMuted) },
+                                leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, null, tint = accentColor) },
+                                enabled = !effectiveRecipe.isNeutral,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showSavePresetDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (showClippingOverlay) "Hide clipping warnings" else "Show clipping warnings",
+                                        color = Color.White
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.WarningAmber,
+                                        null,
+                                        tint = if (showClippingOverlay) EditorWarmAmber else Color.White.copy(alpha = 0.72f)
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showClippingOverlay = !showClippingOverlay
+                                }
+                            )
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                            DropdownMenuItem(
+                                text = { Text("Reset all edits", color = if (hasAnyEdits) Color(0xFFFF7A7A) else EditorMuted) },
+                                leadingIcon = { Icon(Icons.Rounded.Refresh, null, tint = if (hasAnyEdits) Color(0xFFFF7A7A) else EditorMuted) },
+                                enabled = hasAnyEdits,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    resetAll()
+                                }
+                            )
+                        }
+                    }
+
+                    Box(
+                        Modifier
+                            .height(40.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = canSave, role = Role.Button, onClick = ::saveCopy)
+                            .padding(vertical = 2.dp)
+                            .background(if (canSave) accentColor else EditorSurface, CircleShape)
+                            .padding(horizontal = 13.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
                         val ink = if (canSave) EditorSurface else EditorMuted
-                        if (iconSave) Icon(Icons.Rounded.Save, "Save copy", tint = ink)
-                        else Text("Save copy", color = ink, maxLines = 1, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        if (iconSave) {
+                            Icon(Icons.Rounded.Save, "Save copy", tint = ink, modifier = Modifier.size(19.dp))
+                        } else {
+                            Text("Save copy", color = ink, maxLines = 1, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
 
-                // 2. Full-Bleed Darkroom Canvas
+                // 2. Full-Bleed Darkroom Canvas with Zoom/Pan, Live Histogram & Overlays
                 var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+                val zoomAllowed = !isComparingOriginal && !isSplitComparing &&
+                    (activeTab == EditorTab.ADJUST || activeTab == EditorTab.FILTERS)
 
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                        .pointerInput(activeTab, hasAnyEdits) {
-                            if (hasAnyEdits && (activeTab == EditorTab.ADJUST || activeTab == EditorTab.FILTERS)) {
-                                detectTapGestures(onPress = {
-                                    isComparingOriginal = true
-                                    try { tryAwaitRelease() } finally { isComparingOriginal = false }
-                                })
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .onSizeChanged { viewportSize = it }
+                        .pointerInput(zoomAllowed) {
+                            if (!zoomAllowed) return@pointerInput
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextScale = (canvasScale * zoom).coerceIn(1f, 5f)
+                                if (nextScale <= 1.01f) {
+                                    canvasScale = 1f
+                                    canvasOffset = Offset.Zero
+                                } else {
+                                    val maxX = viewportSize.width * (nextScale - 1f) * 0.5f
+                                    val maxY = viewportSize.height * (nextScale - 1f) * 0.5f
+                                    canvasScale = nextScale
+                                    canvasOffset = Offset(
+                                        (canvasOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                        (canvasOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                    )
+                                }
                             }
                         }
-                        .onSizeChanged { viewportSize = it },
+                        .pointerInput(zoomAllowed, hasAnyEdits) {
+                            if (!zoomAllowed) return@pointerInput
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (canvasScale > 1.05f) {
+                                        canvasScale = 1f
+                                        canvasOffset = Offset.Zero
+                                    } else {
+                                        canvasScale = 2.5f
+                                        canvasOffset = Offset.Zero
+                                    }
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                },
+                                onLongPress = {
+                                    if (hasAnyEdits && canvasScale <= 1.02f) {
+                                        isComparingOriginal = true
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(isComparingOriginal) {
+                            if (isComparingOriginal) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    while (down.pressed) {
+                                        val ev = awaitPointerEvent()
+                                        if (ev.changes.none { it.pressed }) break
+                                    }
+                                    isComparingOriginal = false
+                                }
+                            }
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     when {
@@ -1125,24 +1277,37 @@ fun PhotoEditorScreen(
                         else -> {
                             val activeBmp = when {
                                 isComparingOriginal -> base ?: transformedBitmap
-                                hasDepth -> portraitPreview ?: working ?: transformedBitmap
-                                else -> working ?: transformedBitmap
+                                else -> gradedBitmap ?: preGradeBitmap ?: transformedBitmap
                             }
                             val imgRect = remember(viewportSize, activeBmp.width, activeBmp.height) {
                                 computeFittedRect(viewportSize, activeBmp.width, activeBmp.height)
                             }
                             val liveStraighten = if (isComparingOriginal) 0f else straightenDeg
-                            val liveFillScale = remember(liveStraighten, activeBmp.width, activeBmp.height) {
-                                computeStraightenFillScale(liveStraighten, activeBmp.width.toFloat(), activeBmp.height.toFloat())
+                            val livePerspV = if (isComparingOriginal) 0f else perspectiveV
+                            val livePerspH = if (isComparingOriginal) 0f else perspectiveH
+                            val hasPerspective = abs(livePerspV) >= 0.05f || abs(livePerspH) >= 0.05f
+                            val liveFillScale = remember(liveStraighten, livePerspV, livePerspH, activeBmp.width, activeBmp.height) {
+                                computeCombinedFillScale(
+                                    activeBmp.width.toFloat(),
+                                    activeBmp.height.toFloat(),
+                                    liveStraighten,
+                                    livePerspV,
+                                    livePerspH
+                                )
                             }
                             val textMeasurer = rememberTextMeasurer()
 
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .graphicsLayer { clip = true }
+                                    .graphicsLayer {
+                                        clip = true
+                                        scaleX = canvasScale
+                                        scaleY = canvasScale
+                                        translationX = canvasOffset.x
+                                        translationY = canvasOffset.y
+                                    }
                             ) {
-                                // Clip straightened preview strictly to the image rect so corners never bleed
                                 if (imgRect.width > 1f && imgRect.height > 1f) {
                                     Box(
                                         modifier = Modifier
@@ -1153,46 +1318,103 @@ fun PhotoEditorScreen(
                                             )
                                             .clipToBounds()
                                     ) {
-                                        Image(
-                                            bitmap = activeBmp.asImageBitmap(),
-                                            contentDescription = displayName,
-                                            contentScale = ContentScale.FillBounds,
-                                            colorFilter = composeColorFilter,
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .graphicsLayer {
-                                                    rotationZ = liveStraighten
-                                                    scaleX = liveFillScale
-                                                    scaleY = liveFillScale
+                                        if (!hasPerspective) {
+                                            Image(
+                                                bitmap = activeBmp.asImageBitmap(),
+                                                contentDescription = displayName,
+                                                contentScale = ContentScale.FillBounds,
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .graphicsLayer {
+                                                        rotationZ = liveStraighten
+                                                        scaleX = liveFillScale
+                                                        scaleY = liveFillScale
+                                                    }
+                                            )
+                                        } else {
+                                            ComposeCanvas(Modifier.fillMaxSize()) {
+                                                drawIntoCanvas { canvas ->
+                                                    val geom = buildGeometryMatrix(
+                                                        width = activeBmp.width.toFloat(),
+                                                        height = activeBmp.height.toFloat(),
+                                                        straightenDeg = liveStraighten,
+                                                        perspectiveV = livePerspV,
+                                                        perspectiveH = livePerspH
+                                                    )
+                                                    geom.postScale(
+                                                        size.width / activeBmp.width.toFloat().coerceAtLeast(1f),
+                                                        size.height / activeBmp.height.toFloat().coerceAtLeast(1f)
+                                                    )
+                                                    canvas.nativeCanvas.drawBitmap(activeBmp, geom, geomPaint)
                                                 }
-                                        )
+                                            }
+                                        }
                                     }
                                 }
 
+                                // Split-screen Compare Overlay
+                                if (isSplitComparing && !isComparingOriginal && imgRect.width > 10f && imgRect.height > 10f) {
+                                    SplitCompareOverlay(
+                                        original = transformedBitmap,
+                                        imgRect = imgRect,
+                                        straightenDeg = liveStraighten,
+                                        perspectiveV = livePerspV,
+                                        perspectiveH = livePerspH
+                                    )
+                                }
+
+                                // Spot Heal & Glare Overlay
                                 val mode = retouchTool.mode
-                                if (!isComparingOriginal && activeTab == EditorTab.RETOUCH && mode != null &&
-                                    imgRect.width > 10f && imgRect.height > 10f) {
+                                if (!isComparingOriginal && !isSplitComparing && activeTab == EditorTab.RETOUCH &&
+                                    mode != null && imgRect.width > 10f && imgRect.height > 10f
+                                ) {
                                     val size = if (mode == RetouchMode.HEAL) spotSize else glareSize
                                     val strength = if (mode == RetouchMode.HEAL) spotStrength else glareStrength
-                                    val allowed = Rect(imgRect.left + cropLeft * imgRect.width, imgRect.top + cropTop * imgRect.height,
-                                        imgRect.left + cropRight * imgRect.width, imgRect.top + cropBottom * imgRect.height)
-                                    SpotOverlay(activeBmp, imgRect, allowed, liveStraighten, composeColorFilter, size) { x, y ->
+                                    val allowed = Rect(
+                                        imgRect.left + crop.left * imgRect.width,
+                                        imgRect.top + crop.top * imgRect.height,
+                                        imgRect.left + crop.right * imgRect.width,
+                                        imgRect.top + crop.bottom * imgRect.height
+                                    )
+                                    SpotOverlay(activeBmp, imgRect, allowed, liveStraighten, null, size) { rx, ry ->
+                                        val (x, y) = if (hasPerspective) {
+                                            mapViewportToPhotoPoint(
+                                                normX = rx,
+                                                normY = ry,
+                                                width = imgRect.width,
+                                                height = imgRect.height,
+                                                straightenDeg = liveStraighten,
+                                                perspectiveV = livePerspV,
+                                                perspectiveH = livePerspH
+                                            )
+                                        } else rx to ry
                                         pushUndoCheckpoint()
                                         localEdits = localEdits.copy(spots = localEdits.spots + Spot(mode, x, y, size, strength))
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     }
                                 }
-                                if (!isComparingOriginal && useDepth && depth != null && imgRect.width > 10f && imgRect.height > 10f) {
+
+                                // Depth Portrait AI Focus Ring Overlay
+                                if (!isComparingOriginal && !isSplitComparing && useDepth && depth != null &&
+                                    imgRect.width > 10f && imgRect.height > 10f
+                                ) {
                                     ComposeCanvas(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .pointerInput(imgRect, liveStraighten, retouchTool) {
+                                            .pointerInput(imgRect, liveStraighten, livePerspV, livePerspH, retouchTool) {
                                                 detectTapGestures { tap ->
                                                     if (tap.x in imgRect.left..imgRect.right && tap.y in imgRect.top..imgRect.bottom) {
                                                         pushUndoCheckpoint()
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        val (x, y) = photoPoint((tap.x - imgRect.left) / imgRect.width,
-                                                            (tap.y - imgRect.top) / imgRect.height, imgRect.width, imgRect.height, liveStraighten)
+                                                        val (x, y) = mapViewportToPhotoPoint(
+                                                            normX = (tap.x - imgRect.left) / imgRect.width,
+                                                            normY = (tap.y - imgRect.top) / imgRect.height,
+                                                            width = imgRect.width,
+                                                            height = imgRect.height,
+                                                            straightenDeg = liveStraighten,
+                                                            perspectiveV = livePerspV,
+                                                            perspectiveH = livePerspH
+                                                        )
                                                         portraitFocusX = x
                                                         portraitFocusY = y
                                                         if (portraitBlur == 0f && portraitColorPop == 0f) {
@@ -1228,7 +1450,7 @@ fun PhotoEditorScreen(
                                     }
                                 }
 
-                                // Live Markup Layer (Pen / Marker / True Pixelated Mosaic preview / Draggable Text overlays)
+                                // Live Markup Layer
                                 if (!isComparingOriginal &&
                                     (markupStrokes.isNotEmpty() || activeStrokePoints.isNotEmpty() || markupTexts.isNotEmpty() || activeTab == EditorTab.MARKUP) &&
                                     imgRect.width > 10f && imgRect.height > 10f
@@ -1361,22 +1583,14 @@ fun PhotoEditorScreen(
                                                         drawPath(
                                                             path = path,
                                                             color = Color(stroke.colorArgb).copy(alpha = 0.45f),
-                                                            style = Stroke(
-                                                                width = widthPx * 2.1f,
-                                                                cap = StrokeCap.Round,
-                                                                join = StrokeJoin.Round
-                                                            )
+                                                            style = Stroke(width = widthPx * 2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                                                         )
                                                     }
                                                     else -> {
                                                         drawPath(
                                                             path = path,
                                                             color = Color(stroke.colorArgb),
-                                                            style = Stroke(
-                                                                width = widthPx,
-                                                                cap = StrokeCap.Round,
-                                                                join = StrokeJoin.Round
-                                                            )
+                                                            style = Stroke(width = widthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
                                                         )
                                                     }
                                                 }
@@ -1391,11 +1605,7 @@ fun PhotoEditorScreen(
                                         for (t in markupTexts) {
                                             val measured = textMeasurer.measure(
                                                 text = t.text,
-                                                style = TextStyle(
-                                                    color = Color(t.colorArgb),
-                                                    fontSize = textSp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
+                                                style = TextStyle(color = Color(t.colorArgb), fontSize = textSp, fontWeight = FontWeight.Bold)
                                             )
                                             val cx = imgRect.left + t.normX * imgRect.width - measured.size.width / 2f
                                             val cy = imgRect.top + t.normY * imgRect.height - measured.size.height / 2f
@@ -1405,19 +1615,22 @@ fun PhotoEditorScreen(
                                                 size = Size(measured.size.width + padH * 2f, measured.size.height + padV * 2f),
                                                 cornerRadius = CornerRadius(cornerR, cornerR)
                                             )
-                                            drawText(
-                                                textLayoutResult = measured,
-                                                topLeft = Offset(cx, cy)
-                                            )
+                                            drawText(textLayoutResult = measured, topLeft = Offset(cx, cy))
                                         }
                                     }
                                 }
 
-                                if (useGlass && !isComparingOriginal && reflection != null && glassMode != GlassMode.VIEW &&
-                                    imgRect.width > 10f && imgRect.height > 10f) {
-                                    val crop = Rect(imgRect.left + cropLeft * imgRect.width, imgRect.top + cropTop * imgRect.height,
-                                        imgRect.left + cropRight * imgRect.width, imgRect.top + cropBottom * imgRect.height)
-                                    GlassOverlay(transformedBitmap, imgRect, crop, liveStraighten, glassMode, glassSize) { stroke ->
+                                // Reflection Removal Overlay
+                                if (useGlass && !isComparingOriginal && !isSplitComparing && reflection != null &&
+                                    glassMode != GlassMode.VIEW && imgRect.width > 10f && imgRect.height > 10f
+                                ) {
+                                    val cropRect = Rect(
+                                        imgRect.left + crop.left * imgRect.width,
+                                        imgRect.top + crop.top * imgRect.height,
+                                        imgRect.left + crop.right * imgRect.width,
+                                        imgRect.top + crop.bottom * imgRect.height
+                                    )
+                                    GlassOverlay(transformedBitmap, imgRect, cropRect, liveStraighten, glassMode, glassSize) { stroke ->
                                         val current = localEdits.glass
                                         if (!stroke.restore || current.amount > 0f) {
                                             pushUndoCheckpoint()
@@ -1426,15 +1639,16 @@ fun PhotoEditorScreen(
                                         }
                                     }
                                 }
-                                // Non-interactive darkened crop preview mask on Adjust/Filters/Markup tabs so preview matches export
+
+                                // Non-interactive darkened crop mask on non-Crop tabs
                                 if (!isComparingOriginal && activeTab != EditorTab.CROP && isCropped &&
                                     imgRect.width > 10f && imgRect.height > 10f
                                 ) {
                                     ComposeCanvas(modifier = Modifier.fillMaxSize()) {
-                                        val l = imgRect.left + cropLeft * imgRect.width
-                                        val t = imgRect.top + cropTop * imgRect.height
-                                        val r = imgRect.left + cropRight * imgRect.width
-                                        val b = imgRect.top + cropBottom * imgRect.height
+                                        val l = imgRect.left + crop.left * imgRect.width
+                                        val t = imgRect.top + crop.top * imgRect.height
+                                        val r = imgRect.left + crop.right * imgRect.width
+                                        val b = imgRect.top + crop.bottom * imgRect.height
                                         val scrim = Color.Black.copy(alpha = 0.72f)
                                         drawRect(scrim, Offset(imgRect.left, imgRect.top), Size(imgRect.width, (t - imgRect.top).coerceAtLeast(0f)))
                                         drawRect(scrim, Offset(imgRect.left, b), Size(imgRect.width, (imgRect.bottom - b).coerceAtLeast(0f)))
@@ -1450,7 +1664,60 @@ fun PhotoEditorScreen(
                                 }
                             }
 
-                            // Floating "ORIGINAL" pill badge when user holds Compare
+                            // Floating Live RGB Histogram HUD + Clipping Toggle
+                            val hist = liveHistogram
+                            if (showHistogram && hist != null && !isComparingOriginal && activeTab != EditorTab.CROP) {
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    CompactHistogramCard(
+                                        histogram = hist,
+                                        clippingEnabled = showClippingOverlay,
+                                        onToggleClipping = {
+                                            showClippingOverlay = !showClippingOverlay
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    )
+                                    if (showClippingOverlay) {
+                                        Text(
+                                            text = "CLIPPING",
+                                            color = EditorWarmAmber,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.8.sp,
+                                            modifier = Modifier
+                                                .background(Color.Black.copy(alpha = 0.72f), CircleShape)
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Zoom Reset Pill
+                            if (canvasScale > 1.05f && zoomAllowed) {
+                                val zoomLabel = String.format(java.util.Locale.US, "%.1f× · Reset", canvasScale)
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.70f))
+                                        .border(0.8.dp, accentColor.copy(alpha = 0.45f), CircleShape)
+                                        .clickable {
+                                            canvasScale = 1f
+                                            canvasOffset = Offset.Zero
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(zoomLabel, color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            // Floating "ORIGINAL" pill badge when comparing
                             androidx.compose.animation.AnimatedVisibility(
                                 visible = isComparingOriginal,
                                 enter = fadeIn(tween(100)),
@@ -1461,7 +1728,7 @@ fun PhotoEditorScreen(
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(50),
-                                    color = Color.Black.copy(alpha = 0.68f),
+                                    color = Color.Black.copy(alpha = 0.72f),
                                     modifier = Modifier.border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
                                 ) {
                                     Text(
@@ -1475,234 +1742,503 @@ fun PhotoEditorScreen(
                                 }
                             }
 
-                            // Apple / Samsung Crop Overlay with Dynamic Rule-of-Thirds & Aspect Ratio Lock
+                            // 8-Handle Crop Overlay + 9x9 Alignment Grid during Tilt/Perspective drags
                             if (!isComparingOriginal && activeTab == EditorTab.CROP && imgRect.width > 10f && imgRect.height > 10f) {
                                 var activeHandle by remember { mutableStateOf<CropHandle?>(null) }
                                 val gridAlpha by animateFloatAsState(
-                                    targetValue = if (activeHandle != null) 0.52f else 0.18f,
-                                    animationSpec = tween(180),
+                                    targetValue = if (activeHandle != null || isGeometryDialDragging) 0.56f else 0.18f,
+                                    animationSpec = tween(160),
                                     label = "cropGridAlpha"
                                 )
-                                val hitRadiusPx = with(density) { 28.dp.toPx() }
+                                val hitRadiusPx = with(density) { 26.dp.toPx() }
                                 val imgRatio = activeBmp.width.toFloat() / activeBmp.height.toFloat().coerceAtLeast(1f)
+                                val latestCrop by rememberUpdatedState(crop)
 
-                                ComposeCanvas(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .pointerInput(imgRect, activeAspect, imgRatio, hitRadiusPx) {
-                                            val normRatio = activeAspect.ratio?.let { it / imgRatio }
-                                            detectDragGestures(
-                                                onDragStart = { pos ->
-                                                    val l = imgRect.left + cropLeft * imgRect.width
-                                                    val t = imgRect.top + cropTop * imgRect.height
-                                                    val r = imgRect.left + cropRight * imgRect.width
-                                                    val b = imgRect.top + cropBottom * imgRect.height
-                                                    activeHandle = when {
-                                                        (pos - Offset(l, t)).getDistance() < hitRadiusPx -> CropHandle.TOP_LEFT
-                                                        (pos - Offset(r, t)).getDistance() < hitRadiusPx -> CropHandle.TOP_RIGHT
-                                                        (pos - Offset(l, b)).getDistance() < hitRadiusPx -> CropHandle.BOTTOM_LEFT
-                                                        (pos - Offset(r, b)).getDistance() < hitRadiusPx -> CropHandle.BOTTOM_RIGHT
-                                                        pos.x in l..r && pos.y in t..b -> CropHandle.MOVE
-                                                        else -> null
+                                Box(Modifier.fillMaxSize()) {
+                                    ComposeCanvas(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .pointerInput(imgRect, activeAspect, aspectLandscape, imgRatio, hitRadiusPx) {
+                                                val normRatio = activeAspect.effectiveRatio(imgRatio, aspectLandscape)?.let { it / imgRatio }
+                                                detectDragGestures(
+                                                    onDragStart = { pos ->
+                                                        val c = latestCrop
+                                                        val l = imgRect.left + c.left * imgRect.width
+                                                        val t = imgRect.top + c.top * imgRect.height
+                                                        val r = imgRect.left + c.right * imgRect.width
+                                                        val b = imgRect.top + c.bottom * imgRect.height
+                                                        val midX = (l + r) * 0.5f
+                                                        val midY = (t + b) * 0.5f
+                                                        activeHandle = when {
+                                                            (pos - Offset(l, t)).getDistance() < hitRadiusPx -> CropHandle.TOP_LEFT
+                                                            (pos - Offset(r, t)).getDistance() < hitRadiusPx -> CropHandle.TOP_RIGHT
+                                                            (pos - Offset(l, b)).getDistance() < hitRadiusPx -> CropHandle.BOTTOM_LEFT
+                                                            (pos - Offset(r, b)).getDistance() < hitRadiusPx -> CropHandle.BOTTOM_RIGHT
+                                                            (pos - Offset(midX, t)).getDistance() < hitRadiusPx -> CropHandle.TOP
+                                                            (pos - Offset(midX, b)).getDistance() < hitRadiusPx -> CropHandle.BOTTOM
+                                                            (pos - Offset(l, midY)).getDistance() < hitRadiusPx -> CropHandle.LEFT
+                                                            (pos - Offset(r, midY)).getDistance() < hitRadiusPx -> CropHandle.RIGHT
+                                                            pos.x in l..r && pos.y in t..b -> CropHandle.MOVE
+                                                            else -> null
+                                                        }
+                                                        if (activeHandle != null) pushUndoCheckpoint()
+                                                    },
+                                                    onDragEnd = { activeHandle = null },
+                                                    onDragCancel = { activeHandle = null },
+                                                    onDrag = { change, drag ->
+                                                        change.consume()
+                                                        val handle = activeHandle ?: return@detectDragGestures
+                                                        crop = applyCropDrag(
+                                                            crop = latestCrop,
+                                                            handle = handle,
+                                                            dx = drag.x / imgRect.width,
+                                                            dy = drag.y / imgRect.height,
+                                                            normRatio = normRatio
+                                                        )
                                                     }
-                                                    if (activeHandle != null) pushUndoCheckpoint()
-                                                },
-                                                onDragEnd = { activeHandle = null },
-                                                onDragCancel = { activeHandle = null },
-                                                onDrag = { change, drag ->
-                                                    change.consume()
-                                                    val handle = activeHandle ?: return@detectDragGestures
-                                                    val dx = drag.x / imgRect.width
-                                                    val dy = drag.y / imgRect.height
-                                                    val minSize = 0.14f
-                                                    if (handle == CropHandle.MOVE) {
-                                                        val w = cropRight - cropLeft
-                                                        val h = cropBottom - cropTop
-                                                        val nl = (cropLeft + dx).coerceIn(0f, 1f - w)
-                                                        val nt = (cropTop + dy).coerceIn(0f, 1f - h)
-                                                        cropLeft = nl
-                                                        cropRight = nl + w
-                                                        cropTop = nt
-                                                        cropBottom = nt + h
-                                                    } else if (normRatio == null) {
-                                                        when (handle) {
-                                                            CropHandle.TOP_LEFT -> {
-                                                                cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSize)
-                                                                cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSize)
-                                                            }
-                                                            CropHandle.TOP_RIGHT -> {
-                                                                cropRight = (cropRight + dx).coerceIn(cropLeft + minSize, 1f)
-                                                                cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSize)
-                                                            }
-                                                            CropHandle.BOTTOM_LEFT -> {
-                                                                cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSize)
-                                                                cropBottom = (cropBottom + dy).coerceIn(cropTop + minSize, 1f)
-                                                            }
-                                                            CropHandle.BOTTOM_RIGHT -> {
-                                                                cropRight = (cropRight + dx).coerceIn(cropLeft + minSize, 1f)
-                                                                cropBottom = (cropBottom + dy).coerceIn(cropTop + minSize, 1f)
-                                                            }
-                                                        }
-                                                    } else {
-                                                        // Enforce locked aspect ratio relative to the opposite anchored corner
-                                                        fun fitConstrained(desiredW: Float, maxW: Float, maxH: Float): Pair<Float, Float> {
-                                                            val capW = min(maxW, maxH * normRatio)
-                                                            val minW = maxOf(minSize, minSize * normRatio).coerceAtMost(capW)
-                                                            val w = desiredW.coerceIn(minW, capW)
-                                                            val h = (w / normRatio).coerceIn(minSize.coerceAtMost(maxH), maxH)
-                                                            return w to h
-                                                        }
-                                                        when (handle) {
-                                                            CropHandle.TOP_LEFT -> {
-                                                                val desiredW = if (abs(dx) >= abs(dy)) {
-                                                                    cropRight - (cropLeft + dx)
-                                                                } else {
-                                                                    (cropBottom - (cropTop + dy)) * normRatio
-                                                                }
-                                                                val (w, h) = fitConstrained(desiredW, cropRight, cropBottom)
-                                                                cropLeft = (cropRight - w).coerceIn(0f, cropRight)
-                                                                cropTop = (cropBottom - h).coerceIn(0f, cropBottom)
-                                                            }
-                                                            CropHandle.TOP_RIGHT -> {
-                                                                val desiredW = if (abs(dx) >= abs(dy)) {
-                                                                    (cropRight + dx) - cropLeft
-                                                                } else {
-                                                                    (cropBottom - (cropTop + dy)) * normRatio
-                                                                }
-                                                                val (w, h) = fitConstrained(desiredW, 1f - cropLeft, cropBottom)
-                                                                cropRight = (cropLeft + w).coerceIn(cropLeft, 1f)
-                                                                cropTop = (cropBottom - h).coerceIn(0f, cropBottom)
-                                                            }
-                                                            CropHandle.BOTTOM_LEFT -> {
-                                                                val desiredW = if (abs(dx) >= abs(dy)) {
-                                                                    cropRight - (cropLeft + dx)
-                                                                } else {
-                                                                    ((cropBottom + dy) - cropTop) * normRatio
-                                                                }
-                                                                val (w, h) = fitConstrained(desiredW, cropRight, 1f - cropTop)
-                                                                cropLeft = (cropRight - w).coerceIn(0f, cropRight)
-                                                                cropBottom = (cropTop + h).coerceIn(cropTop, 1f)
-                                                            }
-                                                            CropHandle.BOTTOM_RIGHT -> {
-                                                                val desiredW = if (abs(dx) >= abs(dy)) {
-                                                                    (cropRight + dx) - cropLeft
-                                                                } else {
-                                                                    ((cropBottom + dy) - cropTop) * normRatio
-                                                                }
-                                                                val (w, h) = fitConstrained(desiredW, 1f - cropLeft, 1f - cropTop)
-                                                                cropRight = (cropLeft + w).coerceIn(cropLeft, 1f)
-                                                                cropBottom = (cropTop + h).coerceIn(cropTop, 1f)
-                                                            }
-                                                        }
-                                                    }
-                                                }
+                                                )
+                                            }
+                                    ) {
+                                        val l = imgRect.left + crop.left * imgRect.width
+                                        val t = imgRect.top + crop.top * imgRect.height
+                                        val r = imgRect.left + crop.right * imgRect.width
+                                        val b = imgRect.top + crop.bottom * imgRect.height
+                                        val scrim = Color.Black.copy(alpha = 0.62f)
+
+                                        drawRect(scrim, Offset(imgRect.left, imgRect.top), Size(imgRect.width, (t - imgRect.top).coerceAtLeast(0f)))
+                                        drawRect(scrim, Offset(imgRect.left, b), Size(imgRect.width, (imgRect.bottom - b).coerceAtLeast(0f)))
+                                        drawRect(scrim, Offset(imgRect.left, t), Size((l - imgRect.left).coerceAtLeast(0f), (b - t).coerceAtLeast(0f)))
+                                        drawRect(scrim, Offset(r, t), Size((imgRect.right - r).coerceAtLeast(0f), (b - t).coerceAtLeast(0f)))
+
+                                        val w = r - l
+                                        val h = b - t
+                                        drawRect(Color.White.copy(alpha = 0.9f), Offset(l, t), Size(w, h), style = Stroke(width = 1.4.dp.toPx()))
+
+                                        val subdivisions = if (isGeometryDialDragging) 9 else 3
+                                        val gridColor = Color.White.copy(alpha = gridAlpha)
+                                        val gridStroke = if (isGeometryDialDragging) 0.6.dp.toPx() else 0.75.dp.toPx()
+                                        for (step in 1 until subdivisions) {
+                                            val frac = step.toFloat() / subdivisions
+                                            drawLine(gridColor, Offset(l + w * frac, t), Offset(l + w * frac, b), gridStroke)
+                                            drawLine(gridColor, Offset(l, t + h * frac), Offset(r, t + h * frac), gridStroke)
+                                        }
+
+                                        // 4 L-bracket corner handles
+                                        val cornerLen = 20.dp.toPx()
+                                        val cornerStroke = 3.5.dp.toPx()
+                                        drawLine(Color.White, Offset(l, t), Offset(l + cornerLen, t), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(l, t), Offset(l, t + cornerLen), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(r, t), Offset(r - cornerLen, t), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(r, t), Offset(r, t + cornerLen), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(l, b), Offset(l + cornerLen, b), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(l, b), Offset(l, b - cornerLen), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(r, b), Offset(r - cornerLen, b), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(r, b), Offset(r, b - cornerLen), cornerStroke, StrokeCap.Round)
+
+                                        // 4 edge midpoint pill bars
+                                        val edgeLen = 14.dp.toPx()
+                                        val midX = (l + r) * 0.5f
+                                        val midY = (t + b) * 0.5f
+                                        drawLine(Color.White, Offset(midX - edgeLen, t), Offset(midX + edgeLen, t), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(midX - edgeLen, b), Offset(midX + edgeLen, b), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(l, midY - edgeLen), Offset(l, midY + edgeLen), cornerStroke, StrokeCap.Round)
+                                        drawLine(Color.White, Offset(r, midY - edgeLen), Offset(r, midY + edgeLen), cornerStroke, StrokeCap.Round)
+                                    }
+
+                                    if (activeHandle != null) {
+                                        val outW = ((crop.right - crop.left) * activeBmp.width).roundToInt().coerceAtLeast(1)
+                                        val outH = ((crop.bottom - crop.top) * activeBmp.height).roundToInt().coerceAtLeast(1)
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopCenter)
+                                                .padding(top = 8.dp)
+                                                .background(Color.Black.copy(alpha = 0.72f), CircleShape)
+                                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = "$outW × $outH",
+                                                color = accentColor,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
                                             )
                                         }
-                                ) {
-                                    val l = imgRect.left + cropLeft * imgRect.width
-                                    val t = imgRect.top + cropTop * imgRect.height
-                                    val r = imgRect.left + cropRight * imgRect.width
-                                    val b = imgRect.top + cropBottom * imgRect.height
-                                    val scrim = Color.Black.copy(alpha = 0.62f)
-
-                                    drawRect(scrim, Offset(imgRect.left, imgRect.top), Size(imgRect.width, (t - imgRect.top).coerceAtLeast(0f)))
-                                    drawRect(scrim, Offset(imgRect.left, b), Size(imgRect.width, (imgRect.bottom - b).coerceAtLeast(0f)))
-                                    drawRect(scrim, Offset(imgRect.left, t), Size((l - imgRect.left).coerceAtLeast(0f), (b - t).coerceAtLeast(0f)))
-                                    drawRect(scrim, Offset(r, t), Size((imgRect.right - r).coerceAtLeast(0f), (b - t).coerceAtLeast(0f)))
-
-                                    val w = r - l
-                                    val h = b - t
-                                    drawRect(Color.White.copy(alpha = 0.9f), Offset(l, t), Size(w, h), style = Stroke(width = 1.4.dp.toPx()))
-                                    val thirdColor = Color.White.copy(alpha = gridAlpha)
-                                    val thirdStroke = 0.75.dp.toPx()
-                                    drawLine(thirdColor, Offset(l + w / 3f, t), Offset(l + w / 3f, b), thirdStroke)
-                                    drawLine(thirdColor, Offset(l + 2f * w / 3f, t), Offset(l + 2f * w / 3f, b), thirdStroke)
-                                    drawLine(thirdColor, Offset(l, t + h / 3f), Offset(r, t + h / 3f), thirdStroke)
-                                    drawLine(thirdColor, Offset(l, t + 2f * h / 3f), Offset(r, t + 2f * h / 3f), thirdStroke)
-
-                                    // Sleek rounded L-bracket handles
-                                    val cornerLen = 22.dp.toPx()
-                                    val cornerStroke = 3.5.dp.toPx()
-                                    drawLine(Color.White, Offset(l, t), Offset(l + cornerLen, t), cornerStroke, StrokeCap.Round)
-                                    drawLine(Color.White, Offset(l, t), Offset(l, t + cornerLen), cornerStroke, StrokeCap.Round)
-                                    drawLine(Color.White, Offset(r, t), Offset(r - cornerLen, t), cornerStroke, StrokeCap.Round)
-                                    drawLine(Color.White, Offset(r, t), Offset(r, t + cornerLen), cornerStroke, StrokeCap.Round)
-                                    drawLine(Color.White, Offset(l, b), Offset(l + cornerLen, b), cornerStroke, StrokeCap.Round)
-                                    drawLine(Color.White, Offset(l, b), Offset(l, b - cornerLen), cornerStroke, StrokeCap.Round)
-                                    drawLine(Color.White, Offset(r, b), Offset(r - cornerLen, b), cornerStroke, StrokeCap.Round)
-                                    drawLine(Color.White, Offset(r, b), Offset(r, b - cornerLen), cornerStroke, StrokeCap.Round)
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
+                // 3. Bottom Ergonomic Darkroom Studio Dock
                 val isSpot = retouchTool == RetouchTool.SPOT
                 val isBlur = retouchTool == RetouchTool.BLUR
-                Column(Modifier.fillMaxWidth().background(EditorSurface).navigationBarsPadding()) {
-                    // Keep the photo still when switching tools. Short windows can scroll the controls.
+
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(EditorPanelBg)
+                        .navigationBarsPadding()
+                ) {
                     Box(
-                        Modifier.fillMaxWidth().heightIn(max = panelLimit)
-                            .verticalScroll(rememberScrollState()).heightIn(min = 160.dp),
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 176.dp, max = panelLimit),
                         contentAlignment = Alignment.Center
                     ) {
-                        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp, bottom = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             when (activeTab) {
                                 EditorTab.ADJUST -> {
-                                    val tool = activeAdjustTool
-                                    EditorSlider(tool.label, valueForTool(tool),
-                                        range = if (tool == AdjustTool.FADE) 0f..1f else -1f..1f,
-                                        checkpoint = ::pushUndoCheckpoint) { setValueForTool(tool, it) }
-                                    LazyRow(contentPadding = PaddingValues(horizontal = 8.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        item {
-                                            ToolButton("Auto", Icons.Rounded.AutoAwesome, autoApplied, Modifier.width(64.dp)) {
-                                                enhance()
+                                    SubCategoryPillBar(
+                                        items = listOf(
+                                            AdjustSubCategory.LIGHT to editRecipe.hasLightEdits,
+                                            AdjustSubCategory.COLOR to editRecipe.hasColorEdits,
+                                            AdjustSubCategory.HSL to editRecipe.hasHslEdits,
+                                            AdjustSubCategory.CURVE to editRecipe.hasCurveEdits,
+                                            AdjustSubCategory.GRADE to editRecipe.hasGradeEdits,
+                                            AdjustSubCategory.DETAIL to editRecipe.hasDetailEdits
+                                        ),
+                                        selected = adjustSubCategory,
+                                        labelOf = { it.label },
+                                        onSelect = { adjustSubCategory = it }
+                                    )
+
+                                    when (adjustSubCategory) {
+                                        AdjustSubCategory.LIGHT -> {
+                                            val tool = activeLightTool
+                                            val v = lightValue(tool)
+                                            PrecisionRulerDial(
+                                                label = tool.label,
+                                                value = v,
+                                                range = tool.range,
+                                                step = tool.step,
+                                                valueFormatter = { raw ->
+                                                    if (tool == LightTool.EXPOSURE) {
+                                                        when {
+                                                            raw > 0.01f -> String.format(java.util.Locale.US, "+%.2f EV", raw)
+                                                            raw < -0.01f -> String.format(java.util.Locale.US, "%.2f EV", raw)
+                                                            else -> "0.00 EV"
+                                                        }
+                                                    } else {
+                                                        val p = (raw * 100f).roundToInt()
+                                                        if (p > 0) "+$p" else "$p"
+                                                    }
+                                                },
+                                                checkpoint = ::pushUndoCheckpoint,
+                                                onChange = { setLightValue(tool, it) }
+                                            )
+                                            LazyRow(
+                                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                item {
+                                                    RingToolButton(
+                                                        label = "Auto",
+                                                        icon = Icons.Rounded.AutoAwesome,
+                                                        selected = autoApplied,
+                                                        normalizedValue = if (autoApplied) 1f else 0f,
+                                                        onSelect = ::enhance,
+                                                        onReset = {
+                                                            pushUndoCheckpoint()
+                                                            editRecipe = editRecipe.copy(
+                                                                exposure = 0f,
+                                                                contrast = 0f,
+                                                                highlights = 0f,
+                                                                shadows = 0f,
+                                                                whites = 0f,
+                                                                blacks = 0f
+                                                            )
+                                                        }
+                                                    )
+                                                }
+                                                items(LightTool.entries) { lt ->
+                                                    val raw = lightValue(lt)
+                                                    val norm = if (lt == LightTool.EXPOSURE) (raw / 2f).coerceIn(-1f, 1f) else raw
+                                                    RingToolButton(
+                                                        label = lt.label,
+                                                        icon = lt.icon,
+                                                        selected = lt == activeLightTool,
+                                                        normalizedValue = norm,
+                                                        onSelect = { activeLightTool = lt },
+                                                        onReset = {
+                                                            pushUndoCheckpoint()
+                                                            setLightValue(lt, 0f)
+                                                        }
+                                                    )
+                                                }
                                             }
                                         }
-                                        items(AdjustTool.entries) { adjustment ->
-                                            ToolButton(adjustment.label, adjustment.icon, adjustment == activeAdjustTool,
-                                                Modifier.widthIn(min = 72.dp).padding(horizontal = 4.dp),
-                                                changed = valueForTool(adjustment) != 0f) {
-                                                activeAdjustTool = adjustment
+
+                                        AdjustSubCategory.COLOR -> {
+                                            val tool = activeColorTool
+                                            PrecisionRulerDial(
+                                                label = tool.label,
+                                                value = colorValue(tool),
+                                                range = -1f..1f,
+                                                step = 0.01f,
+                                                checkpoint = ::pushUndoCheckpoint,
+                                                onChange = { setColorValue(tool, it) }
+                                            )
+                                            LazyRow(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                                            ) {
+                                                items(ColorTool.entries) { ct ->
+                                                    RingToolButton(
+                                                        label = ct.label,
+                                                        icon = ct.icon,
+                                                        selected = ct == activeColorTool,
+                                                        normalizedValue = colorValue(ct),
+                                                        onSelect = { activeColorTool = ct },
+                                                        onReset = {
+                                                            pushUndoCheckpoint()
+                                                            setColorValue(ct, 0f)
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        AdjustSubCategory.HSL -> {
+                                            HslColorMixerPanel(
+                                                hsl = editRecipe.hsl,
+                                                checkpoint = ::pushUndoCheckpoint,
+                                                onChange = { editRecipe = editRecipe.copy(hsl = it) }
+                                            )
+                                        }
+
+                                        AdjustSubCategory.CURVE -> {
+                                            InteractiveToneCurvePanel(
+                                                curves = editRecipe.curves,
+                                                lumaHistogram = liveHistogram?.luma,
+                                                checkpoint = ::pushUndoCheckpoint,
+                                                onChange = { editRecipe = editRecipe.copy(curves = it) }
+                                            )
+                                        }
+
+                                        AdjustSubCategory.GRADE -> {
+                                            ColorGradingPanel(
+                                                grade = editRecipe.grade,
+                                                checkpoint = ::pushUndoCheckpoint,
+                                                onChange = { editRecipe = editRecipe.copy(grade = it) }
+                                            )
+                                        }
+
+                                        AdjustSubCategory.DETAIL -> {
+                                            val tool = activeDetailTool
+                                            PrecisionRulerDial(
+                                                label = tool.label,
+                                                value = detailValue(tool),
+                                                range = tool.range,
+                                                step = 0.01f,
+                                                checkpoint = ::pushUndoCheckpoint,
+                                                onChange = { setDetailValue(tool, it) }
+                                            )
+                                            LazyRow(
+                                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                items(DetailTool.entries) { dt ->
+                                                    RingToolButton(
+                                                        label = dt.label,
+                                                        icon = dt.icon,
+                                                        selected = dt == activeDetailTool,
+                                                        normalizedValue = detailValue(dt),
+                                                        onSelect = { activeDetailTool = dt },
+                                                        onReset = {
+                                                            pushUndoCheckpoint()
+                                                            setDetailValue(dt, 0f)
+                                                        }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
+
                                 EditorTab.CROP -> {
-                                    EditorSlider("Straighten", straightenDeg, -45f..45f, step = .1f,
-                                        degrees = true, compact = true, checkpoint = ::pushUndoCheckpoint) { straightenDeg = it }
-                                    LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                                        verticalAlignment = Alignment.CenterVertically) {
+                                    val geomValue = when (activeGeometryTool) {
+                                        GeometryTool.STRAIGHTEN -> straightenDeg
+                                        GeometryTool.PERSPECTIVE_V -> perspectiveV
+                                        GeometryTool.PERSPECTIVE_H -> perspectiveH
+                                    }
+                                    PrecisionRulerDial(
+                                        label = activeGeometryTool.label,
+                                        value = geomValue,
+                                        range = activeGeometryTool.range,
+                                        step = activeGeometryTool.step,
+                                        valueFormatter = { v -> String.format(java.util.Locale.US, "%+.1f°", v) },
+                                        checkpoint = ::pushUndoCheckpoint,
+                                        onDragStateChange = { isGeometryDialDragging = it },
+                                        onChange = { next ->
+                                            when (activeGeometryTool) {
+                                                GeometryTool.STRAIGHTEN -> straightenDeg = next
+                                                GeometryTool.PERSPECTIVE_V -> perspectiveV = next
+                                                GeometryTool.PERSPECTIVE_H -> perspectiveH = next
+                                            }
+                                        }
+                                    )
+                                    LazyRow(
+                                        Modifier.fillMaxWidth(),
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        items(GeometryTool.entries) { gt ->
+                                            EditorChip(gt.label, activeGeometryTool == gt) {
+                                                activeGeometryTool = gt
+                                            }
+                                        }
                                         item { EditorAction(Icons.Rounded.Rotate90DegreesCcw, "Rotate left", onClick = ::rotateViewCcw90) }
                                         item { EditorAction(Icons.Rounded.Rotate90DegreesCw, "Rotate right", onClick = ::rotateViewCw90) }
                                         item { EditorChip("Mirror", flipH, onClick = ::toggleFlipH) }
                                         item { EditorChip("Flip", flipV, onClick = ::toggleFlipV) }
                                         item {
-                                            EditorAction(Icons.Rounded.Refresh, "Reset crop and straighten", isCropped || straightenDeg != 0f) {
+                                            EditorAction(
+                                                Icons.Rounded.Refresh,
+                                                "Reset crop and perspective",
+                                                isCropped || abs(straightenDeg) >= 0.05f || abs(perspectiveV) >= 0.05f || abs(perspectiveH) >= 0.05f
+                                            ) {
                                                 pushUndoCheckpoint()
                                                 resetCropOnly()
                                                 straightenDeg = 0f
+                                                perspectiveV = 0f
+                                                perspectiveH = 0f
                                             }
                                         }
                                     }
-                                    LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
+                                    LazyRow(
+                                        Modifier.fillMaxWidth(),
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (activeAspect != CropAspect.FREE && activeAspect != CropAspect.SQUARE) {
+                                            item {
+                                                EditorChip(
+                                                    label = if (aspectLandscape) "Landscape" else "Portrait",
+                                                    selected = true,
+                                                    icon = Icons.Rounded.SwapHoriz
+                                                ) {
+                                                    pushUndoCheckpoint()
+                                                    applyAspectRatio(activeAspect, !aspectLandscape)
+                                                }
+                                            }
+                                        }
                                         items(CropAspect.entries) { aspect ->
-                                            EditorChip(aspect.label, activeAspect == aspect) {
+                                            EditorChip(aspect.displayLabel(aspectLandscape), activeAspect == aspect) {
                                                 pushUndoCheckpoint()
                                                 applyAspectRatio(aspect)
                                             }
                                         }
                                     }
                                 }
+
+                                EditorTab.FILTERS -> {
+                                    if (activeLook.id == "original") {
+                                        Text(
+                                            "Select a Film Look or Saved Preset",
+                                            color = EditorMuted,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(vertical = 8.dp)
+                                        )
+                                    } else {
+                                        PrecisionRulerDial(
+                                            label = "${activeLook.label} Intensity",
+                                            value = lookStrength,
+                                            range = 0f..1f,
+                                            reset = 1f,
+                                            step = 0.01f,
+                                            valueFormatter = { "${(it * 100f).roundToInt()}%" },
+                                            checkpoint = ::pushUndoCheckpoint,
+                                            onChange = { lookStrength = it }
+                                        )
+                                    }
+                                    LazyRow(
+                                        contentPadding = PaddingValues(horizontal = 12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        items(allLooks, key = { it.id }) { preset ->
+                                            val selected = activeLook.id == preset.id
+                                            val thumbBmp = lookThumbnails[preset.id] ?: filterPreviewThumb
+                                            val shape = RoundedCornerShape(12.dp)
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                modifier = Modifier.combinedClickable(
+                                                    onClick = {
+                                                        if (!selected) {
+                                                            pushUndoCheckpoint()
+                                                            activeLookId = preset.id
+                                                            if (lookStrength <= 0.01f) lookStrength = 1f
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        }
+                                                    },
+                                                    onLongClick = {
+                                                        if (preset.isCustom) {
+                                                            presetPendingDelete = customPresets.firstOrNull { it.id == preset.id }
+                                                        }
+                                                    }
+                                                )
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(66.dp)
+                                                        .clip(shape)
+                                                        .border(
+                                                            width = if (selected) 2.dp else 0.8.dp,
+                                                            color = if (selected) accentColor else Color.White.copy(alpha = 0.14f),
+                                                            shape = shape
+                                                        )
+                                                ) {
+                                                    thumbBmp?.let {
+                                                        Image(
+                                                            bitmap = it.asImageBitmap(),
+                                                            contentDescription = preset.label,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize()
+                                                        )
+                                                    }
+                                                    if (preset.isCustom) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopEnd)
+                                                                .padding(4.dp)
+                                                                .size(6.dp)
+                                                                .background(accentColor, CircleShape)
+                                                        )
+                                                    }
+                                                }
+                                                Spacer(Modifier.height(3.dp))
+                                                Text(
+                                                    text = preset.label,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (selected) accentColor else EditorMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
                                 EditorTab.RETOUCH -> {
                                     if (useGlass && base != null) {
                                         ReflectionControls(
-                                            source = base, models = container.aiModelPackManager, analyzed = reflection != null,
-                                            selection = localEdits.glass, mode = glassMode, brushSize = glassSize,
-                                            onMode = { glassMode = it }, onSize = { glassSize = it },
+                                            source = base,
+                                            models = container.aiModelPackManager,
+                                            analyzed = reflection != null,
+                                            selection = localEdits.glass,
+                                            mode = glassMode,
+                                            brushSize = glassSize,
+                                            onMode = { glassMode = it },
+                                            onSize = { glassSize = it },
                                             checkpoint = ::pushUndoCheckpoint,
                                             onChange = { localEdits = localEdits.copy(glass = it) },
                                             onResult = {
@@ -1714,26 +2250,44 @@ fun PhotoEditorScreen(
                                         )
                                     } else {
                                         val tools = RetouchTool.entries.filter { it.mode != null || it == RetouchTool.GLASS || depthAvailable }
-                                        LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                                            contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                        LazyRow(
+                                            Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                            contentPadding = PaddingValues(horizontal = 8.dp)
+                                        ) {
                                             items(tools) { tool ->
-                                                EditorChip(tool.title, tool == retouchTool,
-                                                    icon = if (tool == RetouchTool.GLASS) tool.icon else null) { retouchTool = tool }
+                                                EditorChip(
+                                                    tool.title,
+                                                    tool == retouchTool,
+                                                    icon = if (tool == RetouchTool.GLASS) tool.icon else null
+                                                ) { retouchTool = tool }
                                             }
                                         }
                                         if (!useDepth) {
-                                            EditorSlider("Size", if (isSpot) spotSize else glareSize,
+                                            EditorSlider(
+                                                "Size",
+                                                if (isSpot) spotSize else glareSize,
                                                 range = if (isSpot) .01f..0.12f else .04f..0.45f,
-                                                step = .005f, compact = true) {
+                                                step = .005f,
+                                                compact = true
+                                            ) {
                                                 if (isSpot) spotSize = it else glareSize = it
                                             }
-                                            EditorSlider("Strength", if (isSpot) spotStrength else glareStrength,
-                                                range = .05f..1f, compact = true) {
+                                            EditorSlider(
+                                                "Strength",
+                                                if (isSpot) spotStrength else glareStrength,
+                                                range = .05f..1f,
+                                                compact = true
+                                            ) {
                                                 if (isSpot) spotStrength = it else glareStrength = it
                                             }
-                                            Text(if (isSpot) "Tap a blemish or drag to aim, then release."
-                                                 else "Tap bright glare to soften it. Drag to aim.",
-                                                color = EditorMuted, fontSize = 12.sp, lineHeight = 16.sp)
+                                            Text(
+                                                if (isSpot) "Tap a blemish or drag to aim, then release."
+                                                else "Tap bright glare to soften it. Drag to aim.",
+                                                color = EditorMuted,
+                                                fontSize = 12.sp,
+                                                lineHeight = 16.sp
+                                            )
                                         } else if (depth == null) {
                                             if (depthFailed) {
                                                 Text("Couldn’t map depth. Select Heal, then try again.", color = EditorMuted, fontSize = 13.sp)
@@ -1742,50 +2296,20 @@ fun PhotoEditorScreen(
                                                 Text("Finding scene depth…", color = EditorMuted, fontSize = 13.sp)
                                             }
                                         } else {
-                                            EditorSlider(if (isBlur) "Background blur" else "Color pop",
-                                                if (isBlur) portraitBlur else portraitColorPop, 0f..1f,
-                                                checkpoint = ::pushUndoCheckpoint) {
+                                            PrecisionRulerDial(
+                                                label = if (isBlur) "Background blur" else "Color pop",
+                                                value = if (isBlur) portraitBlur else portraitColorPop,
+                                                range = 0f..1f,
+                                                valueFormatter = { "${(it * 100f).roundToInt()}%" },
+                                                checkpoint = ::pushUndoCheckpoint
+                                            ) {
                                                 if (isBlur) portraitBlur = it else portraitColorPop = it
                                             }
-                                            Text("Tap the photo to set focus.", color = EditorMuted, fontSize = 12.sp, lineHeight = 16.sp)
+                                            Text("Tap the photo to set depth focus.", color = EditorMuted, fontSize = 12.sp, lineHeight = 16.sp)
                                         }
                                     }
                                 }
-                                EditorTab.FILTERS -> {
-                                    if (activeFilter == PhotoFilterPreset.ORIGINAL) {
-                                        Text("Choose a filter to adjust its strength", color = EditorMuted,
-                                            fontSize = 13.sp, modifier = Modifier.padding(vertical = 14.dp))
-                                    } else {
-                                        EditorSlider("Strength", filterStrength, 0f..1f, reset = 1f,
-                                            compact = true, checkpoint = ::pushUndoCheckpoint) { filterStrength = it }
-                                    }
-                                    LazyRow(contentPadding = PaddingValues(horizontal = 12.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        items(PhotoFilterPreset.entries) { preset ->
-                                            val selected = activeFilter == preset
-                                            val previewFilter = remember(preset) {
-                                                val cm = buildToneColorMatrix(preset.exposure, preset.brightness, preset.contrast,
-                                                    preset.saturation, preset.warmth, preset.fade)
-                                                ColorFilter.colorMatrix(ColorMatrix(cm.array))
-                                            }
-                                            Column(Modifier.selectable(selected, role = Role.Tab) {
-                                                if (!selected) {
-                                                    pushUndoCheckpoint()
-                                                    activeFilter = preset
-                                                    if (filterStrength == 0f) filterStrength = 1f
-                                                }
-                                            }, horizontalAlignment = Alignment.CenterHorizontally) {
-                                                val shape = RoundedCornerShape(14.dp)
-                                                filterPreviewThumb?.let {
-                                                    Image(it.asImageBitmap(), null, Modifier.size(74.dp).clip(shape)
-                                                        .border(2.dp, if (selected) accentColor else Color.Transparent, shape),
-                                                        contentScale = ContentScale.Crop, colorFilter = previewFilter)
-                                                }
-                                                Text(preset.label, fontSize = 12.sp, color = if (selected) accentColor else EditorMuted)
-                                            }
-                                        }
-                                    }
-                                }
+
                                 EditorTab.MARKUP -> {
                                     Row(Modifier.fillMaxWidth()) {
                                         MarkupTool.entries.forEach { tool ->
@@ -1796,20 +2320,41 @@ fun PhotoEditorScreen(
                                         }
                                     }
                                     if (activeMarkupTool != MarkupTool.TEXT) {
-                                        EditorSlider("Size", markupBrushNorm, .005f..0.08f, step = .005f,
-                                            compact = true) { markupBrushNorm = it }
+                                        EditorSlider(
+                                            "Size",
+                                            markupBrushNorm,
+                                            .005f..0.08f,
+                                            step = .005f,
+                                            compact = true
+                                        ) { markupBrushNorm = it }
                                     }
                                     if (activeMarkupTool != MarkupTool.MOSAIC) {
-                                        val colors = remember { listOf("White" to Color.White, "Black" to Color.Black,
-                                            "Red" to Color(0xFFFF4D5E), "Gold" to Color(0xFFFFD54F),
-                                            "Blue" to Color(0xFF40C4FF), "Mint" to Color(0xFF69F0AE)) }
-                                        LazyRow {
+                                        val colors = remember {
+                                            listOf(
+                                                "White" to Color.White,
+                                                "Black" to Color.Black,
+                                                "Red" to Color(0xFFFF4D5E),
+                                                "Gold" to Color(0xFFFFD54F),
+                                                "Blue" to Color(0xFF40C4FF),
+                                                "Mint" to Color(0xFF69F0AE)
+                                            )
+                                        }
+                                        LazyRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
+                                        ) {
                                             items(colors) { (label, color) ->
-                                                Box(Modifier.size(48.dp).clip(CircleShape)
-                                                    .semantics { contentDescription = label }
-                                                    .selectable(markupColor == color, role = Role.RadioButton) { markupColor = color }
-                                                    .padding(6.dp).border(2.dp, if (markupColor == color) accentColor else Color.Transparent, CircleShape)
-                                                    .padding(5.dp).background(color, CircleShape))
+                                                Box(
+                                                    Modifier
+                                                        .size(44.dp)
+                                                        .clip(CircleShape)
+                                                        .semantics { contentDescription = label }
+                                                        .selectable(markupColor == color, role = Role.RadioButton) { markupColor = color }
+                                                        .padding(6.dp)
+                                                        .border(2.dp, if (markupColor == color) accentColor else Color.Transparent, CircleShape)
+                                                        .padding(4.dp)
+                                                        .background(color, CircleShape)
+                                                )
                                             }
                                         }
                                     }
@@ -1817,13 +2362,19 @@ fun PhotoEditorScreen(
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth().background(Color(0xFF0D1015)).padding(vertical = 4.dp)) {
+
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(EditorDockBg)
+                            .padding(vertical = 4.dp)
+                    ) {
                         EditorTab.entries.forEach { tab ->
                             val changed = when (tab) {
                                 EditorTab.ADJUST -> adjusted
                                 EditorTab.CROP -> cropped
-                                EditorTab.RETOUCH -> retouched
                                 EditorTab.FILTERS -> filtered
+                                EditorTab.RETOUCH -> retouched
                                 EditorTab.MARKUP -> marked
                             }
                             ToolButton(tab.label, tab.icon, activeTab == tab, Modifier.weight(1f), changed) {
@@ -1836,11 +2387,17 @@ fun PhotoEditorScreen(
         }
 
         if (isSaving) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(.62f)).pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) awaitPointerEvent().changes.forEach { it.consume() }
-                }
-            }, contentAlignment = Alignment.Center) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(.62f))
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
                 CircularProgressIndicator(color = accentColor)
             }
         }
@@ -1850,7 +2407,7 @@ fun PhotoEditorScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = 140.dp)
+                .padding(bottom = 180.dp)
         )
     }
 
@@ -1863,21 +2420,13 @@ fun PhotoEditorScreen(
         ) { dismissSmooth ->
             Text(
                 text = "Add text label",
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold
-                ),
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
                 color = Color.White
             )
             OutlinedTextField(
                 value = textInput,
                 onValueChange = { textInput = it },
-                placeholder = {
-                    Text(
-                        text = "Type caption (drag to move on photo)",
-                        color = Color.White.copy(alpha = 0.50f)
-                    )
-                },
+                placeholder = { Text("Type caption (drag to move on photo)", color = Color.White.copy(alpha = 0.50f)) },
                 singleLine = true,
                 shape = RoundedCornerShape(16.dp),
                 colors = OutlinedTextFieldDefaults.colors(
@@ -1910,6 +2459,92 @@ fun PhotoEditorScreen(
         }
     }
 
+    if (showSavePresetDialog) {
+        var presetName by remember { mutableStateOf("") }
+        LuminaHyperModalDialog(
+            onDismissRequest = { showSavePresetDialog = false },
+            containerColor = Color(0xFF181A22),
+            borderColor = Color.White.copy(alpha = 0.13f)
+        ) { dismissSmooth ->
+            Text(
+                text = "Save custom preset",
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
+                color = Color.White
+            )
+            OutlinedTextField(
+                value = presetName,
+                onValueChange = { presetName = it.take(24) },
+                placeholder = { Text("e.g. Moody Street", color = Color.White.copy(alpha = 0.50f)) },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    cursorColor = accentColor,
+                    focusedBorderColor = accentColor,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.25f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            LuminaDialogActionRow(
+                secondaryLabel = "Cancel",
+                primaryLabel = "Save",
+                primaryEnabled = presetName.isNotBlank(),
+                darkroomStyle = true,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    val trimmed = presetName.trim()
+                    val entry = SavedCustomPreset(
+                        id = "custom_${System.currentTimeMillis()}",
+                        name = trimmed,
+                        recipe = effectiveRecipe
+                    )
+                    val updated = customPresets + entry
+                    scope.launch {
+                        container.preferencesManager.setCustomEditorPresetsJson(encodeCustomPresetsJson(updated))
+                        snackbarHostState.showSnackbar("Saved preset \"$trimmed\"")
+                    }
+                    dismissSmooth()
+                }
+            )
+        }
+    }
+
+    val pendingDelete = presetPendingDelete
+    if (pendingDelete != null) {
+        LuminaHyperModalDialog(
+            onDismissRequest = { presetPendingDelete = null },
+            containerColor = Color(0xFF181A22),
+            borderColor = Color.White.copy(alpha = 0.13f)
+        ) { dismissSmooth ->
+            Text(
+                text = "Delete \"${pendingDelete.name}\"?",
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
+                color = Color.White
+            )
+            Text(
+                text = "This removes the saved preset from your Looks strip.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.72f)
+            )
+            LuminaDialogActionRow(
+                secondaryLabel = "Keep",
+                primaryLabel = "Delete",
+                primaryDestructive = true,
+                darkroomStyle = true,
+                onSecondaryClick = dismissSmooth,
+                onPrimaryClick = {
+                    val remaining = customPresets.filterNot { it.id == pendingDelete.id }
+                    if (activeLookId == pendingDelete.id) activeLookId = "original"
+                    scope.launch {
+                        container.preferencesManager.setCustomEditorPresetsJson(encodeCustomPresetsJson(remaining))
+                    }
+                    dismissSmooth()
+                }
+            )
+        }
+    }
+
     if (showDiscardDialog) {
         LuminaHyperModalDialog(
             onDismissRequest = { showDiscardDialog = false },
@@ -1918,10 +2553,7 @@ fun PhotoEditorScreen(
         ) { dismissSmooth ->
             Text(
                 text = "Discard changes?",
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold
-                ),
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
                 color = Color.White
             )
             Text(
@@ -1952,83 +2584,6 @@ private fun computeFittedRect(container: IntSize, imgW: Int, imgH: Int): Rect {
     val left = (container.width - w) / 2f
     val top = (container.height - h) / 2f
     return Rect(left, top, left + w, top + h)
-}
-
-private fun buildToneColorMatrix(
-    exposure: Float,
-    brightness: Float,
-    contrast: Float,
-    saturation: Float,
-    warmth: Float,
-    fade: Float
-): AndroidColorMatrix {
-    val result = AndroidColorMatrix()
-
-    // 1. Saturation (0..2)
-    val sat = AndroidColorMatrix().apply { setSaturation((1f + saturation).coerceIn(0f, 2f)) }
-    result.postConcat(sat)
-
-    // 2. Exposure multiplier (multiplicative gain, photographic feel)
-    if (abs(exposure) > 0.005f) {
-        val gain = (1f + exposure * 0.55f).coerceIn(0.45f, 1.75f)
-        result.postConcat(
-            AndroidColorMatrix(
-                floatArrayOf(
-                    gain, 0f, 0f, 0f, 0f,
-                    0f, gain, 0f, 0f, 0f,
-                    0f, 0f, gain, 0f, 0f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-        )
-    }
-
-    // 3. Contrast & Brightness
-    val c = (1f + contrast * 0.7f).coerceIn(0.3f, 2.0f)
-    val translate = (-0.5f * c + 0.5f) * 255f + brightness * 85f
-    result.postConcat(
-        AndroidColorMatrix(
-            floatArrayOf(
-                c, 0f, 0f, 0f, translate,
-                0f, c, 0f, 0f, translate,
-                0f, 0f, c, 0f, translate,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-    )
-
-    // 4. Warmth (white-balance shift)
-    if (abs(warmth) > 0.005f) {
-        result.postConcat(
-            AndroidColorMatrix(
-                floatArrayOf(
-                    1f + warmth * 0.16f, 0f, 0f, 0f, warmth * 12f,
-                    0f, 1f + warmth * 0.04f, 0f, 0f, 0f,
-                    0f, 0f, 1f - warmth * 0.16f, 0f, -warmth * 12f,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-        )
-    }
-
-    // 5. Film Fade (lifts black point softly like Apple / VSCO Matte)
-    if (fade > 0.005f) {
-        val f = fade.coerceIn(0f, 1f)
-        val scale = 1f - f * 0.22f
-        val lift = f * 42f
-        result.postConcat(
-            AndroidColorMatrix(
-                floatArrayOf(
-                    scale, 0f, 0f, 0f, lift,
-                    0f, scale, 0f, 0f, lift,
-                    0f, 0f, scale, 0f, lift,
-                    0f, 0f, 0f, 1f, 0f
-                )
-            )
-        )
-    }
-
-    return result
 }
 
 private val EXIF_TAGS_TO_PRESERVE = listOf(
@@ -2238,7 +2793,6 @@ private fun saveBitmapToMediaStore(
                 }
             } ?: throw IOException("Failed to open output stream")
 
-            // Restore original EXIF tags (date, camera, GPS) with normalized orientation
             if (originalExif.attributes.isNotEmpty()) {
                 runCatching {
                     resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
