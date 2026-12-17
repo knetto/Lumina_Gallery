@@ -581,4 +581,153 @@ class GroupDetectionAndBorderlinePromptTest {
             )
         )
     }
+
+    @Test
+    fun lorikeetDepthContradictedSaliencyBleedDropsBystanderWhilePetOwnerStaysPrimary() {
+        val hoodedBgBehindBird = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.710f, 0.353f, 0.770f, 0.396f),
+            sharpnessScore = 10.8f,
+            edgeAcuityScore = 20.7f,
+            matchedPersonHeight = 0f,
+            absEulerY = 8.9f,
+            aiSubjectSaliency = 0.918f,
+            maskForegroundFraction = 0.142f,
+            relMaxDim = 0.049f,
+            scenePersonCount = 1,
+            aiDepthScore = 0.198f,
+            rawFeatureNorm = 18.07f,
+            yoloPersonScore = 0f,
+            sceneForegroundDepth = 0.768f,
+            maxScenePersonHeight = 0.322f,
+            hasLargerNonFaceForegroundPerson = true
+        )
+        val decision = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(hoodedBgBehindBird))[0]
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, decision?.tier)
+        assertTrue("Depth-contradicted saliency bleed without YOLO body must mark isDistantBystander", decision?.isDistantBystander == true)
+        assertEquals(PhotoSceneType.NON_FACE_MAIN_SUBJECT, decision?.sceneType)
+        assertFalse(
+            "Distant bystander must never appear in viewer even on manual Rescan of a clutter photo",
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = decision?.isDistantBystander == true,
+                sceneType = decision?.sceneType ?: PhotoSceneType.NON_FACE_MAIN_SUBJECT,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = true,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = false,
+                aiSubjectSaliency = hoodedBgBehindBird.aiSubjectSaliency,
+                aiDepthScore = hoodedBgBehindBird.aiDepthScore,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = true,
+                isPrintedPortraitLayout = false,
+                isManualUserRescan = true,
+                yoloPersonScore = 0f,
+                relWidth = 0.060f,
+                absEulerY = 8.9f
+            )
+        )
+
+        // Counter-example: real owner holding a foreground pet (YOLO body + matching foreground depth) stays PRIMARY_SUBJECT
+        val petOwner = hoodedBgBehindBird.copy(
+            yoloPersonScore = 0.85f,
+            matchedPersonHeight = 0.45f,
+            aiSubjectSaliency = 0.90f,
+            aiDepthScore = 0.72f
+        )
+        val ownerDecision = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(petOwner))[0]
+        assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, ownerDecision?.tier)
+        assertFalse(ownerDecision?.isDistantBystander == true)
+    }
+
+    @Test
+    fun cosplayEdgeBlurredWalkerDropsAcrossWidthCliffWhileDriverAndHeldChildStayPrimary() {
+        for (relW in listOf(0.074f, 0.076f, 0.085f, 0.095f, 0.110f)) {
+            val edgeWalker = FaceSalienceInput(
+                index = 0,
+                box = FaceBox(0.005f, 0.379f, 0.005f + relW, 0.455f),
+                sharpnessScore = 6.5f,
+                edgeAcuityScore = 15.1f,
+                matchedPersonHeight = 0.517f,
+                absEulerY = 63.4f,
+                aiSubjectSaliency = 0.000f,
+                maskForegroundFraction = 0.204f,
+                relMaxDim = relW,
+                scenePersonCount = 13,
+                aiDepthScore = 0.296f,
+                rawFeatureNorm = 20.26f,
+                yoloPersonScore = 0.902f,
+                sceneForegroundDepth = 0.891f,
+                maxScenePersonHeight = 0.643f,
+                personMaskCoverage = 0.787f
+            )
+            val d = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(edgeWalker))[0]
+            assertEquals("Cosplay edge walker at relW=$relW must stay BACKGROUND_PASSERBY", FaceSalienceTier.BACKGROUND_PASSERBY, d?.tier)
+            assertTrue("Cosplay edge walker at relW=$relW must set isDistantBystander", d?.isDistantBystander == true)
+            assertEquals(PhotoSceneType.NON_FACE_MAIN_SUBJECT, d?.sceneType)
+            assertFalse(
+                "Demoted cosplay edge walker at relW=$relW must not promote as 3/4 profile",
+                FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
+                    absEulerY = 63.4f,
+                    relWidth = relW,
+                    maxRelWidth = relW,
+                    minSidePx = 90f,
+                    yoloPersonScore = 0.902f,
+                    confirmedFace = true,
+                    aiSubjectSaliency = 0f,
+                    juryRealHumanProb = 0.573f,
+                    rawFeatureNorm = 20.26f,
+                    isFlagshipR50OrR100 = true,
+                    isBackgroundPasserby = true,
+                    scrfdConfidence = 0.713f,
+                    relHeight = 0.076f,
+                    matchedPersonHeight = 0.517f
+                )
+            )
+        }
+
+        // Counter-example 1: solo centered sharp frontal driver/subject beside a salient object
+        val soloDriver = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.4375f, 0.30f, 0.5225f, 0.42f),
+            sharpnessScore = 16.0f,
+            edgeAcuityScore = 32.0f,
+            matchedPersonHeight = 0.42f,
+            absEulerY = 14.0f,
+            aiSubjectSaliency = 0.08f,
+            maskForegroundFraction = 0.25f,
+            relMaxDim = 0.085f,
+            scenePersonCount = 1,
+            aiDepthScore = 0.62f,
+            rawFeatureNorm = 22.0f,
+            yoloPersonScore = 0.88f,
+            sceneForegroundDepth = 0.76f
+        )
+        val driverDec = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(soloDriver))[0]
+        assertEquals("Solo centered sharp driver must stay PRIMARY_SUBJECT", FaceSalienceTier.PRIMARY_SUBJECT, driverDec?.tier)
+        assertFalse(driverDec?.isDistantBystander == true)
+
+        // Counter-example 2: held child in foreground of non-face salient scene
+        val heldChild = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.4075f, 0.32f, 0.4925f, 0.44f),
+            sharpnessScore = 15.0f,
+            ageBand = FaceAgeBand.YOUNG_CHILD,
+            edgeAcuityScore = 28.0f,
+            matchedPersonHeight = 0.40f,
+            absEulerY = 12.0f,
+            aiSubjectSaliency = 0.08f,
+            maskForegroundFraction = 0.25f,
+            relMaxDim = 0.085f,
+            scenePersonCount = 2,
+            aiDepthScore = 0.35f,
+            rawFeatureNorm = 21.0f,
+            yoloPersonScore = 0.85f,
+            sceneForegroundDepth = 0.78f
+        )
+        val childDec = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(heldChild))[0]
+        assertEquals("Held child in foreground must stay PRIMARY_SUBJECT", FaceSalienceTier.PRIMARY_SUBJECT, childDec?.tier)
+    }
 }

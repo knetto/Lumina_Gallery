@@ -2148,7 +2148,14 @@ object FaceClusteringEngine {
             face.aiDepthScore in 0f..0.34f &&
             (face.sceneForegroundDepth - face.aiDepthScore) >= 0.28f
         if (face.aiDepthScore !in 0f..0.28f && !isDeepVsSceneFg) return false
-        if (face.box.width >= maxPhotoRelWidth * 0.58f) return false
+        val isSoloDeepNonFaceFg = decision.sceneType == PhotoSceneType.NON_FACE_MAIN_SUBJECT &&
+            isDeepVsSceneFg &&
+            face.box.width < 0.135f &&
+            (face.box.centerX <= 0.16f || face.box.centerX >= 0.84f ||
+                face.absEulerY >= 38f ||
+                face.sharpnessScore in 0.001f..10.5f ||
+                face.scenePersonCount >= 5)
+        if (face.box.width >= maxPhotoRelWidth * 0.58f && !isSoloDeepNonFaceFg) return false
         val nearEdgeOrSmallBody = face.box.centerX <= 0.16f || face.box.centerX >= 0.84f ||
             (face.matchedPersonHeight > 0f && face.matchedPersonHeight <= 0.30f)
         val softSmallOrSceneDeep = (face.sharpnessScore in 0.001f..10.0f && face.box.width < 0.065f) ||
@@ -2748,12 +2755,22 @@ object FaceClusteringEngine {
                 connectedGroupMemberIds.size.toFloat() / faces.size.toFloat() >= 0.50f) ||
             (faces.size >= 4 && coherentForegroundMembers >= 4 &&
                 coherentForegroundMembers.toFloat() / faces.size.toFloat() >= 0.50f)
-        val isNonFaceMainSubjectScene = !isCoherentGroupScene &&
-            maxMaskFgFraction >= 0.05f &&
-            maxPhotoSaliency in 0f..0.24f
         val sceneForegroundDepth = faces.mapNotNull { f ->
             f.sceneForegroundDepth.takeIf { it >= 0f }
         }.maxOrNull() ?: -1f
+        fun isDepthContradictedSaliencyBleed(f: FaceSalienceInput): Boolean =
+            !isCoherentGroupScene &&
+                !f.inCameraSubjectArea &&
+                f.yoloPersonScore <= 0f &&
+                f.matchedPersonHeight <= 0f &&
+                f.box.width < 0.085f &&
+                sceneForegroundDepth >= 0.55f &&
+                f.aiDepthScore in 0f..0.28f &&
+                (sceneForegroundDepth - f.aiDepthScore) >= 0.40f
+        val isNonFaceMainSubjectScene = !isCoherentGroupScene &&
+            maxMaskFgFraction >= 0.05f &&
+            (maxPhotoSaliency in 0f..0.24f ||
+                (faces.isNotEmpty() && faces.all { it.aiSubjectSaliency in 0f..0.24f || isDepthContradictedSaliencyBleed(it) }))
         val foregroundAnchors = if (!isCoherentGroupScene && !isNonFaceMainSubjectScene && faces.size >= 2) {
             faces.filter { f ->
                 (f.aiSubjectSaliency >= 0.58f &&
@@ -2873,10 +2890,23 @@ object FaceClusteringEngine {
                 f.aiSubjectSaliency in 0f..0.15f &&
                 relW < 0.065f &&
                 f.matchedPersonHeight < 0.38f
+            val depthContradictedBleed = isDepthContradictedSaliencyBleed(f)
             val hasDeepNonFaceFgDepth = isNonFaceMainSubjectScene &&
                 sceneForegroundDepth >= 0.50f &&
                 f.aiDepthScore in 0f..0.48f &&
                 (sceneForegroundDepth - f.aiDepthScore) >= 0.26f
+            val nonFaceDeepCorroboratedBystander = isNonFaceMainSubjectScene &&
+                !f.inCameraSubjectArea &&
+                !f.ageBand.isYouth &&
+                f.aiSubjectSaliency in 0f..0.12f &&
+                relW < 0.135f &&
+                sceneForegroundDepth >= 0.55f &&
+                f.aiDepthScore in 0f..0.45f &&
+                (sceneForegroundDepth - f.aiDepthScore) >= 0.30f &&
+                (nearOuterBorder ||
+                    f.absEulerY >= 40f ||
+                    f.sharpnessScore in 0.001f..10.5f ||
+                    f.scenePersonCount >= 7)
             val nonFaceEdgeOrSoftBystander = isNonFaceMainSubjectScene &&
                 f.aiSubjectSaliency in 0f..0.18f &&
                 relW < 0.072f &&
@@ -2894,7 +2924,9 @@ object FaceClusteringEngine {
                     (hasDeepNonFaceFgDepth && (sceneForegroundDepth - f.aiDepthScore) >= 0.30f && f.matchedPersonHeight < 0.52f)) &&
                 (!f.ageBand.isYouth || hasDeepNonFaceFgDepth || (relW < 0.050f && f.aiDepthScore in 0f..0.38f)) &&
                 ((f.aiDepthScore in 0f..0.44f) || (f.aiDepthScore < 0f && f.matchedPersonHeight < 0.34f))) ||
-                nonFaceEdgeOrSoftBystander
+                nonFaceEdgeOrSoftBystander ||
+                nonFaceDeepCorroboratedBystander ||
+                depthContradictedBleed
             val prominentBodyBackedCompanion = relW >= 0.095f &&
                 f.absEulerY <= 24f &&
                 (f.sharpnessScore <= 0f || f.sharpnessScore >= 12f) &&
@@ -2957,6 +2989,7 @@ object FaceClusteringEngine {
                 !edgeTurnedSilhouette
             val isFullBodyForeground = isProminentFullBodySubject || isTallForegroundGroupBody
             val isSoleSubstantialDriverOrSubject = faces.size == 1 &&
+                !distantBystander &&
                 relW >= 0.075f &&
                 f.matchedPersonHeight >= 0.28f &&
                 !edgeTurnedSilhouette
@@ -2973,6 +3006,7 @@ object FaceClusteringEngine {
                 !edgeTurnedSilhouette
             val aiConfirmedForegroundSubject = f.inCameraSubjectArea ||
                 (!microscopicBleedOnly &&
+                    !depthContradictedBleed &&
                     !dwarfedBehindNonFacePerson &&
                     !bottomCrowdStripHead &&
                     f.aiSubjectSaliency >= 0.68f) ||

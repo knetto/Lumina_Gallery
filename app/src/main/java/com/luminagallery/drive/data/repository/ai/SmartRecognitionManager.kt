@@ -22659,6 +22659,7 @@ class SmartRecognitionManager(
         ): Boolean {
             if (hasAssignedPerson || isVideo) return false
             if (isDepictedIdentityOnly || isPrintedPortraitLayout) return false
+            if (isDistantBystander) return false
             if (isNonCameraClutterPhoto) {
                 val bodyBackedManualCompanion = yoloPersonScore >= 0.78f &&
                     relWidth >= 0.085f &&
@@ -22668,7 +22669,6 @@ class SmartRecognitionManager(
                     !isUnclearBlurryOnly &&
                     (aiSubjectSaliency >= 0.35f || bodyBackedManualCompanion)
             }
-            if (isDistantBystander) return false
             if (isViewerOnlyRecovery && !isBackgroundPasserby) return true
             val isBystanderSuppressedScene =
                 sceneType == FaceClusteringEngine.PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS ||
