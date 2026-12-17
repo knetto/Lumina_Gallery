@@ -57,10 +57,14 @@ class FaceEmbeddingEngine(private val context: Context) {
     val activeModelAssetName: String
         get() = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
 
+    val isAdaFace101Active: Boolean
+        get() = (loadedModelName ?: activeModelAssetName) == ADAFACE_101_ASSET_NAME
+
     val isFlagshipR50Active: Boolean
         get() {
             val effective = loadedModelName ?: activeModelAssetName
-            return effective == FLAGSHIP_R100_QUANT_ASSET_NAME ||
+            return effective == ADAFACE_101_ASSET_NAME ||
+                effective == FLAGSHIP_R100_QUANT_ASSET_NAME ||
                 effective == FLAGSHIP_R100_MODEL_ASSET_NAME ||
                 effective == FLAGSHIP_MODEL_ASSET_NAME
         }
@@ -68,7 +72,9 @@ class FaceEmbeddingEngine(private val context: Context) {
     val isFlagshipR100Active: Boolean
         get() {
             val effective = loadedModelName ?: activeModelAssetName
-            return effective == FLAGSHIP_R100_QUANT_ASSET_NAME || effective == FLAGSHIP_R100_MODEL_ASSET_NAME
+            return effective == ADAFACE_101_ASSET_NAME ||
+                effective == FLAGSHIP_R100_QUANT_ASSET_NAME ||
+                effective == FLAGSHIP_R100_MODEL_ASSET_NAME
         }
 
     data class EmbeddingWithNorm(
@@ -660,7 +666,7 @@ class FaceEmbeddingEngine(private val context: Context) {
         val avgNorm = if (rawNorms.isNotEmpty()) rawNorms.average().toFloat() else 0f
         return EmbeddingWithNorm(
             embedding = merged,
-            rawFeatureNorm = avgNorm,
+            rawFeatureNorm = if (isAdaFace101Active && avgNorm <= 1.5f) 0f else avgNorm,
             isFlagshipR50 = isFlagshipR50Active,
             isFlagshipR100 = isFlagshipR100Active
         )
@@ -727,7 +733,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                 ?: IntArray(planeSize).also { reusablePixels = it }
             resized.getPixels(rawPixels, 0, w, 0, 0, w, h)
             val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
-            writeFaceViews(pixels, w, h, dstBuf, batchIndex * singleSize, includeFlip)
+            writeFaceViews(pixels, w, h, dstBuf, batchIndex * singleSize, includeFlip, bgr = isAdaFace101Active)
         } finally {
             if (resized !== bitmap) resized.recycle()
         }
@@ -815,6 +821,8 @@ class FaceEmbeddingEngine(private val context: Context) {
                 resized.getPixels(rawPixels, 0, w, 0, 0, w, h)
                 val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
                 val invStd = 1f / 127.5f
+                val firstChannelShift = if (isAdaFace101Active) 0 else 16
+                val lastChannelShift = 16 - firstChannelShift
 
                 fun fillNchw(dstBuf: FloatBuffer, batchOffset: Int, flipHorizontal: Boolean) {
                     for (y in 0 until h) {
@@ -823,9 +831,9 @@ class FaceEmbeddingEngine(private val context: Context) {
                             val srcX = if (flipHorizontal) (w - 1 - x) else x
                             val px = pixels[rowStart + srcX]
                             val dst = batchOffset + rowStart + x
-                            dstBuf.put(dst, (((px shr 16) and 0xFF) - 127.5f) * invStd)
+                            dstBuf.put(dst, (((px shr firstChannelShift) and 0xFF) - 127.5f) * invStd)
                             dstBuf.put(dst + planeSize, (((px shr 8) and 0xFF) - 127.5f) * invStd)
-                            dstBuf.put(dst + 2 * planeSize, ((px and 0xFF) - 127.5f) * invStd)
+                            dstBuf.put(dst + 2 * planeSize, (((px shr lastChannelShift) and 0xFF) - 127.5f) * invStd)
                         }
                     }
                 }
@@ -833,7 +841,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val singleSize = 3 * planeSize
                 if (supportsDynamicBatch) {
                     val batched = ensureDirectFloatBuffer(reusableNchw2, 2 * singleSize).also { reusableNchw2 = it }
-                    writeFaceViews(pixels, w, h, batched, 0, true)
+                    writeFaceViews(pixels, w, h, batched, 0, true, bgr = isAdaFace101Active)
                     batched.position(0)
                     val batchOk = runCatching {
                         val shape = longArrayOf(2L, 3L, h.toLong(), w.toLong())
@@ -931,36 +939,41 @@ class FaceEmbeddingEngine(private val context: Context) {
     companion object {
         /** Normalize each pixel once, writing its mirrored position into the next batch slot. */
         internal fun writeFaceViews(
-            pixels: IntArray, w: Int, h: Int, dst: FloatBuffer, offset: Int, includeFlip: Boolean
+            pixels: IntArray, w: Int, h: Int, dst: FloatBuffer, offset: Int, includeFlip: Boolean,
+            bgr: Boolean = false
         ) {
             val plane = w * h
             val invStd = 1f / 127.5f
+            val firstChannelShift = if (bgr) 0 else 16
+            val lastChannelShift = 16 - firstChannelShift
             for (y in 0 until h) {
                 val row = y * w
                 for (x in 0 until w) {
                     val px = pixels[row + x]
-                    val r = (((px shr 16) and 255) - 127.5f) * invStd
+                    val first = (((px shr firstChannelShift) and 255) - 127.5f) * invStd
                     val g = (((px shr 8) and 255) - 127.5f) * invStd
-                    val b = ((px and 255) - 127.5f) * invStd
+                    val last = (((px shr lastChannelShift) and 255) - 127.5f) * invStd
                     val i = offset + row + x
-                    dst.put(i, r)
+                    dst.put(i, first)
                     dst.put(i + plane, g)
-                    dst.put(i + 2 * plane, b)
+                    dst.put(i + 2 * plane, last)
                     if (includeFlip) {
                         val j = offset + 3 * plane + row + w - 1 - x
-                        dst.put(j, r)
+                        dst.put(j, first)
                         dst.put(j + plane, g)
-                        dst.put(j + 2 * plane, b)
+                        dst.put(j + 2 * plane, last)
                     }
                 }
             }
         }
 
+        internal const val ADAFACE_101_ASSET_NAME = "adaface_ir_101_fp16.onnx"
         internal const val FLAGSHIP_R100_QUANT_ASSET_NAME = "glintr100_fp16.onnx"
         internal const val FLAGSHIP_R100_MODEL_ASSET_NAME = "glintr100.onnx"
         internal const val FLAGSHIP_MODEL_ASSET_NAME = "w600k_r50.onnx"
         internal const val MODEL_ASSET_NAME = "w600k_mbf.onnx"
         private val CANDIDATE_MODEL_ASSETS = listOf(
+            ADAFACE_101_ASSET_NAME,
             FLAGSHIP_R100_QUANT_ASSET_NAME,
             FLAGSHIP_R100_MODEL_ASSET_NAME,
             FLAGSHIP_MODEL_ASSET_NAME,

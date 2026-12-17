@@ -5727,6 +5727,20 @@ class SmartRecognitionTest {
             assertFalse(activeScrfd10.name in stale)
             assertFalse(activeU2.name in stale)
             assertTrue(staleMbf.exists() && staleScrfd25.exists() && leftoverTmp.exists())
+
+            val ada101File = java.io.File(tmpDir, "adaface_ir_101_fp16.onnx").apply { writeText("ada101") }
+            val staleGlint = java.io.File(tmpDir, "glintr100_fp16.onnx").apply { writeText("glint") }
+            val staleAda50 = java.io.File(tmpDir, "adaface_ir_50.onnx").apply { writeText("ada50") }
+            val staleWithAda101 = SmartRecognitionManager.listStaleModelFilesToDelete(
+                modelsDir = tmpDir,
+                activeModelNames = setOf("adaface_ir_101_fp16.onnx", "face_detection_scrfd_10g.onnx")
+            ).map { it.name }.toSet()
+            assertEquals(
+                setOf("glintr100_fp16.onnx", "w600k_r50.onnx", "w600k_mbf.onnx", "adaface_ir_50.onnx", "face_detection_scrfd_2.5g.onnx", "w600k_r50.onnx.tmp"),
+                staleWithAda101
+            )
+            assertFalse(ada101File.name in staleWithAda101)
+            assertTrue(staleGlint.exists() && staleAda50.exists())
         } finally {
             tmpDir.deleteRecursively()
         }

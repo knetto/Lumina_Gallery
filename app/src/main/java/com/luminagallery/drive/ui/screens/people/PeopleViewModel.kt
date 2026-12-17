@@ -734,7 +734,8 @@ class PeopleViewModel(
                 prototypes = protos,
                 negativePrototypes = negatives,
                 companionAdultCounts = companionsByPerson[s.personId].orEmpty(),
-                petHeadCentroid = petHeadCentroids[s.personId]
+                petHeadCentroid = petHeadCentroids[s.personId],
+                embeddingModelVersion = entity.embeddingModelVersion
             )
         }
         val preferredOrder = mergeQueueStateRef.get().orderKeys
@@ -747,7 +748,11 @@ class PeopleViewModel(
             val rawTarget = summaryById[m.targetPersonId] ?: return@mapNotNull null
             val rawSource = summaryById[m.sourcePersonId] ?: return@mapNotNull null
             val targetDim = entityById[rawTarget.personId]?.centroidBlob?.size?.div(4) ?: 512
-            if (!shouldSurfaceMergeSuggestion(rawTarget, rawSource, m.similarity, targetDim, m.reason)) {
+            val pairModelVersion = minOf(
+                entityById[rawTarget.personId]?.embeddingModelVersion ?: 0,
+                entityById[rawSource.personId]?.embeddingModelVersion ?: 0
+            )
+            if (!shouldSurfaceMergeSuggestion(rawTarget, rawSource, m.similarity, targetDim, m.reason, pairModelVersion)) {
                 return@mapNotNull null
             }
             val (target, source) = orderMergeSuggestionPair(rawTarget, rawSource)
@@ -1661,12 +1666,18 @@ class PeopleViewModel(
             source: PersonSummary,
             similarity: Float,
             embeddingDim: Int = 512,
-            reason: FaceClusteringEngine.MergeSuggestionReason = FaceClusteringEngine.MergeSuggestionReason.SIMILAR_FACE
+            reason: FaceClusteringEngine.MergeSuggestionReason = FaceClusteringEngine.MergeSuggestionReason.SIMILAR_FACE,
+            embeddingModelVersion: Int = 0
         ): Boolean {
             val tPrimary = isPrimaryVisibleGroup(target)
             val sPrimary = isPrimaryVisibleGroup(source)
             if (tPrimary && sPrimary) return true
             val isHuman = !target.isPet
+            val adultModelDelta = if (isHuman && !target.isYouth && !source.isYouth) {
+                FaceClusteringEngine.adultCosineDeltaForModelVersion(embeddingDim, embeddingModelVersion)
+            } else {
+                0f
+            }
             if (tPrimary || sPrimary) {
                 return if (isHuman) {
                     val dominant = if (tPrimary) target else source
@@ -1678,7 +1689,7 @@ class PeopleViewModel(
                             else -> if (arcFace) 0.37f else 0.48f
                         }
                         else -> if (arcFace) 0.41f else 0.52f
-                    }
+                    } + adultModelDelta
                     similarity >= minSim
                 } else {
                     val dominant = if (tPrimary) target else source
@@ -1687,7 +1698,7 @@ class PeopleViewModel(
                 }
             }
             return if (isHuman) {
-                similarity >= if (FaceClusteringEngine.isArcFace512(embeddingDim)) 0.56f else 0.68f
+                similarity >= (if (FaceClusteringEngine.isArcFace512(embeddingDim)) 0.56f else 0.68f) + adultModelDelta
             } else {
                 val species = PetRecognitionEngine.PetSpecies.fromEntityKind(target.entityKind)
                 similarity >= PetRecognitionEngine.autoConsolidateThresholdFor(embeddingDim, species) - 0.02f
@@ -1962,7 +1973,8 @@ class PersonDetailViewModel(
                 maxPhotoEpochMs = entity.maxPhotoEpochMs,
                 prototypes = protos,
                 negativePrototypes = negatives,
-                companionAdultCounts = companionsByPerson[summary.personId].orEmpty()
+                companionAdultCounts = companionsByPerson[summary.personId].orEmpty(),
+                embeddingModelVersion = entity.embeddingModelVersion
             )
         }
 
@@ -2044,7 +2056,11 @@ class PersonDetailViewModel(
                     }
                     val otherId = if (m.targetPersonId == current.personId) m.sourcePersonId else m.targetPersonId
                     val otherSummary = summaryMap[otherId] ?: return@mapNotNull null
-                    if (!PeopleViewModel.shouldSurfaceMergeSuggestion(current, otherSummary, m.similarity, dim, m.reason)) {
+                    val pairModelVersion = minOf(
+                        entityById[current.personId]?.embeddingModelVersion ?: 0,
+                        entityById[otherSummary.personId]?.embeddingModelVersion ?: 0
+                    )
+                    if (!PeopleViewModel.shouldSurfaceMergeSuggestion(current, otherSummary, m.similarity, dim, m.reason, pairModelVersion)) {
                         return@mapNotNull null
                     }
                     val memA = entityById[current.personId]?.memoryId?.takeIf { it.isNotBlank() }
@@ -2948,7 +2964,8 @@ class PersonDetailViewModel(
                 photoIds = s.photoIds,
                 memoryId = entity.memoryId,
                 entityKind = entity.entityKind,
-                prototypes = protos
+                prototypes = protos,
+                embeddingModelVersion = entity.embeddingModelVersion
             )
         }
         val rankedPairs = FaceClusteringEngine.rankReassignTargetsForFaces(
@@ -3759,7 +3776,8 @@ internal fun buildRankedCombineCandidates(
             maxPhotoEpochMs = entity.maxPhotoEpochMs,
             prototypes = protos,
             negativePrototypes = negatives,
-            companionAdultCounts = companionsByPerson[summary.personId].orEmpty()
+            companionAdultCounts = companionsByPerson[summary.personId].orEmpty(),
+            embeddingModelVersion = entity.embeddingModelVersion
         )
     }
 

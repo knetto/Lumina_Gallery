@@ -33,7 +33,7 @@ $displayNames = @{
     'pet_embedder_dinov2_small_int8.onnx'        = 'DINOv2-Small Pet Re-ID'
     'pet_embedder_megadescriptor_t_224_int8.onnx'= 'MegaDescriptor-T Cat/Bird Re-ID'
     'siglip2_base_256_vision_int8.onnx'          = 'SigLIP 2 Vision Search'
-    'glintr100_fp16.onnx'                        = 'ArcFace GlintR100 Face Re-ID (FP16)'
+    'adaface_ir_101_fp16.onnx'                    = 'AdaFace IR101 Face Re-ID (FP16)'
     'siglip2_base_256_text_int8.onnx'            = 'SigLIP 2 Text Search'
 }
 

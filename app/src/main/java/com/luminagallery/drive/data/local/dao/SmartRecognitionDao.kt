@@ -390,6 +390,9 @@ interface SmartRecognitionDao {
     @Query("UPDATE photo_smart_index SET semanticEmbeddingBlob = :blob WHERE itemId = :itemId")
     suspend fun updateSemanticEmbedding(itemId: String, blob: ByteArray)
 
+    @Query("UPDATE photo_smart_index SET labelsCsv = :labelsCsv, labelSearchTokens = :labelSearchTokens WHERE itemId = :itemId")
+    suspend fun updateSmartIndexLabels(itemId: String, labelsCsv: String, labelSearchTokens: String)
+
     @Query("SELECT itemId FROM photo_smart_index WHERE length(semanticEmbeddingBlob) < 512")
     suspend fun getItemIdsMissingSemanticEmbedding(): List<String>
 

@@ -215,7 +215,7 @@ class AiModelPackManager(
     private val context: Context,
     private val networkMonitor: NetworkMonitor,
     private val onModelsUpdated: () -> Unit = {},
-    private val onAdaFaceUpdated: () -> Unit = {}
+    private val onAdaFaceUpdated: (ready: Boolean) -> Unit = {}
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -353,13 +353,17 @@ class AiModelPackManager(
             if (qwen) installedQwenTotalBytes(files) else AdaFaceVerifier.BYTES
         }
         scope.launch {
+            var previousRequest: Boolean? = null
             combine(enabled, networkMonitor.networkState, if (qwen) qwenRetry else adaRetry) { requested, net, attempt ->
                 Triple(requested, requested && net.isOnline && net.isUnmeteredWifi, attempt)
             }.distinctUntilChanged().onEach { call.get()?.cancel() }.collectLatest { (requested, online) ->
-                if (!qwen && !requested) onAdaFaceUpdated()
+                val reenabled = requested && previousRequest == false
+                previousRequest = requested
+                if (!qwen && !requested) onAdaFaceUpdated(false)
                 val missing = missingFiles(specs)
                 if (missing.isEmpty()) {
                     state.value = AiModelPackState.Ready(specs.size, specs.size, bytes(specs))
+                    if (!qwen && reenabled) onAdaFaceUpdated(true)
                 } else if (!online) {
                     state.value = AiModelPackState.NeedsDownload(
                         specs.size - missing.size, specs.size, missing.size, missing.sumOf { it.sizeBytes }, requested
@@ -380,7 +384,7 @@ class AiModelPackManager(
                                     File(modelsDir, "${QwenRoleReasonerEngine.MMPROJ_FILE_NAME}.dlpart").delete()
                                 }
                             } else {
-                                onAdaFaceUpdated()
+                                onAdaFaceUpdated(true)
                             }
                         }
                     )
@@ -409,7 +413,7 @@ class AiModelPackManager(
         if (missing.isNotEmpty()) state.value = AiModelPackState.NeedsDownload(
             files.size - missing.size, files.size, missing.size, missing.sumOf { it.sizeBytes }, false
         )
-        if (!qwen) onAdaFaceUpdated()
+        if (!qwen) onAdaFaceUpdated(false)
         removed
     }
 
@@ -482,7 +486,7 @@ class AiModelPackManager(
         if (activeJob?.isActive == true) return
         activeJob = scope.launch {
             if (!networkMonitor.isOnline()) {
-                val specs = BUILTIN_FLAGSHIP_SPECS
+                val specs = resolveActiveSpecs(fetchRemoteManifest = false)
                 val missing = findMissingModels(specs)
                 _state.value = AiModelPackState.Error(
                     message = "No internet connection",
@@ -520,7 +524,7 @@ class AiModelPackManager(
 
     suspend fun refreshLocalStatusOnly() = withContext(Dispatchers.IO) {
         if (activeJob?.isActive == true && _state.value is AiModelPackState.Downloading) return@withContext
-        val specs = BUILTIN_FLAGSHIP_SPECS
+        val specs = resolveActiveSpecs(fetchRemoteManifest = false)
         val missing = findMissingModels(specs)
         if (missing.isEmpty()) {
             _state.value = AiModelPackState.Ready(
@@ -899,11 +903,11 @@ class AiModelPackManager(
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/siglip2_base_256_vision_int8.onnx"
             ),
             AiModelFileSpec(
-                fileName = "glintr100_fp16.onnx",
-                displayName = "ArcFace GlintR100 Face Re-ID (FP16)",
-                sizeBytes = 130_362_307L,
-                sha256 = "094580d53be8ebf287b0fd8bcd78fc9b4521a66262c8f49fd2cef01eacc7788c",
-                downloadUrl = "$MODEL_DOWNLOAD_BASE/glintr100_fp16.onnx"
+                fileName = "adaface_ir_101_fp16.onnx",
+                displayName = "AdaFace IR101 Face Re-ID (FP16)",
+                sizeBytes = 130_427_093L,
+                sha256 = "89cd6e21a14c81ac43413870f652e51594c2e10ae0c40a90efd8f6c8c65a267a",
+                downloadUrl = "$MODEL_DOWNLOAD_BASE/adaface_ir_101_fp16.onnx"
             ),
             AiModelFileSpec(
                 fileName = "siglip2_base_256_text_int8.onnx",

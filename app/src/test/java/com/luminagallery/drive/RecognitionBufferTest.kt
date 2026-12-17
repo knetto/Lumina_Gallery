@@ -6,9 +6,27 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.random.Random
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecognitionBufferTest {
+    @Test fun adaFaceTrialAssetAndPreL2FusionPreferSharperViews() {
+        assertEquals("adaface_ir_101_fp16.onnx", FaceEmbeddingEngine.ADAFACE_101_ASSET_NAME)
+        val crisp = FloatArray(512).apply { this[0] = 24f }
+        val blurry = FloatArray(512).apply { this[1] = 10f }
+        val fused = FaceEmbeddingEngine.fusePreL2NormWeightedEmbeddings(listOf(crisp to 1f, blurry to 1f))
+        assertTrue(fused[0] > fused[1] * 2f)
+    }
+
+    @Test fun adaFaceTrialBatchMatchesVerifierInput() {
+        val pixels = intArrayOf(0xff1020e0.toInt(), 0xffc04010.toInt(), 0xff527e6a.toInt(), 0xff8a94b4.toInt())
+        val dst = java.nio.FloatBuffer.allocate(24)
+        FaceEmbeddingEngine.writeFaceViews(pixels, 2, 2, dst, 0, includeFlip = true, bgr = true)
+        val expected = com.luminagallery.drive.data.repository.ai.AdaFaceVerifier.bgrPair(pixels, 2)
+        assertArrayEquals(expected, dst.array(), 1e-6f)
+    }
+
     @Test fun mirroredBatchMatchesIndependentNormalization() {
         val rng = Random(31)
         for ((w, h) in listOf(112 to 112, 5 to 3)) {

@@ -2428,6 +2428,29 @@ object PetRecognitionEngine {
         if (headA.size != PET_DINOV2_VISUAL_SLOTS || headB.size != PET_DINOV2_VISUAL_SLOTS) return false
         if (bodyA.size != bodyB.size || bodySim < 0.50f) return false
         val headSim = FaceClusteringEngine.cosineSimilarity(headA, headB)
+        return isDualHeadScoreStrong(headSim, bodyA, bodyB, species, bodySim)
+    }
+
+    internal fun isDualHeadMatchStrong(
+        a: FaceClusteringEngine.ClusterCandidate,
+        b: FaceClusteringEngine.ClusterCandidate,
+        species: PetSpecies?,
+        bodySim: Float
+    ): Boolean {
+        if (species == PetSpecies.BIRD) return false
+        if (a.centroid.size != b.centroid.size || bodySim < 0.50f) return false
+        val headSim = evaluateDualPetHeadPair(a, b)
+        if (headSim < 0f) return false
+        return isDualHeadScoreStrong(headSim, a.centroid, b.centroid, species, bodySim)
+    }
+
+    private fun isDualHeadScoreStrong(
+        headSim: Float,
+        bodyA: FloatArray,
+        bodyB: FloatArray,
+        species: PetSpecies?,
+        bodySim: Float
+    ): Boolean {
         val reqHead = if (species == PetSpecies.CAT) 0.86f else 0.84f
         if (headSim < reqHead) return false
         val comp = computePetAppearanceComponents(bodyA, bodyB)
@@ -2822,15 +2845,32 @@ object PetRecognitionEngine {
         return ((center - best - .015f) * .75f).coerceIn(-.04f, .04f)
     }
 
-    /** Direct cosine between two pet clusters' `"PHD1"` head centroids (`-1f` when unavailable). */
+    /** Best cosine across two pet clusters' `"PHD1"` head centroids & head prototypes (`-1f` when unavailable). */
     internal fun evaluateDualPetHeadPair(
         a: FaceClusteringEngine.ClusterCandidate,
         b: FaceClusteringEngine.ClusterCandidate
     ): Float {
-        val ha = a.petHeadCentroid ?: return -1f
-        val hb = b.petHeadCentroid ?: return -1f
-        if (ha.isEmpty() || ha.size != hb.size) return -1f
-        return FaceClusteringEngine.cosineSimilarity(ha, hb)
+        val listA = buildList(1 + a.petHeadPrototypes.size) {
+            a.petHeadCentroid?.takeIf { it.size == PET_DINOV2_VISUAL_SLOTS }?.let(::add)
+            for (p in a.petHeadPrototypes) {
+                if (p.size == PET_DINOV2_VISUAL_SLOTS) add(p)
+            }
+        }
+        val listB = buildList(1 + b.petHeadPrototypes.size) {
+            b.petHeadCentroid?.takeIf { it.size == PET_DINOV2_VISUAL_SLOTS }?.let(::add)
+            for (p in b.petHeadPrototypes) {
+                if (p.size == PET_DINOV2_VISUAL_SLOTS) add(p)
+            }
+        }
+        if (listA.isEmpty() || listB.isEmpty()) return -1f
+        var best = -1f
+        for (ha in listA) {
+            for (hb in listB) {
+                val s = FaceClusteringEngine.cosineSimilarity(ha, hb)
+                if (s > best) best = s
+            }
+        }
+        return best
     }
 
     /**
@@ -2874,6 +2914,7 @@ object PetRecognitionEngine {
         val protoSims = ArrayList<Float>(protos.size.coerceAtLeast(1))
         var bestCandRaw = -1f
         var bestMatchingProto: FloatArray? = null
+        var bestProtoIsConfirmed = false
         var compatibleProtoMatches = 0
         val centroidSim = if (candidate.centroid.size == embedding.size) {
             FaceClusteringEngine.fastCosineSimilarity(embedding, qInv, candidate.centroid, candidate.centroidInvNorm)
@@ -2886,6 +2927,7 @@ object PetRecognitionEngine {
                 if (s > bestCandRaw) {
                     bestCandRaw = s
                     bestMatchingProto = p.embedding
+                    bestProtoIsConfirmed = p.isUserConfirmed
                 }
             }
         } else if (centroidSim >= 0f) {
@@ -2906,7 +2948,7 @@ object PetRecognitionEngine {
         if (!protoCoatOk) {
             return FaceClusteringEngine.CandidateEval(false, bestCandRaw, bestCandRaw, FaceClusteringEngine.FaceAgeBand.STANDARD, bestCandRaw)
         }
-        if (species != PetSpecies.BIRD && candidate.sampleCount >= 3) {
+        if (!bestProtoIsConfirmed && species != PetSpecies.BIRD && candidate.sampleCount >= 3) {
             val baseProtoReq = clusterThresholdFor(embedding.size, species) - 0.02f
             for (i in protos.indices) {
                 val ps = protoSims[i]
@@ -2936,7 +2978,7 @@ object PetRecognitionEngine {
             if (centroidSim >= 0f && centroidSim < bestCandRaw - maxCentroidDrop && compatibleProtoMatches < 2) {
                 return FaceClusteringEngine.CandidateEval(false, bestCandRaw, bestCandRaw, FaceClusteringEngine.FaceAgeBand.STANDARD, bestCandRaw)
             }
-        } else if (!centroidCoatOk && candidate.sampleCount >= 2) {
+        } else if (!bestProtoIsConfirmed && !centroidCoatOk && candidate.sampleCount >= 2) {
             return FaceClusteringEngine.CandidateEval(false, bestCandRaw, bestCandRaw, FaceClusteringEngine.FaceAgeBand.STANDARD, bestCandRaw)
         }
 
@@ -2975,14 +3017,21 @@ object PetRecognitionEngine {
         // with `coatSim >= 0.78 && spatialSim >= 0.78`) — bridges close-up/lying shots cleanly!
         val dualHeadBonus = if (species != PetSpecies.BIRD &&
             context.petHeadEmbedding != null &&
-            candidate.petHeadCentroid != null &&
+            (candidate.petHeadCentroid != null || candidate.petHeadPrototypes.isNotEmpty()) &&
             context.petHeadEmbedding.size == PET_DINOV2_VISUAL_SLOTS &&
-            candidate.petHeadCentroid.size == PET_DINOV2_VISUAL_SLOTS &&
             centroidCoatOk &&
             bestCandRaw >= clusterThresholdFor(embedding.size, species) - 0.14f &&
             (bodyCoatComp?.coatSim == null || bodyCoatComp.coatSim >= 0.35f)
         ) {
-            val headSim = FaceClusteringEngine.cosineSimilarity(context.petHeadEmbedding, candidate.petHeadCentroid)
+            var headSim = -1f
+            candidate.petHeadCentroid?.takeIf { it.size == PET_DINOV2_VISUAL_SLOTS }?.let { hc ->
+                headSim = maxOf(headSim, FaceClusteringEngine.cosineSimilarity(context.petHeadEmbedding, hc))
+            }
+            for (hp in candidate.petHeadPrototypes) {
+                if (hp.size == PET_DINOV2_VISUAL_SLOTS) {
+                    headSim = maxOf(headSim, FaceClusteringEngine.cosineSimilarity(context.petHeadEmbedding, hp))
+                }
+            }
             val minHead = if (species == PetSpecies.CAT) 0.86f else 0.84f
             if (headSim >= minHead) {
                 (((headSim - minHead) / (0.97f - minHead)).coerceIn(0.25f, 1f) * 0.14f)
@@ -3032,11 +3081,15 @@ object PetRecognitionEngine {
         } else 0f
         val support = maxOf(contextBonus + consensusBonus + coatAgreedBonus, markingBonus, dualHeadBonus)
         val profileAdjustment = if (species == PetSpecies.DOG && embedding.size == PET_DINOV2_EMBEDDING_DIM &&
-            candidate.sampleCount >= 3 && protos.size >= 3 && centroidCoatOk && bestMatchingProto != null
+            centroidCoatOk && bestMatchingProto != null
         ) {
-            dogProfileAdjustment(bestCandRaw, centroidSim) + DogProfileMetric.adjustment(
-                embedding, bestMatchingProto, candidate.centroid, bestCandRaw, centroidSim
-            )
+            if (candidate.sampleCount >= 3 && protos.size >= 3) {
+                dogProfileAdjustment(bestCandRaw, centroidSim) + DogProfileMetric.adjustment(
+                    embedding, bestMatchingProto, candidate.centroid, bestCandRaw, centroidSim
+                )
+            } else {
+                DogProfileMetric.pairAdjustment(embedding, bestMatchingProto, bestCandRaw)
+            }
         } else 0f
         // Never stack positive profile evidence on top of existing bonuses.
         val adjustedSupport = if (profileAdjustment < 0f) support + profileAdjustment else maxOf(support, profileAdjustment)
@@ -3282,7 +3335,7 @@ object PetRecognitionEngine {
                 for (other in candidates) {
                     if (other.entityKind != species.entityKind) continue
                     if (other.personId in forbiddenPersonIds) continue
-                    if (other.personId == winner.personId || other.personId == runnerUpCandidate?.personId) continue
+                    if (other.personId == winner.personId || other.personId == runnerUpCandidate.personId) continue
                     if (FaceClusteringEngine.areLikelySameIdentitySplitFragments(winner, other, rejectedPairs)) continue
                     val oEval = evaluatePetAgainstCandidate(embedding, context, other, effectiveCalibrations)
                     if (!oEval.wasNegativeVeto && oEval.effectiveSim > thirdEff) {
@@ -3294,14 +3347,15 @@ object PetRecognitionEngine {
                 if (thirdEff > 0f && (bestRawSim < bypassRaw || extraMargin > 0f) &&
                     (bestEffSim - thirdEff) < baseMargin + extraMargin
                 ) {
-                    val confirmedRivals = thirdRival != null && (
-                        (winner.isNamed && thirdRival.isNamed) ||
-                            thirdRival.personId in winner.cannotLinkPersonIds ||
-                            winner.personId in thirdRival.cannotLinkPersonIds ||
-                            (winner.photoIds.isNotEmpty() && thirdRival.photoIds.any { it in winner.photoIds })
+                    val rival3 = thirdRival
+                    val fisherPref = if (rival3 != null && (
+                        (winner.isNamed && rival3.isNamed) ||
+                            rival3.personId in winner.cannotLinkPersonIds ||
+                            winner.personId in rival3.cannotLinkPersonIds ||
+                            (winner.photoIds.isNotEmpty() && rival3.photoIds.any { it in winner.photoIds })
                         )
-                    val fisherPref = if (confirmedRivals && thirdRival != null) {
-                        computeRivalFisherPreference(embedding, winner, thirdRival)
+                    ) {
+                        computeRivalFisherPreference(embedding, winner, rival3)
                     } else 0f
                     if (fisherPref < 0.60f) return null
                 }
@@ -3687,5 +3741,107 @@ object PetRecognitionEngine {
             visualSimilarity = bestSim.coerceIn(0f, 1f),
             alignedEmbedding = resolvedAligned
         )
+    }
+
+    /**
+     * Breaks noisy/low-light single-pet tight-crop Dog-vs-Cat misclassifications when whole-photo
+     * EfficientNet-Lite2 already confidently classified the image as a Cat (ImageNet has 118 dog
+     * classes vs only 5 cat classes, so zoomed/ear-obscured cat loaves often leak into DOG on tight
+     * crops). Never overrides multi-pet photos, tiny background pets, or strong Dog confirmations.
+     */
+    internal fun resolveSinglePetWholePhotoSpeciesConsensus(
+        detectedSpecies: PetSpecies,
+        cropAnalysis: AnimalTaxonomy.Analysis,
+        wholePhotoAnalysis: AnimalTaxonomy.Analysis?,
+        juryVerdict: SubjectVerificationJury.PetVerdict?,
+        singlePetInPhoto: Boolean,
+        petAreaFraction: Float
+    ): PetSpecies {
+        if (!singlePetInPhoto || detectedSpecies != PetSpecies.DOG || wholePhotoAnalysis == null) {
+            return detectedSpecies
+        }
+        if (petAreaFraction < 0.08f) return detectedSpecies
+        if (AnimalTaxonomy.confidentGroup(wholePhotoAnalysis) != AnimalTaxonomy.Group.CAT) {
+            return detectedSpecies
+        }
+        val wholeCat = wholePhotoAnalysis.massOf(AnimalTaxonomy.Group.CAT)
+        val wholeDog = wholePhotoAnalysis.massOf(AnimalTaxonomy.Group.DOG)
+        if (wholeCat < 0.42f || wholeCat < wholeDog * 2.0f) return detectedSpecies
+
+        val cropDog = cropAnalysis.massOf(AnimalTaxonomy.Group.DOG)
+        val cropCat = cropAnalysis.massOf(AnimalTaxonomy.Group.CAT)
+        if (juryVerdict != null) {
+            val catP = juryVerdict.probOf(SubjectVerificationJury.PetConcept.CAT) ?: 0f
+            val dogP = juryVerdict.probOf(SubjectVerificationJury.PetConcept.DOG) ?: 0f
+            if (dogP >= 0.65f && dogP >= catP * 4.0f) return detectedSpecies
+            if (cropDog >= 0.78f && cropCat < 0.10f && dogP > catP) return detectedSpecies
+        } else {
+            if (cropDog >= 0.72f && cropCat < 0.15f) return detectedSpecies
+        }
+        return PetSpecies.CAT
+    }
+
+    private fun staleDisplayTagsForSpecies(species: PetSpecies, activeSpecies: Set<PetSpecies>): Set<String> =
+        when (species) {
+            PetSpecies.DOG -> setOf("dog")
+            PetSpecies.CAT -> setOf("cat")
+            PetSpecies.RABBIT -> setOf("rabbit")
+            PetSpecies.GUINEA_PIG -> if (PetSpecies.SMALL_PET in activeSpecies) setOf("guinea pig") else setOf("guinea pig", "rodent")
+            PetSpecies.SMALL_PET -> if (PetSpecies.GUINEA_PIG in activeSpecies) setOf("small pet", "hamster") else setOf("small pet", "hamster", "rodent")
+            PetSpecies.BIRD -> setOf("pet bird", "bird", "parrot")
+        }
+
+    /**
+     * Reconciles a photo's stored display labels after a pet species correction or merge:
+     * removes stale species labels for any species in [removedSpecies] that no longer appears in
+     * [activeSpecies], while preserving non-pet scene labels and ensuring every active pet species
+     * (plus `"Pet"`) is present.
+     */
+    internal fun reconcilePhotoPetLabels(
+        currentLabels: List<String>,
+        activeSpecies: Set<PetSpecies>,
+        removedSpecies: Set<PetSpecies>
+    ): List<String> {
+        val tagsToDrop = HashSet<String>()
+        for (sp in removedSpecies) {
+            if (sp !in activeSpecies) {
+                tagsToDrop.addAll(staleDisplayTagsForSpecies(sp, activeSpecies))
+            }
+        }
+        val kept = ArrayList<String>(currentLabels.size + activeSpecies.size + 1)
+        val seen = HashSet<String>(currentLabels.size + activeSpecies.size + 1)
+        var firstDroppedIdx = -1
+        for (raw in currentLabels) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            val lower = trimmed.lowercase(Locale.US)
+            if (lower in tagsToDrop) {
+                if (firstDroppedIdx < 0) firstDroppedIdx = kept.size
+                continue
+            }
+            if (seen.add(lower)) {
+                kept.add(trimmed)
+            }
+        }
+        if (activeSpecies.isNotEmpty()) {
+            val missingSpeciesLabels = activeSpecies
+                .sortedBy { it.ordinal }
+                .map { it.displayLabel }
+                .filter { it.lowercase(Locale.US) !in seen }
+            if (missingSpeciesLabels.isNotEmpty()) {
+                val petIdx = kept.indexOfFirst { it.equals("Pet", ignoreCase = true) }
+                val insertAt = when {
+                    firstDroppedIdx in 0..kept.size -> firstDroppedIdx
+                    petIdx >= 0 -> petIdx
+                    else -> kept.size
+                }
+                kept.addAll(insertAt, missingSpeciesLabels)
+                missingSpeciesLabels.forEach { seen.add(it.lowercase(Locale.US)) }
+            }
+            if ("pet" !in seen) {
+                kept.add("Pet")
+            }
+        }
+        return kept
     }
 }

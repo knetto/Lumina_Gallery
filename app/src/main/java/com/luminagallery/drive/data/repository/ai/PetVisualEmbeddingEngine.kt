@@ -79,10 +79,10 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         get() = AiModelStorage.hasModel(context, MEGADESCRIPTOR_ASSET_NAME, minBytes = 10_000_000L)
 
     val isHybridReIdActive: Boolean
-        get() = isDinoPreferred && !isDinoBaseActive && isMegaDescriptorInstalled
+        get() = false
 
     val modelFingerprintComponent: String
-        get() = if (isHybridReIdActive) "$DINOV2_ASSET_NAME+$MEGADESCRIPTOR_ASSET_NAME" else activeModelAssetName
+        get() = activeModelAssetName
 
     fun onModelPackUpdated() {
         synchronized(inferenceLock) {
@@ -227,7 +227,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         h: Int,
         flipHorizontal: Boolean,
         pixelAlpha: FloatArray?,
-        chromaticGains: FloatArray?
+        chromaticGains: FloatArray?,
+        useHalfRangeNorm: Boolean = false
     ) {
         val plane = w * h
         val inv255 = 1f / 255f
@@ -236,6 +237,12 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         val gR = gains?.get(0) ?: 1f
         val gG = gains?.get(1) ?: 1f
         val gB = gains?.get(2) ?: 1f
+        val meanR = if (useHalfRangeNorm) 0.5f else MEAN_R
+        val meanG = if (useHalfRangeNorm) 0.5f else MEAN_G
+        val meanB = if (useHalfRangeNorm) 0.5f else MEAN_B
+        val invStdR = if (useHalfRangeNorm) 2.0f else INV_STD_R
+        val invStdG = if (useHalfRangeNorm) 2.0f else INV_STD_G
+        val invStdB = if (useHalfRangeNorm) 2.0f else INV_STD_B
         for (y in 0 until h) {
             val row = y * w
             for (x in 0 until w) {
@@ -251,9 +258,9 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     g = (g * gG).coerceIn(0f, 1f)
                     b = (b * gB).coerceIn(0f, 1f)
                 }
-                buf.put(idx, ((r - MEAN_R) * INV_STD_R) * alpha)
-                buf.put(idx + plane, ((g - MEAN_G) * INV_STD_G) * alpha)
-                buf.put(idx + 2 * plane, ((b - MEAN_B) * INV_STD_B) * alpha)
+                buf.put(idx, ((r - meanR) * invStdR) * alpha)
+                buf.put(idx + plane, ((g - meanG) * invStdG) * alpha)
+                buf.put(idx + 2 * plane, ((b - meanB) * invStdB) * alpha)
             }
         }
     }
@@ -309,15 +316,16 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         pixelAlpha: FloatArray?,
         chromaticGains: FloatArray?,
         zeroCenter: Boolean,
-        captureView0Tokens: Boolean = false
+        captureView0Tokens: Boolean = false,
+        useHalfRangeNorm: Boolean = false
     ): VisionFlippedPairResult? {
         if (supportsDynamicBatch != false) {
             val singleFloats = w * h * 3
             val buf2 = dinoChannels2?.takeIf { it.capacity() == singleFloats * 2 }
                 ?: ByteBuffer.allocateDirect(singleFloats * 2 * Float.SIZE_BYTES)
                     .order(ByteOrder.nativeOrder()).asFloatBuffer().also { dinoChannels2 = it }
-            fillDinoNchw(buf2, 0, pixels, w, h, flipHorizontal = false, pixelAlpha = pixelAlpha, chromaticGains = null)
-            fillDinoNchw(buf2, singleFloats, pixels, w, h, flipHorizontal = true, pixelAlpha = pixelAlpha, chromaticGains = chromaticGains)
+            fillDinoNchw(buf2, 0, pixels, w, h, flipHorizontal = false, pixelAlpha = pixelAlpha, chromaticGains = null, useHalfRangeNorm = useHalfRangeNorm)
+            fillDinoNchw(buf2, singleFloats, pixels, w, h, flipHorizontal = true, pixelAlpha = pixelAlpha, chromaticGains = chromaticGains, useHalfRangeNorm = useHalfRangeNorm)
             buf2.rewind()
             val batched = runCatching {
                 val env = OrtEnvironment.getEnvironment()
@@ -364,6 +372,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             flipHorizontal = false,
             pixelAlpha = pixelAlpha,
             zeroCenter = zeroCenter,
+            useHalfRangeNorm = useHalfRangeNorm,
             onRawTokens = if (captureView0Tokens && zeroCenter) {
                 { raw, nt, d ->
                     captured0 = raw.copyOf()
@@ -372,7 +381,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 }
             } else null
         )
-        val v2 = runVisionSinglePass(session, inName, pixels, w, h, flipHorizontal = true, pixelAlpha = pixelAlpha, chromaticGains = chromaticGains, zeroCenter = zeroCenter)
+        val v2 = runVisionSinglePass(session, inName, pixels, w, h, flipHorizontal = true, pixelAlpha = pixelAlpha, chromaticGains = chromaticGains, zeroCenter = zeroCenter, useHalfRangeNorm = useHalfRangeNorm)
         val merged = when {
             v1 != null && v2 != null -> FaceClusteringEngine.averageNormalizedEmbeddings(listOf(v1, v2))
             v1 != null -> v1
@@ -396,13 +405,14 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         pixelAlpha: FloatArray? = null,
         chromaticGains: FloatArray? = null,
         zeroCenter: Boolean = true,
+        useHalfRangeNorm: Boolean = false,
         onRawTokens: ((FloatArray, Int, Int) -> Unit)? = null
     ): FloatArray? = runCatching {
         val plane = w * h
         val buf = dinoChannels?.takeIf { it.capacity() == plane * 3 }
             ?: ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer().also { dinoChannels = it }
-        fillDinoNchw(buf, 0, pixels, w, h, flipHorizontal, pixelAlpha, chromaticGains)
+        fillDinoNchw(buf, 0, pixels, w, h, flipHorizontal, pixelAlpha, chromaticGains, useHalfRangeNorm = useHalfRangeNorm)
         buf.rewind()
         val env = OrtEnvironment.getEnvironment()
         OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, h.toLong(), w.toLong())).use { tensor ->
@@ -548,31 +558,40 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 // Zero-cost illumination-invariant flip TTA: sample ONLY active content rect
                 // (excluding synthetic RGB(124,116,104) letterbox bars!) and convert linear gains
                 // to sRGB via `g^(1/2.2)` so flipped passes never over-correct by g^2.2!
-                val wbGains = PetRecognitionEngine.computeBackgroundAnchoredIlluminantGains(
-                    argbPixels = pixels,
-                    width = w,
-                    height = h,
-                    pixelAlpha = bodyAlpha,
-                    contentLeft = bodyPrep.dx,
-                    contentTop = bodyPrep.dy,
-                    contentWidth = bodyPrep.dw,
-                    contentHeight = bodyPrep.dh
-                )
-                val strongCast = kotlin.math.abs(wbGains[0] / wbGains[2].coerceAtLeast(0.1f) - 1f) > 0.25f
-                val mildFlipGains = if (strongCast) {
+                fun computeMildFlipGains(
+                    alpha: FloatArray?,
+                    dx: Int,
+                    dy: Int,
+                    dw: Int,
+                    dh: Int
+                ): FloatArray? {
+                    val wbGains = PetRecognitionEngine.computeBackgroundAnchoredIlluminantGains(
+                        argbPixels = pixels,
+                        width = w,
+                        height = h,
+                        pixelAlpha = alpha,
+                        contentLeft = dx,
+                        contentTop = dy,
+                        contentWidth = dw,
+                        contentHeight = dh
+                    )
+                    val strongCast = kotlin.math.abs(wbGains[0] / wbGains[2].coerceAtLeast(0.1f) - 1f) > 0.25f
+                    if (!strongCast) return null
                     fun linearToMildSrgbGain(gLin: Float, lo: Float, hi: Float): Float {
                         val mildLin = (1f + (gLin - 1f) * 0.50f).coerceIn(lo, hi)
                         return Math.pow(mildLin.toDouble(), 1.0 / 2.2).toFloat()
                     }
-                    floatArrayOf(
+                    return floatArrayOf(
                         linearToMildSrgbGain(wbGains[0], 0.72f, 1.35f),
                         linearToMildSrgbGain(wbGains[1], 0.85f, 1.18f),
                         linearToMildSrgbGain(wbGains[2], 0.72f, 1.48f)
                     )
-                } else null
+                }
+                val mildFlipGains = computeMildFlipGains(bodyAlpha, bodyPrep.dx, bodyPrep.dy, bodyPrep.dw, bodyPrep.dh)
                 val mega = if (allowHybridMegaDescriptor) ensureMegaSession() else null
                 fun embedPreparedView(
                     alpha: FloatArray?,
+                    flipGains: FloatArray?,
                     captureTokens: Boolean = false,
                     runMega: Boolean = true
                 ): Triple<FloatArray, FloatArray?, VisionFlippedPairResult>? {
@@ -585,7 +604,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         w = w,
                         h = h,
                         pixelAlpha = alpha,
-                        chromaticGains = mildFlipGains,
+                        chromaticGains = flipGains,
                         zeroCenter = true,
                         captureView0Tokens = captureTokens
                     ) ?: return null
@@ -600,8 +619,9 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         w = w,
                         h = h,
                         pixelAlpha = alpha,
-                        chromaticGains = mildFlipGains,
-                        zeroCenter = false
+                        chromaticGains = flipGains,
+                        zeroCenter = false,
+                        useHalfRangeNorm = true
                     )?.embedding
                     val fusedVec = if (megaVec != null &&
                         dinoVec.size == DINOV2_DIM &&
@@ -614,7 +634,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     return Triple(fusedVec, dinoVec, dinoRes)
                 }
 
-                val bodyResult = embedPreparedView(bodyAlpha, captureTokens = true, runMega = true)
+                val bodyResult = embedPreparedView(bodyAlpha, mildFlipGains, captureTokens = true, runMega = true)
                     ?: return@synchronized null
                 val bodyVec = bodyResult.first
                 val dinoRes = bodyResult.third
@@ -648,7 +668,13 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         val canFuseHead = (probedHead != null && probedHead.confidence >= 0.50f) || isUpright
                         var separateHeadDino: FloatArray? = null
                         var headConf = probedHead?.confidence ?: 0f
-                        val fused = if (wantHeadCrop) {
+                        val isTightHeadPortrait = probedHead != null && probedHead.box.area >= 0.65f
+                        val fused = if (isTightHeadPortrait) {
+                            if (extractSeparateHead && bodyResult.second?.size == DINOV2_DIM) {
+                                separateHeadDino = bodyResult.second
+                            }
+                            bodyVec
+                        } else if (wantHeadCrop) {
                             val headBox = probedHead?.box ?: computeMaskAnchoredHeadCropRect(
                                 mask = validMask,
                                 maskWidth = maskWidth,
@@ -686,8 +712,10 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                                         normRight = headBox.right,
                                         normBottom = headBox.bottom
                                     )
+                                    val headFlipGains = computeMildFlipGains(headAlpha, headPrep.dx, headPrep.dy, headPrep.dw, headPrep.dh)
                                     embedPreparedView(
                                         alpha = headAlpha,
+                                        flipGains = headFlipGains,
                                         captureTokens = false,
                                         runMega = allowHybridMegaDescriptor && canFuseHead && petCrop.width >= 96 && petCrop.height >= 96
                                     )

@@ -169,7 +169,13 @@ class AppContainer(context: Context) {
     fun startRecognitionSettings() {
         val preferences = preferencesManager.preferencesFlow
         aiModelPackManager.observeOptionalPack(true, preferences.map { it.qwenSceneReasoningEnabled })
-        aiModelPackManager.observeOptionalPack(false, preferences.map { it.adaFaceEnabled == true })
+        aiModelPackManager.observeOptionalPack(
+            false,
+            combine(
+                preferences.map { it.adaFaceEnabled == true },
+                aiModelPackManager.state
+            ) { enabled, _ -> enabled && !smartRecognitionManager.isAdaFace101Active() }
+        )
 
         // A viewer rescan can enqueue a review without ever starting the library scan worker.
         // Schedule before the charger is connected. WorkManager waits for the constraint.

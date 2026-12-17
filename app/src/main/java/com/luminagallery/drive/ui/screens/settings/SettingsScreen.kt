@@ -603,7 +603,8 @@ fun SettingsScreen(
 
             item(key = "recognition_options") {
                 val adaOn = prefs.adaFaceEnabled ?: (adaPack is AiModelPackState.Ready)
-                val hasFaceModel = uiState.aiDiagnostics.activeModelsSummary.contains("ArcFace R100")
+                val hasAdaFace101 = uiState.aiDiagnostics.activeModelsSummary.contains("AdaFace IR101")
+                val hasFaceModel = hasAdaFace101 || uiState.aiDiagnostics.activeModelsSummary.contains("ArcFace R100")
                 OneUiSettingsSection(title = "People & groups") {
                     OptionalRecognitionRow(
                         title = "Group photos · Qwen",
@@ -631,20 +632,22 @@ fun SettingsScreen(
                             onCheckedChange = viewModel::setQwenChargingOnly
                         )
                     }
-                    OneUiDivider()
-                    OptionalRecognitionRow(
-                        title = "Small faces · AdaFace",
-                        description = "Double-checks matches for named and favorite people.",
-                        unavailable = when {
-                            !viewModel.isAdaFaceEligible -> "This device has too little memory for AdaFace."
-                            !hasFaceModel -> "Requires the face model in the recognition pack below."
-                            else -> null
-                        },
-                        state = adaPack,
-                        checked = adaOn,
-                        onRetry = { viewModel.retryOptionalModel(false) },
-                        onChange = viewModel::setAdaFaceEnabled
-                    )
+                    if (!hasAdaFace101) {
+                        OneUiDivider()
+                        OptionalRecognitionRow(
+                            title = "Double-check face matches · AdaFace",
+                            description = "Uses a second model to check uncertain matches and recheck split groups when enabled.",
+                            unavailable = when {
+                                !viewModel.isAdaFaceEligible -> "This device has too little memory for AdaFace."
+                                !hasFaceModel -> "Requires the face model in the recognition pack below."
+                                else -> null
+                            },
+                            state = adaPack,
+                            checked = adaOn,
+                            onRetry = { viewModel.retryOptionalModel(false) },
+                            onChange = viewModel::setAdaFaceEnabled
+                        )
+                    }
                     OneUiDivider()
                     OneUiToggleRow(
                         title = "Hide unnamed babies and toddlers",
@@ -757,7 +760,9 @@ fun SettingsScreen(
                             viewModel.removeOptionalModel(true)
                         }
                     }
-                    if (prefs.adaFaceEnabled == false && adaPack is AiModelPackState.Ready) {
+                    if (adaPack is AiModelPackState.Ready &&
+                        (prefs.adaFaceEnabled == false || uiState.aiDiagnostics.activeModelsSummary.contains("AdaFace IR101"))
+                    ) {
                         OneUiDivider()
                         OneUiActionRow("Remove AdaFace download", "Free up space without changing People.") {
                             viewModel.removeOptionalModel(false)

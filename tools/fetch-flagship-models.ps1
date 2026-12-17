@@ -16,9 +16,9 @@ $models = @(
         MinBytes = 15000000
     },
     @{
-        Name = 'glintr100_fp16.onnx'
-        Cache = Join-Path $cacheDir 'glintr100_fp16.onnx'
-        Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/glintr100_fp16.onnx'
+        Name = 'adaface_ir_101_fp16.onnx'
+        Cache = Join-Path $cacheDir 'adaface_ir_101_fp16.onnx'
+        Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/adaface_ir_101_fp16.onnx'
         MinBytes = 120000000
     },
     @{
