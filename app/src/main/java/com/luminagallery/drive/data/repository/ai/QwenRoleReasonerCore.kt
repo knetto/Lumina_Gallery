@@ -185,9 +185,11 @@ object QwenRoleReasonerCore {
         inForegroundDepthPlane: Boolean = true,
         sceneForegroundDepth: Float = -1f,
         hasDominantPetOrNonFace: Boolean = false,
-        edgeOrProfileDegraded: Boolean = false
+        edgeOrProfileDegraded: Boolean = false,
+        isSparseCrowd: Boolean = false
     ): VlmFaceGate {
         if (posterCue || hasDominantPetOrNonFace) return VlmFaceGate.UNCERTAIN
+        if (beforePrimary && isSparseCrowd && relW < 0.12f) return VlmFaceGate.UNCERTAIN
         if (beforePrimary && aiSaliency >= 0.35f && aiDepth in 0.0f..0.42f &&
             sceneForegroundDepth >= aiDepth + 0.25f
         ) {

@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
@@ -348,12 +349,277 @@ internal object PeopleReviewQueueStabilizer {
 }
 
 @Immutable
+sealed interface PeopleReviewDeckItem {
+    val deckKey: String
+    val isPet: Boolean
+    val similarity: Float
+
+    @Immutable
+    data class Merge(
+        val suggestion: PersonMergeSuggestionUi
+    ) : PeopleReviewDeckItem {
+        override val deckKey: String =
+            "merge_${FaceClusteringEngine.canonicalPairKey(suggestion.target.personId, suggestion.source.personId)}"
+        override val isPet: Boolean get() = suggestion.target.isPet
+        override val similarity: Float get() = suggestion.similarity
+    }
+
+    @Immutable
+    data class PossibleMatch(
+        val prompt: TeachAiReviewItemUi.PossibleMatch
+    ) : PeopleReviewDeckItem {
+        override val deckKey: String = "possible_${prompt.id}"
+        override val isPet: Boolean get() = prompt.targetPerson.isPet
+        override val similarity: Float get() = prompt.similarity
+    }
+}
+
+internal data class FrozenReviewDeckState<T>(
+    val activeItems: List<T> = emptyList(),
+    val batchCompleted: Boolean = false,
+    val pendingAvailableCount: Int = 0
+)
+
+/**
+ * Pure-Kotlin frozen review deck state machine for interactive People & Pets review cards.
+ * Guarantees that once a batch of cards is shown (`N left`):
+ *  - Background scans & async cluster emissions NEVER reorder, shrink, expand, or swap cards
+ *    currently displayed in [FrozenReviewDeckState.activeItems]; newly arrived items accumulate
+ *    strictly in [FrozenReviewDeckState.pendingAvailableCount].
+ *  - Tapping a card advances monotonically (`N left -> (N - 1) left -> ... -> 0`) while
+ *    synchronously pruning/remapping any remaining unshown card directly invalidated by that tap.
+ *  - Reaching `0` holds [FrozenReviewDeckState.batchCompleted] = `true` so new cards never snap
+ *    unexpectedly into slot 0 until the user taps the `"X more suggestions ready"` pill or leaves.
+ */
+internal object PeopleReviewDeckEngine {
+    fun <T> onLiveCandidatesUpdated(
+        state: FrozenReviewDeckState<T>,
+        liveCandidates: List<T>,
+        keyOf: (T) -> String
+    ): FrozenReviewDeckState<T> {
+        if (state.activeItems.isNotEmpty()) {
+            val activeKeys = state.activeItems.mapTo(HashSet(state.activeItems.size * 2), keyOf)
+            val newPendingCount = liveCandidates.count { keyOf(it) !in activeKeys }
+            return state.copy(pendingAvailableCount = newPendingCount)
+        }
+        if (state.batchCompleted) {
+            return state.copy(pendingAvailableCount = liveCandidates.size)
+        }
+        return if (liveCandidates.isEmpty()) {
+            FrozenReviewDeckState()
+        } else {
+            FrozenReviewDeckState(
+                activeItems = liveCandidates,
+                batchCompleted = false,
+                pendingAvailableCount = 0
+            )
+        }
+    }
+
+    fun <T> onTapAdvance(
+        state: FrozenReviewDeckState<T>,
+        actedKey: String,
+        keyOf: (T) -> String,
+        transformRemaining: (List<T>) -> List<T> = { it }
+    ): FrozenReviewDeckState<T> {
+        val unacted = state.activeItems.filterNot { keyOf(it) == actedKey }
+        val remaining = transformRemaining(unacted)
+        return if (remaining.isEmpty()) {
+            FrozenReviewDeckState(
+                activeItems = emptyList(),
+                batchCompleted = true,
+                pendingAvailableCount = state.pendingAvailableCount
+            )
+        } else {
+            state.copy(activeItems = remaining)
+        }
+    }
+
+    fun <T> onReviewPendingBatch(liveCandidates: List<T>): FrozenReviewDeckState<T> =
+        FrozenReviewDeckState(
+            activeItems = liveCandidates,
+            batchCompleted = false,
+            pendingAvailableCount = 0
+        )
+
+    fun <T> onResetSession(): FrozenReviewDeckState<T> = FrozenReviewDeckState()
+
+    fun pruneAfterMergeAccepted(
+        remaining: List<PeopleReviewDeckItem>,
+        accepted: PersonMergeSuggestionUi
+    ): List<PeopleReviewDeckItem> {
+        if (remaining.isEmpty()) return emptyList()
+        val targetId = accepted.target.personId
+        val sourceId = accepted.source.personId
+        val acceptedPairKey = FaceClusteringEngine.canonicalPairKey(targetId, sourceId)
+        val acceptedMemKey = accepted.memoryPairKey
+        val combinedPhotoIds = accepted.target.photoIds + accepted.source.photoIds
+        val updatedTarget = accepted.target.copy(
+            photoIds = combinedPhotoIds,
+            photoCount = combinedPhotoIds.size.coerceAtLeast(accepted.target.photoCount + accepted.source.photoCount),
+            name = accepted.target.name.ifBlank { accepted.source.name },
+            isFavorite = accepted.target.isFavorite || accepted.source.isFavorite
+        )
+
+        val seenMergePairs = HashSet<String>(remaining.size * 2)
+        val seenMergeMemKeys = HashSet<String>(remaining.size * 2)
+
+        val seenFaceIds = HashSet<String>(remaining.size * 2)
+        val seenTargetPhotos = HashSet<String>(remaining.size * 2)
+        val seenTargetSources = HashSet<String>(remaining.size * 2)
+        val remappedByIndex = HashMap<Int, PeopleReviewDeckItem.Merge>(remaining.size)
+        for ((idx, item) in remaining.withIndex()) {
+            if (item !is PeopleReviewDeckItem.Merge) continue
+            val s = item.suggestion
+            val origPk = FaceClusteringEngine.canonicalPairKey(s.target.personId, s.source.personId)
+            if (origPk == acceptedPairKey || (acceptedMemKey != null && s.memoryPairKey == acceptedMemKey)) {
+                continue
+            }
+            val touchesSource = s.target.personId == sourceId || s.source.personId == sourceId
+            val touchesTarget = s.target.personId == targetId || s.source.personId == targetId
+            val remappedSuggestion: PersonMergeSuggestionUi = when {
+                touchesSource -> {
+                    val other = if (s.target.personId == sourceId) s.source else s.target
+                    if (other.personId == targetId) continue
+                    if (updatedTarget.isNamed && other.isNamed) continue
+                    if (other.photoIds.any { it in combinedPhotoIds }) continue
+                    val (newT, newS) = PeopleViewModel.orderMergeSuggestionPair(updatedTarget, other)
+                    s.copy(target = newT, source = newS, memoryPairKey = null)
+                }
+                touchesTarget -> {
+                    val other = if (s.target.personId == targetId) s.source else s.target
+                    if (other.photoIds.any { it in combinedPhotoIds }) continue
+                    val (newT, newS) = PeopleViewModel.orderMergeSuggestionPair(updatedTarget, other)
+                    s.copy(target = newT, source = newS)
+                }
+                else -> s
+            }
+            val newPk = FaceClusteringEngine.canonicalPairKey(
+                remappedSuggestion.target.personId,
+                remappedSuggestion.source.personId
+            )
+            if (!seenMergePairs.add(newPk)) continue
+            val memKey = remappedSuggestion.memoryPairKey
+            if (memKey != null && !seenMergeMemKeys.add(memKey)) continue
+            remappedByIndex[idx] = PeopleReviewDeckItem.Merge(remappedSuggestion)
+        }
+
+        val out = ArrayList<PeopleReviewDeckItem>(remaining.size)
+        for ((idx, item) in remaining.withIndex()) {
+            when (item) {
+                is PeopleReviewDeckItem.Merge -> remappedByIndex[idx]?.let(out::add)
+                is PeopleReviewDeckItem.PossibleMatch -> {
+                    val p = item.prompt
+                    if (p.sourcePersonId == sourceId) continue
+                    val nextPrompt = when (p.targetPerson.personId) {
+                        targetId -> {
+                            if (p.item.id in combinedPhotoIds) continue
+                            p.copy(targetPerson = updatedTarget)
+                        }
+                        sourceId -> {
+                            if (p.sourcePersonId == targetId || p.item.id in combinedPhotoIds) continue
+                            p.copy(id = "${targetId}_${p.faceId}", targetPerson = updatedTarget)
+                        }
+                        else -> p
+                    }
+                    if (nextPrompt.sourcePersonId.isNotBlank() &&
+                        FaceClusteringEngine.canonicalPairKey(
+                            nextPrompt.targetPerson.personId,
+                            nextPrompt.sourcePersonId
+                        ) in seenMergePairs
+                    ) {
+                        continue
+                    }
+                    if (!seenFaceIds.add(nextPrompt.faceId)) continue
+                    if (!seenTargetPhotos.add("${nextPrompt.targetPerson.personId}_${nextPrompt.item.id}")) continue
+                    if (nextPrompt.sourcePersonId.isNotBlank() &&
+                        !seenTargetSources.add("${nextPrompt.targetPerson.personId}_${nextPrompt.sourcePersonId}")
+                    ) {
+                        continue
+                    }
+                    out.add(PeopleReviewDeckItem.PossibleMatch(nextPrompt))
+                }
+            }
+        }
+        return out
+    }
+
+    fun pruneAfterMergeDismissed(
+        remaining: List<PeopleReviewDeckItem>,
+        dismissed: PersonMergeSuggestionUi
+    ): List<PeopleReviewDeckItem> {
+        if (remaining.isEmpty()) return emptyList()
+        val dismissedPairKey = FaceClusteringEngine.canonicalPairKey(
+            dismissed.target.personId,
+            dismissed.source.personId
+        )
+        val dismissedMemKey = dismissed.memoryPairKey
+        return remaining.filterNot { item ->
+            when (item) {
+                is PeopleReviewDeckItem.Merge -> {
+                    val pk = FaceClusteringEngine.canonicalPairKey(
+                        item.suggestion.target.personId,
+                        item.suggestion.source.personId
+                    )
+                    pk == dismissedPairKey ||
+                        (dismissedMemKey != null && item.suggestion.memoryPairKey == dismissedMemKey)
+                }
+                is PeopleReviewDeckItem.PossibleMatch -> {
+                    val p = item.prompt
+                    p.sourcePersonId.isNotBlank() &&
+                        FaceClusteringEngine.canonicalPairKey(p.targetPerson.personId, p.sourcePersonId) == dismissedPairKey
+                }
+            }
+        }
+    }
+
+    fun pruneAfterPossibleConfirmed(
+        remaining: List<PeopleReviewDeckItem>,
+        confirmed: TeachAiReviewItemUi.PossibleMatch
+    ): List<PeopleReviewDeckItem> {
+        if (remaining.isEmpty()) return emptyList()
+        val targetId = confirmed.targetPerson.personId
+        val sourceId = confirmed.sourcePersonId
+        val pairKey = sourceId.takeIf { it.isNotBlank() }?.let {
+            FaceClusteringEngine.canonicalPairKey(targetId, it)
+        }
+        return remaining.filterNot { item ->
+            when (item) {
+                is PeopleReviewDeckItem.Merge -> {
+                    pairKey != null &&
+                        FaceClusteringEngine.canonicalPairKey(
+                            item.suggestion.target.personId,
+                            item.suggestion.source.personId
+                        ) == pairKey
+                }
+                is PeopleReviewDeckItem.PossibleMatch -> {
+                    val p = item.prompt
+                    p.faceId == confirmed.faceId ||
+                        (p.targetPerson.personId == targetId && p.item.id == confirmed.item.id) ||
+                        (sourceId.isNotBlank() && p.targetPerson.personId == targetId && p.sourcePersonId == sourceId)
+                }
+            }
+        }
+    }
+
+    fun pruneAfterPossibleRejected(
+        remaining: List<PeopleReviewDeckItem>,
+        rejected: TeachAiReviewItemUi.PossibleMatch
+    ): List<PeopleReviewDeckItem> = remaining.filterNot { item ->
+        item is PeopleReviewDeckItem.PossibleMatch && item.prompt.id == rejected.id
+    }
+}
+
+@Immutable
 data class PeopleUiState(
     val visiblePersons: List<PersonSummary> = emptyList(),
     val singlePhotoPersons: List<PersonSummary> = emptyList(),
     val hiddenPersons: List<PersonSummary> = emptyList(),
     val mergeSuggestions: List<PersonMergeSuggestionUi> = emptyList(),
     val possibleFacePrompts: List<TeachAiReviewItemUi.PossibleMatch> = emptyList(),
+    val activeReviewDeck: List<PeopleReviewDeckItem> = emptyList(),
+    val reviewBatchCompleted: Boolean = false,
+    val pendingReviewCount: Int = 0,
     val teachAiQueue: List<TeachAiReviewItemUi> = emptyList(),
     val teachAiDismissed: Boolean = false,
     val isUnmeteredWifi: Boolean = true,
@@ -388,6 +654,10 @@ class PeopleViewModel(
     private val possibleFacePromptsFlow = MutableStateFlow<List<TeachAiReviewItemUi.PossibleMatch>>(emptyList())
     private val handledPossiblePromptKeysFlow = MutableStateFlow<Set<String>>(emptySet())
     private val possiblePromptsRefreshTick = MutableStateFlow(0)
+    private val categoryFilterFlow = MutableStateFlow(0)
+    private val deckSessionEpochFlow = MutableStateFlow(0)
+    private val reviewDeckStateFlow = MutableStateFlow(FrozenReviewDeckState<PeopleReviewDeckItem>())
+    private val latestLiveDeckCandidatesRef = java.util.concurrent.atomic.AtomicReference<List<PeopleReviewDeckItem>>(emptyList())
     private val mergeQueueStateRef = java.util.concurrent.atomic.AtomicReference(
         PeopleReviewQueueStabilizer.MergeQueueState<PersonMergeSuggestionUi>()
     )
@@ -553,7 +823,9 @@ class PeopleViewModel(
     }
 
     val uiState: StateFlow<PeopleUiState> = combine(
-        combine(allPersonsWithHiddenFlow, mergeSuggestionsFlow) { persons, suggs -> persons to suggs },
+        combine(allPersonsWithHiddenFlow, mergeSuggestionsFlow, reviewDeckStateFlow) { persons, suggs, deckState ->
+            Triple(persons, suggs, deckState)
+        },
         combine(
             showHiddenFlow,
             showSinglePhotoFlow,
@@ -573,7 +845,7 @@ class PeopleViewModel(
             }
         ) { queue, dismissed, promptsTuple -> Triple(queue, dismissed, promptsTuple) },
         combine(smartRecognitionManager.progress, snackbarFlow) { progress, snackbar -> progress to snackbar }
-    ) { (allPersons, suggestions), (showHidden, showSinglePhoto, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed, promptsTuple), (progress, snackbar) ->
+    ) { (allPersons, suggestions, deckState), (showHidden, showSinglePhoto, isWifi), (selectedIds, modeActive), (teachQueue, teachDismissed, promptsTuple), (progress, snackbar) ->
         val rawPossiblePrompts = promptsTuple.a
         val handledPromptKeys = promptsTuple.b
         val inFlightPersonIds = promptsTuple.c
@@ -600,6 +872,9 @@ class PeopleViewModel(
             hiddenPersons = hidden,
             mergeSuggestions = suggestions,
             possibleFacePrompts = filteredPrompts,
+            activeReviewDeck = deckState.activeItems,
+            reviewBatchCompleted = deckState.batchCompleted,
+            pendingReviewCount = deckState.pendingAvailableCount,
             teachAiQueue = teachQueue,
             teachAiDismissed = teachDismissed,
             isUnmeteredWifi = isWifi || !preferencesManager.latestPreferences.wifiOnlyHighRes,
@@ -733,7 +1008,8 @@ class PeopleViewModel(
                 }
         }
         viewModelScope.launch(Dispatchers.Default) {
-            delay(500L)
+            delay(250L)
+            var initialPossibleLoadDone = false
             combine(
                 allPersonsWithHiddenFlow,
                 visibleMediaByIdFlow,
@@ -742,13 +1018,14 @@ class PeopleViewModel(
             ) { persons, mediaById, isIndexing, tick ->
                 Tuple4Compat(persons, mediaById, isIndexing, tick)
             }
-                .debounce(900L)
+                .debounce { if (initialPossibleLoadDone) 900L else 150L }
                 .collectLatest { (persons, mediaById, isIndexing, tick) ->
                     if (mediaById.isEmpty() || persons.isEmpty()) {
                         possibleFacePromptsFlow.value = emptyList()
+                        initialPossibleLoadDone = true
                         return@collectLatest
                     }
-                    if (isIndexing && tick == 0 && possibleFacePromptsFlow.value.isNotEmpty()) {
+                    if (isIndexing && tick == 0 && initialPossibleLoadDone) {
                         return@collectLatest
                     }
                     val raw = runCatching {
@@ -789,8 +1066,106 @@ class PeopleViewModel(
                             }
                         )
                     }
+                    initialPossibleLoadDone = true
                 }
         }
+        viewModelScope.launch(Dispatchers.Default) {
+            combine(
+                mergeSuggestionsFlow,
+                possibleFacePromptsFlow,
+                handledPossiblePromptKeysFlow,
+                smartRecognitionManager.handledPossiblePromptKeysFlow,
+                combine(categoryFilterFlow, deckSessionEpochFlow) { filter, _ -> filter }
+            ) { merges, possible, vmHandled, mgrHandled, filter ->
+                val filteredMerges = when (filter) {
+                    1 -> merges.filterNot { it.target.isPet }
+                    2 -> merges.filter { it.target.isPet }
+                    else -> merges
+                }
+                val filteredRawPossible = when (filter) {
+                    1 -> possible.filterNot { it.targetPerson.isPet }
+                    2 -> possible.filter { it.targetPerson.isPet }
+                    else -> possible
+                }
+                val mergePairKeys = filteredMerges.mapTo(HashSet(filteredMerges.size)) {
+                    FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId)
+                }
+                val dedupedPossible = PeopleReviewQueueStabilizer.filterPossiblePrompts(
+                    prompts = filteredRawPossible,
+                    handledKeys = vmHandled + mgrHandled,
+                    inFlightPersonIds = emptySet(),
+                    mergePairKeys = mergePairKeys,
+                    targetPersonIdOf = { it.targetPerson.personId },
+                    faceIdOf = { it.faceId },
+                    itemIdOf = { it.item.id },
+                    sourcePersonIdOf = { it.sourcePersonId }
+                )
+                buildList<PeopleReviewDeckItem>(filteredMerges.size + dedupedPossible.size) {
+                    filteredMerges.forEach { add(PeopleReviewDeckItem.Merge(it)) }
+                    dedupedPossible.forEach { add(PeopleReviewDeckItem.PossibleMatch(it)) }
+                }
+            }.collectLatest { liveCandidates ->
+                latestLiveDeckCandidatesRef.set(liveCandidates)
+                reviewDeckStateFlow.update { current ->
+                    PeopleReviewDeckEngine.onLiveCandidatesUpdated(
+                        state = current,
+                        liveCandidates = liveCandidates,
+                        keyOf = { it.deckKey }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resetReviewDeckSession() {
+        reviewDeckStateFlow.value = PeopleReviewDeckEngine.onResetSession()
+        deckSessionEpochFlow.update { it + 1 }
+    }
+
+    private fun flushDeferredReviewSweeps() {
+        smartRecognitionManager.flushDeferredReviewSweepsAsync {
+            possiblePromptsRefreshTick.update { it + 1 }
+        }
+    }
+
+    fun setCategoryFilter(filter: Int) {
+        if (categoryFilterFlow.value == filter) return
+        reviewDeckStateFlow.value = PeopleReviewDeckEngine.onResetSession()
+        categoryFilterFlow.value = filter
+        deckSessionEpochFlow.update { it + 1 }
+        if (smartRecognitionManager.hasPendingDeferredReviewSweeps()) {
+            flushDeferredReviewSweeps()
+        }
+    }
+
+    fun loadPendingReviewBatch() {
+        val fresh = latestLiveDeckCandidatesRef.get()
+        reviewDeckStateFlow.value = PeopleReviewDeckEngine.onReviewPendingBatch(fresh)
+    }
+
+    fun onEnterPeopleScreen() {
+        if (reviewDeckStateFlow.value.activeItems.isEmpty() && !reviewDeckStateFlow.value.batchCompleted) {
+            deckSessionEpochFlow.update { it + 1 }
+        }
+    }
+
+    fun onPeopleScreenStopped() {
+        if (smartRecognitionManager.hasPendingDeferredReviewSweeps()) {
+            resetReviewDeckSession()
+            flushDeferredReviewSweeps()
+        }
+    }
+
+    fun onLeavePeopleScreen() {
+        reviewDeckStateFlow.value = PeopleReviewDeckEngine.onResetSession()
+        if (smartRecognitionManager.hasPendingDeferredReviewSweeps()) {
+            flushDeferredReviewSweeps()
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        smartRecognitionManager.flushDeferredReviewSweepsAsync()
     }
 
     private data class Tuple4Compat<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
@@ -806,15 +1181,16 @@ class PeopleViewModel(
             targetPersonId = targetId,
             faceId = prompt.faceId,
             itemId = prompt.item.id,
-            sourcePersonId = prompt.sourcePersonId
+            sourcePersonId = prompt.sourcePersonId,
+            deferActiveLearning = true
         ) { ok ->
             if (ok) {
                 snackbarFlow.value = "Added to ${prompt.targetPerson.displayTitle}"
             } else {
                 handledPossiblePromptKeysFlow.update { it - key - faceKey - photoKey }
                 snackbarFlow.value = "Could not save match — please retry"
+                possiblePromptsRefreshTick.update { it + 1 }
             }
-            possiblePromptsRefreshTick.update { it + 1 }
         }
         if (!started) return
         handledPossiblePromptKeysFlow.update { it + key + faceKey + photoKey }
@@ -828,6 +1204,17 @@ class PeopleViewModel(
                         it.sourcePersonId == prompt.sourcePersonId)
             }
         }
+        val nextDeck = reviewDeckStateFlow.updateAndGet { state ->
+            PeopleReviewDeckEngine.onTapAdvance(
+                state = state,
+                actedKey = "possible_${prompt.id}",
+                keyOf = { it.deckKey },
+                transformRemaining = { PeopleReviewDeckEngine.pruneAfterPossibleConfirmed(it, prompt) }
+            )
+        }
+        if (nextDeck.activeItems.isEmpty() && nextDeck.batchCompleted) {
+            flushDeferredReviewSweeps()
+        }
     }
 
     fun rejectPossibleFacePrompt(prompt: TeachAiReviewItemUi.PossibleMatch) {
@@ -836,19 +1223,31 @@ class PeopleViewModel(
         if (key in handled) return
         val started = smartRecognitionManager.rejectPossibleMatchAsync(
             targetPersonId = prompt.targetPerson.personId,
-            faceId = prompt.faceId
+            faceId = prompt.faceId,
+            serializeInReviewQueue = true
         ) { ok ->
             if (ok) {
                 snackbarFlow.value = "Marked not ${prompt.targetPerson.displayTitle}"
             } else {
                 handledPossiblePromptKeysFlow.update { it - key }
                 snackbarFlow.value = "Could not save feedback — please retry"
+                possiblePromptsRefreshTick.update { it + 1 }
             }
-            possiblePromptsRefreshTick.update { it + 1 }
         }
         if (!started) return
         handledPossiblePromptKeysFlow.update { it + key }
         possibleFacePromptsFlow.update { list -> list.filterNot { it.id == key } }
+        val nextDeck = reviewDeckStateFlow.updateAndGet { state ->
+            PeopleReviewDeckEngine.onTapAdvance(
+                state = state,
+                actedKey = "possible_${prompt.id}",
+                keyOf = { it.deckKey },
+                transformRemaining = { PeopleReviewDeckEngine.pruneAfterPossibleRejected(it, prompt) }
+            )
+        }
+        if (nextDeck.activeItems.isEmpty() && nextDeck.batchCompleted) {
+            flushDeferredReviewSweeps()
+        }
     }
 
     fun dismissTeachAiBanner() {
@@ -974,18 +1373,35 @@ class PeopleViewModel(
     fun acceptMergeSuggestion(suggestion: PersonMergeSuggestionUi) {
         val targetId = suggestion.target.personId
         val sourceId = suggestion.source.personId
+        val pairKey = FaceClusteringEngine.canonicalPairKey(targetId, sourceId)
         val extraKeys = listOfNotNull(suggestion.memoryPairKey)
         val label = suggestion.target.name.ifBlank { suggestion.source.name }.ifBlank { "1 person" }
         val accepted = smartRecognitionManager.acceptMergeSuggestionAsync(
             targetPersonId = targetId,
             sourcePersonId = sourceId,
-            extraPairKeys = extraKeys
+            extraPairKeys = extraKeys,
+            deferActiveLearning = true
         ) { ok ->
             if (ok) {
                 snackbarFlow.value = "Combined into $label"
+            } else {
+                snackbarFlow.value = "Could not combine — please retry"
+                resetReviewDeckSession()
+                possiblePromptsRefreshTick.update { it + 1 }
             }
         }
         if (!accepted) return
+        val nextDeck = reviewDeckStateFlow.updateAndGet { state ->
+            PeopleReviewDeckEngine.onTapAdvance(
+                state = state,
+                actedKey = "merge_$pairKey",
+                keyOf = { it.deckKey },
+                transformRemaining = { PeopleReviewDeckEngine.pruneAfterMergeAccepted(it, suggestion) }
+            )
+        }
+        if (nextDeck.activeItems.isEmpty() && nextDeck.batchCompleted) {
+            flushDeferredReviewSweeps()
+        }
     }
 
     fun dismissMergeSuggestion(suggestion: PersonMergeSuggestionUi) {
@@ -999,6 +1415,17 @@ class PeopleViewModel(
             personIdB = sourceId,
             extraPairKeys = listOfNotNull(suggestion.memoryPairKey)
         )
+        val nextDeck = reviewDeckStateFlow.updateAndGet { state ->
+            PeopleReviewDeckEngine.onTapAdvance(
+                state = state,
+                actedKey = "merge_$pairKey",
+                keyOf = { it.deckKey },
+                transformRemaining = { PeopleReviewDeckEngine.pruneAfterMergeDismissed(it, suggestion) }
+            )
+        }
+        if (nextDeck.activeItems.isEmpty() && nextDeck.batchCompleted) {
+            flushDeferredReviewSweeps()
+        }
     }
 
     fun toggleShowHidden() {
@@ -1046,12 +1473,16 @@ class PeopleViewModel(
                         overrideName = existing.name
                     )
                     clearSelection()
+                    resetReviewDeckSession()
+                    possiblePromptsRefreshTick.update { it + 1 }
                     snackbarFlow.value = "Combined with ${existing.name}"
                     return@launch
                 }
             }
             val cameosFound = smartRecognitionManager.renamePerson(personId, clean)
             clearSelection()
+            resetReviewDeckSession()
+            possiblePromptsRefreshTick.update { it + 1 }
             snackbarFlow.value = when {
                 clean.isEmpty() -> "Name cleared"
                 cameosFound > 0 -> "Named \"$clean\" · found $cameosFound background ${if (cameosFound == 1) "cameo" else "cameos"}!"
@@ -1079,6 +1510,8 @@ class PeopleViewModel(
                 overrideName = combinedName.trim().takeIf { it.isNotEmpty() }
             )
             clearSelection()
+            resetReviewDeckSession()
+            possiblePromptsRefreshTick.update { it + 1 }
             val label = combinedName.trim().ifBlank { primary.name }.ifBlank { "person" }
             snackbarFlow.value = "Combined ${selected.size} groups into $label"
         }
@@ -1102,6 +1535,8 @@ class PeopleViewModel(
                 overrideName = cleanName.takeIf { it.isNotEmpty() }
             )
             clearSelection()
+            resetReviewDeckSession()
+            possiblePromptsRefreshTick.update { it + 1 }
             val label = cleanName.ifBlank { primary.name }.ifBlank { "1 person" }
             snackbarFlow.value = "Combined into $label"
         }
@@ -1113,6 +1548,8 @@ class PeopleViewModel(
         viewModelScope.launch {
             ids.forEach { smartRecognitionManager.setPersonHidden(it, hidden) }
             clearSelection()
+            resetReviewDeckSession()
+            possiblePromptsRefreshTick.update { it + 1 }
             snackbarFlow.value = if (hidden) {
                 if (ids.size == 1) "Hidden 1 person" else "Hidden ${ids.size} people"
             } else {
@@ -1127,6 +1564,8 @@ class PeopleViewModel(
         if (ids.isEmpty()) return
         viewModelScope.launch {
             ids.forEach { smartRecognitionManager.setPersonHidden(it, true) }
+            resetReviewDeckSession()
+            possiblePromptsRefreshTick.update { it + 1 }
             snackbarFlow.value = if (ids.size == 1) {
                 "Hidden 1 face · restore anytime under Hidden"
             } else {
@@ -1431,6 +1870,9 @@ class PersonDetailViewModel(
     private val uncertainFacesDismissedFlow = MutableStateFlow(false)
     private val uncertainRefreshTick = MutableStateFlow(0)
     private val isFindingMorePhotosFlow = MutableStateFlow(false)
+    private val isPossibleMatchesSheetOpenFlow = MutableStateFlow(false)
+    private val folderDeckEpochFlow = MutableStateFlow(0)
+    private val folderDeckStateFlow = MutableStateFlow(FrozenReviewDeckState<PersonMergeSuggestionUi>())
     private val folderMergeQueueStateRef = java.util.concurrent.atomic.AtomicReference(
         PeopleReviewQueueStabilizer.MergeQueueState<PersonMergeSuggestionUi>()
     )
@@ -1977,7 +2419,11 @@ class PersonDetailViewModel(
             combine(pendingShareFlow, snackbarFlow, mergedAwayFlow) { share, snack, merged ->
                 Triple(share, snack, merged)
             },
-            combine(possibleMatchesFlow, possibleMatchesDismissedFlow, folderSuggestionsFlow) { possible, dismissed, folderSuggs ->
+            combine(
+                possibleMatchesFlow,
+                possibleMatchesDismissedFlow,
+                folderDeckStateFlow.map { it.activeItems }
+            ) { possible, dismissed, folderSuggs ->
                 Triple(possible, dismissed, folderSuggs)
             },
             combine(uncertainFacesFlow, uncertainFacesDismissedFlow, isFindingMorePhotosFlow) { unc, uncDis, finding ->
@@ -2030,6 +2476,9 @@ class PersonDetailViewModel(
             }
                 .debounce(700L)
                 .collectLatest { (meta, mediaById, scanAndTick) ->
+                    if (isPossibleMatchesSheetOpenFlow.value) {
+                        return@collectLatest
+                    }
                     val (photoCount, isNamed) = meta
                     val (isIndexing, tick) = scanAndTick
                     if ((photoCount < 2 && !isNamed) || mediaById.isEmpty()) {
@@ -2131,6 +2580,43 @@ class PersonDetailViewModel(
                     }
                 }
         }
+        viewModelScope.launch(Dispatchers.Default) {
+            combine(folderSuggestionsFlow, folderDeckEpochFlow) { live, _ -> live }
+                .collectLatest { live ->
+                folderDeckStateFlow.update { state ->
+                    PeopleReviewDeckEngine.onLiveCandidatesUpdated(
+                        state = state,
+                        liveCandidates = live,
+                        keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun flushDetailDeferredSweeps() {
+        smartRecognitionManager.flushDeferredReviewSweepsAsync {
+            possibleMatchesRefreshTick.update { it + 1 }
+        }
+    }
+
+    fun setPossibleMatchesSheetOpen(open: Boolean) {
+        val wasOpen = isPossibleMatchesSheetOpenFlow.value
+        isPossibleMatchesSheetOpenFlow.value = open
+        if (wasOpen && !open) {
+            flushDetailDeferredSweeps()
+        }
+    }
+
+    fun onLeavePersonDetail() {
+        if (smartRecognitionManager.hasPendingDeferredReviewSweeps()) {
+            flushDetailDeferredSweeps()
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        smartRecognitionManager.flushDeferredReviewSweepsAsync()
     }
 
     val uiState: StateFlow<PersonDetailUiState> = combine(
@@ -2628,24 +3114,30 @@ class PersonDetailViewModel(
             targetPersonId = personId,
             faceId = match.faceId,
             itemId = match.item.id,
-            sourcePersonId = match.sourcePersonId
+            sourcePersonId = match.sourcePersonId,
+            deferActiveLearning = true
         ) { ok ->
             if (ok) {
                 snackbarFlow.value = "Added to $label"
             } else {
                 handledPossibleFaceIdsFlow.update { it - faceKey - photoKey }
                 snackbarFlow.value = "Could not save match — please retry"
+                if (!isPossibleMatchesSheetOpenFlow.value) {
+                    possibleMatchesRefreshTick.update { it + 1 }
+                }
             }
-            if (possibleMatchesFlow.value.isEmpty()) possibleMatchesRefreshTick.update { it + 1 }
         }
         if (!started) return
         handledPossibleFaceIdsFlow.update { it + faceKey + photoKey }
-        possibleMatchesFlow.update { list ->
+        val remaining = possibleMatchesFlow.updateAndGet { list ->
             list.filterNot {
                 it.faceId == match.faceId ||
                     it.item.id == match.item.id ||
                     (match.sourcePersonId.isNotBlank() && it.sourcePersonId == match.sourcePersonId)
             }
+        }
+        if (remaining.isEmpty() && !isPossibleMatchesSheetOpenFlow.value) {
+            flushDetailDeferredSweeps()
         }
     }
 
@@ -2656,19 +3148,25 @@ class PersonDetailViewModel(
         val label = uiState.value.person?.displayTitle ?: "this person"
         val started = smartRecognitionManager.rejectPossibleMatchAsync(
             targetPersonId = personId,
-            faceId = match.faceId
+            faceId = match.faceId,
+            serializeInReviewQueue = true
         ) { ok ->
             if (ok) {
                 snackbarFlow.value = "Marked not $label"
             } else {
                 handledPossibleFaceIdsFlow.update { it - match.faceId }
                 snackbarFlow.value = "Could not save feedback — please retry"
+                if (!isPossibleMatchesSheetOpenFlow.value) {
+                    possibleMatchesRefreshTick.update { it + 1 }
+                }
             }
-            if (possibleMatchesFlow.value.isEmpty()) possibleMatchesRefreshTick.update { it + 1 }
         }
         if (!started) return
         handledPossibleFaceIdsFlow.update { it + match.faceId }
-        possibleMatchesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
+        val remaining = possibleMatchesFlow.updateAndGet { list -> list.filterNot { it.faceId == match.faceId } }
+        if (remaining.isEmpty() && !isPossibleMatchesSheetOpenFlow.value) {
+            flushDetailDeferredSweeps()
+        }
     }
 
     fun dismissPossibleMatchesBanner() {
@@ -2678,17 +3176,56 @@ class PersonDetailViewModel(
     fun acceptFolderMergeSuggestion(suggestion: PersonMergeSuggestionUi) {
         val targetId = suggestion.target.personId
         val sourceId = suggestion.source.personId
+        val pairKey = FaceClusteringEngine.canonicalPairKey(targetId, sourceId)
         val extraKeys = listOfNotNull(suggestion.memoryPairKey)
         val label = suggestion.target.displayTitle
-        smartRecognitionManager.acceptMergeSuggestionAsync(
+        val accepted = smartRecognitionManager.acceptMergeSuggestionAsync(
             targetPersonId = targetId,
             sourcePersonId = sourceId,
-            extraPairKeys = extraKeys
+            extraPairKeys = extraKeys,
+            deferActiveLearning = true
         ) { ok ->
             if (ok) {
-                possibleMatchesRefreshTick.update { it + 1 }
                 snackbarFlow.value = "Combined into $label"
+            } else {
+                folderDeckStateFlow.value = PeopleReviewDeckEngine.onResetSession()
+                folderDeckEpochFlow.update { it + 1 }
+                possibleMatchesRefreshTick.update { it + 1 }
+                snackbarFlow.value = "Could not combine — please retry"
             }
+        }
+        if (!accepted) return
+        val combinedPhotoIds = suggestion.target.photoIds + suggestion.source.photoIds
+        val updatedTarget = suggestion.target.copy(
+            photoIds = combinedPhotoIds,
+            photoCount = combinedPhotoIds.size.coerceAtLeast(suggestion.target.photoCount + suggestion.source.photoCount),
+            name = suggestion.target.name.ifBlank { suggestion.source.name },
+            isFavorite = suggestion.target.isFavorite || suggestion.source.isFavorite
+        )
+        val nextFolderDeck = folderDeckStateFlow.updateAndGet { state ->
+            PeopleReviewDeckEngine.onTapAdvance(
+                state = state,
+                actedKey = pairKey,
+                keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
+                transformRemaining = { rem ->
+                    rem.mapNotNull { item ->
+                        val pk = FaceClusteringEngine.canonicalPairKey(item.target.personId, item.source.personId)
+                        if (pk == pairKey || (suggestion.memoryPairKey != null && item.memoryPairKey == suggestion.memoryPairKey)) {
+                            null
+                        } else if (item.source.personId == targetId ||
+                            item.source.personId == sourceId ||
+                            item.source.photoIds.any { it in combinedPhotoIds }
+                        ) {
+                            null
+                        } else {
+                            item.copy(target = updatedTarget)
+                        }
+                    }
+                }
+            )
+        }
+        if (nextFolderDeck.activeItems.isEmpty() && nextFolderDeck.batchCompleted) {
+            flushDetailDeferredSweeps()
         }
     }
 
@@ -2703,6 +3240,22 @@ class PersonDetailViewModel(
             personIdB = sourceId,
             extraPairKeys = listOfNotNull(suggestion.memoryPairKey)
         )
+        val nextFolderDeck = folderDeckStateFlow.updateAndGet { state ->
+            PeopleReviewDeckEngine.onTapAdvance(
+                state = state,
+                actedKey = pairKey,
+                keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
+                transformRemaining = { rem ->
+                    rem.filterNot { item ->
+                        val pk = FaceClusteringEngine.canonicalPairKey(item.target.personId, item.source.personId)
+                        pk == pairKey || (suggestion.memoryPairKey != null && item.memoryPairKey == suggestion.memoryPairKey)
+                    }
+                }
+            )
+        }
+        if (nextFolderDeck.activeItems.isEmpty() && nextFolderDeck.batchCompleted) {
+            flushDetailDeferredSweeps()
+        }
     }
 
     fun combineWithPersons(otherPersonIds: List<String>) {
@@ -2753,6 +3306,8 @@ class PersonDetailViewModel(
                     "Combined ${otherPersonIds.size} groups into this $kindLabel$suffix"
                 }
             }
+            folderDeckStateFlow.value = PeopleReviewDeckEngine.onResetSession()
+            folderDeckEpochFlow.update { it + 1 }
         }
     }
 

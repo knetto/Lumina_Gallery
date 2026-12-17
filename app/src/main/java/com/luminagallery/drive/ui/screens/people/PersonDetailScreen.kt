@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -112,6 +113,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -248,6 +250,15 @@ fun PersonDetailScreen(
         val msg = uiState.snackbarMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.clearSnackbar()
+    }
+
+    LaunchedEffect(showPossibleMatchesSheet) {
+        viewModel.setPossibleMatchesSheetOpen(showPossibleMatchesSheet)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.onLeavePersonDetail()
+        }
     }
 
     val person = uiState.person
@@ -3106,18 +3117,33 @@ private fun PossibleMatchesReviewSheet(
     val displayName = person.displayTitle
     var showZoomInspector by remember(active.faceId) { mutableStateOf(false) }
     var firstFaceId by remember { mutableStateOf<String?>(null) }
-    val activeShownAtMs = remember(active.faceId) {
+    val isInitialFace = remember(active.faceId) {
         if (firstFaceId == null) {
             firstFaceId = active.faceId
-            0L
+            true
         } else {
-            android.os.SystemClock.uptimeMillis()
+            firstFaceId == active.faceId
         }
     }
+    val activeShownAtMs = remember(active.faceId) {
+        if (isInitialFace) 0L else android.os.SystemClock.uptimeMillis()
+    }
+    var isTapReady by remember(active.faceId) { mutableStateOf(isInitialFace) }
+    LaunchedEffect(active.faceId) {
+        if (!isInitialFace) {
+            kotlinx.coroutines.delay(REVIEW_CARD_TAP_GUARD_MS)
+            isTapReady = true
+        }
+    }
+    val actionRowAlpha by animateFloatAsState(
+        targetValue = if (isTapReady) 1f else 0.58f,
+        animationSpec = tween(durationMillis = 160),
+        label = "SheetMatchActionSettleAlpha"
+    )
     var tappedFaceId by remember(active.faceId) { mutableStateOf<String?>(null) }
     fun guardMatchTap(action: () -> Unit) {
         if (tappedFaceId == active.faceId) return
-        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < 360L) return
+        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < REVIEW_CARD_TAP_GUARD_MS) return
         tappedFaceId = active.faceId
         action()
     }
@@ -3164,7 +3190,7 @@ private fun PossibleMatchesReviewSheet(
                         val datePart = active.item.fullDateLabel.takeIf { it.isNotBlank() }
                         Text(
                             text = buildString {
-                                append("${matches.size} remaining · $matchPct% match")
+                                append("${matches.size} left · $matchPct% match")
                                 if (datePart != null) append(" · $datePart")
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -3221,7 +3247,8 @@ private fun PossibleMatchesReviewSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 10.dp),
+                    .padding(bottom = 10.dp)
+                    .graphicsLayer { alpha = actionRowAlpha },
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Surface(
@@ -3540,18 +3567,33 @@ private fun UncertainFacesReviewSheet(
     var showMovePicker by remember(active.faceId) { mutableStateOf(false) }
     var rankedReassignTargets by remember(active.faceId) { mutableStateOf<List<ReassignCandidateUi>>(emptyList()) }
     var firstFaceId by remember { mutableStateOf<String?>(null) }
-    val activeShownAtMs = remember(active.faceId) {
+    val isInitialFace = remember(active.faceId) {
         if (firstFaceId == null) {
             firstFaceId = active.faceId
-            0L
+            true
         } else {
-            android.os.SystemClock.uptimeMillis()
+            firstFaceId == active.faceId
         }
     }
+    val activeShownAtMs = remember(active.faceId) {
+        if (isInitialFace) 0L else android.os.SystemClock.uptimeMillis()
+    }
+    var isTapReady by remember(active.faceId) { mutableStateOf(isInitialFace) }
+    LaunchedEffect(active.faceId) {
+        if (!isInitialFace) {
+            kotlinx.coroutines.delay(REVIEW_CARD_TAP_GUARD_MS)
+            isTapReady = true
+        }
+    }
+    val actionRowAlpha by animateFloatAsState(
+        targetValue = if (isTapReady) 1f else 0.58f,
+        animationSpec = tween(durationMillis = 160),
+        label = "UncertainActionSettleAlpha"
+    )
     var tappedFaceId by remember(active.faceId) { mutableStateOf<String?>(null) }
     fun guardMatchTap(action: () -> Unit) {
         if (tappedFaceId == active.faceId) return
-        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < 360L) return
+        if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < REVIEW_CARD_TAP_GUARD_MS) return
         tappedFaceId = active.faceId
         action()
     }
@@ -3778,7 +3820,8 @@ private fun UncertainFacesReviewSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 10.dp),
+                    .padding(bottom = 10.dp)
+                    .graphicsLayer { alpha = actionRowAlpha },
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Surface(

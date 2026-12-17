@@ -609,6 +609,22 @@ class SmartRecognitionManager(
     private val _inFlightConfirmPairKeys = MutableStateFlow<Set<String>>(emptySet())
 
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val reviewMutationChannel = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val pendingDeferredSweepPersonIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+
+    init {
+        managerScope.launch(Dispatchers.IO) {
+            for (task in reviewMutationChannel) {
+                try {
+                    task()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w(TAG, "reviewMutationChannel task failed", e)
+                }
+            }
+        }
+    }
 
     val rejectedMergePairsFlow: StateFlow<Set<String>> = combine(
         _rejectedMergePairs,
@@ -3256,25 +3272,95 @@ class SmartRecognitionManager(
         pauseLibraryScan()
     }
 
+    fun hasPendingDeferredReviewSweeps(): Boolean =
+        synchronized(pendingDeferredSweepPersonIds) { pendingDeferredSweepPersonIds.isNotEmpty() }
+
     /**
-     * Atomically marks a suggested merge pair as handled & in-flight at app scope (surviving People
-     * tab navigation / ViewModel recreation) and executes [mergePersons] in [managerScope] so the
-     * same pair can NEVER resurface or get cancelled mid-commit.
+     * Runs queued active-learning + background-cameo sweeps strictly after all previously enqueued
+     * interactive review taps in [reviewMutationChannel] finish committing to Room.
+     */
+    fun flushDeferredReviewSweepsAsync(onComplete: (() -> Unit)? = null) {
+        reviewMutationChannel.trySend {
+            try {
+                val targetIds = synchronized(pendingDeferredSweepPersonIds) {
+                    if (pendingDeferredSweepPersonIds.isEmpty()) {
+                        emptyList()
+                    } else {
+                        pendingDeferredSweepPersonIds.toList().also { pendingDeferredSweepPersonIds.clear() }
+                    }
+                }
+                for (personId in targetIds) {
+                    val live = smartDao.getPersonById(personId) ?: continue
+                    if (live.isHidden) continue
+                    runActiveLearningSweepForPerson(
+                        anchorPersonId = personId,
+                        maxUnnamedSampleCount = 4,
+                        maxCandidateFaces = 2_400,
+                        allowSmallNamedAnchor = true
+                    )
+                    promoteBackgroundMatchesForNamedPerson(personId)
+                }
+            } finally {
+                onComplete?.invoke()
+            }
+        }
+    }
+
+    /**
+     * Atomically marks a suggested merge pair as handled at app scope (surviving People tab
+     * navigation / ViewModel recreation) and executes [mergePersons] in [managerScope] or the
+     * serialized [reviewMutationChannel] when [deferActiveLearning] is enabled.
      */
     fun acceptMergeSuggestionAsync(
         targetPersonId: String,
         sourcePersonId: String,
         extraPairKeys: Collection<String> = emptyList(),
+        deferActiveLearning: Boolean = false,
         onComplete: ((Boolean) -> Unit)? = null
     ): Boolean {
         val pairKey = FaceClusteringEngine.canonicalPairKey(targetPersonId, sourcePersonId)
         synchronized(_handledMergePairKeys) {
             if (pairKey in _handledMergePairKeys.value) return false
-            if (targetPersonId in _inFlightMergePersonIds.value || sourcePersonId in _inFlightMergePersonIds.value) {
+            if (!deferActiveLearning &&
+                (targetPersonId in _inFlightMergePersonIds.value || sourcePersonId in _inFlightMergePersonIds.value)
+            ) {
                 return false
             }
             _handledMergePairKeys.value = _handledMergePairKeys.value + pairKey + extraPairKeys
-            _inFlightMergePersonIds.value = _inFlightMergePersonIds.value + targetPersonId + sourcePersonId
+            if (!deferActiveLearning) {
+                _inFlightMergePersonIds.value = _inFlightMergePersonIds.value + targetPersonId + sourcePersonId
+            }
+        }
+        if (deferActiveLearning) {
+            val sent = reviewMutationChannel.trySend {
+                var ok = false
+                try {
+                    mergePersons(
+                        targetPersonId = targetPersonId,
+                        sourcePersonIds = listOf(sourcePersonId),
+                        isUserInitiated = true,
+                        runActiveLearning = false
+                    )
+                    pendingDeferredSweepPersonIds.add(targetPersonId)
+                    ok = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "acceptMergeSuggestionAsync (deferred) failed for $pairKey", e)
+                } finally {
+                    if (!ok) {
+                        synchronized(_handledMergePairKeys) {
+                            _handledMergePairKeys.value = _handledMergePairKeys.value - pairKey - extraPairKeys.toSet()
+                        }
+                    }
+                    onComplete?.invoke(ok)
+                }
+            }.isSuccess
+            if (!sent) {
+                synchronized(_handledMergePairKeys) {
+                    _handledMergePairKeys.value = _handledMergePairKeys.value - pairKey - extraPairKeys.toSet()
+                }
+                return false
+            }
+            return true
         }
         managerScope.launch(Dispatchers.IO) {
             var ok = false
@@ -3298,16 +3384,15 @@ class SmartRecognitionManager(
 
     /**
      * Atomically marks a `"Yes, add"` prompt (plus its `(targetPersonId, itemId)` and `faceId` keys)
-     * as handled at app scope while holding `sourcePersonId` (and the `(targetPersonId, sourcePersonId)`
-     * pair key) in flight until `confirmPossibleMatchForPerson` completes, preventing duplicate
-     * cards or premature `"Combine"` flips without hiding sibling `"Yes, add"` cards for `targetPersonId`,
-     * and rolling back keys on failure so the user can retry cleanly.
+     * as handled at app scope while either running serialized inside [reviewMutationChannel]
+     * (`deferActiveLearning = true`) or holding `sourcePersonId` in flight for immediate sweeps.
      */
     fun confirmPossibleMatchAsync(
         targetPersonId: String,
         faceId: String,
         itemId: String,
         sourcePersonId: String = "",
+        deferActiveLearning: Boolean = false,
         onComplete: ((Boolean) -> Unit)? = null
     ): Boolean {
         val promptKey = "${targetPersonId}_${faceId}"
@@ -3318,14 +3403,45 @@ class SmartRecognitionManager(
         synchronized(_handledMergePairKeys) {
             val handled = _handledPossiblePromptKeys.value
             if (promptKey in handled || faceKey in handled || photoKey in handled) return false
-            if (sourceId != null && sourceId in _inFlightMergePersonIds.value) return false
+            if (!deferActiveLearning && sourceId != null && sourceId in _inFlightMergePersonIds.value) return false
             _handledPossiblePromptKeys.value = handled + promptKey + faceKey + photoKey
-            if (sourceId != null) {
-                _inFlightMergePersonIds.value = _inFlightMergePersonIds.value + sourceId
+            if (!deferActiveLearning) {
+                if (sourceId != null) {
+                    _inFlightMergePersonIds.value = _inFlightMergePersonIds.value + sourceId
+                }
+                if (confirmPairKey != null) {
+                    _inFlightConfirmPairKeys.value = _inFlightConfirmPairKeys.value + confirmPairKey
+                }
             }
-            if (confirmPairKey != null) {
-                _inFlightConfirmPairKeys.value = _inFlightConfirmPairKeys.value + confirmPairKey
+        }
+        if (deferActiveLearning) {
+            val sent = reviewMutationChannel.trySend {
+                var ok = false
+                try {
+                    ok = confirmPossibleMatchForPerson(targetPersonId, faceId, runActiveLearning = false)
+                    if (ok) {
+                        pendingDeferredSweepPersonIds.add(targetPersonId)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "confirmPossibleMatchAsync (deferred) failed for $promptKey", e)
+                } finally {
+                    if (!ok) {
+                        synchronized(_handledMergePairKeys) {
+                            _handledPossiblePromptKeys.value =
+                                _handledPossiblePromptKeys.value - promptKey - faceKey - photoKey
+                        }
+                    }
+                    onComplete?.invoke(ok)
+                }
+            }.isSuccess
+            if (!sent) {
+                synchronized(_handledMergePairKeys) {
+                    _handledPossiblePromptKeys.value =
+                        _handledPossiblePromptKeys.value - promptKey - faceKey - photoKey
+                }
+                return false
             }
+            return true
         }
         managerScope.launch(Dispatchers.IO) {
             var ok = false
@@ -3355,6 +3471,7 @@ class SmartRecognitionManager(
     fun rejectPossibleMatchAsync(
         targetPersonId: String,
         faceId: String,
+        serializeInReviewQueue: Boolean = false,
         onComplete: ((Boolean) -> Unit)? = null
     ): Boolean {
         val promptKey = "${targetPersonId}_${faceId}"
@@ -3362,7 +3479,7 @@ class SmartRecognitionManager(
             if (promptKey in _handledPossiblePromptKeys.value) return false
             _handledPossiblePromptKeys.value = _handledPossiblePromptKeys.value + promptKey
         }
-        managerScope.launch(Dispatchers.IO) {
+        val executeTask: suspend () -> Unit = {
             var ok = false
             try {
                 rejectPossibleMatchForPerson(targetPersonId, faceId)
@@ -3377,6 +3494,19 @@ class SmartRecognitionManager(
                 }
                 onComplete?.invoke(ok)
             }
+        }
+        if (serializeInReviewQueue) {
+            val sent = reviewMutationChannel.trySend(executeTask).isSuccess
+            if (!sent) {
+                synchronized(_handledMergePairKeys) {
+                    _handledPossiblePromptKeys.value = _handledPossiblePromptKeys.value - promptKey
+                }
+                return false
+            }
+            return true
+        }
+        managerScope.launch(Dispatchers.IO) {
+            executeTask()
         }
         return true
     }
@@ -3396,7 +3526,7 @@ class SmartRecognitionManager(
 
         // Persist durably by stable memory IDs AND record mutual hard-negative centroids so
         // "Not the same person" actively repels future look-alike photos and survives AI rebuilds!
-        managerScope.launch(Dispatchers.IO) {
+        reviewMutationChannel.trySend {
             runCatching {
                 val now = System.currentTimeMillis()
                 database.withTransaction {
@@ -7745,7 +7875,8 @@ class SmartRecognitionManager(
             maxDimPx = maxDimPx,
             stagedCrops = stagedCrops,
             semanticBlob = semanticBlob,
-            exifSignals = exifSignals
+            exifSignals = exifSignals,
+            wholePhotoAnimal = wholePhotoAnimal
         ) ?: return emptyList()
 
         return assignPreparedFacesToClusters(
@@ -9469,7 +9600,8 @@ class SmartRecognitionManager(
         maxDimPx: Float,
         stagedCrops: MutableSet<String>?,
         semanticBlob: ByteArray = ByteArray(0),
-        exifSignals: PhotoExifSignals = PhotoExifSignals.EMPTY
+        exifSignals: PhotoExifSignals = PhotoExifSignals.EMPTY,
+        wholePhotoAnimal: AnimalTaxonomy.Analysis? = null
     ): SalienceClassificationResult? {
 
         // Same-photo identity dedup: collapse overlapping detections of the SAME physical face
@@ -9587,6 +9719,23 @@ class SmartRecognitionManager(
             (incidentalSceneMargin != null && incidentalSceneMargin >= 0.015f) ||
                 (hasLandmarkMlCue && (incidentalSceneMargin == null || incidentalSceneMargin >= -0.005f))
             )
+        val crowdSceneMargin = if (semanticBlob.isNotEmpty()) {
+            semanticSearchEngine.evaluateAnonymousCrowdSceneMarginFromBlob(semanticBlob)
+        } else {
+            null
+        }
+        val exhibitSceneMargin = if (semanticBlob.isNotEmpty()) {
+            semanticSearchEngine.evaluateNonPortraitExhibitSceneMarginFromBlob(semanticBlob)
+        } else {
+            null
+        }
+        val isAnonymousCrowdSceneCue = !(dedupedPrepared.size >= 5 && hasGroupEvidence) &&
+            crowdSceneMargin != null && crowdSceneMargin >= 0.015f
+        val isAnimalOrExhibitNonPortraitScene = !(dedupedPrepared.size >= 4 && hasGroupEvidence) && (
+            (wholePhotoAnimal?.animalMass ?: 0f) >= 0.28f ||
+                (activeScene?.animals?.any { it.box.area >= 0.04f } == true) ||
+                (exhibitSceneMargin != null && exhibitSceneMargin >= 0.015f)
+            )
 
         // Person-relative depth plane analysis (solves foreground-table depth compression where
         // an entire seated dinner group gets compressed to raw depth 0.25..0.48 while the table
@@ -9661,7 +9810,9 @@ class SmartRecognitionManager(
                     depthPlaneGap = depthPlaneAnalysis.planeGap,
                     personMaskCoverage = pf.personMaskCoverage,
                     inCameraSubjectArea = inExifSubject,
-                    isFrontCameraSelfie = exifSignals.isFrontCameraSelfie
+                    isFrontCameraSelfie = exifSignals.isFrontCameraSelfie,
+                    isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
+                    isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene
                 )
             )
         }
@@ -9707,7 +9858,9 @@ class SmartRecognitionManager(
                         inForegroundDepthPlane = inFgPlaneByFaceIdx[eIdx] ?: true,
                         depthPlaneGap = depthPlaneAnalysis.planeGap,
                         inCameraSubjectArea = inExifSubject,
-                        isFrontCameraSelfie = exifSignals.isFrontCameraSelfie
+                        isFrontCameraSelfie = exifSignals.isFrontCameraSelfie,
+                        isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
+                        isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene
                     )
                 )
             }
@@ -10028,7 +10181,8 @@ class SmartRecognitionManager(
             )
         }
         val hasDominantPetOrNonFace = (activeScene?.animals?.any { it.box.area >= 0.07f } == true) ||
-            hasLargerNonFaceForegroundPerson
+            hasLargerNonFaceForegroundPerson ||
+            isAnimalOrExhibitNonPortraitScene
         return SalienceClassificationResult(
             prepared = prepared,
             salienceByFaceIdx = adjustedSalienceByFaceIdx,
@@ -10775,7 +10929,8 @@ class SmartRecognitionManager(
                         inForegroundDepthPlane = pf.inForegroundDepthPlane,
                         sceneForegroundDepth = sceneForegroundDepth,
                         hasDominantPetOrNonFace = hasDominantPetOrNonFace,
-                        edgeOrProfileDegraded = edgeOrProfileDegraded
+                        edgeOrProfileDegraded = edgeOrProfileDegraded,
+                        isSparseCrowd = scenePersonCount >= 6 && prepared.size <= 3
                     )
                 }
                 rawEvidence.add(
@@ -16347,15 +16502,47 @@ class SmartRecognitionManager(
      * `background_face_memory` sighting) into [personId], updates prototypes + durable positive
      * anchor, and immediately triggers an active-learning sweep!
      */
-    suspend fun confirmPossibleMatchForPerson(personId: String, faceId: String): Boolean =
+    suspend fun confirmPossibleMatchForPerson(
+        personId: String,
+        faceId: String,
+        runActiveLearning: Boolean = true
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val face = smartDao.getFaceById(faceId)
             if (face != null) {
-                if (face.personId == personId) return@withContext false
+                if (face.personId == personId) {
+                    val alreadyAssignedConfirmed = database.withTransaction {
+                        val person = smartDao.getPersonById(personId) ?: return@withTransaction false
+                        if (person.isHidden) return@withTransaction false
+                        smartDao.markFacesUserConfirmed(listOf(faceId))
+                        val now = System.currentTimeMillis()
+                        val mem = ensureMemoryForPersonLocked(personId = personId, now = now)
+                        if (mem != null) {
+                            val anchor = face.toSavedAnchor(
+                                memoryId = mem.memoryId,
+                                originGroupId = person.personId,
+                                isUserAssigned = true,
+                                isExcluded = false,
+                                now = now
+                            )
+                            mergeAnchorsForMemoryLocked(mem.memoryId, mem, listOf(anchor))
+                        }
+                        true
+                    }
+                    if (alreadyAssignedConfirmed) {
+                        clusterMutationEpoch.incrementAndGet()
+                        if (runActiveLearning) {
+                            runActiveLearningSweepForPerson(personId)
+                            promoteBackgroundMatchesForNamedPerson(personId)
+                        }
+                    }
+                    return@withContext alreadyAssignedConfirmed
+                }
                 return@withContext reassignFaceToPerson(
                     faceId = faceId,
                     targetPersonId = personId,
-                    recordNegativeOnSource = false
+                    recordNegativeOnSource = false,
+                    runActiveLearning = runActiveLearning
                 ) != null
             }
             val bg = smartDao.getBackgroundFaceMemoryById(faceId) ?: return@withContext false
@@ -16494,8 +16681,10 @@ class SmartRecognitionManager(
                 return@withContext false
             }
             clusterMutationEpoch.incrementAndGet()
-            runActiveLearningSweepForPerson(personId)
-            promoteBackgroundMatchesForNamedPerson(personId)
+            if (runActiveLearning) {
+                runActiveLearningSweepForPerson(personId)
+                promoteBackgroundMatchesForNamedPerson(personId)
+            }
             true
         }
 
@@ -16512,7 +16701,11 @@ class SmartRecognitionManager(
                 val face = smartDao.getFaceById(faceId)
                 val bg = if (face == null) smartDao.getBackgroundFaceMemoryById(faceId) else null
                 if (face == null && bg == null) return@withTransaction
-                if (face != null && (face.isExcludedByUser || face.personId == personId)) return@withTransaction
+                if (face != null && face.isExcludedByUser) return@withTransaction
+                if (face != null && face.personId == personId) {
+                    smartDao.upsertFaces(listOf(face.copy(personId = null, isUserConfirmed = false)))
+                    recalculateClusterAfterRemoval(personId)
+                }
                 val embBlob = face?.embeddingBlob ?: bg?.embeddingBlob ?: return@withTransaction
                 val itemId = face?.itemId ?: bg?.itemId ?: return@withTransaction
                 val bLeft = face?.bboxLeft ?: bg?.bboxLeft ?: 0f
@@ -18608,7 +18801,8 @@ class SmartRecognitionManager(
         faceId: String,
         targetPersonId: String?,
         newPersonName: String = "",
-        recordNegativeOnSource: Boolean = true
+        recordNegativeOnSource: Boolean = true,
+        runActiveLearning: Boolean = true
     ) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val cleanNewName = newPersonName.trim()
@@ -18812,9 +19006,11 @@ class SmartRecognitionManager(
             metaPrefs.edit().putStringSet(KEY_REJECTED_MERGE_PAIRS, updated).apply()
         }
         if (resolvedDestIdForSweep != null) clusterMutationEpoch.incrementAndGet()
-        resolvedDestIdForSweep?.let {
-            runActiveLearningSweepForPerson(it)
-            promoteBackgroundMatchesForNamedPerson(it)
+        if (runActiveLearning) {
+            resolvedDestIdForSweep?.let {
+                runActiveLearningSweepForPerson(it)
+                promoteBackgroundMatchesForNamedPerson(it)
+            }
         }
         resolvedDestIdForSweep
     }

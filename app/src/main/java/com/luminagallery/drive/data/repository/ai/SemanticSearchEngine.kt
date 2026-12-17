@@ -2322,7 +2322,8 @@ internal class SemanticSearchEngine(private val context: Context) {
 
     /**
      * Zero-cost SigLIP 2 incidental-scene classifier using the already-computed whole-photo
-     * [semanticBlob] (0 ms vision cost): returns `meanScore(INCIDENTAL_SCENE) - meanScore(PEOPLE_SUBJECT_SCENE)`.
+     * [semanticBlob] (0 ms vision cost): takes `maxOf(landmarkMean, exhibitScore, crowdMean) - meanScore(PEOPLE_SUBJECT_SCENE)`
+     * so landmark, exhibit, and crowd categories never dilute each other.
      */
     fun evaluateIncidentalSceneMarginFromBlob(semanticBlob: ByteArray): Float? {
         if (!isAvailable || !isSigLip2Active || semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
@@ -2334,15 +2335,56 @@ internal class SemanticSearchEngine(private val context: Context) {
         val incVecs = cachedIncidentalSceneVecs ?: return null
         val pplVecs = cachedPeopleSubjectSceneVecs ?: return null
         if (incVecs.isEmpty() || pplVecs.isEmpty()) return null
-        var incSum = 0f
-        for (v in incVecs) {
-            incSum += SemanticEmbeddingCodec.scoreQueryAgainstInt8(v, semanticBlob)
+        val pplMean = meanScoreForPromptVectors(pplVecs, 0, pplVecs.size, semanticBlob)
+        if (incVecs.size < 6) {
+            val allMean = meanScoreForPromptVectors(incVecs, 0, incVecs.size, semanticBlob)
+            return allMean - pplMean
         }
-        var pplSum = 0f
-        for (v in pplVecs) {
-            pplSum += SemanticEmbeddingCodec.scoreQueryAgainstInt8(v, semanticBlob)
+        val landmarkMean = meanScoreForPromptVectors(incVecs, 0, 3, semanticBlob)
+        val exhibitScore = meanScoreForPromptVectors(incVecs, 3, 4, semanticBlob)
+        val crowdMean = meanScoreForPromptVectors(incVecs, 4, 6, semanticBlob)
+        return maxOf(landmarkMean, exhibitScore, crowdMean) - pplMean
+    }
+
+    /** Zero-cost SigLIP 2 anonymous-crowd scene margin (`crowdMean - peopleSubjectMean`). */
+    fun evaluateAnonymousCrowdSceneMarginFromBlob(semanticBlob: ByteArray): Float? =
+        scoreIncidentalSubcategoryMargin(semanticBlob, startIndex = 4, endIndexExclusive = 6)
+
+    /** Zero-cost SigLIP 2 zoo/aquarium/museum exhibit margin (`exhibitScore - peopleSubjectMean`). */
+    fun evaluateNonPortraitExhibitSceneMarginFromBlob(semanticBlob: ByteArray): Float? =
+        scoreIncidentalSubcategoryMargin(semanticBlob, startIndex = 3, endIndexExclusive = 4)
+
+    private fun scoreIncidentalSubcategoryMargin(
+        semanticBlob: ByteArray,
+        startIndex: Int,
+        endIndexExclusive: Int
+    ): Float? {
+        if (!isAvailable || !isSigLip2Active || semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
+            semanticBlob.size != embeddingDim
+        ) {
+            return null
         }
-        return (incSum / incVecs.size.toFloat()) - (pplSum / pplVecs.size.toFloat())
+        ensureAllStaticPromptVectors()
+        val incVecs = cachedIncidentalSceneVecs ?: return null
+        val pplVecs = cachedPeopleSubjectSceneVecs ?: return null
+        if (incVecs.size < endIndexExclusive || pplVecs.isEmpty()) return null
+        val subMean = meanScoreForPromptVectors(incVecs, startIndex, endIndexExclusive, semanticBlob)
+        val pplMean = meanScoreForPromptVectors(pplVecs, 0, pplVecs.size, semanticBlob)
+        return subMean - pplMean
+    }
+
+    private fun meanScoreForPromptVectors(
+        vectors: Array<FloatArray>,
+        startIndex: Int,
+        endIndexExclusive: Int,
+        semanticBlob: ByteArray
+    ): Float {
+        var sum = 0f
+        for (i in startIndex until endIndexExclusive) {
+            sum += SemanticEmbeddingCodec.scoreQueryAgainstInt8(vectors[i], semanticBlob)
+        }
+        val count = (endIndexExclusive - startIndex).coerceAtLeast(1)
+        return sum / count.toFloat()
     }
 
     /**
@@ -3519,9 +3561,15 @@ internal class SemanticSearchEngine(private val context: Context) {
             "this is a photo of an unrelated person walking by in the distance."
         )
         private val INCIDENTAL_BYSTANDER_SCENE_PROMPTS = listOf(
+            // 0..2: landmark / monument / architecture / sightseeing scenery
             "this is a wide photo of a famous monument, building, or architecture with tourists or passersby.",
             "this is a street view, city plaza, or sightseeing landscape where small people are incidental bystanders.",
-            "this is a travel scenery or architecture photo not focused on any person's face."
+            "this is a travel scenery or architecture photo not focused on any person's face.",
+            // 3: zoo / wildlife / aquarium / museum exhibit with incidental visitors
+            "this is a photo of a zoo animal, reptile, aquarium, or museum exhibit where visitors in the background are incidental.",
+            // 4..5: candid anonymous crowd (street market, festival, concert, plaza)
+            "this is a candid photo of a busy crowd of strangers walking at a street market, festival, or public plaza.",
+            "this is a wide photo of an anonymous audience, spectators, or passersby in a crowd where nobody is posing for the camera."
         )
         private val PEOPLE_SUBJECT_SCENE_PROMPTS = listOf(
             "this is a portrait or close-up photo of a person posing for the camera.",

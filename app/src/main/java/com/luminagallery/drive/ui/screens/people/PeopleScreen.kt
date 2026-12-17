@@ -167,6 +167,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
@@ -250,7 +251,6 @@ fun PeopleScreen(
     var showHideSingleUnnamedDialog by remember { mutableStateOf<List<String>?>(null) }
     var fullPhotoPreview by remember { mutableStateOf<PersonPhotoPreviewRequest?>(null) }
     var inspectedPossiblePrompt by remember { mutableStateOf<TeachAiReviewItemUi.PossibleMatch?>(null) }
-    var stickyPossiblePromptSession by remember { mutableStateOf(false) }
     var categoryFilter by rememberSaveable { mutableIntStateOf(0) } // 0 = All, 1 = People, 2 = Pets
     var isPeopleSearchActive by rememberSaveable { mutableStateOf(false) }
     var peopleSearchQuery by rememberSaveable { mutableStateOf("") }
@@ -298,23 +298,24 @@ fun PeopleScreen(
     val showCategoryChips = !uiState.showHiddenSection && !uiState.showSinglePhotoSection && humanCount > 0 && petCount > 0
     val effectiveFilter = if (showCategoryChips) categoryFilter else 0
     LaunchedEffect(effectiveFilter) {
-        stickyPossiblePromptSession = false
+        viewModel.setCategoryFilter(effectiveFilter)
     }
-    val filteredMergeSuggestions = remember(uiState.mergeSuggestions, effectiveFilter) {
-        when (effectiveFilter) {
-            1 -> uiState.mergeSuggestions.filterNot { it.target.isPet }
-            2 -> uiState.mergeSuggestions.filter { it.target.isPet }
-            else -> uiState.mergeSuggestions
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        viewModel.onEnterPeopleScreen()
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.onEnterPeopleScreen()
+                Lifecycle.Event.ON_STOP -> viewModel.onPeopleScreenStopped()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.onLeavePeopleScreen()
         }
     }
-    val filteredPossibleFacePrompts = remember(uiState.possibleFacePrompts, effectiveFilter) {
-        when (effectiveFilter) {
-            1 -> uiState.possibleFacePrompts.filterNot { it.targetPerson.isPet }
-            2 -> uiState.possibleFacePrompts.filter { it.targetPerson.isPet }
-            else -> uiState.possibleFacePrompts
-        }
-    }
-    val totalPromptCount = filteredMergeSuggestions.size + filteredPossibleFacePrompts.size
     val activeList = remember(rawActiveList, effectiveFilter, peopleSearchQuery) {
         val byKind = when (effectiveFilter) {
             1 -> rawActiveList.filterNot { it.isPet }
@@ -341,8 +342,9 @@ fun PeopleScreen(
         uiState.showHiddenSection,
         uiState.showSinglePhotoSection,
         uiState.isSelectionMode,
-        uiState.mergeSuggestions,
-        uiState.possibleFacePrompts,
+        uiState.activeReviewDeck,
+        uiState.reviewBatchCompleted,
+        uiState.pendingReviewCount,
         uiState.progress,
         showCategoryChips,
         isPeopleSearchActive,
@@ -361,7 +363,8 @@ fun PeopleScreen(
         if (showCategoryChips) offset += 1
         val hasTopReviewCard = !uiState.showHiddenSection && !uiState.showSinglePhotoSection &&
             !uiState.isSelectionMode && peopleSearchQuery.isBlank() &&
-            (filteredMergeSuggestions.isNotEmpty() || filteredPossibleFacePrompts.isNotEmpty())
+            (uiState.activeReviewDeck.isNotEmpty() ||
+                (uiState.reviewBatchCompleted && uiState.pendingReviewCount > 0))
         if (hasTopReviewCard) offset += 1
         if (uiState.showSinglePhotoSection && activeList.isNotEmpty()) offset += 1
         val idx = activeList.indexOfFirst { it.personId == targetId }
@@ -627,21 +630,6 @@ fun PeopleScreen(
         }
     ) { innerPadding ->
         val peopleGridStagger = rememberLuminaStaggerState(uiState.showHiddenSection)
-        val topSuggestion = filteredMergeSuggestions.firstOrNull()
-        val topPossiblePrompt = filteredPossibleFacePrompts.firstOrNull()
-        val activeReviewCardKind = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer
-            .selectActiveReviewCardKind(
-                hasMergeSuggestion = topSuggestion != null,
-                hasPossiblePrompt = topPossiblePrompt != null,
-                stickyPossibleSession = stickyPossiblePromptSession
-            )
-        SideEffect {
-            if (topPossiblePrompt == null) {
-                stickyPossiblePromptSession = false
-            } else if (activeReviewCardKind == com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.ReviewCardKind.POSSIBLE_MATCH) {
-                stickyPossiblePromptSession = true
-            }
-        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -865,72 +853,69 @@ fun PeopleScreen(
                     }
                 }
 
-                // Clean merge suggestion or borderline "Is this [Person]?" prompt card (filtered by People / Pets tab!)
-                if (!uiState.showHiddenSection && !uiState.showSinglePhotoSection &&
-                    !uiState.isSelectionMode && peopleSearchQuery.isBlank() &&
-                    activeReviewCardKind != null
-                ) {
-                    if (activeReviewCardKind == com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.ReviewCardKind.MERGE_SUGGESTION && topSuggestion != null) {
-                        item(key = "merge_suggestion_card", span = { GridItemSpan(maxLineSpan) }) {
-                            Box(
-                                modifier = Modifier.animateItem(
-                                    fadeInSpec = tween(200, easing = OneUiMotion.FluidEasing),
-                                    fadeOutSpec = tween(160),
-                                    placementSpec = OneUiMotion.smoothPlacementSpring()
-                                )
-                            ) {
-                                MergeSuggestionCard(
-                                    suggestion = topSuggestion,
-                                    totalCount = totalPromptCount,
-                                    onInspectPerson = { displayed, pickedIdx ->
+                // Unified frozen-deck review card (or post-batch "X more suggestions ready" banner)
+                val showReviewDeckSlot = !uiState.showHiddenSection &&
+                    !uiState.showSinglePhotoSection &&
+                    !uiState.isSelectionMode &&
+                    peopleSearchQuery.isBlank() &&
+                    (uiState.activeReviewDeck.isNotEmpty() ||
+                        (uiState.reviewBatchCompleted && uiState.pendingReviewCount > 0))
+                if (showReviewDeckSlot) {
+                    item(key = "people_review_card", span = { GridItemSpan(maxLineSpan) }) {
+                        Box(
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = tween(200, easing = OneUiMotion.FluidEasing),
+                                fadeOutSpec = tween(160),
+                                placementSpec = OneUiMotion.smoothPlacementSpring()
+                            )
+                        ) {
+                            val topDeckItem = uiState.activeReviewDeck.firstOrNull()
+                            if (topDeckItem != null) {
+                                PeopleReviewDeckCard(
+                                    activeItem = topDeckItem,
+                                    remainingCount = uiState.activeReviewDeck.size,
+                                    isUnmeteredWifi = uiState.isUnmeteredWifi,
+                                    onInspectMergePerson = { displayed, pickedIdx ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         fullPhotoPreview = PersonPhotoPreviewRequest(
                                             people = listOf(displayed.target, displayed.source),
                                             initialIndex = pickedIdx
                                         )
                                     },
-                                    onCombine = { displayed ->
+                                    onCombineMerge = { displayed ->
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         viewModel.acceptMergeSuggestion(displayed)
                                     },
-                                    onDismiss = { displayed ->
+                                    onDismissMerge = { displayed ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         viewModel.dismissMergeSuggestion(displayed)
-                                    }
-                                )
-                            }
-                        }
-                    } else if (activeReviewCardKind == com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.ReviewCardKind.POSSIBLE_MATCH && topPossiblePrompt != null) {
-                        item(key = "possible_face_prompt_card", span = { GridItemSpan(maxLineSpan) }) {
-                            Box(
-                                modifier = Modifier.animateItem(
-                                    fadeInSpec = tween(200, easing = OneUiMotion.FluidEasing),
-                                    fadeOutSpec = tween(160),
-                                    placementSpec = OneUiMotion.smoothPlacementSpring()
-                                )
-                            ) {
-                                PossibleFacePromptCard(
-                                    prompt = topPossiblePrompt,
-                                    totalCount = totalPromptCount,
-                                    isUnmeteredWifi = uiState.isUnmeteredWifi,
-                                    onInspectTarget = { displayed ->
+                                    },
+                                    onInspectPossibleTarget = { displayed ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         fullPhotoPreview = PersonPhotoPreviewRequest(
                                             people = listOf(displayed.targetPerson),
                                             initialIndex = 0
                                         )
                                     },
-                                    onInspectCandidate = { displayed ->
+                                    onInspectPossibleCandidate = { displayed ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         inspectedPossiblePrompt = displayed
                                     },
-                                    onConfirm = { displayed ->
+                                    onConfirmPossible = { displayed ->
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         viewModel.confirmPossibleFacePrompt(displayed)
                                     },
-                                    onReject = { displayed ->
+                                    onRejectPossible = { displayed ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         viewModel.rejectPossibleFacePrompt(displayed)
+                                    }
+                                )
+                            } else {
+                                ReviewPendingSuggestionsBanner(
+                                    pendingCount = uiState.pendingReviewCount,
+                                    onReviewPending = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.loadPendingReviewBatch()
                                     }
                                 )
                             }
@@ -2250,6 +2235,191 @@ private fun PersonGridCard(
     }
 }
 
+internal const val REVIEW_CARD_TAP_GUARD_MS = 480L
+
+@Composable
+private fun ReviewPendingSuggestionsBanner(
+    pendingCount: Int,
+    onReviewPending: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                0.8.dp,
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.24f),
+                RoundedCornerShape(18.dp)
+            )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = if (pendingCount == 1) {
+                    "1 more suggestion ready"
+                } else {
+                    "$pendingCount more suggestions ready"
+                },
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            FilledTonalButton(
+                onClick = onReviewPending,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text("Review", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReviewRemainingCountBadge(remainingCount: Int) {
+    if (remainingCount < 1) return
+    AnimatedContent(
+        targetState = remainingCount,
+        transitionSpec = {
+            (fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 }) togetherWith
+                (fadeOut(tween(140)) + slideOutVertically(tween(160)) { -it / 2 })
+        },
+        label = "ReviewRemainingCount"
+    ) { count ->
+        Text(
+            text = "$count left",
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun PeopleReviewDeckCard(
+    activeItem: PeopleReviewDeckItem,
+    remainingCount: Int,
+    isUnmeteredWifi: Boolean,
+    onInspectMergePerson: (suggestion: PersonMergeSuggestionUi, index: Int) -> Unit,
+    onCombineMerge: (suggestion: PersonMergeSuggestionUi) -> Unit,
+    onDismissMerge: (suggestion: PersonMergeSuggestionUi) -> Unit,
+    onInspectPossibleTarget: (TeachAiReviewItemUi.PossibleMatch) -> Unit,
+    onInspectPossibleCandidate: (TeachAiReviewItemUi.PossibleMatch) -> Unit,
+    onConfirmPossible: (TeachAiReviewItemUi.PossibleMatch) -> Unit,
+    onRejectPossible: (TeachAiReviewItemUi.PossibleMatch) -> Unit
+) {
+    // Persist exit direction & first-card identity OUTSIDE AnimatedContent so switching between
+    // Merge and PossibleMatch cards animates in place without resetting the tap guard to 0ms.
+    var lastExitDirection by remember { mutableStateOf(-1) }
+    var initialCardKey by remember { mutableStateOf<String?>(null) }
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                0.8.dp,
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+                RoundedCornerShape(22.dp)
+            )
+    ) {
+        AnimatedContent(
+            targetState = activeItem,
+            contentKey = { it.deckKey },
+            transitionSpec = {
+                val exitDir = lastExitDirection
+                val enter = fadeIn(
+                    animationSpec = tween(durationMillis = 240, delayMillis = 40, easing = FastOutSlowInEasing)
+                ) + slideInHorizontally(
+                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
+                ) { fullWidth -> (fullWidth * 0.18f).toInt() } + scaleIn(
+                    initialScale = 0.96f,
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+                )
+                val exit = fadeOut(
+                    animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
+                ) + slideOutHorizontally(
+                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
+                ) { fullWidth ->
+                    if (exitDir >= 0) (fullWidth * 0.22f).toInt() else -(fullWidth * 0.22f).toInt()
+                } + scaleOut(
+                    targetScale = if (exitDir >= 0) 0.94f else 0.97f,
+                    animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing)
+                )
+                (enter togetherWith exit).using(SizeTransform(clip = false))
+            },
+            label = "PeopleReviewDeckCardTransition"
+        ) { displayed ->
+            val cardKey = displayed.deckKey
+            val isInitialCard = remember(cardKey) {
+                if (initialCardKey == null) {
+                    initialCardKey = cardKey
+                    true
+                } else {
+                    initialCardKey == cardKey
+                }
+            }
+            val shownAtUptimeMs = remember(cardKey) {
+                if (isInitialCard) 0L else android.os.SystemClock.uptimeMillis()
+            }
+            var isTapReady by remember(cardKey) { mutableStateOf(isInitialCard) }
+            LaunchedEffect(cardKey) {
+                if (!isInitialCard) {
+                    kotlinx.coroutines.delay(REVIEW_CARD_TAP_GUARD_MS)
+                    isTapReady = true
+                }
+            }
+            val actionRowAlpha by animateFloatAsState(
+                targetValue = if (isTapReady) 1f else 0.58f,
+                animationSpec = tween(durationMillis = 160),
+                label = "PeopleReviewActionSettleAlpha"
+            )
+            var tappedKey by remember(cardKey) { mutableStateOf<String?>(null) }
+            fun guardTap(direction: Int, action: () -> Unit) {
+                if (tappedKey == cardKey) return
+                if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < REVIEW_CARD_TAP_GUARD_MS) return
+                tappedKey = cardKey
+                lastExitDirection = direction
+                action()
+            }
+
+            when (displayed) {
+                is PeopleReviewDeckItem.Merge -> MergeSuggestionCardBody(
+                    displayed = displayed.suggestion,
+                    remainingCount = remainingCount,
+                    actionRowAlpha = actionRowAlpha,
+                    onInspectPerson = onInspectMergePerson,
+                    onCombine = { guardTap(+1) { onCombineMerge(displayed.suggestion) } },
+                    onDismiss = { guardTap(-1) { onDismissMerge(displayed.suggestion) } }
+                )
+                is PeopleReviewDeckItem.PossibleMatch -> PossibleFacePromptCardBody(
+                    displayed = displayed.prompt,
+                    remainingCount = remainingCount,
+                    isUnmeteredWifi = isUnmeteredWifi,
+                    actionRowAlpha = actionRowAlpha,
+                    onInspectTarget = onInspectPossibleTarget,
+                    onInspectCandidate = onInspectPossibleCandidate,
+                    onConfirm = { guardTap(+1) { onConfirmPossible(displayed.prompt) } },
+                    onReject = { guardTap(-1) { onRejectPossible(displayed.prompt) } }
+                )
+            }
+        }
+    }
+}
+
 @Composable
 internal fun MergeSuggestionCard(
     suggestion: PersonMergeSuggestionUi,
@@ -2302,477 +2472,433 @@ internal fun MergeSuggestionCard(
             label = "MergeSuggestionCardTransition"
         ) { displayed ->
             val pairKey = FaceClusteringEngine.canonicalPairKey(displayed.target.personId, displayed.source.personId)
-            val shownAtUptimeMs = remember(pairKey) {
+            val isInitialCard = remember(pairKey) {
                 if (firstSeenPairKey == null) {
                     firstSeenPairKey = pairKey
-                    0L // Very first suggestion shown is immediately clickable
+                    true
                 } else {
-                    android.os.SystemClock.uptimeMillis()
+                    firstSeenPairKey == pairKey
                 }
             }
+            val shownAtUptimeMs = remember(pairKey) {
+                if (isInitialCard) 0L else android.os.SystemClock.uptimeMillis()
+            }
+            var isTapReady by remember(pairKey) { mutableStateOf(isInitialCard) }
+            LaunchedEffect(pairKey) {
+                if (!isInitialCard) {
+                    kotlinx.coroutines.delay(REVIEW_CARD_TAP_GUARD_MS)
+                    isTapReady = true
+                }
+            }
+            val actionRowAlpha by animateFloatAsState(
+                targetValue = if (isTapReady) 1f else 0.58f,
+                animationSpec = tween(durationMillis = 160),
+                label = "MergeActionSettleAlpha"
+            )
             var tappedPairKey by remember(pairKey) { mutableStateOf<String?>(null) }
             fun guardTap(direction: Int, action: () -> Unit) {
                 if (tappedPairKey == pairKey) return
-                if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < 360L) return
+                if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < REVIEW_CARD_TAP_GUARD_MS) return
                 tappedPairKey = pairKey
                 lastExitDirection = direction
                 action()
             }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                val isAgeBridge = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
-                val isFamilyChild = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.FAMILY_CONTEXT_CHILD
-                val isCompanionContext = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.COMPANION_CONTEXT
-                val matchPercent = (displayed.similarity.coerceIn(0f, 1f) * 100f).toInt()
-                val cardTitle = when {
-                    displayed.target.isPet -> "Same pet?"
-                    isAgeBridge && displayed.target.isNamed -> "Earlier photos of ${displayed.target.name}?"
-                    isAgeBridge -> "Same person growing up?"
-                    isFamilyChild && displayed.target.isNamed -> "More photos of ${displayed.target.name}?"
-                    isFamilyChild -> "Same child?"
-                    isCompanionContext && displayed.target.isNamed -> "More photos of ${displayed.target.name}?"
-                    else -> "Same person?"
-                }
-                val cardSubtitle = when {
-                    isAgeBridge -> "Keeps separate face templates for each age · tap to inspect"
-                    isFamilyChild -> "Photographed with the same family · tap to inspect"
-                    isCompanionContext -> "Often photographed with the same friends · $matchPercent% match"
-                    else -> "$matchPercent% match · tap either photo to inspect"
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = cardTitle,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = cardSubtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val tier = LuminaControlMath.classifyMatchConfidence(displayed.similarity)
-                        if (matchPercent >= 20) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = when (tier) {
-                                    LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                    else -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                }
-                            ) {
-                                Text(
-                                    text = "$matchPercent%",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFeatureSettings = "tnum"
-                                    ),
-                                    color = when (tier) {
-                                        LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-                        if (totalCount > 1) {
-                            AnimatedContent(
-                                targetState = totalCount,
-                                transitionSpec = {
-                                    (fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 }) togetherWith
-                                        (fadeOut(tween(140)) + slideOutVertically(tween(160)) { -it / 2 })
-                                },
-                                label = "MergeQueueCount"
-                            ) { count ->
-                                Text(
-                                    text = "1/$count",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(16.dp))
-                            .oneUiClickable(pressedScale = 0.94f) { onInspectPerson(displayed, 0) }
-                            .padding(vertical = 4.dp)
-                    ) {
-                        PersonAvatar(
-                            cropPath = displayed.target.coverCropPath,
-                            contentDescription = displayed.target.displayTitle,
-                            size = 64.dp,
-                            isFavorite = displayed.target.isFavorite,
-                            isPet = displayed.target.isPet,
-                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                        )
-                        Spacer(Modifier.height(5.dp))
-                        Text(
-                            text = displayed.target.displayTitle,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val targetMeta = buildString {
-                            append("${displayed.target.photoCount} items")
-                            displayed.target.yearSpanLabel?.let { append(" · $it") }
-                        }
-                        Text(
-                            text = targetMeta,
-                            fontSize = 10.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.CompareArrows,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(16.dp))
-                            .oneUiClickable(pressedScale = 0.94f) { onInspectPerson(displayed, 1) }
-                            .padding(vertical = 4.dp)
-                    ) {
-                        PersonAvatar(
-                            cropPath = displayed.source.coverCropPath,
-                            contentDescription = displayed.source.displayTitle,
-                            size = 64.dp,
-                            isFavorite = displayed.source.isFavorite,
-                            isPet = displayed.source.isPet,
-                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                        )
-                        Spacer(Modifier.height(5.dp))
-                        Text(
-                            text = displayed.source.displayTitle,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val sourceMeta = buildString {
-                            append("${displayed.source.photoCount} items")
-                            displayed.source.yearSpanLabel?.let { append(" · $it") }
-                        }
-                        Text(
-                            text = sourceMeta,
-                            fontSize = 10.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                LuminaDialogActionRow(
-                    secondaryLabel = "Not the same",
-                    primaryLabel = if (isAgeBridge) "Link ages" else "Combine",
-                    primaryIcon = Icons.Rounded.Merge,
-                    onSecondaryClick = { guardTap(-1) { onDismiss(displayed) } },
-                    onPrimaryClick = { guardTap(+1) { onCombine(displayed) } }
-                )
-            }
+            MergeSuggestionCardBody(
+                displayed = displayed,
+                remainingCount = totalCount,
+                actionRowAlpha = actionRowAlpha,
+                onInspectPerson = onInspectPerson,
+                onCombine = { guardTap(+1) { onCombine(displayed) } },
+                onDismiss = { guardTap(-1) { onDismiss(displayed) } }
+            )
         }
     }
 }
 
 @Composable
-private fun PossibleFacePromptCard(
-    prompt: TeachAiReviewItemUi.PossibleMatch,
-    totalCount: Int,
-    isUnmeteredWifi: Boolean,
-    onInspectTarget: (TeachAiReviewItemUi.PossibleMatch) -> Unit,
-    onInspectCandidate: (TeachAiReviewItemUi.PossibleMatch) -> Unit,
-    onConfirm: (TeachAiReviewItemUi.PossibleMatch) -> Unit,
-    onReject: (TeachAiReviewItemUi.PossibleMatch) -> Unit
+private fun MergeSuggestionCardBody(
+    displayed: PersonMergeSuggestionUi,
+    remainingCount: Int,
+    actionRowAlpha: Float,
+    onInspectPerson: (suggestion: PersonMergeSuggestionUi, index: Int) -> Unit,
+    onCombine: () -> Unit,
+    onDismiss: () -> Unit
 ) {
-    var lastExitDirection by remember { mutableStateOf(-1) }
-    var firstSeenPromptId by remember { mutableStateOf<String?>(null) }
-
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .border(
-                0.8.dp,
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
-                RoundedCornerShape(22.dp)
-            )
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        AnimatedContent(
-            targetState = prompt,
-            contentKey = { it.id },
-            transitionSpec = {
-                val exitDir = lastExitDirection
-                val enter = fadeIn(
-                    animationSpec = tween(durationMillis = 240, delayMillis = 40, easing = FastOutSlowInEasing)
-                ) + slideInHorizontally(
-                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
-                ) { fullWidth -> (fullWidth * 0.18f).toInt() } + scaleIn(
-                    initialScale = 0.96f,
-                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+        val isAgeBridge = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
+        val isFamilyChild = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.FAMILY_CONTEXT_CHILD
+        val isCompanionContext = displayed.reason == FaceClusteringEngine.MergeSuggestionReason.COMPANION_CONTEXT
+        val matchPercent = (displayed.similarity.coerceIn(0f, 1f) * 100f).toInt()
+        val cardTitle = when {
+            displayed.target.isPet -> "Same pet?"
+            isAgeBridge && displayed.target.isNamed -> "Earlier photos of ${displayed.target.name}?"
+            isAgeBridge -> "Same person growing up?"
+            isFamilyChild && displayed.target.isNamed -> "More photos of ${displayed.target.name}?"
+            isFamilyChild -> "Same child?"
+            isCompanionContext && displayed.target.isNamed -> "More photos of ${displayed.target.name}?"
+            else -> "Same person?"
+        }
+        val cardSubtitle = when {
+            isAgeBridge -> "Keeps separate face templates for each age · tap to inspect"
+            isFamilyChild -> "Photographed with the same family · tap to inspect"
+            isCompanionContext -> "Often photographed with the same friends · $matchPercent% match"
+            else -> "$matchPercent% match · tap either photo to inspect"
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = cardTitle,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface
                 )
-                val exit = fadeOut(
-                    animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
-                ) + slideOutHorizontally(
-                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
-                ) { fullWidth ->
-                    if (exitDir >= 0) (fullWidth * 0.22f).toInt() else -(fullWidth * 0.22f).toInt()
-                } + scaleOut(
-                    targetScale = if (exitDir >= 0) 0.94f else 0.97f,
-                    animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing)
+                Text(
+                    text = cardSubtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                (enter togetherWith exit).using(SizeTransform(clip = false))
-            },
-            label = "PossibleFacePromptCardTransition"
-        ) { displayed ->
-            val shownAtUptimeMs = remember(displayed.id) {
-                if (firstSeenPromptId == null) {
-                    firstSeenPromptId = displayed.id
-                    0L
-                } else {
-                    android.os.SystemClock.uptimeMillis()
-                }
             }
-            var tappedId by remember(displayed.id) { mutableStateOf<String?>(null) }
-            fun guardTap(direction: Int, action: () -> Unit) {
-                if (tappedId == displayed.id) return
-                if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < 360L) return
-                tappedId = displayed.id
-                lastExitDirection = direction
-                action()
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val tier = LuminaControlMath.classifyMatchConfidence(displayed.similarity)
+                if (matchPercent >= 20) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = when (tier) {
+                            LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                        }
+                    ) {
+                        Text(
+                            text = "$matchPercent%",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = when (tier) {
+                                LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                ReviewRemainingCountBadge(remainingCount = remainingCount)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .oneUiClickable(pressedScale = 0.94f) { onInspectPerson(displayed, 0) }
+                    .padding(vertical = 4.dp)
+            ) {
+                PersonAvatar(
+                    cropPath = displayed.target.coverCropPath,
+                    contentDescription = displayed.target.displayTitle,
+                    size = 64.dp,
+                    isFavorite = displayed.target.isFavorite,
+                    isPet = displayed.target.isPet,
+                    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                )
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    text = displayed.target.displayTitle,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val targetMeta = buildString {
+                    append("${displayed.target.photoCount} items")
+                    displayed.target.yearSpanLabel?.let { append(" · $it") }
+                }
+                Text(
+                    text = targetMeta,
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.CompareArrows,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
             }
 
             Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .weight(1f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .oneUiClickable(pressedScale = 0.94f) { onInspectPerson(displayed, 1) }
+                    .padding(vertical = 4.dp)
             ) {
-                val matchPercent = (displayed.similarity.coerceIn(0f, 1f) * 100f).toInt()
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Is this ${displayed.targetPerson.displayTitle}?",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "Possible match · tap photo to zoom",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val tier = LuminaControlMath.classifyMatchConfidence(displayed.similarity)
-                        if (matchPercent >= 20) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = when (tier) {
-                                    LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                    else -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                }
-                            ) {
-                                Text(
-                                    text = "$matchPercent%",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFeatureSettings = "tnum"
-                                    ),
-                                    color = when (tier) {
-                                        LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-                        if (totalCount > 1) {
-                            Text(
-                                text = "1/$totalCount",
-                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+                PersonAvatar(
+                    cropPath = displayed.source.coverCropPath,
+                    contentDescription = displayed.source.displayTitle,
+                    size = 64.dp,
+                    isFavorite = displayed.source.isFavorite,
+                    isPet = displayed.source.isPet,
+                    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                )
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    text = displayed.source.displayTitle,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val sourceMeta = buildString {
+                    append("${displayed.source.photoCount} items")
+                    displayed.source.yearSpanLabel?.let { append(" · $it") }
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(16.dp))
-                            .oneUiClickable(pressedScale = 0.94f) { onInspectTarget(displayed) }
-                            .padding(vertical = 4.dp)
-                    ) {
-                        PersonAvatar(
-                            cropPath = displayed.targetPerson.coverCropPath,
-                            contentDescription = displayed.targetPerson.displayTitle,
-                            size = 64.dp,
-                            isFavorite = displayed.targetPerson.isFavorite,
-                            isPet = displayed.targetPerson.isPet,
-                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                        )
-                        Spacer(Modifier.height(5.dp))
-                        Text(
-                            text = displayed.targetPerson.displayTitle,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${displayed.targetPerson.photoCount} items",
-                            fontSize = 10.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.CompareArrows,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(16.dp))
-                            .oneUiClickable(pressedScale = 0.94f) { onInspectCandidate(displayed) }
-                            .padding(vertical = 4.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.BottomEnd) {
-                            if (!displayed.cropPath.isNullOrBlank()) {
-                                PersonAvatar(
-                                    cropPath = displayed.cropPath,
-                                    contentDescription = "Tap to inspect face",
-                                    size = 64.dp,
-                                    isPet = displayed.targetPerson.isPet,
-                                    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                                )
-                            } else {
-                                BoxFaceCropAvatar(
-                                    item = displayed.item,
-                                    bboxLeft = displayed.bboxLeft,
-                                    bboxTop = displayed.bboxTop,
-                                    bboxRight = displayed.bboxRight,
-                                    bboxBottom = displayed.bboxBottom,
-                                    isUnmeteredWifi = isUnmeteredWifi,
-                                    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
-                                    size = 64.dp
-                                )
-                            }
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.surface,
-                                shadowElevation = 2.dp,
-                                modifier = Modifier.size(20.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ZoomIn,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(3.dp)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(5.dp))
-                        Text(
-                            text = "Tap to zoom",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (displayed.sourcePersonId.isBlank()) "Unmatched face" else "Single photo",
-                            fontSize = 10.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                LuminaDialogActionRow(
-                    secondaryLabel = "Not ${displayed.targetPerson.displayTitle}",
-                    primaryLabel = "Yes, add",
-                    primaryIcon = Icons.Rounded.Check,
-                    onSecondaryClick = { guardTap(-1) { onReject(displayed) } },
-                    onPrimaryClick = { guardTap(+1) { onConfirm(displayed) } }
+                Text(
+                    text = sourceMeta,
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
+
+        LuminaDialogActionRow(
+            secondaryLabel = "Not the same",
+            primaryLabel = if (isAgeBridge) "Link ages" else "Combine",
+            primaryIcon = Icons.Rounded.Merge,
+            onSecondaryClick = onDismiss,
+            onPrimaryClick = onCombine,
+            modifier = Modifier.graphicsLayer { alpha = actionRowAlpha }
+        )
+    }
+}
+
+@Composable
+private fun PossibleFacePromptCardBody(
+    displayed: TeachAiReviewItemUi.PossibleMatch,
+    remainingCount: Int,
+    isUnmeteredWifi: Boolean,
+    actionRowAlpha: Float,
+    onInspectTarget: (TeachAiReviewItemUi.PossibleMatch) -> Unit,
+    onInspectCandidate: (TeachAiReviewItemUi.PossibleMatch) -> Unit,
+    onConfirm: () -> Unit,
+    onReject: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        val matchPercent = (displayed.similarity.coerceIn(0f, 1f) * 100f).toInt()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Is this ${displayed.targetPerson.displayTitle}?",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Possible match · tap photo to zoom",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val tier = LuminaControlMath.classifyMatchConfidence(displayed.similarity)
+                if (matchPercent >= 20) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = when (tier) {
+                            LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                        }
+                    ) {
+                        Text(
+                            text = "$matchPercent%",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = when (tier) {
+                                LuminaControlMath.MatchConfidenceTier.HIGH -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                ReviewRemainingCountBadge(remainingCount = remainingCount)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .oneUiClickable(pressedScale = 0.94f) { onInspectTarget(displayed) }
+                    .padding(vertical = 4.dp)
+            ) {
+                PersonAvatar(
+                    cropPath = displayed.targetPerson.coverCropPath,
+                    contentDescription = displayed.targetPerson.displayTitle,
+                    size = 64.dp,
+                    isFavorite = displayed.targetPerson.isFavorite,
+                    isPet = displayed.targetPerson.isPet,
+                    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                )
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    text = displayed.targetPerson.displayTitle,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${displayed.targetPerson.photoCount} items",
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.CompareArrows,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .oneUiClickable(pressedScale = 0.94f) { onInspectCandidate(displayed) }
+                    .padding(vertical = 4.dp)
+            ) {
+                Box(contentAlignment = Alignment.BottomEnd) {
+                    if (!displayed.cropPath.isNullOrBlank()) {
+                        PersonAvatar(
+                            cropPath = displayed.cropPath,
+                            contentDescription = "Tap to inspect face",
+                            size = 64.dp,
+                            isPet = displayed.targetPerson.isPet,
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                        )
+                    } else {
+                        BoxFaceCropAvatar(
+                            item = displayed.item,
+                            bboxLeft = displayed.bboxLeft,
+                            bboxTop = displayed.bboxTop,
+                            bboxRight = displayed.bboxRight,
+                            bboxBottom = displayed.bboxBottom,
+                            isUnmeteredWifi = isUnmeteredWifi,
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
+                            size = 64.dp
+                        )
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 2.dp,
+                        modifier = Modifier.size(20.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ZoomIn,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(3.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    text = "Tap to zoom",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (displayed.sourcePersonId.isBlank()) "Unmatched face" else "Single photo",
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        LuminaDialogActionRow(
+            secondaryLabel = "Not ${displayed.targetPerson.displayTitle}",
+            primaryLabel = "Yes, add",
+            primaryIcon = Icons.Rounded.Check,
+            onSecondaryClick = onReject,
+            onPrimaryClick = onConfirm,
+            modifier = Modifier.graphicsLayer { alpha = actionRowAlpha }
+        )
     }
 }
 
