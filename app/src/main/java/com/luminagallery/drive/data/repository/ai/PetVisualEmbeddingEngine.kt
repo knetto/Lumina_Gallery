@@ -643,73 +643,74 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                             contentBottomNorm = (bodyPrep.dy + bodyPrep.dh) / h.toFloat()
                         )
                     }
-                    val wantHeadCrop = petCrop.width >= 96 && petCrop.height >= 96 &&
-                        (probedHead != null || isUpright)
-                    var separateHeadDino: FloatArray? = null
-                    var headConf = probedHead?.confidence ?: 0f
-                    val fused = if (wantHeadCrop) {
-                        val headBox = probedHead?.box ?: computeMaskAnchoredHeadCropRect(
-                            mask = validMask,
-                            maskWidth = maskWidth,
-                            maskHeight = maskHeight
-                        )
-                        val hx0 = (petCrop.width * headBox.left).toInt().coerceIn(0, petCrop.width - 16)
-                        val hy0 = (petCrop.height * headBox.top).toInt().coerceIn(0, petCrop.height - 16)
-                        val hx1 = (petCrop.width * headBox.right).toInt().coerceIn(hx0 + 16, petCrop.width)
-                        val hy1 = (petCrop.height * headBox.bottom).toInt().coerceIn(hy0 + 16, petCrop.height)
-                        val headRaw = runCatching {
-                            Bitmap.createBitmap(petCrop, hx0, hy0, hx1 - hx0, hy1 - hy0)
-                        }.getOrNull()
-                        val headPrep = if (headRaw != null) {
-                            try {
-                                prepareAspectPreservingSquare224(headRaw)
-                            } finally {
-                                if (headRaw !== petCrop) headRaw.recycle()
-                            }
-                        } else null
-                        val headResult = if (headPrep != null) {
-                            try {
-                                headPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-                                val headAlpha = buildLetterboxedPixelAlpha(
-                                    width = w,
-                                    height = h,
-                                    contentDx = headPrep.dx,
-                                    contentDy = headPrep.dy,
-                                    contentW = headPrep.dw,
-                                    contentH = headPrep.dh,
-                                    mask = validMask,
-                                    maskWidth = maskWidth,
-                                    maskHeight = maskHeight,
-                                    normLeft = headBox.left,
-                                    normTop = headBox.top,
-                                    normRight = headBox.right,
-                                    normBottom = headBox.bottom
-                                )
-                                embedPreparedView(
-                                    alpha = headAlpha,
-                                    captureTokens = false,
-                                    runMega = isUpright && petCrop.width >= 120 && petCrop.height >= 120
-                                )
-                            } finally {
-                                if (headPrep.ownsBitmap) headPrep.bitmap.recycle()
-                            }
-                        } else null
-                        if (extractSeparateHead && headResult?.second?.size == DINOV2_DIM) {
-                            separateHeadDino = headResult.second
-                            if (headConf <= 0f) headConf = 0.50f
-                        }
-                        val headVec = headResult?.first
-                        if (isUpright && petCrop.width >= 120 && petCrop.height >= 120 &&
-                            headVec != null && headVec.size == actualDim
-                        ) {
-                            val agreement = FaceClusteringEngine.fastCosineSimilarity(
-                                bodyVec, FaceClusteringEngine.computeInvNorm(bodyVec),
-                                headVec, FaceClusteringEngine.computeInvNorm(headVec)
+                        val wantHeadCrop = petCrop.width >= 96 && petCrop.height >= 96 &&
+                            (probedHead != null || isUpright)
+                        val canFuseHead = (probedHead != null && probedHead.confidence >= 0.50f) || isUpright
+                        var separateHeadDino: FloatArray? = null
+                        var headConf = probedHead?.confidence ?: 0f
+                        val fused = if (wantHeadCrop) {
+                            val headBox = probedHead?.box ?: computeMaskAnchoredHeadCropRect(
+                                mask = validMask,
+                                maskWidth = maskWidth,
+                                maskHeight = maskHeight
                             )
-                            fuseDualCropPetVectors(bodyVec, headVec, headWeight = headViewWeight(agreement, validMask != null))
-                        } else {
-                            bodyVec
-                        }
+                            val hx0 = (petCrop.width * headBox.left).toInt().coerceIn(0, petCrop.width - 16)
+                            val hy0 = (petCrop.height * headBox.top).toInt().coerceIn(0, petCrop.height - 16)
+                            val hx1 = (petCrop.width * headBox.right).toInt().coerceIn(hx0 + 16, petCrop.width)
+                            val hy1 = (petCrop.height * headBox.bottom).toInt().coerceIn(hy0 + 16, petCrop.height)
+                            val headRaw = runCatching {
+                                Bitmap.createBitmap(petCrop, hx0, hy0, hx1 - hx0, hy1 - hy0)
+                            }.getOrNull()
+                            val headPrep = if (headRaw != null) {
+                                try {
+                                    prepareAspectPreservingSquare224(headRaw)
+                                } finally {
+                                    if (headRaw !== petCrop) headRaw.recycle()
+                                }
+                            } else null
+                            val headResult = if (headPrep != null) {
+                                try {
+                                    headPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                                    val headAlpha = buildLetterboxedPixelAlpha(
+                                        width = w,
+                                        height = h,
+                                        contentDx = headPrep.dx,
+                                        contentDy = headPrep.dy,
+                                        contentW = headPrep.dw,
+                                        contentH = headPrep.dh,
+                                        mask = validMask,
+                                        maskWidth = maskWidth,
+                                        maskHeight = maskHeight,
+                                        normLeft = headBox.left,
+                                        normTop = headBox.top,
+                                        normRight = headBox.right,
+                                        normBottom = headBox.bottom
+                                    )
+                                    embedPreparedView(
+                                        alpha = headAlpha,
+                                        captureTokens = false,
+                                        runMega = allowHybridMegaDescriptor && canFuseHead && petCrop.width >= 96 && petCrop.height >= 96
+                                    )
+                                } finally {
+                                    if (headPrep.ownsBitmap) headPrep.bitmap.recycle()
+                                }
+                            } else null
+                            if (extractSeparateHead && headResult?.second?.size == DINOV2_DIM) {
+                                separateHeadDino = headResult.second
+                                if (headConf <= 0f) headConf = 0.50f
+                            }
+                            val headVec = headResult?.first
+                            if (canFuseHead && petCrop.width >= 96 && petCrop.height >= 96 &&
+                                headVec != null && headVec.size == actualDim
+                            ) {
+                                val agreement = FaceClusteringEngine.fastCosineSimilarity(
+                                    bodyVec, FaceClusteringEngine.computeInvNorm(bodyVec),
+                                    headVec, FaceClusteringEngine.computeInvNorm(headVec)
+                                )
+                                fuseDualCropPetVectors(bodyVec, headVec, headWeight = headViewWeight(agreement, validMask != null))
+                            } else {
+                                bodyVec
+                            }
                     } else {
                         bodyVec
                     }

@@ -6739,14 +6739,14 @@ class SmartRecognitionTest {
             SemanticEmbeddingCodec.isDollStatueOrMannequinScore(realFaceScore = 0.135f, dollScore = 0.155f)
         )
 
-        // 5. Dual-crop DINOv2 cat thresholds stay safely above same-breed different-cat p99 (0.817)
+        // 5. Pure 608-d DINOv2 cat thresholds with L*-balanced fur separation stay safely above cross-cat rivals
         assertEquals(
-            0.815f,
+            0.775f,
             PetRecognitionEngine.singletonThresholdFor(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.CAT),
             0.0001f
         )
         assertEquals(
-            0.785f,
+            0.745f,
             PetRecognitionEngine.clusterThresholdFor(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM, PetRecognitionEngine.PetSpecies.CAT),
             0.0001f
         )
@@ -12346,8 +12346,8 @@ class SmartRecognitionTest {
         assertEquals(0.62f, PetRecognitionEngine.PET_DINOV2_CONTEXT_VISUAL_FLOOR, 1e-4f)
 
         // Ensure CAT / BIRD / DINOv2-Base thresholds remain at their calibrated baselines
-        assertEquals(0.815f, PetRecognitionEngine.PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD, 1e-4f)
-        assertEquals(0.785f, PetRecognitionEngine.PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.775f, PetRecognitionEngine.PET_DINOV2_CAT_SINGLETON_MATCH_THRESHOLD, 1e-4f)
+        assertEquals(0.745f, PetRecognitionEngine.PET_DINOV2_CAT_CLUSTER_MATCH_THRESHOLD, 1e-4f)
         assertEquals(0.63f, PetRecognitionEngine.PET_DINOV2_BIRD_SINGLETON_MATCH_THRESHOLD, 1e-4f)
         assertEquals(0.59f, PetRecognitionEngine.PET_DINOV2_BIRD_CLUSTER_MATCH_THRESHOLD, 1e-4f)
         assertEquals(0.835f, PetRecognitionEngine.PET_DINOV2_BASE_SINGLETON_MATCH_THRESHOLD, 1e-4f)

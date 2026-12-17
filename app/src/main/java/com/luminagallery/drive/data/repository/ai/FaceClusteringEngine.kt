@@ -8064,9 +8064,18 @@ object FaceClusteringEngine {
             val rawBest = max(centroidSim, bestPrototypePairSimilarity(a, b))
             val species = PetRecognitionEngine.PetSpecies.fromEntityKind(a.entityKind)
             val headSim = PetRecognitionEngine.evaluateDualPetHeadPair(a, b)
+            val comp = if (a.centroid.size == b.centroid.size) {
+                PetRecognitionEngine.computePetAppearanceComponents(a.centroid, b.centroid)
+            } else null
             val coatOk = a.centroid.size == b.centroid.size &&
                 PetRecognitionEngine.passesCoatAndMarkingCompatibility(species, a.centroid, b.centroid, rawBest)
-            val adj = PetRecognitionEngine.dualHeadConsolidationAdjustment(rawBest, headSim, coatOk)
+            val strongCoatAndSpatial = (comp?.coatSim ?: 0f) >= 0.78f && (comp?.spatialSim ?: 0f) >= 0.78f
+            val adj = PetRecognitionEngine.dualHeadConsolidationAdjustment(
+                bodySim = rawBest,
+                headSim = headSim,
+                coatCompatible = coatOk,
+                strongCoatAndSpatial = strongCoatAndSpatial
+            )
             return centroidSim to (rawBest + adj).coerceIn(-1f, 1f)
         }
         if (a.prototypes.isEmpty() && b.prototypes.isEmpty()) {
@@ -8505,10 +8514,15 @@ object FaceClusteringEngine {
                     }
                     val coatOk = effA.centroid.size == effB.centroid.size &&
                         PetRecognitionEngine.passesCoatAndMarkingCompatibility(dominantSpecies, effA.centroid, effB.centroid, sim)
+                    val comp = if (effA.centroid.size == effB.centroid.size) {
+                        PetRecognitionEngine.computePetAppearanceComponents(effA.centroid, effB.centroid)
+                    } else null
+                    val strongCoatAndSpatial = (comp?.coatSim ?: 0f) >= 0.78f && (comp?.spatialSim ?: 0f) >= 0.78f
                     val adjSim = (sim + PetRecognitionEngine.dualHeadConsolidationAdjustment(
                         bodySim = sim,
                         headSim = PetRecognitionEngine.evaluateDualPetHeadPair(effA, effB),
-                        coatCompatible = coatOk
+                        coatCompatible = coatOk,
+                        strongCoatAndSpatial = strongCoatAndSpatial
                     )).coerceIn(-1f, 1f)
                     if (adjSim >= minSuggestFloor && coatOk) {
                         rawPairs.add(MergeSuggestion(a.personId, b.personId, adjSim, MergeSuggestionReason.SIMILAR_FACE))

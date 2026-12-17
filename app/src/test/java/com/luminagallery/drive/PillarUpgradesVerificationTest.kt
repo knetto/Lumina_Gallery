@@ -574,4 +574,163 @@ class PillarUpgradesVerificationTest {
         assertFalse(com.luminagallery.drive.data.repository.ai.SmartRecognitionManager.isViewerFaceScanNeeded(23, currentRev))
         assertFalse(com.luminagallery.drive.data.repository.ai.SmartRecognitionManager.isViewerFaceScanNeeded(27, currentRev))
     }
+
+    @Test
+    fun catFurLStarSeparationAndCrossPhotoDualHeadBridgeWorkAcrossLightingShifts() {
+        val w = 48
+        val h = 48
+        val mask = FloatArray(w * h) { 1f }
+        fun makeCatPixels(rDark: Int, gDark: Int, bDark: Int, darkBottomFraction: Float, warmCast: Boolean = false): IntArray {
+            val px = IntArray(w * h)
+            val wr = if (warmCast) 1.15f else 1.0f
+            val wg = if (warmCast) 1.00f else 1.0f
+            val wb = if (warmCast) 0.72f else 1.0f
+            for (y in 0 until h) {
+                val isDark = y < (h * darkBottomFraction).toInt()
+                val br = if (isDark) rDark else 232
+                val bg = if (isDark) gDark else 232
+                val bb = if (isDark) bDark else 232
+                val r = (br * wr).toInt().coerceIn(0, 255)
+                val g = (bg * wg).toInt().coerceIn(0, 255)
+                val b = (bb * wb).toInt().coerceIn(0, 255)
+                val rgb = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                for (x in 0 until w) px[y * w + x] = rgb
+            }
+            return px
+        }
+        val tuxedoCool = makeCatPixels(16, 16, 18, darkBottomFraction = 0.65f, warmCast = false)
+        val tuxedoWarm = makeCatPixels(16, 16, 18, darkBottomFraction = 0.65f, warmCast = true)
+        val tabbyWarm = makeCatPixels(112, 92, 68, darkBottomFraction = 0.65f, warmCast = true)
+        val catProbs = FloatArray(1000).apply { this[281] = 0.85f }
+        val dinoSame = unitVec(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 701)
+
+        fun buildCatEmb(px: IntArray, vis: FloatArray): FloatArray {
+            val coat = PetRecognitionEngine.computeMaskedLabCoatDescriptor(px, w, h, mask, w, h)
+            val spat = PetRecognitionEngine.computeMaskedSpatialCoatDescriptor(px, w, h, mask, w, h)
+            return PetRecognitionEngine.buildDeepPetEmbedding(PetRecognitionEngine.PetSpecies.CAT, catProbs, coat, spat, vis)
+        }
+        val tuxA = buildCatEmb(tuxedoCool, dinoSame)
+        val tuxB = buildCatEmb(tuxedoWarm, dinoSame)
+        val tabA = buildCatEmb(tabbyWarm, dinoSame)
+        val sameTuxCoat = PetRecognitionEngine.computePetAppearanceComponents(tuxA, tuxB).coatSim!!
+        val diffTuxVsTabCoat = PetRecognitionEngine.computePetAppearanceComponents(tuxB, tabA).coatSim!!
+        assertTrue(
+            "Same tuxedo coat across cool vs warm lighting must stay tightly aligned ($sameTuxCoat vs $diffTuxVsTabCoat)",
+            sameTuxCoat >= 0.82f && sameTuxCoat > diffTuxVsTabCoat + 0.35f
+        )
+
+        // Coat+spatial-corroborated real cross-photo dual-head bridge (headSim=0.74, body below cluster 0.745)
+        val headQ = unitVec(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 801)
+        val headC = FaceClusteringEngine.l2Normalize(FloatArray(headQ.size) { i ->
+            headQ[i] * 0.74f + unitVec(headQ.size, 802)[i] * 0.6726f
+        })
+        val orthVis = unitVec(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 803)
+        val crossBodyVis = FaceClusteringEngine.l2Normalize(FloatArray(dinoSame.size) { i ->
+            dinoSame[i] * 0.64f + orthVis[i] * 0.768f
+        })
+        val queryTux = buildCatEmb(tuxedoWarm, crossBodyVis)
+        val clusterTux = FaceClusteringEngine.ClusterCandidate(
+            personId = "cat_tux",
+            centroid = tuxA,
+            sampleCount = 2,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            petHeadCentroid = headC
+        )
+        val bridged = PetRecognitionEngine.evaluatePetAgainstCandidate(
+            embedding = queryTux,
+            context = FaceClusteringEngine.PhotoMatchContext(petHeadEmbedding = headQ),
+            candidate = clusterTux
+        )
+        assertTrue("Strong coat+spatial + headSim=0.74 should bridge real cross-photo cat (${bridged.effectiveSim})", bridged.eligible)
+
+        val clusterTab = clusterTux.copy(personId = "cat_tab", centroid = tabA)
+        val blockedDiffCoat = PetRecognitionEngine.evaluatePetAgainstCandidate(
+            embedding = queryTux,
+            context = FaceClusteringEngine.PhotoMatchContext(petHeadEmbedding = headQ),
+            candidate = clusterTab
+        )
+        assertFalse("Coat conflict must block even if headSim=0.74", blockedDiffCoat.eligible)
+    }
+
+    @Test
+    fun possiblePromptQueueDeduplicatesAndLocksActiveYesAddSession() {
+        data class StubPrompt(val targetId: String, val faceId: String, val itemId: String, val sourceId: String)
+        val prompts = listOf(
+            StubPrompt("p1", "f1", "img1", "srcA"),
+            StubPrompt("p1", "f1_dup_bg", "img1", ""), // duplicate face on same photo
+            StubPrompt("p1", "f2", "img2", "srcA"), // duplicate unnamed source cluster srcA
+            StubPrompt("p1", "f3", "img3", "srcMerge"), // overlaps active MergePair (p1, srcMerge)
+            StubPrompt("p1", "f4", "img4", "srcBusy"), // overlaps in-flight mutation
+            StubPrompt("p1", "f5", "img5", "srcDonePhoto"), // photo already handled
+            StubPrompt("p2", "f6", "img6", "srcOk")
+        )
+        val filtered = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.filterPossiblePrompts(
+            prompts = prompts,
+            handledKeys = setOf("photo_p1_img5"),
+            inFlightPersonIds = setOf("srcBusy"),
+            mergePairKeys = setOf(FaceClusteringEngine.canonicalPairKey("p1", "srcMerge")),
+            targetPersonIdOf = { it.targetId },
+            faceIdOf = { it.faceId },
+            itemIdOf = { it.itemId },
+            sourcePersonIdOf = { it.sourceId }
+        )
+        assertEquals(listOf("f1", "f6"), filtered.map { it.faceId })
+
+        // Mid-session "Yes, add" must NOT flip abruptly to "Combine" when a MergePair arrives!
+        assertEquals(
+            com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.ReviewCardKind.POSSIBLE_MATCH,
+            com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.selectActiveReviewCardKind(
+                hasMergeSuggestion = true,
+                hasPossiblePrompt = true,
+                stickyPossibleSession = true
+            )
+        )
+        assertEquals(
+            com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.ReviewCardKind.MERGE_SUGGESTION,
+            com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.selectActiveReviewCardKind(
+                hasMergeSuggestion = true,
+                hasPossiblePrompt = true,
+                stickyPossibleSession = false
+            )
+        )
+
+        // Holding only sourcePersonId (NOT targetPersonId) in-flight keeps sibling "Yes, add" cards for p1 tappable
+        val siblingPrompts = listOf(
+            StubPrompt("p1", "f_a", "img_a", "srcA"),
+            StubPrompt("p1", "f_b", "img_b", "srcB")
+        )
+        val afterConfirmA = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.filterPossiblePrompts(
+            prompts = siblingPrompts,
+            handledKeys = setOf("p1_f_a", "face_f_a", "photo_p1_img_a"),
+            inFlightPersonIds = setOf("srcA"),
+            mergePairKeys = emptySet(),
+            targetPersonIdOf = { it.targetId },
+            faceIdOf = { it.faceId },
+            itemIdOf = { it.itemId },
+            sourcePersonIdOf = { it.sourceId }
+        )
+        assertEquals(listOf("f_b"), afterConfirmA.map { it.faceId })
+
+        // Confirm pair key blocks (p1, srcA) MergeSuggestion mid-transaction without blocking other targets
+        val confirmPairKeys = setOf(FaceClusteringEngine.canonicalPairKey("p1", "srcA"))
+        val mergeQueue = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.advanceMergeQueue(
+            previous = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.MergeQueueState(),
+            fresh = listOf("p1" to "srcA", "p2" to "srcC"),
+            handledKeys = emptySet(),
+            keyOf = { FaceClusteringEngine.canonicalPairKey(it.first, it.second) },
+            isBlocked = { FaceClusteringEngine.canonicalPairKey(it.first, it.second) in confirmPairKeys }
+        )
+        assertEquals(listOf("p2" to "srcC"), mergeQueue.items)
+
+        // stabilizeQueue with photoKey isBlocked suppresses duplicate face on already-confirmed photo
+        val stabilizedPossible = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.stabilizeQueue(
+            fresh = siblingPrompts + StubPrompt("p1", "f_a2", "img_a", "srcD"),
+            previousOrderKeys = listOf("f_a", "f_b"),
+            pinnedKey = "f_a",
+            handledKeys = setOf("f_a"),
+            keyOf = { it.faceId },
+            isBlocked = { "photo_${it.targetId}_${it.itemId}" in setOf("photo_p1_img_a") }
+        )
+        assertEquals(listOf("f_b"), stabilizedPossible.map { it.faceId })
+    }
 }

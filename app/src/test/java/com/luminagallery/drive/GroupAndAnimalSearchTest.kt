@@ -959,7 +959,7 @@ class GroupAndAnimalSearchTest {
 
     @Test
     fun catAndAdultConsolidationThresholdsMatchRecallImprovements() {
-        assertEquals(0.830f, PetRecognitionEngine.PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD, 1e-4f)
+        assertEquals(0.785f, PetRecognitionEngine.PET_DINOV2_CAT_AUTO_CONSOLIDATE_THRESHOLD, 1e-4f)
         assertEquals(0.855f, PetRecognitionEngine.PET_DINOV2_BASE_CAT_AUTO_CONSOLIDATE_THRESHOLD, 1e-4f)
         assertEquals(0.51f, FaceClusteringEngine.ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD, 1e-4f)
         assertEquals(0.56f, FaceClusteringEngine.ARCFACE_AUTO_CONSOLIDATE_SINGLE_THRESHOLD, 1e-4f)

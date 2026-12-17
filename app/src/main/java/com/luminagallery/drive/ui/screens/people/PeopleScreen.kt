@@ -250,6 +250,7 @@ fun PeopleScreen(
     var showHideSingleUnnamedDialog by remember { mutableStateOf<List<String>?>(null) }
     var fullPhotoPreview by remember { mutableStateOf<PersonPhotoPreviewRequest?>(null) }
     var inspectedPossiblePrompt by remember { mutableStateOf<TeachAiReviewItemUi.PossibleMatch?>(null) }
+    var stickyPossiblePromptSession by remember { mutableStateOf(false) }
     var categoryFilter by rememberSaveable { mutableIntStateOf(0) } // 0 = All, 1 = People, 2 = Pets
     var isPeopleSearchActive by rememberSaveable { mutableStateOf(false) }
     var peopleSearchQuery by rememberSaveable { mutableStateOf("") }
@@ -296,6 +297,9 @@ fun PeopleScreen(
     val petCount = remember(rawActiveList) { rawActiveList.count { it.isPet } }
     val showCategoryChips = !uiState.showHiddenSection && !uiState.showSinglePhotoSection && humanCount > 0 && petCount > 0
     val effectiveFilter = if (showCategoryChips) categoryFilter else 0
+    LaunchedEffect(effectiveFilter) {
+        stickyPossiblePromptSession = false
+    }
     val filteredMergeSuggestions = remember(uiState.mergeSuggestions, effectiveFilter) {
         when (effectiveFilter) {
             1 -> uiState.mergeSuggestions.filterNot { it.target.isPet }
@@ -623,6 +627,21 @@ fun PeopleScreen(
         }
     ) { innerPadding ->
         val peopleGridStagger = rememberLuminaStaggerState(uiState.showHiddenSection)
+        val topSuggestion = filteredMergeSuggestions.firstOrNull()
+        val topPossiblePrompt = filteredPossibleFacePrompts.firstOrNull()
+        val activeReviewCardKind = com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer
+            .selectActiveReviewCardKind(
+                hasMergeSuggestion = topSuggestion != null,
+                hasPossiblePrompt = topPossiblePrompt != null,
+                stickyPossibleSession = stickyPossiblePromptSession
+            )
+        SideEffect {
+            if (topPossiblePrompt == null) {
+                stickyPossiblePromptSession = false
+            } else if (activeReviewCardKind == com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.ReviewCardKind.POSSIBLE_MATCH) {
+                stickyPossiblePromptSession = true
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -847,13 +866,11 @@ fun PeopleScreen(
                 }
 
                 // Clean merge suggestion or borderline "Is this [Person]?" prompt card (filtered by People / Pets tab!)
-                val topSuggestion = filteredMergeSuggestions.firstOrNull()
-                val topPossiblePrompt = filteredPossibleFacePrompts.firstOrNull()
                 if (!uiState.showHiddenSection && !uiState.showSinglePhotoSection &&
                     !uiState.isSelectionMode && peopleSearchQuery.isBlank() &&
-                    (topSuggestion != null || topPossiblePrompt != null)
+                    activeReviewCardKind != null
                 ) {
-                    if (topSuggestion != null) {
+                    if (activeReviewCardKind == com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.ReviewCardKind.MERGE_SUGGESTION && topSuggestion != null) {
                         item(key = "merge_suggestion_card", span = { GridItemSpan(maxLineSpan) }) {
                             Box(
                                 modifier = Modifier.animateItem(
@@ -883,7 +900,7 @@ fun PeopleScreen(
                                 )
                             }
                         }
-                    } else if (topPossiblePrompt != null) {
+                    } else if (activeReviewCardKind == com.luminagallery.drive.ui.screens.people.PeopleReviewQueueStabilizer.ReviewCardKind.POSSIBLE_MATCH && topPossiblePrompt != null) {
                         item(key = "possible_face_prompt_card", span = { GridItemSpan(maxLineSpan) }) {
                             Box(
                                 modifier = Modifier.animateItem(

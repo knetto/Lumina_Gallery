@@ -604,7 +604,9 @@ class SmartRecognitionManager(
         metaPrefs.getStringSet(KEY_REJECTED_MERGE_PAIRS, emptySet())?.toSet().orEmpty()
     )
     private val _handledMergePairKeys = MutableStateFlow<Set<String>>(emptySet())
+    private val _handledPossiblePromptKeys = MutableStateFlow<Set<String>>(emptySet())
     private val _inFlightMergePersonIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _inFlightConfirmPairKeys = MutableStateFlow<Set<String>>(emptySet())
 
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -620,7 +622,9 @@ class SmartRecognitionManager(
         initialValue = _rejectedMergePairs.value
     )
     val handledMergePairKeysFlow: StateFlow<Set<String>> = _handledMergePairKeys.asStateFlow()
+    val handledPossiblePromptKeysFlow: StateFlow<Set<String>> = _handledPossiblePromptKeys.asStateFlow()
     val inFlightMergePersonIdsFlow: StateFlow<Set<String>> = _inFlightMergePersonIds.asStateFlow()
+    val inFlightConfirmPairKeysFlow: StateFlow<Set<String>> = _inFlightConfirmPairKeys.asStateFlow()
 
     private val faceDetector by lazy {
         val options = FaceDetectorOptions.Builder()
@@ -2760,7 +2764,6 @@ class SmartRecognitionManager(
             )
             add(
                 when {
-                    petVisualEngine.isHybridReIdActive -> "Hybrid DINOv2+MegaDesc"
                     petVisualEngine.isDinoBaseActive -> "DINOv2-Base"
                     petVisualEngine.activeModelAssetName == PetVisualEmbeddingEngine.DINOV2_ASSET_NAME -> "DINOv2-Small"
                     else -> "MV3+EffNet"
@@ -3293,6 +3296,91 @@ class SmartRecognitionManager(
         return true
     }
 
+    /**
+     * Atomically marks a `"Yes, add"` prompt (plus its `(targetPersonId, itemId)` and `faceId` keys)
+     * as handled at app scope while holding `sourcePersonId` (and the `(targetPersonId, sourcePersonId)`
+     * pair key) in flight until `confirmPossibleMatchForPerson` completes, preventing duplicate
+     * cards or premature `"Combine"` flips without hiding sibling `"Yes, add"` cards for `targetPersonId`,
+     * and rolling back keys on failure so the user can retry cleanly.
+     */
+    fun confirmPossibleMatchAsync(
+        targetPersonId: String,
+        faceId: String,
+        itemId: String,
+        sourcePersonId: String = "",
+        onComplete: ((Boolean) -> Unit)? = null
+    ): Boolean {
+        val promptKey = "${targetPersonId}_${faceId}"
+        val faceKey = "face_${faceId}"
+        val photoKey = "photo_${targetPersonId}_${itemId}"
+        val sourceId = sourcePersonId.takeIf { it.isNotBlank() }
+        val confirmPairKey = sourceId?.let { FaceClusteringEngine.canonicalPairKey(targetPersonId, it) }
+        synchronized(_handledMergePairKeys) {
+            val handled = _handledPossiblePromptKeys.value
+            if (promptKey in handled || faceKey in handled || photoKey in handled) return false
+            if (sourceId != null && sourceId in _inFlightMergePersonIds.value) return false
+            _handledPossiblePromptKeys.value = handled + promptKey + faceKey + photoKey
+            if (sourceId != null) {
+                _inFlightMergePersonIds.value = _inFlightMergePersonIds.value + sourceId
+            }
+            if (confirmPairKey != null) {
+                _inFlightConfirmPairKeys.value = _inFlightConfirmPairKeys.value + confirmPairKey
+            }
+        }
+        managerScope.launch(Dispatchers.IO) {
+            var ok = false
+            try {
+                ok = confirmPossibleMatchForPerson(targetPersonId, faceId)
+            } catch (e: Exception) {
+                Log.w(TAG, "confirmPossibleMatchAsync failed for $promptKey", e)
+            } finally {
+                synchronized(_handledMergePairKeys) {
+                    if (sourceId != null) {
+                        _inFlightMergePersonIds.value = _inFlightMergePersonIds.value - sourceId
+                    }
+                    if (confirmPairKey != null) {
+                        _inFlightConfirmPairKeys.value = _inFlightConfirmPairKeys.value - confirmPairKey
+                    }
+                    if (!ok) {
+                        _handledPossiblePromptKeys.value =
+                            _handledPossiblePromptKeys.value - promptKey - faceKey - photoKey
+                    }
+                }
+                onComplete?.invoke(ok)
+            }
+        }
+        return true
+    }
+
+    fun rejectPossibleMatchAsync(
+        targetPersonId: String,
+        faceId: String,
+        onComplete: ((Boolean) -> Unit)? = null
+    ): Boolean {
+        val promptKey = "${targetPersonId}_${faceId}"
+        synchronized(_handledMergePairKeys) {
+            if (promptKey in _handledPossiblePromptKeys.value) return false
+            _handledPossiblePromptKeys.value = _handledPossiblePromptKeys.value + promptKey
+        }
+        managerScope.launch(Dispatchers.IO) {
+            var ok = false
+            try {
+                rejectPossibleMatchForPerson(targetPersonId, faceId)
+                ok = true
+            } catch (e: Exception) {
+                Log.w(TAG, "rejectPossibleMatchAsync failed for $promptKey", e)
+            } finally {
+                if (!ok) {
+                    synchronized(_handledMergePairKeys) {
+                        _handledPossiblePromptKeys.value = _handledPossiblePromptKeys.value - promptKey
+                    }
+                }
+                onComplete?.invoke(ok)
+            }
+        }
+        return true
+    }
+
     fun dismissMergeSuggestion(
         personIdA: String,
         personIdB: String,
@@ -3387,6 +3475,8 @@ class SmartRecognitionManager(
             _rejectedMergePairs.value = emptySet()
             synchronized(_handledMergePairKeys) {
                 _handledMergePairKeys.value = emptySet()
+                _handledPossiblePromptKeys.value = emptySet()
+                _inFlightConfirmPairKeys.value = emptySet()
             }
             metaPrefs.edit()
                 .remove(KEY_REJECTED_MERGE_PAIRS)
@@ -3394,6 +3484,7 @@ class SmartRecognitionManager(
                 .putString(KEY_MODEL_FINGERPRINT, currentModelFingerprint())
                 .putInt(KEY_AVATAR_CROP_VERSION, CURRENT_AVATAR_CROP_VERSION)
                 .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
+                .putInt(KEY_PET_GROUPING_RESET_VERSION, CURRENT_PET_GROUPING_VERSION)
                 .putInt(KEY_FACE_DETECTION_BACKFILL_VERSION, CURRENT_FACE_DETECTION_BACKFILL_VERSION)
                 .putInt(KEY_JURY_CLEANUP_VERSION, CURRENT_JURY_CLEANUP_VERSION)
                 .remove(KEY_FACE_BACKFILL_CUTOFF_MS)
@@ -3475,6 +3566,7 @@ class SmartRecognitionManager(
             .putString(KEY_MODEL_FINGERPRINT, currentFp)
             .putInt(KEY_AVATAR_CROP_VERSION, CURRENT_AVATAR_CROP_VERSION)
             .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
+            .putInt(KEY_PET_GROUPING_RESET_VERSION, CURRENT_PET_GROUPING_VERSION)
             .putInt(KEY_FACE_DETECTION_BACKFILL_VERSION, CURRENT_FACE_DETECTION_BACKFILL_VERSION)
             .remove(KEY_FACE_BACKFILL_CUTOFF_MS)
             .apply()
@@ -12236,14 +12328,19 @@ class SmartRecognitionManager(
         if (savedPetVersion >= CURRENT_PET_GROUPING_VERSION) return
         val smartEntries = smartDao.getAllSmartIndex()
         if (smartEntries.isEmpty()) {
-            metaPrefs.edit().putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION).apply()
+            metaPrefs.edit()
+                .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
+                .putInt(KEY_PET_GROUPING_RESET_VERSION, CURRENT_PET_GROUPING_VERSION)
+                .apply()
             return
         }
         val itemsById = allEligible.associateBy { it.id }
 
-        // v3 upgrade: split previously over-merged cat/pet clusters cleanly into individual pets
-        // while preserving 100% of human clusters AND any user-named/favorited pet memories!
-        if (savedPetVersion < 3) {
+        // v4 upgrade: perform the pet cluster wipe at most ONCE (tracked by KEY_PET_GROUPING_RESET_VERSION)
+        // so interrupted scans or offline/unreadable Drive photos never re-wipe rebuilt 608-d pets!
+        var existingPetItemIds: Set<String> = emptySet()
+        val savedPetResetVersion = metaPrefs.getInt(KEY_PET_GROUPING_RESET_VERSION, 0)
+        if (savedPetResetVersion < CURRENT_PET_GROUPING_VERSION) {
             ensurePersonMemoryMigrated()
             snapshotActiveRememberedClustersIntoMemory()
             val allPersons = smartDao.getAllPersons()
@@ -12251,6 +12348,7 @@ class SmartRecognitionManager(
             val legacyPetFaces = smartDao.getAllActiveFacesSync().filter { face ->
                 isPetFaceId(face.faceId) || (face.personId != null && face.personId in legacyPetClusterIds)
             }
+            existingPetItemIds = legacyPetFaces.mapTo(HashSet(legacyPetFaces.size)) { it.itemId }
             if (legacyPetClusterIds.isNotEmpty() || legacyPetFaces.isNotEmpty()) {
                 database.withTransaction {
                     if (legacyPetFaces.isNotEmpty()) {
@@ -12265,21 +12363,23 @@ class SmartRecognitionManager(
                     }
                 }
             }
+            metaPrefs.edit().putInt(KEY_PET_GROUPING_RESET_VERSION, CURRENT_PET_GROUPING_VERSION).apply()
         }
 
         val activeFaces = smartDao.getAllActiveFacesSync()
         val facesByItemId = activeFaces.groupBy { it.itemId }
 
-        val petQueryTokens = listOf("dog", "cat", "rabbit", "bunny", "rodent", "hamster", "guinea", "parrot", "pet", "animal")
+        val petQueryTokens = listOf("dog", "cat", "rabbit", "bunny", "rodent", "hamster", "guinea", "parrot", "bird", "lorikeet", "pet", "animal")
         val candidatePetItems = smartEntries.mapNotNull { entry ->
-            val matchesPetToken = petQueryTokens.any { tok ->
+            val matchesPetToken = entry.itemId in existingPetItemIds || petQueryTokens.any { tok ->
                 SmartObjectVocabulary.tokensMatch(entry.labelsCsv, tok) ||
                     SmartObjectVocabulary.tokensMatch(entry.labelSearchTokens, tok)
             }
             if (!matchesPetToken) return@mapNotNull null
             val existingPetFaces = facesByItemId[entry.itemId].orEmpty().filter { isPetFaceId(it.faceId) }
-            val alreadyUpgraded = savedPetVersion >= 3 && existingPetFaces.isNotEmpty() && existingPetFaces.all {
-                PetRecognitionEngine.isDeepPetEmbedding(it.embeddingBlob.size / 4)
+            val alreadyUpgraded = existingPetFaces.isNotEmpty() && existingPetFaces.all {
+                val dim = it.embeddingBlob.size / 4
+                PetRecognitionEngine.isDeepPetEmbedding(dim) && !PetRecognitionEngine.isHybridPetEmbedding(dim)
             }
             if (alreadyUpgraded) return@mapNotNull null
             itemsById[entry.itemId]?.let { it to entry.semanticEmbeddingBlob }
@@ -13941,6 +14041,27 @@ class SmartRecognitionManager(
         )
     }
 
+    /** Loads averaged `"PHD1"` pet head centroids for interactive merge suggestion scoring. */
+    suspend fun loadPetHeadCentroidsByPersonId(petPersonIds: List<String>): Map<String, FloatArray> =
+        withContext(Dispatchers.IO) {
+            if (petPersonIds.isEmpty()) return@withContext emptyMap()
+            val out = HashMap<String, FloatArray>(petPersonIds.size)
+            for (chunk in petPersonIds.chunked(200)) {
+                val faces = smartDao.getClusterFaceRows(chunk)
+                val byPid = HashMap<String, MutableList<FloatArray>>(chunk.size)
+                for (f in faces) {
+                    val head = PetRecognitionEngine.decodePetHeadEmbedding(f.torsoBlob) ?: continue
+                    byPid.getOrPut(f.personId) { ArrayList(4) }.add(head)
+                }
+                for ((pid, heads) in byPid) {
+                    if (heads.isNotEmpty()) {
+                        out[pid] = FaceClusteringEngine.averageNormalizedEmbeddings(heads)
+                    }
+                }
+            }
+            out
+        }
+
     /**
      * Self-healing cluster outlier cleanup: on established human clusters (`>= 6` faces),
      * detects any unambiguous drifted stranger face that fails BOTH mean peer similarity (`< 0.40`)
@@ -14543,7 +14664,7 @@ class SmartRecognitionManager(
                 maskHeight = maskHeight,
                 auxiliaryEmbedding = effNetEmb,
                 preScaledBody224 = scaled224,
-                allowHybridMegaDescriptor = (species != PetRecognitionEngine.PetSpecies.DOG),
+                allowHybridMegaDescriptor = false,
                 extractSeparateHead = true
             )
             val fullPixels = IntArray(targetSize * targetSize)
@@ -15638,6 +15759,9 @@ class SmartRecognitionManager(
                 if (out.size >= maxItems) return@withContext out
             }
         }
+        val teachMergePairKeys = out.filterIsInstance<TeachAiReviewItem.MergePair>().mapTo(HashSet()) { mp ->
+            FaceClusteringEngine.canonicalPairKey(mp.suggestion.target.personId, mp.suggestion.source.personId)
+        }
 
         // 2. Borderline possible matches for top Named / Favorite / Recurring people (up to 4 total, max 2/person)
         val priorityTargets = summaries
@@ -15649,6 +15773,8 @@ class SmartRecognitionManager(
             )
             .take(4)
         var addedPossible = 0
+        val seenTargetPhotos = HashSet<String>()
+        val seenTargetSources = HashSet<String>()
         for (target in priorityTargets) {
             if (addedPossible >= 5 || out.size >= maxItems) break
             val matches = runCatching {
@@ -15662,7 +15788,18 @@ class SmartRecognitionManager(
             var perPerson = 0
             for (m in matches) {
                 if (m.faceId in seenFaceIds) continue
+                if (m.sourcePersonId.isNotBlank() &&
+                    FaceClusteringEngine.canonicalPairKey(target.personId, m.sourcePersonId) in teachMergePairKeys
+                ) {
+                    continue
+                }
+                val targetPhotoKey = "${target.personId}_${m.itemId}"
+                if (targetPhotoKey in seenTargetPhotos) continue
+                val targetSourceKey = m.sourcePersonId.takeIf { it.isNotBlank() }?.let { "${target.personId}_$it" }
+                if (targetSourceKey != null && targetSourceKey in seenTargetSources) continue
                 seenFaceIds.add(m.faceId)
+                seenTargetPhotos.add(targetPhotoKey)
+                if (targetSourceKey != null) seenTargetSources.add(targetSourceKey)
                 out.add(
                     TeachAiReviewItem.PossibleMatch(
                         id = "pos_${target.personId}_${m.faceId}",
@@ -15815,6 +15952,7 @@ class SmartRecognitionManager(
                 if (overlapsExisting) continue
                 val emb = FaceClusteringEngine.decodeEmbedding(row.embeddingBlob)
                 if (emb.isEmpty()) continue
+                allPhotoBoxesByItem.getOrPut(row.itemId) { ArrayList(2) }.add(rowBox)
                 out.add(
                     FaceClusteringEngine.RetroactiveFaceCandidate(
                         faceId = row.bgFaceId,
@@ -15855,7 +15993,7 @@ class SmartRecognitionManager(
     ): List<TeachAiReviewItem.PossibleMatch> = withContext(Dispatchers.Default) {
         if (visibleItemIds.isEmpty() || summaries.isEmpty() || maxTotal <= 0) return@withContext emptyList()
         val targets = summaries
-            .filter { !it.isHidden && (it.isNamed || it.isFavorite || (!it.isPet && it.photoCount >= 3)) }
+            .filter { !it.isHidden && (it.isNamed || it.isFavorite || it.photoCount >= 3) }
             .sortedWith(
                 compareByDescending<PersonSummary> { it.isFavorite }
                     .thenByDescending { it.isNamed }
@@ -15947,6 +16085,8 @@ class SmartRecognitionManager(
         }
 
         val bestPerFaceKey = LinkedHashMap<String, TeachAiReviewItem.PossibleMatch>()
+        val bestPerTargetPhoto = LinkedHashMap<String, TeachAiReviewItem.PossibleMatch>()
+        val bestPerTargetSource = LinkedHashMap<String, TeachAiReviewItem.PossibleMatch>()
         for (targetSummary in targets) {
             val kindCandidates = prepared.candidatesByKind[targetSummary.entityKind].orEmpty()
             val targetCand = kindCandidates.firstOrNull { it.personId == targetSummary.personId } ?: continue
@@ -15963,15 +16103,36 @@ class SmartRecognitionManager(
             )
             for (m in matches) {
                 val faceKey = "${m.itemId}_${m.faceId}"
+                val targetPhotoKey = "${targetSummary.personId}_${m.itemId}"
+                val targetSourceKey = m.sourcePersonId.takeIf { it.isNotBlank() }?.let { "${targetSummary.personId}_$it" }
                 val candidate = TeachAiReviewItem.PossibleMatch(
                     id = "pos_${targetSummary.personId}_${m.faceId}",
                     targetPerson = targetSummary,
                     match = m
                 )
-                val existing = bestPerFaceKey[faceKey]
-                if (existing == null || m.similarity > existing.match.similarity) {
-                    bestPerFaceKey[faceKey] = candidate
+                val existingFace = bestPerFaceKey[faceKey]
+                val existingTargetPhoto = bestPerTargetPhoto[targetPhotoKey]
+                val existingTargetSource = targetSourceKey?.let { bestPerTargetSource[it] }
+                val bestExistingSim = maxOf(
+                    existingFace?.match?.similarity ?: -1f,
+                    existingTargetPhoto?.match?.similarity ?: -1f,
+                    existingTargetSource?.match?.similarity ?: -1f
+                )
+                if (m.similarity <= bestExistingSim) continue
+                fun evict(old: TeachAiReviewItem.PossibleMatch?) {
+                    if (old == null) return
+                    bestPerFaceKey.remove("${old.match.itemId}_${old.match.faceId}")
+                    bestPerTargetPhoto.remove("${old.targetPerson.personId}_${old.match.itemId}")
+                    old.match.sourcePersonId.takeIf { it.isNotBlank() }?.let { src ->
+                        bestPerTargetSource.remove("${old.targetPerson.personId}_$src")
+                    }
                 }
+                evict(existingFace)
+                evict(existingTargetPhoto)
+                evict(existingTargetSource)
+                bestPerFaceKey[faceKey] = candidate
+                bestPerTargetPhoto[targetPhotoKey] = candidate
+                if (targetSourceKey != null) bestPerTargetSource[targetSourceKey] = candidate
             }
         }
         bestPerFaceKey.values
@@ -16278,8 +16439,18 @@ class SmartRecognitionManager(
                     )
                 }
                 committedCropPath = committedFace.cropPath
+                val duplicateBgIds = smartDao.getBackgroundFaceMemoriesForItem(bg.itemId)
+                    .filter { r ->
+                        r.bgFaceId == bg.bgFaceId || PersonMemoryEngine.isSameFaceLocation(
+                            bgBox,
+                            PersonMemoryEngine.FaceBox(r.bboxLeft, r.bboxTop, r.bboxRight, r.bboxBottom),
+                            singleFaceInPhoto = false
+                        )
+                    }
+                    .map { it.bgFaceId }
+                    .ifEmpty { listOf(bg.bgFaceId) }
                 smartDao.upsertFaces(listOf(committedFace))
-                smartDao.deleteBackgroundFaceMemoriesByIds(listOf(bg.bgFaceId))
+                smartDao.deleteBackgroundFaceMemoriesByIds(duplicateBgIds)
                 smartDao.refreshHumanFaceCounts(listOf(bg.itemId))
                 recalculateClusterAfterRemoval(personId)
 
@@ -17428,7 +17599,8 @@ class SmartRecognitionManager(
                     city = loc?.city,
                     latitude = loc?.latitude,
                     longitude = loc?.longitude,
-                    torsoDescriptor = if (isPetKind) null else FaceClusteringEngine.decodeTorsoDescriptor(f.torsoBlob)
+                    torsoDescriptor = if (isPetKind) null else FaceClusteringEngine.decodeTorsoDescriptor(f.torsoBlob),
+                    petHeadEmbedding = if (isPetKind) PetRecognitionEngine.decodePetHeadEmbedding(f.torsoBlob) else null
                 )
             }
             if (fullFacePool.isEmpty()) continue
@@ -22689,6 +22861,7 @@ class SmartRecognitionManager(
         private const val KEY_AVATAR_CROP_VERSION = "smart_avatar_crop_version"
         private const val KEY_PERSON_MEMORY_MIGRATED = "smart_person_memory_migrated_v"
         private const val KEY_PET_GROUPING_VERSION = "smart_pet_grouping_version"
+        private const val KEY_PET_GROUPING_RESET_VERSION = "smart_pet_grouping_reset_version"
         private const val KEY_INANIMATE_PRUNE_VERSION = "smart_inanimate_prune_version"
         private const val KEY_JURY_CLEANUP_VERSION = "smart_jury_cleanup_version"
         private const val KEY_INSTANT_CROWD_PRUNE_VERSION = "smart_instant_crowd_prune_version"
@@ -22719,7 +22892,7 @@ class SmartRecognitionManager(
         private const val CURRENT_FACE_SCAN_REVISION = 23
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
-        private const val CURRENT_PET_GROUPING_VERSION = 3
+        private const val CURRENT_PET_GROUPING_VERSION = 4
         private const val MIN_VISUAL_QUALITY_GRID_SIDE = 6
         private const val CURRENT_INANIMATE_PRUNE_VERSION = 10
         private const val CURRENT_JURY_CLEANUP_VERSION = 1
