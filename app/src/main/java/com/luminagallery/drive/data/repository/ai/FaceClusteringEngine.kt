@@ -8325,6 +8325,8 @@ object FaceClusteringEngine {
                 }
                 if (deepBody >= 0.78f) {
                     bestBoost = max(bestBoost, 0.095f)
+                } else if (hasSameOutingMomentOverlap(a, b, 30_000L) && rawSim >= 0.56f) {
+                    bestBoost = max(bestBoost, 0.080f)
                 } else if (deepBody >= 0.72f || sharedComp >= 1 || sameAlbumWithin10Min) {
                     bestBoost = max(bestBoost, 0.065f)
                 }
@@ -8557,13 +8559,13 @@ object FaceClusteringEngine {
                 val coat = comp.coatSim ?: 0f
                 val spatial = comp.spatialSim ?: 0f
                 when {
-                    coat >= 0.88f && spatial >= 0.85f && rawBest >= 0.635f -> 0.10f
-                    coat >= 0.84f && spatial >= 0.79f && headSim >= 0.62f && rawBest >= 0.645f -> 0.09f
-                    coat >= 0.84f && spatial >= 0.79f && rawBest >= 0.695f -> 0.09f
+                    coat >= 0.88f && spatial >= 0.84f && rawBest >= 0.635f -> 0.15f
+                    coat >= 0.84f && spatial >= 0.79f && headSim >= 0.62f && rawBest >= 0.645f -> 0.145f
+                    coat >= 0.84f && spatial >= 0.79f && rawBest >= 0.695f -> 0.10f
                     else -> 0f
                 }
             } else 0f
-            val totalAdj = (adj + coatBoost).coerceIn(-0.15f, 0.11f)
+            val totalAdj = (adj + coatBoost).coerceIn(-0.15f, 0.15f)
             return centroidSim to (rawBest + totalAdj).coerceIn(-1f, 1f)
         }
         if (a.prototypes.isEmpty() && b.prototypes.isEmpty()) {
@@ -8670,7 +8672,13 @@ object FaceClusteringEngine {
                     (target.ageBand == FaceAgeBand.INFANT_OR_TODDLER && source.ageBand == FaceAgeBand.INFANT_OR_TODDLER) ||
                         (target.ageBand == FaceAgeBand.INFANT_OR_TODDLER && source.ageBand == FaceAgeBand.YOUNG_CHILD) ||
                         (target.ageBand == FaceAgeBand.YOUNG_CHILD && source.ageBand == FaceAgeBand.INFANT_OR_TODDLER) ->
-                        ARCFACE_AUTO_CONSOLIDATE_INFANT_SAME_WINDOW_THRESHOLD
+                        if (target.recentMoments.isNotEmpty() && source.recentMoments.isNotEmpty() &&
+                            hasSameOutingMomentOverlap(target, source, 30_000L)
+                        ) {
+                            0.58f
+                        } else {
+                            ARCFACE_AUTO_CONSOLIDATE_INFANT_SAME_WINDOW_THRESHOLD
+                        }
                     target.ageBand != source.ageBand &&
                         (target.ageBand == FaceAgeBand.YOUNG_CHILD || source.ageBand == FaceAgeBand.YOUNG_CHILD) -> {
                         val (stdC, _) = if (target.ageBand == FaceAgeBand.STANDARD) target to source else source to target
@@ -8680,12 +8688,16 @@ object FaceClusteringEngine {
                         val sameOutingOverlap = target.recentMoments.isNotEmpty() && source.recentMoments.isNotEmpty() &&
                             hasSameOutingMomentOverlap(target, source, 2L * 3_600_000L)
                         when {
-                            !hasLinkedChildProto && arcFace && sameOutingOverlap ->
-                                if (bestSameOutingDeepBodySimilarity(target, source) >= 0.72f || countSharedCompanions(target, source) >= 2) {
-                                    0.56f
-                                } else {
-                                    0.62f
+                            !hasLinkedChildProto && arcFace && sameOutingOverlap -> {
+                                val ultraBurst30s = hasSameOutingMomentOverlap(target, source, 30_000L)
+                                val strongCompOrBody = bestSameOutingDeepBodySimilarity(target, source) >= 0.72f ||
+                                    countSharedCompanions(target, source) >= 2
+                                when {
+                                    ultraBurst30s && strongCompOrBody -> 0.50f
+                                    ultraBurst30s || strongCompOrBody -> 0.55f
+                                    else -> 0.62f
                                 }
+                            }
                             !hasLinkedChildProto && arcFace -> ARCFACE_AUTO_CONSOLIDATE_ADULT_CHILD_SAME_ERA_THRESHOLD
                             arcFace && target.sampleCount >= 2 && source.sampleCount >= 2 -> ARCFACE_AUTO_CONSOLIDATE_CHILD_MULTI_THRESHOLD
                             arcFace -> ARCFACE_AUTO_CONSOLIDATE_CHILD_SINGLE_THRESHOLD
@@ -8724,7 +8736,7 @@ object FaceClusteringEngine {
                 val rawSimWithoutBoost = if (!isHuman) {
                     max(centroidSim, bestPrototypePairSimilarity(target, source))
                 } else sim
-                val effectiveThreshold = if (sim > centroidSim + 0.001f && centroidSim < threshold) {
+                val effectiveThreshold = if (rawSimWithoutBoost > centroidSim + 0.001f && centroidSim < threshold) {
                     threshold + subProtoPenalty
                 } else {
                     threshold
@@ -8764,12 +8776,12 @@ object FaceClusteringEngine {
                 val petMinCoh = if (!isHuman) {
                     if (target.entityKind == PersonClusterEntity.KIND_PET_BIRD) 0.45f else 0.52f
                 } else 0.62f
-                val petAdjRelief = if (!isHuman) (sim - rawSimWithoutBoost).coerceIn(0f, 0.11f) else 0f
+                val petAdjRelief = if (!isHuman) (sim - rawSimWithoutBoost).coerceIn(0f, 0.15f) else 0f
                 val exFloor = (threshold - when {
                     isHuman -> 0.05f
                     target.entityKind == PersonClusterEntity.KIND_PET_BIRD -> 0.10f
                     else -> 0.07f
-                } - min(ctxBoost + petAdjRelief, 0.11f)).coerceAtLeast(if (isHuman && arcFace) 0.34f else 0.45f)
+                } - min(ctxBoost + petAdjRelief, 0.15f)).coerceAtLeast(if (isHuman && arcFace) 0.34f else 0.45f)
                 var okEx = verifyExemplarConsistency(
                     exemplarsA = target.exemplarEmbeddings,
                     exemplarsB = source.exemplarEmbeddings,
@@ -10634,7 +10646,13 @@ object FaceClusteringEngine {
                     (a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER) ||
                         (a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.YOUNG_CHILD) ||
                         (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER) ->
-                        ARCFACE_AUTO_CONSOLIDATE_INFANT_SAME_WINDOW_THRESHOLD
+                        if (a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
+                            hasSameOutingMomentOverlap(a, b, 30_000L)
+                        ) {
+                            0.58f
+                        } else {
+                            ARCFACE_AUTO_CONSOLIDATE_INFANT_SAME_WINDOW_THRESHOLD
+                        }
                     a.ageBand != b.ageBand &&
                         (a.ageBand == FaceAgeBand.YOUNG_CHILD || b.ageBand == FaceAgeBand.YOUNG_CHILD) -> {
                         val (stdC, _) = if (a.ageBand == FaceAgeBand.STANDARD) a to b else b to a
@@ -10644,12 +10662,16 @@ object FaceClusteringEngine {
                         val sameOutingOverlap = a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
                             hasSameOutingMomentOverlap(a, b, 2L * 3_600_000L)
                         when {
-                            !hasLinkedChildProto && arcFace && sameOutingOverlap ->
-                                if (bestSameOutingDeepBodySimilarity(a, b) >= 0.72f || countSharedCompanions(a, b) >= 2) {
-                                    0.56f
-                                } else {
-                                    0.62f
+                            !hasLinkedChildProto && arcFace && sameOutingOverlap -> {
+                                val ultraBurst30s = hasSameOutingMomentOverlap(a, b, 30_000L)
+                                val strongCompOrBody = bestSameOutingDeepBodySimilarity(a, b) >= 0.72f ||
+                                    countSharedCompanions(a, b) >= 2
+                                when {
+                                    ultraBurst30s && strongCompOrBody -> 0.50f
+                                    ultraBurst30s || strongCompOrBody -> 0.55f
+                                    else -> 0.62f
                                 }
+                            }
                             !hasLinkedChildProto && arcFace -> ARCFACE_AUTO_CONSOLIDATE_ADULT_CHILD_SAME_ERA_THRESHOLD
                             arcFace && a.sampleCount >= 2 && b.sampleCount >= 2 -> ARCFACE_AUTO_CONSOLIDATE_CHILD_MULTI_THRESHOLD
                             arcFace -> ARCFACE_AUTO_CONSOLIDATE_CHILD_SINGLE_THRESHOLD
@@ -10685,8 +10707,21 @@ object FaceClusteringEngine {
                             (a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.YOUNG_CHILD) ||
                             (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER)
                         ) ->
-                        ARCFACE_AUTO_CONSOLIDATE_INFANT_SAME_WINDOW_THRESHOLD - 0.04f
-                    isChildPair && arcFace -> 0.56f
+                        if (a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
+                            hasSameOutingMomentOverlap(a, b, 30_000L)
+                        ) {
+                            0.54f
+                        } else {
+                            ARCFACE_AUTO_CONSOLIDATE_INFANT_SAME_WINDOW_THRESHOLD - 0.04f
+                        }
+                    isChildPair && arcFace ->
+                        if (a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
+                            hasSameOutingMomentOverlap(a, b, 30_000L)
+                        ) {
+                            minOf(0.56f, base - 0.04f)
+                        } else {
+                            0.56f
+                        }
                     isChildPair -> 0.70f
                     isHuman && arcFace -> 0.40f + if (isAdultStandardPair) adultModelDelta else 0f
                     isHuman -> 0.52f
@@ -10827,15 +10862,16 @@ object FaceClusteringEngine {
                     eligibleMat[j][i] = true
 
                     val (edgeTh, exFloor, _) = pairThresholds(a, b)
-                    val effEdgeTh = if (sim > centroidSim + 0.001f && centroidSim < edgeTh) edgeTh + 0.02f else edgeTh
+                    val rawBestNoBoost = if (!isHuman) max(centroidSim, bestPrototypePairSimilarity(a, b)) else sim
+                    val effEdgeTh = if (rawBestNoBoost > centroidSim + 0.001f && centroidSim < edgeTh) edgeTh + 0.02f else edgeTh
                     val ctxBoost = if (effGraphSim >= effEdgeTh - 0.11f && effGraphSim < effEdgeTh) {
                         computeClusterPairOutingContextBoost(a, b, isHuman, effGraphSim)
                     } else 0f
                     if (effGraphSim + ctxBoost >= effEdgeTh) {
                         val petAdjRelief = if (!isHuman) {
-                            (effGraphSim - max(centroidSim, bestPrototypePairSimilarity(a, b))).coerceIn(0f, 0.11f)
+                            (effGraphSim - rawBestNoBoost).coerceIn(0f, 0.15f)
                         } else 0f
-                        val effExFloor = (exFloor - min(ctxBoost + petAdjRelief, 0.11f)).coerceAtLeast(if (isHuman && isArcFace512(a.centroid.size)) 0.34f else 0.45f)
+                        val effExFloor = (exFloor - min(ctxBoost + petAdjRelief, 0.15f)).coerceAtLeast(if (isHuman && isArcFace512(a.centroid.size)) 0.34f else 0.45f)
                         val isAdultPair = isHuman && a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.STANDARD
                         val minCoh = when {
                             isAdultPair -> if (isArcFace512(a.centroid.size)) 0.45f else 0.55f

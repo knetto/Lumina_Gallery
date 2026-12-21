@@ -444,4 +444,130 @@ class PhoneAuditFixesVerificationTest {
         )
         assertTrue(promos.any { it.targetPersonId == "p_rec" && it.sighting.bgFaceId == "bg1" })
     }
+
+    @Test
+    fun remainingCatSingletons_autoMergeViaCoatAndSpatialBoostWhileDiffCoatStaysSeparate() {
+        val baseCat = makePetBase608()
+        val cMain = makePetCandidate("cat_main", PersonClusterEntity.KIND_PET_CAT, 45, baseCat, setOf("m1", "m2"))
+
+        // 0.6827 / coat=0.911 / spatial=0.843
+        val s1 = makePetCandidate("s1", PersonClusterEntity.KIND_PET_CAT, 1, makePetVec608(0.665f, 0.911f, 0.843f), setOf("p1"))
+        // 0.6527 / head=0.639 / coat=0.850 / spatial=0.798 (with petHeadCentroid matching head=0.64)
+        val headBase = basisUnit(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0)
+        val headMatch = rotatedUnit(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, 1, 0.64f)
+        val cMainWithHead = cMain.copy(petHeadCentroid = headBase, petHeadPrototypes = listOf(headBase))
+        val s2 = makePetCandidate("s2", PersonClusterEntity.KIND_PET_CAT, 1, makePetVec608(0.645f, 0.850f, 0.798f), setOf("p2"))
+            .copy(petHeadCentroid = headMatch, petHeadPrototypes = listOf(headMatch))
+        // 0.6393 / coat=0.918 / spatial=0.866
+        val s3 = makePetCandidate("s3", PersonClusterEntity.KIND_PET_CAT, 1, makePetVec608(0.635f, 0.918f, 0.866f), setOf("p3"))
+        // Different cat with low coat/spatial
+        val diff = makePetCandidate("diff", PersonClusterEntity.KIND_PET_CAT, 1, makePetVec608(0.665f, 0.20f, 0.20f), setOf("pd"))
+
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(cMain, s1)).size)
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(cMainWithHead, s2)).size)
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(cMain, s3)).size)
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(cMain, diff)).isEmpty())
+    }
+
+    @Test
+    fun driveUltraTightBursts_autoMergeChildInfantAndCrossBandWhileMultiDayInfantStaysBlocked() {
+        val t0 = 1_750_000_000_000L
+
+        // Drive YOUNG_CHILD burst (dt=3s, albumId=null, sim=0.578)
+        val ycA = basisUnit(512, 30)
+        val ycB = rotatedUnit(512, 30, 31, 0.578f)
+        val childA = FaceClusteringEngine.ClusterCandidate(
+            personId = "yc_a", centroid = ycA, sampleCount = 20, isNamed = false, photoIds = setOf("a1", "a2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, minPhotoEpochMs = t0, maxPhotoEpochMs = t0 + 1_000L,
+            exemplarEmbeddings = listOf(ycA), recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0, albumId = null))
+        )
+        val childB = childA.copy(
+            personId = "yc_b", centroid = ycB, sampleCount = 3, photoIds = setOf("b1"),
+            minPhotoEpochMs = t0 + 3_000L, maxPhotoEpochMs = t0 + 3_000L, exemplarEmbeddings = listOf(ycB),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 3_000L, albumId = null))
+        )
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(childA, childB)).size)
+
+        // INFANT ultra-burst (dt=0s, sim=0.595) merges; multi-day infant (dt=1d, sim=0.65) stays blocked!
+        val infA = basisUnit(512, 32)
+        val infBurst = rotatedUnit(512, 32, 33, 0.595f)
+        val infDay = rotatedUnit(512, 32, 33, 0.65f)
+        val infantA = FaceClusteringEngine.ClusterCandidate(
+            personId = "inf_a", centroid = infA, sampleCount = 3, isNamed = false, photoIds = setOf("i1", "i2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER, minPhotoEpochMs = t0, maxPhotoEpochMs = t0,
+            exemplarEmbeddings = listOf(infA), recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0))
+        )
+        val infantSameSec = infantA.copy(
+            personId = "inf_b", centroid = infBurst, sampleCount = 2, photoIds = setOf("i3"),
+            exemplarEmbeddings = listOf(infBurst), recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0))
+        )
+        val infantNextDay = infantA.copy(
+            personId = "inf_c", centroid = infDay, sampleCount = 2, photoIds = setOf("i4"),
+            minPhotoEpochMs = t0 + 86_400_000L, maxPhotoEpochMs = t0 + 86_400_000L,
+            exemplarEmbeddings = listOf(infDay), recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 86_400_000L))
+        )
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(infantA, infantSameSec)).size)
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(infantA, infantNextDay)).isEmpty())
+
+        // STANDARD <-> YOUNG_CHILD ultra-bursts (dt=1s + 8 companions at 0.548; dt=5s at 0.556)
+        val scA = basisUnit(512, 34)
+        val scComp = rotatedUnit(512, 34, 35, 0.548f)
+        val scBurst = rotatedUnit(512, 34, 35, 0.556f)
+        val stdBase = FaceClusteringEngine.ClusterCandidate(
+            personId = "std_x", centroid = scA, sampleCount = 16, isNamed = false, photoIds = setOf("s1", "s2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD, minPhotoEpochMs = t0, maxPhotoEpochMs = t0,
+            exemplarEmbeddings = listOf(scA), recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0)),
+            companionAdultCounts = mapOf("c1" to 2, "c2" to 2, "c3" to 2)
+        )
+        val childComp = stdBase.copy(
+            personId = "ch_comp", centroid = scComp, sampleCount = 1, photoIds = setOf("cc1"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, minPhotoEpochMs = t0 + 1_000L, maxPhotoEpochMs = t0 + 1_000L,
+            exemplarEmbeddings = listOf(scComp), recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 1_000L))
+        )
+        val childNoComp = stdBase.copy(
+            personId = "ch_nocomp", centroid = scBurst, sampleCount = 1, photoIds = setOf("cn1"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, minPhotoEpochMs = t0 + 5_000L, maxPhotoEpochMs = t0 + 5_000L,
+            exemplarEmbeddings = listOf(scBurst), recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 5_000L)),
+            companionAdultCounts = emptyMap()
+        )
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(stdBase, childComp)).size)
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(stdBase, childNoComp)).size)
+    }
+
+    @Test
+    fun nearFlatNoBodyDepiction_catchesDscf6625StatueSignatureAndKeepsRealFaces() {
+        // Exact DSCF6625.JPG logcat signature
+        assertTrue(
+            SmartRecognitionManager.isNearFlatNoBodyDepiction(
+                noYoloBody = true,
+                confirmedHumanGroupScene = false,
+                hasStrongLivingCorroboration = false,
+                depthJump = 0.010f,
+                innerStdDev = 0.011f,
+                realHumanProb = 0.70f
+            )
+        )
+        // Genuine 3D relief keeps face
+        assertFalse(
+            SmartRecognitionManager.isNearFlatNoBodyDepiction(
+                noYoloBody = true,
+                confirmedHumanGroupScene = false,
+                hasStrongLivingCorroboration = false,
+                depthJump = 0.045f,
+                innerStdDev = 0.032f,
+                realHumanProb = 0.70f
+            )
+        )
+        // High-confidence face keeps face
+        assertFalse(
+            SmartRecognitionManager.isNearFlatNoBodyDepiction(
+                noYoloBody = true,
+                confirmedHumanGroupScene = false,
+                hasStrongLivingCorroboration = false,
+                depthJump = 0.010f,
+                innerStdDev = 0.011f,
+                realHumanProb = 0.85f
+            )
+        )
+    }
 }

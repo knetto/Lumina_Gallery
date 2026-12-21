@@ -1851,6 +1851,7 @@ class SmartRecognitionManager(
                 runCatching { repairMisclassifiedYouthClusterAgeBandsIfNeeded() }
                 runCatching { selfHealPetClustersIfNeeded() }
                 runCatching { repairStaleConflictingPetTagsIfNeeded() }
+                runCatching { reverifyArtworkAndStatueFacesIfNeeded() }
                 runCatching { consolidateUpgradedGroupingIfNeeded() }
                 runCatching { pruneLowQualityUnnamedBackgroundFacesIfNeeded() }
             }
@@ -9956,21 +9957,33 @@ class SmartRecognitionManager(
             depthFlatMetrics?.isFlushOrRecessedInWall == true &&
             detectedBox.width < 0.16f &&
             wideRealProb < 0.88f
+        val isNearFlatNoBody = !verdict.reject &&
+            !isRecessedNoBodyPoster &&
+            isNearFlatNoBodyDepiction(
+                noYoloBody = noYoloBody,
+                confirmedHumanGroupScene = confirmedHumanGroupScene,
+                hasStrongLivingCorroboration = hasStrongLivingCorroboration,
+                depthJump = depthFlatMetrics?.depthJump,
+                innerStdDev = depthFlatMetrics?.innerStdDev,
+                realHumanProb = verdict.realHumanProb
+            )
         val posterFallbackVeto = !verdict.reject &&
             !isRecessedNoBodyPoster &&
+            !isNearFlatNoBody &&
             noYoloBody &&
             semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
                 source = bitmap,
                 faceBox = detectedBox,
                 checkPoster = true,
-                checkStatueOrDoll = false,
+                checkStatueOrDoll = hasArtworkCue || (!hasStrongLivingCorroboration && verdict.realHumanProb < 0.82f),
                 checkMonkey = false,
                 isDepthFlatPlane = isDepthFlatPlane || (depthFlatMetrics?.isFlushOrRecessedInWall == true)
             )
-        val rejected = verdict.reject || isRecessedNoBodyPoster || posterFallbackVeto
+        val rejected = verdict.reject || isRecessedNoBodyPoster || isNearFlatNoBody || posterFallbackVeto
         val rejectReason = when {
             verdict.reject -> verdict.reason
             isRecessedNoBodyPoster -> "recessed-wall-noBody"
+            isNearFlatNoBody -> "near-flat-noBody"
             posterFallbackVeto -> "noBody-poster"
             else -> "accept"
         }
@@ -9986,7 +9999,7 @@ class SmartRecognitionManager(
         )
         if (rejected) {
             emitTrace { "G2_DROP idx=$idx reason=faceJury:$rejectReason box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, verdict.realHumanProb)} top=${verdict.topNonHuman}:${"%.2f".format(Locale.US, verdict.topNonHumanProb)} flat=$isDepthFlatPlane yolo=${"%.2f".format(Locale.US, yoloPersonScore)} roll=${"%.0f".format(Locale.US, uprightJuryRollDeg)}" }
-            val keepDepicted = deferredDepictedVeto || hasPrintCue || isRecessedNoBodyPoster || posterFallbackVeto
+            val keepDepicted = deferredDepictedVeto || hasPrintCue || isRecessedNoBodyPoster || isNearFlatNoBody || posterFallbackVeto
             if (keepDepicted && verdict.realHumanProb < 0.40f) rejectedDepictionsDelta++
             return FaceJuryGateResult(
                 rejected = true,
@@ -18087,6 +18100,123 @@ class SmartRecognitionManager(
             metaPrefs.edit()
                 .putInt(KEY_GROUPING_UPGRADE_CONSOLIDATE_VERSION, CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION)
                 .apply()
+            if (preferencesManager.latestPreferences.developerAiDiagnostics) {
+                runCatching { exportDeveloperAiAuditSnapshot() }
+            }
+        } finally {
+            scanMutex.unlock()
+        }
+    }
+
+    /**
+     * One-time retroactive cleanup that re-verifies ONLY previously saved faces on photos tagged
+     * with artwork/statue/poster cues (capped at 120 local photos). Deletes only confirmed false
+     * `DetectedFaceEntity` rows in Room — NEVER touches any user photo files on disk!
+     */
+    private suspend fun reverifyArtworkAndStatueFacesIfNeeded() = withContext(Dispatchers.IO) {
+        if (metaPrefs.getInt(KEY_ARTWORK_STATUE_REVERIFY_VERSION, 0) >= CURRENT_ARTWORK_STATUE_REVERIFY_VERSION) {
+            return@withContext
+        }
+        if (!semanticSearchEngine.isAvailable) return@withContext
+        if (!scanMutex.tryLock()) return@withContext
+        try {
+            if (metaPrefs.getInt(KEY_ARTWORK_STATUE_REVERIFY_VERSION, 0) >= CURRENT_ARTWORK_STATUE_REVERIFY_VERSION) {
+                return@withContext
+            }
+            val artworkTokens = setOf(
+                "statue", "monument", "sculpture", "poster", "paper", "painting",
+                "artwork", "doll", "mannequin", "drawing", "mural"
+            )
+            val candidateItemIds = smartDao.getAllSmartIndexMeta()
+                .filter { meta ->
+                    meta.faceCount > 0 && meta.labelsCsv.isNotBlank() &&
+                        meta.labelsCsv.split(',').any { tok ->
+                            val low = tok.trim().lowercase(Locale.ROOT)
+                            low in artworkTokens
+                        }
+                }
+                .map { it.itemId }
+                .take(120)
+            if (candidateItemIds.isNotEmpty()) {
+                val personsById = smartDao.getAllPersons().associateBy { it.personId }
+                val reviewFaces = candidateItemIds.chunked(400).flatMap { smartDao.getReviewFaces(it) }
+                val localById = runCatching {
+                    localMediaRepository.getCachedAllMedia().associateBy { it.id }
+                }.getOrDefault(emptyMap())
+                val facesByItem = reviewFaces.filter { rf ->
+                    if (rf.isExcludedByUser || rf.isUserConfirmed || isPetFaceId(rf.faceId)) return@filter false
+                    if (rf.faceId.contains("_manual_") || rf.faceId.contains("_tap_")) return@filter false
+                    val p = rf.personId?.let { personsById[it] } ?: return@filter false
+                    !p.isPet && !p.isFavorite && p.name.isBlank()
+                }.groupBy { it.itemId }
+
+                val falseFaceIds = ArrayList<String>()
+                val affectedPersonIds = HashSet<String>()
+                val affectedItemIds = HashSet<String>()
+                for ((itemId, itemFaces) in facesByItem) {
+                    val media = localById[itemId] ?: continue
+                    val bmp = decodeScanBitmap(media) ?: continue
+                    try {
+                        val dMap = if (depthSubjectEngine.isAvailable) depthSubjectEngine.computeDepthMap(bmp) else null
+                        for (rf in itemFaces) {
+                            val box = PersonMemoryEngine.FaceBox(rf.bboxLeft, rf.bboxTop, rf.bboxRight, rf.bboxBottom)
+                            val flatMetrics = dMap?.measureFlatness(box)
+                            val isFlat = flatMetrics?.isLikelyFlatPrintedPlane == true ||
+                                flatMetrics?.isFlushOrRecessedInWall == true
+                            val jury = semanticSearchEngine.evaluateFaceWithJury(
+                                source = bmp,
+                                faceBox = box,
+                                isDepthFlatPlane = isFlat,
+                                hasStrongLivingCorroboration = false,
+                                allowTightFastPath = false
+                            )
+                            val rejectJury = jury?.verdict?.reject == true
+                            val rejectNearFlat = isNearFlatNoBodyDepiction(
+                                noYoloBody = true,
+                                confirmedHumanGroupScene = false,
+                                hasStrongLivingCorroboration = false,
+                                depthJump = flatMetrics?.depthJump,
+                                innerStdDev = flatMetrics?.innerStdDev,
+                                realHumanProb = jury?.verdict?.realHumanProb ?: 0f
+                            )
+                            val rejectWorld = !rejectJury && !rejectNearFlat &&
+                                semanticSearchEngine.isNonHumanFaceByWorldKnowledge(
+                                    source = bmp,
+                                    faceBox = box,
+                                    checkPoster = true,
+                                    checkStatueOrDoll = true,
+                                    checkMonkey = false,
+                                    isDepthFlatPlane = isFlat
+                                )
+                            if (rejectJury || rejectNearFlat || rejectWorld) {
+                                falseFaceIds.add(rf.faceId)
+                                rf.personId?.let { affectedPersonIds.add(it) }
+                                affectedItemIds.add(itemId)
+                            }
+                        }
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+                if (falseFaceIds.isNotEmpty()) {
+                    database.withTransaction {
+                        falseFaceIds.chunked(400).forEach { smartDao.deleteFacesByIds(it) }
+                        for (pid in affectedPersonIds) {
+                            recalculateClusterAfterRemoval(pid)
+                        }
+                        if (affectedItemIds.isNotEmpty()) {
+                            affectedItemIds.toList().chunked(400).forEach { smartDao.refreshHumanFaceCounts(it) }
+                        }
+                    }
+                    clusterMutationEpoch.incrementAndGet()
+                    Log.i(TAG, "Retroactively removed ${falseFaceIds.size} false statue/poster face(s) across ${affectedItemIds.size} photo(s)")
+                }
+            }
+            metaPrefs.edit()
+                .putInt(KEY_ARTWORK_STATUE_REVERIFY_VERSION, CURRENT_ARTWORK_STATUE_REVERIFY_VERSION)
+                .apply()
+        } catch (ce: CancellationException) {
+            throw ce
         } finally {
             scanMutex.unlock()
         }
@@ -24099,7 +24229,9 @@ class SmartRecognitionManager(
         private const val CURRENT_PET_LABEL_SYNC_VERSION = 1
         private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 1
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
-        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 4
+        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 5
+        private const val KEY_ARTWORK_STATUE_REVERIFY_VERSION = "artwork_statue_reverify_version"
+        private const val CURRENT_ARTWORK_STATUE_REVERIFY_VERSION = 1
         private const val CURRENT_BLURRY_DRAWN_PRUNE_VERSION = 1
         private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 10
         private const val MAX_CONTOUR_DISK_FILES = 650
@@ -24512,6 +24644,21 @@ class SmartRecognitionManager(
                     lower == token || lower.contains(token)
                 }
             }
+
+        internal fun isNearFlatNoBodyDepiction(
+            noYoloBody: Boolean,
+            confirmedHumanGroupScene: Boolean,
+            hasStrongLivingCorroboration: Boolean,
+            depthJump: Float?,
+            innerStdDev: Float?,
+            realHumanProb: Float
+        ): Boolean = noYoloBody &&
+            !confirmedHumanGroupScene &&
+            !hasStrongLivingCorroboration &&
+            depthJump != null && innerStdDev != null &&
+            depthJump in 0f..0.015f &&
+            innerStdDev in 0f..0.018f &&
+            realHumanProb < 0.78f
 
         internal fun shouldExtractDeepBodyReId(
             isVideo: Boolean,
