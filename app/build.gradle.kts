@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
@@ -167,6 +168,11 @@ tasks.withType<KotlinCompile>().configureEach {
             "-opt-in=kotlinx.coroutines.FlowPreview"
         )
     }
+}
+
+tasks.withType<Test>().configureEach {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+    maxHeapSize = "768m"
 }
 
 dependencies {

@@ -22,46 +22,90 @@ param(
     [switch]$IncludeFlagshipModels,
     [switch]$SkipTests,
     [switch]$BuildOnly,
-    [switch]$UseExistingApk
+    [switch]$UseExistingApk,
+    [switch]$CleanKotlin,
+    [switch]$NoDaemon,
+    [switch]$StopDaemonAfter
 )
 
 $ErrorActionPreference = 'Stop'
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
 $env:JAVA_HOME = 'C:\Users\corne\.jdks\jdk-21.0.13.1+2'
 $javaExe = Join-Path $env:JAVA_HOME 'bin\java.exe'
-$gradleArgs = @(
-    '-Dorg.gradle.jvmargs=-Xmx2304m',
-    '-Dkotlin.daemon.jvmargs=-Xmx1024m',
-    '--no-daemon',
-    '--max-workers=1'
-)
+$gradleArgs = @()
+if ($NoDaemon) {
+    $gradleArgs += '--no-daemon'
+}
+
+function Invoke-GradleLogged {
+    param(
+        [string[]]$TasksAndArgs,
+        [string]$LogPath
+    )
+    if (Test-Path $LogPath) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $LogPath
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & .\gradlew.bat @TasksAndArgs 2>&1 | Tee-Object -FilePath $LogPath | Out-Host
+        return [int]$LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
 
 if (-not $UseExistingApk) {
-    if (-not $SkipTests) {
-        Write-Host '==> Running unit tests (testDebugUnitTest)...' -ForegroundColor Cyan
-        & .\gradlew.bat testDebugUnitTest @gradleArgs
-        if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE" }
-    }
+    $gradleLog = Join-Path $env:TEMP 'lumina-release-gradle.log'
+    try {
+        if (-not $SkipTests) {
+            Write-Host '==> Running unit tests (:app:testDebugUnitTest) on warm Gradle daemon...' -ForegroundColor Cyan
+            $testArgs = @(':app:testDebugUnitTest') + $gradleArgs
+            $testExit = Invoke-GradleLogged -TasksAndArgs $testArgs -LogPath $gradleLog
+            if ($testExit -ne 0) { throw "Unit tests failed with exit code $testExit" }
+        }
 
-    Write-Host '==> Staging stripped arm64-v8a llama.cpp runtime...' -ForegroundColor Cyan
-    & (Join-Path $PSScriptRoot 'fetch-llama-android-runtime.ps1')
+        Write-Host '==> Staging stripped arm64-v8a llama.cpp runtime...' -ForegroundColor Cyan
+        & (Join-Path $PSScriptRoot 'fetch-llama-android-runtime.ps1')
 
-    $flagshipFlag = if ($IncludeFlagshipModels) { 'true' } else { 'false' }
-    if ($IncludeFlagshipModels) {
-        Write-Host '==> Staging monolithic flagship AI models into APK...' -ForegroundColor Cyan
-        & (Join-Path $PSScriptRoot 'fetch-flagship-models.ps1')
-    } else {
-        Write-Host '==> Building slim release APK (flagship AI models stay decoupled in ai-models-v2)...' -ForegroundColor Cyan
-    }
+        $flagshipFlag = if ($IncludeFlagshipModels) { 'true' } else { 'false' }
+        if ($IncludeFlagshipModels) {
+            Write-Host '==> Staging monolithic flagship AI models into APK...' -ForegroundColor Cyan
+            & (Join-Path $PSScriptRoot 'fetch-flagship-models.ps1')
+        } else {
+            Write-Host '==> Building slim release APK (flagship AI models stay decoupled in ai-models-v2)...' -ForegroundColor Cyan
+        }
 
-    $kotlincReleaseCache = Join-Path $repoRoot 'app\build\intermediates\built_in_kotlinc\release'
-    if (Test-Path $kotlincReleaseCache) {
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $kotlincReleaseCache
+        $buildArgs = @(':app:assembleRelease', "-Plumina.flagshipModels=$flagshipFlag") + $gradleArgs
+        $kotlincReleaseCache = Join-Path $repoRoot 'app\build\intermediates\built_in_kotlinc\release'
+        if ($CleanKotlin) {
+            Write-Host '==> -CleanKotlin specified; wiping release Kotlin cache and disabling incremental compilation...' -ForegroundColor Yellow
+            if (Test-Path $kotlincReleaseCache) {
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $kotlincReleaseCache
+            }
+            $buildArgs += '-Pkotlin.incremental=false'
+        }
+
+        $gradleExit = Invoke-GradleLogged -TasksAndArgs $buildArgs -LogPath $gradleLog
+        if ($gradleExit -ne 0 -and -not $CleanKotlin) {
+            $logText = if (Test-Path $gradleLog) { Get-Content -Path $gradleLog -Raw -ErrorAction SilentlyContinue } else { '' }
+            if ($logText -match 'AccessDeniedException|Unable to delete|Could not close incremental caches|FileSystemException') {
+                Write-Host '==> [WARN] Detected Windows incremental cache lock; stopping daemon, clearing release Kotlin cache, and retrying once...' -ForegroundColor Yellow
+                & .\gradlew.bat --stop | Out-Null
+                if (Test-Path $kotlincReleaseCache) {
+                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $kotlincReleaseCache
+                }
+                $retryArgs = @($buildArgs) + @('-Pkotlin.incremental=false')
+                $gradleExit = Invoke-GradleLogged -TasksAndArgs $retryArgs -LogPath $gradleLog
+            }
+        }
+        if ($gradleExit -ne 0) { throw "assembleRelease failed with exit code $gradleExit" }
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $gradleLog
     }
-    & .\gradlew.bat assembleRelease "-Plumina.flagshipModels=$flagshipFlag" '-Pkotlin.incremental=false' @gradleArgs
-    if ($LASTEXITCODE -ne 0) { throw "assembleRelease failed with exit code $LASTEXITCODE" }
 } else {
     Write-Host '==> -UseExistingApk specified; verifying already-built release APK...' -ForegroundColor Cyan
 }
@@ -153,8 +197,14 @@ foreach ($prev in $prevApks) {
 }
 
 if ($BuildOnly) {
+    if ($StopDaemonAfter) {
+        Write-Host '==> Stopping Gradle daemon (-StopDaemonAfter)...' -ForegroundColor Cyan
+        & .\gradlew.bat --stop | Out-Null
+    }
+    $stopwatch.Stop()
+    $elapsed = [math]::Round($stopwatch.Elapsed.TotalSeconds, 1)
     Write-Host '==> -BuildOnly specified; skipping GitHub Release upload.' -ForegroundColor Yellow
-    Write-Host "    Staged APK: $namedApk ($sizeMb MB), Deltas: $($deltaAssets.Count)" -ForegroundColor Yellow
+    Write-Host "    Staged APK: $namedApk ($sizeMb MB), Deltas: $($deltaAssets.Count), Elapsed: ${elapsed}s" -ForegroundColor Yellow
     exit 0
 }
 
@@ -183,7 +233,13 @@ try {
         Select-Object -Skip 5 |
         Remove-Item -Force -ErrorAction SilentlyContinue
 
-    Write-Host "==> Published GitHub Release '$Tag' successfully! Cached base APK for future delta patches." -ForegroundColor Green
+    if ($StopDaemonAfter) {
+        Write-Host '==> Stopping Gradle daemon (-StopDaemonAfter)...' -ForegroundColor Cyan
+        & .\gradlew.bat --stop | Out-Null
+    }
+    $stopwatch.Stop()
+    $elapsed = [math]::Round($stopwatch.Elapsed.TotalSeconds, 1)
+    Write-Host "==> Published GitHub Release '$Tag' successfully in ${elapsed}s! Cached base APK for future delta patches." -ForegroundColor Green
 } finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $notesFile
     Remove-Item -Force -ErrorAction SilentlyContinue $namedApk

@@ -16,15 +16,14 @@ The installed app on the user's phone checks **GitHub Releases (`/repos/knetto/L
 - **Legacy / Bridge Releases (`< 100 MB` in `apk/Lumina-Gallery.apk` on `origin/main`):**
   Whenever committing a `< 100 MB` update to `apk/Lumina-Gallery.apk` (unless explicitly skipped, or docs/config-only), ALWAYS perform these steps in order:
 
-1. **Run unit tests** (set JDK 21 first on Windows):
+1. **Run unit tests** (uses unified warm daemon + parallel JUnit forks configured in `gradle.properties` and `app/build.gradle.kts`; use `.\tools\fast-test.ps1 <TestName>` for fast targeted iteration, and `.\gradlew.bat --stop` to reclaim RAM when done):
    ```powershell
-   $env:JAVA_HOME = 'C:\Users\corne\.jdks\jdk-21.0.13.1+2'
-   .\gradlew.bat testDebugUnitTest '-Dorg.gradle.jvmargs=-Xmx1792m' '-Dkotlin.daemon.jvmargs=-Xmx1024m' --no-daemon --max-workers=1
+   .\tools\fast-test.ps1
    ```
 2. **Build the minified release APK** BEFORE creating the commit (`BuildConfig.BASE_COMMIT_EPOCH_MS` reads `git log -1 --format=%ct`, so building before committing ensures the new commit timestamp is newer than the embedded base timestamp):
    ```powershell
    $env:JAVA_HOME = 'C:\Users\corne\.jdks\jdk-21.0.13.1+2'
-   .\gradlew.bat assembleRelease '-Dorg.gradle.jvmargs=-Xmx1792m' '-Dkotlin.daemon.jvmargs=-Xmx1024m' --no-daemon --max-workers=1
+   .\gradlew.bat assembleRelease
    ```
    - Always use `assembleRelease` (never `assembleDebug` or `assembleOptimized`) so the package ID is `com.luminagallery.drive` (no `.debug` suffix) and ABIs match `arm64-v8a` + `armeabi-v7a`.
 3. **Update the tracked APK**:

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Lumina Gallery local dev loop: runs the app in a lightweight, debloated Android emulator
   filled with photos from your PC Pictures folder. No phone, no release APK, no GitHub push needed.
@@ -167,14 +167,15 @@ if (-not $PhotosOnly -and -not $NoBuild) {
         }
     }
     if ($needsBuild) {
-        Step 'Building x86_64 debug APK (--no-daemon, 2 GB heap cap to spare laptop RAM)'
+        Step 'Building x86_64 debug APK (unified warm Gradle daemon)'
         Push-Location $repo
         try {
-            & .\gradlew.bat assembleDebug `
-                '-Plumina.debug.abi=x86_64' `
-                '-Dorg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8' `
-                --no-daemon --max-workers=2 --console=plain
+            & .\gradlew.bat assembleDebug '-Plumina.debug.abi=x86_64' --console=plain
             if ($LASTEXITCODE -ne 0) { throw 'Gradle build failed.' }
+            if (-not (Get-EmulatorSerial)) {
+                Write-Host 'Stopping Gradle daemon before booting emulator so it gets full laptop RAM...' -ForegroundColor DarkGray
+                & .\gradlew.bat --stop | Out-Null
+            }
         } finally { Pop-Location }
     } else {
         Write-Host 'Debug APK is already up to date — skipping Gradle build.' -ForegroundColor DarkGray
