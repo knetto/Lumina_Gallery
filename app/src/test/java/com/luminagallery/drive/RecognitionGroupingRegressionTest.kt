@@ -1688,4 +1688,278 @@ class RecognitionGroupingRegressionTest {
         assertTrue(SubjectVerificationJury.isSameFaceInPhoto(outer, innerSubcrop, embeddingSimilarity = 0.58f))
         assertTrue(!SubjectVerificationJury.isSameFaceInPhoto(outer, innerSubcrop, embeddingSimilarity = 0.47f))
     }
+
+    private fun buildHybridCatVector(
+        coatBase: FloatArray,
+        coatAlt: FloatArray,
+        coatCos: Float,
+        spatialBase: FloatArray,
+        spatialAlt: FloatArray,
+        spatialCos: Float,
+        visBase: FloatArray,
+        visAlt: FloatArray,
+        visCos: Float
+    ): FloatArray {
+        fun mix(a: FloatArray, b: FloatArray, cos: Float): FloatArray {
+            val s = kotlin.math.sqrt((1f - cos * cos).coerceAtLeast(0f))
+            return FaceClusteringEngine.l2Normalize(FloatArray(a.size) { i -> a[i] * cos + b[i] * s })
+        }
+        val coat = mix(coatBase, coatAlt, coatCos)
+        val spatial = mix(spatialBase, spatialAlt, spatialCos)
+        val vis = mix(visBase, visAlt, visCos)
+        val out = FloatArray(PetRecognitionEngine.PET_HYBRID_EMBEDDING_DIM)
+        // Match buildDeepPetEmbedding CAT weights: wVisual=0.875, wBreed=0.080, wCoat=0.325, wSpatial=0.350
+        out[0] = 0.080f
+        for (i in coat.indices) out[PetRecognitionEngine.PET_BREED_SLOTS + i] = coat[i] * 0.325f
+        val spatialOff = PetRecognitionEngine.PET_BREED_SLOTS + PetRecognitionEngine.PET_COAT_SLOTS
+        for (i in spatial.indices) out[spatialOff + i] = spatial[i] * 0.350f
+        for (i in vis.indices) out[PetRecognitionEngine.PET_EMBEDDING_DIM + i] = vis[i] * 0.875f
+        return FaceClusteringEngine.l2Normalize(out)
+    }
+
+    @Test
+    fun hybridCatsDoNotMergeAcrossSameRoomBurstOrBicolorCoatWhenHeadsDisagree() {
+        val coatA = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 0)
+        val coatB = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 1)
+        val spatA = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 0)
+        val spatB = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 1)
+        val visA = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 0)
+        val visB = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 1)
+        val headBase = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0)
+
+        val tabbyAnchor = buildHybridCatVector(coatA, coatB, 1f, spatA, spatB, 1f, visA, visB, 1f)
+        // Exact Bridge #1 from phone logs: Tuxedo photographed 38–111s later in same room (raw~0.636, head=0.612, coat=0.77, spat=0.72)
+        val tuxedoBurstVec = buildHybridCatVector(coatA, coatB, 0.77f, spatA, spatB, 0.72f, visA, visB, 0.59f)
+        val tuxedoBurstHead = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.612f, altAxis = 1)
+        // Exact Bridge #2 from phone logs: Bicolor tuxedo with high coat/spatial overlap (raw~0.633, head=0.572, coat=0.85, spat=0.83)
+        val tuxedoBicolorVec = buildHybridCatVector(coatA, coatB, 0.85f, spatA, spatB, 0.83f, visA, visB, 0.56f)
+        val tuxedoBicolorHead = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.572f, altAxis = 2)
+
+        // Same-cat positive controls:
+        val sameCatSittingVec = buildHybridCatVector(coatA, coatB, 0.73f, spatA, spatB, 0.59f, visA, visB, 0.69f)
+        val sameCatSittingHead = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.775f, altAxis = 3)
+        val sameCatCurledVec = buildHybridCatVector(coatA, coatB, 0.88f, spatA, spatB, 0.80f, visA, visB, 0.54f)
+        val sameCatCurledHead = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.396f, altAxis = 4)
+        val sameCatOverheadVec = buildHybridCatVector(coatA, coatB, 0.905f, spatA, spatB, 0.845f, visA, visB, 0.55f)
+        val sameCatOverheadHead = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.659f, altAxis = 5)
+
+        val t0 = 1_795_112_540_000L
+        val sameRoomScene = ByteArray(768) { if (it == 10) 120.toByte() else 0.toByte() }
+        val tabbyCand = ClusterCandidate(
+            personId = "tabby",
+            centroid = tabbyAnchor,
+            sampleCount = 3,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            exemplarEmbeddings = listOf(tabbyAnchor),
+            prototypes = listOf(FacePrototype(tabbyAnchor, FaceClusteringEngine.FaceAgeBand.STANDARD, t0, t0, 3)),
+            recentMoments = listOf(
+                RecentPhotoMoment(
+                    epochMs = t0, albumId = "Camera", city = "Home",
+                    latitude = 52.0, longitude = 4.3,
+                    fileName = "IMG_20261120_182220.jpg", sceneEmbedding = sameRoomScene
+                )
+            ),
+            petHeadCentroid = headBase,
+            petHeadPrototypes = listOf(headBase)
+        )
+
+        // Online check: 38s same-room burst Tuxedo MUST NOT match Tabby!
+        val onlineBurstMatch = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetRecognitionEngine.PetSpecies.CAT,
+            embedding = tuxedoBurstVec,
+            candidates = listOf(tabbyCand),
+            context = PhotoMatchContext(
+                photoEpochMs = t0 + 38_000L, albumId = "Camera", city = "Home",
+                latitude = 52.0, longitude = 4.3,
+                fileName = "IMG_20261120_182411.jpg", sceneEmbedding = sameRoomScene,
+                petHeadEmbedding = tuxedoBurstHead
+            )
+        )
+        assertNull("Different household cat 38s later in same room must NEVER match online", onlineBurstMatch)
+
+        // Online check: bicolor Tuxedo (coat=0.85, spat=0.83, head=0.572) MUST NOT match Tabby!
+        val onlineBicolorMatch = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetRecognitionEngine.PetSpecies.CAT,
+            embedding = tuxedoBicolorVec,
+            candidates = listOf(tabbyCand),
+            context = PhotoMatchContext(petHeadEmbedding = tuxedoBicolorHead)
+        )
+        assertNull("Different bicolor cat with disagreeing head (0.572) must NEVER match online", onlineBicolorMatch)
+
+        // Online check: same-cat sitting (raw~0.685, head=0.775) MUST match!
+        val onlineSameCat = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetRecognitionEngine.PetSpecies.CAT,
+            embedding = sameCatSittingVec,
+            candidates = listOf(tabbyCand),
+            context = PhotoMatchContext(petHeadEmbedding = sameCatSittingHead)
+        )
+        assertEquals("Same cat with strong head agreement (0.775) must match online", "tabby", onlineSameCat?.personId)
+
+        // Consolidation & merge-suggestion checks:
+        fun singletonCat(id: String, vec: FloatArray, head: FloatArray, ts: Long, fn: String) = ClusterCandidate(
+            personId = id, centroid = vec, sampleCount = 1,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            exemplarEmbeddings = listOf(vec),
+            prototypes = listOf(FacePrototype(vec, FaceClusteringEngine.FaceAgeBand.STANDARD, ts, ts, 1)),
+            recentMoments = listOf(
+                RecentPhotoMoment(
+                    epochMs = ts, albumId = "Camera", city = "Home",
+                    latitude = 52.0, longitude = 4.3, fileName = fn, sceneEmbedding = sameRoomScene
+                )
+            ),
+            petHeadCentroid = head, petHeadPrototypes = listOf(head)
+        )
+        val tuxBurstCand = singletonCat("tux_burst", tuxedoBurstVec, tuxedoBurstHead, t0 + 38_000L, "IMG_20261120_182411.jpg")
+        val tuxBicolorCand = singletonCat("tux_bicolor", tuxedoBicolorVec, tuxedoBicolorHead, t0 + 86_400_000L, "030c7a97.jpg")
+        val sameSittingCand = singletonCat("same_sit", sameCatSittingVec, sameCatSittingHead, t0 + 90_000_000L, "sit.jpg")
+        val sameCurledCand = singletonCat("same_curl", sameCatCurledVec, sameCatCurledHead, t0 + 95_000_000L, "curl.jpg")
+        val sameOverheadCand = singletonCat("same_over", sameCatOverheadVec, sameCatOverheadHead, t0 + 99_000_000L, "over.jpg")
+
+        assertTrue(
+            "Same-room burst different cat must NOT auto-consolidate",
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(tabbyCand, tuxBurstCand)).isEmpty()
+        )
+        assertTrue(
+            "Bicolor different cat must NOT auto-consolidate",
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(tabbyCand, tuxBicolorCand)).isEmpty()
+        )
+        val crossCatSuggests = FaceClusteringEngine.findInteractiveMergeSuggestions(
+            listOf(tabbyCand, tuxBurstCand, tuxBicolorCand)
+        ).filter { it.targetPersonId == "tabby" || it.sourcePersonId == "tabby" }
+        assertTrue(
+            "Different cats with head<=0.612 must NOT produce false tabby<->tuxedo merge prompts: $crossCatSuggests",
+            crossCatSuggests.isEmpty()
+        )
+        assertEquals(
+            "Same-cat sitting pair (head=0.775) must auto-consolidate",
+            1,
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(tabbyCand, sameSittingCand)).size
+        )
+        assertEquals(
+            "Same-cat curled-up headless pair (coat=0.88, spat=0.80, head=0.396) must auto-consolidate",
+            1,
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(tabbyCand, sameCurledCand)).size
+        )
+        assertEquals(
+            "Same-cat overhead pair (coat=0.905, spat=0.845, head=0.659) must auto-consolidate",
+            1,
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(tabbyCand, sameOverheadCand)).size
+        )
+    }
+
+    @Test
+    fun findOutlierPetFaceIdsSelfHealsMixedTwoCatClusterWhileKeepingCurledSameCat() {
+        val coatA = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 0)
+        val coatB = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 1)
+        val coatC = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 2)
+        val spatA = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 0)
+        val spatB = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 1)
+        val spatC = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 2)
+        val visA = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 0)
+        val visB = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 1)
+        val visC = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 2)
+
+        val faces = mutableListOf<Pair<String, FloatArray>>()
+        val heads = mutableMapOf<String, FloatArray>()
+        // 7 sitting tabby photos (core) perturbed along independent orthogonal axes
+        for (i in 0 until 7) {
+            val v = buildHybridCatVector(
+                coatA, unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 5 + i), 0.94f,
+                spatA, unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 5 + i), 0.94f,
+                visA, unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 10 + i), 0.93f
+            )
+            val id = "tab_$i"
+            faces.add(id to v)
+            heads[id] = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.90f, altAxis = 10 + i)
+        }
+        // 1 curled-up tabby photo (strong coat/spatial, hidden head -> MUST stay!)
+        val curledVec = buildHybridCatVector(coatA, coatB, 0.89f, spatA, spatB, 0.85f, visA, visB, 0.54f)
+        faces.add("tab_curled" to curledVec)
+        heads["tab_curled"] = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.40f, altAxis = 30)
+
+        // 4 tuxedo photos mixed into the tabby cluster (distinct tuxedo direction C: body~0.57, head~0.58 -> MUST be ejected!)
+        for (i in 0 until 4) {
+            val v = buildHybridCatVector(coatA, coatC, 0.52f, spatA, spatC, 0.58f, visA, visC, 0.58f)
+            val id = "tux_$i"
+            faces.add(id to v)
+            heads[id] = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.58f, altAxis = 40 + i)
+        }
+
+        val ejected = PetRecognitionEngine.findOutlierPetFaceIds(faces, PetRecognitionEngine.PetSpecies.CAT, heads).toSet()
+        assertEquals(setOf("tux_0", "tux_1", "tux_2", "tux_3"), ejected)
+    }
+
+    @Test
+    fun maskedLabCoatDescriptorSeparatesBlackWhiteTuxedoFromBrownGreyTabbyWhite() {
+        fun makeCatPixels(isTuxedo: Boolean, brightnessDelta: Int): IntArray {
+            val w = 64
+            val h = 64
+            val px = IntArray(w * h)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val isWhiteChest = y >= 34 && x in 14..50
+                    val (r, g, b) = if (isWhiteChest) {
+                        Triple(232 + brightnessDelta, 230 + brightnessDelta, 226 + brightnessDelta)
+                    } else if (isTuxedo) {
+                        // Solid jet-black tuxedo fur
+                        Triple(18 + brightnessDelta / 2, 19 + brightnessDelta / 2, 22 + brightnessDelta / 2)
+                    } else {
+                        // Warm brown-grey striped tabby fur
+                        val stripe = ((x / 3 + y / 4) % 2 == 0)
+                        if (stripe) {
+                            Triple(122 + brightnessDelta, 102 + brightnessDelta, 78 + brightnessDelta)
+                        } else {
+                            Triple(82 + brightnessDelta, 68 + brightnessDelta, 52 + brightnessDelta)
+                        }
+                    }
+                    val cr = r.coerceIn(0, 255)
+                    val cg = g.coerceIn(0, 255)
+                    val cb = b.coerceIn(0, 255)
+                    px[y * w + x] = (0xFF shl 24) or (cr shl 16) or (cg shl 8) or cb
+                }
+            }
+            return px
+        }
+        val mask = FloatArray(64 * 64) { 1f }
+        val tuxDay = PetRecognitionEngine.computeMaskedLabCoatDescriptor(makeCatPixels(true, 0), 64, 64, mask, 64, 64)
+        val tuxDim = PetRecognitionEngine.computeMaskedLabCoatDescriptor(makeCatPixels(true, -12), 64, 64, mask, 64, 64)
+        val tabDay = PetRecognitionEngine.computeMaskedLabCoatDescriptor(makeCatPixels(false, 0), 64, 64, mask, 64, 64)
+        val tabBright = PetRecognitionEngine.computeMaskedLabCoatDescriptor(makeCatPixels(false, 14), 64, 64, mask, 64, 64)
+
+        val simSameTux = FaceClusteringEngine.cosineSimilarity(tuxDay, tuxDim)
+        val simSameTab = FaceClusteringEngine.cosineSimilarity(tabDay, tabBright)
+        val simCross = FaceClusteringEngine.cosineSimilarity(tuxDay, tabDay)
+        assertTrue(
+            "Same-cat coat similarity ($simSameTux, $simSameTab) must strongly exceed tuxedo-vs-tabby ($simCross)",
+            simSameTux > simCross + 0.12f && simSameTab > simCross + 0.12f
+        )
+    }
+
+    @Test
+    fun topEdgeLandscapeSushiChinRejectedEvenWithHallucinatedCheekEyesAndInSideProfile() {
+        // Exact 4:3 landscape sushi photo box [0.199, 0.000, 0.325, 0.124] on 1200x900 (w=151, h=112, h/w=0.74)
+        // Even if SCRFD hallucinates eye points down on the cheeks at y=48 (0.43 * h > 0.32 * h)!
+        val frontal = FaceClusteringEngine.isHumanFaceGeometryValid(
+            bboxLeft = 239f, bboxTop = 0f, bboxRight = 390f, bboxBottom = 112f,
+            imageWidthPx = 1200f, imageHeightPx = 900f,
+            eulerY = 24f, eulerX = 5f,
+            eyeA = FaceClusteringEngine.Point2D(280f, 48f),
+            eyeB = FaceClusteringEngine.Point2D(348f, 48f),
+            nose = FaceClusteringEngine.Point2D(326f, 74f),
+            mouth = FaceClusteringEngine.Point2D(322f, 96f),
+            hasClassification = true
+        )
+        assertTrue("Landscape 4:3 top-edge sushi chin must be rejected in frontal gate", !frontal)
+
+        val sideProfile = FaceClusteringEngine.isSideProfileRecoveryValid(
+            bboxLeft = 239f, bboxTop = 0f, bboxRight = 390f, bboxBottom = 112f,
+            imageWidthPx = 1200f, imageHeightPx = 900f,
+            eulerY = 44f, eulerX = 5f,
+            eyeA = FaceClusteringEngine.Point2D(280f, 48f),
+            eyeB = FaceClusteringEngine.Point2D(348f, 48f),
+            nose = FaceClusteringEngine.Point2D(326f, 74f),
+            mouth = FaceClusteringEngine.Point2D(322f, 96f)
+        )
+        assertTrue("Landscape 4:3 top-edge sushi chin must also be rejected in side-profile recovery", !sideProfile)
+    }
 }

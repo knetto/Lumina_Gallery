@@ -1313,29 +1313,18 @@ object FaceClusteringEngine {
         }
         // Reject top-edge cropped chin/mouth faces whose eyes are sliced off at the upper photo border
         // (while keeping normal close-up portraits whose hair/forehead touches y=0 with visible eyes).
-        if (imageHeightPx > 0f && bboxTop <= imageHeightPx * 0.015f) {
-            val presentEyeYs = listOfNotNull(eyeA?.y, eyeB?.y)
-            if (presentEyeYs.isNotEmpty()) {
-                val minEyeY = presentEyeYs.min()
-                val maxEyeY = presentEyeYs.max()
-                if (maxEyeY <= imageHeightPx * 0.022f ||
-                    (minEyeY <= imageHeightPx * 0.012f && (maxEyeY - bboxTop) <= h * 0.14f)
-                ) {
-                    return false
-                }
-                // Sliced-off upper head at exact top border (e.g. accidental chin/mouth at y=0 in a
-                // food/table photo): box is squashed (h/w <= 1.12) & small/medium (bottom <= 30% of
-                // frame), and hallucinated eye landmarks hug the top border.
-                if (bboxTop <= imageHeightPx * 0.008f &&
-                    bboxBottom <= imageHeightPx * 0.30f &&
-                    h <= w * 1.12f &&
-                    (minEyeY <= imageHeightPx * 0.038f || (maxEyeY - bboxTop) <= h * 0.32f)
-                ) {
-                    return false
-                }
-            } else if (bboxTop <= imageHeightPx * 0.008f && bboxBottom <= imageHeightPx * 0.30f) {
-                return false
-            }
+        if (isTopEdgeSlicedFace(
+                bboxTop = bboxTop,
+                bboxBottom = bboxBottom,
+                w = w,
+                h = h,
+                imageHeightPx = imageHeightPx,
+                eyeA = eyeA,
+                eyeB = eyeB,
+                isSidewaysOrDiagonal = isSidewaysBox || isDiagonalRollBox
+            )
+        ) {
+            return false
         }
 
         // Edge-cropped giant close-up with 1 visible eye + nose + mouth: verify vertical order cleanly
@@ -1473,9 +1462,24 @@ object FaceClusteringEngine {
         val aspect = w / h.coerceAtLeast(1f)
         val isSidewaysProfile = allowLargeRoll && eyeA != null && eyeB != null &&
             abs(eyeB.y - eyeA.y) > abs(eyeB.x - eyeA.x) * 1.15f
+        val isDiagonalProfile = allowLargeRoll && !isSidewaysProfile && eyeA != null && eyeB != null &&
+            abs(eyeB.y - eyeA.y) > abs(eyeB.x - eyeA.x) * 0.72f
         val minProfAspect = if (isSidewaysProfile) (1f / 1.52f) else 0.54f
         val maxProfAspect = if (isSidewaysProfile) (1f / 0.54f) else 1.52f
         if (aspect !in minProfAspect..maxProfAspect) return false
+        if (isTopEdgeSlicedFace(
+                bboxTop = bboxTop,
+                bboxBottom = bboxBottom,
+                w = w,
+                h = h,
+                imageHeightPx = imageHeightPx,
+                eyeA = eyeA,
+                eyeB = eyeB,
+                isSidewaysOrDiagonal = isSidewaysProfile || isDiagonalProfile
+            )
+        ) {
+            return false
+        }
         if (eyeA == null || eyeB == null) return false
         if (!isLargeForeground && (nose == null || mouth == null)) return false
         if (nose == null && mouth == null) return false
@@ -1513,6 +1517,44 @@ object FaceClusteringEngine {
             if (my <= (noseRelY ?: 0f)) return false
         }
         return true
+    }
+
+    /**
+     * Shared top-border sliced-head check for both frontal and 3/4-profile gates:
+     * rejects accidental chin/mouth slices pinned against `y = 0` whose upper head/eyes are cut
+     * off above the frame (including wider-than-tall upright boxes `h <= w * 0.98` where SCRFD
+     * hallucinates eye landmarks onto cheeks/nose bridge below `0.32 * h`), while preserving full
+     * close-up portraits whose hair/forehead touches `y = 0` with visible eyes and normal aspect.
+     */
+    private fun isTopEdgeSlicedFace(
+        bboxTop: Float,
+        bboxBottom: Float,
+        w: Float,
+        h: Float,
+        imageHeightPx: Float,
+        eyeA: Point2D?,
+        eyeB: Point2D?,
+        isSidewaysOrDiagonal: Boolean
+    ): Boolean {
+        if (imageHeightPx <= 0f || bboxTop > imageHeightPx * 0.015f) return false
+        val presentEyeYs = listOfNotNull(eyeA?.y, eyeB?.y)
+        if (presentEyeYs.isEmpty()) {
+            return bboxTop <= imageHeightPx * 0.008f && bboxBottom <= imageHeightPx * 0.30f
+        }
+        val minEyeY = presentEyeYs.min()
+        val maxEyeY = presentEyeYs.max()
+        if (maxEyeY <= imageHeightPx * 0.022f ||
+            (minEyeY <= imageHeightPx * 0.012f && (maxEyeY - bboxTop) <= h * 0.14f)
+        ) {
+            return true
+        }
+        if (bboxTop <= imageHeightPx * 0.008f && bboxBottom <= imageHeightPx * 0.30f) {
+            if (!isSidewaysOrDiagonal && h <= w * 0.98f) return true
+            if (h <= w * 1.12f && (minEyeY <= imageHeightPx * 0.038f || (maxEyeY - bboxTop) <= h * 0.32f)) {
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -9598,31 +9640,47 @@ object FaceClusteringEngine {
                 }
             }
         }
+        var catContextBlocked = false
+        var isCatPair = false
         if (!isHuman) {
             val species = PetRecognitionEngine.PetSpecies.fromEntityKind(a.entityKind)
-            val minPetSceneRaw = if (PetRecognitionEngine.isHybridPetEmbedding(a.centroid.size)) 0.58f else 0.62f
-            if (rawSim >= minPetSceneRaw &&
+            isCatPair = species == PetRecognitionEngine.PetSpecies.CAT
+            val isHybridPet = PetRecognitionEngine.isHybridPetEmbedding(a.centroid.size)
+            val catHeadSim = if (isCatPair) PetRecognitionEngine.evaluateDualPetHeadPair(a, b) else -1f
+            val minPetSceneRaw = when {
+                isCatPair && isHybridPet -> 0.66f
+                isCatPair -> 0.70f
+                isHybridPet -> 0.58f
+                else -> 0.62f
+            }
+            // Multi-cat households photograph different cats seconds apart in the exact same room/home!
+            // Never grant same-room, sequential-filename, venue, or home-geofence boosts to cats when
+            // localized head embeddings visibly disagree (< 0.68) or raw similarity is below floor.
+            if (isCatPair && ((catHeadSim >= 0f && catHeadSim < 0.68f) || rawSim < minPetSceneRaw)) {
+                catContextBlocked = true
+            } else if (rawSim >= minPetSceneRaw &&
                 PetRecognitionEngine.passesCoatAndMarkingCompatibility(species, a.centroid, b.centroid, rawSim)
             ) {
                 val sharesRecurringHome = hasSharedUniqueHomeForPets(a, b, species, allClusters)
                 when {
                     bestSceneOutingSim >= 0.78f && (hasSeqFilenameBurst || sharedComp >= 1 || hasSameVenuePet) ->
-                        bestBoost = max(bestBoost, 0.085f)
+                        bestBoost = max(bestBoost, if (isCatPair) 0.040f else 0.085f)
                     bestSceneOutingSim >= 0.78f ->
-                        bestBoost = max(bestBoost, 0.065f)
+                        bestBoost = max(bestBoost, if (isCatPair) 0.035f else 0.065f)
                     bestSceneMultiDaySim >= 0.84f ->
-                        bestBoost = max(bestBoost, 0.055f)
+                        bestBoost = max(bestBoost, if (isCatPair) 0.025f else 0.055f)
                     hasSeqFilenameBurst ->
-                        bestBoost = max(bestBoost, 0.065f)
+                        bestBoost = max(bestBoost, if (isCatPair) 0.038f else 0.065f)
                     hasSameVenuePet && sharedComp >= 1 ->
-                        bestBoost = max(bestBoost, 0.060f)
+                        bestBoost = max(bestBoost, if (isCatPair) 0.030f else 0.060f)
                     sharesRecurringHome ->
-                        bestBoost = max(bestBoost, 0.045f)
+                        bestBoost = max(bestBoost, if (isCatPair) 0.025f else 0.045f)
                 }
             }
         }
         if (a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
-            (!isHuman || (!a.ageBand.isYouth && !b.ageBand.isYouth))
+            (!isHuman || (!a.ageBand.isYouth && !b.ageBand.isYouth)) &&
+            !catContextBlocked
         ) {
             val maxGpsWin = if (isHuman) 4L * 3_600_000L else 12L * 3_600_000L
             for (ma in a.recentMoments) {
@@ -9654,6 +9712,7 @@ object FaceClusteringEngine {
             }
         }
         val cap = when {
+            isCatPair -> 0.040f
             !isHuman -> 0.090f
             a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.STANDARD -> 0.11f
             else -> 0.095f
@@ -9911,13 +9970,18 @@ object FaceClusteringEngine {
                 rawBest = (rawBest + adjustment).coerceIn(-1f, 1f)
             }
             val isHybridPet = PetRecognitionEngine.isHybridPetEmbedding(a.centroid.size)
-            val strongCoatAndSpatial = (comp.coatSim ?: 0f) >= 0.78f && (comp.spatialSim ?: 0f) >= 0.78f
+            val strongCoatAndSpatial = if (isHybridPet && species == PetRecognitionEngine.PetSpecies.CAT) {
+                (comp.coatSim ?: 0f) >= 0.86f && (comp.spatialSim ?: 0f) >= 0.80f
+            } else {
+                (comp.coatSim ?: 0f) >= 0.78f && (comp.spatialSim ?: 0f) >= 0.78f
+            }
             val adj = PetRecognitionEngine.dualHeadConsolidationAdjustment(
                 bodySim = rawBest,
                 headSim = headSim,
                 coatCompatible = coatOk,
                 strongCoatAndSpatial = strongCoatAndSpatial,
-                isHybrid = isHybridPet
+                isHybrid = isHybridPet,
+                species = species
             )
             val coatBoost = if (species == PetRecognitionEngine.PetSpecies.CAT &&
                 PetRecognitionEngine.isDinoPetEmbedding(a.centroid.size) &&
@@ -9927,12 +9991,16 @@ object FaceClusteringEngine {
                 val coat = comp.coatSim ?: 0f
                 val spatial = comp.spatialSim ?: 0f
                 if (isHybridPet) {
-                    // Real 1,376-dim Hybrid DINOv2+MegaDescriptor cats: bridge both curled-up/overhead
-                    // high-coat poses and cross-pose strong-head matches (different cats stay head<=0.63).
+                    // Real 1,376-dim Hybrid DINOv2+MegaDescriptor cats:
+                    // 1) Visible-face same-cat matches reach headSim >= 0.70 (cross-cat stays <= 0.63).
+                    // 2) Strong coat+spatial with corroborating head (>= 0.655) bridges overhead poses.
+                    // 3) Curled-up headless back views (headSim unavailable or < 0.44) require very
+                    //    strong coat (>= 0.875) + spatial (>= 0.795) so bicolor different cats with
+                    //    visible disagreeing faces (headSim 0.44..0.645) NEVER receive coatBoost!
                     when {
-                        coat >= 0.85f && spatial >= 0.79f && rawBest >= 0.600f -> 0.13f
-                        headSim >= 0.76f && coat >= 0.55f && rawBest >= 0.655f -> 0.065f
-                        coat >= 0.80f && spatial >= 0.76f && headSim >= 0.68f && rawBest >= 0.640f -> 0.085f
+                        headSim >= 0.70f && coat >= 0.55f && rawBest >= 0.655f -> 0.065f
+                        coat >= 0.84f && spatial >= 0.78f && headSim >= 0.655f && rawBest >= 0.625f -> 0.090f
+                        coat >= 0.875f && spatial >= 0.795f && (headSim < 0f || headSim < 0.44f) && rawBest >= 0.605f -> 0.110f
                         else -> 0f
                     }
                 } else {
@@ -10561,12 +10629,19 @@ object FaceClusteringEngine {
                     val comp = if (effA.centroid.size == effB.centroid.size) {
                         PetRecognitionEngine.computePetAppearanceComponents(effA.centroid, effB.centroid)
                     } else null
-                    val strongCoatAndSpatial = (comp?.coatSim ?: 0f) >= 0.78f && (comp?.spatialSim ?: 0f) >= 0.78f
+                    val isHybridSuggest = PetRecognitionEngine.isHybridPetEmbedding(effA.centroid.size)
+                    val strongCoatAndSpatial = if (isHybridSuggest && dominantSpecies == PetRecognitionEngine.PetSpecies.CAT) {
+                        (comp?.coatSim ?: 0f) >= 0.86f && (comp?.spatialSim ?: 0f) >= 0.80f
+                    } else {
+                        (comp?.coatSim ?: 0f) >= 0.78f && (comp?.spatialSim ?: 0f) >= 0.78f
+                    }
                     val adjSim = (sim + PetRecognitionEngine.dualHeadConsolidationAdjustment(
                         bodySim = sim,
                         headSim = PetRecognitionEngine.evaluateDualPetHeadPair(effA, effB),
                         coatCompatible = coatOk,
-                        strongCoatAndSpatial = strongCoatAndSpatial
+                        strongCoatAndSpatial = strongCoatAndSpatial,
+                        isHybrid = isHybridSuggest,
+                        species = dominantSpecies
                     )).coerceIn(-1f, 1f)
                     if (adjSim >= minSuggestFloor && coatOk) {
                         rawPairs.add(MergeSuggestion(a.personId, b.personId, adjSim, MergeSuggestionReason.SIMILAR_FACE))

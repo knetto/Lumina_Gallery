@@ -16622,6 +16622,7 @@ class SmartRecognitionManager(
 
         val now = System.currentTimeMillis()
         var totalHealed = 0
+        val petHeadCentroids = loadPetHeadCentroidsByPersonId(allPets.map { it.personId })
         val petCandidatesForRehome = allPets.mapNotNull { p ->
             val vec = FaceClusteringEngine.decodeEmbedding(p.centroidBlob)
             if (vec.isEmpty()) null else FaceClusteringEngine.ClusterCandidate(
@@ -16635,7 +16636,8 @@ class SmartRecognitionManager(
                 minPhotoEpochMs = p.minPhotoEpochMs,
                 maxPhotoEpochMs = p.maxPhotoEpochMs,
                 prototypes = if (p.prototypesBlob.isNotEmpty()) FaceClusteringEngine.decodePrototypes(p.prototypesBlob) else emptyList(),
-                negativePrototypes = if (p.negativePrototypesBlob.isNotEmpty()) FaceClusteringEngine.decodeNegativePrototypes(p.negativePrototypesBlob) else emptyList()
+                negativePrototypes = if (p.negativePrototypesBlob.isNotEmpty()) FaceClusteringEngine.decodeNegativePrototypes(p.negativePrototypesBlob) else emptyList(),
+                petHeadCentroid = petHeadCentroids[p.personId]
             )
         }
 
@@ -16647,6 +16649,7 @@ class SmartRecognitionManager(
             // Keep user-confirmed/manual/tap pet faces INSIDE eligiblePairs as non-ejectable reference peers!
             val eligiblePairs = ArrayList<Pair<String, FloatArray>>(faces.size)
             val faceById = HashMap<String, DetectedFaceEntity>(faces.size)
+            val headByFaceId = HashMap<String, FloatArray>(faces.size)
             val protectedUserFaceIds = HashSet<String>()
             for (f in faces) {
                 if (f.embeddingBlob.isEmpty()) continue
@@ -16661,10 +16664,13 @@ class SmartRecognitionManager(
                 if (isUserAssigned) protectedUserFaceIds.add(f.faceId)
                 eligiblePairs.add(f.faceId to vec)
                 faceById[f.faceId] = f
+                PetRecognitionEngine.decodePetHeadEmbedding(f.torsoBlob)?.let { hv ->
+                    headByFaceId[f.faceId] = hv
+                }
             }
             if (eligiblePairs.size < 5) continue
 
-            val outlierIds = PetRecognitionEngine.findOutlierPetFaceIds(eligiblePairs, species)
+            val outlierIds = PetRecognitionEngine.findOutlierPetFaceIds(eligiblePairs, species, headByFaceId)
                 .filterNot { it in protectedUserFaceIds }
             if (outlierIds.isEmpty()) continue
 
@@ -16701,6 +16707,9 @@ class SmartRecognitionManager(
                         embedding = vec,
                         candidates = rehomeCandidates,
                         forbiddenPersonIds = samePhotoPids,
+                        context = FaceClusteringEngine.PhotoMatchContext(
+                            petHeadEmbedding = headByFaceId[faceId]
+                        ),
                         requireAmbiguityMargin = true,
                         rejectedPairs = effectiveRejectedPairs
                     )?.personId
@@ -26195,7 +26204,7 @@ class SmartRecognitionManager(
         private const val CURRENT_PET_LABEL_SYNC_VERSION = 1
         private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 1
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
-        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 8
+        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 9
         private const val MAX_EXACT_DUPLICATE_CACHE_SIZE = 2_000
         private const val KEY_ARTWORK_STATUE_REVERIFY_VERSION = "artwork_statue_reverify_version"
         private const val CURRENT_ARTWORK_STATUE_REVERIFY_VERSION = 2
