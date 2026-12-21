@@ -220,6 +220,15 @@ object QwenRoleReasonerCore {
                 relW >= 0.014f &&
                 !hasNoFg
             if (sharpInGroupPlane && !isDistantBystander) return VlmFaceGate.UNCERTAIN
+            // Symmetric signal-contradiction guard: if Pass-1 demoted a full-body standing
+            // person with strong saliency, YOLO body height, and mid/foreground depth, keep
+            // them UNCERTAIN so Qwen can verify instead of locking them into CONFIDENT_B.
+            val strongFullBodyContradiction = !hasNoFg &&
+                aiSaliency >= 0.55f &&
+                matchedPersonHeight >= 0.45f &&
+                aiDepth >= 0.35f &&
+                relW >= 0.025f
+            if (strongFullBodyContradiction) return VlmFaceGate.UNCERTAIN
             val tinyLowSal = relW < 0.028f && aiSaliency < 0.25f
             val distantDeepLowSal = aiSaliency in 0.0f..0.16f &&
                 aiDepth in 0.0f..0.34f &&
@@ -1055,19 +1064,25 @@ object QwenRoleReasonerCore {
      * Conservative decision policy for Qwen3.5-2B side-by-side identity verification:
      *  - Same-photo conflict -> ALWAYS `SUPPRESS_PROMPT`.
      *  - Cross-age / multi-year bridges -> ALWAYS `KEEP_FOR_USER` (user controls life-stage merges).
-     *  - Same-age humans / same-species pets -> auto-merge only at high confidence, suppress only
-     *    on confident mismatch.
+     *  - Youth pairs (`isYouthPair = true`) -> NEVER auto-merge silently (suppress on confident NO,
+     *    otherwise keep for explicit user confirmation so lookalike toddlers/children stay safe).
+     *  - Same-age adult humans / same-species pets -> auto-merge only at high confidence, suppress
+     *    only on confident mismatch.
      */
     fun decidePairJudgeVerdict(
         pSame: Float,
         isPet: Boolean,
         isCrossAgeOrMultiYearBridge: Boolean,
         rawSim: Float,
-        hasSamePhotoConflict: Boolean
+        hasSamePhotoConflict: Boolean,
+        isYouthPair: Boolean = false
     ): PairJudgeVerdict {
         if (hasSamePhotoConflict) return PairJudgeVerdict.SUPPRESS_PROMPT
         if (pSame !in 0f..1f) return PairJudgeVerdict.KEEP_FOR_USER
         if (isCrossAgeOrMultiYearBridge) return PairJudgeVerdict.KEEP_FOR_USER
+        if (isYouthPair) {
+            return if (pSame <= 0.22f) PairJudgeVerdict.SUPPRESS_PROMPT else PairJudgeVerdict.KEEP_FOR_USER
+        }
         val mergeP = if (isPet) 0.65f else 0.60f
         val minRawForMerge = if (isPet) 0.60f else 0.36f
         return when {

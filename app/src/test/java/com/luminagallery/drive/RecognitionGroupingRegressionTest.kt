@@ -1,0 +1,1466 @@
+package com.luminagallery.drive
+
+import com.luminagallery.drive.data.local.dao.LightFaceRow
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.BackgroundMemorySighting
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.ClusterCandidate
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FacePrototype
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoFaceForAssignment
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoMatchContext
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.RecentPhotoMoment
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.RetroactiveFaceCandidate
+import com.luminagallery.drive.data.repository.ai.FaceSecondOpinion
+import com.luminagallery.drive.data.repository.ai.PendingBodyMemoryStore
+import com.luminagallery.drive.data.repository.ai.PersonBodyReIdEngine
+import com.luminagallery.drive.data.repository.ai.PersonalLibraryCalibrator
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine.PetSpecies
+import com.luminagallery.drive.data.repository.ai.RecognitionRecovery
+import com.luminagallery.drive.data.repository.ai.DogProfileMetric
+import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
+import com.luminagallery.drive.data.repository.ai.ScrfdFaceDecoder
+import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
+import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine.ScenePerson
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.sqrt
+
+class RecognitionGroupingRegressionTest {
+    private fun face(sim: Float = 1f) = FloatArray(512).apply {
+        this[0] = sim
+        this[1] = sqrt(1f - sim * sim)
+    }
+
+    private fun background(id: Int, time: Long, body: FloatArray? = null) =
+        BackgroundMemorySighting("b$id", "p$id", face(), 0.1f, 0.2f, 0.16f, 0.28f,
+            0.6f, photoEpochMs = time, torsoDescriptor = body)
+
+    @Test
+    fun burstLengthDoesNotProveRecurrenceEvenWithUnrelatedPhotos() {
+        val burst = List(12) { background(it, 1000L + it * 300L) }
+        val unrelated = background(13, 900_000L).copy(embedding = face(0f))
+        assertTrue(FaceClusteringEngine.discoverRecurringBackgroundClusters(burst + unrelated).isEmpty())
+        val repeat = background(14, 900_000L)
+        assertEquals(13, FaceClusteringEngine.discoverRecurringBackgroundClusters(burst + repeat).single().size)
+    }
+
+    @Test
+    fun twoIndependentSightingsRequireSameBodyModelAndStrongAgreement() {
+        fun body(dim: Int) = FloatArray(dim).apply {
+            this[0] = 1f
+            this[dim - FaceClusteringEngine.TORSO_DESCRIPTOR_DIM] = 1f
+        }
+        val osnet = body(FaceClusteringEngine.OSNET_TORSO_COMBINED_DIM)
+        val dino = body(FaceClusteringEngine.DEEP_TORSO_COMBINED_DIM)
+        val a = background(1, 1000L, osnet)
+        val b = background(2, 901_000L, osnet)
+        fun groups(other: BackgroundMemorySighting) =
+            FaceClusteringEngine.discoverRecurringBackgroundClusters(listOf(a, other))
+        assertEquals(2, groups(b).single().size)
+        assertTrue(groups(b.copy(itemId = a.itemId)).isEmpty())
+        assertTrue(groups(b.copy(photoEpochMs = 0L)).isEmpty())
+        assertTrue(groups(b.copy(torsoDescriptor = dino)).isEmpty())
+        assertTrue(groups(b.copy(torsoDescriptor = null)).isEmpty())
+        assertTrue(groups(b.copy(torsoDescriptor = osnet.copyOf().apply { this[0] = 0.79f })).isEmpty())
+        assertTrue(groups(b.copy(embedding = face(0.53f))).isEmpty())
+    }
+
+    @Test
+    fun overlappingBodiesDoNotShareOneFaceOrStealAnExclusiveMatch() {
+        val left = ScenePerson(FaceBox(0.20f, 0.1f, 0.46f, 0.94f), 0.96f)
+        val right = ScenePerson(FaceBox(0.32f, 0.1f, 0.58f, 0.94f), 0.84f)
+        val shared = FaceBox(0.32f, 0.15f, 0.40f, 0.25f)
+        val exclusive = FaceBox(0.22f, 0.15f, 0.30f, 0.25f)
+        for (people in listOf(listOf(left, right), listOf(right, left))) {
+            val tile = SemanticSegmentationEngine.computeUnmatchedPersonHeadTiles(
+                people, listOf(shared), 1000, 1000
+            ).single()
+            assertTrue(tile.left + tile.width / 2 in 449..451)
+            val owners = SemanticSegmentationEngine.matchFacesToScenePersons(
+                mapOf(1 to shared, 2 to exclusive), people
+            )
+            assertEquals(left, owners[2]?.person)
+            assertEquals(right, owners[1]?.person)
+            assertTrue(SemanticSegmentationEngine.computeUnmatchedPersonHeadTiles(
+                people, listOf(shared, exclusive), 1000, 1000
+            ).isEmpty())
+        }
+    }
+
+    @Test
+    fun faceBehindAnotherSurvivesDetectorAndTileFusionWhileRepeatedHitDisappears() {
+        // Two heads with 54% IoU, one row higher. Previously the weaker hit
+        // disappeared in SCRFD before it could even get an identity embedding.
+        val index = (10 * 20 + 10) * 2
+        val scores = FloatArray(index + 2)
+        val boxes = FloatArray(scores.size * 4)
+        val points = FloatArray(scores.size * 10)
+        for (i in index..index + 1) {
+            val dy = if (i == index) 0f else -1.5f
+            scores[i] = if (i == index) 0.94f else 0.84f
+            floatArrayOf(2f, 2.5f - dy, 2f, 2.5f + dy).copyInto(boxes, i * 4)
+            floatArrayOf(-0.8f, dy - 0.7f, 0.8f, dy - 0.7f, 0f, dy,
+                -0.6f, dy + 0.9f, 0.6f, dy + 0.9f).copyInto(points, i * 10)
+        }
+        val hits = ScrfdFaceDecoder.decode(
+            listOf(ScrfdFaceDecoder.StrideOutputs(32, scores, boxes, points)),
+            0, 0, 640, 640, 640, 640
+        )
+        assertEquals(2, hits.size)
+        val weak = hits.first().copy(scrfdConfidence = 0.53f)
+        val detail = hits.map { it.scaledTo(0.5f, 0.5f) }
+        val upgraded = RecognitionRecovery.mergeGroupDetail(
+            listOf(weak.scaledTo(0.5f, 0.5f)), detail, 640f, 640f
+        )
+        assertEquals(detail, upgraded)
+        assertEquals(detail, RecognitionRecovery.mergeGroupDetail(detail, detail, 640f, 640f))
+        assertTrue(RecognitionRecovery.mergeGroupDetail(
+            listOf(detail.first()), listOf(detail.last().copy(scrfdConfidence = 0.54f)), 640f, 640f
+        ).size == 1)
+        val repeat = hits.first().scaledTo(1f, 1f, offsetX = 3f, offsetY = 2f)
+        for (input in listOf(hits + repeat, (hits + repeat).reversed())) {
+            val fused = FaceClusteringEngine.deduplicateDetectedFaces(
+                input, { it.toNormalizedBox(640f, 640f) }, { it.faceConfidence },
+                canMerge = { a, b -> a.canShareFaceLocation(b) }
+            )
+            assertEquals(2, fused.size)
+            val a = fused[0].toNormalizedBox(640f, 640f)
+            val b = fused[1].toNormalizedBox(640f, 640f)
+            assertTrue(!SubjectVerificationJury.isSameFaceInPhoto(a, b, 0.47f))
+        }
+    }
+
+    @Test
+    fun smallerHeadBehindForegroundSubjectIsNotADuplicateByContainment() {
+        val front = FaceBox(0.20f, 0.20f, 0.60f, 0.70f)
+        val back = FaceBox(0.22f, 0.18f, 0.49f, 0.52f)
+        assertTrue(SubjectVerificationJury.containmentOfSmaller(front, back) > 0.90f)
+        for (sim in listOf(null, 0.25f, 0.47f)) {
+            assertTrue(!SubjectVerificationJury.isSameFaceInPhoto(front, back, sim))
+            assertTrue(!SubjectVerificationJury.isSameFaceInPhoto(back, front, sim))
+        }
+    }
+
+    @Test
+    fun duplicateBoxesCollapseEvenWithABadCropButNeighboursStaySeparate() {
+        val box = FaceBox(0.1f, 0.1f, 0.4f, 0.5f)
+        val shifted = FaceBox(0.12f, 0.13f, 0.41f, 0.51f)
+        val neighbour = FaceBox(0.33f, 0.1f, 0.63f, 0.5f)
+        val detections = listOf(shifted, box, box, neighbour)
+        val kept = SubjectVerificationJury.collapseSamePhotoDuplicates(
+            detections, { it }, { if (it == shifted) face(0f) else face() },
+            { if (it == box) 2f else 1f }
+        )
+        assertEquals(listOf(box, neighbour), kept)
+    }
+
+    @Test
+    fun mirrorNeedsReversedDetailAndStrongIdentityAndHonoursSeparation() {
+        val n = SubjectVerificationJury.MIRROR_CROP_SIZE
+        val left = FaceBox(0.06f, 0.2f, 0.28f, 0.55f)
+        val right = FaceBox(0.72f, 0.3f, 0.86f, 0.52f)
+        val random = java.util.Random(27)
+        val portrait = IntArray(n * n) { random.nextInt(220) * 0x010101 }
+        val reversed = IntArray(n * n) { i ->
+            val x = i % n
+            portrait[i - x + n - 1 - x] + 0x181818
+        }
+        var cropsRead = 0
+        fun collapse(other: IntArray, sim: Float = 0.86f, allowed: Boolean = true) =
+            SubjectVerificationJury.collapseSamePhotoDuplicates(
+                listOf(right, left), { it }, { if (it == left) face() else face(sim) },
+                { if (it == left) 10f else 1f },
+                portraitOf = { cropsRead++; if (it == left) portrait else other },
+                canCollapse = { _, _ -> allowed }
+            )
+        assertEquals(2, collapse(reversed, sim = 0.45f).size)
+        assertEquals(0, cropsRead)
+        assertEquals(listOf(left), collapse(reversed))
+        assertEquals(2, collapse(portrait).size)
+        assertEquals(2, collapse(reversed, allowed = false).size)
+        assertEquals(2, collapse(IntArray(n * n)).size)
+    }
+
+    @Test
+    fun dogRankingIncludesCloseRivalsAndDoesNotUseSparseEvidence() {
+        fun ranking(size: Int, rival: Float): DogProfileMetric.Neighbours {
+            val profiles = List(size) { ClusterCandidate("dog-$it", FloatArray(608), 1, entityKind = PetSpecies.DOG.entityKind) }
+            val result = DogProfileMetric.Neighbours(profiles, DogProfileMetric.GraphCache())
+            for (i in 0 until size) for (j in i + 1 until size) {
+                result.record(i, j, when {
+                    i == 0 && j == 1 -> 0.75f
+                    i == 0 && j == 2 -> rival
+                    else -> 0.49f
+                })
+            }
+            result.rank()
+            return result
+        }
+        assertTrue(ranking(16, 0.68f).supports(0, 1))
+        assertTrue(!ranking(16, 0.68f).supports(0, 1, established = true))
+        assertTrue(!ranking(16, 0.749f).supports(0, 1))
+        assertTrue(!ranking(16, 0.79f).supports(0, 1))
+        assertTrue(!ranking(8, 0.68f).supports(0, 1))
+    }
+
+    @Test
+    fun broadDogProfileCannotWinOnlyBecauseItsViewsWereAveraged() {
+        val profiles = List(16) { i ->
+            val center = FloatArray(608).apply { this[224] = 1f }
+            val views = listOf(-0.6f, 0.6f).map { offset ->
+                center.copyOf().apply { this[224] = 0.8f; this[225] = offset }
+            }
+            ClusterCandidate("dog-$i", center, if (i == 1) 2 else 1,
+                entityKind = PetSpecies.DOG.entityKind,
+                exemplarEmbeddings = if (i == 1) views else listOf(center))
+        }
+        val ranks = DogProfileMetric.Neighbours(profiles, DogProfileMetric.GraphCache())
+        for (i in profiles.indices) for (j in i + 1 until profiles.size) {
+            ranks.record(i, j, when {
+                i == 0 && j == 1 -> .80f
+                i == 0 && j == 2 -> .78f
+                else -> .50f
+            })
+        }
+        ranks.rank()
+        assertTrue(!ranks.supports(0, 1))
+        assertTrue(ranks.supports(0, 2))
+    }
+
+    @Test
+    fun closeDogRivalsNeedAgreementAcrossTheOriginalViews() {
+        val rng = java.util.Random(524L)
+        fun view() = FaceClusteringEngine.l2Normalize(FloatArray(608) { i ->
+            if (i < 224) 0f else rng.nextGaussian().toFloat()
+        })
+        val reference = view()
+        val unrelated = view()
+        fun supported(extra: FloatArray): Boolean {
+            val profiles = List(16) { i ->
+                val views = if (i == 1) listOf(reference, extra, extra) else listOf(reference)
+                ClusterCandidate("dog-$i", reference, views.size, entityKind = PetSpecies.DOG.entityKind,
+                    exemplarEmbeddings = views)
+            }
+            val ranks = DogProfileMetric.Neighbours(profiles, DogProfileMetric.GraphCache())
+            for (i in profiles.indices) for (j in i + 1 until profiles.size) {
+                ranks.record(i, j, when {
+                    i == 0 && j == 1 -> .80f
+                    i < 2 && j == 2 -> .78f
+                    else -> .50f
+                })
+            }
+            ranks.rank()
+            return ranks.supports(0, 1)
+        }
+        assertTrue(supported(reference))
+        assertTrue(!supported(unrelated))
+    }
+
+    @Test
+    fun densityRankingCannotOverrideTwoDogsInOnePhotoOrAUserSeparation() {
+        val rng = java.util.Random(721L)
+        fun view() = FaceClusteringEngine.l2Normalize(FloatArray(608) { i ->
+            if (i < 224) 0f else rng.nextGaussian().toFloat()
+        })
+        fun profile(id: String, vector: FloatArray) = ClusterCandidate(
+            id, vector, 1, entityKind = PetSpecies.DOG.entityKind,
+            exemplarEmbeddings = listOf(vector), photoIds = setOf(id)
+        )
+        val others = List(16) { profile("different-$it", view()) }
+        val dog = profile("dog", view())
+        val otherView = view()
+        val similar = profile("similar", FloatArray(608) { 0.68f * dog.centroid[it] + 0.73f * otherView[it] })
+        fun merge(other: ClusterCandidate) =
+            FaceClusteringEngine.findGlobalGraphConsolidationGroups(others + dog + other)
+        assertEquals(1, merge(similar).size)
+        assertTrue(merge(similar.copy(photoIds = dog.photoIds)).isEmpty())
+        assertTrue(merge(similar.copy(cannotLinkPersonIds = setOf(dog.personId))).isEmpty())
+        assertTrue(merge(similar.copy(negativePrototypes = listOf(dog.centroid))).isEmpty())
+    }
+
+    @Test
+    fun weakBodyOnlyPetWaitsForGraphButConfirmedOrStrongHeadCanMatch() {
+        fun vector(sim: Float, size: Int) = FloatArray(size).apply {
+            this[lastIndex] = sim
+            this[lastIndex - 1] = sqrt(1f - sim * sim)
+        }
+        val query = vector(1f, 608)
+        val head = vector(1f, 384)
+        for (species in listOf(PetSpecies.DOG, PetSpecies.CAT)) {
+            val pet = ClusterCandidate("pet", vector(0.81f, 608), 2, entityKind = species.entityKind,
+                petHeadCentroid = if (species == PetSpecies.CAT) vector(0.87f, 384) else null)
+            fun match(c: ClusterCandidate) = PetRecognitionEngine.findBestMatchingPetCluster(
+                species, query, listOf(c), context = FaceClusteringEngine.PhotoMatchContext(petHeadEmbedding = head)
+            )
+            assertNull(match(pet))
+            assertEquals("pet", match(pet.copy(isNamed = true))?.personId)
+            assertEquals("pet", match(pet.copy(petHeadCentroid = head))?.personId)
+            assertNull(match(pet.copy(petHeadCentroid = head, negativePrototypes = listOf(query))))
+        }
+    }
+
+    @Test
+    fun petBetweenTwoViewsNeedsBothAndAStrongCore() {
+        val dim = PetRecognitionEngine.PET_HYBRID_EMBEDDING_DIM
+        fun view(sim: Float, axis: Int) = FloatArray(dim).apply {
+            val offset = PetRecognitionEngine.PET_EMBEDDING_DIM
+            this[offset] = sim
+            this[offset + axis] = sqrt(1f - sim * sim)
+        }
+        for (species in listOf(PetSpecies.CAT, PetSpecies.DOG)) {
+            val score = PetRecognitionEngine.clusterThresholdFor(dim, species) - 0.012f
+            val views = listOf(view(score, 1), view(score, 2))
+            val pet = ClusterCandidate("pet", FaceClusteringEngine.averageNormalizedEmbeddings(views), 4,
+                entityKind = species.entityKind, prototypes = views.map { FacePrototype(it, sampleCount = 2) })
+            fun match(c: ClusterCandidate) =
+                PetRecognitionEngine.findBestMatchingPetCluster(species, view(1f, 1), listOf(c))
+            assertEquals("pet", match(pet)?.personId)
+            assertNull(match(pet.copy(prototypes = pet.prototypes.take(1))))
+            assertNull(match(pet.copy(prototypes = List(2) { pet.prototypes.first() })))
+            assertNull(match(pet.copy(centroid = view(score, 3))))
+            assertNull(match(pet.copy(negativePrototypes = listOf(view(1f, 1)))))
+        }
+    }
+
+    @Test
+    fun backgroundPullsRespectStrictFloorExclusionsAndRareProfiles() {
+        val rivals = List(40) { index ->
+            ClusterCandidate("other$index", FloatArray(512).apply { this[index + 2] = 1f }, 20)
+        }
+        val person = ClusterCandidate("rare", face(), 4)
+        val unlinked = RetroactiveFaceCandidate("b", "photo", "", face(0.85f), 0.8f)
+        fun pulls(target: ClusterCandidate, f: RetroactiveFaceCandidate) =
+            FaceClusteringEngine.findRetroactiveFacesForAnchorsBatch(rivals + target, rivals + target, listOf(f))
+        assertEquals("rare", pulls(person, unlinked).keys.single())
+        assertTrue(pulls(person.copy(excludedPhotoIds = setOf("photo")), unlinked).isEmpty())
+        assertTrue(pulls(person, unlinked.copy(embedding = face(0.49f))).isEmpty())
+    }
+
+    @Test
+    fun refinementRespectsWholeSourceHistoryAndSamePhotoCompetition() {
+        val anchor = ClusterCandidate("main", face(), 9, photoIds = setOf("together"), memoryId = "m1")
+        val fragment = ClusterCandidate("split", face(), 2, memoryId = "m2")
+        val one = RetroactiveFaceCandidate("f1", "solo", "split", face(0.91f), 0.8f)
+        fun refine(source: ClusterCandidate, faces: List<RetroactiveFaceCandidate> = listOf(one),
+                   rejected: Set<String> = emptySet()) =
+            FaceClusteringEngine.refineUnconfirmedFaceAssignments(listOf(anchor), faces,
+                rejectedPairs = rejected, allClusters = listOf(anchor, source))
+        assertEquals(1, refine(fragment).size)
+        assertTrue(refine(fragment.copy(photoIds = setOf("solo", "together"))).isEmpty())
+        assertTrue(refine(fragment.copy(isFavorite = true)).isEmpty())
+        assertTrue(refine(fragment.copy(isUserMerged = true)).isEmpty())
+        assertTrue(refine(fragment, rejected = setOf(FaceClusteringEngine.canonicalPairKey("m1", "m2"))).isEmpty())
+        assertTrue(refine(fragment, listOf(one, one.copy(faceId = "f2", sourcePersonId = "other"))).isEmpty())
+    }
+
+    @Test
+    fun fragmentedHouseholdDogDoesNotPolluteItsOwnBackgroundDensity() {
+        // 1 household dog fragmented into 8 clusters (s ~ 0.78) + 8 unrelated park dogs (s ~ 0.30) = 16 clusters.
+        // Without the >=25% gallery-share split exclusion, the household dog's own splits inflate density to ~0.58.
+        val profiles = List(16) { i ->
+            ClusterCandidate("dog-$i", FloatArray(608), 1, entityKind = PetSpecies.DOG.entityKind)
+        }
+        val ranks = DogProfileMetric.Neighbours(profiles, DogProfileMetric.GraphCache())
+        for (i in 0 until 16) for (j in i + 1 until 16) {
+            val score = when {
+                i < 8 && j < 8 -> if (i == 0 && j == 1) 0.84f else 0.77f
+                else -> 0.30f
+            }
+            ranks.record(i, j, score, isEligible = true)
+        }
+        ranks.rank()
+        // Only 8 non-split background neighbours exist (< 9), so Neighbours cleanly abstains
+        // instead of manufacturing a polluted density veto against household dog merges.
+        assertTrue(!ranks.hasEvidence(0, 1))
+
+        // With 12 park dogs + 8 household fragments (= 20 clusters), 12 true background neighbours exist;
+        // excluding the household dog's own fragments keeps density at ~0.30 and supports the best merge.
+        val bigProfiles = List(20) { i ->
+            ClusterCandidate("dog-$i", FloatArray(608), 1, entityKind = PetSpecies.DOG.entityKind)
+        }
+        val bigRanks = DogProfileMetric.Neighbours(bigProfiles, DogProfileMetric.GraphCache())
+        for (i in 0 until 20) for (j in i + 1 until 20) {
+            val score = when {
+                i < 8 && j < 8 -> if (i == 0 && j == 1) 0.86f else 0.76f
+                else -> 0.30f
+            }
+            bigRanks.record(i, j, score, isEligible = true)
+        }
+        bigRanks.rank()
+        assertTrue(bigRanks.hasEvidence(0, 1))
+        assertTrue(bigRanks.supports(0, 1))
+    }
+
+    @Test
+    fun realMultiPoseCatWithCoatAndStrongHeadMergesWithoutSyntheticHeadThreshold() {
+        val dim = PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM
+        val breed = PetRecognitionEngine.PET_BREED_SLOTS
+        val coat = PetRecognitionEngine.PET_COAT_SLOTS
+        val spatial = PetRecognitionEngine.PET_SPATIAL_SLOTS
+        val vis = PetRecognitionEngine.PET_EMBEDDING_DIM
+        fun catVec(visSim: Float, spatialSim: Float, axis: Int): FloatArray {
+            val v = FloatArray(dim)
+            // Identical coat slice (coatSim = 1.0), pose-shifted spatial slice (~0.68 < 0.78),
+            // and realistic cross-photo visual body sim (~0.81 < autoTh + 0.09 = 0.875).
+            v[breed] = 0.25f
+            v[breed + coat] = 0.25f * spatialSim
+            v[breed + coat + axis] = 0.25f * sqrt(1f - spatialSim * spatialSim)
+            v[vis] = 0.90f * visSim
+            v[vis + axis] = 0.90f * sqrt(1f - visSim * visSim)
+            return FaceClusteringEngine.l2Normalize(v)
+        }
+        fun headVec(sim: Float, axis: Int): FloatArray = FloatArray(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS).apply {
+            this[0] = sim
+            this[axis] = sqrt(1f - sim * sim)
+        }
+        val vecA = catVec(1f, 1f, 1)
+        val vecB = catVec(0.82f, 0.68f, 2)
+        val headA = headVec(1f, 1)
+        val headB = headVec(0.88f, 2) // Realistic real-photo strong head (< 0.94, >= 0.86)
+        val catA = ClusterCandidate(
+            "catA", vecA, 4, entityKind = PetSpecies.CAT.entityKind,
+            photoIds = setOf("a1", "a2", "a3", "a4"),
+            exemplarEmbeddings = List(4) { vecA },
+            petHeadCentroid = headA, petHeadPrototypes = listOf(headA)
+        )
+        val catB = ClusterCandidate(
+            "catB", vecB, 3, entityKind = PetSpecies.CAT.entityKind,
+            photoIds = setOf("b1", "b2", "b3"),
+            exemplarEmbeddings = List(3) { vecB },
+            petHeadCentroid = headB, petHeadPrototypes = listOf(headB)
+        )
+        assertEquals(1, FaceClusteringEngine.findGlobalGraphConsolidationGroups(listOf(catA, catB)).size)
+        // Without coat agreement, the strict guard still blocks merging two established lookalike cats.
+        val diffCoatB = vecB.copyOf().apply { this[breed] = 0f; this[breed + 1] = 0.25f }
+        assertTrue(
+            FaceClusteringEngine.findGlobalGraphConsolidationGroups(
+                listOf(catA, catB.copy(centroid = diffCoatB, exemplarEmbeddings = List(3) { diffCoatB }))
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun fullBodyLandscapeSubjectsSurviveCrowdCheckAndRouteContradictionsToQwen() {
+        // 5 full-body standing athletes in a landscape shot (small face width ~0.03-0.048, tall body 0.52-0.91)
+        // plus 2 distant spectators (tiny face, low saliency & depth): athletes stay PRIMARY, spectators stay BYSTANDER.
+        val athletes = (0 until 5).map { i ->
+            val x = 0.14f + i * 0.16f
+            FaceClusteringEngine.FaceSalienceInput(
+                index = i,
+                box = FaceBox(x, 0.16f, x + 0.036f, 0.22f),
+                sharpnessScore = 12f,
+                edgeAcuityScore = 26f,
+                rawFeatureNorm = 23f,
+                matchedPersonHeight = 0.65f,
+                absEulerY = if (i % 2 == 0) 20f else 55f,
+                aiSubjectSaliency = 0.84f,
+                aiDepthScore = 0.62f,
+                scenePersonCount = 7,
+                yoloPersonScore = 0.93f
+            )
+        }
+        val bystanders = listOf(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 5, box = FaceBox(0.30f, 0.17f, 0.312f, 0.19f),
+                sharpnessScore = 8f, matchedPersonHeight = 0.25f, aiSubjectSaliency = 0.01f,
+                aiDepthScore = 0.07f, scenePersonCount = 7, yoloPersonScore = 0.90f
+            ),
+            FaceClusteringEngine.FaceSalienceInput(
+                index = 6, box = FaceBox(0.39f, 0.18f, 0.402f, 0.20f),
+                sharpnessScore = 9f, matchedPersonHeight = 0.26f, aiSubjectSaliency = 0.01f,
+                aiDepthScore = 0.06f, scenePersonCount = 7, yoloPersonScore = 0.90f
+            )
+        )
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(athletes + bystanders)
+        athletes.forEach { a ->
+            assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, decisions.getValue(a.index).tier)
+        }
+        bystanders.forEach { b ->
+            assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, decisions.getValue(b.index).tier)
+        }
+
+        // Single dead-center full-body hero in front of a dense crowd stays PRIMARY while crowd stays BYSTANDER.
+        val hero = FaceClusteringEngine.FaceSalienceInput(
+            index = 0, box = FaceBox(0.50f, 0.30f, 0.547f, 0.37f),
+            sharpnessScore = 11f, rawFeatureNorm = 26f, matchedPersonHeight = 0.73f,
+            absEulerY = 27f, aiSubjectSaliency = 0.99f, aiDepthScore = 0.87f,
+            scenePersonCount = 14, yoloPersonScore = 0.95f
+        )
+        val crowd = (1..8).map { i ->
+            val x = 0.06f + (i - 1) * 0.10f
+            FaceClusteringEngine.FaceSalienceInput(
+                index = i, box = FaceBox(x, 0.32f, x + 0.018f, 0.36f),
+                sharpnessScore = 14f, matchedPersonHeight = 0.24f, aiSubjectSaliency = 0.0f,
+                aiDepthScore = 0.24f, scenePersonCount = 14, yoloPersonScore = 0.77f
+            )
+        }
+        val crowdDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(hero) + crowd)
+        assertEquals(FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT, crowdDecisions.getValue(0).tier)
+        crowd.forEach { c ->
+            assertEquals(FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY, crowdDecisions.getValue(c.index).tier)
+        }
+
+        // Symmetric Qwen gate contradiction: Pass-1 distantBystander with high saliency + tall body + depth routes UNCERTAIN.
+        assertEquals(
+            QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN,
+            QwenRoleReasonerCore.classifyFaceGate(
+                beforePrimary = false, isPosedGroup = false, isDistantBystander = true,
+                relW = 0.035f, aiSaliency = 0.71f, aiDepth = 0.44f,
+                sharpness = 12f, matchedPersonHeight = 0.69f, hasNoFg = false, posterCue = false
+            )
+        )
+    }
+
+    @Test
+    fun adaFace101BorderlineConsolidationBandRespectsModelDelta() {
+        val anchor = ClusterCandidate(
+            "a", face(1f), 4, photoIds = setOf("p1", "p2", "p3", "p4"),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        val frag = ClusterCandidate(
+            "b", face(0.36f), 1, photoIds = setOf("p5"),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        // AdaFace IR101 adult delta is -0.02, so 0.36 enters the [0.35, 0.475) verifier candidate band,
+        // whereas legacy GlintR100 (version 0, floor 0.37) excludes 0.36.
+        assertEquals(1, FaceClusteringEngine.findAdaFaceConsolidationCandidates(listOf(anchor, frag)).size)
+        assertTrue(
+            FaceClusteringEngine.findAdaFaceConsolidationCandidates(
+                listOf(anchor.copy(embeddingModelVersion = 0), frag.copy(embeddingModelVersion = 0))
+            ).isEmpty()
+        )
+    }
+
+    private fun unitAxis(dim: Int, axis: Int, sim: Float = 1f, altAxis: Int = (axis + 1) % dim): FloatArray =
+        FloatArray(dim).apply {
+            this[axis] = sim
+            if (sim < 1f) this[altAxis] = sqrt((1f - sim * sim).coerceAtLeast(0f))
+        }
+
+    @Test
+    fun fullBodyAndHeadShouldersCropHelpersRespectPersonBoxAndAspectCap() {
+        // Tall YOLO person box (200x800 in 1000x1000) caps H:W at 2.65:1 anchored at top.
+        val tallPerson = FaceBox(0.40f, 0.10f, 0.60f, 0.90f)
+        val fullCrop = PersonBodyReIdEngine.computeFullBodyCropRect(
+            imgW = 1000, imgH = 1000, personBox = tallPerson,
+            faceLeftPx = 460f, faceTopPx = 120f, faceRightPx = 540f, faceBottomPx = 200f
+        )
+        assertTrue(fullCrop != null)
+        assertTrue("Full-body crop must cover person width (~216px)", fullCrop!!.width in 205..225)
+        assertTrue("Full-body crop must respect 2.65:1 H:W cap", fullCrop.height <= (fullCrop.width * 2.7f).toInt())
+        assertTrue("Full-body crop must anchor at top of person", fullCrop.top <= 100)
+
+        // Fallback without personBox uses face-relative torso patch below chin.
+        val fallbackCrop = PersonBodyReIdEngine.computeFullBodyCropRect(
+            imgW = 1000, imgH = 1000, personBox = null,
+            faceLeftPx = 450f, faceTopPx = 150f, faceRightPx = 550f, faceBottomPx = 250f
+        )
+        assertTrue(fallbackCrop != null && fallbackCrop.top >= 250 && fallbackCrop.height >= 180)
+
+        // Head-and-shoulders framing (~1.8x face box) captures hair above and shoulders below.
+        val hsCrop = PersonBodyReIdEngine.computeHeadAndShouldersCropRect(
+            imgW = 1000, imgH = 1000,
+            faceLeftPx = 450f, faceTopPx = 200f, faceRightPx = 550f, faceBottomPx = 300f
+        )
+        assertTrue(hsCrop != null)
+        assertTrue(hsCrop!!.top < 200 && hsCrop.bottom > 340 && hsCrop.left < 420 && hsCrop.right > 580)
+    }
+
+    @Test
+    fun osn2HeadShouldersCodecRoundTripsAndBoostsCrossDayMatchWithoutTwins() {
+        val osnetA = unitAxis(FaceClusteringEngine.OSNET_TORSO_DIM, 3)
+        val hsvA = unitAxis(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 2)
+        val headA = unitAxis(FaceClusteringEngine.HEAD_SHOULDERS_DIM, 5)
+        val headNear = unitAxis(FaceClusteringEngine.HEAD_SHOULDERS_DIM, 5, sim = 0.88f, altAxis = 6)
+        val osnetDifferentDay = unitAxis(FaceClusteringEngine.OSNET_TORSO_DIM, 20)
+        val hsvDifferentDay = unitAxis(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 10)
+
+        val osn2 = FaceClusteringEngine.combineOsnetHsvAndHeadDescriptor(osnetA, hsvA, headA)
+        assertEquals(FaceClusteringEngine.OSNET_HEAD_COMBINED_DIM, osn2.size)
+        val blob = FaceClusteringEngine.encodeTorsoDescriptor(osn2)
+        assertEquals(4 + FaceClusteringEngine.OSNET_HEAD_COMBINED_DIM, blob.size)
+        val decoded = FaceClusteringEngine.decodeTorsoDescriptor(blob)!!
+        assertEquals(FaceClusteringEngine.OSNET_HEAD_COMBINED_DIM, decoded.size)
+        assertTrue(FaceClusteringEngine.computeTorsoSimilarity(osn2, decoded) > 0.99f)
+        assertTrue(FaceClusteringEngine.computeHsvTorsoSimilarity(osn2, decoded) > 0.99f)
+        assertTrue(FaceClusteringEngine.computeHeadAndShouldersSimilarity(osn2, decoded) > 0.99f)
+
+        // Cross-format compatibility: OSN2 compares against OSN1 via 512-d OSNet slice!
+        val osn1 = FaceClusteringEngine.combineOsnetAndHsvTorso(osnetA, hsvDifferentDay)
+        assertTrue(FaceClusteringEngine.computeTorsoSimilarity(decoded, osn1) > 0.99f)
+
+        // 5 days later: outfit changed completely, face under sunglasses is 0.435 (below 0.46),
+        // but head-and-shoulders (hair/glasses) matches at 0.88 -> rescues match!
+        val dayMs = 86_400_000L
+        val t0 = 1_700_000_000_000L
+        val queryOsn2 = FaceClusteringEngine.combineOsnetHsvAndHeadDescriptor(osnetDifferentDay, hsvDifferentDay, headNear)
+        val alice = ClusterCandidate(
+            personId = "alice", centroid = face(1f), sampleCount = 4, isNamed = true,
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, torsoDescriptor = decoded))
+        )
+        val matched = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = face(0.435f),
+            candidates = listOf(alice),
+            photoEpochMs = t0 + 5L * dayMs,
+            context = PhotoMatchContext(photoEpochMs = t0 + 5L * dayMs, torsoDescriptor = queryOsn2)
+        )
+        assertEquals("alice", matched?.personId)
+
+        // Twin/lookalike head guard: if a 2nd distinct person shares the same head-and-shoulders
+        // within 14 days, ambiguity guard suppresses the multi-day head bonus!
+        val twin = ClusterCandidate(
+            personId = "twin", centroid = unitAxis(512, 10), sampleCount = 4, isNamed = true,
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0 + dayMs, torsoDescriptor = decoded))
+        )
+        assertTrue(
+            FaceClusteringEngine.isMultiDayHeadAmbiguousAcrossPeople(
+                queryOsn2, PhotoMatchContext(photoEpochMs = t0 + 5L * dayMs, torsoDescriptor = queryOsn2), listOf(alice, twin)
+            )
+        )
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = face(0.435f),
+                candidates = listOf(alice, twin),
+                photoEpochMs = t0 + 5L * dayMs,
+                context = PhotoMatchContext(photoEpochMs = t0 + 5L * dayMs, torsoDescriptor = queryOsn2)
+            )
+        )
+    }
+
+    @Test
+    fun globalGraphUniformGuardBlocksMatchingJerseyFalseMerges() {
+        val t0 = 1_700_000_000_000L
+        val jersey = FaceClusteringEngine.combineOsnetAndHsvTorso(
+            unitAxis(FaceClusteringEngine.OSNET_TORSO_DIM, 4),
+            unitAxis(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 1)
+        )
+        val faceA = unitAxis(512, 0)
+        val faceB = unitAxis(512, 0, sim = 0.425f, altAxis = 1) // below pure-face graph borderline (0.435), needs OSNet boost!
+        val faceC = unitAxis(512, 12) // distinct 3rd teammate in the exact same jersey!
+        val playerA = ClusterCandidate(
+            personId = "pA", centroid = faceA, sampleCount = 3,
+            photoIds = setOf("img1", "img2", "img3"),
+            exemplarEmbeddings = List(3) { faceA },
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, albumId = "game", torsoDescriptor = jersey))
+        )
+        val playerB = ClusterCandidate(
+            personId = "pB", centroid = faceB, sampleCount = 2,
+            photoIds = setOf("img4", "img5"),
+            exemplarEmbeddings = List(2) { faceB },
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0 + 600_000L, albumId = "game", torsoDescriptor = jersey))
+        )
+        val playerC = ClusterCandidate(
+            personId = "pC", centroid = faceC, sampleCount = 3,
+            photoIds = setOf("img1", "img6", "img7"), // co-occurs with pA AND has orthogonal face
+            cannotLinkPersonIds = setOf("pA"),
+            exemplarEmbeddings = List(3) { faceC },
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0 + 300_000L, albumId = "game", torsoDescriptor = jersey))
+        )
+        // Unique outfit (2 clusters only): same-outing OSNet rescues borderline 0.44 split.
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(playerA, playerB)).size)
+        // Team jersey worn by distinct 3rd teammate C: uniform guard blocks outfit-boosted merge!
+        assertTrue(FaceClusteringEngine.isClusterPairOutfitAmbiguousInOuting(playerA, playerB, listOf(playerA, playerB, playerC)))
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(playerA, playerB, playerC)).isEmpty())
+        assertTrue(FaceClusteringEngine.findGlobalGraphConsolidationGroups(listOf(playerA, playerB, playerC)).isEmpty())
+
+        // A 3rd split fragment of the SAME person (sim 0.46, non-co-occurring) must NOT trigger false uniform block!
+        val fragA3 = ClusterCandidate(
+            personId = "pA3", centroid = unitAxis(512, 0, sim = 0.46f, altAxis = 2), sampleCount = 1,
+            photoIds = setOf("img9"),
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0 + 900_000L, albumId = "game", torsoDescriptor = jersey))
+        )
+        assertTrue(!FaceClusteringEngine.isClusterPairOutfitAmbiguousInOuting(playerA, playerB, listOf(playerA, playerB, fragA3)))
+    }
+
+    @Test
+    fun rapidBurstSpatialAndDHashTrackingRescuesBlinkWithoutStealingNeighbor() {
+        val t0 = 1_700_000_000_000L
+        val baseHash = 0x55AA_33CC_0F0F_1234L
+        val nearHash = baseHash xor 0x0000_0000_0000_000FL // Hamming distance 4
+        val diffSceneHash = baseHash xor 0xFFFF_FFFFL // Hamming distance 32
+        val boxA = FaceBox(0.30f, 0.25f, 0.42f, 0.41f)
+        val boxSlightShift = FaceBox(0.31f, 0.26f, 0.43f, 0.42f)
+        val boxFar = FaceBox(0.72f, 0.25f, 0.84f, 0.41f)
+
+        val person = ClusterCandidate(
+            personId = "alice", centroid = face(1f), sampleCount = 3, isNamed = true,
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, faceBox = boxA, dHash64 = baseHash))
+        )
+        // 6 seconds later, same framing (dHash=4), overlapping face box -> rescues 0.405 blink!
+        val matched = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = face(0.405f),
+            candidates = listOf(person),
+            photoEpochMs = t0 + 6_000L,
+            context = PhotoMatchContext(photoEpochMs = t0 + 6_000L, faceBox = boxSlightShift, dHash64 = nearHash)
+        )
+        assertEquals("alice", matched?.personId)
+
+        // Different scene (dHash=32), far face box, or >45s later must NOT get burst spatial bonus!
+        assertEquals(
+            0f,
+            FaceClusteringEngine.computeBurstSpatialBonus(
+                FaceClusteringEngine.FaceAgeBand.STANDARD, FaceClusteringEngine.FaceAgeBand.STANDARD,
+                PhotoMatchContext(photoEpochMs = t0 + 6_000L, faceBox = boxSlightShift, dHash64 = diffSceneHash),
+                person, rawVisualSimilarity = 0.405f, arcFace512 = true
+            ),
+            1e-5f
+        )
+        assertEquals(
+            0f,
+            FaceClusteringEngine.computeBurstSpatialBonus(
+                FaceClusteringEngine.FaceAgeBand.STANDARD, FaceClusteringEngine.FaceAgeBand.STANDARD,
+                PhotoMatchContext(photoEpochMs = t0 + 6_000L, faceBox = boxFar, dHash64 = nearHash),
+                person, rawVisualSimilarity = 0.405f, arcFace512 = true
+            ),
+            1e-5f
+        )
+        assertEquals(
+            0f,
+            FaceClusteringEngine.computeBurstSpatialBonus(
+                FaceClusteringEngine.FaceAgeBand.STANDARD, FaceClusteringEngine.FaceAgeBand.STANDARD,
+                PhotoMatchContext(photoEpochMs = t0 + 90_000L, faceBox = boxSlightShift, dHash64 = nearHash),
+                person, rawVisualSimilarity = 0.405f, arcFace512 = true
+            ),
+            1e-5f
+        )
+    }
+
+    @Test
+    fun outingCliqueProcessOfEliminationResolvesSoleMissingCompanion() {
+        val t0 = 1_700_000_000_000L
+        val momVec = unitAxis(512, 0)
+        val dadVec = unitAxis(512, 5)
+        val bobVec = unitAxis(512, 10)
+        val bobTurned = unitAxis(512, 10, sim = 0.425f, altAxis = 11) // below 0.46 threshold alone
+        val strangerVec = unitAxis(512, 10, sim = 0.25f, altAxis = 12) // below 0.35 clique visual floor
+
+        val mom = ClusterCandidate(
+            personId = "mom", centroid = momVec, sampleCount = 5, isNamed = true,
+            companionAdultCounts = mapOf("dad" to 4, "bob" to 2),
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, albumId = "dinner"))
+        )
+        val dad = ClusterCandidate(
+            personId = "dad", centroid = dadVec, sampleCount = 5, isNamed = true,
+            companionAdultCounts = mapOf("mom" to 4, "bob" to 2),
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, albumId = "dinner"))
+        )
+        val bob = ClusterCandidate(
+            personId = "bob", centroid = bobVec, sampleCount = 3, isNamed = true,
+            companionAdultCounts = mapOf("mom" to 2, "dad" to 2),
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, albumId = "dinner"))
+        )
+        val dinnerTime = t0 + 10L * 60_000L
+        val ctx = PhotoMatchContext(photoEpochMs = dinnerTime, albumId = "dinner")
+
+        // Wave 1 locks Mom & Dad; Wave 2 resolves sole missing outing companion Bob at 0.425!
+        val result = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                PhotoFaceForAssignment(0, momVec, 0.9f, photoEpochMs = dinnerTime, context = ctx),
+                PhotoFaceForAssignment(1, dadVec, 0.9f, photoEpochMs = dinnerTime, context = ctx),
+                PhotoFaceForAssignment(2, bobTurned, 0.7f, photoEpochMs = dinnerTime, context = ctx)
+            ),
+            candidates = listOf(mom, dad, bob)
+        )
+        assertEquals("mom", result[0]?.personId)
+        assertEquals("dad", result[1]?.personId)
+        assertEquals("bob", result[2]?.personId)
+
+        // Stranger at 0.25 must NEVER be falsely assigned to Bob by elimination!
+        val strangerResult = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                PhotoFaceForAssignment(0, momVec, 0.9f, photoEpochMs = dinnerTime, context = ctx),
+                PhotoFaceForAssignment(1, dadVec, 0.9f, photoEpochMs = dinnerTime, context = ctx),
+                PhotoFaceForAssignment(2, strangerVec, 0.7f, photoEpochMs = dinnerTime, context = ctx)
+            ),
+            candidates = listOf(mom, dad, bob)
+        )
+        assertNull(strangerResult[2])
+
+        // If a 2nd missing outing clique member is ALSO visually plausible (>= 0.24 to bobTurned,
+        // without being an exact match), elimination refuses!
+        val daveVec = FloatArray(512).apply {
+            for (k in indices) this[k] = 0.34f * bobTurned[k]
+            this[13] = sqrt(1f - 0.34f * 0.34f)
+        }
+        val dave = ClusterCandidate(
+            personId = "dave", centroid = daveVec, sampleCount = 3, isNamed = true,
+            companionAdultCounts = mapOf("mom" to 2, "dad" to 2),
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, albumId = "dinner"))
+        )
+        val ambiguousClique = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(
+                PhotoFaceForAssignment(0, momVec, 0.9f, photoEpochMs = dinnerTime, context = ctx),
+                PhotoFaceForAssignment(1, dadVec, 0.9f, photoEpochMs = dinnerTime, context = ctx),
+                PhotoFaceForAssignment(2, bobTurned, 0.7f, photoEpochMs = dinnerTime, context = ctx)
+            ),
+            candidates = listOf(mom, dad, bob, dave)
+        )
+        assertNull(ambiguousClique[2])
+    }
+
+    @Test
+    fun petOwnerCoOccurrenceHelpsAdultWithoutEverBridgingYouthSiblings() {
+        val adult = PersonClusterEntity("adult_1", name = "Alex", centroidBlob = ByteArray(4), sampleCount = 5, updatedAtEpochMs = 1L)
+        val childA = PersonClusterEntity("kid_a", name = "Leo", centroidBlob = ByteArray(4), sampleCount = 5, updatedAtEpochMs = 1L, ageBand = PersonClusterEntity.AGE_YOUNG_CHILD)
+        val dogMax = PersonClusterEntity("dog_max", name = "Max", centroidBlob = ByteArray(4), sampleCount = 4, updatedAtEpochMs = 1L, entityKind = PersonClusterEntity.KIND_PET_DOG)
+        val strayDog = PersonClusterEntity("dog_stray", name = "", centroidBlob = ByteArray(4), sampleCount = 1, updatedAtEpochMs = 1L, entityKind = PersonClusterEntity.KIND_PET_DOG)
+
+        val lightFaces = listOf(
+            LightFaceRow("f1", "p1", "adult_1", 0.9f, null),
+            LightFaceRow("f2", "p1", "dog_max", 0.9f, null),
+            LightFaceRow("f3", "p2", "adult_1", 0.9f, null),
+            LightFaceRow("f4", "p2", "dog_max", 0.9f, null),
+            LightFaceRow("f5", "p3", "kid_a", 0.9f, null),
+            LightFaceRow("f6", "p3", "dog_max", 0.9f, null),
+            LightFaceRow("f7", "p4", "adult_1", 0.9f, null),
+            LightFaceRow("f8", "p4", "dog_stray", 0.9f, null)
+        )
+        val petCounts = SmartRecognitionManager.computeCompanionPetCountsByPersonId(
+            listOf(adult, childA, dogMax, strayDog), lightFaces
+        )
+        assertEquals(2, petCounts["adult_1"]?.get("dog_max"))
+        assertNull("Unestablished 1-photo stray pet must not enter companionPetCounts", petCounts["adult_1"]?.get("dog_stray"))
+        assertNull("Youth clusters must NEVER receive companionPetCounts (protects siblings!)", petCounts["kid_a"])
+
+        // Online bonus: adult walking own dog gets +0.025f; youth NEVER gets pet-owner bonus!
+        val adultCand = ClusterCandidate(
+            "adult_1", face(1f), 5, isNamed = true, companionPetCounts = mapOf("dog_max" to 3)
+        )
+        val adultBonus = FaceClusteringEngine.computeContextSimilarityBonus(
+            FaceClusteringEngine.FaceAgeBand.STANDARD, FaceClusteringEngine.FaceAgeBand.STANDARD,
+            PhotoMatchContext(coOccurringPetIds = setOf("dog_max")), adultCand, rawVisualSimilarity = 0.42f, embeddingDim = 512
+        )
+        assertEquals(FaceClusteringEngine.MAX_PET_OWNER_BONUS, adultBonus, 1e-4f)
+
+        val childCand = ClusterCandidate(
+            "kid_a", face(1f), 5, ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            companionPetCounts = mapOf("dog_max" to 5)
+        )
+        val childBonus = FaceClusteringEngine.computeContextSimilarityBonus(
+            FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            PhotoMatchContext(coOccurringPetIds = setOf("dog_max")), childCand, rawVisualSimilarity = 0.54f, embeddingDim = 512
+        )
+        assertEquals(0f, childBonus, 1e-5f)
+    }
+
+    @Test
+    fun chronologicalBoundaryBridgingConnectsGrowthSplitsWhileProtectingSameEraSiblings() {
+        val day = 86_400_000L
+        val t2021 = 1_609_459_200_000L
+        val vEarly = unitAxis(512, 0)
+        val vBoundaryA = unitAxis(512, 1)
+        val vBoundaryB = unitAxis(512, 1, sim = 0.50f, altAxis = 2)
+        val vLate = unitAxis(512, 3)
+
+        // Leo 2021-2022 (overall centroid skewed to early baby era, late boundary proto at Dec 2022)
+        val leoEarly = ClusterCandidate(
+            personId = "leo_2021", centroid = vEarly, sampleCount = 4, isNamed = true,
+            photoIds = setOf("e1", "e2", "e3", "e4"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            minPhotoEpochMs = t2021, maxPhotoEpochMs = t2021 + 365L * day,
+            prototypes = listOf(
+                FacePrototype(vEarly, FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, t2021, t2021 + 60L * day, 3),
+                FacePrototype(vBoundaryA, FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, t2021 + 330L * day, t2021 + 365L * day, 2)
+            ),
+            companionAdultCounts = mapOf("mom" to 4, "dad" to 4)
+        )
+        // Leo 2023-2024 (starts 7 months after Dec 2022 -> early boundary proto matches Dec 2022!)
+        val leoLater = ClusterCandidate(
+            personId = "leo_2023", centroid = vLate, sampleCount = 4, isNamed = false,
+            photoIds = setOf("l1", "l2", "l3", "l4"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            minPhotoEpochMs = t2021 + 575L * day, maxPhotoEpochMs = t2021 + 900L * day,
+            prototypes = listOf(
+                FacePrototype(vBoundaryB, FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, t2021 + 575L * day, t2021 + 610L * day, 2),
+                FacePrototype(vLate, FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, t2021 + 850L * day, t2021 + 900L * day, 3)
+            ),
+            companionAdultCounts = mapOf("mom" to 4, "dad" to 4)
+        )
+        val bridge = FaceClusteringEngine.bestChronologicalBoundarySimilarity(leoEarly, leoLater)
+        assertTrue(bridge != null)
+        assertEquals(0.50f, bridge!!.boundarySimilarity, 0.01f)
+        assertEquals("leo_2021", bridge.olderPersonId)
+
+        val suggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(leoEarly, leoLater))
+        assertEquals(1, suggestions.size)
+        assertEquals(FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE, suggestions.single().reason)
+
+        // Same-era overlapping siblings OR co-occurring clusters OR reversed age progression return null!
+        val sameEraSib = leoLater.copy(
+            personId = "sib", minPhotoEpochMs = t2021 + 10L * day, maxPhotoEpochMs = t2021 + 350L * day
+        )
+        assertNull(FaceClusteringEngine.bestChronologicalBoundarySimilarity(leoEarly, sameEraSib))
+        assertNull(FaceClusteringEngine.bestChronologicalBoundarySimilarity(leoEarly, leoLater.copy(photoIds = setOf("e1"))))
+        assertNull(
+            FaceClusteringEngine.bestChronologicalBoundarySimilarity(
+                leoEarly.copy(ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD),
+                leoLater
+            )
+        )
+    }
+
+    @Test
+    fun noFaceBodyLinkingMatchesUniqueOutingPersonAndRejectsUniformsAndCrossDay() {
+        val t0 = 1_700_000_000_000L
+        val outfitAlice = FaceClusteringEngine.combineOsnetAndHsvTorso(
+            unitAxis(FaceClusteringEngine.OSNET_TORSO_DIM, 2),
+            unitAxis(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 3)
+        )
+        val outfitAliceBack = FaceClusteringEngine.combineOsnetAndHsvTorso(
+            unitAxis(FaceClusteringEngine.OSNET_TORSO_DIM, 2, sim = 0.88f, altAxis = 3),
+            unitAxis(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 3, sim = 0.86f, altAxis = 4)
+        )
+        val outfitBob = FaceClusteringEngine.combineOsnetAndHsvTorso(
+            unitAxis(FaceClusteringEngine.OSNET_TORSO_DIM, 15),
+            unitAxis(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 12)
+        )
+        val outfitBobBack = FaceClusteringEngine.combineOsnetAndHsvTorso(
+            unitAxis(FaceClusteringEngine.OSNET_TORSO_DIM, 15, sim = 0.87f, altAxis = 16),
+            unitAxis(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 12, sim = 0.85f, altAxis = 13)
+        )
+        val alice = ClusterCandidate(
+            personId = "alice", centroid = unitAxis(512, 0), sampleCount = 4, isNamed = true,
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, albumId = "beach", torsoDescriptor = outfitAlice))
+        )
+        val bob = ClusterCandidate(
+            personId = "bob", centroid = unitAxis(512, 1), sampleCount = 4, isNamed = true,
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, albumId = "beach", torsoDescriptor = outfitBob))
+        )
+        val obsAlice = FaceClusteringEngine.UnmatchedBodyObservation(0, FaceBox(0.2f, 0.2f, 0.45f, 0.9f), outfitAliceBack)
+        val obsBob = FaceClusteringEngine.UnmatchedBodyObservation(1, FaceBox(0.6f, 0.2f, 0.85f, 0.9f), outfitBobBack)
+
+        // 1. Two turned-away people at sunset 10 minutes later link 1-to-1 cleanly!
+        val matched = FaceClusteringEngine.matchUnmatchedBodiesToOutingPeople(
+            bodies = listOf(obsAlice, obsBob),
+            photoEpochMs = t0 + 10L * 60_000L,
+            candidates = listOf(alice, bob),
+            albumId = "beach"
+        )
+        assertEquals(2, matched.size)
+        assertEquals("alice", matched.first { it.bodyIndex == 0 }.personId)
+        assertEquals("bob", matched.first { it.bodyIndex == 1 }.personId)
+
+        // 2. Different day (24h later): MUST refuse!
+        assertTrue(
+            FaceClusteringEngine.matchUnmatchedBodiesToOutingPeople(
+                bodies = listOf(obsAlice),
+                photoEpochMs = t0 + 24L * 3_600_000L,
+                candidates = listOf(alice, bob),
+                albumId = "beach"
+            ).isEmpty()
+        )
+
+        // 3. Matching outfits in the outing (Bob wearing Alice's jacket): MUST refuse!
+        val bobSameJacket = bob.copy(
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, albumId = "beach", torsoDescriptor = outfitAlice))
+        )
+        assertTrue(
+            FaceClusteringEngine.matchUnmatchedBodiesToOutingPeople(
+                bodies = listOf(obsAlice),
+                photoEpochMs = t0 + 10L * 60_000L,
+                candidates = listOf(alice, bobSameJacket),
+                albumId = "beach"
+            ).isEmpty()
+        )
+
+        // 4. Person already facing camera in THIS photo: never double-linked!
+        assertTrue(
+            FaceClusteringEngine.matchUnmatchedBodiesToOutingPeople(
+                bodies = listOf(obsAlice),
+                photoEpochMs = t0 + 10L * 60_000L,
+                candidates = listOf(alice, bob),
+                albumId = "beach",
+                alreadyUsedPersonIds = setOf("alice")
+            ).isEmpty()
+        )
+
+        // 5. Wrong HSV color despite high OSNet: MUST refuse!
+        val wrongHsv = FaceClusteringEngine.combineOsnetAndHsvTorso(
+            unitAxis(FaceClusteringEngine.OSNET_TORSO_DIM, 2, sim = 0.88f, altAxis = 3),
+            unitAxis(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM, 20) // orthogonal HSV!
+        )
+        assertTrue(
+            FaceClusteringEngine.matchUnmatchedBodiesToOutingPeople(
+                bodies = listOf(obsAlice.copy(torsoDescriptor = wrongHsv)),
+                photoEpochMs = t0 + 10L * 60_000L,
+                candidates = listOf(alice, bob),
+                albumId = "beach"
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun frontCameraSelfieOwnerPriorHelpsOwnerWithoutBiasingSharedDevicesOrFriends() {
+        val owner = ClusterCandidate("owner", unitAxis(512, 0), sampleCount = 10, isNamed = true)
+        val partner = ClusterCandidate("partner", unitAxis(512, 10), sampleCount = 10, isNamed = true)
+        val child = ClusterCandidate(
+            "child", unitAxis(512, 20), sampleCount = 10,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD
+        )
+
+        // Personal phone (30 owner selfies vs 5 partner selfies -> 85.7%, 6x lead) identifies owner.
+        val detectedOwner = FaceClusteringEngine.detectPrimarySelfieOwnerId(
+            mapOf("owner" to 30, "partner" to 5), listOf(owner, partner, child)
+        )
+        assertEquals("owner", detectedOwner)
+
+        // Shared family tablet (20 vs 18 -> 52.6%, < 2.5x lead) must return null!
+        assertNull(
+            FaceClusteringEngine.detectPrimarySelfieOwnerId(
+                mapOf("owner" to 20, "partner" to 18), listOf(owner, partner)
+            )
+        )
+
+        // Owner wearing sunglasses in front-camera selfie at 0.435 (below 0.46) matches owner!
+        val ownerSunglasses = unitAxis(512, 0, sim = 0.435f, altAxis = 1)
+        val selfieCtx = PhotoMatchContext(isFrontCameraSelfie = true, primarySelfieOwnerId = "owner")
+        assertEquals(
+            "owner",
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = ownerSunglasses, candidates = listOf(owner, partner), context = selfieCtx
+            )?.personId
+        )
+        // Partner borrowing phone matches partner, and stranger at 0.15 stays null!
+        assertEquals(
+            "partner",
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = unitAxis(512, 10, sim = 0.72f, altAxis = 11),
+                candidates = listOf(owner, partner), context = selfieCtx
+            )?.personId
+        )
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = unitAxis(512, 0, sim = 0.15f, altAxis = 30),
+                candidates = listOf(owner, partner), context = selfieCtx
+            )
+        )
+        // Youth never receives selfie owner prior!
+        assertEquals(
+            0f,
+            FaceClusteringEngine.computeContextSimilarityBonus(
+                FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+                PhotoMatchContext(isFrontCameraSelfie = true, primarySelfieOwnerId = "child"),
+                child, rawVisualSimilarity = 0.54f, embeddingDim = 512
+            ),
+            1e-5f
+        )
+    }
+
+    @Test
+    fun recurringHomeLocationsRequireMultipleDaysAndProtectLookalikeHousemates() {
+        val day = 86_400_000L
+        val t0 = 1_700_000_000_000L
+        val homeLat = 52.3702
+        val homeLon = 4.8952
+        val parisLat = 48.8584
+        val parisLon = 2.2945
+
+        val detected = FaceClusteringEngine.detectRecurringHomeLocations(
+            mapOf(
+                // 6 photos across 3 distinct days at home -> qualifies!
+                "alice" to listOf(
+                    Triple(homeLat, homeLon, t0),
+                    Triple(homeLat + 0.0001, homeLon, t0),
+                    Triple(homeLat, homeLon + 0.0001, t0 + day),
+                    Triple(homeLat - 0.0001, homeLon, t0 + day),
+                    Triple(homeLat, homeLon, t0 + 5L * day),
+                    Triple(homeLat, homeLon, t0 + 10L * day),
+                    // 8 photos on ONE single vacation day at Eiffel Tower -> MUST NOT qualify as home!
+                    Triple(parisLat, parisLon, t0 + 20L * day),
+                    Triple(parisLat, parisLon, t0 + 20L * day + 60_000L),
+                    Triple(parisLat, parisLon, t0 + 20L * day + 120_000L),
+                    Triple(parisLat, parisLon, t0 + 20L * day + 180_000L),
+                    Triple(parisLat, parisLon, t0 + 20L * day + 240_000L),
+                    Triple(parisLat, parisLon, t0 + 20L * day + 300_000L),
+                    Triple(parisLat, parisLon, t0 + 20L * day + 360_000L),
+                    Triple(parisLat, parisLon, t0 + 20L * day + 420_000L)
+                )
+            )
+        )
+        val anchors = detected["alice"].orEmpty()
+        assertEquals(1, anchors.size)
+        assertTrue(FaceClusteringEngine.gpsDistanceMeters(anchors[0].latitude, anchors[0].longitude, homeLat, homeLon) < 50.0)
+
+        // Adult at home (rawSim 0.44, below 0.46) gets +0.024f home prior -> matches!
+        val alice = ClusterCandidate("alice", unitAxis(512, 0), sampleCount = 6, isNamed = true, recurringLocations = anchors)
+        val homeCtx = PhotoMatchContext(latitude = homeLat, longitude = homeLon)
+        assertEquals(
+            "alice",
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = unitAxis(512, 0, sim = 0.44f, altAxis = 1), candidates = listOf(alice), context = homeCtx
+            )?.personId
+        )
+
+        // Lookalike adult roommate/sibling living at the EXACT same home (>= 0.34 for both) suppresses home prior!
+        val queryFace = unitAxis(512, 0, sim = 0.44f, altAxis = 1)
+        val lookalikeVec = FloatArray(512).apply {
+            for (k in indices) this[k] = 0.36f * queryFace[k]
+            this[25] = sqrt(1f - 0.36f * 0.36f)
+        }
+        val roommate = ClusterCandidate("roommate", lookalikeVec, sampleCount = 6, isNamed = true, recurringLocations = anchors)
+        assertNull(
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = queryFace, candidates = listOf(alice, roommate), context = homeCtx
+            )
+        )
+
+        // Youth child living at the same home NEVER gets home prior (protects siblings)!
+        val kid = ClusterCandidate(
+            "kid", unitAxis(512, 5), sampleCount = 6,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, recurringLocations = anchors
+        )
+        assertEquals(
+            0f,
+            FaceClusteringEngine.computeContextSimilarityBonus(
+                FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+                homeCtx, kid, rawVisualSimilarity = 0.54f, embeddingDim = 512
+            ),
+            1e-5f
+        )
+    }
+
+    @Test
+    fun petHomeVenueAndPetToPetCoOccurrenceRescueHomeShotsWhileGuardingLookalikePets() {
+        val homeLat = 52.3702
+        val homeLon = 4.8952
+        val homeAnchor = FaceClusteringEngine.GeoAnchor(homeLat, homeLon, photoCount = 12, distinctDays = 6)
+
+        val dim = PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM
+        val breed = PetRecognitionEngine.PET_BREED_SLOTS
+        val coat = PetRecognitionEngine.PET_COAT_SLOTS
+        val visStart = PetRecognitionEngine.PET_EMBEDDING_DIM
+        fun dogVec(visCos: Float, altAxis: Int = 1, coatAxis: Int = 0): FloatArray = FloatArray(dim).apply {
+            this[breed + coatAxis] = 0.25f
+            this[breed + coat] = 0.20f
+            val visMag = sqrt((1f - 0.25f * 0.25f - 0.20f * 0.20f).coerceAtLeast(0.1f))
+            this[visStart] = visCos * visMag
+            if (visCos < 1f) this[visStart + altAxis] = sqrt((1f - visCos * visCos).coerceAtLeast(0f)) * visMag
+        }
+        val maxVec = dogVec(1f)
+        val maxHomeShot = dogVec(0.595f, altAxis = 2) // coat matches (~1.0), overall cosine ~0.636 (below 0.660 dog cluster thr!)
+        val dogMax = ClusterCandidate(
+            "dog_max", maxVec, sampleCount = 6, isNamed = true,
+            entityKind = PetSpecies.DOG.entityKind,
+            recurringLocations = listOf(homeAnchor),
+            companionPetCounts = mapOf("cat_luna" to 5)
+        )
+        // Confirm it fails without home GPS, then matches cleanly WITH home GPS prior (+0.030)!
+        assertNull(PetRecognitionEngine.findBestMatchingPetCluster(PetSpecies.DOG, maxHomeShot, listOf(dogMax)))
+        val homeMatched = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetSpecies.DOG,
+            embedding = maxHomeShot,
+            candidates = listOf(dogMax),
+            context = PhotoMatchContext(latitude = homeLat, longitude = homeLon)
+        )
+        assertEquals("dog_max", homeMatched?.personId)
+
+        // Two same-species, same-coat dogs living at the EXACT same home -> home prior suppressed!
+        val dogTwin = ClusterCandidate(
+            "dog_twin", dogVec(0.55f, altAxis = 4, coatAxis = 0), sampleCount = 6, isNamed = true,
+            entityKind = PetSpecies.DOG.entityKind,
+            recurringLocations = listOf(homeAnchor)
+        )
+        val twinHomeBonusSuppressed = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetSpecies.DOG,
+            embedding = maxHomeShot,
+            candidates = listOf(dogMax, dogTwin),
+            context = PhotoMatchContext(latitude = homeLat, longitude = homeLon)
+        )
+        assertNull(twinHomeBonusSuppressed)
+
+        // Household pet-to-pet co-occurrence: Max pictured with established housemate Luna gets +0.020!
+        val petToPetBonus = PetRecognitionEngine.computePetContextBonus(
+            context = PhotoMatchContext(coOccurringPetIds = setOf("cat_luna")),
+            candidate = dogMax,
+            rawVisualSimilarity = 0.77f,
+            embeddingDim = dim,
+            species = PetSpecies.DOG,
+            coatSimilarity = 0.90f
+        )
+        assertEquals(0.020f, petToPetBonus, 1e-4f)
+    }
+
+    @Test
+    fun videoTrackPoolingLiftsNoisyPerFrameEmbeddingsAndBlocksMixedTracks() {
+        val aliceVec = unitAxis(512, 0)
+        val alice = ClusterCandidate("alice", aliceVec, sampleCount = 5, isNamed = true)
+        val bob = ClusterCandidate("bob", unitAxis(512, 40), sampleCount = 5, isNamed = true)
+
+        // 3 noisy video keyframes of Alice: each individually scores ONLY 0.42 against Alice
+        // (below 0.46 single-frame threshold!), with partially shared clip pose (axis 1) +
+        // independent per-frame motion noise (axes 2, 3, 4) so intra-video pairwise sim >= 0.62!
+        fun noisyAliceFrame(frameIdx: Int, noiseAxis: Int): FaceClusteringEngine.VideoTrackObservation {
+            val v = FloatArray(512).apply {
+                this[0] = 0.42f // true identity component -> individually < 0.46!
+                this[1] = 0.66f // shared lighting/angle within the video clip (0.42^2 + 0.66^2 = 0.612)
+                this[noiseAxis] = sqrt((1f - 0.42f * 0.42f - 0.66f * 0.66f).coerceAtLeast(0f))
+            }
+            return FaceClusteringEngine.VideoTrackObservation(frameIdx, 0, v, qualityScore = 0.65f, rawFeatureNorm = 20f)
+        }
+        val f0 = noisyAliceFrame(0, 2)
+        val f1 = noisyAliceFrame(1, 3)
+        val f2 = noisyAliceFrame(2, 4)
+        // Confirm each individual frame fails single-frame matching alone!
+        assertNull(FaceClusteringEngine.findBestMatchingCluster(f0.embedding, listOf(alice, bob)))
+        assertNull(FaceClusteringEngine.findBestMatchingCluster(f1.embedding, listOf(alice, bob)))
+
+        // Track pooling averages out the independent motion noise -> cosine jumps > 0.50 -> clean match!
+        val pooled = FaceClusteringEngine.matchPooledVideoTracks(
+            observations = listOf(f0, f1, f2),
+            candidates = listOf(alice, bob)
+        )
+        assertEquals(1, pooled.size)
+        assertEquals("alice", pooled.single().personId)
+        assertEquals(3, pooled.single().memberFrameCount)
+
+        // Single-frame observation alone never pools; alreadyUsedPersonIds never double-matches!
+        assertTrue(FaceClusteringEngine.matchPooledVideoTracks(listOf(f0), listOf(alice, bob)).isEmpty())
+        assertTrue(
+            FaceClusteringEngine.matchPooledVideoTracks(
+                listOf(f0, f1, f2), listOf(alice, bob), alreadyUsedPersonIds = setOf("alice")
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun videoPetTrackPoolingFusesMultiFramePetViewsWithCoatProtection() {
+        val dim = PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM
+        val breed = PetRecognitionEngine.PET_BREED_SLOTS
+        val coat = PetRecognitionEngine.PET_COAT_SLOTS
+        val visStart = PetRecognitionEngine.PET_EMBEDDING_DIM
+        val catTrue = FloatArray(dim).apply {
+            this[breed] = 0.25f
+            this[breed + coat] = 0.20f
+            this[visStart] = sqrt(1f - 0.25f * 0.25f - 0.20f * 0.20f)
+        }
+        val luna = ClusterCandidate("luna", catTrue, sampleCount = 5, isNamed = true, entityKind = PetSpecies.CAT.entityKind)
+
+        fun noisyCatFrame(frameIdx: Int, noiseAxis: Int): FaceClusteringEngine.VideoTrackObservation {
+            val v = FloatArray(dim).apply {
+                this[breed] = 0.25f
+                this[breed + coat] = 0.20f
+                val visMag = sqrt(1f - 0.25f * 0.25f - 0.20f * 0.20f)
+                this[visStart] = 0.67f * visMag // individually ~0.704 total (< 0.745 cat cluster thr!)
+                this[visStart + 1] = 0.52f * visMag // pairwise intra-video cosine ~0.748 (>= 0.72)
+                this[visStart + noiseAxis] = sqrt(1f - 0.67f * 0.67f - 0.52f * 0.52f) * visMag
+            }
+            return FaceClusteringEngine.VideoTrackObservation(frameIdx, 0, v, qualityScore = 0.65f)
+        }
+        val d0 = noisyCatFrame(0, 2)
+        val d1 = noisyCatFrame(1, 3)
+        val d2 = noisyCatFrame(2, 4)
+        assertNull(PetRecognitionEngine.findBestMatchingPetCluster(PetSpecies.CAT, d0.embedding, listOf(luna)))
+
+        val pooledPets = PetRecognitionEngine.matchPooledVideoPetTracks(
+            species = PetSpecies.CAT,
+            observations = listOf(d0, d1, d2),
+            candidates = listOf(luna)
+        )
+        assertEquals(1, pooledPets.size)
+        assertEquals("luna", pooledPets.single().personId)
+        assertEquals(3, pooledPets.single().memberFrameCount)
+    }
+
+    @Test
+    fun videoTrackPoolingNeverAttachesBlurredVideoTrackToYouthCluster() {
+        val kidVec = unitAxis(512, 0)
+        val kid = ClusterCandidate(
+            "kid_1", kidVec, sampleCount = 6, isNamed = true,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD
+        )
+        fun frameObs(frameIdx: Int, noiseAxis: Int): FaceClusteringEngine.VideoTrackObservation {
+            val v = FloatArray(512).apply {
+                this[0] = 0.62f
+                this[1] = 0.50f
+                this[noiseAxis] = sqrt((1f - 0.62f * 0.62f - 0.50f * 0.50f).coerceAtLeast(0f))
+            }
+            return FaceClusteringEngine.VideoTrackObservation(frameIdx, 0, v, qualityScore = 0.65f, rawFeatureNorm = 20f)
+        }
+        val pooled = FaceClusteringEngine.matchPooledVideoTracks(
+            observations = listOf(frameObs(0, 2), frameObs(1, 3), frameObs(2, 4)),
+            candidates = listOf(kid)
+        )
+        assertTrue("Pooled video tracks must never attach to youth clusters", pooled.isEmpty())
+    }
+
+    @Test
+    fun onlineLvFaceSecondOpinionRescuesAdaFace101NearMissesAndBlocksImpostors() {
+        val alice = ClusterCandidate(
+            personId = "alice_ada101",
+            centroid = unitAxis(512, 0),
+            sampleCount = 6,
+            isNamed = true,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        // Adult threshold for AdaFace-IR101 is 0.44f (0.46 - 0.02); 0.425f is a narrow miss.
+        val nearMiss = PhotoFaceForAssignment(
+            faceIndex = 0,
+            embedding = unitAxis(512, 0, sim = 0.425f, altAxis = 1),
+            qualityScore = 0.78f
+        )
+        assertNull(FaceClusteringEngine.findBestMatchingCluster(nearMiss.embedding, listOf(alice)))
+
+        // Confirmed by LVFace ViT at 0.50f -> rescued!
+        val rescued = FaceSecondOpinion.retry(
+            face = nearMiss,
+            others = listOf(nearMiss),
+            candidates = listOf(alice),
+            unavailable = emptySet(),
+            rejectedPairs = emptySet(),
+            minSecondOpinionSim = FaceSecondOpinion.LVFACE_MIN_SECOND_OPINION_SIM,
+            minDualConsensusScore = FaceSecondOpinion.LVFACE_MIN_DUAL_CONSENSUS_SCORE
+        ) { 0.50f }
+        assertEquals("alice_ada101", rescued?.personId)
+
+        // Rejected when LVFace ViT disagrees (impostor at 0.41f)
+        val rejected = FaceSecondOpinion.retry(
+            face = nearMiss,
+            others = listOf(nearMiss),
+            candidates = listOf(alice),
+            unavailable = emptySet(),
+            rejectedPairs = emptySet(),
+            minSecondOpinionSim = FaceSecondOpinion.LVFACE_MIN_SECOND_OPINION_SIM,
+            minDualConsensusScore = FaceSecondOpinion.LVFACE_MIN_DUAL_CONSENSUS_SCORE
+        ) { 0.41f }
+        assertNull(rejected)
+    }
+
+    @Test
+    fun qwenPairJudgeNeverAutoMergesYouthPairsWhileStillSuppressingClearMismatches() {
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(
+                pSame = 0.96f,
+                isPet = false,
+                isCrossAgeOrMultiYearBridge = false,
+                rawSim = 0.58f,
+                hasSamePhotoConflict = false,
+                isYouthPair = true
+            )
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.SUPPRESS_PROMPT,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(
+                pSame = 0.14f,
+                isPet = false,
+                isCrossAgeOrMultiYearBridge = false,
+                rawSim = 0.48f,
+                hasSamePhotoConflict = false,
+                isYouthPair = true
+            )
+        )
+    }
+
+    @Test
+    fun personalLibraryCalibratorDisambiguatesThreeSiblingsAndProtectsYouth() {
+        PersonalLibraryCalibrator.clearCache()
+        // Construct 3 correlated siblings sharing a strong family axis (axis 0) with individual axes (1, 2, 3)
+        fun siblingVec(uniqueAxis: Int): FloatArray = FloatArray(512).apply {
+            this[0] = 0.72f
+            this[uniqueAxis] = sqrt(1f - 0.72f * 0.72f)
+        }
+        val sibA = ClusterCandidate("sib_a", siblingVec(1), sampleCount = 8, isNamed = true, photoIds = setOf("fam1"))
+        val sibB = ClusterCandidate("sib_b", siblingVec(2), sampleCount = 8, isNamed = true, photoIds = setOf("fam1"))
+        val sibC = ClusterCandidate("sib_c", siblingVec(3), sampleCount = 8, isNamed = true, photoIds = setOf("fam1"))
+        val family = listOf(sibA, sibB, sibC)
+
+        val model = PersonalLibraryCalibrator.getOrFit(
+            candidates = family,
+            rejectedPairs = emptySet(),
+            targetEntityKind = PersonClusterEntity.KIND_HUMAN,
+            targetDim = 512
+        )
+        assertTrue("Personal model must fit cleanly for >= 3 established siblings", model != null)
+
+        // Query clearly on sibA's unique axis (cos to sibA ~0.78, to sibB/C ~0.52) -> strong ridge lead!
+        val qA = FaceClusteringEngine.l2Normalize(FloatArray(512).apply {
+            this[0] = 0.65f
+            this[1] = 0.62f
+            this[10] = 0.44f
+        })
+        val scoreA = model!!.score(qA, "sib_a")!!
+        val bestOther = model.bestOtherScore(qA, "sib_a")
+        assertTrue("Ridge model must strongly separate sibling A ($scoreA vs $bestOther)", scoreA - bestOther >= 0.40f)
+
+        // Bounded personal near-miss rescue: established adult cluster at 0.448f (0.012 below 0.46)
+        // with clear separation from orthogonal family members -> rescued!
+        val orthoA = ClusterCandidate("oa", unitAxis(512, 10), sampleCount = 8, isNamed = true)
+        val orthoB = ClusterCandidate("ob", unitAxis(512, 11), sampleCount = 8, isNamed = true)
+        val orthoC = ClusterCandidate("oc", unitAxis(512, 12), sampleCount = 8, isNamed = true)
+        // Near-miss with rawSim 0.448 (below 0.46) and strong ridge score (scaled so centroid=1.0 -> ~0.448;
+        // verify youth never gets rescued even with identical geometry!)
+        val youthA = orthoA.copy(personId = "ya", ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD)
+        // ARCFACE_CHILD_CLUSTER_MATCH_THRESHOLD is 0.56f; 0.545f sits inside the 0.018 personal rescue band!
+        val youthQuery = unitAxis(512, 10, sim = 0.545f, altAxis = 30)
+        assertNull(
+            "Youth cluster must NEVER receive personal near-miss threshold relaxation",
+            FaceClusteringEngine.findBestMatchingCluster(
+                embedding = youthQuery,
+                candidates = listOf(youthA, orthoB, orthoC),
+                faceAgeBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD
+            )
+        )
+
+        // Fingerprint must invalidate when cannotLinkPersonIds changes!
+        val fp1 = model.fingerprint
+        val famWithCannotLink = listOf(
+            sibA.copy(cannotLinkPersonIds = setOf("sib_b")),
+            sibB,
+            sibC
+        )
+        val model2 = PersonalLibraryCalibrator.getOrFit(
+            candidates = famWithCannotLink,
+            rejectedPairs = emptySet(),
+            targetEntityKind = PersonClusterEntity.KIND_HUMAN,
+            targetDim = 512
+        )
+        assertTrue("Cannot-link update must invalidate cached personal model", model2 != null && model2.fingerprint != fp1)
+    }
+
+    @Test
+    fun pendingBodyMemoryStoreRoundTripsHandlesClockSkewExpiryAndCorruption() {
+        val now = 1_760_000_000_000L
+        val desc = FloatArray(FaceClusteringEngine.OSNET_TORSO_COMBINED_DIM) { idx -> if (idx == 0) 1f else 0f }
+        val freshShot = PendingBodyMemoryStore.PersistedBodyShot(
+            savedAtEpochMs = now - 60_000L,
+            itemId = "photo_fresh",
+            photoEpochMs = now - 120_000L,
+            albumId = "trip_album",
+            city = "Amsterdam",
+            latitude = 52.3702,
+            longitude = 4.8952,
+            alreadyUsedPersonIds = setOf("p1"),
+            bodies = listOf(
+                FaceClusteringEngine.UnmatchedBodyObservation(
+                    bodyIndex = 0,
+                    personBox = FaceBox(0.15f, 0.10f, 0.55f, 0.90f),
+                    torsoDescriptor = desc,
+                    detectionScore = 0.91f
+                )
+            )
+        )
+        // Slightly future timestamp (backward device clock skew of 5 minutes) -> MUST be kept!
+        val skewedShot = freshShot.copy(itemId = "photo_skewed", savedAtEpochMs = now + 300_000L)
+        // Expired > 30 days ago -> MUST be dropped!
+        val expiredShot = freshShot.copy(itemId = "photo_old", savedAtEpochMs = now - PendingBodyMemoryStore.TTL_MS - 10_000L)
+
+        val encoded = PendingBodyMemoryStore.encode(listOf(freshShot, skewedShot, expiredShot))
+        val decoded = PendingBodyMemoryStore.decode(encoded, nowMs = now)
+        assertEquals(listOf("photo_fresh", "photo_skewed"), decoded.map { it.itemId })
+        assertEquals("Amsterdam", decoded[0].city)
+        assertEquals(52.3702, decoded[0].latitude ?: 0.0, 1e-6)
+        assertEquals(setOf("p1"), decoded[0].alreadyUsedPersonIds)
+        assertEquals(1, decoded[0].bodies.size)
+        assertEquals(1f, decoded[0].bodies[0].torsoDescriptor[0], 1e-5f)
+
+        // Truncated or corrupted bytes fail safely to emptyList()
+        assertTrue(PendingBodyMemoryStore.decode(encoded.copyOf(10), nowMs = now).isEmpty())
+        assertTrue(PendingBodyMemoryStore.decode("BAD!".toByteArray(), nowMs = now).isEmpty())
+    }
+}

@@ -2122,7 +2122,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         )
 
         /**
-         * Computes an optimal 1-to-1 greedy-bipartite matching between all detected [faceBoxes]
+         * Computes a maximum-weight 1-to-1 matching between all detected [faceBoxes]
          * (keyed by face index) and YOLO11-seg [persons], enforcing:
          *  - Anatomical head-to-body ratio (`ph / faceH <= 11.2f` upright; rejecting 15-heads-tall giants),
          *  - Pixel-mask ownership (`person.maskCoverageInBox(face) >= 0.20f` when pixel masks exist),
@@ -2221,14 +2221,17 @@ class SemanticSegmentationEngine(private val context: Context) {
                     edges.add(CandidateEdge(faceIdx, pIdx, maskCov, fit))
                 }
             }
-            edges.sortByDescending { it.fitScore }
-            val usedFaces = HashSet<Int>(faceBoxes.size)
-            val usedPersons = HashSet<Int>(persons.size)
+            if (edges.isEmpty()) return emptyMap()
+            // A face in the overlap may fit either body, while its neighbour fits only one.
+            // Keep the smaller, bounded person list on the row side. Dummy columns let
+            // bodies go unmatched instead of requiring a poor or invalid assignment.
+            val columns = edges.map { it.faceIdx }.distinct().withIndex().associate { it.value to it.index }
+            val weights = Array(persons.size) { DoubleArray(columns.size + persons.size) }
+            for (e in edges) weights[e.personIdx][columns.getValue(e.faceIdx)] = e.fitScore.toDouble()
+            val assignment = FaceClusteringEngine.solveMaxWeightBipartiteAssignment(weights)
             val result = HashMap<Int, FacePersonMatch>(faceBoxes.size)
             for (e in edges) {
-                if (e.faceIdx in usedFaces || e.personIdx in usedPersons) continue
-                usedFaces.add(e.faceIdx)
-                usedPersons.add(e.personIdx)
+                if (assignment[e.personIdx] != columns.getValue(e.faceIdx)) continue
                 result[e.faceIdx] = FacePersonMatch(persons[e.personIdx], e.maskCov, e.fitScore)
             }
             return result
@@ -2370,6 +2373,12 @@ class SemanticSegmentationEngine(private val context: Context) {
                 }
                 .sortedByDescending { it.score * (0.35f + it.box.area) }
 
+            // A small head over a shoulder, or a neighbour in an overlapping box, must
+            // not suppress a search for the actual subject. Use the same mask and scale
+            // checks as salience scoring. Keep the wide couple crop for a single owner.
+            val owners = matchFacesToScenePersons(
+                existingFaceBoxes.indices.associateWith { existingFaceBoxes[it] }, salientPersons
+            ).values
             val tiles = ArrayList<FaceClusteringEngine.TileRegion>(maxTiles)
             fun addTile(lNorm: Float, tNorm: Float, rNorm: Float, bNorm: Float) {
                 if (tiles.size >= maxTiles) return
@@ -2411,7 +2420,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     fb.centerX in (pb.left - pw * 0.06f)..(pb.right + pw * 0.06f) &&
                         fb.centerY in headT..(headB + ph * 0.06f)
                 }
-                if (matchingFaces.isEmpty()) {
+                if (matchingFaces.isEmpty() || owners.none { it.person === p }) {
                     addTile(
                         lNorm = pb.left - pw * 0.20f,
                         tNorm = headT,

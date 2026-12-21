@@ -65,17 +65,23 @@ def profiles(vectors):
     print('closest vs adjusted: rank-1, correct accepted, wrong accepted, abstained', totals)
 
 
-def select_dogs(photos, validation=False, fresh=False):
+def select_dogs(photos, validation=False, fresh=False, unseen=False, holdout=False):
     eligible = sorted(k for k in photos if len(photos[k]) >= 4)
     excluded = set(random.Random(614037).sample(eligible, 6))
     selected = random.Random(801604).sample([k for k in eligible if k not in excluded], 200)
-    if validation or fresh:
+    if validation or fresh or unseen or holdout:
         excluded.update(selected)
         excluded.update(random.Random(614039).sample(eligible, 6))
         selected = random.Random(903177).sample([k for k in eligible if k not in excluded], 200)
-        if fresh:
-            excluded.update(selected)
-            selected = random.Random(342971).sample([k for k in eligible if k not in excluded], 200)
+    if fresh or unseen or holdout:
+        excluded.update(selected)
+        selected = random.Random(342971).sample([k for k in eligible if k not in excluded], 200)
+    if unseen or holdout:
+        excluded.update(selected)
+        selected = random.Random(20261221).sample([k for k in eligible if k not in excluded], 200)
+    if holdout:
+        excluded.update(selected)
+        selected = random.Random(20261222).sample([k for k in eligible if k not in excluded], 200)
     return selected
 
 
@@ -84,13 +90,15 @@ def main():
     split = parser.add_mutually_exclusive_group()
     split.add_argument('--validation', action='store_true')
     split.add_argument('--fresh', action='store_true')
+    split.add_argument('--unseen', action='store_true', help='Exclude the development, validation and fresh cohorts')
+    split.add_argument('--holdout', action='store_true', help='Reserve 200 additional dogs outside all four cohorts')
     parser.add_argument('--export', type=Path, help='Write float32 visual features for PetProfileReplay.java')
     args = parser.parse_args()
     table = pq.read_table(Path('build/eval/datasets/dogfacenet.parquet'))
     photos = defaultdict(list)
     for i, label in enumerate(table['label'].to_pylist()):
         photos[label].append(i)
-    selected = select_dogs(photos, args.validation, args.fresh)
+    selected = select_dogs(photos, args.validation, args.fresh, args.unseen, args.holdout)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
     model = ort.InferenceSession('app/src/main/flagship_assets/pet_embedder_dinov2_small_int8.onnx',

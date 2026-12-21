@@ -22,6 +22,71 @@ import org.junit.Test
 class RecognitionRecoveryTest {
     private val t = 10_000_000L
 
+    @Test fun smallFaceInTheMiddleCanBeABystanderWithoutSuppressingASecondRow() {
+        fun person(i: Int, x: Float, width: Float) = FaceSalienceInput(
+            i, FaceBox(x, .4f, x + width, .4f + width), aiSubjectSaliency = .18f,
+            aiDepthScore = .52f, yoloPersonScore = .85f, matchedPersonHeight = .12f
+        )
+        val back = person(0, .47f, .03f)
+        val front = (1..3).map { person(it, .2f * it, .08f).copy(
+            matchedPersonHeight = .65f, aiDepthScore = .78f
+        ) }
+        fun background(f: FaceSalienceInput) = RecognitionRecovery.isolatedBackgroundFace(f, front + f)
+        assertTrue(background(back))
+        assertFalse(background(back.copy(aiDepthScore = .76f)))
+        assertFalse(background(back.copy(aiDepthScore = -1f)))
+        assertFalse(background(back.copy(matchedPersonHeight = .44f)))
+        assertFalse(background(back.copy(inCameraSubjectArea = true)))
+        assertFalse(background(back.copy(ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD)))
+        assertFalse(RecognitionRecovery.isolatedBackgroundFace(
+            back, front + back + person(4, .38f, .03f) + person(5, .55f, .03f)
+        ))
+    }
+
+    @Test fun smallFacesAroundTableNeedConsistentBodiesAndSpacing() {
+        val row = List(8) { i ->
+            val x = .10f + i * .10f
+            val y = .37f + .015f * kotlin.math.abs(4 - i)
+            FaceSalienceInput(i, FaceBox(x, y, x + .028f, y + .045f),
+                sharpnessScore = 24f, edgeAcuityScore = 43f, rawFeatureNorm = 24f,
+                aiDepthScore = .08f + .08f * kotlin.math.abs(4 - i),
+                aiSubjectSaliency = if (i % 3 == 0) .35f else .65f,
+                matchedPersonHeight = .16f, yoloPersonScore = .84f, scenePersonCount = 12)
+        }
+        val outside = row[0].copy(index = 10, box = FaceBox(.02f, .05f, .039f, .08f),
+            matchedPersonHeight = 0f, aiSubjectSaliency = 0f)
+        assertEquals(row.indices.toSet(), RecognitionRecovery.wideRowMembers((row + outside).reversed()))
+        val partial = row.map { if (it.index == 4) it.copy(matchedPersonHeight = 0f) else it }
+        assertEquals(row.indices.toSet() - 4, RecognitionRecovery.wideRowMembers(partial))
+        assertTrue(FaceClusteringEngine.classifyFaceSalienceDetailed(row).values.all {
+            it.tier == FaceSalienceTier.PRIMARY_SUBJECT
+        })
+        assertTrue(RecognitionRecovery.wideRowMembers(row.map { it.copy(isAnonymousCrowdSceneCue = true) }).isEmpty())
+        assertTrue(RecognitionRecovery.wideRowMembers(row.map { it.copy(aiSubjectSaliency = .09f) }).isEmpty())
+        assertTrue(RecognitionRecovery.wideRowMembers(row.map { it.copy(matchedPersonHeight = 0f) }).isEmpty())
+        assertTrue(RecognitionRecovery.wideRowMembers(row.filter { it.index != 4 }).isEmpty())
+    }
+
+    @Test fun scatteredCrowdWithAFrontRowNeedsActualDepthAndAttentionEvidence() {
+        val faces = List(12) { i ->
+            val x = .08f + (i % 4) * .23f
+            val y = .14f + (i / 4) * .26f
+            FaceSalienceInput(i, FaceBox(x, y, x + .08f, y + .11f),
+                sharpnessScore = 32f, edgeAcuityScore = 61f, rawFeatureNorm = 27f, scenePersonCount = 6,
+                matchedPersonHeight = if (i < 8) 0f else .42f,
+                aiSubjectSaliency = if (i < 8) .05f else .85f,
+                aiDepthScore = if (i < 8) .62f else .91f)
+        }
+        val result = FaceClusteringEngine.classifyFaceSalienceDetailed(faces)
+        assertTrue(result.getValue(1).isDistantBystander)
+        assertFalse(result.getValue(9).isDistantBystander)
+        for (f in listOf(faces[1].copy(inCameraSubjectArea = true), faces[1].copy(aiDepthScore = -1f),
+            faces[1].copy(aiSubjectSaliency = -1f))) {
+            val decision = FaceClusteringEngine.classifyFaceSalienceDetailed(faces.filter { it.index != 1 } + f)
+            assertFalse(decision.getValue(1).isDistantBystander)
+        }
+    }
+
     @Test fun dogMetricLoadsAndOnlyChangesCompatibleVisualComparisons() {
         fun vector(index: Int) = FloatArray(608).also { it[index] = 1f }
         val query = vector(224)

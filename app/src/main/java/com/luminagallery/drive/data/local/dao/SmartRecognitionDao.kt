@@ -289,6 +289,22 @@ interface SmartRecognitionDao {
     """)
     suspend fun getClusterFaceRows(personIds: List<String>): List<ClusterFaceRow>
 
+    @Query("""
+        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob
+        FROM detected_faces
+        WHERE personId IS NOT NULL AND isExcludedByUser = 0 AND isNoDrift = 0 AND photoEpochMs > 0 AND length(torsoBlob) >= 32
+        ORDER BY photoEpochMs DESC LIMIT :limit
+    """)
+    suspend fun getRecentTorsoMomentsByPhotoEpoch(limit: Int = 256): List<ClusterFaceRow>
+
+    @Query("""
+        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob
+        FROM detected_faces
+        WHERE personId IS NOT NULL AND isExcludedByUser = 0 AND isNoDrift = 0 AND photoEpochMs > 0 AND length(torsoBlob) >= 32
+        ORDER BY detectedAtEpochMs DESC LIMIT :limit
+    """)
+    suspend fun getRecentTorsoMomentsByDetectedAt(limit: Int = 256): List<ClusterFaceRow>
+
     @Query("SELECT faceId, embeddingBlob FROM detected_faces WHERE faceId IN (:faceIds) AND isExcludedByUser = 0")
     suspend fun getFaceEmbeddings(faceIds: List<String>): List<FaceEmbeddingRow>
 

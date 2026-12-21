@@ -133,7 +133,10 @@ internal object ScrfdFaceDecoder {
         val keptBoxes = ArrayList<PersonMemoryEngine.FaceBox>(raw.size)
         for (face in raw.sortedByDescending { it.scrfdConfidence ?: 0f }) {
             val box = face.toNormalizedBox(sw, sh)
-            if (keptBoxes.none { PersonMemoryEngine.computeIoU(it, box) >= NMS_IOU_THRESHOLD }) {
+            if (keptBoxes.indices.none { i ->
+                    PersonMemoryEngine.computeIoU(keptBoxes[i], box) >= NMS_IOU_THRESHOLD &&
+                        kept[i].canShareFaceLocation(face)
+                }) {
                 kept.add(face)
                 keptBoxes.add(box)
             }
@@ -628,7 +631,8 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         for (candidate in portraits) {
             val box = candidate.toNormalizedBox(w, h)
             val overlapIdx = merged.indexOfFirst {
-                PersonMemoryEngine.computeIoU(it.toNormalizedBox(w, h), box) >= 0.42f
+                PersonMemoryEngine.computeIoU(it.toNormalizedBox(w, h), box) >= 0.42f &&
+                    it.canShareFaceLocation(candidate)
             }
             if (overlapIdx < 0) {
                 merged.add(candidate)

@@ -263,6 +263,38 @@ class FaceEmbeddingEngine(private val context: Context) {
                 (if (nose != null) 1 else 0) +
                 (if (primaryMouthPoint != null) 1 else 0)
 
+        /** Compare detections in the same pixel coordinates before fusing detector passes.
+         * Heads in different rows can overlap substantially. Two independent facial features
+         * displaced along the same axis are stronger evidence than the surrounding rectangles.
+         * Use the eye midpoint because detectors disagree on left/right eye ordering.
+         */
+        internal fun canShareFaceLocation(other: DetectedFaceCandidate): Boolean {
+            val w = min(width, other.width).coerceAtLeast(1f)
+            val h = min(height, other.height).coerceAtLeast(1f)
+            var compared = 0
+            var shiftedX = 0
+            var shiftedY = 0
+            fun compare(dx: Float, dy: Float) {
+                compared++
+                if (dx > w * 0.20f) shiftedX++ else if (dx < -w * 0.20f) shiftedX--
+                if (dy > h * 0.20f) shiftedY++ else if (dy < -h * 0.20f) shiftedY--
+            }
+            if (leftEye != null && rightEye != null && other.leftEye != null && other.rightEye != null) {
+                compare(
+                    (leftEye.x + rightEye.x - other.leftEye.x - other.rightEye.x) * 0.5f,
+                    (leftEye.y + rightEye.y - other.leftEye.y - other.rightEye.y) * 0.5f
+                )
+            }
+            if (nose != null && other.nose != null) compare(nose.x - other.nose.x, nose.y - other.nose.y)
+            val mouth = primaryMouthPoint
+            val otherMouth = other.primaryMouthPoint
+            if (mouth != null && otherMouth != null) compare(mouth.x - otherMouth.x, mouth.y - otherMouth.y)
+            if (compared >= 2) return kotlin.math.abs(shiftedX) < 2 && kotlin.math.abs(shiftedY) < 2
+            // With limited landmarks, leave offset candidates for the embedding check.
+            return kotlin.math.abs(centerX - other.centerX) <= w * 0.20f &&
+                kotlin.math.abs(centerY - other.centerY) <= h * 0.20f
+        }
+
         fun scaledTo(scaleX: Float, scaleY: Float, offsetX: Float = 0f, offsetY: Float = 0f): DetectedFaceCandidate {
             fun FaceClusteringEngine.Point2D?.scale(): FaceClusteringEngine.Point2D? =
                 this?.let { FaceClusteringEngine.Point2D(it.x * scaleX + offsetX, it.y * scaleY + offsetY) }

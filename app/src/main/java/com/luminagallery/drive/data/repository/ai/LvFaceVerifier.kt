@@ -165,6 +165,35 @@ internal class LvFaceVerifier(
     }
 
     /**
+     * Online single-face second-opinion ViT verification when AdaFace-IR101 (CNN) is primary:
+     * compares live query [face] against up to 3 reference avatar crops (reusing `"LVF1"` disk cache).
+     */
+    @Synchronized
+    fun compareAgainstReferences(
+        source: Bitmap,
+        face: FaceEmbeddingEngine.DetectedFaceCandidate,
+        paths: List<String>
+    ): Float? {
+        if (failed || face.landmarkCompletenessCount < 4 || paths.isEmpty()) return null
+        return try {
+            if (!canRunWithinMemoryBudget()) return null
+            val query = embed(source, face) ?: return null
+            var best: Float? = null
+            for (path in paths.distinct().take(3)) {
+                val reference = embedCachedCropFile(path) ?: continue
+                val sim = FaceClusteringEngine.cosineSimilarity(query, reference)
+                if (best == null || sim > best) best = sim
+            }
+            best
+        } catch (_: OutOfMemoryError) {
+            close(resetFailure = true)
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * Pairwise LVFace-S consensus comparison between two existing human clusters using up to 3
      * cached face crops per side. Zero-cost on `"LVF1"` disk cache hits.
      */

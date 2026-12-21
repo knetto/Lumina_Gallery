@@ -1,0 +1,396 @@
+package com.luminagallery.drive.data.repository.ai
+
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import kotlin.math.sqrt
+
+/**
+ * Fast, deterministic, zero-Android-dependency on-device Personal Library Calibrator.
+ *
+ * Fits a regularized Multi-Class Dual Ridge discriminative head directly over a user's
+ * established people or pet clusters (`K >= 3`, `N <= 192` basis vectors, `< 3 ms` via Cholesky
+ * factorization of the `N × N` Gram matrix). Unlike pairwise Fisher which only contrasts two
+ * clusters at a time, this simultaneously decorrelates all correlated family lookalikes (e.g.
+ * three siblings or parent/child) and same-breed household pets, while incorporating explicit
+ * user "Not this person" negative prototypes and Cannot-Link rejections as negative targets.
+ *
+ * Strictly bounded & safety-first:
+ *  - Never lowers thresholds or grants positive rescue to youth (`INFANT_OR_TODDLER` / `YOUNG_CHILD`).
+ *  - Ignores unmerged split fragments when measuring rival margin so temporary splits never fight.
+ *  - Returns `null` when fewer than [MIN_ESTABLISHED_CLASSES] established clusters exist.
+ */
+internal object PersonalLibraryCalibrator {
+
+    private const val MIN_ESTABLISHED_CLASSES = 3
+    private const val MAX_CLASSES = 128
+    private const val MAX_BASIS_VECTORS = 192
+    private const val MAX_NEGATIVES_PER_CLASS = 2
+    private const val RIDGE_LAMBDA = 0.40
+    private const val CONFIRMED_RIVAL_TARGET = -0.25
+    private const val NEGATIVE_PROTO_TARGET = -0.30
+    private const val MIN_SELF_SCORE = 0.15
+
+    /** Ridge margin by which a rival must beat the cosine winner to trigger a lookalike veto. */
+    internal const val RIVAL_VETO_MARGIN = 0.30f
+
+    /** Minimum winner ridge score + margin over every non-split rival for disambiguation rescue. */
+    internal const val RESCUE_MIN_WINNER_SCORE = 0.62f
+    internal const val RESCUE_MIN_MARGIN = 0.34f
+
+    /** Maximum bounded personal-calibration score boost for established non-youth clusters. */
+    internal const val MAX_PERSONAL_RESCUE_GAP = 0.018f
+    internal const val PERSONAL_RESCUE_MIN_SCORE = 0.72f
+    internal const val PERSONAL_RESCUE_MIN_MARGIN = 0.38f
+
+    data class CalibratedModel(
+        val entityKind: String,
+        val embeddingDim: Int,
+        val weightsByPersonId: Map<String, FloatArray>,
+        val fingerprint: Long
+    ) {
+        fun contains(personId: String): Boolean = personId in weightsByPersonId
+
+        fun score(query: FloatArray, personId: String): Float? {
+            if (query.size != embeddingDim) return null
+            val w = weightsByPersonId[personId] ?: return null
+            val qInv = FaceClusteringEngine.computeInvNorm(query)
+            if (qInv <= 0f) return null
+            var dot = 0f
+            for (i in 0 until embeddingDim) {
+                dot += query[i] * w[i]
+            }
+            val scaled = dot * qInv
+            return if (scaled.isFinite()) scaled else null
+        }
+
+        /**
+         * Evaluates [query] against every calibrated class EXCEPT [excludePersonId] and any class
+         * in [ignoredPersonIds] (e.g. likely unmerged split fragments of the winner).
+         */
+        fun bestOtherScore(
+            query: FloatArray,
+            excludePersonId: String,
+            ignoredPersonIds: Set<String> = emptySet()
+        ): Float {
+            if (query.size != embeddingDim) return Float.NEGATIVE_INFINITY
+            val qInv = FaceClusteringEngine.computeInvNorm(query)
+            if (qInv <= 0f) return Float.NEGATIVE_INFINITY
+            var best = Float.NEGATIVE_INFINITY
+            for ((pid, w) in weightsByPersonId) {
+                if (pid == excludePersonId || pid in ignoredPersonIds) continue
+                var dot = 0f
+                for (i in 0 until embeddingDim) {
+                    dot += query[i] * w[i]
+                }
+                val s = dot * qInv
+                if (s.isFinite() && s > best) best = s
+            }
+            return best
+        }
+    }
+
+    private data class CacheEntry(
+        val fingerprint: Long,
+        val model: CalibratedModel?
+    )
+
+    private val cacheLock = Any()
+    private val modelCache = LinkedHashMap<Long, CacheEntry>(8, 0.75f, true)
+    private const val MAX_CACHE_ENTRIES = 6
+
+    internal fun clearCache() {
+        synchronized(cacheLock) { modelCache.clear() }
+    }
+
+    /**
+     * Returns a cached or freshly fitted [CalibratedModel] for the dominant `(entityKind, dim)`
+     * cohort present in [candidates], or `null` if fewer than [MIN_ESTABLISHED_CLASSES] established
+     * clusters exist.
+     */
+    fun getOrFit(
+        candidates: List<FaceClusteringEngine.ClusterCandidate>,
+        rejectedPairs: Set<String>,
+        targetEntityKind: String,
+        targetDim: Int
+    ): CalibratedModel? {
+        if (targetDim <= 0 || candidates.size < MIN_ESTABLISHED_CLASSES) return null
+        val established = selectEstablishedClusters(candidates, targetEntityKind, targetDim)
+        if (established.size < MIN_ESTABLISHED_CLASSES) return null
+        val fp = computeFingerprint(established, rejectedPairs, targetEntityKind, targetDim)
+        synchronized(cacheLock) {
+            modelCache[fp]?.let { return it.model }
+        }
+        val fitted = fitDirect(established, rejectedPairs, targetEntityKind, targetDim, fp)
+        synchronized(cacheLock) {
+            if (modelCache.size >= MAX_CACHE_ENTRIES) {
+                val eldest = modelCache.keys.firstOrNull()
+                if (eldest != null) modelCache.remove(eldest)
+            }
+            modelCache[fp] = CacheEntry(fp, fitted)
+        }
+        return fitted
+    }
+
+    private fun selectEstablishedClusters(
+        candidates: List<FaceClusteringEngine.ClusterCandidate>,
+        targetEntityKind: String,
+        targetDim: Int
+    ): List<FaceClusteringEngine.ClusterCandidate> {
+        val eligible = ArrayList<FaceClusteringEngine.ClusterCandidate>(candidates.size.coerceAtMost(MAX_CLASSES))
+        for (c in candidates) {
+            if (c.entityKind != targetEntityKind) continue
+            if (c.centroid.size != targetDim || c.centroidInvNorm <= 0f) continue
+            if (c.sampleCount < 3 && !c.isNamed && !c.isFavorite) continue
+            eligible.add(c)
+        }
+        if (eligible.size <= MAX_CLASSES) return eligible
+        return eligible.sortedWith(
+            compareByDescending<FaceClusteringEngine.ClusterCandidate> { it.isNamed || it.isFavorite }
+                .thenByDescending { it.sampleCount }
+                .thenBy { it.personId }
+        ).take(MAX_CLASSES)
+    }
+
+    private fun computeFingerprint(
+        established: List<FaceClusteringEngine.ClusterCandidate>,
+        rejectedPairs: Set<String>,
+        targetEntityKind: String,
+        targetDim: Int
+    ): Long {
+        var h = -0x340d631b7bdddcdbL
+        h = (h xor targetEntityKind.hashCode().toLong()) * 0x100000001b3L
+        h = (h xor targetDim.toLong()) * 0x100000001b3L
+        h = (h xor established.size.toLong()) * 0x100000001b3L
+        h = (h xor rejectedPairs.size.toLong()) * 0x100000001b3L
+        val mid = targetDim / 2
+        val last = targetDim - 1
+        for (c in established) {
+            h = (h xor c.personId.hashCode().toLong()) * 0x100000001b3L
+            h = (h xor c.sampleCount.toLong()) * 0x100000001b3L
+            val flags = (if (c.isNamed) 1L else 0L) or
+                (if (c.isFavorite) 2L else 0L) or
+                (c.negativePrototypes.size.toLong() shl 2) or
+                (c.cannotLinkPersonIds.size.toLong() shl 10) or
+                (c.prototypes.size.toLong() shl 18) or
+                (c.photoIds.size.toLong() shl 26)
+            h = (h xor flags) * 0x100000001b3L
+            var clMix = 0L
+            for (cl in c.cannotLinkPersonIds) {
+                clMix = clMix xor (cl.hashCode().toLong() * -0x61c8864680b583ebL)
+            }
+            h = (h xor clMix) * 0x100000001b3L
+            h = (h xor c.centroid[0].toBits().toLong()) * 0x100000001b3L
+            h = (h xor c.centroid[mid].toBits().toLong()) * 0x100000001b3L
+            h = (h xor c.centroid[last].toBits().toLong()) * 0x100000001b3L
+        }
+        // Order-independent XOR mix of rejected pairs so rejections always invalidate cache
+        var rejMix = 0L
+        for (rp in rejectedPairs) {
+            rejMix = rejMix xor (rp.hashCode().toLong() * -0x61c8864680b583ebL)
+        }
+        h = (h xor rejMix) * 0x100000001b3L
+        return h
+    }
+
+    private class BasisRow(
+        val vec: FloatArray,
+        val ownerClassIndex: Int, // >= 0 for cluster prototype/centroid; -1 for negative prototype
+        val negativeForClassIndex: Int // >= 0 when this row is an explicit negative prototype of that class
+    )
+
+    private fun fitDirect(
+        established: List<FaceClusteringEngine.ClusterCandidate>,
+        rejectedPairs: Set<String>,
+        targetEntityKind: String,
+        targetDim: Int,
+        fingerprint: Long
+    ): CalibratedModel? {
+        val kCount = established.size
+        if (kCount < MIN_ESTABLISHED_CLASSES) return null
+        val isHuman = targetEntityKind == PersonClusterEntity.KIND_HUMAN
+
+        val basis = ArrayList<BasisRow>(minOf(MAX_BASIS_VECTORS, kCount * 2))
+        val unitCentroids = Array(kCount) { idx ->
+            unitCopy(established[idx].centroid, established[idx].centroidInvNorm)
+        }
+        for (k in 0 until kCount) {
+            basis.add(BasisRow(unitCentroids[k], ownerClassIndex = k, negativeForClassIndex = -1))
+        }
+
+        // Add up to 1 diverse secondary prototype per cluster while staying within MAX_BASIS_VECTORS
+        if (basis.size < MAX_BASIS_VECTORS) {
+            for (k in 0 until kCount) {
+                if (basis.size >= MAX_BASIS_VECTORS) break
+                val c = established[k]
+                var bestProto: FloatArray? = null
+                var lowestCos = 0.92f
+                for (p in c.prototypes) {
+                    if (p.embedding.size != targetDim || p.invNorm <= 0f) continue
+                    if (isHuman && p.ageBand != c.ageBand) continue
+                    val cos = FaceClusteringEngine.fastCosineSimilarity(
+                        p.embedding, p.invNorm, c.centroid, c.centroidInvNorm
+                    )
+                    if (cos in 0.45f..lowestCos) {
+                        lowestCos = cos
+                        bestProto = unitCopy(p.embedding, p.invNorm)
+                    }
+                }
+                if (bestProto != null) {
+                    basis.add(BasisRow(bestProto, ownerClassIndex = k, negativeForClassIndex = -1))
+                }
+            }
+        }
+
+        // Add explicit user hard-negative prototypes ("Not this person") as negative basis rows
+        if (basis.size < MAX_BASIS_VECTORS) {
+            for (k in 0 until kCount) {
+                if (basis.size >= MAX_BASIS_VECTORS) break
+                val c = established[k]
+                var added = 0
+                for (neg in c.negativePrototypes) {
+                    if (basis.size >= MAX_BASIS_VECTORS || added >= MAX_NEGATIVES_PER_CLASS) break
+                    if (neg.size != targetDim) continue
+                    val inv = FaceClusteringEngine.computeInvNorm(neg)
+                    if (inv <= 0f) continue
+                    basis.add(BasisRow(unitCopy(neg, inv), ownerClassIndex = -1, negativeForClassIndex = k))
+                    added++
+                }
+            }
+        }
+
+        val n = basis.size
+        if (n < MIN_ESTABLISHED_CLASSES) return null
+
+        // Precompute symmetric N×N Gram matrix G = X X^T + λ I and Cholesky factor L (G = L L^T)
+        val gram = DoubleArray(n * n)
+        for (i in 0 until n) {
+            val vi = basis[i].vec
+            val rowOff = i * n
+            gram[rowOff + i] = 1.0 + RIDGE_LAMBDA
+            for (j in (i + 1) until n) {
+                val vj = basis[j].vec
+                var dot = 0.0
+                for (d in 0 until targetDim) {
+                    dot += vi[d].toDouble() * vj[d].toDouble()
+                }
+                gram[rowOff + j] = dot
+                gram[j * n + i] = dot
+            }
+        }
+
+        val chol = choleskyDecompose(gram, n) ?: return null
+
+        // Precompute confirmed distinct rival matrix and unmerged split-fragment matrix so
+        // temporary split fragments of the same person/pet never push against each other!
+        val confirmedRival = BooleanArray(kCount * kCount)
+        val likelySplitFragment = BooleanArray(kCount * kCount)
+        for (i in 0 until kCount) {
+            val ci = established[i]
+            for (j in (i + 1) until kCount) {
+                val cj = established[j]
+                val distinct = (ci.isNamed && cj.isNamed) ||
+                    (ci.photoIds.isNotEmpty() && cj.photoIds.any { it in ci.photoIds }) ||
+                    cj.personId in ci.cannotLinkPersonIds ||
+                    ci.personId in cj.cannotLinkPersonIds ||
+                    FaceClusteringEngine.isRejectedPair(ci, cj, rejectedPairs)
+                if (distinct) {
+                    confirmedRival[i * kCount + j] = true
+                    confirmedRival[j * kCount + i] = true
+                } else if (FaceClusteringEngine.areLikelySameIdentitySplitFragments(ci, cj, rejectedPairs)) {
+                    likelySplitFragment[i * kCount + j] = true
+                    likelySplitFragment[j * kCount + i] = true
+                }
+            }
+        }
+
+        val weights = LinkedHashMap<String, FloatArray>(kCount)
+        val target = DoubleArray(n)
+        val alpha = DoubleArray(n)
+
+        for (k in 0 until kCount) {
+            val kRow = k * kCount
+            for (i in 0 until n) {
+                val row = basis[i]
+                target[i] = when {
+                    row.ownerClassIndex == k -> 1.0
+                    row.negativeForClassIndex == k -> NEGATIVE_PROTO_TARGET
+                    row.ownerClassIndex >= 0 && confirmedRival[kRow + row.ownerClassIndex] -> CONFIRMED_RIVAL_TARGET
+                    row.ownerClassIndex >= 0 && likelySplitFragment[kRow + row.ownerClassIndex] -> 0.85
+                    else -> 0.0
+                }
+            }
+            solveCholesky(chol, n, target, alpha)
+
+            val w = DoubleArray(targetDim)
+            for (i in 0 until n) {
+                val a = alpha[i]
+                if (a == 0.0) continue
+                val vi = basis[i].vec
+                for (d in 0 until targetDim) {
+                    w[d] += a * vi[d].toDouble()
+                }
+            }
+            // Calibrate scale so dot(centroid_k, w_k) == 1.0 across all library sizes K
+            val ck = unitCentroids[k]
+            var selfDot = 0.0
+            for (d in 0 until targetDim) {
+                selfDot += ck[d].toDouble() * w[d]
+            }
+            if (!selfDot.isFinite() || selfDot < MIN_SELF_SCORE) continue
+            val invSelf = 1.0 / selfDot
+            val wf = FloatArray(targetDim) { d -> (w[d] * invSelf).toFloat() }
+            weights[established[k].personId] = wf
+        }
+
+        if (weights.size < MIN_ESTABLISHED_CLASSES) return null
+        return CalibratedModel(
+            entityKind = targetEntityKind,
+            embeddingDim = targetDim,
+            weightsByPersonId = weights,
+            fingerprint = fingerprint
+        )
+    }
+
+    private fun unitCopy(vec: FloatArray, invNorm: Float): FloatArray =
+        FloatArray(vec.size) { i -> vec[i] * invNorm }
+
+    private fun choleskyDecompose(a: DoubleArray, n: Int): DoubleArray? {
+        val l = DoubleArray(n * n)
+        for (i in 0 until n) {
+            val iOff = i * n
+            for (j in 0..i) {
+                val jOff = j * n
+                var sum = a[iOff + j]
+                for (k in 0 until j) {
+                    sum -= l[iOff + k] * l[jOff + k]
+                }
+                if (i == j) {
+                    if (!sum.isFinite() || sum <= 1e-9) return null
+                    l[iOff + j] = sqrt(sum)
+                } else {
+                    l[iOff + j] = sum / l[jOff + j]
+                }
+            }
+        }
+        return l
+    }
+
+    private fun solveCholesky(l: DoubleArray, n: Int, b: DoubleArray, out: DoubleArray) {
+        // Forward substitution: L y = b (stored in out)
+        for (i in 0 until n) {
+            val iOff = i * n
+            var sum = b[i]
+            for (k in 0 until i) {
+                sum -= l[iOff + k] * out[k]
+            }
+            out[i] = sum / l[iOff + i]
+        }
+        // Backward substitution: L^T x = y
+        for (i in (n - 1) downTo 0) {
+            var sum = out[i]
+            for (k in (i + 1) until n) {
+                sum -= l[k * n + i] * out[k]
+            }
+            out[i] = sum / l[i * n + i]
+        }
+    }
+}

@@ -128,7 +128,8 @@ class RoleClassifierReplay {
                         0f,
                         -1f,
                         false,
-                        false
+                        false,
+                        false, false, false // No crowd, exhibit or stage cue in the saved features.
                     ));
                 }
 
@@ -162,12 +163,12 @@ class RoleClassifierReplay {
                     );
                     if (action == SemanticGroupRoleAction.RESCUE_AS_PRIMARY) {
                         adjusted.put(idx, new FaceSalienceDecision(
-                            FaceSalienceTier.PRIMARY_SUBJECT, dec.isPosedGroupMember(), false, dec.getSceneType()
+                            FaceSalienceTier.PRIMARY_SUBJECT, dec.isPosedGroupMember(), false, dec.getSceneType(), dec.isAnonymousCrowd()
                         ));
                         semanticRescued.add(idx);
                     } else if (action == SemanticGroupRoleAction.VETO_AS_BYSTANDER) {
                         adjusted.put(idx, new FaceSalienceDecision(
-                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType()
+                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd()
                         ));
                     }
                 }
@@ -181,7 +182,7 @@ class RoleClassifierReplay {
                     if (!semanticRescued.contains(r.faceIdx) &&
                         RecognitionRecovery.INSTANCE.isolatedBackgroundFace(inp, inputs)) {
                         dec = new FaceSalienceDecision(
-                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType()
+                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd()
                         );
                     }
                     boolean isPasserby = dec.getTier() == FaceSalienceTier.BACKGROUND_PASSERBY;

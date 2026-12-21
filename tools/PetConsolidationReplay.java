@@ -113,6 +113,7 @@ final class PetConsolidationReplay {
 
     private static int[] scoreGroups(Collection<List<Integer>> groups, int numPets, int views, int petsPerBreed) {
         int mixed = 0, whole = 0, extra = 0, wrongPairs = 0, sameBreedWrong = 0;
+        int grouped = 0, cleanGrouped = 0, pairs = 0;
         int[] frags = new int[numPets];
         for (var g : groups) {
             var set = new HashSet<Integer>();
@@ -120,6 +121,11 @@ final class PetConsolidationReplay {
             for (int p : set) frags[p]++;
             if (set.size() > 1) mixed++;
             else if (g.size() == views) whole++;
+            if (g.size() >= 2) {
+                grouped += g.size();
+                if (set.size() == 1) cleanGrouped += g.size();
+                pairs += g.size() * (g.size() - 1) / 2;
+            }
             for (int i : g) {
                 for (int j : g) {
                     if (j < i && (i / views) != (j / views)) {
@@ -132,7 +138,7 @@ final class PetConsolidationReplay {
             }
         }
         for (int f : frags) extra += f - 1;
-        return new int[]{whole, extra, mixed, wrongPairs, sameBreedWrong};
+        return new int[]{whole, extra, mixed, wrongPairs, sameBreedWrong, grouped, cleanGrouped, pairs - wrongPairs};
     }
 
     private static void runPetReplay(
@@ -224,7 +230,8 @@ final class PetConsolidationReplay {
                     }
                 }
             }
-            var moves = FACE.refineUnconfirmedFaceAssignments(anchors, smallFaces, Set.of(), Map.of(), 2.0);
+            var moves = FACE.refineUnconfirmedFaceAssignments(
+                    anchors, smallFaces, Set.of(), Map.of(), 2.0, new ArrayList<>(profiles.values()));
             for (var m : moves) {
                 int idx = Integer.parseInt(m.getFaceId().substring(2));
                 var srcList = groups.get(m.getSourcePersonId());
@@ -244,9 +251,10 @@ final class PetConsolidationReplay {
             }
         }
         int[] stats = scoreGroups(groups.values(), numPets, views, petsPerBreed);
-        System.out.printf("%s,seed=%d,init=%d,post_graph=%d,final=%d,whole=%d/%d,extra=%d,mixed=%d,wrong_pairs=%d,same_breed_wrong=%d,aqe_ok=%d,aqe_wrong=%d%n",
+        System.out.printf("%s,seed=%d,init=%d,post_graph=%d,final=%d,whole=%d/%d,extra=%d,mixed=%d,wrong_pairs=%d,same_breed_wrong=%d,aqe_ok=%d,aqe_wrong=%d,grouped=%d,clean_grouped=%d,correct_pairs=%d,photos=%d,true_pairs=%d%n",
                 tag, seed, initialClusters, afterGraphClusters, groups.size(),
-                stats[0], numPets, stats[1], stats[2], stats[3], stats[4], aqeOk, aqeWrong);
+                stats[0], numPets, stats[1], stats[2], stats[3], stats[4], aqeOk, aqeWrong,
+                stats[5], stats[6], stats[7], numPets * views, numPets * views * (views - 1) / 2);
     }
 
     public static void main(String[] args) throws IOException {

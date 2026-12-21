@@ -124,6 +124,48 @@ internal object RecognitionRecovery {
         hasSmallFaces: Boolean
     ): Boolean = !video && longEdge >= 960f && heapBytes >= 384L * 1024 * 1024 && people >= 5 && hasSmallFaces
 
+    /** Both passes use source-image pixels. A low-confidence first pass must not
+     * suppress a clearer detection that would pass verification on its own. */
+    fun mergeGroupDetail(
+        primary: List<FaceEmbeddingEngine.DetectedFaceCandidate>,
+        detail: List<FaceEmbeddingEngine.DetectedFaceCandidate>,
+        width: Float,
+        height: Float
+    ): List<FaceEmbeddingEngine.DetectedFaceCandidate> {
+        if (detail.isEmpty()) return primary
+        val result = primary.toMutableList()
+        val boxes = primary.map { it.toNormalizedBox(width, height) }
+        val peers = boxes.filterIndexed { i, _ ->
+            (primary[i].scrfdConfidence ?: 0f) >= ScrfdFaceDecoder.DEFAULT_MIN_SCORE
+        }
+        for (hit in detail) {
+            val box = hit.toNormalizedBox(width, height)
+            if (box.width >= 0.12f) continue
+            val score = hit.scrfdConfidence ?: 0f
+            var best = -1
+            var overlap = 0f
+            for (i in boxes.indices) {
+                val iou = PersonMemoryEngine.computeIoU(boxes[i], box)
+                if (iou >= 0.30f && iou > overlap && primary[i].canShareFaceLocation(hit)) {
+                    best = i
+                    overlap = iou
+                }
+            }
+            if (best >= 0) {
+                if (score >= ScrfdFaceDecoder.DEFAULT_MIN_SCORE &&
+                    (result[best].scrfdConfidence ?: 0f) < ScrfdFaceDecoder.DEFAULT_MIN_SCORE
+                ) result[best] = hit
+                continue
+            }
+            // Strong detections can sit at the edge of a group. Weaker ones
+            // still need neighbours on both sides and downstream verification.
+            if (score >= 0.78f || nearGroup(box, peers, requireBothSides = score < ScrfdFaceDecoder.DEFAULT_MIN_SCORE)) {
+                result.add(hit)
+            }
+        }
+        return result
+    }
+
     // Only the original pass may provide neighbours. Extra detections cannot validate each other.
     fun nearGroup(
         box: PersonMemoryEngine.FaceBox, peers: List<PersonMemoryEngine.FaceBox>, requireBothSides: Boolean = false
@@ -183,6 +225,28 @@ internal object RecognitionRecovery {
         face: FaceClusteringEngine.FaceSalienceInput,
         peers: List<FaceClusteringEngine.FaceSalienceInput>
     ): Boolean {
+        if (face.inCameraSubjectArea || face.ageBand.isYouth) return false
+        // A small head between foreground subjects can line up with their faces.
+        // Require independent body, scale, depth and attention evidence. Protect
+        // a second row with multiple nearby peers of its own.
+        if (face.box.width <= 0.06f && face.aiSubjectSaliency in 0f..0.25f &&
+            face.aiDepthScore >= 0f && face.yoloPersonScore >= 0.75f &&
+            face.matchedPersonHeight > 0f && face.matchedPersonHeight <= 0.20f &&
+            !face.isFrontCameraSelfie && peers.size >= 4
+        ) {
+            val foreground = peers.count {
+                it.index != face.index && it.yoloPersonScore >= 0.60f &&
+                    it.matchedPersonHeight >= maxOf(0.40f, 3f * face.matchedPersonHeight) &&
+                    it.aiDepthScore >= face.aiDepthScore + 0.10f &&
+                    it.box.width >= 1.50f * face.box.width && it.box.height >= 1.45f * face.box.height
+            }
+            if (foreground >= 3 && peers.count {
+                    it.index != face.index && abs(it.aiDepthScore - face.aiDepthScore) <= 0.12f &&
+                        it.box.width in face.box.width * 0.7f..face.box.width * 1.4f &&
+                        abs(it.box.centerY - face.box.centerY) <= 0.10f &&
+                        abs(it.box.centerX - face.box.centerX) <= 0.25f
+                } < 2) return true
+        }
         if (face.aiSubjectSaliency !in 0f..0.10f || face.aiDepthScore !in 0f..0.15f ||
             face.box.centerX in 0.12f..0.88f || face.box.width > 0.06f || peers.size !in 4..8
         ) return false
@@ -195,6 +259,40 @@ internal object RecognitionRecovery {
             it.aiSubjectSaliency >= 0.65f && it.aiDepthScore >= face.aiDepthScore + 0.25f &&
                 it.box.width >= face.box.width * 1.75f && it.box.height >= face.box.height * 1.75f
         } >= 2
+    }
+
+    // At a long table, people can be small and span several depth planes. Look for
+    // a continuous line of readable, body-backed faces crossing the frame. Never
+    // infer participation from alignment alone or recruit a stray face outside it.
+    fun wideRowMembers(faces: List<FaceClusteringEngine.FaceSalienceInput>): Set<Int> {
+        if (faces.size !in 6..24 || faces.any {
+                it.box.width >= 0.06f || it.hasNoForegroundSubject || it.isAnonymousCrowdSceneCue ||
+                    it.isStagePerformerSceneCue || it.isLandmarkOrScenicNonPortraitScene ||
+                    it.isAnimalOrExhibitNonPortraitScene || it.isFrontCameraSelfie
+            }) return emptySet()
+        // A partly hidden neighbour still gives a position, but cannot supply
+        // the independent body evidence required for membership.
+        val row = faces.filter {
+            it.box.centerY in 0.20f..0.75f && it.box.width >= 0.014f
+        }.sortedBy { it.box.centerX }
+        val members = row.filter {
+            it.yoloPersonScore >= 0.40f && it.matchedPersonHeight >= 0.06f &&
+                it.aiSubjectSaliency >= 0.18f && it.sharpnessScore >= 8f &&
+                it.edgeAcuityScore >= 21f && it.rawFeatureNorm >= 16f
+        }
+        if (members.size < 6 || members.size * 3 < faces.size * 2 ||
+            members.last().box.centerX - members.first().box.centerX < 0.50f ||
+            members.count { it.aiSubjectSaliency >= 0.50f } * 2 < members.size ||
+            members.count { it.absEulerY <= 35f } * 2 < members.size ||
+            row.maxOf { it.box.centerY } - row.minOf { it.box.centerY } > 0.18f
+        ) return emptySet()
+        for (i in 1 until row.size) {
+            val a = row[i - 1].box
+            val b = row[i].box
+            if (b.centerX - a.centerX > 0.18f || abs(b.centerY - a.centerY) > 0.10f ||
+                b.width / a.width !in 0.60f..1.67f) return emptySet()
+        }
+        return members.mapTo(HashSet()) { it.index }
     }
 
     // Test a receding row of four people. A participant at the far end may be much smaller

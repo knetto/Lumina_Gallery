@@ -107,6 +107,7 @@ final class FaceBackboneReplay {
             }
         }
         int mixed = 0, whole = 0, extra = 0, wrongPairs = 0;
+        int grouped = 0, cleanGrouped = 0, pairs = 0;
         int[] fragments = new int[count];
         for (var group : groups.values()) {
             var people = new HashSet<Integer>();
@@ -114,13 +115,19 @@ final class FaceBackboneReplay {
             for (int p : people) fragments[p]++;
             if (people.size() > 1) mixed++;
             else if (group.size() == views) whole++;
+            if (group.size() >= 2) {
+                grouped += group.size();
+                if (people.size() == 1) cleanGrouped += group.size();
+                pairs += group.size() * (group.size() - 1) / 2;
+            }
             for (int i : group) for (int j : group) {
                 if (j < i && (i - start) / views != (j - start) / views) wrongPairs++;
             }
         }
         for (int f : fragments) extra += f - 1;
-        System.out.printf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%d%n",
-                label, seed, count, initial, whole, extra, mixed, wrongPairs, checked, accepted);
+        System.out.printf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d%n",
+                label, seed, count, initial, whole, extra, mixed, wrongPairs, checked, accepted,
+                grouped, cleanGrouped, pairs - wrongPairs, count * views, count * views * (views - 1) / 2);
     }
 
     private static void runManualMergeEval(String label, float[][] x, int modelVersion, boolean confirmFirstHardView) {
@@ -226,7 +233,7 @@ final class FaceBackboneReplay {
             return;
         }
         Path root = Path.of(args[0]);
-        System.out.println("model,seed,people,initial,whole,extra,mixed,wrong_pairs,checked,accepted");
+        System.out.println("model,seed,people,initial,whole,extra,mixed,wrong_pairs,checked,accepted,grouped,clean_grouped,correct_pairs,photos,true_pairs");
         for (String spec : Arrays.copyOfRange(args, 1, args.length)) {
             int at = spec.indexOf('@');
             String name = at >= 0 ? spec.substring(0, at) : spec;

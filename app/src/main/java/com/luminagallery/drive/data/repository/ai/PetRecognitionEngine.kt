@@ -2428,7 +2428,7 @@ object PetRecognitionEngine {
         if (headA.size != PET_DINOV2_VISUAL_SLOTS || headB.size != PET_DINOV2_VISUAL_SLOTS) return false
         if (bodyA.size != bodyB.size || bodySim < 0.50f) return false
         val headSim = FaceClusteringEngine.cosineSimilarity(headA, headB)
-        return isDualHeadScoreStrong(headSim, bodyA, bodyB, species, bodySim)
+        return isDualHeadScoreStrong(headSim, computePetAppearanceComponents(bodyA, bodyB), species, bodySim)
     }
 
     internal fun isDualHeadMatchStrong(
@@ -2441,17 +2441,16 @@ object PetRecognitionEngine {
         if (a.centroid.size != b.centroid.size || bodySim < 0.50f) return false
         val headSim = evaluateDualPetHeadPair(a, b)
         if (headSim < 0f) return false
-        return isDualHeadScoreStrong(headSim, a.centroid, b.centroid, species, bodySim)
+        return isDualHeadScoreStrong(headSim, computePetAppearanceComponents(a.centroid, b.centroid), species, bodySim)
     }
 
-    private fun isDualHeadScoreStrong(
+    internal fun isDualHeadScoreStrong(
         headSim: Float,
-        bodyA: FloatArray,
-        bodyB: FloatArray,
+        comp: PetAppearanceComponents,
         species: PetSpecies?,
         bodySim: Float
     ): Boolean {
-        val comp = computePetAppearanceComponents(bodyA, bodyB)
+        if (species == PetSpecies.BIRD || bodySim < 0.50f || headSim < 0f) return false
         if (comp.coatSim != null && comp.coatSim < 0.35f) return false
         val reqHead = if (species == PetSpecies.CAT) 0.86f else 0.84f
         val strongCatCoatSpatialOverride = species == PetSpecies.CAT &&
@@ -2460,7 +2459,7 @@ object PetRecognitionEngine {
             comp.coatSim != null && comp.coatSim >= 0.80f &&
             comp.spatialSim != null && comp.spatialSim >= 0.85f
         if (headSim < reqHead && !strongCatCoatSpatialOverride) return false
-        return passesCoatAndMarkingCompatibility(species, bodyA, bodyB, bodySim)
+        return passesCoatAndMarkingCompatibility(species, comp, bodySim)
     }
 
     fun computePetContextBonus(
@@ -2505,6 +2504,7 @@ object PetRecognitionEngine {
                 val sceneSim = FaceClusteringEngine.computeSceneSimilarity(queryScene, moment.sceneEmbedding)
                 val sameRoomFast = sceneSim >= 0.78f && hasValidTimes && dt <= 12L * 3_600_000L
                 val sameRoomMultiDay = sceneSim >= 0.84f && hasValidTimes && dt <= 3L * FaceClusteringEngine.SAME_DAY_WINDOW_MS
+                val sameRoomHomeMonth = sceneSim >= 0.88f && hasValidTimes && dt <= 30L * FaceClusteringEngine.SAME_DAY_WINDOW_MS
                 val b = when {
                     dt <= FaceClusteringEngine.BURST_WINDOW_MS && (sameAlbum || sameCity || sameVenue || seqFilename || sceneSim >= 0.78f) -> {
                         if (coatVerifiedWithinBurst) sameHomeBurstBridge = true
@@ -2520,6 +2520,10 @@ object PetRecognitionEngine {
                         0.038f
                     }
                     sameRoomMultiDay && coatVerifiedWithinBurst -> 0.028f
+                    sameRoomHomeMonth && coatVerifiedWithinBurst -> {
+                        sameHomeBurstBridge = true
+                        0.025f
+                    }
                     dt <= FaceClusteringEngine.OUTING_WINDOW_MS && (sameAlbum || sameCity || sameVenue) -> 0.025f
                     dt <= FaceClusteringEngine.SAME_DAY_WINDOW_MS && sameVenue -> 0.022f
                     dt <= FaceClusteringEngine.SAME_DAY_WINDOW_MS && sameAlbum && sameCity -> 0.018f
@@ -2527,6 +2531,17 @@ object PetRecognitionEngine {
                 }
                 if (b > burstBonus) burstBonus = b
             }
+        }
+
+        // Recurring Home-Geofence Pet Prior: when photographed at this pet's own confirmed home
+        // GPS (`>= 5` photos across `>= 2` days) and coat agrees (and not suppressed by a lookalike
+        // same-species housemate!), recovers curled-up/dim indoor shots across weeks!
+        if (!context.suppressHomeResidentBonus &&
+            FaceClusteringEngine.isAtRecurringHomeLocation(context, candidate) &&
+            (coatVerifiedWithinBurst || species == PetSpecies.BIRD)
+        ) {
+            sameHomeBurstBridge = true
+            if (0.030f > burstBonus) burstBonus = 0.030f
         }
 
         var ownerBonus = 0f
@@ -2542,6 +2557,17 @@ object PetRecognitionEngine {
                 else -> 0f
             }
         }
+        // Household Pet-to-Pet Co-Occurrence: two established household pets regularly pictured together
+        var companionPetBonus = 0f
+        if (context.coOccurringPetIds.isNotEmpty() && candidate.companionPetCounts.isNotEmpty()) {
+            val minCo = if (candidate.sampleCount <= 2) 1 else 2
+            for (petId in context.coOccurringPetIds) {
+                if (petId != candidate.personId && (candidate.companionPetCounts[petId] ?: 0) >= minCo) {
+                    companionPetBonus = 0.020f
+                    break
+                }
+            }
+        }
 
         val maxCap = when {
             species == PetSpecies.CAT && sameHomeBurstBridge && (coatSimilarity ?: 0f) >= 0.56f -> 0.042f
@@ -2549,7 +2575,7 @@ object PetRecognitionEngine {
             sameHomeBurstBridge -> 0.065f
             else -> MAX_PET_CONTEXT_BONUS
         }
-        return (burstBonus + ownerBonus).coerceAtMost(maxCap)
+        return (burstBonus + maxOf(ownerBonus, companionPetBonus)).coerceAtMost(maxCap)
     }
 
     /**
@@ -2613,7 +2639,15 @@ object PetRecognitionEngine {
         overallSim: Float = 0f
     ): Boolean {
         if (species == null || species == PetSpecies.BIRD) return true
-        val comp = computePetAppearanceComponents(a, b)
+        return passesCoatAndMarkingCompatibility(species, computePetAppearanceComponents(a, b), overallSim)
+    }
+
+    internal fun passesCoatAndMarkingCompatibility(
+        species: PetSpecies?,
+        comp: PetAppearanceComponents,
+        overallSim: Float
+    ): Boolean {
+        if (species == null || species == PetSpecies.BIRD) return true
         val coat = comp.coatSim
         val spatial = comp.spatialSim
         val app = comp.appearanceSim
@@ -2871,6 +2905,8 @@ object PetRecognitionEngine {
         a: FaceClusteringEngine.ClusterCandidate,
         b: FaceClusteringEngine.ClusterCandidate
     ): Float {
+        if ((a.petHeadCentroid == null && a.petHeadPrototypes.isEmpty()) ||
+            (b.petHeadCentroid == null && b.petHeadPrototypes.isEmpty())) return -1f
         val listA = buildList(1 + a.petHeadPrototypes.size) {
             a.petHeadCentroid?.takeIf { it.size == PET_DINOV2_VISUAL_SLOTS }?.let(::add)
             for (p in a.petHeadPrototypes) {
@@ -2924,37 +2960,39 @@ object PetRecognitionEngine {
         embedding: FloatArray,
         context: FaceClusteringEngine.PhotoMatchContext,
         candidate: FaceClusteringEngine.ClusterCandidate,
-        calibrations: ((FaceClusteringEngine.ClusterCandidate) -> FaceClusteringEngine.ClusterCalibration?)? = null
+        calibrations: ((FaceClusteringEngine.ClusterCandidate) -> FaceClusteringEngine.ClusterCalibration?)? = null,
+        queryInvNorm: Float = FaceClusteringEngine.computeInvNorm(embedding)
     ): FaceClusteringEngine.CandidateEval {
-        val qInv = FaceClusteringEngine.computeInvNorm(embedding)
+        val qInv = queryInvNorm
         if (qInv <= 0f) {
             return FaceClusteringEngine.CandidateEval(false, -1f, -1f, FaceClusteringEngine.FaceAgeBand.STANDARD, -1f)
         }
         val species = PetSpecies.fromEntityKind(candidate.entityKind)
-        val protos = candidate.prototypes.filter { it.embedding.size == embedding.size }
-        val protoSims = ArrayList<Float>(protos.size.coerceAtLeast(1))
+        val protos = candidate.prototypes
+        val protoSims = FloatArray(protos.size)
+        var protoCount = 0
         var bestCandRaw = -1f
         var bestMatchingProto: FloatArray? = null
         var bestProtoIsConfirmed = false
         var compatibleProtoMatches = 0
+        var hasDistinctViews = false
         val centroidSim = if (candidate.centroid.size == embedding.size) {
             FaceClusteringEngine.fastCosineSimilarity(embedding, qInv, candidate.centroid, candidate.centroidInvNorm)
         } else -1f
 
-        if (protos.isNotEmpty()) {
-            for (p in protos) {
-                val s = FaceClusteringEngine.fastCosineSimilarity(embedding, qInv, p.embedding, p.invNorm)
-                protoSims.add(s)
-                if (s > bestCandRaw) {
-                    bestCandRaw = s
-                    bestMatchingProto = p.embedding
-                    bestProtoIsConfirmed = p.isUserConfirmed
-                }
+        for (p in protos) {
+            if (p.embedding.size != embedding.size) continue
+            val s = FaceClusteringEngine.fastCosineSimilarity(embedding, qInv, p.embedding, p.invNorm)
+            protoSims[protoCount++] = s
+            if (s > bestCandRaw) {
+                bestCandRaw = s
+                bestMatchingProto = p.embedding
+                bestProtoIsConfirmed = p.isUserConfirmed
             }
-        } else if (centroidSim >= 0f) {
+        }
+        if (protoCount == 0 && centroidSim >= 0f) {
             bestCandRaw = centroidSim
             bestMatchingProto = candidate.centroid
-            protoSims.add(bestCandRaw)
         }
         if (bestCandRaw < 0f) {
             return FaceClusteringEngine.CandidateEval(false, -1f, -1f, FaceClusteringEngine.FaceAgeBand.STANDARD, -1f)
@@ -2971,10 +3009,15 @@ object PetRecognitionEngine {
         }
         if (!bestProtoIsConfirmed && species != PetSpecies.BIRD && candidate.sampleCount >= 3) {
             val baseProtoReq = clusterThresholdFor(embedding.size, species) - 0.02f
-            for (i in protos.indices) {
-                val ps = protoSims[i]
-                if (ps >= baseProtoReq && passesCoatAndMarkingCompatibility(species, embedding, protos[i].embedding, ps)) {
+            var index = 0
+            for (p in protos) {
+                if (p.embedding.size != embedding.size) continue
+                val ps = protoSims[index++]
+                if (ps >= baseProtoReq && passesCoatAndMarkingCompatibility(species, embedding, p.embedding, ps)) {
                     compatibleProtoMatches++
+                    if (bestCandRaw < baseProtoReq + 0.02f && !hasDistinctViews && bestMatchingProto != null &&
+                        p.embedding !== bestMatchingProto && FaceClusteringEngine.cosineSimilarity(p.embedding, bestMatchingProto) < 0.98f
+                    ) hasDistinctViews = true
                 }
             }
             if (!centroidCoatOk && compatibleProtoMatches < 2) {
@@ -3036,6 +3079,7 @@ object PetRecognitionEngine {
         // unmistakable head match (`>= 0.86` Cats, `>= 0.84` Dogs/other mammals) — OR a strong
         // coat+spatial-corroborated real cross-photo head match (`>= 0.72` Cats / `>= 0.70` Dogs
         // with `coatSim >= 0.78 && spatialSim >= 0.78`) — bridges close-up/lying shots cleanly!
+        var headSim = -1f
         val dualHeadBonus = if (species != PetSpecies.BIRD &&
             context.petHeadEmbedding != null &&
             (candidate.petHeadCentroid != null || candidate.petHeadPrototypes.isNotEmpty()) &&
@@ -3044,7 +3088,6 @@ object PetRecognitionEngine {
             bestCandRaw >= clusterThresholdFor(embedding.size, species) - 0.14f &&
             (bodyCoatComp?.coatSim == null || bodyCoatComp.coatSim >= 0.35f)
         ) {
-            var headSim = -1f
             candidate.petHeadCentroid?.takeIf { it.size == PET_DINOV2_VISUAL_SLOTS }?.let { hc ->
                 headSim = maxOf(headSim, FaceClusteringEngine.cosineSimilarity(context.petHeadEmbedding, hc))
             }
@@ -3066,8 +3109,9 @@ object PetRecognitionEngine {
                 } else 0f
             }
         } else 0f
-        val consensusBonus = FaceClusteringEngine.computeMultiPrototypeConsensusBonus(
-            compatiblePrototypeSims = protoSims,
+        val consensusBonus = FaceClusteringEngine.computeMultiPrototypeConsensusBonusFromArray(
+            sims = protoSims,
+            count = protoCount,
             sampleCount = candidate.sampleCount,
             embeddingDim = embedding.size,
             isYouth = false,
@@ -3100,11 +3144,21 @@ object PetRecognitionEngine {
                 else regionalMarkingSupport(embedding, candidate.centroid)
             minOf(best, core) * 0.024f
         } else 0f
-        val support = maxOf(contextBonus + consensusBonus + coatAgreedBonus, markingBonus, dualHeadBonus)
+        // A new angle can sit between two familiar views. Only bridge the last 0.02
+        // when both views agree on markings and the full profile independently clears
+        // the stricter merge threshold. Keep the actual raw score for rivalry checks.
+        val coreSupport = if (hasDistinctViews && compatibleProtoMatches >= 2 && centroidCoatOk &&
+            (species == PetSpecies.DOG || species == PetSpecies.CAT) && isDinoPetEmbedding(embedding.size) &&
+            centroidSim >= autoConsolidateThresholdFor(embedding.size, species) &&
+            (context.petHeadEmbedding == null || candidate.petHeadCentroid == null ||
+                FaceClusteringEngine.cosineSimilarity(context.petHeadEmbedding, candidate.petHeadCentroid) >= 0.62f) &&
+            candidate.negativePrototypes.isEmpty()
+        ) (centroidSim - bestCandRaw).coerceIn(0f, 0.02f) else 0f
+        val support = maxOf(contextBonus + consensusBonus + coatAgreedBonus, markingBonus, maxOf(dualHeadBonus, coreSupport))
         val profileAdjustment = if (species == PetSpecies.DOG && embedding.size == PET_DINOV2_EMBEDDING_DIM &&
             centroidCoatOk && bestMatchingProto != null
         ) {
-            if (candidate.sampleCount >= 3 && protos.size >= 3) {
+            if (candidate.sampleCount >= 3 && protoCount >= 3) {
                 dogProfileAdjustment(bestCandRaw, centroidSim) + DogProfileMetric.adjustment(
                     embedding, bestMatchingProto, candidate.centroid, bestCandRaw, centroidSim
                 )
@@ -3146,8 +3200,21 @@ object PetRecognitionEngine {
         val lowestRequired = (baseRequired - FaceClusteringEngine.MAX_CALIBRATION_RELAXATION).coerceIn(minAllowed, 0.90f)
         val calibration = if (effSim >= lowestRequired) calibrations?.invoke(candidate) else null
         val adjustedRequired = (baseRequired + (calibration?.thresholdDelta ?: 0f)).coerceIn(minAllowed, 0.90f)
+        // Early guesses change the profile used for every later photo. If there is
+        // no independent confirmation, let the reciprocal graph reconsider the
+        // fragment after more photos arrive. Keep its score as a competing match.
+        val hasMarkings = (bodyCoatComp?.coatSim ?: 0f) >= 0.78f &&
+            (bodyCoatComp?.spatialSim ?: 0f) >= 0.78f
+        val defer = !bestProtoIsConfirmed && !candidate.isNamed && !candidate.isUserMerged && !hasMarkings &&
+            isDinoPetEmbedding(embedding.size) && when (species) {
+                PetSpecies.CAT -> headSim >= 0f && headSim < 0.95f &&
+                    (headSim < 0.90f || minOf(bestCandRaw, centroidSim) < 0.92f)
+                PetSpecies.DOG -> embedding.size == PET_DINOV2_EMBEDDING_DIM && headSim < 0.84f &&
+                    (bestCandRaw < 0.87f || centroidSim < 0.84f)
+                else -> false
+            }
         return FaceClusteringEngine.CandidateEval(
-            eligible = effSim >= adjustedRequired,
+            eligible = !defer && effSim >= adjustedRequired,
             effectiveSim = effSim,
             rawSim = bestCandRaw,
             matchedBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
@@ -3233,6 +3300,8 @@ object PetRecognitionEngine {
         rejectedPairs: Set<String> = emptySet()
     ): FaceClusteringEngine.MatchResult? {
         if (!isValidPetEmbeddingDim(embedding.size) || candidates.isEmpty()) return null
+        val queryInvNorm = FaceClusteringEngine.computeInvNorm(embedding)
+        if (queryInvNorm <= 0f) return null
         val effectiveCalibrations = calibrations ?: if (candidates.size >= 2 ||
             candidates.any { it.sampleCount >= 8 && it.prototypes.size >= 3 }
         ) {
@@ -3249,15 +3318,36 @@ object PetRecognitionEngine {
         var runnerUpRawSim = -1f
         var runnerUpEligible = false
 
+        // Same-species home-resident distinctiveness guard: if >= 2 same-species pets with
+        // compatible coat both live at this exact home GPS, suppress the home prior so two
+        // lookalike household pets (e.g. two black labs) NEVER cross-merge via home GPS!
+        val effectiveContext = if (context.hasValidGps && !context.suppressHomeResidentBonus) {
+            var coatCompatHomePets = 0
+            for (cand in candidates) {
+                if (cand.entityKind != species.entityKind || cand.personId in forbiddenPersonIds) continue
+                if (!FaceClusteringEngine.isAtRecurringHomeLocation(context, cand)) continue
+                if (cand.centroid.size == embedding.size &&
+                    passesCoatAndMarkingCompatibility(species, embedding, cand.centroid, 0.70f)
+                ) {
+                    coatCompatHomePets++
+                    if (coatCompatHomePets >= 2) break
+                }
+            }
+            if (coatCompatHomePets >= 2) context.copy(suppressHomeResidentBonus = true) else context
+        } else {
+            context
+        }
+
         for (candidate in candidates) {
             if (candidate.entityKind != species.entityKind) continue
             if (candidate.personId in forbiddenPersonIds) continue
 
             val eval = evaluatePetAgainstCandidate(
                 embedding = embedding,
-                context = context,
+                context = effectiveContext,
                 candidate = candidate,
-                calibrations = effectiveCalibrations
+                calibrations = effectiveCalibrations,
+                queryInvNorm = queryInvNorm
             )
             if (eval.rawSim < 0f) continue
 
@@ -3300,11 +3390,9 @@ object PetRecognitionEngine {
         ) {
             val headBest = FaceClusteringEngine.cosineSimilarity(qHead, winner.petHeadCentroid)
             val headRunner = FaceClusteringEngine.cosineSimilarity(qHead, initialRunner.petHeadCentroid)
-            val nearEnoughBody = bestEffSim - runnerUpEffSim <= 0.025f &&
-                passesCoatAndMarkingCompatibility(species, embedding, initialRunner.centroid, runnerUpRawSim)
             if (headRunner >= 0.72f &&
                 headRunner >= headBest + 0.06f &&
-                (runnerUpEligible || (headBest < 0.52f && nearEnoughBody))
+                runnerUpEligible
             ) {
                 val prevWin = winner
                 val prevEff = bestEffSim
@@ -3318,15 +3406,32 @@ object PetRecognitionEngine {
                 resolvedByDualHeadTieBreak = true
             }
         }
-        // Fisher Linear Discriminant safety veto against close confirmed household rivals
+        val personalPetModel = if ((isDinoPetEmbedding(embedding.size) || isHybridPetEmbedding(embedding.size)) &&
+            candidates.size >= 3
+        ) {
+            PersonalLibraryCalibrator.getOrFit(
+                candidates = candidates,
+                rejectedPairs = rejectedPairs,
+                targetEntityKind = species.entityKind,
+                targetDim = embedding.size
+            )
+        } else null
+        // Fisher Linear Discriminant + Personal Multi-Class Ridge safety veto against close confirmed household rivals
         val rivalForSafety = runnerUpCandidate
         if (rivalForSafety != null && runnerUpEffSim >= 0.65f) {
             val confirmedRivals = (winner.isNamed && rivalForSafety.isNamed) ||
                 rivalForSafety.personId in winner.cannotLinkPersonIds ||
                 winner.personId in rivalForSafety.cannotLinkPersonIds ||
                 (winner.photoIds.isNotEmpty() && rivalForSafety.photoIds.any { it in winner.photoIds })
-            if (confirmedRivals && computeRivalFisherPreference(embedding, winner, rivalForSafety) < -0.25f) {
-                return null
+            if (confirmedRivals) {
+                if (computeRivalFisherPreference(embedding, winner, rivalForSafety) < -0.25f) return null
+                if (personalPetModel != null) {
+                    val pW = personalPetModel.score(embedding, winner.personId)
+                    val pR = personalPetModel.score(embedding, rivalForSafety.personId)
+                    if (pW != null && pR != null && pR - pW >= PersonalLibraryCalibrator.RIVAL_VETO_MARGIN) {
+                        return null
+                    }
+                }
             }
         }
         if (requireAmbiguityMargin && runnerUpEffSim > 0f) {
@@ -3358,7 +3463,7 @@ object PetRecognitionEngine {
                     if (other.personId in forbiddenPersonIds) continue
                     if (other.personId == winner.personId || other.personId == runnerUpCandidate.personId) continue
                     if (FaceClusteringEngine.areLikelySameIdentitySplitFragments(winner, other, rejectedPairs)) continue
-                    val oEval = evaluatePetAgainstCandidate(embedding, context, other, effectiveCalibrations)
+                    val oEval = evaluatePetAgainstCandidate(embedding, effectiveContext, other, effectiveCalibrations, queryInvNorm)
                     if (!oEval.wasNegativeVeto && oEval.effectiveSim > thirdEff) {
                         thirdEff = oEval.effectiveSim
                         thirdRival = other
@@ -3369,21 +3474,32 @@ object PetRecognitionEngine {
                     (bestEffSim - thirdEff) < baseMargin + extraMargin
                 ) {
                     val rival3 = thirdRival
-                    val fisherPref = if (rival3 != null && (
+                    val confirmed3 = rival3 != null && (
                         (winner.isNamed && rival3.isNamed) ||
                             rival3.personId in winner.cannotLinkPersonIds ||
                             winner.personId in rival3.cannotLinkPersonIds ||
                             (winner.photoIds.isNotEmpty() && rival3.photoIds.any { it in winner.photoIds })
                         )
-                    ) {
-                        computeRivalFisherPreference(embedding, winner, rival3)
-                    } else 0f
-                    if (fisherPref < 0.60f) return null
+                    val fisherPref = if (confirmed3) computeRivalFisherPreference(embedding, winner, rival3) else 0f
+                    val personalRescue = fisherPref < 0.60f && confirmed3 && personalPetModel != null && run {
+                        val pW = personalPetModel.score(embedding, winner.personId) ?: return@run false
+                        if (pW < PersonalLibraryCalibrator.RESCUE_MIN_WINNER_SCORE) return@run false
+                        val splitIds = candidates
+                            .filter {
+                                it.entityKind == species.entityKind &&
+                                    it.personId != winner.personId &&
+                                    FaceClusteringEngine.areLikelySameIdentitySplitFragments(winner, it, rejectedPairs)
+                            }
+                            .mapTo(HashSet()) { it.personId }
+                        pW - personalPetModel.bestOtherScore(embedding, winner.personId, splitIds) >=
+                            PersonalLibraryCalibrator.RESCUE_MIN_MARGIN
+                    }
+                    if (fisherPref < 0.60f && !personalRescue) return null
                 }
             } else if (!resolvedByDualHeadTieBreak) {
                 if (runnerUpEffSim >= bestEffSim) return null
                 if ((bestRawSim < bypassRaw || extraMargin > 0f) && (bestEffSim - runnerUpEffSim) < baseMargin + extraMargin) {
-                    // Confirmed multi-pet household rival Fisher discriminant tie-breaker!
+                    // Confirmed multi-pet household rival Fisher + Personal Ridge discriminant tie-breaker!
                     val rival = runnerUpCandidate
                     val confirmedRivals = rival != null && (
                         (winner.isNamed && rival.isNamed) ||
@@ -3396,7 +3512,20 @@ object PetRecognitionEngine {
                     } else {
                         0f
                     }
-                    if (fisherPref < 0.60f) {
+                    val personalRescue = fisherPref < 0.60f && confirmedRivals && personalPetModel != null && run {
+                        val pW = personalPetModel.score(embedding, winner.personId) ?: return@run false
+                        if (pW < PersonalLibraryCalibrator.RESCUE_MIN_WINNER_SCORE) return@run false
+                        val splitIds = candidates
+                            .filter {
+                                it.entityKind == species.entityKind &&
+                                    it.personId != winner.personId &&
+                                    FaceClusteringEngine.areLikelySameIdentitySplitFragments(winner, it, rejectedPairs)
+                            }
+                            .mapTo(HashSet()) { it.personId }
+                        pW - personalPetModel.bestOtherScore(embedding, winner.personId, splitIds) >=
+                            PersonalLibraryCalibrator.RESCUE_MIN_MARGIN
+                    }
+                    if (fisherPref < 0.60f && !personalRescue) {
                         return null
                     }
                 }
@@ -3446,6 +3575,8 @@ object PetRecognitionEngine {
         for (i in 0 until pCount) {
             val pet = pets[i]
             if (!isValidPetEmbeddingDim(pet.embedding.size)) continue
+            val queryInvNorm = FaceClusteringEngine.computeInvNorm(pet.embedding)
+            if (queryInvNorm <= 0f) continue
             for (candidate in candidates) {
                 if (candidate.entityKind != pet.species.entityKind) continue
                 if (candidate.personId in alreadyUsedPersonIds) continue
@@ -3454,7 +3585,8 @@ object PetRecognitionEngine {
                     embedding = pet.embedding,
                     context = pet.context,
                     candidate = candidate,
-                    calibrations = calibrations
+                    calibrations = calibrations,
+                    queryInvNorm = queryInvNorm
                 )
                 if (eval.rawSim < 0f) continue
                 if (eval.eligible) {
@@ -3864,5 +3996,139 @@ object PetRecognitionEngine {
             }
         }
         return kept
+    }
+
+    /**
+     * Multi-frame video pet track pooling: links unmatched same-species pet sightings across
+     * `>= 2` distinct keyframes of a video clip (complete-linkage pairwise cosine >= `0.72` +
+     * coat/marking agreement), pools their quality-weighted embedding, and matches against
+     * established pet clusters with ambiguity, coat, and per-frame corroboration guards.
+     */
+    fun matchPooledVideoPetTracks(
+        species: PetSpecies,
+        observations: List<FaceClusteringEngine.VideoTrackObservation>,
+        candidates: List<FaceClusteringEngine.ClusterCandidate>,
+        alreadyUsedPersonIds: Set<String> = emptySet(),
+        rejectedPairs: Set<String> = emptySet(),
+        photoEpochMs: Long = 0L,
+        albumId: String? = null,
+        city: String? = null,
+        latitude: Double? = null,
+        longitude: Double? = null
+    ): List<FaceClusteringEngine.PooledVideoTrackMatch> {
+        if (observations.size < 2 || candidates.isEmpty()) return emptyList()
+        val valid = observations.filter { isValidPetEmbeddingDim(it.embedding.size) }
+            .sortedByDescending { it.qualityScore }
+        if (valid.size < 2) return emptyList()
+
+        val dim = valid.groupingBy { it.embedding.size }.eachCount().maxByOrNull { it.value }?.key ?: return emptyList()
+        val sameDim = valid.filter { it.embedding.size == dim }
+        if (sameDim.size < 2) return emptyList()
+
+        val unitObs = Array(sameDim.size) { FaceClusteringEngine.l2Normalize(sameDim[it].embedding) }
+        val consumed = BooleanArray(sameDim.size)
+        val tracks = ArrayList<List<Int>>()
+        for (i in sameDim.indices) {
+            if (consumed[i]) continue
+            val members = ArrayList<Int>(4)
+            val usedFrames = HashSet<Int>(4)
+            members.add(i)
+            usedFrames.add(sameDim[i].frameIndex)
+            for (j in (i + 1) until sameDim.size) {
+                if (consumed[j] || sameDim[j].frameIndex in usedFrames) continue
+                var allAgree = true
+                for (m in members) {
+                    val sim = FaceClusteringEngine.cosineSimilarity(unitObs[m], unitObs[j])
+                    if (sim < 0.72f || !passesCoatAndMarkingCompatibility(species, unitObs[m], unitObs[j], sim)) {
+                        allAgree = false
+                        break
+                    }
+                }
+                if (allAgree) {
+                    members.add(j)
+                    usedFrames.add(sameDim[j].frameIndex)
+                }
+            }
+            if (members.size >= 2) {
+                for (m in members) consumed[m] = true
+                tracks.add(members)
+            }
+        }
+        if (tracks.isEmpty()) return emptyList()
+
+        val sameSpeciesCands = candidates.filter { it.entityKind == species.entityKind }
+        if (sameSpeciesCands.isEmpty()) return emptyList()
+        val candById = sameSpeciesCands.associateBy { it.personId }
+        val calibrations = FaceClusteringEngine.onDemandClusterCalibrations(sameSpeciesCands, rejectedPairs)
+        val usedPids = HashSet<String>(alreadyUsedPersonIds)
+        val results = ArrayList<FaceClusteringEngine.PooledVideoTrackMatch>(tracks.size)
+        val memberFloor = (clusterThresholdFor(dim, species) - 0.14f).coerceAtLeast(0.54f)
+
+        val rankedTracks = tracks.sortedWith(
+            compareByDescending<List<Int>> { it.size }
+                .thenByDescending { list -> list.maxOf { sameDim[it].qualityScore } }
+        )
+        for (track in rankedTracks) {
+            val acc = FloatArray(dim)
+            var bestRepIdx = track[0]
+            var bestRepQ = -1f
+            for (idx in track) {
+                val o = sameDim[idx]
+                val w = o.qualityScore.takeIf { it.isFinite() }?.coerceIn(0.25f, 1.0f) ?: 0.5f
+                val u = unitObs[idx]
+                for (d in 0 until dim) acc[d] += u[d] * w
+                if (o.qualityScore > bestRepQ) {
+                    bestRepQ = o.qualityScore
+                    bestRepIdx = idx
+                }
+            }
+            val pooled = FaceClusteringEngine.l2Normalize(acc)
+            if (pooled.size != dim) continue
+
+            val match = findBestMatchingPetCluster(
+                species = species,
+                embedding = pooled,
+                candidates = sameSpeciesCands,
+                forbiddenPersonIds = usedPids,
+                context = FaceClusteringEngine.PhotoMatchContext(
+                    photoEpochMs = photoEpochMs,
+                    albumId = albumId,
+                    city = city,
+                    latitude = latitude,
+                    longitude = longitude
+                ),
+                requireAmbiguityMargin = true,
+                calibrations = calibrations,
+                rejectedPairs = rejectedPairs
+            ) ?: continue
+
+            val winner = candById[match.personId] ?: continue
+            if (!winner.isNamed && winner.sampleCount < 2) continue
+
+            var agreeingFrames = 0
+            for (idx in track) {
+                val u = unitObs[idx]
+                val sim = if (winner.centroid.size == dim) {
+                    FaceClusteringEngine.cosineSimilarity(u, winner.centroid)
+                } else -1f
+                if (sim >= memberFloor && passesCoatAndMarkingCompatibility(species, u, winner.centroid, sim)) {
+                    agreeingFrames++
+                }
+            }
+            if (agreeingFrames < 2) continue
+
+            usedPids.add(match.personId)
+            val rep = sameDim[bestRepIdx]
+            results.add(
+                FaceClusteringEngine.PooledVideoTrackMatch(
+                    representativeFrameIndex = rep.frameIndex,
+                    representativeObservationIndex = rep.observationIndex,
+                    personId = match.personId,
+                    pooledSimilarity = match.similarity,
+                    memberFrameCount = track.size
+                )
+            )
+        }
+        return results
     }
 }

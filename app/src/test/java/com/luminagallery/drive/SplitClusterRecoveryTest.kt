@@ -77,6 +77,32 @@ class SplitClusterRecoveryTest {
     }
 
     @Test
+    fun threeAdultReferencesMustAgreeToRecoverOneIsolatedPhoto() {
+        val views = (2..4).map { vector(0.94f, axis = it) }
+        val profile = a.copy(sampleCount = 3, exemplarEmbeddings = views)
+        val stray = ClusterCandidate("stray", vector(0.44f), 1, exemplarEmbeddings = listOf(vector(0.44f)))
+        assertEquals(1, merges(stray, profile).size)
+        assertEquals(1, merges(profile, stray).size)
+        assertTrue(merges(profile.copy(exemplarEmbeddings = views.take(2)), stray).isEmpty())
+        assertTrue(merges(profile.copy(exemplarEmbeddings = List(3) { views.first().copyOf() }), stray).isEmpty())
+        assertTrue(merges(profile.copy(exemplarEmbeddings = views.take(2) + vector(0.7f, axis = 5)), stray).isEmpty())
+        assertTrue(merges(profile, stray, group("rival", vector(0.35f, axis = 6), 7)).isEmpty())
+        assertTrue(merges(profile, stray.copy(ageBand = FaceAgeBand.YOUNG_CHILD)).isEmpty())
+        assertTrue(merges(profile, stray.copy(photoIds = profile.photoIds)).isEmpty())
+    }
+
+    @Test
+    fun weakResemblanceCannotCombineTwoEstablishedPeople() {
+        fun profile(id: String, sim: Float) = group(id, vector(sim), 6).copy(
+            sampleCount = 8,
+            exemplarEmbeddings = (2..6).map { axis -> vector(sim).apply { this[axis] = 0.1f } }
+        )
+        val first = profile("one", 1f)
+        assertTrue(merges(first, profile("lookalike", 0.39f)).isEmpty())
+        assertEquals(1, merges(first, profile("split", 0.71f)).size)
+    }
+
+    @Test
     fun secondModelCanCheckMissedAdultPairsButNeedsStrongerIndependentEvidence() {
         val profile = a.copy(sampleCount = 5)
         val fragment = ClusterCandidate("fragment", vector(0.385f), 1)
@@ -155,6 +181,54 @@ class SplitClusterRecoveryTest {
         val third = dog("third", 0.81f, 2)
         val result = merges(first, second, third).single()
         assertEquals(setOf("first", "second"), (result.sourcePersonIds + result.targetPersonId).toSet())
+    }
+
+    @Test
+    fun bodyOnlyDogsNeedReciprocalEvidenceBeforeCombiningGroups() {
+        fun dog(id: String, similarity: Float, axis: Int, count: Int = 3) =
+            group(id, vector(similarity, 608, axis), 4).copy(
+                entityKind = PetSpecies.DOG.entityKind, sampleCount = count
+            )
+        val first = dog("first", 1f, 1)
+        assertTrue(merges(first, dog("similar", 0.76f, 1)).isEmpty())
+        assertEquals(1, merges(first, dog("strong", 0.94f, 1)).size)
+        val tied = (1..3).map { dog("dog-$it", 0.91f, it, 2) }
+        assertTrue(merges(*tied.toTypedArray()).isEmpty())
+        assertEquals(1, merges(tied[0], tied[1]).size)
+        assertTrue(merges(tied[0], tied[1].copy(photoIds = tied[0].photoIds)).isEmpty())
+    }
+
+    @Test
+    fun similarCatFragmentsWaitForTheirOwnStrongestPartner() {
+        fun cat(id: String, sim: Float, axis: Int) = group(id, vector(sim, 608, axis), 5).copy(
+            entityKind = PetSpecies.CAT.entityKind, petHeadCentroid = vector(0.94f, 384, axis)
+        )
+        val first = cat("cat-a", 1f, 1)
+        val second = cat("cat-b", 0.94f, 2)
+        val third = cat("cat-c", 0.92f, 3)
+        val result = merges(first, second, third).single()
+        assertEquals(setOf("cat-a", "cat-b"), (result.sourcePersonIds + result.targetPersonId).toSet())
+        val established = first.copy(sampleCount = 4)
+        val lookalike = cat("other", 0.81f, 4).copy(sampleCount = 4, petHeadCentroid = vector(0.93f, 384, 4))
+        assertTrue(merges(established, lookalike).isEmpty())
+        assertEquals(1, merges(established, lookalike.copy(petHeadCentroid = established.petHeadCentroid)).size)
+        val nearIdentical = (1..3).map { cat("view-$it", 0.99f, it).copy(petHeadCentroid = first.petHeadCentroid) }
+        assertEquals(2, merges(*nearIdentical.toTypedArray()).single().sourcePersonIds.size)
+    }
+
+    @Test
+    fun establishedPetsWithSimilarBodiesStillNeedCompatibleHeads() {
+        for (species in listOf(PetSpecies.DOG, PetSpecies.CAT)) {
+            val first = group("first", vector(1f, 608), 2).copy(
+                entityKind = species.entityKind, sampleCount = 4, petHeadCentroid = vector(1f, 384)
+            )
+            val other = group("other", vector(0.91f, 608), 3).copy(
+                entityKind = species.entityKind, sampleCount = 4, petHeadCentroid = vector(0.61f, 384)
+            )
+            assertTrue(merges(first, other).isEmpty())
+            assertEquals(1, merges(first, other.copy(petHeadCentroid = vector(0.83f, 384))).size)
+            assertEquals(1, merges(first, other.copy(petHeadPrototypes = listOf(vector(0.93f, 384)))).size)
+        }
     }
 
     @Test
@@ -380,6 +454,11 @@ class SplitClusterRecoveryTest {
         val adjBA = DogProfileMetric.pairAdjustment(denseBNorm, denseANorm, denseRaw)
         assertEquals(adjAB, adjBA, 1e-5f)
         assertTrue(adjAB in -0.045f..0.035f)
+        val cache = DogProfileMetric.GraphCache()
+        assertEquals(adjAB, cache.pairAdjustment(denseANorm, denseBNorm, denseRaw), 0f)
+        assertEquals(adjBA, cache.pairAdjustment(denseBNorm, denseANorm, denseRaw), 0f)
+        assertEquals(0f, cache.pairAdjustment(sparsePetA, sparsePetB, 0.81f), 0f)
+        assertEquals(0f, cache.pairAdjustment(denseANorm, denseBNorm, 0.5f), 0f)
 
         val head1 = FloatArray(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS).apply { this[0] = 1f }
         val head2 = FloatArray(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS).apply { this[1] = 1f }

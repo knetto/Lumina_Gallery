@@ -6,6 +6,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 internal const val UNLINKED_BACKGROUND_FACE_SUFFIX = "_bg_unlinked"
+internal const val BODY_ONLY_PERSON_FACE_SUFFIX = "_body_reid"
 
 /**
  * Represents a recognized person cluster (named or unnamed) computed 100% locally on-device.

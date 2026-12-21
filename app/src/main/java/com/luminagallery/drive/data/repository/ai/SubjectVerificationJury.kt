@@ -920,7 +920,7 @@ internal object SubjectVerificationJury {
     /**
      * Returns `true` when two detections in the SAME photo are the same physical face:
      *  - Strong spatial overlap (smaller box mostly inside the other) AND matching face embeddings, or
-     *  - Near-total overlap (`>= 0.80` containment, comparable size) even when embeddings are missing.
+     *  - Nearly coincident centres and boundaries even when the second crop is unreliable.
      */
     fun isSameFaceInPhoto(
         a: PersonMemoryEngine.FaceBox,
@@ -935,13 +935,78 @@ internal object SubjectVerificationJury {
         val larger = if (a.area <= b.area) b else a
         val centerInside = smaller.centerX in larger.left..larger.right && smaller.centerY in larger.top..larger.bottom
         val spatial = (containment >= 0.50f && centerInside && sizeRatio <= 6f) || iou >= 0.30f
-        if (!spatial) return false
+        val offset = max(
+            kotlin.math.abs(a.centerX - b.centerX) / smaller.width,
+            kotlin.math.abs(a.centerY - b.centerY) / smaller.height
+        )
+        // A bad crop can still be a duplicate, but containment alone is insufficient:
+        // a smaller head may be visible just behind the foreground person's face.
+        if (iou >= 0.72f && offset <= 0.08f) return true
+        if (offset > 0.20f || sizeRatio > 2.5f) {
+            return embeddingSimilarity != null && embeddingSimilarity >= 0.65f &&
+                centerInside && containment >= 0.70f && sizeRatio <= 10f
+        }
+        if (!spatial) {
+            return false
+        }
         if (embeddingSimilarity != null) {
             return embeddingSimilarity >= SAME_FACE_MIN_EMBEDDING_SIM ||
-                (containment >= 0.80f && sizeRatio <= 2.5f && embeddingSimilarity >= 0.20f)
+                (containment >= 0.90f && offset <= 0.10f && embeddingSimilarity >= 0.20f)
         }
-        return containment >= 0.80f && sizeRatio <= 2.5f
+        return containment >= 0.90f && offset <= 0.10f
     }
+
+    const val MIRROR_CROP_SIZE = 24
+
+    /**
+     * A high face score alone could be siblings. Verify the actual reversed texture
+     * of the two portraits, allowing a small translation and different lighting.
+     * Require a better fit flipped than unflipped, even for near-identical faces.
+     */
+    internal fun isMirroredPortrait(a: IntArray, b: IntArray): Boolean {
+        val n = MIRROR_CROP_SIZE
+        if (a.size != n * n || b.size != n * n) return false
+        fun luminance(px: IntArray) = IntArray(px.size) { i ->
+            val c = px[i]
+            (77 * (c shr 16 and 255) + 150 * (c shr 8 and 255) + 29 * (c and 255)) shr 8
+        }
+        val left = luminance(a)
+        val right = luminance(b)
+        fun bestCorrelation(flip: Boolean): Double {
+            var best = -1.0
+            for (dy in -2..2) for (dx in -2..2) {
+                var sx = 0.0
+                var sy = 0.0
+                var xx = 0.0
+                var yy = 0.0
+                var xy = 0.0
+                var count = 0
+                for (y in 2 until n - 2) for (x in 2 until n - 2) {
+                    val u = left[y * n + x].toDouble()
+                    val col = if (flip) n - 1 - x else x
+                    val v = right[(y + dy) * n + col + dx].toDouble()
+                    sx += u
+                    sy += v
+                    xx += u * u
+                    yy += v * v
+                    xy += u * v
+                    count++
+                }
+                val vx = xx - sx * sx / count
+                val vy = yy - sy * sy / count
+                if (min(vx, vy) < count * 64.0) continue
+                val corr = (xy - sx * sy / count) / kotlin.math.sqrt(vx * vy)
+                best = max(best, corr)
+            }
+            return best
+        }
+        val reversed = bestCorrelation(true)
+        return reversed >= 0.80 && reversed >= bestCorrelation(false) + 0.08
+    }
+
+    internal fun isMirrorCandidate(a: PersonMemoryEngine.FaceBox, b: PersonMemoryEngine.FaceBox, sim: Float?): Boolean =
+        sim != null && sim >= 0.68f && a.isValidBox && b.isValidBox &&
+            containmentOfSmaller(a, b) < 0.1f && min(a.area, b.area) >= max(a.area, b.area) * 0.09f
 
     /**
      * Greedy collapse of duplicate same-face detections inside one photo. Items are visited by
@@ -952,26 +1017,35 @@ internal object SubjectVerificationJury {
         items: List<T>,
         boxOf: (T) -> PersonMemoryEngine.FaceBox,
         embeddingOf: (T) -> FloatArray?,
-        priorityOf: (T) -> Float
+        priorityOf: (T) -> Float,
+        portraitOf: ((T) -> IntArray?)? = null,
+        canCollapse: (T, T) -> Boolean = { _, _ -> true }
     ): List<T> {
         if (items.size <= 1) return items
-        val ordered = items.sortedByDescending(priorityOf)
-        val kept = ArrayList<T>(items.size)
-        for (cand in ordered) {
+        val ordered = items.indices.sortedByDescending { priorityOf(items[it]) }
+        val kept = ArrayList<Int>(items.size)
+        val portraits = arrayOfNulls<IntArray>(items.size)
+        fun portrait(i: Int) = portraits[i] ?: (portraitOf?.invoke(items[i]) ?: IntArray(0)).also { portraits[i] = it }
+        for (i in ordered) {
+            val cand = items[i]
             val cBox = boxOf(cand)
             val cEmb = embeddingOf(cand)
-            val dup = kept.any { k ->
+            val dup = kept.any { j ->
+                val k = items[j]
                 val kEmb = embeddingOf(k)
                 val sim = if (cEmb != null && kEmb != null && cEmb.isNotEmpty() && cEmb.size == kEmb.size) {
                     FaceClusteringEngine.cosineSimilarity(cEmb, kEmb)
                 } else null
-                isSameFaceInPhoto(cBox, boxOf(k), sim)
+                val kBox = boxOf(k)
+                val same = isSameFaceInPhoto(cBox, kBox, sim) ||
+                    (portraitOf != null && isMirrorCandidate(cBox, kBox, sim) &&
+                        isMirroredPortrait(portrait(j), portrait(i)))
+                same && canCollapse(k, cand)
             }
-            if (!dup) kept.add(cand)
+            if (!dup) kept.add(i)
         }
-        // Preserve original relative order for stable face indices
-        val keptSet = kept.toHashSet()
-        return items.filter { it in keptSet }
+        // Preserve original order, including when two input records compare equal.
+        return kept.sorted().map { items[it] }
     }
 
     /**
