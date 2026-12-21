@@ -1632,4 +1632,60 @@ class RecognitionGroupingRegressionTest {
         assertEquals("9-second wide-angle close-up selfie burst must consolidate", 1, merges.size)
         assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(normalCluster, strangerCluster)).isEmpty())
     }
+
+    @Test
+    fun degradedNoDriftAndTinyCrowdChildSingletonsDemoteWhileForegroundYouthAndInnerSubcropWork() {
+        val vJunk = unitAxis(512, 50)
+        val vTinyKid = unitAxis(512, 51)
+        val vForegroundKid = unitAxis(512, 52)
+        val vBaby = unitAxis(512, 53)
+        val vCorroborated = unitAxis(512, 54)
+
+        val demoted = FaceClusteringEngine.findUncorroboratedSingleShotBystanderClusters(
+            candidates = listOf(
+                // Uncorroborated degraded no-drift singleton (blur/neon/border-clipped) -> demotes!
+                FaceClusteringEngine.SingleShotBystanderCandidate(
+                    personId = "junk_nodrift", faceId = "f1", itemId = "i1", embedding = vJunk,
+                    bboxLeft = 0.20f, bboxTop = 0.20f, bboxRight = 0.30f, bboxBottom = 0.32f,
+                    qualityScore = 0.48f, photoActiveFaceCount = 1, isDegradedNoDrift = true
+                ),
+                // Tiny 3.4% background playground child speck in 3-face photo -> demotes to bg memory!
+                FaceClusteringEngine.SingleShotBystanderCandidate(
+                    personId = "tiny_crowd_kid", faceId = "f2", itemId = "i2", embedding = vTinyKid,
+                    bboxLeft = 0.70f, bboxTop = 0.30f, bboxRight = 0.734f, bboxBottom = 0.35f,
+                    qualityScore = 0.50f, ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+                    photoActiveFaceCount = 3
+                ),
+                // Foreground child portrait (12% width) -> MUST stay in People!
+                FaceClusteringEngine.SingleShotBystanderCandidate(
+                    personId = "fg_kid", faceId = "f3", itemId = "i3", embedding = vForegroundKid,
+                    bboxLeft = 0.30f, bboxTop = 0.20f, bboxRight = 0.42f, bboxBottom = 0.36f,
+                    qualityScore = 0.65f, ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+                    photoActiveFaceCount = 3
+                ),
+                // Infant/toddler -> NEVER demoted!
+                FaceClusteringEngine.SingleShotBystanderCandidate(
+                    personId = "baby", faceId = "f4", itemId = "i4", embedding = vBaby,
+                    bboxLeft = 0.40f, bboxTop = 0.30f, bboxRight = 0.44f, bboxBottom = 0.35f,
+                    qualityScore = 0.45f, ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+                    photoActiveFaceCount = 4
+                ),
+                // Corroborated degraded face that appears elsewhere in library -> MUST stay!
+                FaceClusteringEngine.SingleShotBystanderCandidate(
+                    personId = "corrob_nodrift", faceId = "f5", itemId = "i5", embedding = vCorroborated,
+                    bboxLeft = 0.20f, bboxTop = 0.20f, bboxRight = 0.30f, bboxBottom = 0.32f,
+                    qualityScore = 0.48f, photoActiveFaceCount = 1, isDegradedNoDrift = true
+                )
+            ),
+            referenceEmbeddings = listOf(vJunk, vTinyKid, vForegroundKid, vBaby, vCorroborated, vCorroborated),
+            totalIndexedPhotos = 100
+        )
+        assertEquals(setOf("junk_nodrift", "tiny_crowd_kid"), demoted.mapTo(HashSet()) { it.personId })
+
+        // 100%-contained inner sub-crop (IMG-20241228-WA0054.jpg) collapses at sim=0.58 while crowd face at 0.47 survives!
+        val outer = FaceBox(0.30f, 0.20f, 0.50f, 0.46f)
+        val innerSubcrop = FaceBox(0.35f, 0.25f, 0.47f, 0.39f) // cont=1.0, sizeRatio ~3.09
+        assertTrue(SubjectVerificationJury.isSameFaceInPhoto(outer, innerSubcrop, embeddingSimilarity = 0.58f))
+        assertTrue(!SubjectVerificationJury.isSameFaceInPhoto(outer, innerSubcrop, embeddingSimilarity = 0.47f))
+    }
 }

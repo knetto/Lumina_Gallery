@@ -13885,7 +13885,8 @@ object FaceClusteringEngine {
         val isNamedOrFavorited: Boolean = false,
         val isUserConfirmed: Boolean = false,
         val photoActiveFaceCount: Int = 1,
-        val isCrowdOrStageOrVenueScene: Boolean = false
+        val isCrowdOrStageOrVenueScene: Boolean = false,
+        val isDegradedNoDrift: Boolean = false
     )
 
     /**
@@ -13910,14 +13911,24 @@ object FaceClusteringEngine {
 
         val demote = ArrayList<SingleShotBystanderCandidate>()
         for (c in candidates) {
-            if (c.isNamedOrFavorited || c.isUserConfirmed || c.ageBand.isYouth) continue
+            if (c.isNamedOrFavorited || c.isUserConfirmed) continue
+            if (c.ageBand == FaceAgeBand.INFANT_OR_TODDLER) continue
             if (!isArcFace512(c.embedding.size)) continue
             val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
             val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
-            val borderline = if (c.isCrowdOrStageOrVenueScene) {
-                c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || borderClipped)
-            } else {
-                c.photoActiveFaceCount >= 3 && (relW < 0.085f || c.qualityScore < 0.48f || borderClipped)
+            val borderline = when {
+                // Tiny uncorroborated background child specks in 3+ face crowd/playground photos
+                // (never touches foreground children >= 5.5% width or any infant/toddler!)
+                c.ageBand == FaceAgeBand.YOUNG_CHILD ->
+                    c.photoActiveFaceCount >= 3 && relW < 0.055f && c.qualityScore < 0.70f
+                // Degraded no-drift singletons (blur, hair crop, neon cast, border-clipped, low-norm)
+                // that never matched a second photo anywhere in the library!
+                c.isDegradedNoDrift && (relW < 0.24f || c.qualityScore < 0.72f) -> true
+                c.isCrowdOrStageOrVenueScene ->
+                    c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || borderClipped)
+                else ->
+                    (c.photoActiveFaceCount >= 3 && (relW < 0.085f || c.qualityScore < 0.48f || borderClipped)) ||
+                        (c.photoActiveFaceCount >= 2 && relW < 0.050f && c.qualityScore < 0.50f)
             }
             if (!borderline) continue
 

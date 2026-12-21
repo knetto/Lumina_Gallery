@@ -951,6 +951,11 @@ internal object SubjectVerificationJury {
             ) {
                 return true
             }
+            // Inner sub-crop completely contained inside a real face box (e.g. cont >= 0.90,
+            // sizeRatio <= 4.5, sim >= 0.54) collapses while distinct faces behind (sim <= 0.47) survive:
+            if (containment >= 0.90f && sizeRatio <= 4.5f && embeddingSimilarity >= 0.54f) {
+                return true
+            }
             return embeddingSimilarity >= 0.65f && containment >= 0.70f && sizeRatio <= 10f
         }
         if (!spatial) {

@@ -12438,7 +12438,8 @@ class SmartRecognitionManager(
                 .filter { pf ->
                     if (pf.faceIndex in assignedPersonByFaceIdx) return@filter false
                     !pf.isSideProfileOnly && !pf.isBackgroundPasserby && !pf.isViewerOnlyRecovery &&
-                        !pf.isUnclearBlurryOnly && !pf.isDepictedIdentityOnly && !isPrintedPortraitLayout
+                        !pf.isUnclearBlurryOnly && !pf.isDepictedIdentityOnly && !isPrintedPortraitLayout &&
+                        !(pf.isDegradedNoDrift && (pf.quality < 0.72f || pf.box.width < 0.24f))
                 }
                 .sortedByDescending { it.quality }
         }
@@ -12545,7 +12546,7 @@ class SmartRecognitionManager(
                 absEulerY = pf.absEulerY
             )
             if (pid == null && (pf.isViewerOnlyRecovery || pf.isBackgroundPasserby ||
-                    pf.isSideProfileOnly || pf.isUnclearBlurryOnly || !pf.confirmedFace)
+                    pf.isSideProfileOnly || pf.isUnclearBlurryOnly || pf.isDegradedNoDrift || !pf.confirmedFace)
             ) {
                 emitTrace {
                     val action = if (showUnlinkedBackground) "PB3_KEEP_VISIBLE" else "PB3_DROP"
@@ -20121,7 +20122,7 @@ class SmartRecognitionManager(
         val singletonLabelsByItem = singletonFaces.map { it.itemId }.distinct().chunked(400)
             .flatMap { smartDao.getReviewIndexes(it) }
             .associate { it.itemId to it.labelsCsv }
-        val crowdVenueTokens = setOf("concert", "singer", "nightclub", "crowd", "stage", "parade", "audience", "festival")
+        val crowdVenueTokens = setOf("concert", "singer", "nightclub", "crowd", "stage", "parade", "audience", "festival", "stadium", "poster")
         val personById = singletonPersons.associateBy { it.personId }
         val candidates = singletonFaces.mapNotNull { f ->
             val pid = f.personId ?: return@mapNotNull null
@@ -20146,9 +20147,10 @@ class SmartRecognitionManager(
                 photoEpochMs = f.photoEpochMs,
                 torsoBlob = f.torsoBlob,
                 isNamedOrFavorited = p.name.isNotBlank() || p.isFavorite,
-                isUserConfirmed = f.isUserConfirmed || f.isNoDrift || isUserPlacedFace(f.faceId),
+                isUserConfirmed = f.isUserConfirmed || isUserPlacedFace(f.faceId),
                 photoActiveFaceCount = activeHumanCountByItem[f.itemId] ?: 1,
-                isCrowdOrStageOrVenueScene = isCrowdVenue
+                isCrowdOrStageOrVenueScene = isCrowdVenue,
+                isDegradedNoDrift = f.isNoDrift && !isBodyOnlyFaceId(f.faceId)
             )
         }
         if (candidates.isEmpty()) return 0
