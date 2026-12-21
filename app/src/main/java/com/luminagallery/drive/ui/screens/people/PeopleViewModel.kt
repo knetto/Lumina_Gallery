@@ -1698,7 +1698,13 @@ class PeopleViewModel(
                 }
             }
             return if (isHuman) {
-                similarity >= (if (FaceClusteringEngine.isArcFace512(embeddingDim)) 0.56f else 0.68f) + adultModelDelta
+                val isYouthPair = target.isYouth || source.isYouth
+                val minSingletonSim = when {
+                    isYouthPair -> if (FaceClusteringEngine.isArcFace512(embeddingDim)) 0.62f else 0.74f
+                    FaceClusteringEngine.isArcFace512(embeddingDim) -> 0.56f
+                    else -> 0.68f
+                } + adultModelDelta
+                similarity >= minSingletonSim
             } else {
                 val species = PetRecognitionEngine.PetSpecies.fromEntityKind(target.entityKind)
                 similarity >= PetRecognitionEngine.autoConsolidateThresholdFor(embeddingDim, species) - 0.02f

@@ -1,0 +1,447 @@
+package com.luminagallery.drive
+
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.ui.screens.people.PeopleViewModel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+class PhoneAuditFixesVerificationTest {
+
+    private fun basisUnit(dim: Int, i: Int): FloatArray = FloatArray(dim).apply { this[i] = 1f }
+
+    private fun rotatedUnit(dim: Int, i: Int, j: Int, targetCos: Float): FloatArray {
+        val v = FloatArray(dim)
+        val c = targetCos.coerceIn(-1f, 1f)
+        val s = sqrt((1f - c * c).coerceAtLeast(0f))
+        v[i] = c
+        v[j] = s
+        return v
+    }
+
+    private fun makeDeepTorso(dinoCos: Float, sameOutfit: Boolean): FloatArray {
+        val out = FloatArray(FaceClusteringEngine.DEEP_TORSO_COMBINED_DIM)
+        val c = dinoCos.coerceIn(-1f, 1f)
+        val s = sqrt((1f - c * c).coerceAtLeast(0f))
+        out[0] = c
+        out[1] = s
+        if (sameOutfit) {
+            out[FaceClusteringEngine.DEEP_TORSO_DINO_DIM] = 1f
+        } else {
+            out[FaceClusteringEngine.DEEP_TORSO_DINO_DIM + 1] = 1f
+        }
+        return out
+    }
+
+    private fun makePetVec608(
+        visualCos: Float,
+        coatCos: Float,
+        spatialCos: Float,
+        breedSame: Boolean = true
+    ): FloatArray {
+        val v = FloatArray(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM)
+        // Breed slots [0..117]
+        v[0] = 0.01f
+        // Coat slots [118..159]
+        val cC = coatCos.coerceIn(-1f, 1f)
+        val cS = sqrt((1f - cC * cC).coerceAtLeast(0f))
+        v[118] = cC
+        v[119] = cS
+        // Spatial slots [160..223]
+        val sC = spatialCos.coerceIn(-1f, 1f)
+        val sS = sqrt((1f - sC * sC).coerceAtLeast(0f))
+        v[160] = sC
+        v[161] = sS
+        // DINOv2 visual slots [224..607]
+        val vC = visualCos.coerceIn(-1f, 1f)
+        val vS = sqrt((1f - vC * vC).coerceAtLeast(0f))
+        v[224] = vC * 5f
+        v[225] = vS * 5f
+        if (!breedSame) v[1] = 0.01f
+        return FaceClusteringEngine.l2Normalize(v)
+    }
+
+    private fun makePetBase608(): FloatArray {
+        val v = FloatArray(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM)
+        v[0] = 0.01f
+        v[118] = 1f
+        v[160] = 1f
+        v[224] = 5f
+        return FaceClusteringEngine.l2Normalize(v)
+    }
+
+    private fun makePetCandidate(
+        id: String,
+        kind: String,
+        count: Int,
+        vec: FloatArray,
+        photoIds: Set<String> = setOf("p_$id"),
+        isNamed: Boolean = false
+    ): FaceClusteringEngine.ClusterCandidate = FaceClusteringEngine.ClusterCandidate(
+        personId = id,
+        centroid = vec,
+        sampleCount = count,
+        isNamed = isNamed,
+        photoIds = photoIds,
+        entityKind = kind,
+        exemplarEmbeddings = listOf(vec)
+    )
+
+    private fun makeHumanSummary(
+        id: String,
+        count: Int,
+        isYouth: Boolean = false,
+        ageBand: String = if (isYouth) "YOUNG_CHILD" else "STANDARD",
+        isNamed: Boolean = false
+    ): PersonSummary = PersonSummary(
+        personId = id,
+        name = if (isNamed) "Person $id" else "",
+        isHidden = false,
+        isFavorite = false,
+        coverCropPath = null,
+        coverPhotoId = null,
+        photoCount = count,
+        photoIds = (1..count).mapTo(HashSet()) { "${id}_p$it" },
+        entityKind = PersonClusterEntity.KIND_HUMAN,
+        ageBand = ageBand
+    )
+
+    @Test
+    fun adjacentInfantAndYoungChildSameWindow_autoMergesWhileInfantAdultStaysBlocked() {
+        val baseTime = 1_750_000_000_000L
+        val vBase = basisUnit(512, 0)
+        val vMatch = rotatedUnit(512, 0, 1, 0.8866f)
+
+        val child92 = FaceClusteringEngine.ClusterCandidate(
+            personId = "child_92",
+            centroid = vBase,
+            sampleCount = 92,
+            isNamed = false,
+            photoIds = setOf("c1", "c2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            minPhotoEpochMs = baseTime,
+            maxPhotoEpochMs = baseTime + 60_000L,
+            exemplarEmbeddings = listOf(vBase)
+        )
+        val infant21 = FaceClusteringEngine.ClusterCandidate(
+            personId = "infant_21",
+            centroid = vMatch,
+            sampleCount = 21,
+            isNamed = false,
+            photoIds = setOf("i1", "i2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            minPhotoEpochMs = baseTime,
+            maxPhotoEpochMs = baseTime + 60_000L,
+            exemplarEmbeddings = listOf(vMatch)
+        )
+        val merges = FaceClusteringEngine.findAutoConsolidationPairs(listOf(child92, infant21))
+        assertEquals("Adjacent INFANT<->YOUNG_CHILD at sim=0.8866 dt=0s must merge", 1, merges.size)
+
+        // INFANT <-> STANDARD stays strictly blocked!
+        val adult = child92.copy(personId = "adult", ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD)
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(adult, infant21)).isEmpty())
+
+        // > 14 day gap between INFANT <-> YOUNG_CHILD stays strictly blocked!
+        val oldInfant = infant21.copy(
+            minPhotoEpochMs = baseTime + 30L * 86_400_000L,
+            maxPhotoEpochMs = baseTime + 31L * 86_400_000L
+        )
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(child92, oldInfant)).isEmpty())
+    }
+
+    @Test
+    fun standardAndYoungChildSameOuting_autoMergesWhileUnlinkedFarApartStaysBlocked() {
+        val t0 = 1_750_000_000_000L
+        val vA = basisUnit(512, 2)
+        val vB = rotatedUnit(512, 2, 3, 0.58f)
+        val tA = makeDeepTorso(0.85f, sameOutfit = true)
+        val tB = makeDeepTorso(0.85f, sameOutfit = true)
+
+        val stdSameOuting = FaceClusteringEngine.ClusterCandidate(
+            personId = "std_16",
+            centroid = vA,
+            sampleCount = 16,
+            isNamed = false,
+            photoIds = setOf("s1", "s2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 10_000L,
+            exemplarEmbeddings = listOf(vA),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0, torsoDescriptor = tA)),
+            companionAdultCounts = mapOf("mom" to 2, "dad" to 2)
+        )
+        val childSameOuting = FaceClusteringEngine.ClusterCandidate(
+            personId = "child_1",
+            centroid = vB,
+            sampleCount = 1,
+            isNamed = false,
+            photoIds = setOf("ch1"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            minPhotoEpochMs = t0 + 5_000L,
+            maxPhotoEpochMs = t0 + 5_000L,
+            exemplarEmbeddings = listOf(vB),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 5_000L, torsoDescriptor = tB)),
+            companionAdultCounts = mapOf("mom" to 1, "dad" to 1)
+        )
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(stdSameOuting, childSameOuting)).size)
+
+        // Without same-outing moments, unlinked multi STANDARD <-> YOUNG_CHILD stays blocked!
+        val stdNoMoments = stdSameOuting.copy(recentMoments = emptyList())
+        val childNoMoments = childSameOuting.copy(recentMoments = emptyList())
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(stdNoMoments, childNoMoments)).isEmpty())
+    }
+
+    @Test
+    fun adultSameOutingOutfitAndCompanions_mergesBorderlineSplitButNotStranger() {
+        val t0 = 1_750_000_000_000L
+        val vA = basisUnit(512, 4)
+        val vBorderlineGraph = rotatedUnit(512, 4, 5, 0.42f)
+        val vBorderlinePair = rotatedUnit(512, 4, 5, 0.48f)
+        val vStranger = rotatedUnit(512, 4, 5, 0.22f)
+        val torso = makeDeepTorso(0.86f, sameOutfit = true)
+
+        val a = FaceClusteringEngine.ClusterCandidate(
+            personId = "adult_a",
+            centroid = vA,
+            sampleCount = 19,
+            isNamed = false,
+            photoIds = setOf("a1", "a2"),
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 10_000L,
+            exemplarEmbeddings = listOf(vA),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0, torsoDescriptor = torso)),
+            companionAdultCounts = mapOf("c1" to 2, "c2" to 2, "c3" to 2)
+        )
+        val bGraph = a.copy(
+            personId = "adult_b",
+            centroid = vBorderlineGraph,
+            sampleCount = 1,
+            photoIds = setOf("b1"),
+            exemplarEmbeddings = listOf(vBorderlineGraph),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 2_000L, torsoDescriptor = torso))
+        )
+        val bPair = bGraph.copy(centroid = vBorderlinePair, exemplarEmbeddings = listOf(vBorderlinePair))
+        val s = bGraph.copy(
+            personId = "stranger",
+            centroid = vStranger,
+            photoIds = setOf("s1"),
+            exemplarEmbeddings = listOf(vStranger)
+        )
+        assertEquals(1, FaceClusteringEngine.findGlobalGraphConsolidationGroups(listOf(a, bGraph)).size)
+        assertTrue(FaceClusteringEngine.findGlobalGraphConsolidationGroups(listOf(a, s)).isEmpty())
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(a, bPair)).size)
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(a, s)).isEmpty())
+    }
+
+    @Test
+    fun youngChildBurstSameAlbum_autoMergesBorderlineSplit() {
+        val t0 = 1_750_000_000_000L
+        val vA = basisUnit(512, 6)
+        val vB = rotatedUnit(512, 6, 7, 0.59f)
+        val a = FaceClusteringEngine.ClusterCandidate(
+            personId = "c_a",
+            centroid = vA,
+            sampleCount = 20,
+            isNamed = false,
+            photoIds = setOf("p1", "p2"),
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 2_000L,
+            exemplarEmbeddings = listOf(vA),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0, albumId = "alb1"))
+        )
+        val b = a.copy(
+            personId = "c_b",
+            centroid = vB,
+            sampleCount = 3,
+            photoIds = setOf("p3"),
+            minPhotoEpochMs = t0 + 3_000L,
+            maxPhotoEpochMs = t0 + 3_000L,
+            exemplarEmbeddings = listOf(vB),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 3_000L, albumId = "alb1"))
+        )
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(a, b)).size)
+    }
+
+    @Test
+    fun catCoatAndSpatialCorroboration_mergesCrossPoseSplitWhileKeepingDifferentCatsSeparate() {
+        val baseCat = makePetBase608()
+        // Same cat, cross-pose visual ~0.70 but very strong coat (0.94) & spatial (0.90)
+        val sameCatOtherPose = makePetVec608(visualCos = 0.695f, coatCos = 0.94f, spatialCos = 0.90f)
+        // Different cat with completely different coat
+        val diffCat = makePetVec608(visualCos = 0.695f, coatCos = 0.25f, spatialCos = 0.22f)
+
+        val cMain = makePetCandidate("cat_main", PersonClusterEntity.KIND_PET_CAT, 45, baseCat, setOf("k1", "k2"))
+        val cPose = makePetCandidate("cat_pose", PersonClusterEntity.KIND_PET_CAT, 1, sameCatOtherPose, setOf("k3"))
+        val cDiff = makePetCandidate("cat_diff", PersonClusterEntity.KIND_PET_CAT, 1, diffCat, setOf("k4"))
+
+        assertEquals(1, FaceClusteringEngine.findAutoConsolidationPairs(listOf(cMain, cPose)).size)
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(cMain, cDiff)).isEmpty())
+    }
+
+    @Test
+    fun crossSpeciesPetReconciliation_mergesCatAsDogAndCloneButNotRealDog() {
+        val baseCat = makePetBase608()
+        val catAsDogVec = makePetVec608(visualCos = 0.71f, coatCos = 0.78f, spatialCos = 0.79f)
+        val cloneVec = makePetVec608(visualCos = 0.95f, coatCos = 0.99f, spatialCos = 0.99f)
+
+        val mainCat = makePetCandidate("cat_45", PersonClusterEntity.KIND_PET_CAT, 45, baseCat, setOf("m1", "m2"))
+        val misclassifiedDog = makePetCandidate("dog_wrong", PersonClusterEntity.KIND_PET_DOG, 1, catAsDogVec, setOf("d_wrong"))
+        val realDog = makePetCandidate("dog_real", PersonClusterEntity.KIND_PET_DOG, 1, catAsDogVec, setOf("d_real"))
+        val smallPetClone = makePetCandidate("small_clone", PersonClusterEntity.KIND_PET_SMALL, 1, cloneVec, setOf("sm1"))
+        val bird = makePetCandidate("bird_1", PersonClusterEntity.KIND_PET_BIRD, 1, cloneVec, setOf("b1"))
+
+        val labels = mapOf(
+            "d_wrong" to "Cat,Pet,Dog",
+            "d_real" to "Dog,Pet"
+        )
+        val merges = FaceClusteringEngine.findCrossSpeciesMisclassifiedPetMerges(
+            petClusters = listOf(mainCat, misclassifiedDog, smallPetClone, bird),
+            photoLabelsByItemId = labels
+        )
+        assertTrue(merges.any { it.targetPersonId == "cat_45" && it.sourcePersonId == "dog_wrong" })
+        assertTrue(merges.any { it.targetPersonId == "cat_45" && it.sourcePersonId == "small_clone" })
+        assertFalse(merges.any { it.sourcePersonId == "bird_1" || it.targetPersonId == "bird_1" })
+
+        val realDogCheck = FaceClusteringEngine.findCrossSpeciesMisclassifiedPetMerges(
+            petClusters = listOf(mainCat, realDog),
+            photoLabelsByItemId = labels
+        )
+        assertTrue("Real dog without Cat label must never merge into cat", realDogCheck.isEmpty())
+    }
+
+    @Test
+    fun collageFilenameDetection_identifiesMultiPanelEditorsOnly() {
+        assertTrue(FaceClusteringEngine.isLikelyCollageOrCompositeFilename("Picsart_25-07-26_15-16-17-654.png"))
+        assertTrue(FaceClusteringEngine.isLikelyCollageOrCompositeFilename("My_Collage_2026.jpg"))
+        assertTrue(FaceClusteringEngine.isLikelyCollageOrCompositeFilename("InShot_20260101.jpg"))
+        assertFalse(FaceClusteringEngine.isLikelyCollageOrCompositeFilename("IMG_20261120_182333.jpg"))
+        assertFalse(FaceClusteringEngine.isLikelyCollageOrCompositeFilename("20251113_130419.jpg"))
+        assertFalse(FaceClusteringEngine.isLikelyCollageOrCompositeFilename("DSCF1768.JPG"))
+    }
+
+    @Test
+    fun artworkCueAndTightFastPath_blockPostersAndStatues() {
+        assertTrue(SmartRecognitionManager.hasArtworkOrStatueSceneCue(listOf("Poster" to 0.72f, "Paper" to 0.55f)))
+        assertTrue(SmartRecognitionManager.hasArtworkOrStatueSceneCue(listOf("Statue" to 0.40f)))
+        assertFalse(SmartRecognitionManager.hasArtworkOrStatueSceneCue(listOf("Poster" to 0.15f, "Selfie" to 0.90f)))
+        assertFalse(
+            SmartRecognitionManager.shouldAllowSiglipTightFastPath(
+                hasStrongLivingCorroboration = true,
+                yoloPersonScore = 0.90f,
+                depthProves3dRelief = false,
+                hasDepthMap = false,
+                isDepthFlatPlane = false,
+                isFlushOrRecessedInWall = false,
+                faceRelWidth = 0.25f,
+                deferredDepictedVeto = false,
+                hasPrintCue = false,
+                deferredLocalToyVeto = false,
+                deferredNonHumanVeto = false,
+                deferredInsideAnimalVeto = false,
+                hasArtworkOrStatueSceneCue = SmartRecognitionManager.hasArtworkOrStatueSceneCue(listOf("Poster" to 0.65f))
+            )
+        )
+    }
+
+    @Test
+    fun bystanderDemotion_demotesTwoFaceNightclubStrangerAndKeepsRecurringFriend() {
+        val vStranger = basisUnit(512, 10)
+        val vFriend = basisUnit(512, 11)
+        val out = FaceClusteringEngine.findUncorroboratedSingleShotBystanderClusters(
+            candidates = listOf(
+                FaceClusteringEngine.SingleShotBystanderCandidate(
+                    personId = "nc_stranger",
+                    faceId = "f_nc",
+                    itemId = "club1",
+                    embedding = vStranger,
+                    bboxLeft = 0.20f,
+                    bboxTop = 0.30f,
+                    bboxRight = 0.30f,
+                    bboxBottom = 0.44f,
+                    qualityScore = 0.50f,
+                    photoActiveFaceCount = 2,
+                    isCrowdOrStageOrVenueScene = true
+                ),
+                FaceClusteringEngine.SingleShotBystanderCandidate(
+                    personId = "nc_friend",
+                    faceId = "f_fr",
+                    itemId = "club2",
+                    embedding = vFriend,
+                    bboxLeft = 0.20f,
+                    bboxTop = 0.30f,
+                    bboxRight = 0.30f,
+                    bboxBottom = 0.44f,
+                    qualityScore = 0.50f,
+                    photoActiveFaceCount = 2,
+                    isCrowdOrStageOrVenueScene = true
+                )
+            ),
+            referenceEmbeddings = listOf(vStranger, vFriend, vFriend),
+            totalIndexedPhotos = 100
+        )
+        assertEquals(listOf("nc_stranger"), out.map { it.personId })
+    }
+
+    @Test
+    fun singletonYouthMergePrompts_suppressNoisyLowSimGuesses() {
+        val y1 = makeHumanSummary("y1", 1, isYouth = true)
+        val y2 = makeHumanSummary("y2", 1, isYouth = true)
+        assertFalse(PeopleViewModel.shouldSurfaceMergeSuggestion(y1, y2, similarity = 0.58f, embeddingDim = 512))
+        assertTrue(PeopleViewModel.shouldSurfaceMergeSuggestion(y1, y2, similarity = 0.64f, embeddingDim = 512))
+    }
+
+    @Test
+    fun backgroundRescue_promotesRecurringPersonWithSameOutingOutfitAtQuality040() {
+        val t0 = 1_750_000_000_000L
+        val vPerson = basisUnit(512, 20)
+        val vSighting = rotatedUnit(512, 20, 21, 0.52f)
+        val vRival = basisUnit(512, 22)
+        val torso = makeDeepTorso(0.88f, sameOutfit = true)
+
+        val person = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_rec",
+            centroid = vPerson,
+            sampleCount = 6,
+            isNamed = false,
+            photoIds = setOf("a1", "a2", "a3"),
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 120_000L,
+            exemplarEmbeddings = listOf(vPerson),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0, torsoDescriptor = torso))
+        )
+        val rival = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_rival",
+            centroid = vRival,
+            sampleCount = 6,
+            isNamed = false,
+            photoIds = setOf("r1", "r2", "r3"),
+            exemplarEmbeddings = listOf(vRival)
+        )
+        val bgSighting = FaceClusteringEngine.BackgroundMemorySighting(
+            bgFaceId = "bg1",
+            itemId = "vac_1",
+            embedding = vSighting,
+            bboxLeft = 0.3f,
+            bboxTop = 0.3f,
+            bboxRight = 0.38f,
+            bboxBottom = 0.42f,
+            qualityScore = 0.40f,
+            photoEpochMs = t0 + 120_000L,
+            torsoDescriptor = torso
+        )
+        val promos = FaceClusteringEngine.findBackgroundMemoryMatchesForAllRecurringPeople(
+            allClusters = listOf(person, rival),
+            sightings = listOf(bgSighting)
+        )
+        assertTrue(promos.any { it.targetPersonId == "p_rec" && it.sighting.bgFaceId == "bg1" })
+    }
+}

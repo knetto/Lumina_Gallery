@@ -158,8 +158,21 @@ class ScanSpeedOptimizationTest {
     }
 
     @Test
-    fun shouldExtractDeepBodyReId_skipsCrispFrontalAndNonCameraClutter() {
-        // Crisp frontal face in a camera photo skips DINOv2 ViT
+    fun shouldExtractDeepBodyReId_skipsTinyBackgroundAndNonCameraClutter() {
+        // Foreground camera faces always extract DINOv2 body Re-ID for same-outing outfit matching
+        assertTrue(
+            SmartRecognitionManager.shouldExtractDeepBodyReId(
+                isVideo = false,
+                mediaProvenance = FaceClusteringEngine.MediaProvenance.CAMERA_ORIGINAL,
+                absEulerY = 12f,
+                sharpnessScore = 18f,
+                isFlagshipR50 = true,
+                rawFeatureNorm = 23f,
+                isSideProfileOnly = false,
+                faceRelWidth = 0.08f
+            )
+        )
+        // Tiny sharp frontal background speck skips DINOv2 ViT
         assertFalse(
             SmartRecognitionManager.shouldExtractDeepBodyReId(
                 isVideo = false,
@@ -168,10 +181,11 @@ class ScanSpeedOptimizationTest {
                 sharpnessScore = 18f,
                 isFlagshipR50 = true,
                 rawFeatureNorm = 23f,
-                isSideProfileOnly = false
+                isSideProfileOnly = false,
+                faceRelWidth = 0.03f
             )
         )
-        // High yaw, blur, low norm, or side-profile engages DINOv2 Re-ID
+        // High yaw, blur, low norm, or side-profile engages DINOv2 Re-ID even when small
         assertTrue(
             SmartRecognitionManager.shouldExtractDeepBodyReId(
                 isVideo = false,
@@ -180,7 +194,8 @@ class ScanSpeedOptimizationTest {
                 sharpnessScore = 18f,
                 isFlagshipR50 = true,
                 rawFeatureNorm = 23f,
-                isSideProfileOnly = false
+                isSideProfileOnly = false,
+                faceRelWidth = 0.03f
             )
         )
         assertTrue(
@@ -191,7 +206,8 @@ class ScanSpeedOptimizationTest {
                 sharpnessScore = 11f,
                 isFlagshipR50 = true,
                 rawFeatureNorm = 23f,
-                isSideProfileOnly = false
+                isSideProfileOnly = false,
+                faceRelWidth = 0.03f
             )
         )
         assertTrue(
@@ -202,7 +218,8 @@ class ScanSpeedOptimizationTest {
                 sharpnessScore = 18f,
                 isFlagshipR50 = true,
                 rawFeatureNorm = 17.5f,
-                isSideProfileOnly = false
+                isSideProfileOnly = false,
+                faceRelWidth = 0.03f
             )
         )
         assertTrue(
@@ -213,7 +230,8 @@ class ScanSpeedOptimizationTest {
                 sharpnessScore = 18f,
                 isFlagshipR50 = true,
                 rawFeatureNorm = 23f,
-                isSideProfileOnly = true
+                isSideProfileOnly = true,
+                faceRelWidth = 0.03f
             )
         )
         // Video and non-camera clutter always skip
@@ -243,8 +261,25 @@ class ScanSpeedOptimizationTest {
 
     @Test
     fun shouldAllowSiglipTightFastPath_unlocksClearLivingPortraitsWhileKeepingAllVetoes() {
-        // Clear portrait with strong living corroboration + no depth map qualifies for tight fast path
+        // Large close-up portrait with strong living corroboration + no depth map qualifies for tight fast path
         assertTrue(
+            SmartRecognitionManager.shouldAllowSiglipTightFastPath(
+                hasStrongLivingCorroboration = true,
+                yoloPersonScore = 0.88f,
+                depthProves3dRelief = false,
+                hasDepthMap = false,
+                isDepthFlatPlane = false,
+                isFlushOrRecessedInWall = false,
+                faceRelWidth = 0.24f,
+                deferredDepictedVeto = false,
+                hasPrintCue = false,
+                deferredLocalToyVeto = false,
+                deferredNonHumanVeto = false,
+                deferredInsideAnimalVeto = false
+            )
+        )
+        // Medium 14% portrait without depth relief must run wide crop (prevents framed paintings slipping through)
+        assertFalse(
             SmartRecognitionManager.shouldAllowSiglipTightFastPath(
                 hasStrongLivingCorroboration = true,
                 yoloPersonScore = 0.85f,
@@ -258,6 +293,24 @@ class ScanSpeedOptimizationTest {
                 deferredLocalToyVeto = false,
                 deferredNonHumanVeto = false,
                 deferredInsideAnimalVeto = false
+            )
+        )
+        // Artwork/poster/statue scene cue always forces wide crop even when 3D depth relief is set
+        assertFalse(
+            SmartRecognitionManager.shouldAllowSiglipTightFastPath(
+                hasStrongLivingCorroboration = true,
+                yoloPersonScore = 0.92f,
+                depthProves3dRelief = true,
+                hasDepthMap = true,
+                isDepthFlatPlane = false,
+                isFlushOrRecessedInWall = false,
+                faceRelWidth = 0.28f,
+                deferredDepictedVeto = false,
+                hasPrintCue = false,
+                deferredLocalToyVeto = false,
+                deferredNonHumanVeto = false,
+                deferredInsideAnimalVeto = false,
+                hasArtworkOrStatueSceneCue = true
             )
         )
         // Too small without depth map does not bypass wide crop
