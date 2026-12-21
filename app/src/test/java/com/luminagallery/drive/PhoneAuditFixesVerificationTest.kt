@@ -4,10 +4,15 @@ import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.ui.screens.people.PeopleViewModel
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.cos
@@ -568,6 +573,209 @@ class PhoneAuditFixesVerificationTest {
                 innerStdDev = 0.011f,
                 realHumanProb = 0.85f
             )
+        )
+    }
+
+    @Test
+    fun osnetTorso_roundTripsAndStaysCompatibleWithDvt1AndLegacyHsv() {
+        val osnetA = basisUnit(FaceClusteringEngine.OSNET_TORSO_DIM, 7)
+        val osnetB = rotatedUnit(FaceClusteringEngine.OSNET_TORSO_DIM, 7, 8, 0.82f)
+        val hsvSame = FloatArray(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM).apply { this[2] = 1f }
+        val hsvDiff = FloatArray(FaceClusteringEngine.TORSO_DESCRIPTOR_DIM).apply { this[9] = 1f }
+
+        val combA = FaceClusteringEngine.combineOsnetAndHsvTorso(osnetA, hsvSame)
+        val combB = FaceClusteringEngine.combineOsnetAndHsvTorso(osnetB, hsvSame)
+        assertEquals(FaceClusteringEngine.OSNET_TORSO_COMBINED_DIM, combA.size)
+
+        val blobA = FaceClusteringEngine.encodeTorsoDescriptor(combA)
+        val blobB = FaceClusteringEngine.encodeTorsoDescriptor(combB)
+        assertEquals(4 + FaceClusteringEngine.OSNET_TORSO_COMBINED_DIM, blobA.size)
+        val decA = FaceClusteringEngine.decodeTorsoDescriptor(blobA)
+        val decB = FaceClusteringEngine.decodeTorsoDescriptor(blobB)
+        assertNotNull(decA)
+        assertNotNull(decB)
+        assertTrue(FaceClusteringEngine.computeTorsoSimilarity(decA, decB) >= 0.80f)
+        assertEquals(
+            FaceClusteringEngine.OSNET_TORSO_MIN_MATCH_COSINE,
+            FaceClusteringEngine.torsoMatchThreshold(decA, decB),
+            0.001f
+        )
+
+        // Cross-format fallback to trailing 32-d HSV slice
+        val legacySame = FaceClusteringEngine.decodeTorsoDescriptor(FaceClusteringEngine.encodeTorsoDescriptor(hsvSame))
+        val legacyDiff = FaceClusteringEngine.decodeTorsoDescriptor(FaceClusteringEngine.encodeTorsoDescriptor(hsvDiff))
+        assertTrue(FaceClusteringEngine.computeTorsoSimilarity(decA, legacySame) >= 0.99f)
+        assertTrue(FaceClusteringEngine.computeTorsoSimilarity(decA, legacyDiff) <= 0.01f)
+    }
+
+    @Test
+    fun sequentialCameraFilenames_detectsBurstsAndRejectsUnrelatedOrCollages() {
+        assertTrue(FaceClusteringEngine.areSequentialCameraFilenames("DSCF6624.JPG", "DSCF6625.JPG"))
+        assertTrue(FaceClusteringEngine.areSequentialCameraFilenames("IMG_4012.JPG", "IMG_4020.JPG"))
+        assertTrue(FaceClusteringEngine.areSequentialCameraFilenames("PXL_20260426_181431.jpg", "PXL_20260426_181442.jpg"))
+        assertFalse(FaceClusteringEngine.areSequentialCameraFilenames("DSCF6624.JPG", "DSCF6624.JPG"))
+        assertFalse(FaceClusteringEngine.areSequentialCameraFilenames("DSCF6624.JPG", "DSCF6699.JPG"))
+        assertFalse(FaceClusteringEngine.areSequentialCameraFilenames("Picsart_1001.jpg", "Picsart_1002.jpg"))
+        assertFalse(FaceClusteringEngine.areSequentialCameraFilenames("100.jpg", "101.jpg"))
+        assertFalse(FaceClusteringEngine.areSequentialCameraFilenames("IMG_4012.JPG", "DSC_4013.JPG"))
+    }
+
+    @Test
+    fun siglipSceneSimilarity_boostsCoatCompatiblePetsAndBlocksDifferentCoatPets() {
+        val sceneVec = ByteArray(768) { if (it % 2 == 0) 40 else -20 }
+        val sameCoatPet = makePetBase608()
+        val slightlyDifferentView = makePetVec608(visualCos = 0.72f, coatCos = 0.90f, spatialCos = 0.90f)
+        val diffCoatPet = makePetVec608(visualCos = 0.72f, coatCos = 0.15f, spatialCos = 0.15f)
+        val t0 = 1_750_000_000_000L
+
+        val catA = makePetCandidate("cat_a", PersonClusterEntity.KIND_PET_CAT, 4, sameCoatPet, setOf("p1")).copy(
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0, sceneEmbedding = sceneVec, fileName = "IMG_5001.JPG"))
+        )
+        val catB = makePetCandidate("cat_b", PersonClusterEntity.KIND_PET_CAT, 2, slightlyDifferentView, setOf("p2")).copy(
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 60_000L, sceneEmbedding = sceneVec, fileName = "IMG_5002.JPG"))
+        )
+        val catDiffCoat = makePetCandidate("cat_diff", PersonClusterEntity.KIND_PET_CAT, 2, diffCoatPet, setOf("p3")).copy(
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 60_000L, sceneEmbedding = sceneVec, fileName = "IMG_5002.JPG"))
+        )
+
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(catA, catB)).isNotEmpty())
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(catA, catDiffCoat)).isEmpty())
+    }
+
+    @Test
+    fun catDualHeadCheck_allowsStrongCoatSpatialOverrideAndBlocksWeakMatches() {
+        val base = makePetBase608()
+        val matchVec = makePetVec608(visualCos = 0.87f, coatCos = 0.86f, spatialCos = 0.92f)
+        val diffCoatVec = makePetVec608(visualCos = 0.87f, coatCos = 0.45f, spatialCos = 0.92f)
+        val headA = basisUnit(384, 5)
+        val headB = rotatedUnit(384, 5, 6, 0.77f)
+
+        val a = makePetCandidate("cat_47", PersonClusterEntity.KIND_PET_CAT, 47, base).copy(petHeadCentroid = headA)
+        val bMatch = makePetCandidate("cat_13", PersonClusterEntity.KIND_PET_CAT, 13, matchVec).copy(petHeadCentroid = headB)
+        val bDiffCoat = makePetCandidate("cat_diff", PersonClusterEntity.KIND_PET_CAT, 13, diffCoatVec).copy(petHeadCentroid = headB)
+
+        val bodySim = FaceClusteringEngine.cosineSimilarity(base, matchVec)
+        assertTrue(PetRecognitionEngine.isDualHeadMatchStrong(a, bMatch, PetRecognitionEngine.PetSpecies.CAT, bodySim))
+        assertFalse(PetRecognitionEngine.isDualHeadMatchStrong(a, bDiffCoat, PetRecognitionEngine.PetSpecies.CAT, bodySim))
+    }
+
+    @Test
+    fun infantAndChildBurst_eligibleEvenWhenMultiMonthChildClusterHas16sMomentOverlap() {
+        val t0 = 1_750_000_000_000L
+        val monthMs = 30L * 86_400_000L
+        val base = basisUnit(512, 10)
+        val burstVec = rotatedUnit(512, 10, 11, 0.62f)
+        val childMultiMonth = FaceClusteringEngine.ClusterCandidate(
+            personId = "child_117", centroid = base, sampleCount = 117, isNamed = false,
+            photoIds = setOf("c1", "c2"), ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            minPhotoEpochMs = t0 - 4 * monthMs, maxPhotoEpochMs = t0 + 2 * monthMs,
+            exemplarEmbeddings = listOf(base),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0))
+        )
+        val infant16s = FaceClusteringEngine.ClusterCandidate(
+            personId = "inf_3", centroid = burstVec, sampleCount = 3, isNamed = false,
+            photoIds = setOf("i1"), ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            minPhotoEpochMs = t0 + 16_000L, maxPhotoEpochMs = t0 + 16_000L,
+            exemplarEmbeddings = listOf(burstVec),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 16_000L))
+        )
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(childMultiMonth, infant16s)).isNotEmpty())
+    }
+
+    @Test
+    fun standardChildUltraBurst_passesGlobalGraphMinRawBridgeAt051() {
+        val t0 = 1_750_000_000_000L
+        val base = basisUnit(512, 20)
+        val burstVec = rotatedUnit(512, 20, 21, 0.51f)
+        val std = FaceClusteringEngine.ClusterCandidate(
+            personId = "std_1", centroid = base, sampleCount = 1, isNamed = false,
+            photoIds = setOf("s1"), ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            minPhotoEpochMs = t0, maxPhotoEpochMs = t0,
+            exemplarEmbeddings = listOf(base),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0, albumId = "alb1")),
+            companionAdultCounts = mapOf("c1" to 2, "c2" to 2)
+        )
+        val child = FaceClusteringEngine.ClusterCandidate(
+            personId = "ch_1", centroid = burstVec, sampleCount = 1, isNamed = false,
+            photoIds = setOf("c1"), ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            minPhotoEpochMs = t0 + 16_000L, maxPhotoEpochMs = t0 + 16_000L,
+            exemplarEmbeddings = listOf(burstVec),
+            recentMoments = listOf(FaceClusteringEngine.RecentPhotoMoment(epochMs = t0 + 16_000L, albumId = "alb1")),
+            companionAdultCounts = mapOf("c1" to 2, "c2" to 2)
+        )
+        val groups = FaceClusteringEngine.findGlobalGraphConsolidationGroups(listOf(std, child))
+        assertEquals(1, groups.size)
+        val members = setOf(groups[0].targetPersonId) + groups[0].sourcePersonIds
+        assertTrue(members.containsAll(listOf("std_1", "ch_1")))
+    }
+
+    @Test
+    fun qwenPreFilter_skipsResolvedRecurringPromotedAndMicroscopicSpecks() {
+        val fRecurring = QwenRoleReasonerCore.VlmFaceEvidence(
+            faceIndex = 0, somNumber = 1, faceId = "face_rec", bgFaceId = null,
+            left = 0.1f, top = 0.1f, right = 0.3f, bottom = 0.3f,
+            gate = QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name,
+            beforePrimary = true, relW = 0.2f, aiDepth = 0.8f, aiSaliency = 0.8f,
+            matchedPersonHeight = 0.5f, sharpness = 10f, absEulerY = 5f
+        )
+        val fPromotedBg = fRecurring.copy(
+            faceIndex = 1, somNumber = 2, faceId = null, bgFaceId = "bg_1",
+            beforePrimary = false, left = 0.5f, top = 0.2f, right = 0.65f, bottom = 0.35f, relW = 0.15f
+        )
+        val fSpeck = fRecurring.copy(
+            faceIndex = 2, somNumber = 3, faceId = "face_speck", bgFaceId = null,
+            beforePrimary = false, left = 0.8f, top = 0.2f, right = 0.83f, bottom = 0.24f, relW = 0.03f
+        )
+        val payload = QwenRoleReasonerCore.VlmPhotoReviewPayload(
+            itemId = "item_1", totalFaces = 3, scenePersonCount = 3,
+            hasNoFg = false, posterCue = false, faces = listOf(fRecurring, fPromotedBg, fSpeck)
+        )
+        // All resolved or microscopic speck -> skipped!
+        assertNull(
+            QwenRoleReasonerCore.pruneResolvedFacesBeforeVlm(
+                payload = payload,
+                confirmedRecurringFaceIds = setOf("face_rec"),
+                alreadyPromotedBgBoxes = listOf(QwenRoleReasonerCore.FaceBoxNorm(0.50f, 0.20f, 0.65f, 0.35f))
+            )
+        )
+        // Real non-recurring unknown face kept!
+        val fUnknown = fRecurring.copy(faceIndex = 3, somNumber = 4, faceId = "face_unknown", relW = 0.12f)
+        val kept = QwenRoleReasonerCore.pruneResolvedFacesBeforeVlm(
+            payload = payload.copy(faces = listOf(fRecurring, fUnknown), totalFaces = 2),
+            confirmedRecurringFaceIds = setOf("face_rec"),
+            alreadyPromotedBgBoxes = emptyList()
+        )
+        assertNotNull(kept)
+        assertEquals(QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_S.name, kept!!.faces[0].gate)
+        assertEquals(QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name, kept.faces[1].gate)
+    }
+
+    @Test
+    fun qwenPairJudge_parsesLogprobsAndProtectsCrossAgeBridgesAndConflicts() {
+        val lpJson = """[
+            {"token":"same","top_logprobs":[]},
+            {"token":"yes","top_logprobs":[{"token":"yes","logprob":-0.05},{"token":"no","logprob":-3.0}]}
+        ]"""
+        val lpArr = Json.parseToJsonElement(lpJson).jsonArray
+        val pSame = QwenRoleReasonerCore.parsePairJudgeLogprobsResponse("""{"same":"yes"}""", lpArr)
+        assertNotNull(pSame)
+        assertTrue(pSame!! > 0.90f)
+
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.AUTO_MERGE,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.95f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.44f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.SUPPRESS_PROMPT,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.08f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.42f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.98f, isPet = false, isCrossAgeOrMultiYearBridge = true, rawSim = 0.50f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.SUPPRESS_PROMPT,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.99f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.80f, hasSamePhotoConflict = true)
         )
     }
 }

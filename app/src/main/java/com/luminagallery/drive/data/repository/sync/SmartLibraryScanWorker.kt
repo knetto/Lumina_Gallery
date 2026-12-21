@@ -259,7 +259,7 @@ class SmartLibraryScanWorker(
 
         return try {
             val stats = smartRecognitionManager.runDeferredQwenRoleReviewPass(
-                maxPhotosPerRun = 60,
+                maxPhotosPerRun = 90,
                 ignoreChargingRequirement = ignoreCharging,
                 shouldStop = { isStopped || smartRecognitionManager.isScanPausedByUser },
                 onProgressUpdate = { reviewed, total, statusText ->

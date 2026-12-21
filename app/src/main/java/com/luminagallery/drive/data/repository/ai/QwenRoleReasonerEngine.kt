@@ -517,6 +517,165 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Visual Pair Identity Judge using the active Qwen3.5-2B loopback session.
+     * Renders up to 2 crops of [cropsA] on the left ("A") and up to 2 crops of [cropsB] on the right
+     * ("B") onto a compact `448×240` side-by-side contact sheet and returns calibrated `P(same)`.
+     */
+    @Synchronized
+    fun evaluateIdentityPair(
+        cropsA: List<Bitmap>,
+        cropsB: List<Bitmap>,
+        isPet: Boolean,
+        speciesLabel: String = "person"
+    ): Float? {
+        val validA = cropsA.filter { !it.isRecycled }.take(2)
+        val validB = cropsB.filter { !it.isRecycled }.take(2)
+        if (validA.isEmpty() || validB.isEmpty()) return null
+        val port = activePort
+        val proc = activeProcess
+        if (proc == null || !proc.isAlive || port <= 0) {
+            if (!startSession()) return null
+        }
+        val activePortNow = activePort
+        if (activePortNow <= 0) return null
+
+        val jpegBytes = renderIdentityPairSheetJpeg(validA, validB) ?: return null
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val noun = if (isPet) speciesLabel.ifBlank { "pet" } else "person"
+        val userText = "Are the $noun crop(s) on the left (A) and right (B) the exact same individual $noun?"
+        val requestJson = buildJsonObject {
+            put("model", "local")
+            put("temperature", 0.0)
+            put("max_tokens", 12)
+            put("cache_prompt", true)
+            put("logprobs", true)
+            put("top_logprobs", 6)
+            put("grammar", QwenRoleReasonerCore.PAIR_JUDGE_GRAMMAR.trim())
+            put(
+                "messages",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("role", "system")
+                            put("content", QwenRoleReasonerCore.PAIR_JUDGE_SYSTEM_PROMPT)
+                        }
+                    )
+                    add(
+                        buildJsonObject {
+                            put("role", "user")
+                            put(
+                                "content",
+                                buildJsonArray {
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "image_url")
+                                            put(
+                                                "image_url",
+                                                buildJsonObject {
+                                                    put("url", "data:image/jpeg;base64,$b64")
+                                                }
+                                            )
+                                        }
+                                    )
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "text")
+                                            put("text", userText)
+                                        }
+                                    )
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+        }
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$activePortNow/v1/chat/completions")
+            .post(requestJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return try {
+            loopbackClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val rawBody = resp.body?.string().orEmpty()
+                if (rawBody.isBlank()) return null
+                val root = jsonParser.parseToJsonElement(rawBody).jsonObject
+                val firstChoice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return null
+                val msg = firstChoice["message"]?.jsonObject ?: return null
+                val content = (msg["content"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val lpContent: JsonArray? = runCatching {
+                    firstChoice["logprobs"]?.jsonObject?.get("content")?.jsonArray
+                }.getOrNull()
+                QwenRoleReasonerCore.parsePairJudgeLogprobsResponse(content, lpContent)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Qwen pair judge failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun renderIdentityPairSheetJpeg(cropsA: List<Bitmap>, cropsB: List<Bitmap>): ByteArray? {
+        val outW = 448
+        val outH = 240
+        val sheet = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = Canvas(sheet)
+            canvas.drawColor(Color.rgb(24, 24, 28))
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val dividerPaint = Paint().apply { color = Color.rgb(90, 90, 100); strokeWidth = 4f }
+            val labelBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(195, 0, 0, 0) }
+            val labelText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 22f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+
+            fun drawSide(crops: List<Bitmap>, startX: Float, sideW: Float, label: String) {
+                val pad = 8f
+                val top = 34f
+                val availH = outH - top - pad
+                val availW = sideW - pad * 2f
+                if (crops.size == 1) {
+                    val bmp = crops[0]
+                    val dst = fitCenterRect(bmp.width, bmp.height, startX + pad, top, availW, availH)
+                    canvas.drawBitmap(bmp, null, dst, paint)
+                } else {
+                    val cellW = (availW - pad) * 0.5f
+                    crops.take(2).forEachIndexed { idx, bmp ->
+                        val cx = startX + pad + idx * (cellW + pad)
+                        val dst = fitCenterRect(bmp.width, bmp.height, cx, top, cellW, availH)
+                        canvas.drawBitmap(bmp, null, dst, paint)
+                    }
+                }
+                canvas.drawRoundRect(RectF(startX + 8f, 6f, startX + 38f, 30f), 6f, 6f, labelBg)
+                canvas.drawText(label, startX + 15f, 26f, labelText)
+            }
+
+            drawSide(cropsA, 0f, outW * 0.5f - 2f, "A")
+            canvas.drawLine(outW * 0.5f, 0f, outW * 0.5f, outH.toFloat(), dividerPaint)
+            drawSide(cropsB, outW * 0.5f + 2f, outW * 0.5f - 2f, "B")
+
+            ByteArrayOutputStream(32 * 1024).use { bos ->
+                sheet.compress(Bitmap.CompressFormat.JPEG, 88, bos)
+                bos.toByteArray()
+            }
+        } finally {
+            sheet.recycle()
+        }
+    }
+
+    private fun fitCenterRect(srcW: Int, srcH: Int, left: Float, top: Float, maxW: Float, maxH: Float): RectF {
+        val sw = srcW.coerceAtLeast(1).toFloat()
+        val sh = srcH.coerceAtLeast(1).toFloat()
+        val scale = minOf(maxW / sw, maxH / sh)
+        val dw = sw * scale
+        val dh = sh * scale
+        val x = left + (maxW - dw) * 0.5f
+        val y = top + (maxH - dh) * 0.5f
+        return RectF(x, y, x + dw, y + dh)
+    }
+
     companion object {
         private const val TAG = "QwenRoleReasoner"
         private const val SERVER_LIB_NAME = "libllama_server.so"

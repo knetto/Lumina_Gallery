@@ -4,11 +4,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.exp
 
@@ -907,7 +909,161 @@ object QwenRoleReasonerCore {
         add("--flash-attn"); add("auto")
     }
 
+    data class FaceBoxNorm(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float
+    )
+
+    private fun boxOverlapRatio(a: FaceBoxNorm, b: FaceBoxNorm): Float {
+        val ix0 = maxOf(a.left, b.left)
+        val iy0 = maxOf(a.top, b.top)
+        val ix1 = minOf(a.right, b.right)
+        val iy1 = minOf(a.bottom, b.bottom)
+        if (ix1 <= ix0 || iy1 <= iy0) return 0f
+        val inter = (ix1 - ix0) * (iy1 - iy0)
+        val areaA = ((a.right - a.left).coerceAtLeast(0f)) * ((a.bottom - a.top).coerceAtLeast(0f))
+        val areaB = ((b.right - b.left).coerceAtLeast(0f)) * ((b.bottom - b.top).coerceAtLeast(0f))
+        val union = (areaA + areaB - inter).coerceAtLeast(1e-6f)
+        return inter / union
+    }
+
+    private fun isBoxCenterInside(inner: FaceBoxNorm, outer: FaceBoxNorm): Boolean {
+        val cx = (inner.left + inner.right) * 0.5f
+        val cy = (inner.top + inner.bottom) * 0.5f
+        return cx in outer.left..outer.right && cy in outer.top..outer.bottom
+    }
+
+    /**
+     * Zero-accuracy-loss pre-filter executed right BEFORE Qwen3.5-2B loads a queued photo:
+     *  - Marks faces now belonging to confirmed/recurring multi-day people as `CONFIDENT_S`.
+     *  - Marks `!beforePrimary` background faces that were already promoted into `detected_faces`
+     *    as `CONFIDENT_S` (no longer uncertain!).
+     *  - Returns `null` when zero uncertain faces remain OR only microscopic unreadable specks
+     *    (`< minReadableSpeckRelW`) remain without a poster/all-demoted scene cue.
+     */
+    fun pruneResolvedFacesBeforeVlm(
+        payload: VlmPhotoReviewPayload,
+        confirmedRecurringFaceIds: Set<String>,
+        alreadyPromotedBgBoxes: List<FaceBoxNorm>,
+        minReadableSpeckRelW: Float = 0.045f
+    ): VlmPhotoReviewPayload? {
+        if (payload.faces.isEmpty()) return null
+        val updated = payload.faces.map { ev ->
+            val confirmedByRecurrence = ev.faceId != null && ev.faceId in confirmedRecurringFaceIds
+            val promotedBg = !ev.beforePrimary && ev.gate == VlmFaceGate.UNCERTAIN.name &&
+                alreadyPromotedBgBoxes.any { pb ->
+                    val eb = FaceBoxNorm(ev.left, ev.top, ev.right, ev.bottom)
+                    boxOverlapRatio(eb, pb) >= 0.35f || isBoxCenterInside(eb, pb)
+                }
+            if (confirmedByRecurrence || promotedBg) {
+                ev.copy(gate = VlmFaceGate.CONFIDENT_S.name)
+            } else {
+                ev
+            }
+        }
+        val uncertain = updated.filter { it.gate == VlmFaceGate.UNCERTAIN.name }
+        if (uncertain.isEmpty()) return null
+        if (!payload.posterCue && !payload.hasNoFg && uncertain.all { it.relW < minReadableSpeckRelW }) {
+            return null
+        }
+        return payload.copy(faces = updated, totalFaces = updated.size)
+    }
+
+    const val PAIR_JUDGE_SYSTEM_PROMPT =
+        "Compare the left group labeled A and the right group labeled B. " +
+            "Decide whether A and B show the exact same individual person or animal, " +
+            "ignoring pose, lighting, expression, glasses, or clothing changes. " +
+            "Look closely at facial structure, eyes, nose, ears, hairline, fur pattern, and markings. " +
+            "Reply with JSON only."
+
+    const val PAIR_JUDGE_GRAMMAR = """root ::= "{\"same\":\"" ("yes" | "no") "\"}" """
+
+    enum class PairJudgeVerdict {
+        AUTO_MERGE,
+        SUPPRESS_PROMPT,
+        KEEP_FOR_USER
+    }
+
+    /**
+     * Parses `{"same":"yes"|"no"}` plus optional token logprobs into calibrated `P(same) in 0..1`.
+     */
+    fun parsePairJudgeLogprobsResponse(
+        content: String,
+        logprobsContent: JsonArray?
+    ): Float? {
+        if (logprobsContent != null) {
+            var sawSameKey = false
+            for (el in logprobsContent) {
+                val obj = el as? JsonObject ?: continue
+                val tok = (obj["token"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val clean = tok.trim().trim('"').lowercase(Locale.US)
+                if (clean.contains("same")) {
+                    sawSameKey = true
+                    continue
+                }
+                if (sawSameKey && (clean == "yes" || clean == "no")) {
+                    val topArr = obj["top_logprobs"] as? JsonArray
+                    var lpYes = Float.NEGATIVE_INFINITY
+                    var lpNo = Float.NEGATIVE_INFINITY
+                    if (topArr != null) {
+                        for (tEl in topArr) {
+                            val tObj = tEl as? JsonObject ?: continue
+                            val tt = (tObj["token"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                                .trim().trim('"').lowercase(Locale.US)
+                            val lp = (tObj["logprob"] as? JsonPrimitive)?.doubleOrNull?.toFloat() ?: continue
+                            when (tt) {
+                                "yes" -> if (lp > lpYes) lpYes = lp
+                                "no" -> if (lp > lpNo) lpNo = lp
+                            }
+                        }
+                    }
+                    if (lpYes.isFinite() && lpNo.isFinite()) {
+                        val diff = (lpYes - lpNo).coerceIn(-20f, 20f)
+                        return (1f / (1f + exp(-diff))).coerceIn(0f, 1f)
+                    }
+                    return if (clean == "yes") 0.85f else 0.15f
+                }
+            }
+        }
+        val low = content.lowercase(Locale.US)
+        return when {
+            PAIR_YES_REGEX.containsMatchIn(low) -> 0.85f
+            PAIR_NO_REGEX.containsMatchIn(low) -> 0.15f
+            else -> null
+        }
+    }
+
+    /**
+     * Conservative decision policy for Qwen3.5-2B side-by-side identity verification:
+     *  - Same-photo conflict -> ALWAYS `SUPPRESS_PROMPT`.
+     *  - Cross-age / multi-year bridges -> ALWAYS `KEEP_FOR_USER` (user controls life-stage merges).
+     *  - Same-age humans / same-species pets -> auto-merge only at high confidence, suppress only
+     *    on confident mismatch.
+     */
+    fun decidePairJudgeVerdict(
+        pSame: Float,
+        isPet: Boolean,
+        isCrossAgeOrMultiYearBridge: Boolean,
+        rawSim: Float,
+        hasSamePhotoConflict: Boolean
+    ): PairJudgeVerdict {
+        if (hasSamePhotoConflict) return PairJudgeVerdict.SUPPRESS_PROMPT
+        if (pSame !in 0f..1f) return PairJudgeVerdict.KEEP_FOR_USER
+        if (isCrossAgeOrMultiYearBridge) return PairJudgeVerdict.KEEP_FOR_USER
+        val mergeP = if (isPet) 0.90f else 0.88f
+        val minRawForMerge = if (isPet) 0.60f else 0.36f
+        return when {
+            pSame >= mergeP && rawSim >= minRawForMerge -> PairJudgeVerdict.AUTO_MERGE
+            pSame <= 0.12f -> PairJudgeVerdict.SUPPRESS_PROMPT
+            else -> PairJudgeVerdict.KEEP_FOR_USER
+        }
+    }
+
     private val CODE_FENCE_START_REGEX = Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE)
+    private val PAIR_YES_REGEX = Regex("\"same\"\\s*:\\s*\"yes\"")
+    private val PAIR_NO_REGEX = Regex("\"same\"\\s*:\\s*\"no\"")
     private val CODE_FENCE_END_REGEX = Regex("\\s*```$")
     private val TRAILING_COMMA_REGEX = Regex(",\\s*\\}")
     private val FIRST_INT_REGEX = Regex("\\d+")

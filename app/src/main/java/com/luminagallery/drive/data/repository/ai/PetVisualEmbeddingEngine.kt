@@ -79,7 +79,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         get() = AiModelStorage.hasModel(context, MEGADESCRIPTOR_ASSET_NAME, minBytes = 10_000_000L)
 
     val isHybridReIdActive: Boolean
-        get() = false
+        get() = isDinoPreferred && !isDinoBaseActive && isMegaDescriptorInstalled
 
     val modelFingerprintComponent: String
         get() = activeModelAssetName
@@ -634,7 +634,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     return Triple(fusedVec, dinoVec, dinoRes)
                 }
 
-                val bodyResult = embedPreparedView(bodyAlpha, mildFlipGains, captureTokens = true, runMega = true)
+                val bodyResult = embedPreparedView(bodyAlpha, mildFlipGains, captureTokens = true, runMega = allowHybridMegaDescriptor)
                     ?: return@synchronized null
                 val bodyVec = bodyResult.first
                 val dinoRes = bodyResult.third
@@ -717,7 +717,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                                         alpha = headAlpha,
                                         flipGains = headFlipGains,
                                         captureTokens = false,
-                                        runMega = allowHybridMegaDescriptor && canFuseHead && petCrop.width >= 96 && petCrop.height >= 96
+                                        runMega = allowHybridMegaDescriptor
                                     )
                                 } finally {
                                     if (headPrep.ownsBitmap) headPrep.bitmap.recycle()

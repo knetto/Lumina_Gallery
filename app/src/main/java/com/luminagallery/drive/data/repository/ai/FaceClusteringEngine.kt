@@ -326,6 +326,11 @@ object FaceClusteringEngine {
     const val DEEP_TORSO_SHARED_OUTFIT_CONFLICT_COSINE: Float = 0.72f
     const val MAX_DEEP_TORSO_SIMILARITY_BONUS: Float = 0.065f
     private val DEEP_TORSO_MAGIC = byteArrayOf('D'.code.toByte(), 'V'.code.toByte(), 'T'.code.toByte(), '1'.code.toByte())
+    const val OSNET_TORSO_DIM: Int = 512
+    const val OSNET_TORSO_COMBINED_DIM: Int = OSNET_TORSO_DIM + TORSO_DESCRIPTOR_DIM // 544
+    const val OSNET_TORSO_MIN_MATCH_COSINE: Float = 0.66f
+    const val OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE: Float = 0.74f
+    private val OSNET_TORSO_MAGIC = byteArrayOf('O'.code.toByte(), 'S'.code.toByte(), 'N'.code.toByte(), '1'.code.toByte())
     const val INFANT_CONTEXT_VISUAL_FLOOR: Float = 0.62f
     const val CHILD_CONTEXT_VISUAL_FLOOR: Float = 0.56f
     const val GPS_SAME_VENUE_MAX_METERS: Double = 250.0
@@ -353,6 +358,42 @@ object FaceClusteringEngine {
         val lon2 = moment.longitude ?: return false
         if (!context.hasValidGps || !moment.hasValidGps) return false
         return gpsDistanceMeters(lat1, lon1, lat2, lon2) <= GPS_SAME_VENUE_MAX_METERS
+    }
+
+    private val CAMERA_FILENAME_SEQ_REGEX = Regex("""^(.*?)(\d{3,6})$""")
+
+    /**
+     * Returns `true` when two non-collage camera/phone filenames share the same non-trivial prefix
+     * and have trailing sequence counters within `1..maxCounterDelta` (e.g. `DSCF6624.JPG` ↔
+     * `DSCF6625.JPG`, `IMG_4012.JPG` ↔ `IMG_4019.JPG`, `PXL_20260426_181431` ↔ `PXL_20260426_181440`).
+     */
+    fun areSequentialCameraFilenames(
+        nameA: String?,
+        nameB: String?,
+        maxCounterDelta: Int = 15
+    ): Boolean {
+        if (nameA.isNullOrBlank() || nameB.isNullOrBlank() || maxCounterDelta <= 0) return false
+        if (isLikelyCollageOrCompositeFilename(nameA) || isLikelyCollageOrCompositeFilename(nameB)) return false
+        val baseA = nameA.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.').trim().lowercase(Locale.US)
+        val baseB = nameB.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.').trim().lowercase(Locale.US)
+        if (baseA.isEmpty() || baseB.isEmpty() || baseA == baseB) return false
+        val mA = CAMERA_FILENAME_SEQ_REGEX.matchEntire(baseA) ?: return false
+        val mB = CAMERA_FILENAME_SEQ_REGEX.matchEntire(baseB) ?: return false
+        val prefixA = mA.groupValues[1]
+        val prefixB = mB.groupValues[1]
+        if (prefixA != prefixB) return false
+        // Require a real camera/date stem so bare numbers like "100" / "101" don't false-match
+        if (prefixA.length < 3 || prefixA.none { it.isLetter() || it == '_' || it == '-' }) return false
+        val numA = mA.groupValues[2].toLongOrNull() ?: return false
+        val numB = mB.groupValues[2].toLongOrNull() ?: return false
+        val delta = abs(numA - numB)
+        return delta in 1L..maxCounterDelta.toLong()
+    }
+
+    /** Cosine similarity between two equal-dimension INT8 SigLIP 2 photo embeddings, or `-1f` if unavailable. */
+    fun computeSceneSimilarity(a: ByteArray?, b: ByteArray?): Float {
+        if (a == null || b == null || a.isEmpty() || a.size != b.size) return -1f
+        return SemanticEmbeddingCodec.cosineSimilarityInt8(a, b)
     }
 
     /**
@@ -409,7 +450,9 @@ object FaceClusteringEngine {
         val suppressParentBonus: Boolean = false,
         val latitude: Double? = null,
         val longitude: Double? = null,
-        val petHeadEmbedding: FloatArray? = null
+        val petHeadEmbedding: FloatArray? = null,
+        val fileName: String? = null,
+        val sceneEmbedding: ByteArray? = null
     ) {
         internal val normalizedAlbumId: String? = albumId?.takeIf { it.isNotBlank() }
         internal val normalizedCity: String? = city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -426,8 +469,11 @@ object FaceClusteringEngine {
                 suppressParentBonus == other.suppressParentBonus &&
                 latitude == other.latitude &&
                 longitude == other.longitude &&
+                fileName == other.fileName &&
                 (torsoDescriptor == null && other.torsoDescriptor == null ||
-                    (torsoDescriptor != null && other.torsoDescriptor != null && torsoDescriptor.contentEquals(other.torsoDescriptor)))
+                    (torsoDescriptor != null && other.torsoDescriptor != null && torsoDescriptor.contentEquals(other.torsoDescriptor))) &&
+                (sceneEmbedding == null && other.sceneEmbedding == null ||
+                    (sceneEmbedding != null && other.sceneEmbedding != null && sceneEmbedding.contentEquals(other.sceneEmbedding)))
         }
 
         override fun hashCode(): Int {
@@ -438,18 +484,22 @@ object FaceClusteringEngine {
             result = 31 * result + suppressParentBonus.hashCode()
             result = 31 * result + (latitude?.hashCode() ?: 0)
             result = 31 * result + (longitude?.hashCode() ?: 0)
+            result = 31 * result + (fileName?.hashCode() ?: 0)
             result = 31 * result + (torsoDescriptor?.contentHashCode() ?: 0)
+            result = 31 * result + (sceneEmbedding?.contentHashCode() ?: 0)
             return result
         }
     }
 
-    data class RecentPhotoMoment(
+    data class RecentPhotoMoment @JvmOverloads constructor(
         val epochMs: Long,
         val albumId: String? = null,
         val city: String? = null,
         val torsoDescriptor: FloatArray? = null,
         val latitude: Double? = null,
-        val longitude: Double? = null
+        val longitude: Double? = null,
+        val fileName: String? = null,
+        val sceneEmbedding: ByteArray? = null
     ) {
         internal val normalizedAlbumId: String? = albumId?.takeIf { it.isNotBlank() }
         internal val normalizedCity: String? = city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -464,8 +514,11 @@ object FaceClusteringEngine {
                 city == other.city &&
                 latitude == other.latitude &&
                 longitude == other.longitude &&
+                fileName == other.fileName &&
                 (torsoDescriptor == null && other.torsoDescriptor == null ||
-                    (torsoDescriptor != null && other.torsoDescriptor != null && torsoDescriptor.contentEquals(other.torsoDescriptor)))
+                    (torsoDescriptor != null && other.torsoDescriptor != null && torsoDescriptor.contentEquals(other.torsoDescriptor))) &&
+                (sceneEmbedding == null && other.sceneEmbedding == null ||
+                    (sceneEmbedding != null && other.sceneEmbedding != null && sceneEmbedding.contentEquals(other.sceneEmbedding)))
         }
 
         override fun hashCode(): Int {
@@ -474,7 +527,9 @@ object FaceClusteringEngine {
             result = 31 * result + (city?.hashCode() ?: 0)
             result = 31 * result + (latitude?.hashCode() ?: 0)
             result = 31 * result + (longitude?.hashCode() ?: 0)
+            result = 31 * result + (fileName?.hashCode() ?: 0)
             result = 31 * result + (torsoDescriptor?.contentHashCode() ?: 0)
+            result = 31 * result + (sceneEmbedding?.contentHashCode() ?: 0)
             return result
         }
     }
@@ -6459,10 +6514,29 @@ object FaceClusteringEngine {
      * for lightweight Room persistence (survives app restarts and powers retroactive outing Re-ID).
      */
     internal fun isValidTorsoDescriptor(v: FloatArray?): Boolean =
-        v != null && (v.size == TORSO_DESCRIPTOR_DIM || v.size == DEEP_TORSO_COMBINED_DIM)
+        v != null && (
+            v.size == TORSO_DESCRIPTOR_DIM ||
+                v.size == DEEP_TORSO_COMBINED_DIM ||
+                v.size == OSNET_TORSO_COMBINED_DIM
+            )
 
     internal fun isDeepTorsoDescriptor(v: FloatArray?): Boolean =
-        v != null && v.size == DEEP_TORSO_COMBINED_DIM
+        v != null && (v.size == DEEP_TORSO_COMBINED_DIM || v.size == OSNET_TORSO_COMBINED_DIM)
+
+    /**
+     * Combines a normalized 512-d OSNet person Re-ID embedding with the 32-d HSV descriptor
+     * into a 544-float representation so OSNet-to-OSNet uses dedicated person Re-ID while
+     * cross-version pairs fall back seamlessly to the 32-d HSV slice.
+     */
+    fun combineOsnetAndHsvTorso(osnet: FloatArray, hsv: FloatArray): FloatArray {
+        if (osnet.size != OSNET_TORSO_DIM) return hsv
+        val normOsnet = l2Normalize(osnet)
+        val normHsv = if (hsv.size == TORSO_DESCRIPTOR_DIM) l2Normalize(hsv) else FloatArray(TORSO_DESCRIPTOR_DIM)
+        val out = FloatArray(OSNET_TORSO_COMBINED_DIM)
+        normOsnet.copyInto(out, 0)
+        normHsv.copyInto(out, OSNET_TORSO_DIM)
+        return out
+    }
 
     /**
      * Combines a normalized 384-d DINOv2-Small masked body embedding with the 32-d HSV descriptor
@@ -6480,11 +6554,35 @@ object FaceClusteringEngine {
     }
 
     /**
-     * Quantizes either a 32-d HSV torso descriptor (32 bytes) or a 416-float `"DVT1"` deep+HSV
-     * descriptor (`420` bytes: `"DVT1"` + 384 signed int8 DINOv2 slots + 32 uint8 HSV slots).
+     * Quantizes a 32-d HSV torso descriptor (32 bytes), a 416-float `"DVT1"` deep+HSV descriptor
+     * (`420` bytes), or a 544-float `"OSN1"` OSNet+HSV descriptor (`548` bytes: `"OSN1"` + 512 signed
+     * int8 OSNet slots + 32 uint8 HSV slots).
      */
     fun encodeTorsoDescriptor(torso: FloatArray?): ByteArray {
         if (torso == null) return ByteArray(0)
+        if (torso.size == OSNET_TORSO_COMBINED_DIM) {
+            var maxAbs = 0f
+            for (i in 0 until OSNET_TORSO_DIM) {
+                val v = torso[i]
+                if (!v.isFinite()) return ByteArray(0)
+                val a = abs(v)
+                if (a > maxAbs) maxAbs = a
+            }
+            if (maxAbs <= 1e-6f) return ByteArray(0)
+            val out = ByteArray(4 + OSNET_TORSO_COMBINED_DIM)
+            OSNET_TORSO_MAGIC.copyInto(out, 0)
+            val invScale = 127f / maxAbs.coerceAtLeast(1e-4f)
+            for (i in 0 until OSNET_TORSO_DIM) {
+                out[4 + i] = (torso[i] * invScale).roundToInt().coerceIn(-127, 127).toByte()
+            }
+            for (i in 0 until TORSO_DESCRIPTOR_DIM) {
+                val v = torso[OSNET_TORSO_DIM + i]
+                out[4 + OSNET_TORSO_DIM + i] = if (v.isFinite() && v > 0f) {
+                    (v.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255).toByte()
+                } else 0
+            }
+            return out
+        }
         if (torso.size == DEEP_TORSO_COMBINED_DIM) {
             var maxAbs = 0f
             for (i in 0 until DEEP_TORSO_DINO_DIM) {
@@ -6521,10 +6619,20 @@ object FaceClusteringEngine {
         return if (anyNonZero) out else ByteArray(0)
     }
 
-    /** Restores either a 416-float `"DVT1"` deep+HSV descriptor or a legacy 32-d HSV descriptor. */
+    /** Restores a 544-float `"OSN1"` OSNet+HSV, 416-float `"DVT1"` deep+HSV, or legacy 32-d HSV descriptor. */
     fun decodeTorsoDescriptor(blob: ByteArray?): FloatArray? {
         if (blob == null || blob.isEmpty()) return null
         if (PetRecognitionEngine.isPetHeadBlob(blob)) return null
+        if (blob.size == 4 + OSNET_TORSO_COMBINED_DIM &&
+            blob[0] == OSNET_TORSO_MAGIC[0] &&
+            blob[1] == OSNET_TORSO_MAGIC[1] &&
+            blob[2] == OSNET_TORSO_MAGIC[2] &&
+            blob[3] == OSNET_TORSO_MAGIC[3]
+        ) {
+            val osnet = FloatArray(OSNET_TORSO_DIM) { i -> blob[4 + i].toFloat() }
+            val hsv = FloatArray(TORSO_DESCRIPTOR_DIM) { i -> (blob[4 + OSNET_TORSO_DIM + i].toInt() and 0xFF) / 255f }
+            return combineOsnetAndHsvTorso(osnet, hsv)
+        }
         if (blob.size == 4 + DEEP_TORSO_COMBINED_DIM &&
             blob[0] == DEEP_TORSO_MAGIC[0] &&
             blob[1] == DEEP_TORSO_MAGIC[1] &&
@@ -6554,25 +6662,46 @@ object FaceClusteringEngine {
 
     fun computeTorsoSimilarity(a: FloatArray?, b: FloatArray?): Float {
         if (!isValidTorsoDescriptor(a) || !isValidTorsoDescriptor(b) || a == null || b == null) return 0f
+        if (a.size == OSNET_TORSO_COMBINED_DIM && b.size == OSNET_TORSO_COMBINED_DIM) {
+            var dot = 0f
+            for (i in 0 until OSNET_TORSO_DIM) dot += a[i] * b[i]
+            return dot.coerceIn(-1f, 1f)
+        }
         if (a.size == DEEP_TORSO_COMBINED_DIM && b.size == DEEP_TORSO_COMBINED_DIM) {
             var dot = 0f
             for (i in 0 until DEEP_TORSO_DINO_DIM) dot += a[i] * b[i]
             return dot.coerceIn(-1f, 1f)
         }
-        val aOff = if (a.size == DEEP_TORSO_COMBINED_DIM) DEEP_TORSO_DINO_DIM else 0
-        val bOff = if (b.size == DEEP_TORSO_COMBINED_DIM) DEEP_TORSO_DINO_DIM else 0
+        val aOff = when (a.size) {
+            OSNET_TORSO_COMBINED_DIM -> OSNET_TORSO_DIM
+            DEEP_TORSO_COMBINED_DIM -> DEEP_TORSO_DINO_DIM
+            else -> 0
+        }
+        val bOff = when (b.size) {
+            OSNET_TORSO_COMBINED_DIM -> OSNET_TORSO_DIM
+            DEEP_TORSO_COMBINED_DIM -> DEEP_TORSO_DINO_DIM
+            else -> 0
+        }
         var dot = 0f
         for (i in 0 until TORSO_DESCRIPTOR_DIM) dot += a[aOff + i] * b[bOff + i]
         return dot.coerceIn(0f, 1f)
     }
 
-    internal fun torsoConflictThreshold(a: FloatArray?, b: FloatArray?): Float =
-        if (isDeepTorsoDescriptor(a) && isDeepTorsoDescriptor(b)) DEEP_TORSO_SHARED_OUTFIT_CONFLICT_COSINE
-        else TORSO_SHARED_OUTFIT_CONFLICT_COSINE
+    internal fun torsoConflictThreshold(a: FloatArray?, b: FloatArray?): Float = when {
+        a?.size == OSNET_TORSO_COMBINED_DIM && b?.size == OSNET_TORSO_COMBINED_DIM ->
+            OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE
+        a?.size == DEEP_TORSO_COMBINED_DIM && b?.size == DEEP_TORSO_COMBINED_DIM ->
+            DEEP_TORSO_SHARED_OUTFIT_CONFLICT_COSINE
+        else -> TORSO_SHARED_OUTFIT_CONFLICT_COSINE
+    }
 
-    internal fun torsoMatchThreshold(a: FloatArray?, b: FloatArray?): Float =
-        if (isDeepTorsoDescriptor(a) && isDeepTorsoDescriptor(b)) DEEP_TORSO_MIN_MATCH_COSINE
-        else TORSO_MIN_MATCH_COSINE
+    internal fun torsoMatchThreshold(a: FloatArray?, b: FloatArray?): Float = when {
+        a?.size == OSNET_TORSO_COMBINED_DIM && b?.size == OSNET_TORSO_COMBINED_DIM ->
+            OSNET_TORSO_MIN_MATCH_COSINE
+        a?.size == DEEP_TORSO_COMBINED_DIM && b?.size == DEEP_TORSO_COMBINED_DIM ->
+            DEEP_TORSO_MIN_MATCH_COSINE
+        else -> TORSO_MIN_MATCH_COSINE
+    }
 
     internal const val TORSO_SHARED_OUTFIT_CONFLICT_COSINE = 0.75f
 
@@ -8299,24 +8428,69 @@ object FaceClusteringEngine {
         rawSim: Float
     ): Float {
         var bestBoost = 0f
+        var bestSceneOutingSim = -1f
+        var bestSceneMultiDaySim = -1f
+        var hasSeqFilenameBurst = false
+        var hasSameVenuePet = false
+        val sharedComp = countSharedCompanions(a, b)
+        if (a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty()) {
+            val sceneOutingWin = if (isHuman) 4L * 3_600_000L else 12L * 3_600_000L
+            val sceneMultiWin = if (isHuman) SAME_DAY_WINDOW_MS else 3L * SAME_DAY_WINDOW_MS
+            for (ma in a.recentMoments) {
+                val hasA = ma.epochMs > 0L
+                for (mb in b.recentMoments) {
+                    val hasBothTime = hasA && mb.epochMs > 0L
+                    val dt = if (hasBothTime) abs(ma.epochMs - mb.epochMs) else Long.MAX_VALUE
+                    if (!hasSeqFilenameBurst &&
+                        (!hasBothTime || dt <= 30L * 60_000L) &&
+                        areSequentialCameraFilenames(ma.fileName, mb.fileName)
+                    ) {
+                        hasSeqFilenameBurst = true
+                    }
+                    if (ma.sceneEmbedding != null && mb.sceneEmbedding != null) {
+                        val sSim = computeSceneSimilarity(ma.sceneEmbedding, mb.sceneEmbedding)
+                        if (sSim >= 0f) {
+                            if ((!hasBothTime || dt <= sceneOutingWin) && sSim > bestSceneOutingSim) {
+                                bestSceneOutingSim = sSim
+                            }
+                            if (hasBothTime && dt <= sceneMultiWin && sSim > bestSceneMultiDaySim) {
+                                bestSceneMultiDaySim = sSim
+                            }
+                        }
+                    }
+                    if (!isHuman && hasBothTime && dt <= 12L * 3_600_000L &&
+                        ma.latitude != null && ma.longitude != null &&
+                        mb.latitude != null && mb.longitude != null &&
+                        gpsDistanceMeters(ma.latitude, ma.longitude, mb.latitude, mb.longitude) <= GPS_SAME_VENUE_MAX_METERS
+                    ) {
+                        hasSameVenuePet = true
+                    }
+                }
+            }
+        }
         if (isHuman && a.ageBand != FaceAgeBand.INFANT_OR_TODDLER && b.ageBand != FaceAgeBand.INFANT_OR_TODDLER) {
             val deepBody = bestSameOutingDeepBodySimilarity(a, b)
-            val sharedComp = countSharedCompanions(a, b)
             val bothStandard = a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.STANDARD
             if (bothStandard) {
                 if (rawSim >= 0.35f) {
-                    val burst30m = hasSameOutingMomentOverlap(a, b, 30L * 60_000L)
+                    val burst30m = hasSameOutingMomentOverlap(a, b, 30L * 60_000L) || hasSeqFilenameBurst
+                    val sameSceneBurst10m = bestSceneOutingSim >= 0.84f && hasSameOutingMomentOverlap(a, b, 10L * 60_000L)
                     when {
                         deepBody >= 0.78f -> bestBoost = max(bestBoost, 0.085f)
-                        deepBody >= 0.70f && (sharedComp >= 2 || burst30m) -> bestBoost = max(bestBoost, 0.085f)
+                        deepBody >= 0.70f && (sharedComp >= 2 || burst30m || bestSceneOutingSim >= 0.80f) ->
+                            bestBoost = max(bestBoost, 0.085f)
+                        bestSceneOutingSim >= 0.80f && (deepBody >= 0.68f || sharedComp >= 1 || hasSeqFilenameBurst) ->
+                            bestBoost = max(bestBoost, 0.085f)
                         deepBody >= 0.70f -> bestBoost = max(bestBoost, 0.055f)
+                        sameSceneBurst10m || (hasSeqFilenameBurst && rawSim >= 0.40f) ->
+                            bestBoost = max(bestBoost, 0.055f)
                         sharedComp >= 2 && burst30m && (rawSim >= 0.40f || deepBody >= 0.68f) ->
                             bestBoost = max(bestBoost, 0.065f)
                     }
                 }
-            } else if (rawSim >= 0.53f &&
+            } else if (rawSim >= 0.50f &&
                 a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
-                hasSameOutingMomentOverlap(a, b, 10L * 60_000L)
+                (hasSameOutingMomentOverlap(a, b, 10L * 60_000L) || hasSeqFilenameBurst)
             ) {
                 val sameAlbumWithin10Min = a.recentMoments.any { ma ->
                     ma.epochMs > 0L && !ma.albumId.isNullOrBlank() && b.recentMoments.any { mb ->
@@ -8325,10 +8499,32 @@ object FaceClusteringEngine {
                 }
                 if (deepBody >= 0.78f) {
                     bestBoost = max(bestBoost, 0.095f)
-                } else if (hasSameOutingMomentOverlap(a, b, 30_000L) && rawSim >= 0.56f) {
+                } else if ((hasSameOutingMomentOverlap(a, b, 30_000L) || hasSeqFilenameBurst) && rawSim >= 0.56f) {
                     bestBoost = max(bestBoost, 0.080f)
-                } else if (deepBody >= 0.72f || sharedComp >= 1 || sameAlbumWithin10Min) {
+                } else if (deepBody >= 0.72f || sharedComp >= 1 || sameAlbumWithin10Min ||
+                    bestSceneOutingSim >= 0.80f || hasSeqFilenameBurst
+                ) {
                     bestBoost = max(bestBoost, 0.065f)
+                }
+            }
+        }
+        if (!isHuman) {
+            val species = PetRecognitionEngine.PetSpecies.fromEntityKind(a.entityKind)
+            val minPetSceneRaw = if (PetRecognitionEngine.isHybridPetEmbedding(a.centroid.size)) 0.58f else 0.62f
+            if (rawSim >= minPetSceneRaw &&
+                PetRecognitionEngine.passesCoatAndMarkingCompatibility(species, a.centroid, b.centroid, rawSim)
+            ) {
+                when {
+                    bestSceneOutingSim >= 0.78f && (hasSeqFilenameBurst || sharedComp >= 1 || hasSameVenuePet) ->
+                        bestBoost = max(bestBoost, 0.085f)
+                    bestSceneOutingSim >= 0.78f ->
+                        bestBoost = max(bestBoost, 0.065f)
+                    bestSceneMultiDaySim >= 0.84f ->
+                        bestBoost = max(bestBoost, 0.055f)
+                    hasSeqFilenameBurst ->
+                        bestBoost = max(bestBoost, 0.065f)
+                    hasSameVenuePet && sharedComp >= 1 ->
+                        bestBoost = max(bestBoost, 0.060f)
                 }
             }
         }
@@ -8364,7 +8560,7 @@ object FaceClusteringEngine {
             }
         }
         val cap = when {
-            !isHuman -> 0.025f
+            !isHuman -> 0.090f
             a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.STANDARD -> 0.11f
             else -> 0.095f
         }
@@ -8402,14 +8598,16 @@ object FaceClusteringEngine {
                 val bothInfant = a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER
                 val adjacentInfantChild = (a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.YOUNG_CHILD) ||
                     (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER)
+                val spanCompatible = areClusterTimeSpansCompatible(
+                    a.minPhotoEpochMs, a.maxPhotoEpochMs,
+                    b.minPhotoEpochMs, b.maxPhotoEpochMs,
+                    INFANT_AUTO_CONSOLIDATE_WINDOW_MS
+                ) || (a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
+                    hasSameOutingMomentOverlap(a, b, 30_000L))
                 return (bothInfant || adjacentInfantChild) &&
                     arcFace &&
                     a.minPhotoEpochMs > 0L && b.minPhotoEpochMs > 0L &&
-                    areClusterTimeSpansCompatible(
-                        a.minPhotoEpochMs, a.maxPhotoEpochMs,
-                        b.minPhotoEpochMs, b.maxPhotoEpochMs,
-                        INFANT_AUTO_CONSOLIDATE_WINDOW_MS
-                    )
+                    spanCompatible
             }
             // Cross-band STANDARD <-> YOUNG_CHILD: allow user-linked youth prototypes, same-era
             // (<= 180d) 512-dim ArcFace 1-photo singleton splits, OR same-outing (<= 2h) splits
@@ -11292,7 +11490,8 @@ object FaceClusteringEngine {
                             )
                         if (isChildCross) hasChildInCross = true
                         val minRawBridge = when {
-                            isChildCross && isArcFace512(kindClusters[aIdx].centroid.size) -> 0.54f
+                            isChildCross && isArcFace512(kindClusters[aIdx].centroid.size) ->
+                                minOf(0.54f, crossFloor).coerceAtLeast(0.45f)
                             isChildCross -> 0.68f
                             isHuman && isArcFace512(kindClusters[aIdx].centroid.size) -> 0.36f
                             isHuman -> 0.48f

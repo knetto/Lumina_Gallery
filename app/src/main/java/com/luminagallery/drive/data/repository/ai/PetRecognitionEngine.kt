@@ -2451,10 +2451,15 @@ object PetRecognitionEngine {
         species: PetSpecies?,
         bodySim: Float
     ): Boolean {
-        val reqHead = if (species == PetSpecies.CAT) 0.86f else 0.84f
-        if (headSim < reqHead) return false
         val comp = computePetAppearanceComponents(bodyA, bodyB)
         if (comp.coatSim != null && comp.coatSim < 0.35f) return false
+        val reqHead = if (species == PetSpecies.CAT) 0.86f else 0.84f
+        val strongCatCoatSpatialOverride = species == PetSpecies.CAT &&
+            headSim >= 0.72f &&
+            bodySim >= 0.84f &&
+            comp.coatSim != null && comp.coatSim >= 0.80f &&
+            comp.spatialSim != null && comp.spatialSim >= 0.85f
+        if (headSim < reqHead && !strongCatCoatSpatialOverride) return false
         return passesCoatAndMarkingCompatibility(species, bodyA, bodyB, bodySim)
     }
 
@@ -2484,21 +2489,37 @@ object PetRecognitionEngine {
 
         var burstBonus = 0f
         var sameHomeBurstBridge = false
-        if (context.photoEpochMs > 0L && candidate.recentMoments.isNotEmpty()) {
+        val queryFileName = context.fileName
+        val queryScene = context.sceneEmbedding
+        if (candidate.recentMoments.isNotEmpty()) {
             val cleanAlbum = context.albumId?.takeIf { it.isNotBlank() }
             val cleanCity = context.city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
             for (moment in candidate.recentMoments) {
-                if (moment.epochMs <= 0L) continue
-                val dt = abs(context.photoEpochMs - moment.epochMs)
+                val hasValidTimes = context.photoEpochMs > 0L && moment.epochMs > 0L
+                val dt = if (hasValidTimes) abs(context.photoEpochMs - moment.epochMs) else Long.MAX_VALUE
                 val sameAlbum = cleanAlbum != null && moment.albumId == cleanAlbum
                 val sameCity = cleanCity != null && moment.city?.trim()?.lowercase(Locale.US) == cleanCity
                 val sameVenue = FaceClusteringEngine.isSameGpsVenue(context, moment)
+                val seqFilename = FaceClusteringEngine.areSequentialCameraFilenames(queryFileName, moment.fileName) &&
+                    (!hasValidTimes || dt <= 30L * 60_000L)
+                val sceneSim = FaceClusteringEngine.computeSceneSimilarity(queryScene, moment.sceneEmbedding)
+                val sameRoomFast = sceneSim >= 0.78f && hasValidTimes && dt <= 12L * 3_600_000L
+                val sameRoomMultiDay = sceneSim >= 0.84f && hasValidTimes && dt <= 3L * FaceClusteringEngine.SAME_DAY_WINDOW_MS
                 val b = when {
-                    dt <= FaceClusteringEngine.BURST_WINDOW_MS && (sameAlbum || sameCity || sameVenue) -> {
+                    dt <= FaceClusteringEngine.BURST_WINDOW_MS && (sameAlbum || sameCity || sameVenue || seqFilename || sceneSim >= 0.78f) -> {
                         if (coatVerifiedWithinBurst) sameHomeBurstBridge = true
                         0.045f
                     }
+                    seqFilename -> {
+                        if (coatVerifiedWithinBurst) sameHomeBurstBridge = true
+                        0.042f
+                    }
                     dt <= FaceClusteringEngine.BURST_WINDOW_MS -> 0.032f
+                    sameRoomFast && coatVerifiedWithinBurst -> {
+                        sameHomeBurstBridge = true
+                        0.038f
+                    }
+                    sameRoomMultiDay && coatVerifiedWithinBurst -> 0.028f
                     dt <= FaceClusteringEngine.OUTING_WINDOW_MS && (sameAlbum || sameCity || sameVenue) -> 0.025f
                     dt <= FaceClusteringEngine.SAME_DAY_WINDOW_MS && sameVenue -> 0.022f
                     dt <= FaceClusteringEngine.SAME_DAY_WINDOW_MS && sameAlbum && sameCity -> 0.018f

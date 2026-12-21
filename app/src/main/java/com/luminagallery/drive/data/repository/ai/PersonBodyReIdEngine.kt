@@ -1,0 +1,208 @@
+package com.luminagallery.drive.data.repository.ai
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Log
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import kotlin.math.sqrt
+
+/**
+ * Lightweight on-device Person Body / Outfit Re-ID engine powered by `osnet_x0_25_msmt17.onnx`
+ * (~0.87 MB, bundled directly inside `app/src/main/assets/`).
+ *
+ * Extracts a 512-dim L2-normalized clothing/body descriptor from masked person crops so side
+ * profiles, hats, sunglasses, and kids looking away still group accurately within the same outing
+ * without polluting the embedding with background clutter.
+ */
+internal class PersonBodyReIdEngine(private val context: Context) {
+
+    private val inferenceLock = Any()
+    private var session: OrtSession? = null
+    private var inputName: String = "input"
+    private var inputHeight: Int = DEFAULT_INPUT_HEIGHT
+    private var inputWidth: Int = DEFAULT_INPUT_WIDTH
+    private var initAttempted: Boolean = false
+    private var reusablePixels: IntArray? = null
+    private var reusableInputBuffer: FloatBuffer? = null
+
+    val isAvailable: Boolean
+        get() = AiModelStorage.hasModel(context, ASSET_NAME, minBytes = MIN_MODEL_BYTES)
+
+    private fun ensureSession(): OrtSession? {
+        session?.let { return it }
+        synchronized(inferenceLock) {
+            session?.let { return it }
+            if (initAttempted) return null
+            initAttempted = true
+            runCatching {
+                val modelFile = AiModelStorage.resolveModelFile(
+                    context = context,
+                    fileName = ASSET_NAME,
+                    minBytes = MIN_MODEL_BYTES
+                ) ?: return@runCatching
+                val env = OrtEnvironment.getEnvironment()
+                val created = OnnxRuntimeSupport.createSessionWithFallback(
+                    env = env,
+                    modelPath = modelFile.absolutePath,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    enableXnnpack = true,
+                    enableNnapi = false,
+                    isQuantizedInt8 = false,
+                    hasStaticShape = true,
+                    minimizeMemory = true,
+                    enableWebGpu = false,
+                    context = context,
+                    modelKey = ASSET_NAME
+                )
+                val firstIn = created.inputNames.firstOrNull() ?: "input"
+                val info = created.inputInfo[firstIn]?.info as? TensorInfo
+                val shape = info?.shape
+                val h = shape?.getOrNull(2)?.toInt()?.takeIf { it >= 64 } ?: DEFAULT_INPUT_HEIGHT
+                val w = shape?.getOrNull(3)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_WIDTH
+                inputName = firstIn
+                inputHeight = h
+                inputWidth = w
+                session = created
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to initialize $ASSET_NAME: ${err.message}")
+            }
+            return session
+        }
+    }
+
+    /**
+     * Extracts a 512-dim L2-normalized OSNet body/outfit embedding from [bodyCrop].
+     * When [personMaskWeights] is provided (`maskWidth * maskHeight`), background pixels outside
+     * `< 0.25f` are blended toward the ImageNet mean `(0.485, 0.456, 0.406)` (0 after normalization)
+     * so walls/trees/crowds do not contaminate clothing features.
+     */
+    fun extractBodyEmbedding(
+        bodyCrop: Bitmap,
+        personMaskWeights: FloatArray? = null,
+        maskWidth: Int = 0,
+        maskHeight: Int = 0
+    ): FloatArray? = synchronized(inferenceLock) {
+        if (bodyCrop.isRecycled || bodyCrop.width < 16 || bodyCrop.height < 16) return@synchronized null
+        val ort = ensureSession() ?: return@synchronized null
+        val w = inputWidth
+        val h = inputHeight
+        val scaled = if (bodyCrop.width == w && bodyCrop.height == h) {
+            bodyCrop
+        } else {
+            runCatching { Bitmap.createScaledBitmap(bodyCrop, w, h, true) }.getOrNull()
+                ?: return@synchronized null
+        }
+        try {
+            val plane = w * h
+            val pixels = reusablePixels?.takeIf { it.size == plane }
+                ?: IntArray(plane).also { reusablePixels = it }
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            val bufSize = 3 * plane
+            val inputBuf = reusableInputBuffer?.takeIf { it.capacity() == bufSize }
+                ?: ByteBuffer.allocateDirect(bufSize * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                    .also { reusableInputBuffer = it }
+            inputBuf.clear()
+
+            val hasValidMask = personMaskWeights != null &&
+                maskWidth >= 8 && maskHeight >= 8 &&
+                personMaskWeights.size >= maskWidth * maskHeight
+            val inv255 = 1f / 255f
+            val arr = FloatArray(bufSize)
+            for (y in 0 until h) {
+                val rowOff = y * w
+                val my = if (hasValidMask) ((y * maskHeight) / h).coerceIn(0, maskHeight - 1) else 0
+                val mRow = my * maskWidth
+                for (x in 0 until w) {
+                    val idx = rowOff + x
+                    val alpha = if (hasValidMask) {
+                        val mx = ((x * maskWidth) / w).coerceIn(0, maskWidth - 1)
+                        val mw = personMaskWeights!![mRow + mx]
+                        if (mw < 0.25f) 0f else mw.coerceIn(0f, 1f)
+                    } else {
+                        1f
+                    }
+                    val argb = pixels[idx]
+                    val r = ((argb shr 16) and 0xFF) * inv255
+                    val g = ((argb shr 8) and 0xFF) * inv255
+                    val b = (argb and 0xFF) * inv255
+                    arr[idx] = ((r - MEAN_R) * INV_STD_R) * alpha
+                    arr[idx + plane] = ((g - MEAN_G) * INV_STD_G) * alpha
+                    arr[idx + plane * 2] = ((b - MEAN_B) * INV_STD_B) * alpha
+                }
+            }
+            inputBuf.put(arr)
+            inputBuf.rewind()
+
+            val env = OrtEnvironment.getEnvironment()
+            val tensorShape = longArrayOf(1L, 3L, h.toLong(), w.toLong())
+            OnnxTensor.createTensor(env, inputBuf, tensorShape).use { tensor ->
+                ort.run(mapOf(inputName to tensor)).use { results ->
+                    val raw = extractFlatFloats(results.firstOrNull()?.value) ?: return@synchronized null
+                    if (raw.size != OSNET_DIM) return@synchronized null
+                    var sumSq = 0.0
+                    for (v in raw) {
+                        if (!v.isFinite()) return@synchronized null
+                        sumSq += v.toDouble() * v.toDouble()
+                    }
+                    if (sumSq <= 1e-8) return@synchronized null
+                    val invNorm = (1.0 / sqrt(sumSq)).toFloat()
+                    for (i in raw.indices) raw[i] *= invNorm
+                    raw
+                }
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "OSNet inference failed: ${err.message}")
+            null
+        } finally {
+            if (scaled !== bodyCrop) scaled.recycle()
+        }
+    }
+
+    private fun extractFlatFloats(value: Any?): FloatArray? = when (value) {
+        is FloatArray -> value.copyOf()
+        is Array<*> -> {
+            val first = value.firstOrNull()
+            if (first is FloatArray) first.copyOf() else null
+        }
+        else -> null
+    }
+
+    fun releaseSession() {
+        close()
+    }
+
+    fun close() {
+        synchronized(inferenceLock) {
+            runCatching { session?.close() }
+            session = null
+            reusablePixels = null
+            reusableInputBuffer = null
+            initAttempted = false
+        }
+    }
+
+    companion object {
+        private const val TAG = "PersonBodyReIdEngine"
+        internal const val ASSET_NAME = "osnet_x0_25_msmt17.onnx"
+        private const val MIN_MODEL_BYTES = 200_000L
+        const val OSNET_DIM = 512
+        const val DEFAULT_INPUT_HEIGHT = 256
+        const val DEFAULT_INPUT_WIDTH = 128
+
+        private const val MEAN_R = 0.485f
+        private const val MEAN_G = 0.456f
+        private const val MEAN_B = 0.406f
+        private const val INV_STD_R = 1f / 0.229f
+        private const val INV_STD_G = 1f / 0.224f
+        private const val INV_STD_B = 1f / 0.225f
+    }
+}

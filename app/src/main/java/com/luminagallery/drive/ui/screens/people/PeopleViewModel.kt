@@ -690,10 +690,12 @@ class PeopleViewModel(
         allPersonsWithHiddenFlow,
         smartRecognitionManager.allPersonsFlow,
         smartRecognitionManager.allActiveLightFacesFlow,
-        smartRecognitionManager.rejectedMergePairsFlow
-    ) { summaries, rawEntities, allFaces, rejectedPairs ->
+        smartRecognitionManager.rejectedMergePairsFlow,
+        smartRecognitionManager.qwenSuppressedMergePairsFlow
+    ) { summaries, rawEntities, allFaces, rejectedPairs, qwenSuppressedPairs ->
         val nonHidden = summaries.filterNot { it.isHidden }
         if (nonHidden.size < 2) return@combine Triple(emptyList(), emptyMap(), rejectedPairs)
+        val effectiveBlockedPairs = if (qwenSuppressedPairs.isEmpty()) rejectedPairs else rejectedPairs + qwenSuppressedPairs
         val summaryById = nonHidden.associateBy { it.personId }
         val entityById = rawEntities.associateBy { it.personId }
         val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
@@ -741,12 +743,24 @@ class PeopleViewModel(
         val preferredOrder = mergeQueueStateRef.get().orderKeys
         val suggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(
             clusters = candidates,
-            rejectedPairs = rejectedPairs,
+            rejectedPairs = effectiveBlockedPairs,
             maxSuggestions = 24,
             preferredPairKeys = preferredOrder
         ).mapNotNull { m ->
             val rawTarget = summaryById[m.targetPersonId] ?: return@mapNotNull null
             val rawSource = summaryById[m.sourcePersonId] ?: return@mapNotNull null
+            val pairKey = FaceClusteringEngine.canonicalPairKey(rawTarget.personId, rawSource.personId)
+            if (pairKey in qwenSuppressedPairs) return@mapNotNull null
+            // Skip low-value unnamed 1-photo <-> 1-photo same-age human singleton noise:
+            // those are handled automatically by graph consolidation & Qwen instead of nagging the user.
+            if (!rawTarget.isPet && !rawSource.isPet &&
+                !rawTarget.isNamed && !rawSource.isNamed &&
+                rawTarget.photoCount <= 1 && rawSource.photoCount <= 1 &&
+                rawTarget.ageBand == rawSource.ageBand &&
+                m.reason != FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
+            ) {
+                return@mapNotNull null
+            }
             val targetDim = entityById[rawTarget.personId]?.centroidBlob?.size?.div(4) ?: 512
             val pairModelVersion = minOf(
                 entityById[rawTarget.personId]?.embeddingModelVersion ?: 0,
@@ -768,8 +782,15 @@ class PeopleViewModel(
                 reason = m.reason,
                 memoryPairKey = memKey
             )
-        }
-        Triple(suggestions, summaryById, rejectedPairs)
+        }.sortedWith(
+            compareByDescending<PersonMergeSuggestionUi> {
+                it.reason == FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE ||
+                    (!it.target.isPet && !it.source.isPet && it.target.ageBand != it.source.ageBand)
+            }.thenByDescending { minOf(it.target.photoCount, it.source.photoCount) >= 2 }
+                .thenByDescending { it.target.photoCount + it.source.photoCount }
+                .thenByDescending { it.similarity }
+        )
+        Triple(suggestions, summaryById, effectiveBlockedPairs)
     }.flowOn(Dispatchers.Default)
 
     private val mergeSuggestionsFlow = combine(
@@ -1105,10 +1126,10 @@ class PeopleViewModel(
                     itemIdOf = { it.item.id },
                     sourcePersonIdOf = { it.sourcePersonId }
                 )
-                buildList<PeopleReviewDeckItem>(filteredMerges.size + dedupedPossible.size) {
-                    filteredMerges.forEach { add(PeopleReviewDeckItem.Merge(it)) }
-                    dedupedPossible.forEach { add(PeopleReviewDeckItem.PossibleMatch(it)) }
-                }
+                // Surface ONLY cluster-to-cluster Merge / Age-Bridge cards on the main People tab
+                // (no endless 200+ single-photo PossibleMatch chore queue). Per-person "Find more photos"
+                // inside PersonDetailViewModel remains available whenever the user wants it.
+                filteredMerges.map { PeopleReviewDeckItem.Merge(it) }
             }.collectLatest { liveCandidates ->
                 latestLiveDeckCandidatesRef.set(liveCandidates)
                 reviewDeckStateFlow.update { current ->
@@ -1381,11 +1402,23 @@ class PeopleViewModel(
         val pairKey = FaceClusteringEngine.canonicalPairKey(targetId, sourceId)
         val extraKeys = listOfNotNull(suggestion.memoryPairKey)
         val label = suggestion.target.name.ifBlank { suggestion.source.name }.ifBlank { "1 person" }
+        val twoYearsMs = 2L * 365L * 24L * 3_600_000L
+        val spanGapMs = when {
+            suggestion.target.maxPhotoEpochMs > 0L && suggestion.source.minPhotoEpochMs > suggestion.target.maxPhotoEpochMs ->
+                suggestion.source.minPhotoEpochMs - suggestion.target.maxPhotoEpochMs
+            suggestion.source.maxPhotoEpochMs > 0L && suggestion.target.minPhotoEpochMs > suggestion.source.maxPhotoEpochMs ->
+                suggestion.target.minPhotoEpochMs - suggestion.source.maxPhotoEpochMs
+            else -> 0L
+        }
+        val isAgeOrMultiPhotoBridge = suggestion.reason == FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE ||
+            suggestion.target.ageBand != suggestion.source.ageBand ||
+            spanGapMs >= twoYearsMs ||
+            minOf(suggestion.target.photoCount, suggestion.source.photoCount) >= 2
         val accepted = smartRecognitionManager.acceptMergeSuggestionAsync(
             targetPersonId = targetId,
             sourcePersonId = sourceId,
             extraPairKeys = extraKeys,
-            deferActiveLearning = true
+            deferActiveLearning = !isAgeOrMultiPhotoBridge
         ) { ok ->
             if (ok) {
                 snackbarFlow.value = "Combined into $label"
