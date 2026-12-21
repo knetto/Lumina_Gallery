@@ -943,8 +943,15 @@ internal object SubjectVerificationJury {
         // a smaller head may be visible just behind the foreground person's face.
         if (iou >= 0.72f && offset <= 0.08f) return true
         if (offset > 0.20f || sizeRatio > 2.5f) {
-            return embeddingSimilarity != null && embeddingSimilarity >= 0.65f &&
-                centerInside && containment >= 0.70f && sizeRatio <= 10f
+            if (embeddingSimilarity == null || !centerInside) return false
+            // Same-size overlapping detector jitter (e.g. ML Kit vs SCRFD on small sunglasses face
+            // with IoU >= 0.36, containment >= 0.55, offset <= 0.36) confirmed by matching embeddings:
+            if (sizeRatio <= 1.65f && iou >= 0.36f && containment >= 0.55f && offset <= 0.36f &&
+                embeddingSimilarity >= 0.55f
+            ) {
+                return true
+            }
+            return embeddingSimilarity >= 0.65f && containment >= 0.70f && sizeRatio <= 10f
         }
         if (!spatial) {
             return false

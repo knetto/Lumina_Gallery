@@ -10,6 +10,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoFace
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoMatchContext
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.RecentPhotoMoment
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.RetroactiveFaceCandidate
+import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.FaceSecondOpinion
 import com.luminagallery.drive.data.repository.ai.PendingBodyMemoryStore
 import com.luminagallery.drive.data.repository.ai.PersonBodyReIdEngine
@@ -1462,5 +1463,173 @@ class RecognitionGroupingRegressionTest {
         // Truncated or corrupted bytes fail safely to emptyList()
         assertTrue(PendingBodyMemoryStore.decode(encoded.copyOf(10), nowMs = now).isEmpty())
         assertTrue(PendingBodyMemoryStore.decode("BAD!".toByteArray(), nowMs = now).isEmpty())
+    }
+
+    @Test
+    fun hybridCatOnlineAndConsolidationGroupsTwoHouseholdCatsWithoutMixing() {
+        val dim = PetRecognitionEngine.PET_HYBRID_EMBEDDING_DIM // 1,376-dim DINOv2 + MegaDescriptor
+        val breed = PetRecognitionEngine.PET_BREED_SLOTS
+        val coat = PetRecognitionEngine.PET_COAT_SLOTS
+        val visStart = PetRecognitionEngine.PET_EMBEDDING_DIM
+        val headDim = PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS
+
+        fun hybridCat(visCos: Float, coatCos: Float, spatCos: Float, altAxis: Int = 1): FloatArray {
+            val out = FloatArray(dim)
+            val cW = 0.22f
+            val sW = 0.22f
+            val vW = sqrt(1f - cW * cW - sW * sW)
+            out[breed] = coatCos * cW
+            if (coatCos < 1f) out[breed + 1 + (altAxis % 20)] = sqrt((1f - coatCos * coatCos).coerceAtLeast(0f)) * cW
+            out[breed + coat] = spatCos * sW
+            if (spatCos < 1f) out[breed + coat + 1 + (altAxis % 20)] = sqrt((1f - spatCos * spatCos).coerceAtLeast(0f)) * sW
+            out[visStart] = visCos * vW
+            if (visCos < 1f) out[visStart + altAxis] = sqrt((1f - visCos * visCos).coerceAtLeast(0f)) * vW
+            return FaceClusteringEngine.l2Normalize(out)
+        }
+        fun headVec(cos: Float, alt: Int = 1): FloatArray = unitAxis(headDim, 0, sim = cos, altAxis = alt)
+
+        val tabbyAnchor = hybridCat(1f, 1f, 1f)
+        val tabbyCluster = ClusterCandidate(
+            personId = "tabby_main",
+            centroid = tabbyAnchor,
+            sampleCount = 3,
+            isNamed = false,
+            entityKind = PetSpecies.CAT.entityKind,
+            exemplarEmbeddings = listOf(tabbyAnchor),
+            petHeadCentroid = headVec(1f)
+        )
+
+        // 1. Online Pass-1 match for same tabby sitting shot (raw ~0.73, head 0.85, coat 0.65)
+        //    must NOT be blocked by defer or old 0.755 threshold!
+        val tabbySitting = hybridCat(visCos = 0.72f, coatCos = 0.65f, spatCos = 0.70f, altAxis = 2)
+        val matched = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetSpecies.CAT,
+            embedding = tabbySitting,
+            candidates = listOf(tabbyCluster),
+            context = PhotoMatchContext(petHeadEmbedding = headVec(0.85f, alt = 2))
+        )
+        assertEquals("tabby_main", matched?.personId)
+
+        // 2. Consolidation merges curled-up/overhead tabby (raw ~0.625, head 0.40, coat 0.88, spat 0.84)
+        //    without -0.08 curled-up head penalty!
+        val tabbyCurled = hybridCat(visCos = 0.59f, coatCos = 0.89f, spatCos = 0.85f, altAxis = 5)
+        val curledCluster = ClusterCandidate(
+            personId = "tabby_curled",
+            centroid = tabbyCurled,
+            sampleCount = 1,
+            entityKind = PetSpecies.CAT.entityKind,
+            exemplarEmbeddings = listOf(tabbyCurled),
+            petHeadCentroid = headVec(0.40f, alt = 5)
+        )
+        val merges = FaceClusteringEngine.findAutoConsolidationPairs(listOf(tabbyCluster, curledCluster))
+        assertEquals("Curled-up high-coat hybrid tabby must consolidate cleanly", 1, merges.size)
+
+        // 3. Different tuxedo cat (raw ~0.58, head 0.61, coat 0.45, spat 0.50) must NEVER match or merge!
+        val tuxedo = hybridCat(visCos = 0.60f, coatCos = 0.45f, spatCos = 0.50f, altAxis = 9)
+        val tuxedoCluster = ClusterCandidate(
+            personId = "tuxedo_cat",
+            centroid = tuxedo,
+            sampleCount = 2,
+            entityKind = PetSpecies.CAT.entityKind,
+            exemplarEmbeddings = listOf(tuxedo),
+            petHeadCentroid = headVec(0.61f, alt = 9)
+        )
+        assertNull(
+            PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetSpecies.CAT,
+                embedding = tuxedo,
+                candidates = listOf(tabbyCluster),
+                context = PhotoMatchContext(petHeadEmbedding = headVec(0.61f, alt = 9))
+            )
+        )
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(tabbyCluster, tuxedoCluster)).isEmpty())
+    }
+
+    @Test
+    fun overlappingSunglassesDuplicateFaceBoxDeduplicatesWhileSeparateHeadsStayDistinct() {
+        // Exact real-phone sunglasses duplicate coordinates from 20260825_161346.jpg (IoU=0.424, containment=0.613)
+        val boxA = FaceBox(0.543f, 0.420f, 0.595f, 0.477f)
+        val boxB = FaceBox(0.526f, 0.414f, 0.582f, 0.464f)
+        // Same identity embedding (0.68) -> collapses duplicate!
+        assertTrue(
+            "Overlapping same-identity sunglasses duplicate must collapse",
+            SubjectVerificationJury.isSameFaceInPhoto(boxA, boxB, embeddingSimilarity = 0.68f)
+        )
+        // Different identity behind/overlapping (0.38) -> stays separate!
+        assertTrue(
+            "Different overlapping face behind subject must stay separate",
+            !SubjectVerificationJury.isSameFaceInPhoto(boxA, boxB, embeddingSimilarity = 0.38f)
+        )
+        // Side-by-side separate person next to boxA -> stays separate even with high similarity!
+        val adjacentBox = FaceBox(0.602f, 0.420f, 0.654f, 0.477f)
+        assertTrue(!SubjectVerificationJury.isSameFaceInPhoto(boxA, adjacentBox, embeddingSimilarity = 0.85f))
+    }
+
+    @Test
+    fun topEdgeSlicedChinOnlyFaceIsRejectedWhileNormalTopPortraitPasses() {
+        // Exact sushi photo chin-only box: [0.199, 0.000, 0.325, 0.124] on 1000x1000 frame (h/w = 0.984)
+        val sushiChinValid = FaceClusteringEngine.isHumanFaceGeometryValid(
+            bboxLeft = 199f, bboxTop = 0f, bboxRight = 325f, bboxBottom = 124f,
+            imageWidthPx = 1000f, imageHeightPx = 1000f,
+            eulerY = 12f, eulerX = 4f,
+            eyeA = FaceClusteringEngine.Point2D(235f, 28f),
+            eyeB = FaceClusteringEngine.Point2D(292f, 29f),
+            nose = FaceClusteringEngine.Point2D(272f, 65f),
+            mouth = FaceClusteringEngine.Point2D(268f, 98f),
+            hasClassification = true
+        )
+        assertTrue("Top-edge sliced chin/mouth box must be rejected", !sushiChinValid)
+
+        // Normal tall portrait whose hair/forehead touches y=0 (h/w = 1.32, eyes well below top border)
+        val realTopPortraitValid = FaceClusteringEngine.isHumanFaceGeometryValid(
+            bboxLeft = 350f, bboxTop = 0f, bboxRight = 510f, bboxBottom = 212f,
+            imageWidthPx = 1000f, imageHeightPx = 1000f,
+            eulerY = 5f, eulerX = 2f,
+            eyeA = FaceClusteringEngine.Point2D(395f, 84f),
+            eyeB = FaceClusteringEngine.Point2D(465f, 84f),
+            nose = FaceClusteringEngine.Point2D(430f, 128f),
+            mouth = FaceClusteringEngine.Point2D(430f, 166f),
+            hasClassification = true
+        )
+        assertTrue("Real full-head portrait touching y=0 must remain valid", realTopPortraitValid)
+    }
+
+    @Test
+    fun rapidBurstTightCloseupAdultSelfieConsolidatesAndEarlyScheduleFiresAt80() {
+        assertTrue(SmartRecognitionManager.shouldRunPeriodicConsolidation(80))
+        val t0 = 1_781_956_221_060L
+        val vNormal = unitAxis(512, 0)
+        val vWideAngle = unitAxis(512, 0, sim = 0.42f, altAxis = 1)
+        val vStranger = unitAxis(512, 0, sim = 0.28f, altAxis = 2)
+
+        val normalCluster = ClusterCandidate(
+            personId = "girl_normal",
+            centroid = vNormal,
+            sampleCount = 8,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            exemplarEmbeddings = listOf(vNormal),
+            recentMoments = listOf(
+                RecentPhotoMoment(epochMs = t0 + 9_000L, albumId = "cam", torsoDescriptor = FloatArray(544))
+            )
+        )
+        val closeupCluster = ClusterCandidate(
+            personId = "girl_wide_closeup",
+            centroid = vWideAngle,
+            sampleCount = 3,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            exemplarEmbeddings = listOf(vWideAngle),
+            recentMoments = listOf(
+                RecentPhotoMoment(epochMs = t0, albumId = "cam", torsoDescriptor = null)
+            )
+        )
+        val strangerCluster = closeupCluster.copy(
+            personId = "stranger",
+            centroid = vStranger,
+            exemplarEmbeddings = listOf(vStranger)
+        )
+
+        val merges = FaceClusteringEngine.findAutoConsolidationPairs(listOf(normalCluster, closeupCluster))
+        assertEquals("9-second wide-angle close-up selfie burst must consolidate", 1, merges.size)
+        assertTrue(FaceClusteringEngine.findAutoConsolidationPairs(listOf(normalCluster, strangerCluster)).isEmpty())
     }
 }

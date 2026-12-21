@@ -6227,12 +6227,13 @@ class SmartRecognitionManager(
             flushPending()
             savePendingUnmatchedBodiesToDisk(pendingUnmatchedBodies)
 
-            // Post-scan durable memory restoration (names, combines, covers) & split cluster consolidation
-            // Skip heavy global consolidation when the user paused so Pause finishes immediately!
-            if (!pausedNow && newlyIndexedCount > 0) {
+            // Post-scan durable memory restoration (names, combines, covers) & split cluster consolidation.
+            // Also run a fast consolidation when pausing an early fresh scan (>= 30 new photos and
+            // <= 120 clusters, < 0.5s) so inspecting People & Pets mid-scan never shows raw Pass-1 fragments!
+            if (newlyIndexedCount > 0 && (!pausedNow || (newlyIndexedCount >= 30 && inMemoryClusters.size <= 120))) {
                 runCatching { reconcileSavedPersonMemoriesLocked() }
                 runCatching { consolidateSplitClusters() }
-                if (preferencesManager.latestPreferences.developerAiDiagnostics) {
+                if (!pausedNow && preferencesManager.latestPreferences.developerAiDiagnostics) {
                     runCatching { exportDeveloperAiAuditSnapshot() }
                 }
             }
@@ -11317,9 +11318,12 @@ class SmartRecognitionManager(
                     a.positiveAnchor.memoryId != b.positiveAnchor.memoryId
                 // Mirror matches are separate in the frame. For overlapping heads, respect
                 // both the original landmarks and the one-to-one scene person assignments.
+                val overlapIoU = PersonMemoryEngine.computeIoU(a.box, b.box)
+                val overlapContain = SubjectVerificationJury.containmentOfSmaller(a.box, b.box)
                 when {
                     distinctAnchors -> false
-                    SubjectVerificationJury.containmentOfSmaller(a.box, b.box) < 0.1f -> true
+                    overlapContain < 0.1f -> true
+                    overlapIoU >= 0.36f && overlapContain >= 0.55f -> true
                     a.matchedPersonHeight > 0f && b.matchedPersonHeight > 0f -> false
                     else -> candidates[a.faceIndex].canShareFaceLocation(candidates[b.faceIndex])
                 }
@@ -26349,7 +26353,8 @@ class SmartRecognitionManager(
          */
         internal fun shouldRunPeriodicConsolidation(newlyIndexedCount: Int): Boolean {
             if (newlyIndexedCount <= 0) return false
-            return newlyIndexedCount == 250 ||
+            return newlyIndexedCount == 80 ||
+                newlyIndexedCount == 250 ||
                 newlyIndexedCount == 750 ||
                 (newlyIndexedCount >= 1_500 && newlyIndexedCount % 1_500 == 0)
         }

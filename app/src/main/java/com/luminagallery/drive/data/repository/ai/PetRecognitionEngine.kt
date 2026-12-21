@@ -99,10 +99,10 @@ object PetRecognitionEngine {
     const val PET_HYBRID_CLUSTER_MATCH_THRESHOLD: Float = 0.605f
     const val PET_HYBRID_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.675f
     const val PET_HYBRID_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.545f
-    const val PET_HYBRID_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.755f
-    const val PET_HYBRID_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.725f
-    const val PET_HYBRID_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.775f
-    const val PET_HYBRID_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.660f
+    const val PET_HYBRID_CAT_SINGLETON_MATCH_THRESHOLD: Float = 0.695f
+    const val PET_HYBRID_CAT_CLUSTER_MATCH_THRESHOLD: Float = 0.665f
+    const val PET_HYBRID_CAT_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.705f
+    const val PET_HYBRID_CAT_SUGGEST_MERGE_MIN_THRESHOLD: Float = 0.615f
     const val PET_HYBRID_BIRD_SINGLETON_MATCH_THRESHOLD: Float = 0.590f
     const val PET_HYBRID_BIRD_CLUSTER_MATCH_THRESHOLD: Float = 0.550f
     const val PET_HYBRID_BIRD_AUTO_CONSOLIDATE_THRESHOLD: Float = 0.620f
@@ -2941,17 +2941,20 @@ object PetRecognitionEngine {
         bodySim: Float,
         headSim: Float,
         coatCompatible: Boolean,
-        strongCoatAndSpatial: Boolean = false
+        strongCoatAndSpatial: Boolean = false,
+        isHybrid: Boolean = false
     ): Float {
         if (headSim < 0f || !headSim.isFinite()) return 0f
         if (headSim >= 0.86f && coatCompatible) {
             return ((headSim - 0.84f) * 0.35f).coerceIn(0.02f, 0.065f)
         }
-        if (strongCoatAndSpatial && coatCompatible && headSim >= 0.72f && bodySim >= 0.70f) {
+        val minBodyForCoatHead = if (isHybrid) 0.62f else 0.70f
+        if (strongCoatAndSpatial && coatCompatible && headSim >= 0.72f && bodySim >= minBodyForCoatHead) {
             return (((headSim - 0.72f) / (0.86f - 0.72f)).coerceIn(0.45f, 1f) * 0.045f)
         }
         if (headSim < 0.52f && bodySim < 0.90f) {
-            return -0.08f
+            // Curled-up / sleeping / overhead pets hide their upright head while keeping strong coat+spatial identity.
+            return if (strongCoatAndSpatial && coatCompatible) 0f else -0.08f
         }
         return 0f
     }
@@ -3102,11 +3105,22 @@ object PetRecognitionEngine {
             } else {
                 val crossPhotoMinHead = if (species == PetSpecies.CAT) 0.72f else 0.70f
                 val clusterTh = clusterThresholdFor(embedding.size, species)
-                val coatStrong = (bodyCoatComp?.coatSim ?: 0f) >= 0.78f &&
-                    (bodyCoatComp?.spatialSim ?: 0f) >= 0.78f
-                if (coatStrong && bestCandRaw >= clusterTh - 0.08f && headSim >= crossPhotoMinHead) {
-                    (((headSim - crossPhotoMinHead) / (minHead - crossPhotoMinHead)).coerceIn(0.35f, 1f) * 0.055f)
-                } else 0f
+                val coatVal = bodyCoatComp?.coatSim ?: 0f
+                val spatVal = bodyCoatComp?.spatialSim ?: 0f
+                val coatStrong = coatVal >= 0.78f && spatVal >= 0.78f
+                when {
+                    // Real Hybrid DINOv2+MegaDescriptor cats: cross-pose sitting/face shots reach
+                    // headSim 0.76..0.91 while different-coat housemates stay <= 0.63!
+                    species == PetSpecies.CAT &&
+                        isHybridPetEmbedding(embedding.size) &&
+                        headSim >= 0.76f &&
+                        coatVal >= 0.55f &&
+                        bestCandRaw >= clusterTh - 0.05f ->
+                        (((headSim - 0.74f) / 0.16f).coerceIn(0.30f, 1f) * 0.065f)
+                    coatStrong && bestCandRaw >= clusterTh - 0.08f && headSim >= crossPhotoMinHead ->
+                        (((headSim - crossPhotoMinHead) / (minHead - crossPhotoMinHead)).coerceIn(0.35f, 1f) * 0.055f)
+                    else -> 0f
+                }
             }
         } else 0f
         val consensusBonus = FaceClusteringEngine.computeMultiPrototypeConsensusBonusFromArray(
@@ -3176,7 +3190,7 @@ object PetRecognitionEngine {
         }
         val minAllowed = when {
             isHybridPetEmbedding(embedding.size) -> when (species) {
-                PetSpecies.CAT -> 0.67f
+                PetSpecies.CAT -> 0.63f
                 PetSpecies.BIRD -> 0.51f
                 else -> 0.58f
             }
@@ -3207,8 +3221,14 @@ object PetRecognitionEngine {
             (bodyCoatComp?.spatialSim ?: 0f) >= 0.78f
         val defer = !bestProtoIsConfirmed && !candidate.isNamed && !candidate.isUserMerged && !hasMarkings &&
             isDinoPetEmbedding(embedding.size) && when (species) {
-                PetSpecies.CAT -> headSim >= 0f && headSim < 0.95f &&
-                    (headSim < 0.90f || minOf(bestCandRaw, centroidSim) < 0.92f)
+                PetSpecies.CAT -> if (isHybridPetEmbedding(embedding.size)) {
+                    // Hybrid DINOv2+MegaDescriptor already separates real cats strongly; only defer
+                    // weak-head low-visual guesses rather than forcing clear real-cat shots into singletons!
+                    headSim >= 0f && headSim < 0.76f && bestCandRaw < 0.71f
+                } else {
+                    headSim >= 0f && headSim < 0.95f &&
+                        (headSim < 0.90f || minOf(bestCandRaw, centroidSim) < 0.92f)
+                }
                 PetSpecies.DOG -> embedding.size == PET_DINOV2_EMBEDDING_DIM && headSim < 0.84f &&
                     (bestCandRaw < 0.87f || centroidSim < 0.84f)
                 else -> false

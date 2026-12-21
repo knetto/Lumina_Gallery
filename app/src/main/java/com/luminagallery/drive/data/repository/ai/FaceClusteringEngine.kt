@@ -1323,6 +1323,18 @@ object FaceClusteringEngine {
                 ) {
                     return false
                 }
+                // Sliced-off upper head at exact top border (e.g. accidental chin/mouth at y=0 in a
+                // food/table photo): box is squashed (h/w <= 1.12) & small/medium (bottom <= 30% of
+                // frame), and hallucinated eye landmarks hug the top border.
+                if (bboxTop <= imageHeightPx * 0.008f &&
+                    bboxBottom <= imageHeightPx * 0.30f &&
+                    h <= w * 1.12f &&
+                    (minEyeY <= imageHeightPx * 0.038f || (maxEyeY - bboxTop) <= h * 0.32f)
+                ) {
+                    return false
+                }
+            } else if (bboxTop <= imageHeightPx * 0.008f && bboxBottom <= imageHeightPx * 0.30f) {
+                return false
             }
         }
 
@@ -9539,6 +9551,22 @@ object FaceClusteringEngine {
                         sharedPets >= 1 && rawSim >= 0.43f && (burst30m || bestSceneOutingSim >= 0.78f) ->
                             bestBoost = max(bestBoost, 0.045f)
                     }
+                    // Rapid-burst wide-angle / tight close-up selfie bridge: when two multi-photo adult
+                    // clusters share a <= 30s same-album burst and at least one side had no visible torso
+                    // (e.g. 0.5x wide-angle close-up lens distortion), allow a guarded burst bridge!
+                    if (rawSim >= 0.410f && min(a.sampleCount, b.sampleCount) >= 2) {
+                        val hasTightBurstNoTorso = a.recentMoments.any { ma ->
+                            ma.epochMs > 0L && !ma.albumId.isNullOrBlank() && b.recentMoments.any { mb ->
+                                mb.epochMs > 0L &&
+                                    ma.albumId == mb.albumId &&
+                                    abs(ma.epochMs - mb.epochMs) <= 30_000L &&
+                                    (ma.torsoDescriptor == null || mb.torsoDescriptor == null)
+                            }
+                        }
+                        if (hasTightBurstNoTorso) {
+                            bestBoost = max(bestBoost, 0.075f)
+                        }
+                    }
                     // Multi-day head-and-shoulders corroboration ("OSN2") for adult splits across days!
                     if (rawSim >= 0.36f && !isClusterPairHeadAmbiguous(a, b, allClusters)) {
                         val headMultiDay = bestMultiDayHeadAndShouldersSimilarity(a, b)
@@ -9882,28 +9910,45 @@ object FaceClusteringEngine {
                     ?: DogProfileMetric.pairAdjustment(a.centroid, b.centroid, centroidSim)
                 rawBest = (rawBest + adjustment).coerceIn(-1f, 1f)
             }
+            val isHybridPet = PetRecognitionEngine.isHybridPetEmbedding(a.centroid.size)
             val strongCoatAndSpatial = (comp.coatSim ?: 0f) >= 0.78f && (comp.spatialSim ?: 0f) >= 0.78f
             val adj = PetRecognitionEngine.dualHeadConsolidationAdjustment(
                 bodySim = rawBest,
                 headSim = headSim,
                 coatCompatible = coatOk,
-                strongCoatAndSpatial = strongCoatAndSpatial
+                strongCoatAndSpatial = strongCoatAndSpatial,
+                isHybrid = isHybridPet
             )
             val coatBoost = if (species == PetRecognitionEngine.PetSpecies.CAT &&
-                a.centroid.size == PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM &&
+                PetRecognitionEngine.isDinoPetEmbedding(a.centroid.size) &&
                 b.centroid.size == a.centroid.size &&
                 coatOk
             ) {
                 val coat = comp.coatSim ?: 0f
                 val spatial = comp.spatialSim ?: 0f
-                when {
-                    coat >= 0.88f && spatial >= 0.84f && rawBest >= 0.635f -> 0.15f
-                    coat >= 0.84f && spatial >= 0.79f && headSim >= 0.62f && rawBest >= 0.645f -> 0.145f
-                    coat >= 0.84f && spatial >= 0.79f && rawBest >= 0.695f -> 0.10f
-                    else -> 0f
+                if (isHybridPet) {
+                    // Real 1,376-dim Hybrid DINOv2+MegaDescriptor cats: bridge both curled-up/overhead
+                    // high-coat poses and cross-pose strong-head matches (different cats stay head<=0.63).
+                    when {
+                        coat >= 0.85f && spatial >= 0.79f && rawBest >= 0.600f -> 0.13f
+                        headSim >= 0.76f && coat >= 0.55f && rawBest >= 0.655f -> 0.065f
+                        coat >= 0.80f && spatial >= 0.76f && headSim >= 0.68f && rawBest >= 0.640f -> 0.085f
+                        else -> 0f
+                    }
+                } else {
+                    when {
+                        coat >= 0.88f && spatial >= 0.84f && rawBest >= 0.635f -> 0.15f
+                        coat >= 0.84f && spatial >= 0.79f && headSim >= 0.62f && rawBest >= 0.645f -> 0.145f
+                        coat >= 0.84f && spatial >= 0.79f && rawBest >= 0.695f -> 0.10f
+                        else -> 0f
+                    }
                 }
             } else 0f
-            val totalAdj = (adj + coatBoost).coerceIn(-0.15f, 0.15f)
+            val totalAdj = if (coatBoost >= 0.10f) {
+                maxOf(adj + coatBoost, coatBoost).coerceIn(0f, 0.15f)
+            } else {
+                (adj + coatBoost).coerceIn(-0.15f, 0.15f)
+            }
             return centroidSim to (rawBest + totalAdj).coerceIn(-1f, 1f)
         }
         if (a.prototypes.isEmpty() && b.prototypes.isEmpty()) {
