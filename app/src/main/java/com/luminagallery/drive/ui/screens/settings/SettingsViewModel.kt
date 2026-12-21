@@ -25,6 +25,7 @@ import com.luminagallery.drive.data.repository.GalleryRepository
 import com.luminagallery.drive.data.repository.OcrIndexProgress
 import com.luminagallery.drive.data.repository.OcrIndexerManager
 import com.luminagallery.drive.data.repository.OfflineMediaManager
+import com.luminagallery.drive.data.repository.ai.AiClusterAuditExporter
 import com.luminagallery.drive.data.repository.ai.AiEngineDiagnostics
 import com.luminagallery.drive.data.repository.ai.AiModelPackManager
 import com.luminagallery.drive.data.repository.ai.AiModelPackState
@@ -84,6 +85,8 @@ data class SettingsUiState(
     val isQwenReviewRunning: Boolean = false,
     val qwenReviewStatus: String? = null,
     val lastCrashReport: String? = null,
+    val isExportingAiAudit: Boolean = false,
+    val aiAuditStatusText: String? = null,
     val snackbarMessage: String? = null
 )
 
@@ -113,6 +116,8 @@ class SettingsViewModel(
     private val isClearingCacheFlow = MutableStateFlow(false)
     private val aiDiagnosticsFlow = MutableStateFlow(AiEngineDiagnostics())
     private val lastCrashReportFlow = MutableStateFlow<String?>(null)
+    private val isExportingAiAuditFlow = MutableStateFlow(false)
+    private val aiAuditStatusFlow = MutableStateFlow<String?>(null)
     private val snackbarFlow = MutableStateFlow<String?>(null)
     val adaFaceState = aiModelPackManager.adaState
     val isAdaFaceEligible = appContext.getSystemService(ActivityManager::class.java)?.isLowRamDevice == false
@@ -215,11 +220,13 @@ class SettingsViewModel(
             smartRecognitionManager.allIgnoredSignaturesFlow,
             combine(
                 lastCrashReportFlow,
-                qwenStatusFlow
-            ) { crashReport, qwen ->
-                crashReport to qwen
+                qwenStatusFlow,
+                isExportingAiAuditFlow,
+                aiAuditStatusFlow
+            ) { crashReport, qwen, exportingAudit, auditStatus ->
+                Triple(crashReport, qwen, exportingAudit to auditStatus)
             }
-        ) { cloud, ai, diag, ignoredSigs, (crashReport, qwen) ->
+        ) { cloud, ai, diag, ignoredSigs, (crashReport, qwen, auditPair) ->
             SettingsAiBundle(
                 cloudSync = cloud,
                 aiStatus = ai,
@@ -229,7 +236,9 @@ class SettingsViewModel(
                 pendingVlmReviewCount = qwen.pendingCount,
                 isQwenReviewRunning = qwen.isRunning,
                 qwenReviewStatus = qwen.statusText,
-                qwenCorrectionSummary = qwen.correctionSummary
+                qwenCorrectionSummary = qwen.correctionSummary,
+                isExportingAiAudit = auditPair.first,
+                aiAuditStatusText = auditPair.second
             )
         }
     ) { account, prefs, stats, local, bundle ->
@@ -259,6 +268,8 @@ class SettingsViewModel(
             qwenReviewStatus = bundle.qwenReviewStatus,
             qwenCorrectionSummary = bundle.qwenCorrectionSummary,
             lastCrashReport = bundle.lastCrashReport,
+            isExportingAiAudit = bundle.isExportingAiAudit,
+            aiAuditStatusText = bundle.aiAuditStatusText,
             snackbarMessage = local.snackbarMessage
         )
     }.stateIn(
@@ -323,6 +334,43 @@ class SettingsViewModel(
         viewModelScope.launch { preferencesManager.setAdaFaceEnabled(enabled) }
     }
 
+    fun setDeveloperAiDiagnostics(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesManager.setDeveloperAiDiagnostics(enabled)
+            if (enabled) {
+                refreshDeveloperAiAuditSnapshot()
+            } else {
+                smartRecognitionManager.clearDeveloperAiAuditSnapshot()
+                aiAuditStatusFlow.value = null
+                snackbarFlow.value = "Developer AI diagnostics turned off & audit file cleared"
+            }
+        }
+    }
+
+    fun refreshDeveloperAiAuditSnapshot() {
+        if (isExportingAiAuditFlow.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            isExportingAiAuditFlow.value = true
+            try {
+                val res = smartRecognitionManager.exportDeveloperAiAuditSnapshot()
+                val sizeLabel = if (res.sizeBytes >= 1024L * 1024L) {
+                    String.format(java.util.Locale.US, "%.2f MB", res.sizeBytes / (1024.0 * 1024.0))
+                } else {
+                    String.format(java.util.Locale.US, "%.0f KB", res.sizeBytes / 1024.0)
+                }
+                val summary = "Saved ai_cluster_audit.json ($sizeLabel · ${res.humanClusters} people · ${res.petClusters} pets · ${res.mergePrompts} prompts)"
+                aiAuditStatusFlow.value = summary
+                snackbarFlow.value = summary
+            } catch (t: Throwable) {
+                val msg = "AI audit export failed: ${t.message ?: t.javaClass.simpleName}"
+                aiAuditStatusFlow.value = msg
+                snackbarFlow.value = msg
+            } finally {
+                isExportingAiAuditFlow.value = false
+            }
+        }
+    }
+
     fun retryOptionalModel(qwen: Boolean) = aiModelPackManager.retryOptionalPack(qwen)
 
     fun removeOptionalModel(qwen: Boolean) {
@@ -345,6 +393,11 @@ class SettingsViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             aiDiagnosticsFlow.value = smartRecognitionManager.getAiDiagnosticsSnapshot()
             lastCrashReportFlow.value = CrashLogRecorder.readLastCrashReport(appContext)
+            val existingAudit = AiClusterAuditExporter.readExistingAuditMetadata(appContext)
+            if (existingAudit != null && aiAuditStatusFlow.value == null) {
+                val sizeKb = existingAudit.second / 1024L
+                aiAuditStatusFlow.value = "Saved ai_cluster_audit.json (${sizeKb} KB)"
+            }
         }
     }
 
@@ -782,6 +835,9 @@ class SettingsViewModel(
             preferencesManager.setSkipYoungChildrenInPeople(defaults.skipYoungChildrenInPeople)
             preferencesManager.setQwenSceneReasoningEnabled(defaults.qwenSceneReasoningEnabled)
             preferencesManager.setAdaFaceEnabled(false)
+            preferencesManager.setDeveloperAiDiagnostics(false)
+            smartRecognitionManager.clearDeveloperAiAuditSnapshot()
+            aiAuditStatusFlow.value = null
             preferencesManager.setQwenChargingOnly(defaults.qwenChargingOnly)
             SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
             // Never reset `lockHiddenAlbums` here — turning off biometric lock must always require
@@ -829,7 +885,9 @@ class SettingsViewModel(
         val pendingVlmReviewCount: Int = 0,
         val isQwenReviewRunning: Boolean = false,
         val qwenReviewStatus: String? = null,
-        val qwenCorrectionSummary: String? = null
+        val qwenCorrectionSummary: String? = null,
+        val isExportingAiAudit: Boolean = false,
+        val aiAuditStatusText: String? = null
     )
 
     private data class QwenStatusSnapshot(

@@ -2868,6 +2868,94 @@ class SmartRecognitionManager(
         )
     }
 
+    suspend fun exportDeveloperAiAuditSnapshot(): AiClusterAuditExporter.AiClusterAuditExportResult =
+        withContext(Dispatchers.IO) {
+            val diag = getAiDiagnosticsSnapshot()
+            val allPersons = smartDao.getAllPersons()
+            val auditFaces = smartDao.getAllActiveAuditFaceRowsSync()
+            val indexMeta = smartDao.getAllSmartIndexMeta()
+            val bgCounts = smartDao.getBackgroundFaceCountsByItemSync()
+                .associate { it.itemId to it.count }
+            val bgTotal = runCatching { smartDao.countBackgroundFaceMemories() }.getOrDefault(0)
+            val rejectedRows = smartDao.getAllRejectedMerges()
+            val rejectedPairs = runCatching { getAllEffectiveRejectedPairKeys() }
+                .getOrDefault(rejectedRows.mapTo(HashSet()) { it.pairKey })
+            val ignoredCount = runCatching { smartDao.countIgnoredSignatures() }.getOrDefault(0)
+
+            val mediaByItemId = HashMap<String, AiClusterAuditExporter.AuditMediaInfo>()
+            runCatching {
+                for (m in localMediaRepository.getCachedAllMedia()) {
+                    mediaByItemId[m.id] = AiClusterAuditExporter.AuditMediaInfo(
+                        fileName = m.name,
+                        relativePath = m.relativePath.orEmpty(),
+                        parentId = m.parentId.orEmpty()
+                    )
+                }
+            }
+
+            val nonHidden = allPersons.filterNot { it.isHidden }
+            val lightFaces = auditFaces.map { f ->
+                com.luminagallery.drive.data.local.dao.LightFaceRow(
+                    faceId = f.faceId,
+                    itemId = f.itemId,
+                    personId = f.personId,
+                    qualityScore = f.qualityScore,
+                    cropPath = null
+                )
+            }
+            val companionsByPerson = computeCompanionAdultCountsByPersonId(allPersons, lightFaces)
+            val petIds = nonHidden.filter { it.isPet }.map { it.personId }
+            val petHeadCentroids = if (petIds.isNotEmpty()) {
+                loadPetHeadCentroidsByPersonId(petIds)
+            } else {
+                emptyMap()
+            }
+            val candidates = buildClusterCandidatesForConsolidation(nonHidden).map { cand ->
+                val comps = companionsByPerson[cand.personId]
+                val head = petHeadCentroids[cand.personId]
+                if (comps.isNullOrEmpty() && head == null) {
+                    cand
+                } else {
+                    cand.copy(
+                        companionAdultCounts = comps ?: cand.companionAdultCounts,
+                        petHeadCentroid = head ?: cand.petHeadCentroid
+                    )
+                }
+            }
+
+            AiClusterAuditExporter.exportAuditSnapshot(
+                context = context,
+                input = AiClusterAuditExporter.AuditExportInput(
+                    exportedAtEpochMs = System.currentTimeMillis(),
+                    appVersionName = com.luminagallery.drive.BuildConfig.VERSION_NAME,
+                    appVersionCode = com.luminagallery.drive.BuildConfig.VERSION_CODE,
+                    deviceModel = Build.MODEL.orEmpty(),
+                    sdkInt = Build.VERSION.SDK_INT,
+                    activeModelsSummary = diag.activeModelsSummary,
+                    isFlagshipStack = diag.isFlagshipStack,
+                    isSigLip2Active = semanticSearchEngine.isSigLip2Active,
+                    isAdaFace101Active = faceEngine.isAdaFace101Active,
+                    isWebGpuAdaFaceActive = OnnxRuntimeSupport.isWebGpuActiveFor(faceEngine.activeModelAssetName),
+                    totalIndexedPhotos = diag.totalIndexedCount,
+                    semanticIndexedCount = diag.semanticIndexedCount,
+                    totalBackgroundFaceMemories = bgTotal,
+                    totalRejectedMergePairs = rejectedPairs.size,
+                    totalIgnoredSignatures = ignoredCount,
+                    persons = allPersons,
+                    faces = auditFaces,
+                    indexMeta = indexMeta,
+                    bgFaceCountsByItem = bgCounts,
+                    mediaByItemId = mediaByItemId,
+                    clusterCandidates = candidates,
+                    rejectedPairs = rejectedPairs
+                )
+            )
+        }
+
+    suspend fun clearDeveloperAiAuditSnapshot(): Boolean = withContext(Dispatchers.IO) {
+        AiClusterAuditExporter.clearAuditSnapshot(context)
+    }
+
     suspend fun isPhotoIndexed(itemId: String): Boolean {
         if (smartIndexMapFlow.value.containsKey(itemId)) return true
         return withContext(Dispatchers.IO) {
@@ -5642,6 +5730,9 @@ class SmartRecognitionManager(
             if (!pausedNow && newlyIndexedCount > 0) {
                 runCatching { reconcileSavedPersonMemoriesLocked() }
                 runCatching { consolidateSplitClusters() }
+                if (preferencesManager.latestPreferences.developerAiDiagnostics) {
+                    runCatching { exportDeveloperAiAuditSnapshot() }
+                }
             }
 
             val finalRemaining = (awaitingScan - newlyIndexedCount).coerceAtLeast(0)

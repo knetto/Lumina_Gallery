@@ -794,6 +794,32 @@ fun SettingsScreen(
                         )
                     }
 
+                    OneUiDivider()
+                    OneUiToggleRow(
+                        title = "Developer AI diagnostics",
+                        subtitle = if (prefs.developerAiDiagnostics) {
+                            uiState.aiAuditStatusText
+                                ?: "Saving read-only audit JSON to Android/data/…/diagnostics/"
+                        } else {
+                            "Export read-only cluster & scan audit JSON for ADB inspection (never modifies photos)"
+                        },
+                        checked = prefs.developerAiDiagnostics,
+                        onCheckedChange = viewModel::setDeveloperAiDiagnostics
+                    )
+                    if (prefs.developerAiDiagnostics) {
+                        OneUiDivider()
+                        OneUiActionRow(
+                            title = if (uiState.isExportingAiAudit) {
+                                "Exporting AI audit snapshot…"
+                            } else {
+                                "Refresh AI audit snapshot"
+                            },
+                            subtitle = "Updates Android/data/com.luminagallery.drive/files/diagnostics/ai_cluster_audit.json",
+                            enabled = !uiState.isExportingAiAudit,
+                            onClick = viewModel::refreshDeveloperAiAuditSnapshot
+                        )
+                    }
+
                     uiState.lastCrashReport?.let { crashText ->
                         OneUiDivider()
                         OneUiActionRow(

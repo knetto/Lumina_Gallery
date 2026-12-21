@@ -152,6 +152,27 @@ data class ExcludedFaceBoxRow(
     val bboxBottom: Float
 )
 
+data class AuditFaceRow(
+    val faceId: String,
+    val itemId: String,
+    val personId: String?,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float,
+    val qualityScore: Float,
+    val ageBand: String,
+    val photoEpochMs: Long,
+    val isNoDrift: Boolean,
+    val hasBodyEmb: Boolean,
+    val embeddingModelVersion: Int
+)
+
+data class ItemCountRow(
+    val itemId: String,
+    val count: Int
+)
+
 @Dao
 interface SmartRecognitionDao {
 
@@ -219,6 +240,15 @@ interface SmartRecognitionDao {
 
     @Query("SELECT faceId, itemId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom, qualityScore, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveFacesForReconcileSync(): List<FaceReconcileRow>
+
+    @Query("""
+        SELECT faceId, itemId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom,
+               qualityScore, ageBand, photoEpochMs, isNoDrift,
+               (length(torsoBlob) > 0) AS hasBodyEmb, embeddingModelVersion
+        FROM detected_faces
+        WHERE isExcludedByUser = 0
+    """)
+    suspend fun getAllActiveAuditFaceRowsSync(): List<AuditFaceRow>
 
     @Query("""
         SELECT f.itemId, f.photoEpochMs, f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom
@@ -514,6 +544,12 @@ interface SmartRecognitionDao {
 
     @Query("SELECT COUNT(*) FROM background_face_memory")
     suspend fun countBackgroundFaceMemories(): Int
+
+    @Query("SELECT itemId, COUNT(*) AS count FROM background_face_memory GROUP BY itemId")
+    suspend fun getBackgroundFaceCountsByItemSync(): List<ItemCountRow>
+
+    @Query("SELECT COUNT(*) FROM ignored_face_signatures")
+    suspend fun countIgnoredSignatures(): Int
 
     @Upsert
     suspend fun upsertBackgroundFaceMemories(entries: List<BackgroundFaceMemoryEntity>)
