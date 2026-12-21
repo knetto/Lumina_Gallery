@@ -162,7 +162,8 @@ class AppContainer(context: Context) {
         onModelsUpdated = {
             smartRecognitionManager.onFlagshipModelPackUpdated()
         },
-        onAdaFaceUpdated = smartRecognitionManager::onAdaFaceUpdated
+        onAdaFaceUpdated = smartRecognitionManager::onAdaFaceUpdated,
+        onLvFaceUpdated = smartRecognitionManager::onLvFaceUpdated
     )
 
     // WorkManager's configuration reads LuminaApplication.container, so start after assignment.
@@ -175,6 +176,12 @@ class AppContainer(context: Context) {
                 preferences.map { it.adaFaceEnabled == true },
                 aiModelPackManager.state
             ) { enabled, _ -> enabled && !smartRecognitionManager.isAdaFace101Active() }
+        )
+        aiModelPackManager.observeLvFacePack(
+            combine(
+                preferences.map { it.lvFaceVerifierEnabled },
+                aiModelPackManager.state
+            ) { enabled, _ -> enabled && smartRecognitionManager.isAdaFace101Active() }
         )
 
         // A viewer rescan can enqueue a review without ever starting the library scan worker.

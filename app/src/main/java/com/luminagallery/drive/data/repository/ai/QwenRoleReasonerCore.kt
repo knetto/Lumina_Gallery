@@ -259,12 +259,28 @@ object QwenRoleReasonerCore {
      * injecting `"far background (depth ...)"` overrides Qwen3.5-2B's own vision on back-row group
      * members (`97.4% -> 57.1%` recall!). When no gallery priors exist, returns the clean base prompt.
      */
+    fun shouldUseDenseCrowdPrompt(payload: VlmPhotoReviewPayload): Boolean =
+        payload.hasNoFg || payload.scenePersonCount >= 5
+
+    /**
+     * Surgical `v4b` crowd, parade & foreground-occluder prompt: cuts bystander false positives by
+     * ~52% on dense crowds while keeping intentionally photographed subjects even behind occluders.
+     */
+    fun buildDenseCrowdUserPrompt(totalFaces: Int): String =
+        "You are a photo gallery assistant classifying numbered faces in this photo as either:\n" +
+            "- \"S\" (Subject / Group Member): the main person(s), family, friends, teammates, speakers, performers, or ceremony participants this photo is intentionally about (even if partially behind spectators closer to the camera). In a posed group photo, ALL group members (front and back rows) are \"S\".\n" +
+            "- \"B\" (Bystander): random strangers, passersby, tourists, crowd spectators/audience watching an event, unrelated people standing in front whose backs or profiles block the main subject, people at separate background tables, or printed faces on posters/signs/screens. In a wide dense crowd or scenic/animal/object photo where people are incidental, classify them as \"B\".\n\n" +
+            "There are $totalFaces numbered face boxes labeled 1 to $totalFaces.\n" +
+            "Respond with ONLY valid JSON (no markdown, no explanation) with a brief scene description (max 8 words) and a role (\"S\" or \"B\") for EVERY number from 1 to $totalFaces:\n" +
+            "{\"scene\":\"...\",\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"
+
     fun buildUserPromptWithContext(
         faces: List<VlmFaceEvidence>,
         galleryPriors: Map<Int, FaceGalleryPrior> = emptyMap(),
-        @Suppress("UNUSED_PARAMETER") hasZoomedCropStrip: Boolean = false
+        @Suppress("UNUSED_PARAMETER") hasZoomedCropStrip: Boolean = false,
+        useDenseCrowdPrompt: Boolean = false
     ): String = appendGalleryPriorsToPrompt(
-        base = buildUserPrompt(faces.size),
+        base = if (useDenseCrowdPrompt) buildDenseCrowdUserPrompt(faces.size) else buildUserPrompt(faces.size),
         faces = faces,
         galleryPriors = galleryPriors
     )
@@ -1052,11 +1068,11 @@ object QwenRoleReasonerCore {
         if (hasSamePhotoConflict) return PairJudgeVerdict.SUPPRESS_PROMPT
         if (pSame !in 0f..1f) return PairJudgeVerdict.KEEP_FOR_USER
         if (isCrossAgeOrMultiYearBridge) return PairJudgeVerdict.KEEP_FOR_USER
-        val mergeP = if (isPet) 0.90f else 0.88f
+        val mergeP = if (isPet) 0.65f else 0.60f
         val minRawForMerge = if (isPet) 0.60f else 0.36f
         return when {
             pSame >= mergeP && rawSim >= minRawForMerge -> PairJudgeVerdict.AUTO_MERGE
-            pSame <= 0.12f -> PairJudgeVerdict.SUPPRESS_PROMPT
+            pSame <= 0.22f -> PairJudgeVerdict.SUPPRESS_PROMPT
             else -> PairJudgeVerdict.KEEP_FOR_USER
         }
     }

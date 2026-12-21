@@ -313,6 +313,12 @@ class SmartRecognitionManager(
     private val blazeFaceDetector = BlazeFaceFullRangeDetector(context)
     private val scrfdDetector = ScrfdFaceDetector(context)
     private val adaFace = AdaFaceVerifier(context, faceEngine, scrfdDetector)
+    private val lvFace = LvFaceVerifier(context, faceEngine, scrfdDetector)
+    private val exactDuplicateCacheLock = Any()
+    private val exactDuplicateCache = object : LinkedHashMap<String, ExactDuplicateTemplate>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ExactDuplicateTemplate>?): Boolean =
+            size > MAX_EXACT_DUPLICATE_CACHE_SIZE
+    }
     private val groupDetector = ScrfdFaceDetector(context, compactOnly = true)
     private val yuNetDetector = YuNetFaceDetector(context)
     private val faceOutlineDetector = FaceOutlineDetector(context)
@@ -361,7 +367,27 @@ class SmartRecognitionManager(
 
     fun isAdaFace101Active(): Boolean = faceEngine.isAdaFace101Active
 
+    fun isLvFaceDeviceEligible(): Boolean = lvFace.isDeviceEligible()
+
     fun isQwenDeviceEligible(): Boolean = qwenRoleReasonerEngine.isDeviceEligible()
+
+    fun onLvFaceUpdated(ready: Boolean) {
+        lvFace.close(resetFailure = true)
+        if (!ready) return
+        managerScope.launch(Dispatchers.IO) {
+            try {
+                scanMutex.withLock {
+                    if (!progress.value.isPausedByUser) {
+                        consolidateBorderlineHumanClustersWithLvFace(getAllEffectiveRejectedPairKeys())
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not recheck existing people after enabling LVFace-S", error)
+            }
+        }
+    }
 
     fun onAdaFaceUpdated(ready: Boolean) {
         adaFace.close(resetFailure = true)
@@ -1029,6 +1055,7 @@ class SmartRecognitionManager(
         if (!isIdle || scanMutex.isLocked || interactiveScanMutex.isLocked) return
         faceEngine.close()
         adaFace.close()
+        lvFace.close()
         personBodyReIdEngine.close()
         petVisualEngine.close()
         semanticSegmentationEngine.close()
@@ -1053,6 +1080,7 @@ class SmartRecognitionManager(
      */
     fun onSystemMemoryPressure(critical: Boolean = false) {
         runCatching { adaFace.close(resetFailure = false) }
+        runCatching { lvFace.close(resetFailure = false) }
         runCatching { groupDetector.close() }
         runCatching { scrfdDetector.releaseGroupBuffers() }
         runCatching { faceContourCache.evictAll() }
@@ -1067,6 +1095,7 @@ class SmartRecognitionManager(
         runCatching { faceOutlineDetector.close() }
         runCatching { subjectSaliencyEngine.close() }
         if (critical) {
+            synchronized(exactDuplicateCacheLock) { exactDuplicateCache.clear() }
             runCatching { semanticSearchEngine.releaseVisionEncoder() }
             runCatching { blazeFaceDetector.close() }
             runCatching { objectEngine.close() }
@@ -1106,6 +1135,7 @@ class SmartRecognitionManager(
     private fun releaseAllPass1ModelsForVlmPass() {
         runCatching { faceEngine.close() }
         runCatching { adaFace.close(resetFailure = false) }
+        runCatching { lvFace.close(resetFailure = false) }
         runCatching { personBodyReIdEngine.close() }
         runCatching { petVisualEngine.close() }
         runCatching { semanticSegmentationEngine.close() }
@@ -3114,6 +3144,8 @@ class SmartRecognitionManager(
                 }
             )
             if (!faceEngine.isAdaFace101Active && faceEngine.isFlagshipR100Active && adaFace.available()) add("AdaFace IR50")
+            if (faceEngine.isAdaFace101Active && lvFace.available()) add("LVFace-S")
+            if (personBodyReIdEngine.isAvailable) add("OSNet-AIN")
             add("U2-Net-P")
             if (depthSubjectEngine.isAvailable) add("DepthV2-Small")
             add(if (semanticSegmentationEngine.activeModelAssetName == SemanticSegmentationEngine.FLAGSHIP_MODEL_ASSET_NAME) "YOLO11m-seg" else "YOLO11s-seg")
@@ -4019,6 +4051,7 @@ class SmartRecognitionManager(
             }
             faceEngine.clearAllCropFiles()
             clearAllContourCacheFiles()
+            synchronized(exactDuplicateCacheLock) { exactDuplicateCache.clear() }
             _rejectedMergePairs.value = emptySet()
             _qwenSuppressedMergePairs.value = emptySet()
             synchronized(_handledMergePairKeys) {
@@ -5461,10 +5494,6 @@ class SmartRecognitionManager(
                 var lastSceneBurstDHash = 0L
                 var lastSceneBurstOverview: SemanticSegmentationEngine.SceneOverview? = null
                 var lastThermalCheckMs = SystemClock.elapsedRealtime()
-                val exactDuplicateCache = object : LinkedHashMap<String, ExactDuplicateTemplate>(256, 0.75f, true) {
-                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ExactDuplicateTemplate>?): Boolean =
-                        size > 8_000
-                }
 
                 try {
                     for (prefetched in prefetchChannel) {
@@ -5544,7 +5573,9 @@ class SmartRecognitionManager(
                                 height = bitmap.height,
                                 dHash = itemDHash
                             )
-                            val cachedDuplicate = if (dupKey != null) exactDuplicateCache[dupKey] else null
+                            val cachedDuplicate = if (dupKey != null) {
+                                synchronized(exactDuplicateCacheLock) { exactDuplicateCache[dupKey] }
+                            } else null
                             var acceptedFaces = 0
                             if (cachedDuplicate != null) {
                                 val nowDup = System.currentTimeMillis()
@@ -5873,12 +5904,14 @@ class SmartRecognitionManager(
                                     !item.isVideo &&
                                     pendingVlmReviewsBatch.size == vlmReviewCountBefore
                                 ) {
-                                    exactDuplicateCache[dupKey] = ExactDuplicateTemplate(
-                                        labelsCsv = labelsCsv,
-                                        labelSearchTokens = finalLabels.searchTokens,
-                                        semanticBlob = semanticBlob,
-                                        faces = processedHumanFaces + processedPets
-                                    )
+                                    synchronized(exactDuplicateCacheLock) {
+                                        exactDuplicateCache[dupKey] = ExactDuplicateTemplate(
+                                            labelsCsv = labelsCsv,
+                                            labelSearchTokens = finalLabels.searchTokens,
+                                            semanticBlob = semanticBlob,
+                                            faces = processedHumanFaces + processedPets
+                                        )
+                                    }
                                 }
                                 pendingIndexBatch.add(
                                     PhotoSmartIndexEntity(
@@ -8552,7 +8585,18 @@ class SmartRecognitionManager(
         // Compute U2-Net-P AI Subject Saliency + 3D depth once BEFORE Gate 2 on multi-face or
         // small/medium-face photos. When hardware Portrait `GDepth` XMP exists, reuse it directly
         // and skip Depth Anything V2 (~146 ms + battery savings per Portrait photo!).
-        val needsMultiSubjectSceneModels = gate1Passed.size >= 2 || gate1Passed.any { it.second.width / imgW < 0.11f }
+        val minGate1FaceRelWidth = gate1Passed.minOfOrNull { it.second.width / imgW } ?: 0f
+        val scenePersonsList = activeScene?.persons.orEmpty()
+        val singleScenePersonHeight = scenePersonsList.singleOrNull()?.box?.height ?: 0f
+        val needsMultiSubjectSceneModels = shouldRunMultiSubjectSceneModels(
+            gate1Count = gate1Passed.size,
+            minFaceRelWidth = minGate1FaceRelWidth,
+            hasPrintCue = hasPrintCue,
+            toyScene = toyScene,
+            hasWholeAnimal = wholePhotoAnimal != null && wholePhotoAnimal.animalMass >= 0.25f,
+            scenePersonCount = scenePersonsList.size,
+            singleScenePersonHeight = singleScenePersonHeight
+        )
         val subjectSaliencyMap = precomputedSaliencyMap ?: if (needsMultiSubjectSceneModels) {
             subjectSaliencyEngine.computeSaliencyMap(bitmap)
         } else null
@@ -18740,12 +18784,15 @@ class SmartRecognitionManager(
                 val adaMerged = runCatching {
                     consolidateBorderlineHumanClustersWithAdaFace(getAllEffectiveRejectedPairKeys())
                 }.getOrDefault(0)
+                val lvFaceMerged = runCatching {
+                    consolidateBorderlineHumanClustersWithLvFace(getAllEffectiveRejectedPairKeys())
+                }.getOrDefault(0)
                 val pulledCount = pullRetroactiveFacesForEstablishedAnchors()
                 val alphaQeCount = runAlphaQeFaceRefinement()
                 val promotedBgCount = promoteBackgroundMatchesForRecurringPeople()
                 runCatching { demoteUncorroboratedSingleShotBystanders() }
                 GlobalOptimizeResult(
-                    mergedClustersCount = mergedCount + adaMerged,
+                    mergedClustersCount = mergedCount + adaMerged + lvFaceMerged,
                     pulledFacesCount = pulledCount + alphaQeCount + promotedBgCount
                 )
             } catch (ce: CancellationException) {
@@ -18818,6 +18865,59 @@ class SmartRecognitionManager(
             if (!FaceClusteringEngine.shouldAutoMergeWithAdaFaceConsensus(
                     glintSim = pair.glintSimilarity,
                     adaFaceSim = adaSim,
+                    hasSameOutingDeepBody = pair.hasSameOutingDeepBody
+                )
+            ) {
+                continue
+            }
+            mergePersons(
+                targetPersonId = pair.targetPersonId,
+                sourcePersonIds = listOf(pair.sourcePersonId),
+                isUserInitiated = false,
+                runActiveLearning = false
+            )
+            mergedOut.add(pair.sourcePersonId)
+            mergedCount++
+        }
+        return mergedCount
+    }
+
+    /**
+     * Optional dual-backbone LVFace-S-Glint360K consensus pass over borderline adult human split
+     * clusters when AdaFace-IR101 is the primary backbone (`0 ms` Pass-1 cost, disk-cached `"LVF1"`).
+     */
+    private suspend fun consolidateBorderlineHumanClustersWithLvFace(
+        rejectedPairs: Set<String>
+    ): Int {
+        if (!faceEngine.isAdaFace101Active ||
+            !preferencesManager.latestPreferences.lvFaceVerifierEnabled ||
+            !lvFace.available()
+        ) {
+            return 0
+        }
+        val allHumans = smartDao.getAllPersons().filter { !it.isHidden && !it.isPet }
+        if (allHumans.size < 2) return 0
+        val cands = buildClusterCandidatesForConsolidation(allHumans)
+        val borderlinePairs = FaceClusteringEngine.findAdaFaceConsolidationCandidates(
+            clusters = cands,
+            rejectedPairs = rejectedPairs,
+            maxCandidates = 24
+        )
+        if (borderlinePairs.isEmpty()) return 0
+        val personById = allHumans.associateBy { it.personId }
+        val mergedOut = HashSet<String>()
+        var mergedCount = 0
+        for (pair in borderlinePairs) {
+            if (!preferencesManager.latestPreferences.lvFaceVerifierEnabled || progress.value.isPausedByUser) break
+            if (pair.targetPersonId in mergedOut || pair.sourcePersonId in mergedOut) continue
+            val pTarget = personById[pair.targetPersonId] ?: continue
+            val pSource = personById[pair.sourcePersonId] ?: continue
+            val pathsTarget = collectReferenceCropPathsForPerson(pTarget, maxPaths = 3)
+            val pathsSource = collectReferenceCropPathsForPerson(pSource, maxPaths = 3)
+            val lvSim = lvFace.compareCropFiles(pathsTarget, pathsSource) ?: continue
+            if (!FaceClusteringEngine.shouldAutoMergeWithLvFaceConsensus(
+                    primarySim = pair.glintSimilarity,
+                    lvFaceSim = lvSim,
                     hasSameOutingDeepBody = pair.hasSameOutingDeepBody
                 )
             ) {
@@ -24543,7 +24643,8 @@ class SmartRecognitionManager(
         private const val CURRENT_PET_LABEL_SYNC_VERSION = 1
         private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 1
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
-        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 6
+        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 7
+        private const val MAX_EXACT_DUPLICATE_CACHE_SIZE = 2_000
         private const val KEY_ARTWORK_STATUE_REVERIFY_VERSION = "artwork_statue_reverify_version"
         private const val CURRENT_ARTWORK_STATUE_REVERIFY_VERSION = 2
         private const val CURRENT_BLURRY_DRAWN_PRUNE_VERSION = 1
@@ -24749,6 +24850,33 @@ class SmartRecognitionManager(
          * infant cue mass is present; skips pure non-subject scenes (food, receipts, landscapes,
          * cars, plants, buildings) to save ~30–40% CPU and battery on typical camera rolls.
          */
+        /**
+         * Stricter lazy gate for `DepthAnything V2` and `U2-Net-P` inside Gate 2:
+         *  - Always runs on multi-face scenes (`>= 2`), print/poster/toy cues, or animal scenes.
+         *  - Skips on clear single-person portraits (`relW >= 0.11f`, or `relW >= 0.092f` when
+         *    corroborated by exactly 1 tall YOLO person mask `>= 0.55f`).
+         */
+        internal fun shouldRunMultiSubjectSceneModels(
+            gate1Count: Int,
+            minFaceRelWidth: Float,
+            hasPrintCue: Boolean,
+            toyScene: Boolean,
+            hasWholeAnimal: Boolean,
+            scenePersonCount: Int,
+            singleScenePersonHeight: Float
+        ): Boolean {
+            if (gate1Count >= 2 || hasPrintCue || toyScene || hasWholeAnimal) return true
+            if (gate1Count == 1 && minFaceRelWidth >= 0.11f) return false
+            if (gate1Count == 1 &&
+                minFaceRelWidth >= 0.092f &&
+                scenePersonCount == 1 &&
+                singleScenePersonHeight >= 0.55f
+            ) {
+                return false
+            }
+            return true
+        }
+
         internal fun shouldRunSceneSegmentation(
             detectedFaceCount: Int,
             rawMlLabels: List<Pair<String, Float>>,

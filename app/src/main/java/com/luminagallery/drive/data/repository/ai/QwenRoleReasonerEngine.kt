@@ -241,7 +241,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         } else {
             QwenRoleReasonerCore.buildUserPromptWithContext(
                 faces = payload.faces,
-                galleryPriors = galleryPriors
+                galleryPriors = galleryPriors,
+                useDenseCrowdPrompt = QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
             )
         }
         val requestJson = buildJsonObject {

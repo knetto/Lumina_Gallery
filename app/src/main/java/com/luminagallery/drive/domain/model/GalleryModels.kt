@@ -617,6 +617,7 @@ data class UserPreferences(
     val qwenChargingOnly: Boolean = true,
     // Null preserves previously imported AdaFace models without opting new installs in.
     val adaFaceEnabled: Boolean? = null,
+    val lvFaceVerifierEnabled: Boolean = false,
     // Opt-in read-only JSON audit export for ADB diagnostics (never modifies photos or DB rows).
     val developerAiDiagnostics: Boolean = false
 )

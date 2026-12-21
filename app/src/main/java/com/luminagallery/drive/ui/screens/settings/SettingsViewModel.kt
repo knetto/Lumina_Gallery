@@ -121,6 +121,8 @@ class SettingsViewModel(
     private val snackbarFlow = MutableStateFlow<String?>(null)
     val adaFaceState = aiModelPackManager.adaState
     val isAdaFaceEligible = appContext.getSystemService(ActivityManager::class.java)?.isLowRamDevice == false
+    val lvFaceState = aiModelPackManager.lvFaceState
+    val isLvFaceEligible = smartRecognitionManager.isLvFaceDeviceEligible()
 
     private val storageStatsFlow = combine(
         coilCacheManager.diskUsageBytesFlow,
@@ -300,8 +302,8 @@ class SettingsViewModel(
             }
         }
         viewModelScope.launch {
-            combine(qwenModelPackState, adaFaceState) { qwen, ada ->
-                qwen is AiModelPackState.Ready || ada is AiModelPackState.Ready
+            combine(qwenModelPackState, adaFaceState, lvFaceState) { qwen, ada, lv ->
+                qwen is AiModelPackState.Ready || ada is AiModelPackState.Ready || lv is AiModelPackState.Ready
             }.collect { ready ->
                 if (ready) refreshAiDiagnostics()
             }
@@ -332,6 +334,24 @@ class SettingsViewModel(
     fun setAdaFaceEnabled(enabled: Boolean) {
         if (enabled && !isAdaFaceEligible) return
         viewModelScope.launch { preferencesManager.setAdaFaceEnabled(enabled) }
+    }
+
+    fun setLvFaceVerifierEnabled(enabled: Boolean) {
+        if (enabled && !isLvFaceEligible) return
+        viewModelScope.launch { preferencesManager.setLvFaceVerifierEnabled(enabled) }
+    }
+
+    fun retryLvFaceModel() = aiModelPackManager.retryLvFacePack()
+
+    fun removeLvFaceModel() {
+        viewModelScope.launch {
+            val prefs = preferencesManager.getCurrentPreferences()
+            if (prefs.lvFaceVerifierEnabled) return@launch
+            snackbarFlow.value = if (aiModelPackManager.removeLvFacePack()) {
+                refreshAiDiagnostics()
+                "LVFace-S model files removed"
+            } else "Could not remove LVFace-S files"
+        }
     }
 
     fun setDeveloperAiDiagnostics(enabled: Boolean) {

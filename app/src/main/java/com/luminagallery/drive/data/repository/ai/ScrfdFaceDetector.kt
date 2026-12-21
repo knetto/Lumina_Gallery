@@ -14,6 +14,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -425,7 +426,11 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
                 enableNnapi = false,
                 isQuantizedInt8 = false,
                 hasStaticShape = false,
-                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                enableWebGpu = !compactOnly,
+                context = context,
+                modelKey = file.name,
+                gpuVerifier = if (!compactOnly) { sess -> verifyScrfdWebGpuSession(sess) } else null
             )
             inputName = created.inputNames.firstOrNull() ?: "input.1"
             outputNames = created.outputNames.toList()
@@ -440,6 +445,44 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
             unavailable = true
             null
         }
+    }
+
+    private fun verifyScrfdWebGpuSession(sess: OrtSession): Boolean {
+        val verifyIn = sess.inputNames.firstOrNull() ?: "input.1"
+        if (sess.outputNames.size < 9) return false
+        for (side in intArrayOf(SIZE, HALF_INPUT_SIZE)) {
+            val s8Rows = (side / 8) * (side / 8) * 2
+            val s16Rows = (side / 16) * (side / 16) * 2
+            val s32Rows = (side / 32) * (side / 32) * 2
+            val expectedRows = setOf(s8Rows, s16Rows, s32Rows)
+            val count = 3 * side * side
+            val buf: FloatBuffer = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            for (i in 0 until count) buf.put((i % 29 - 14) * 0.06f)
+            buf.rewind()
+            val ok = OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, side.toLong(), side.toLong())).use { t ->
+                sess.run(mapOf(verifyIn to t)).use { result ->
+                    val seenCols = HashMap<Int, MutableSet<Int>>(3)
+                    for ((_, rawVal) in result) {
+                        val onnxTensor = rawVal as? OnnxTensor ?: continue
+                        val shape = onnxTensor.info.shape
+                        if (shape.size < 2) return@use false
+                        val rows = shape[0].toInt()
+                        val cols = shape[1].toInt()
+                        if (rows !in expectedRows || (cols != 1 && cols != 4 && cols != 10)) return@use false
+                        val fb = onnxTensor.floatBuffer
+                        val checkLen = minOf(fb.remaining(), 256)
+                        for (i in 0 until checkLen) {
+                            if (!fb.get(i).isFinite()) return@use false
+                        }
+                        seenCols.getOrPut(rows) { HashSet() }.add(cols)
+                    }
+                    expectedRows.all { r -> seenCols[r]?.containsAll(listOf(1, 4, 10)) == true }
+                }
+            }
+            if (!ok) return false
+        }
+        return true
     }
 
     /** Null denotes an unavailable detector; an empty list denotes a clean negative. */

@@ -70,6 +70,7 @@ class PreferencesManager(private val context: Context) {
             qwenSceneReasoningEnabled = prefs[KEY_QWEN_SCENE_REASONING_ENABLED] ?: false,
             qwenChargingOnly = prefs[KEY_QWEN_CHARGING_ONLY] ?: true,
             adaFaceEnabled = prefs[KEY_ADAFACE_ENABLED],
+            lvFaceVerifierEnabled = prefs[KEY_LVFACE_VERIFIER_ENABLED] ?: false,
             developerAiDiagnostics = prefs[KEY_DEVELOPER_AI_DIAGNOSTICS] ?: false
         ).also { latestPreferences = it }
     }
@@ -234,6 +235,10 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setAdaFaceEnabled(enabled: Boolean) {
         context.galleryDataStore.edit { it[KEY_ADAFACE_ENABLED] = enabled }
+    }
+
+    suspend fun setLvFaceVerifierEnabled(enabled: Boolean) {
+        context.galleryDataStore.edit { it[KEY_LVFACE_VERIFIER_ENABLED] = enabled }
     }
 
     suspend fun setDeveloperAiDiagnostics(enabled: Boolean) {
@@ -436,6 +441,7 @@ class PreferencesManager(private val context: Context) {
         private val KEY_QWEN_SCENE_REASONING_ENABLED = booleanPreferencesKey("qwen_scene_reasoning_enabled")
         private val KEY_QWEN_CHARGING_ONLY = booleanPreferencesKey("qwen_charging_only")
         private val KEY_ADAFACE_ENABLED = booleanPreferencesKey("adaface_enabled")
+        private val KEY_LVFACE_VERIFIER_ENABLED = booleanPreferencesKey("lvface_verifier_enabled")
         private val KEY_DEVELOPER_AI_DIAGNOSTICS = booleanPreferencesKey("developer_ai_diagnostics")
         private val KEY_DISMISSED_UPDATE_SHA = stringPreferencesKey("dismissed_update_sha")
         private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")

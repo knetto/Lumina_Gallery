@@ -215,7 +215,8 @@ class AiModelPackManager(
     private val context: Context,
     private val networkMonitor: NetworkMonitor,
     private val onModelsUpdated: () -> Unit = {},
-    private val onAdaFaceUpdated: (ready: Boolean) -> Unit = {}
+    private val onAdaFaceUpdated: (ready: Boolean) -> Unit = {},
+    private val onLvFaceUpdated: (ready: Boolean) -> Unit = {}
 ) {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -243,6 +244,9 @@ class AiModelPackManager(
 
     private val _adaState = MutableStateFlow<AiModelPackState>(AiModelPackState.Checking)
     val adaState = _adaState.asStateFlow()
+
+    private val _lvFaceState = MutableStateFlow<AiModelPackState>(AiModelPackState.Checking)
+    val lvFaceState = _lvFaceState.asStateFlow()
 
     // Independent of the automatic flagship pack. Only an explicit editor action
     // starts this download, and installing it must not restart gallery scans.
@@ -324,15 +328,25 @@ class AiModelPackManager(
 
     private val qwenRetry = MutableStateFlow(0)
     private val adaRetry = MutableStateFlow(0)
+    private val lvFaceRetry = MutableStateFlow(0)
 
     fun retryOptionalPack(qwen: Boolean) {
         val retry = if (qwen) qwenRetry else adaRetry
         retry.value++
     }
 
+    fun retryLvFacePack() {
+        lvFaceRetry.value++
+    }
+
     private val adaSpecs = listOf(AiModelFileSpec(
         AdaFaceVerifier.MODEL, "AdaFace", AdaFaceVerifier.BYTES, AdaFaceVerifier.SHA256,
         "https://huggingface.co/yakhyo/uniface-weights/resolve/main/adaface_ir_50.onnx"
+    ))
+
+    private val lvFaceSpecs = listOf(AiModelFileSpec(
+        LvFaceVerifier.MODEL, "LVFace-S", LvFaceVerifier.BYTES, LvFaceVerifier.SHA256,
+        LvFaceVerifier.DOWNLOAD_URL
     ))
 
     private val modelsDir: File
@@ -391,6 +405,55 @@ class AiModelPackManager(
                 }
             }
         }
+    }
+
+    fun observeLvFacePack(enabled: Flow<Boolean>) {
+        val call = java.util.concurrent.atomic.AtomicReference<Call?>()
+        scope.launch {
+            var previousRequest: Boolean? = null
+            combine(enabled, networkMonitor.networkState, lvFaceRetry) { requested, net, attempt ->
+                Triple(requested, requested && net.isOnline && net.isUnmeteredWifi, attempt)
+            }.distinctUntilChanged().onEach { call.get()?.cancel() }.collectLatest { (requested, online) ->
+                val reenabled = requested && previousRequest == false
+                previousRequest = requested
+                if (!requested) onLvFaceUpdated(false)
+                val missing = findMissingModels(lvFaceSpecs)
+                if (missing.isEmpty()) {
+                    _lvFaceState.value = AiModelPackState.Ready(lvFaceSpecs.size, lvFaceSpecs.size, LvFaceVerifier.BYTES)
+                    if (reenabled) onLvFaceUpdated(true)
+                } else if (!online) {
+                    _lvFaceState.value = AiModelPackState.NeedsDownload(
+                        lvFaceSpecs.size - missing.size, lvFaceSpecs.size, missing.size, missing.sumOf { it.sizeBytes }, requested
+                    )
+                } else {
+                    downloadSpecsInternal(
+                        targetState = _lvFaceState, assignCall = call::set, currentCall = call::get,
+                        allSpecs = lvFaceSpecs, missing = missing,
+                        storageLabel = "LVFace-S",
+                        findMissing = ::findMissingModels, computeTotalBytes = { LvFaceVerifier.BYTES },
+                        activate = { onLvFaceUpdated(true) }
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun removeLvFacePack(): Boolean = withContext(Dispatchers.IO) {
+        if (_lvFaceState.value !is AiModelPackState.Ready) return@withContext false
+        val removed = lvFaceSpecs.map { spec ->
+            File(modelsDir, "${spec.fileName}.dlpart").delete()
+            val f = File(modelsDir, spec.fileName)
+            !f.exists() || f.delete()
+        }.all { it }
+        LvFaceVerifier.deleteVerifiedStamp(modelsDir)
+        val missing = findMissingModels(lvFaceSpecs)
+        if (missing.isNotEmpty()) {
+            _lvFaceState.value = AiModelPackState.NeedsDownload(
+                lvFaceSpecs.size - missing.size, lvFaceSpecs.size, missing.size, missing.sumOf { it.sizeBytes }, false
+            )
+        }
+        onLvFaceUpdated(false)
+        removed
     }
 
     /** Settings exposes this only for disabled packs. Keep user choices and review rows. */
@@ -730,6 +793,8 @@ class AiModelPackManager(
                 }
                 if (spec.fileName == AdaFaceVerifier.MODEL) {
                     AdaFaceVerifier.writeVerifiedStamp(modelsDir, targetFile)
+                } else if (spec.fileName == LvFaceVerifier.MODEL) {
+                    LvFaceVerifier.writeVerifiedStamp(modelsDir, targetFile)
                 }
                 synchronized(this@AiModelPackManager) {
                     val latest = readVerifiedCache()

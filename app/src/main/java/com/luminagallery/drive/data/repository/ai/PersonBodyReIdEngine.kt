@@ -13,8 +13,8 @@ import java.nio.FloatBuffer
 import kotlin.math.sqrt
 
 /**
- * Lightweight on-device Person Body / Outfit Re-ID engine powered by `osnet_x0_25_msmt17.onnx`
- * (~0.87 MB, bundled directly inside `app/src/main/assets/`).
+ * Lightweight on-device Person Body / Outfit Re-ID engine powered by `osnet_ain_x1_0_msmt17.onnx`
+ * (~8.74 MB, dynamic batch, bundled directly inside `app/src/main/assets/`).
  *
  * Extracts a 512-dim L2-normalized clothing/body descriptor from masked person crops so side
  * profiles, hats, sunglasses, and kids looking away still group accurately within the same outing
@@ -30,6 +30,7 @@ internal class PersonBodyReIdEngine(private val context: Context) {
     private var initAttempted: Boolean = false
     private var reusablePixels: IntArray? = null
     private var reusableInputBuffer: FloatBuffer? = null
+    private var reusableInputArr: FloatArray? = null
 
     val isAvailable: Boolean
         get() = AiModelStorage.hasModel(context, ASSET_NAME, minBytes = MIN_MODEL_BYTES)
@@ -51,14 +52,38 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                     env = env,
                     modelPath = modelFile.absolutePath,
                     intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    enableXnnpack = true,
+                    enableXnnpack = false,
                     enableNnapi = false,
                     isQuantizedInt8 = false,
-                    hasStaticShape = true,
+                    hasStaticShape = false,
                     minimizeMemory = true,
-                    enableWebGpu = false,
+                    enableWebGpu = true,
                     context = context,
-                    modelKey = ASSET_NAME
+                    modelKey = ASSET_NAME,
+                    gpuVerifier = { sess ->
+                        val verifyIn = sess.inputNames.firstOrNull() ?: "crops"
+                        val inInfo = sess.inputInfo[verifyIn]?.info as? TensorInfo
+                        val shape = inInfo?.shape
+                        val vh = shape?.getOrNull(2)?.toInt()?.takeIf { it >= 64 } ?: DEFAULT_INPUT_HEIGHT
+                        val vw = shape?.getOrNull(3)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_WIDTH
+                        val count = 3 * vh * vw
+                        val buf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                        for (i in 0 until count) buf.put((i % 23 - 11) * 0.07f)
+                        buf.rewind()
+                        OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, vh.toLong(), vw.toLong())).use { t ->
+                            sess.run(mapOf(verifyIn to t)).use { res ->
+                                val raw = extractFlatFloats(res.firstOrNull()?.value) ?: return@use false
+                                if (raw.size != OSNET_DIM) return@use false
+                                var sumSq = 0.0
+                                for (v in raw) {
+                                    if (!v.isFinite()) return@use false
+                                    sumSq += v.toDouble() * v.toDouble()
+                                }
+                                sqrt(sumSq) > 0.5
+                            }
+                        }
+                    }
                 )
                 val firstIn = created.inputNames.firstOrNull() ?: "input"
                 val info = created.inputInfo[firstIn]?.info as? TensorInfo
@@ -112,11 +137,13 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                     .also { reusableInputBuffer = it }
             inputBuf.clear()
 
-            val hasValidMask = personMaskWeights != null &&
+            val mask = personMaskWeights
+            val hasValidMask = mask != null &&
                 maskWidth >= 8 && maskHeight >= 8 &&
-                personMaskWeights.size >= maskWidth * maskHeight
+                mask.size >= maskWidth * maskHeight
             val inv255 = 1f / 255f
-            val arr = FloatArray(bufSize)
+            val arr = reusableInputArr?.takeIf { it.size == bufSize }
+                ?: FloatArray(bufSize).also { reusableInputArr = it }
             for (y in 0 until h) {
                 val rowOff = y * w
                 val my = if (hasValidMask) ((y * maskHeight) / h).coerceIn(0, maskHeight - 1) else 0
@@ -125,7 +152,7 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                     val idx = rowOff + x
                     val alpha = if (hasValidMask) {
                         val mx = ((x * maskWidth) / w).coerceIn(0, maskWidth - 1)
-                        val mw = personMaskWeights!![mRow + mx]
+                        val mw = mask[mRow + mx]
                         if (mw < 0.25f) 0f else mw.coerceIn(0f, 1f)
                     } else {
                         1f
@@ -186,14 +213,15 @@ internal class PersonBodyReIdEngine(private val context: Context) {
             session = null
             reusablePixels = null
             reusableInputBuffer = null
+            reusableInputArr = null
             initAttempted = false
         }
     }
 
     companion object {
         private const val TAG = "PersonBodyReIdEngine"
-        internal const val ASSET_NAME = "osnet_x0_25_msmt17.onnx"
-        private const val MIN_MODEL_BYTES = 200_000L
+        internal const val ASSET_NAME = "osnet_ain_x1_0_msmt17.onnx"
+        private const val MIN_MODEL_BYTES = 4_000_000L
         const val OSNET_DIM = 512
         const val DEFAULT_INPUT_HEIGHT = 256
         const val DEFAULT_INPUT_WIDTH = 128

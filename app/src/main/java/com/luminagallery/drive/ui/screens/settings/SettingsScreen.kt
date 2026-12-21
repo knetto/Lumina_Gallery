@@ -158,6 +158,7 @@ fun SettingsScreen(
     val aiModelPackState by viewModel.aiModelPackState.collectAsStateWithLifecycle()
     val qwenModelPackState by viewModel.qwenModelPackState.collectAsStateWithLifecycle()
     val adaPack by viewModel.adaFaceState.collectAsStateWithLifecycle()
+    val lvFacePack by viewModel.lvFaceState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val appContainer = LocalAppContainer.current
@@ -647,6 +648,17 @@ fun SettingsScreen(
                             onRetry = { viewModel.retryOptionalModel(false) },
                             onChange = viewModel::setAdaFaceEnabled
                         )
+                    } else {
+                        OneUiDivider()
+                        OptionalRecognitionRow(
+                            title = "Double-check face matches · LVFace-S",
+                            description = "Uses a second ViT model on borderline merges to cut split people (zero scan slowdown).",
+                            unavailable = if (!viewModel.isLvFaceEligible) "This device has too little memory for LVFace-S." else null,
+                            state = lvFacePack,
+                            checked = prefs.lvFaceVerifierEnabled,
+                            onRetry = viewModel::retryLvFaceModel,
+                            onChange = viewModel::setLvFaceVerifierEnabled
+                        )
                     }
                     OneUiDivider()
                     OneUiToggleRow(
@@ -766,6 +778,12 @@ fun SettingsScreen(
                         OneUiDivider()
                         OneUiActionRow("Remove AdaFace download", "Free up space without changing People.") {
                             viewModel.removeOptionalModel(false)
+                        }
+                    }
+                    if (!prefs.lvFaceVerifierEnabled && lvFacePack is AiModelPackState.Ready) {
+                        OneUiDivider()
+                        OneUiActionRow("Remove LVFace-S download", "Free up space without changing People.") {
+                            viewModel.removeLvFaceModel()
                         }
                     }
                     uiState.qwenCorrectionSummary?.let { summary ->

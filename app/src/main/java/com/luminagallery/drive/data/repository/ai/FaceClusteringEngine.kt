@@ -328,8 +328,8 @@ object FaceClusteringEngine {
     private val DEEP_TORSO_MAGIC = byteArrayOf('D'.code.toByte(), 'V'.code.toByte(), 'T'.code.toByte(), '1'.code.toByte())
     const val OSNET_TORSO_DIM: Int = 512
     const val OSNET_TORSO_COMBINED_DIM: Int = OSNET_TORSO_DIM + TORSO_DESCRIPTOR_DIM // 544
-    const val OSNET_TORSO_MIN_MATCH_COSINE: Float = 0.66f
-    const val OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE: Float = 0.74f
+    const val OSNET_TORSO_MIN_MATCH_COSINE: Float = 0.80f
+    const val OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE: Float = 0.75f
     private val OSNET_TORSO_MAGIC = byteArrayOf('O'.code.toByte(), 'S'.code.toByte(), 'N'.code.toByte(), '1'.code.toByte())
     const val INFANT_CONTEXT_VISUAL_FLOOR: Float = 0.62f
     const val CHILD_CONTEXT_VISUAL_FLOOR: Float = 0.56f
@@ -12982,5 +12982,27 @@ object FaceClusteringEngine {
         val consensus = FaceSecondOpinion.dualModelConsensusScore(glintSim, adaFaceSim)
         if (adaFaceSim in 0.50f..1.00001f && consensus >= 0.475f) return true
         return hasSameOutingDeepBody && adaFaceSim in 0.47f..1.00001f && consensus >= 0.455f
+    }
+
+    /**
+     * Dual-backbone consensus between primary AdaFace-IR101 and optional LVFace-S-Glint360K ViT
+     * for borderline human consolidation pairs (`0 ms` Pass-1 cost).
+     */
+    fun lvFaceConsensusScore(primarySim: Float, lvFaceSim: Float): Float =
+        0.55f * primarySim + 0.45f * lvFaceSim
+
+    fun shouldAutoMergeWithLvFaceConsensus(
+        primarySim: Float,
+        lvFaceSim: Float,
+        hasSameOutingDeepBody: Boolean = false
+    ): Boolean {
+        if (primarySim !in ARCFACE_SUGGEST_MERGE_MIN_THRESHOLD..1.00001f) return false
+        if (lvFaceSim !in -1f..1.00001f) return false
+        val consensus = lvFaceConsensusScore(primarySim, lvFaceSim)
+        if (primarySim < 0.405f) {
+            return lvFaceSim >= 0.56f && consensus >= 0.465f
+        }
+        if (lvFaceSim >= 0.46f && consensus >= 0.465f) return true
+        return hasSameOutingDeepBody && lvFaceSim >= 0.43f && consensus >= 0.445f
     }
 }

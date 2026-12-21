@@ -2,6 +2,8 @@ package com.luminagallery.drive
 
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.LvFaceVerifier
+import com.luminagallery.drive.data.repository.ai.PersonBodyReIdEngine
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
@@ -776,6 +778,188 @@ class PhoneAuditFixesVerificationTest {
         assertEquals(
             QwenRoleReasonerCore.PairJudgeVerdict.SUPPRESS_PROMPT,
             QwenRoleReasonerCore.decidePairJudgeVerdict(0.99f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.80f, hasSamePhotoConflict = true)
+        )
+    }
+
+    @Test
+    fun v2355_osnetAinThresholdsAreEmpiricallyCalibrated() {
+        assertEquals(0.80f, FaceClusteringEngine.OSNET_TORSO_MIN_MATCH_COSINE, 0.0001f)
+        assertEquals(0.75f, FaceClusteringEngine.OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE, 0.0001f)
+        assertEquals("osnet_ain_x1_0_msmt17.onnx", PersonBodyReIdEngine.ASSET_NAME)
+    }
+
+    @Test
+    fun v2355_calibratedPairJudgeAndPreGrammarFallback() {
+        // Pre-grammar fallback when only "yes" or "no" appears without both in top_logprobs
+        assertEquals(0.85f, QwenRoleReasonerCore.parsePairJudgeLogprobsResponse("""{"same":"yes"}""", null)!!, 0.001f)
+        assertEquals(0.15f, QwenRoleReasonerCore.parsePairJudgeLogprobsResponse("""{"same":"no"}""", null)!!, 0.001f)
+
+        // Calibrated human (0.60 / 0.22) and pet (0.65 / 0.22) thresholds unlock confident fallbacks
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.AUTO_MERGE,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.62f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.42f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.AUTO_MERGE,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.85f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.42f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.SUPPRESS_PROMPT,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.15f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.42f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.50f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.42f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.AUTO_MERGE,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.66f, isPet = true, isCrossAgeOrMultiYearBridge = false, rawSim = 0.65f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.62f, isPet = true, isCrossAgeOrMultiYearBridge = false, rawSim = 0.65f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.95f, isPet = false, isCrossAgeOrMultiYearBridge = true, rawSim = 0.50f, hasSamePhotoConflict = false)
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.SUPPRESS_PROMPT,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(0.95f, isPet = false, isCrossAgeOrMultiYearBridge = false, rawSim = 0.50f, hasSamePhotoConflict = true)
+        )
+    }
+
+    @Test
+    fun v2355_selectiveDenseCrowdPromptRouting() {
+        val sampleFace = QwenRoleReasonerCore.VlmFaceEvidence(
+            faceIndex = 0,
+            somNumber = 1,
+            left = 0.2f,
+            top = 0.2f,
+            right = 0.4f,
+            bottom = 0.4f,
+            gate = QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name,
+            beforePrimary = true,
+            relW = 0.2f,
+            aiDepth = 0.5f,
+            aiSaliency = 0.5f,
+            matchedPersonHeight = 0.5f,
+            sharpness = 12f,
+            absEulerY = 5f
+        )
+        val normalGroup = QwenRoleReasonerCore.VlmPhotoReviewPayload(
+            itemId = "g1",
+            totalFaces = 3,
+            scenePersonCount = 3,
+            hasNoFg = false,
+            posterCue = false,
+            faces = listOf(sampleFace)
+        )
+        val denseCrowd = normalGroup.copy(itemId = "c1", scenePersonCount = 6)
+        val noFgScene = normalGroup.copy(itemId = "n1", scenePersonCount = 2, hasNoFg = true)
+
+        assertFalse(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(normalGroup))
+        assertTrue(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(denseCrowd))
+        assertTrue(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(noFgScene))
+
+        val normalPrompt = QwenRoleReasonerCore.buildUserPromptWithContext(listOf(sampleFace), useDenseCrowdPrompt = false)
+        val crowdPrompt = QwenRoleReasonerCore.buildUserPromptWithContext(listOf(sampleFace), useDenseCrowdPrompt = true)
+        assertEquals(QwenRoleReasonerCore.buildUserPrompt(1), normalPrompt)
+        assertTrue(crowdPrompt.contains("spectators"))
+        assertTrue(crowdPrompt.contains("standing in front"))
+        assertTrue(crowdPrompt.contains("behind spectators closer to the camera"))
+    }
+
+    @Test
+    fun v2355_lvFaceRgbFlipAndDiskCacheRoundTrip() {
+        // Verify RGB channel ordering + horizontal flip on a 2x2 image
+        val pixels = intArrayOf(
+            0xFFFF0000.toInt(), // (0,0) pure red
+            0xFF00FF00.toInt(), // (1,0) pure green
+            0xFF0000FF.toInt(), // (0,1) pure blue
+            0xFFFFFFFF.toInt()  // (1,1) white
+        )
+        val batch = LvFaceVerifier.rgbPair(pixels, side = 2)
+        val plane = 4
+        assertEquals(24, batch.size)
+        // Original (0,0) = red -> R=+1, G=-1, B=-1
+        assertEquals(1f, batch[0], 0.001f)
+        assertEquals(-1f, batch[plane + 0], 0.001f)
+        assertEquals(-1f, batch[2 * plane + 0], 0.001f)
+        // Flipped (0,0) comes from original (1,0) = green -> R=-1, G=+1, B=-1
+        assertEquals(-1f, batch[3 * plane + 0], 0.001f)
+        assertEquals(1f, batch[4 * plane + 0], 0.001f)
+        assertEquals(-1f, batch[5 * plane + 0], 0.001f)
+
+        // LVF1 disk cache round-trip
+        val vec = rotatedUnit(512, 3, 19, 0.72f)
+        val encoded = LvFaceVerifier.encodeDiskCacheVector(vec)
+        assertEquals(516, encoded.size)
+        assertEquals('L'.code.toByte(), encoded[0])
+        assertEquals('V'.code.toByte(), encoded[1])
+        assertEquals('F'.code.toByte(), encoded[2])
+        assertEquals('1'.code.toByte(), encoded[3])
+        val decoded = LvFaceVerifier.decodeDiskCacheVector(encoded)
+        assertNotNull(decoded)
+        assertTrue(FaceClusteringEngine.cosineSimilarity(vec, decoded!!) >= 0.995f)
+    }
+
+    @Test
+    fun v2355_lvFaceDualBackboneConsensusDecisions() {
+        // Strong borderline merge
+        assertTrue(FaceClusteringEngine.shouldAutoMergeWithLvFaceConsensus(0.45f, 0.52f))
+        // Impostor rejected even when primary is near threshold
+        assertFalse(FaceClusteringEngine.shouldAutoMergeWithLvFaceConsensus(0.45f, 0.30f))
+        // Deep-same-outing tie-breaker helps moderate borderline pairs
+        assertFalse(FaceClusteringEngine.shouldAutoMergeWithLvFaceConsensus(0.44f, 0.455f, hasSameOutingDeepBody = false))
+        assertTrue(FaceClusteringEngine.shouldAutoMergeWithLvFaceConsensus(0.44f, 0.455f, hasSameOutingDeepBody = true))
+        // Very low primary requires strong LVFace agreement
+        assertFalse(FaceClusteringEngine.shouldAutoMergeWithLvFaceConsensus(0.38f, 0.50f))
+        assertTrue(FaceClusteringEngine.shouldAutoMergeWithLvFaceConsensus(0.38f, 0.58f))
+    }
+
+    @Test
+    fun v2355_lazyMultiSubjectSceneModelsSkipOnlyClearPortraits() {
+        // Clear close-up portrait -> skip
+        assertFalse(
+            SmartRecognitionManager.shouldRunMultiSubjectSceneModels(
+                gate1Count = 1, minFaceRelWidth = 0.14f, hasPrintCue = false,
+                toyScene = false, hasWholeAnimal = false, scenePersonCount = 1, singleScenePersonHeight = 0.65f
+            )
+        )
+        // Clear corroborated medium single-person portrait -> skip
+        assertFalse(
+            SmartRecognitionManager.shouldRunMultiSubjectSceneModels(
+                gate1Count = 1, minFaceRelWidth = 0.098f, hasPrintCue = false,
+                toyScene = false, hasWholeAnimal = false, scenePersonCount = 1, singleScenePersonHeight = 0.62f
+            )
+        )
+        // Small single face without tall single-person mask -> run
+        assertTrue(
+            SmartRecognitionManager.shouldRunMultiSubjectSceneModels(
+                gate1Count = 1, minFaceRelWidth = 0.098f, hasPrintCue = false,
+                toyScene = false, hasWholeAnimal = false, scenePersonCount = 2, singleScenePersonHeight = 0f
+            )
+        )
+        // Multi-face -> always run
+        assertTrue(
+            SmartRecognitionManager.shouldRunMultiSubjectSceneModels(
+                gate1Count = 2, minFaceRelWidth = 0.20f, hasPrintCue = false,
+                toyScene = false, hasWholeAnimal = false, scenePersonCount = 2, singleScenePersonHeight = 0f
+            )
+        )
+        // Print/poster/pet -> always run
+        assertTrue(
+            SmartRecognitionManager.shouldRunMultiSubjectSceneModels(
+                gate1Count = 1, minFaceRelWidth = 0.20f, hasPrintCue = true,
+                toyScene = false, hasWholeAnimal = false, scenePersonCount = 1, singleScenePersonHeight = 0.70f
+            )
+        )
+        assertTrue(
+            SmartRecognitionManager.shouldRunMultiSubjectSceneModels(
+                gate1Count = 1, minFaceRelWidth = 0.20f, hasPrintCue = false,
+                toyScene = false, hasWholeAnimal = true, scenePersonCount = 1, singleScenePersonHeight = 0.70f
+            )
         )
     }
 }
