@@ -16,6 +16,7 @@ import com.luminagallery.drive.data.repository.ai.PendingBodyMemoryStore
 import com.luminagallery.drive.data.repository.ai.PersonBodyReIdEngine
 import com.luminagallery.drive.data.repository.ai.PersonalLibraryCalibrator
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
+import com.luminagallery.drive.data.repository.ai.PetFaceAlignmentEngine
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine.PetSpecies
 import com.luminagallery.drive.data.repository.ai.PetVisualEmbeddingEngine
@@ -2671,5 +2672,96 @@ class RecognitionGroupingRegressionTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun petFaceAlignmentEngineDecodesSimCcAlignsTiltedAndUpsideDownAndSkipsHiddenFaces() {
+        // 1. Exact SimCC decoding with MMPose 1.25x padding un-letterboxing (200x200 image -> 256 canvas)
+        val bins = 512
+        val simccX = FloatArray(4 * bins) { -5f }
+        val simccY = FloatArray(4 * bins) { -5f }
+        // scale = (256 / 1.25) / 200 = 1.024, nw = 205, dx = 25, dy = 25
+        val scale = 256f / 1.25f / 200f
+        val dx = 25
+        val dy = 25
+        fun putPeak(kp: Int, origX: Float, origY: Float, conf: Float) {
+            val bx = ((origX * scale + dx) * 2f).toInt().coerceIn(0, bins - 1)
+            val by = ((origY * scale + dy) * 2f).toInt().coerceIn(0, bins - 1)
+            simccX[kp * bins + bx] = conf
+            simccY[kp * bins + by] = conf
+        }
+        putPeak(0, 120f, 80f, 1.30f) // Left Eye (viewer right)
+        putPeak(1, 80f, 80f, 1.35f)  // Right Eye (viewer left)
+        putPeak(2, 100f, 105f, 1.20f) // Nose below eyes
+        putPeak(3, 100f, 145f, 0.90f) // Neck
+        val decoded = PetFaceAlignmentEngine.decodeSimCcLandmarks(simccX, simccY, bins, scale, dx, dy)
+        assertNotNull(decoded)
+        assertEquals(120f, decoded!!.leftEye.x, 1.0f)
+        assertEquals(80f, decoded.rightEye.x, 1.0f)
+        assertEquals(105f, decoded.nose.y, 1.0f)
+        assertEquals(1.30f, decoded.leftEye.confidence, 0.01f)
+
+        // 2. Upright frontal pet -> angle ~ 0°, centered at eye midpoint (100, 80)
+        val upright = PetFaceAlignmentEngine.computeAlignedFaceTransform(decoded, 200, 200)
+        assertNotNull(upright)
+        assertEquals(100f, upright!!.centerX, 1.0f)
+        assertEquals(80f, upright.centerY, 1.0f)
+        assertEquals(0f, upright.angleRad, 0.03f)
+        assertTrue(!upright.isProfileFallback)
+
+        // 3. Tilted 45° sideways cat (re=(80,60), le=(110,90), nose=(75,95)) -> angle ~ +45° (+pi/4)
+        val tilted = PetFaceAlignmentEngine.PetFaceLandmarks(
+            leftEye = PetFaceAlignmentEngine.PetLandmarkPoint(110f, 90f, 1.1f),
+            rightEye = PetFaceAlignmentEngine.PetLandmarkPoint(80f, 60f, 1.1f),
+            nose = PetFaceAlignmentEngine.PetLandmarkPoint(75f, 95f, 1.0f),
+            neck = PetFaceAlignmentEngine.PetLandmarkPoint(50f, 120f, 0.8f)
+        )
+        val tiltedTx = PetFaceAlignmentEngine.computeAlignedFaceTransform(tilted, 200, 200)
+        assertNotNull(tiltedTx)
+        assertEquals(Math.PI.toFloat() / 4f, tiltedTx!!.angleRad, 0.03f)
+
+        // 4. Upside-down cat (nose ABOVE eyes in raw pixels!) -> flips 180° so nose ends up below eyes!
+        val upsideDown = PetFaceAlignmentEngine.PetFaceLandmarks(
+            leftEye = PetFaceAlignmentEngine.PetLandmarkPoint(120f, 120f, 1.1f),
+            rightEye = PetFaceAlignmentEngine.PetLandmarkPoint(80f, 120f, 1.1f),
+            nose = PetFaceAlignmentEngine.PetLandmarkPoint(100f, 92f, 1.05f),
+            neck = PetFaceAlignmentEngine.PetLandmarkPoint(100f, 60f, 0.8f)
+        )
+        val flippedTx = PetFaceAlignmentEngine.computeAlignedFaceTransform(upsideDown, 200, 200)
+        assertNotNull(flippedTx)
+        assertEquals(Math.PI.toFloat(), kotlin.math.abs(flippedTx!!.angleRad), 0.05f)
+
+        // 5. True side-profile (1 eye + nose visible) -> clean profile fallback box
+        val profile = PetFaceAlignmentEngine.PetFaceLandmarks(
+            leftEye = PetFaceAlignmentEngine.PetLandmarkPoint(110f, 80f, 0.95f),
+            rightEye = PetFaceAlignmentEngine.PetLandmarkPoint(90f, 80f, 0.20f),
+            nose = PetFaceAlignmentEngine.PetLandmarkPoint(132f, 96f, 0.90f),
+            neck = PetFaceAlignmentEngine.PetLandmarkPoint(95f, 130f, 0.70f)
+        )
+        val profTx = PetFaceAlignmentEngine.computeAlignedFaceTransform(profile, 200, 200)
+        assertNotNull(profTx)
+        assertTrue(profTx!!.isProfileFallback)
+        assertTrue(profTx.profileRight > profTx.profileLeft + 20f)
+
+        // 6. Curled-up / back-only / overhead-tail cat (low eye & nose confidence) -> MUST return null!
+        val hiddenFace = PetFaceAlignmentEngine.PetFaceLandmarks(
+            leftEye = PetFaceAlignmentEngine.PetLandmarkPoint(80f, 80f, 0.28f),
+            rightEye = PetFaceAlignmentEngine.PetLandmarkPoint(110f, 82f, 0.22f),
+            nose = PetFaceAlignmentEngine.PetLandmarkPoint(95f, 100f, 0.19f),
+            neck = PetFaceAlignmentEngine.PetLandmarkPoint(95f, 130f, 0.35f)
+        )
+        assertNull(
+            "Hidden/curled-up pet faces must return null so fur/blanket crops never pollute head prototypes",
+            PetFaceAlignmentEngine.computeAlignedFaceTransform(hiddenFace, 200, 200)
+        )
+
+        // 7. Geometrically impossible nose (> 45% of image away from eyes) -> MUST return null!
+        val bogusNose = PetFaceAlignmentEngine.PetFaceLandmarks(
+            leftEye = PetFaceAlignmentEngine.PetLandmarkPoint(110f, 30f, 0.80f),
+            rightEye = PetFaceAlignmentEngine.PetLandmarkPoint(90f, 30f, 0.80f),
+            nose = PetFaceAlignmentEngine.PetLandmarkPoint(100f, 180f, 0.75f),
+            neck = PetFaceAlignmentEngine.PetLandmarkPoint(100f, 190f, 0.60f)
+        )
+        assertNull(PetFaceAlignmentEngine.computeAlignedFaceTransform(bogusNose, 200, 200))
     }
 }

@@ -954,6 +954,13 @@ class AiModelPackManager(
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_dinov2_small_int8.onnx"
             ),
             AiModelFileSpec(
+                fileName = "pet_landmarks_rtmpose_m_ap10k_fp16.onnx",
+                displayName = "RTMPose-AP10K Pet Face Alignment (FP16)",
+                sizeBytes = 27_253_330L,
+                sha256 = "f81d62c105b712f5fdde1f837cfdf7febdc8ce046eadc5c716d1f2d7049c717b",
+                downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_landmarks_rtmpose_m_ap10k_fp16.onnx"
+            ),
+            AiModelFileSpec(
                 fileName = "pet_embedder_megadescriptor_b_224_q4.onnx",
                 displayName = "MegaDescriptor-B Cat/Pet Re-ID (Q4)",
                 sizeBytes = 60_699_832L,

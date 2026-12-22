@@ -40,6 +40,12 @@ $models = @(
         MinBytes = 20000000
     },
     @{
+        Name = 'pet_landmarks_rtmpose_m_ap10k_fp16.onnx'
+        Cache = Join-Path $cacheDir 'pet_landmarks_rtmpose_m_ap10k_fp16.onnx'
+        Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/pet_landmarks_rtmpose_m_ap10k_fp16.onnx'
+        MinBytes = 20000000
+    },
+    @{
         Name = 'pet_embedder_open_noodle_base_q4.onnx'
         Cache = Join-Path $cacheDir 'pet_embedder_open_noodle_base_q4.onnx'
         Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/pet_embedder_open_noodle_base_q4.onnx'

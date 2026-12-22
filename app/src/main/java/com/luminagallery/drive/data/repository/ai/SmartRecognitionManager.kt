@@ -2394,16 +2394,16 @@ class SmartRecognitionManager(
         studioMattingEngine.onModelPackUpdated()
         runCatching { qwenRoleReasonerEngine.stopSession() }
         pruneUnusedCachedModelFiles()
-        // If OpenNoodle-B Q4 + MegaDescriptor-B Q4 just finished downloading after an earlier
-        // scan, upgrade ONLY existing pet photos cleanly on background IO (zero human rescan!).
-        if (petVisualEngine.isPetV2HybridActive &&
+        // If OpenNoodle-B Q4 + MegaDescriptor-B Q4 + RTMPose-AP10K just finished downloading after
+        // an earlier scan, upgrade ONLY existing pet photos cleanly on background IO (zero human rescan!).
+        if (petVisualEngine.isPetV2AlignedActive &&
             metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0) < CURRENT_PET_GROUPING_VERSION
         ) {
             managerScope.launch(Dispatchers.IO) {
                 try {
                     scanMutex.withLock {
                         if (!userScanPaused &&
-                            petVisualEngine.isPetV2HybridActive &&
+                            petVisualEngine.isPetV2AlignedActive &&
                             metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0) < CURRENT_PET_GROUPING_VERSION
                         ) {
                             val blockedFolderIds = computeBlockedFolderIdsFromDb()
@@ -3390,6 +3390,7 @@ class SmartRecognitionManager(
             )
             add(
                 when {
+                    petVisualEngine.isPetV2AlignedActive -> "OpenNoodle-B Q4 · Mega-B Q4 · RTMPose-AP10K"
                     petVisualEngine.isPetV2HybridActive -> "OpenNoodle-B Q4 · Mega-B Q4"
                     petVisualEngine.isPetV2Active -> "OpenNoodle-B Q4"
                     petVisualEngine.isDinoBaseActive -> "DINOv2-Base"
@@ -14554,9 +14555,9 @@ class SmartRecognitionManager(
     ) {
         val savedPetVersion = metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0)
         if (savedPetVersion >= CURRENT_PET_GROUPING_VERSION) return
-        // Wait until both OpenNoodle-B Q4 and MegaDescriptor-B Q4 are installed before running the
-        // v5 pet-only Re-ID upgrade on existing libraries (never wipe v4 pets prematurely!).
-        if (savedPetVersion >= 4 && !petVisualEngine.isPetV2HybridActive) return
+        // Wait until OpenNoodle-B Q4 + MegaDescriptor-B Q4 + RTMPose-AP10K are installed before
+        // running the v6 aligned pet-only Re-ID upgrade on existing libraries (never wipe pets prematurely!).
+        if (savedPetVersion >= 4 && !petVisualEngine.isPetV2AlignedActive) return
         val smartEntries = smartDao.getAllSmartIndex()
         if (smartEntries.isEmpty()) {
             metaPrefs.edit()
@@ -17240,7 +17241,8 @@ class SmartRecognitionManager(
                 auxiliaryEmbedding = effNetEmb,
                 preScaledBody224 = scaled224,
                 allowHybridMegaDescriptor = (species != PetRecognitionEngine.PetSpecies.DOG && petVisualEngine.isHybridReIdActive),
-                extractSeparateHead = true
+                extractSeparateHead = true,
+                allowPetFaceAlignment = (species != PetRecognitionEngine.PetSpecies.BIRD)
             )
             val fullPixels = IntArray(targetSize * targetSize)
             scaled224.getPixels(fullPixels, 0, targetSize, 0, 0, targetSize, targetSize)
@@ -26643,7 +26645,7 @@ class SmartRecognitionManager(
         private const val CURRENT_FACE_SCAN_REVISION = 23
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
-        private const val CURRENT_PET_GROUPING_VERSION = 5
+        private const val CURRENT_PET_GROUPING_VERSION = 6
         private const val MIN_VISUAL_QUALITY_GRID_SIDE = 6
         private const val CURRENT_INANIMATE_PRUNE_VERSION = 10
         private const val CURRENT_JURY_CLEANUP_VERSION = 1

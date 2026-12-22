@@ -32,6 +32,7 @@ $displayNames = @{
     'depth_anything_v2_vits_int8.onnx'  = 'DepthAnything V2 Poster Guard'
     'rmbg_1_4_uint8.onnx'                        = 'BRIA RMBG-1.4 Studio Cutout'
     'pet_embedder_dinov2_small_int8.onnx'        = 'DINOv2-Small Body & Pet Re-ID'
+    'pet_landmarks_rtmpose_m_ap10k_fp16.onnx'    = 'RTMPose-AP10K Pet Face Alignment (FP16)'
     'pet_embedder_open_noodle_base_q4.onnx'      = 'OpenNoodle-B Pet Re-ID (Q4)'
     'pet_embedder_megadescriptor_b_224_q4.onnx'  = 'MegaDescriptor-B Cat/Pet Re-ID (Q4)'
     'siglip2_base_256_vision_int8.onnx'          = 'SigLIP 2 Vision Search'
@@ -40,8 +41,8 @@ $displayNames = @{
 }
 
 $files = Get-ChildItem -Path $modelsDir -File | Sort-Object Length
-if ($files.Count -lt 14) {
-    throw "Expected 14 flagship model files in $modelsDir, found $($files.Count)"
+if ($files.Count -lt 15) {
+    throw "Expected 15 flagship model files in $modelsDir, found $($files.Count)"
 }
 
 $entries = @()
