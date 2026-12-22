@@ -2,6 +2,8 @@ package com.luminagallery.drive
 
 import com.luminagallery.drive.data.local.dao.LightFaceRow
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.ui.screens.people.buildRankedCombineCandidatesForMultiple
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.BackgroundMemorySighting
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.ClusterCandidate
@@ -2763,5 +2765,66 @@ class RecognitionGroupingRegressionTest {
             neck = PetFaceAlignmentEngine.PetLandmarkPoint(100f, 190f, 0.60f)
         )
         assertNull(PetFaceAlignmentEngine.computeAlignedFaceTransform(bogusNose, 200, 200))
+    }
+
+    @Test
+    fun multiSelectCombineIntoExistingRanksTargetsFromHighestToLowestMatch() {
+        fun axisVec(axis: Int, simToAxis0: Float = 0f, dim: Int = 512): FloatArray {
+            val v = FloatArray(dim)
+            if (axis == 0) {
+                v[0] = 1f
+            } else {
+                v[0] = simToAxis0
+                v[axis] = sqrt((1f - simToAxis0 * simToAxis0).coerceAtLeast(0f))
+            }
+            return FaceClusteringEngine.l2Normalize(v)
+        }
+        fun summary(id: String, name: String, count: Int, photos: Set<String>) = PersonSummary(
+            personId = id,
+            name = name,
+            coverCropPath = null,
+            photoCount = count,
+            photoIds = photos,
+            isHidden = false,
+            isFavorite = false,
+            coverPhotoId = photos.firstOrNull(),
+            entityKind = PersonClusterEntity.KIND_HUMAN
+        )
+        fun entity(id: String, name: String, count: Int, vec: FloatArray) = PersonClusterEntity(
+            personId = id,
+            name = name,
+            centroidBlob = FaceClusteringEngine.encodeEmbedding(vec),
+            sampleCount = count,
+            updatedAtEpochMs = 1_700_000_000_000L,
+            entityKind = PersonClusterEntity.KIND_HUMAN
+        )
+
+        // Two selected unnamed single-photo clusters belonging to the same person (near axis 0)
+        val sel1 = summary("sel1", "", 1, setOf("p1"))
+        val sel2 = summary("sel2", "", 1, setOf("p2"))
+        // Three existing target people: high match (0.76), medium match (0.44), unrelated (0.08)
+        val targetBest = summary("mom", "Mom", 25, setOf("m1", "m2"))
+        val targetMid = summary("aunt", "Aunt", 12, setOf("a1"))
+        val targetLow = summary("friend", "Friend", 40, setOf("f1"))
+
+        val rawEntities = listOf(
+            entity("sel1", "", 1, axisVec(1, simToAxis0 = 0.85f)),
+            entity("sel2", "", 1, axisVec(2, simToAxis0 = 0.82f)),
+            entity("mom", "Mom", 25, axisVec(0)),
+            entity("aunt", "Aunt", 12, axisVec(3, simToAxis0 = 0.44f)),
+            entity("friend", "Friend", 40, axisVec(4, simToAxis0 = 0.08f))
+        )
+
+        val ranked = buildRankedCombineCandidatesForMultiple(
+            sources = listOf(sel1, sel2),
+            sameKindOthers = listOf(targetLow, targetMid, targetBest), // intentionally unsorted input!
+            rawPersons = rawEntities,
+            allFaces = emptyList(),
+            rejectedPairs = emptySet()
+        )
+        assertEquals(listOf("mom", "aunt", "friend"), ranked.map { it.person.personId })
+        assertEquals(FaceClusteringEngine.CombineMatchTier.STRONG, ranked[0].tier)
+        assertTrue(ranked[0].visualSimilarity > ranked[1].visualSimilarity)
+        assertTrue(ranked[1].visualSimilarity > ranked[2].visualSimilarity)
     }
 }

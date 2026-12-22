@@ -244,7 +244,7 @@ fun PeopleScreen(
     }
 
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var showCombineDialog by remember { mutableStateOf(false) }
+    var multiCombineSources by remember { mutableStateOf<List<PersonSummary>?>(null) }
     var combineSingleSourcePerson by remember { mutableStateOf<PersonSummary?>(null) }
     var showRebuildConfirmDialog by remember { mutableStateOf(false) }
     var renameTargetPerson by remember { mutableStateOf<PersonSummary?>(null) }
@@ -1143,7 +1143,16 @@ fun PeopleScreen(
                     ) {
                         if (count >= 2) {
                             Button(
-                                onClick = { showCombineDialog = true },
+                                onClick = {
+                                    val snapshot = activeList.filter { it.personId in uiState.selectedPersonIds }
+                                    if (snapshot.size >= 2) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        multiCombineSources = snapshot
+                                    } else if (snapshot.size == 1) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        combineSingleSourcePerson = snapshot.first()
+                                    }
+                                },
                                 shape = RoundedCornerShape(20.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                 modifier = Modifier.weight(1.3f)
@@ -1394,28 +1403,60 @@ fun PeopleScreen(
         }
     }
 
-    // Combine Selected People HyperOS Spring Modal
-    if (showCombineDialog) {
-        val selectedPeople = remember(activeList, uiState.selectedPersonIds) {
-            activeList.filter { it.personId in uiState.selectedPersonIds }
+    // Combine Multiple Selected People/Pets HyperOS Spring Modal
+    // Supports BOTH merging the selected groups together OR combining all of them directly into
+    // 1 already-existing person/pet ranked from highest to lowest visual AI match!
+    multiCombineSources?.let { selectedPeople ->
+        val modalKey = remember(selectedPeople) {
+            selectedPeople.map { it.personId }.sorted().joinToString(",")
         }
-        val defaultName = remember(selectedPeople) {
+        val sourceIds = remember(modalKey) { selectedPeople.map { it.personId } }
+        val defaultName = remember(modalKey) {
             selectedPeople.firstOrNull { it.isNamed }?.name.orEmpty()
         }
-        var combinedName by remember(defaultName) { mutableStateOf(defaultName) }
-
-        val allPets = remember(selectedPeople) { selectedPeople.isNotEmpty() && selectedPeople.all { it.isPet } }
+        val allPets = remember(modalKey) { selectedPeople.isNotEmpty() && selectedPeople.all { it.isPet } }
+        val allHumans = remember(modalKey) { selectedPeople.isNotEmpty() && selectedPeople.none { it.isPet } }
+        val sameKind = allPets || allHumans
         val kindPlural = if (allPets) "pets" else "people"
         val kindSingular = if (allPets) "pet" else "person"
 
-        LuminaHyperModalDialog(onDismissRequest = { showCombineDialog = false }) { dismissSmooth ->
+        val existingCandidates = remember(modalKey, uiState.visiblePersons, uiState.singlePhotoPersons) {
+            if (sameKind) viewModel.rankCombineCandidatesForPersons(sourceIds) else emptyList()
+        }
+        val hasStrongExisting = remember(existingCandidates) {
+            existingCandidates.firstOrNull()?.tier == FaceClusteringEngine.CombineMatchTier.STRONG
+        }
+
+        var intoExistingMode by remember(modalKey) { mutableStateOf(false) }
+        var selectedTarget by remember(modalKey) { mutableStateOf<CombineCandidateUi?>(null) }
+        var dropdownExpanded by remember(modalKey) { mutableStateOf(true) }
+        var searchQuery by remember(modalKey) { mutableStateOf("") }
+        var combinedName by remember(modalKey) { mutableStateOf(defaultName) }
+
+        val filteredCandidates = remember(existingCandidates, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isEmpty()) existingCandidates
+            else existingCandidates.filter {
+                it.person.displayTitle.contains(q, ignoreCase = true) ||
+                    it.subtitleHint.contains(q, ignoreCase = true)
+            }
+        }
+
+        LuminaHyperModalDialog(
+            onDismissRequest = { multiCombineSources = null },
+            maxWidth = 420.dp
+        ) { dismissSmooth ->
             Column(
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Combine ${selectedPeople.size} $kindPlural?",
+                    text = if (intoExistingMode) {
+                        "Combine ${selectedPeople.size} $kindPlural into…"
+                    } else {
+                        "Combine ${selectedPeople.size} $kindPlural?"
+                    },
                     style = MaterialTheme.typography.titleMedium.copy(
                         fontSize = 19.sp,
                         fontWeight = FontWeight.SemiBold
@@ -1423,54 +1464,272 @@ fun PeopleScreen(
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.Center
                 )
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    itemsIndexed(selectedPeople, key = { _, p -> "comb_${p.personId}" }) { idx, p ->
-                        PersonAvatar(
-                            cropPath = p.coverCropPath,
-                            contentDescription = p.displayTitle,
-                            size = 56.dp,
-                            isPet = p.isPet,
-                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+
+                // Segmented mode toggle: Merge together vs. Into existing (highest-to-lowest match!)
+                if (existingCandidates.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
                             modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (!intoExistingMode) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        if (intoExistingMode) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            intoExistingMode = false
+                                            combinedName = defaultName
+                                        }
+                                    }
+                            ) {
+                                Text(
+                                    text = "Merge together",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (!intoExistingMode) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (intoExistingMode) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        if (!intoExistingMode) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            intoExistingMode = true
+                                            dropdownExpanded = selectedTarget == null
+                                            selectedTarget?.let { t ->
+                                                combinedName = t.person.name.ifBlank { defaultName }
+                                            }
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "Into existing",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (intoExistingMode) MaterialTheme.colorScheme.onPrimary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    if (!intoExistingMode && hasStrongExisting) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.primary)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Selected group avatars (tappable for full-photo preview)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        itemsIndexed(selectedPeople, key = { _, p -> "comb_${p.personId}" }) { idx, p ->
+                            PersonAvatar(
+                                cropPath = p.coverCropPath,
+                                contentDescription = p.displayTitle,
+                                size = if (intoExistingMode) 48.dp else 56.dp,
+                                isPet = p.isPet,
+                                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .oneUiClickable(pressedScale = 0.90f) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val previewList = if (intoExistingMode && selectedTarget != null) {
+                                            selectedPeople + selectedTarget!!.person
+                                        } else selectedPeople
+                                        fullPhotoPreview = PersonPhotoPreviewRequest(
+                                            people = previewList,
+                                            initialIndex = idx
+                                        )
+                                    }
+                            )
+                        }
+                    }
+                    if (intoExistingMode) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
                                 .clip(CircleShape)
-                                .oneUiClickable(pressedScale = 0.90f) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    fullPhotoPreview = PersonPhotoPreviewRequest(
-                                        people = selectedPeople,
-                                        initialIndex = idx
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Merge,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        val chosen = selectedTarget?.person
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .oneUiClickable(enabled = chosen != null, pressedScale = 0.92f) {
+                                    if (chosen != null) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        fullPhotoPreview = PersonPhotoPreviewRequest(
+                                            people = selectedPeople + chosen,
+                                            initialIndex = selectedPeople.size
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            if (chosen != null) {
+                                PersonAvatar(
+                                    cropPath = chosen.coverCropPath,
+                                    contentDescription = chosen.displayTitle,
+                                    size = 50.dp,
+                                    isPet = chosen.isPet,
+                                    borderColor = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(50.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (allPets) Icons.Rounded.Pets else Icons.Rounded.Face,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(21.dp)
                                     )
                                 }
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = chosen?.displayTitle ?: "Pick match",
+                                fontSize = 10.5.sp,
+                                fontWeight = if (chosen != null) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (chosen != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.width(68.dp),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+
+                if (!intoExistingMode) {
+                    Text(
+                        text = "Tap any circle to inspect full photos · All groups merge into one $kindSingular.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    OutlinedTextField(
+                        value = combinedName,
+                        onValueChange = { combinedName = it },
+                        label = { Text(if (allPets) "Pet's name (optional)" else "Person's name (optional)") },
+                        placeholder = { Text(if (allPets) "e.g. Bella, Milo…" else "e.g. Alex, Mom…") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    CombineTargetPickerPanel(
+                        candidates = existingCandidates,
+                        filteredCandidates = filteredCandidates,
+                        selectedTarget = selectedTarget,
+                        dropdownExpanded = dropdownExpanded,
+                        searchQuery = searchQuery,
+                        isPet = allPets,
+                        onToggleExpanded = { dropdownExpanded = !dropdownExpanded },
+                        onSearchQueryChange = { searchQuery = it },
+                        onSelectCandidate = { cand ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            selectedTarget = cand
+                            combinedName = cand.person.name.ifBlank { defaultName }
+                            dropdownExpanded = false
+                        },
+                        onInspectCandidate = { cand ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            fullPhotoPreview = PersonPhotoPreviewRequest(
+                                people = selectedPeople + cand.person,
+                                initialIndex = selectedPeople.size
+                            )
+                        }
+                    )
+                    if (selectedTarget != null) {
+                        OutlinedTextField(
+                            value = combinedName,
+                            onValueChange = { combinedName = it },
+                            label = { Text("Combined name (optional)") },
+                            placeholder = { Text(if (allPets) "e.g. Bella, Milo…" else "e.g. Alex, Mom…") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
-                Text(
-                    text = "Tap any circle to inspect full photos · All groups merge into one $kindSingular.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-                OutlinedTextField(
-                    value = combinedName,
-                    onValueChange = { combinedName = it },
-                    label = { Text(if (allPets) "Pet's name (optional)" else "Person's name (optional)") },
-                    placeholder = { Text(if (allPets) "e.g. Bella, Milo…" else "e.g. Alex, Mom…") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
             LuminaDialogActionRow(
                 secondaryLabel = "Cancel",
-                primaryLabel = "Combine",
+                primaryLabel = if (intoExistingMode && selectedTarget != null) "Combine (${selectedPeople.size})" else "Combine",
                 primaryIcon = Icons.Rounded.Merge,
+                primaryEnabled = !intoExistingMode || selectedTarget != null,
                 onSecondaryClick = dismissSmooth,
                 onPrimaryClick = {
-                    dismissSmooth()
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    viewModel.combineSelectedPersons(combinedName)
+                    if (intoExistingMode) {
+                        val target = selectedTarget?.person ?: return@LuminaDialogActionRow
+                        dismissSmooth()
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        viewModel.combineSelectedIntoExisting(
+                            sourcePersonIds = sourceIds,
+                            targetPersonId = target.personId,
+                            combinedName = combinedName
+                        )
+                    } else {
+                        dismissSmooth()
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        viewModel.combineSelectedPersons(
+                            combinedName = combinedName,
+                            explicitSourcePersonIds = sourceIds
+                        )
+                    }
                 }
             )
         }
@@ -1478,7 +1737,7 @@ fun PeopleScreen(
 
     // Combine Single Selected Person via AI-ranked high-to-low avatar picker (HyperOS Spring Modal)
     combineSingleSourcePerson?.let { source ->
-        val candidates = remember(uiState.visiblePersons, source.personId, source.entityKind) {
+        val candidates = remember(uiState.visiblePersons, uiState.singlePhotoPersons, source.personId, source.entityKind) {
             viewModel.rankCombineCandidatesForPerson(source.personId)
         }
         var selectedTarget by remember(source.personId) { mutableStateOf<CombineCandidateUi?>(null) }
@@ -1616,244 +1875,29 @@ fun PeopleScreen(
                 }
             }
 
-            // Sleek selector header showing chosen avatar + name
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(
-                    width = if (dropdownExpanded) 1.2.dp else 0.75.dp,
-                    color = if (dropdownExpanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
-                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .clickable { dropdownExpanded = !dropdownExpanded }
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val chosen = selectedTarget
-                    if (chosen != null) {
-                        PersonAvatar(
-                            cropPath = chosen.person.coverCropPath,
-                            contentDescription = chosen.person.displayTitle,
-                            size = 34.dp,
-                            isPet = chosen.person.isPet
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = chosen.person.displayTitle,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = chosen.subtitleHint,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = "Ranked highest to lowest match…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Icon(
-                        imageVector = if (dropdownExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = if (dropdownExpanded) "Collapse list" else "Expand list",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+            CombineTargetPickerPanel(
+                candidates = candidates,
+                filteredCandidates = filteredCandidates,
+                selectedTarget = selectedTarget,
+                dropdownExpanded = dropdownExpanded,
+                searchQuery = searchQuery,
+                isPet = source.isPet,
+                onToggleExpanded = { dropdownExpanded = !dropdownExpanded },
+                onSearchQueryChange = { searchQuery = it },
+                onSelectCandidate = { cand ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    selectedTarget = cand
+                    combinedName = cand.person.name.ifBlank { source.name }
+                    dropdownExpanded = false
+                },
+                onInspectCandidate = { cand ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    fullPhotoPreview = PersonPhotoPreviewRequest(
+                        people = listOf(source, cand.person),
+                        initialIndex = 1
                     )
                 }
-            }
-
-            // Spring-animated expandable dropdown panel with search + AI-ranked avatar rows
-            AnimatedVisibility(
-                visible = dropdownExpanded,
-                enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(200, easing = OneUiMotion.FluidEasing)),
-                exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(150))
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (candidates.size >= 5) {
-                            OutlinedTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                placeholder = { Text("Search name…") },
-                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                                singleLine = true,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        if (filteredCandidates.isEmpty()) {
-                            Text(
-                                text = "No matching ${if (source.isPet) "pets" else "people"} found.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 12.dp)
-                            )
-                        } else {
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 220.dp)
-                            ) {
-                                lazyItems(filteredCandidates, key = { "drop_${it.person.personId}" }) { cand ->
-                                    val candidate = cand.person
-                                    val isPicked = selectedTarget?.person?.personId == candidate.personId
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(
-                                                if (isPicked) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                                else Color.Transparent
-                                            )
-                                            .oneUiClickable(pressedScale = 0.98f) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                selectedTarget = cand
-                                                combinedName = candidate.name.ifBlank { source.name }
-                                                dropdownExpanded = false
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                                    ) {
-                                        PersonAvatar(
-                                            cropPath = candidate.coverCropPath,
-                                            contentDescription = candidate.displayTitle,
-                                            size = 42.dp,
-                                            isSelected = isPicked,
-                                            isFavorite = candidate.isFavorite,
-                                            isPet = candidate.isPet,
-                                            borderColor = if (cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else null,
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .oneUiClickable(pressedScale = 0.90f) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    fullPhotoPreview = PersonPhotoPreviewRequest(
-                                                        people = listOf(source, candidate),
-                                                        initialIndex = 1
-                                                    )
-                                                }
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                            ) {
-                                                Text(
-                                                    text = candidate.displayTitle,
-                                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                                        fontWeight = if (candidate.isNamed || isPicked || cand.isSuggested) FontWeight.SemiBold else FontWeight.Normal
-                                                    ),
-                                                    color = if (candidate.isNamed || isPicked || cand.isSuggested) {
-                                                        MaterialTheme.colorScheme.onSurface
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                                    },
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f, fill = false)
-                                                )
-                                                if (cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG) {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(999.dp),
-                                                        color = MaterialTheme.colorScheme.primary
-                                                    ) {
-                                                        Text(
-                                                            text = if (cand.similarityPercent >= 20) "${cand.similarityPercent}%" else "Best",
-                                                            fontSize = 9.5.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = MaterialTheme.colorScheme.onPrimary,
-                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                                        )
-                                                    }
-                                                } else if (cand.tier == FaceClusteringEngine.CombineMatchTier.LIKELY) {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(999.dp),
-                                                        color = MaterialTheme.colorScheme.primaryContainer
-                                                    ) {
-                                                        Text(
-                                                            text = if (cand.similarityPercent >= 20) "${cand.similarityPercent}%" else "Likely",
-                                                            fontSize = 9.5.sp,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                                        )
-                                                    }
-                                                } else if (!cand.sharesPhoto && cand.similarityPercent >= 18) {
-                                                    Text(
-                                                        text = "${cand.similarityPercent}%",
-                                                        fontSize = 10.sp,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                            }
-                                            Text(
-                                                text = cand.subtitleHint,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                fullPhotoPreview = PersonPhotoPreviewRequest(
-                                                    people = listOf(source, candidate),
-                                                    initialIndex = 1
-                                                )
-                                            },
-                                            modifier = Modifier.size(30.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.ZoomIn,
-                                                contentDescription = "Inspect photos",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(17.dp)
-                                            )
-                                        }
-                                        if (isPicked) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = "Selected",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            )
 
             if (selectedTarget != null) {
                 OutlinedTextField(
@@ -4181,5 +4225,255 @@ private fun TeachAiReviewSheet(
             },
             onDismiss = { showZoomInspector = false }
         )
+    }
+}
+
+@Composable
+private fun CombineTargetPickerPanel(
+    candidates: List<CombineCandidateUi>,
+    filteredCandidates: List<CombineCandidateUi>,
+    selectedTarget: CombineCandidateUi?,
+    dropdownExpanded: Boolean,
+    searchQuery: String,
+    isPet: Boolean,
+    onToggleExpanded: () -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onSelectCandidate: (CombineCandidateUi) -> Unit,
+    onInspectCandidate: (CombineCandidateUi) -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Sleek selector header showing chosen avatar + name
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(
+                width = if (dropdownExpanded) 1.2.dp else 0.75.dp,
+                color = if (dropdownExpanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .clickable(onClick = onToggleExpanded)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (selectedTarget != null) {
+                    PersonAvatar(
+                        cropPath = selectedTarget.person.coverCropPath,
+                        contentDescription = selectedTarget.person.displayTitle,
+                        size = 34.dp,
+                        isPet = selectedTarget.person.isPet
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = selectedTarget.person.displayTitle,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = selectedTarget.subtitleHint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Ranked highest to lowest match…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Icon(
+                    imageVector = if (dropdownExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (dropdownExpanded) "Collapse list" else "Expand list",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Spring-animated expandable dropdown panel with search + AI-ranked avatar rows
+        AnimatedVisibility(
+            visible = dropdownExpanded,
+            enter = expandVertically(OneUiMotion.fluidSpring()) + fadeIn(tween(200, easing = OneUiMotion.FluidEasing)),
+            exit = shrinkVertically(OneUiMotion.fluidSpring()) + fadeOut(tween(150))
+        ) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.7.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (candidates.size >= 5) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = onSearchQueryChange,
+                            placeholder = { Text("Search name…") },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (filteredCandidates.isEmpty()) {
+                        Text(
+                            text = "No matching ${if (isPet) "pets" else "people"} found.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp)
+                        )
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                        ) {
+                            lazyItems(filteredCandidates, key = { "drop_${it.person.personId}" }) { cand ->
+                                val candidate = cand.person
+                                val isPicked = selectedTarget?.person?.personId == candidate.personId
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (isPicked) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                            else Color.Transparent
+                                        )
+                                        .oneUiClickable(pressedScale = 0.98f) {
+                                            onSelectCandidate(cand)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    PersonAvatar(
+                                        cropPath = candidate.coverCropPath,
+                                        contentDescription = candidate.displayTitle,
+                                        size = 42.dp,
+                                        isSelected = isPicked,
+                                        isFavorite = candidate.isFavorite,
+                                        isPet = candidate.isPet,
+                                        borderColor = if (cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else null,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .oneUiClickable(pressedScale = 0.90f) {
+                                                onInspectCandidate(cand)
+                                            }
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = candidate.displayTitle,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = if (candidate.isNamed || isPicked || cand.isSuggested) FontWeight.SemiBold else FontWeight.Normal
+                                                ),
+                                                color = if (candidate.isNamed || isPicked || cand.isSuggested) {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (cand.tier == FaceClusteringEngine.CombineMatchTier.STRONG) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = MaterialTheme.colorScheme.primary
+                                                ) {
+                                                    Text(
+                                                        text = if (cand.similarityPercent >= 20) "${cand.similarityPercent}%" else "Best",
+                                                        fontSize = 9.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onPrimary,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            } else if (cand.tier == FaceClusteringEngine.CombineMatchTier.LIKELY) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = MaterialTheme.colorScheme.primaryContainer
+                                                ) {
+                                                    Text(
+                                                        text = if (cand.similarityPercent >= 20) "${cand.similarityPercent}%" else "Likely",
+                                                        fontSize = 9.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            } else if (!cand.sharesPhoto && cand.similarityPercent >= 18) {
+                                                Text(
+                                                    text = "${cand.similarityPercent}%",
+                                                    fontSize = 10.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = cand.subtitleHint,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onInspectCandidate(cand) },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ZoomIn,
+                                            contentDescription = "Inspect photos",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    if (isPicked) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Selected",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

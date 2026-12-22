@@ -1407,6 +1407,12 @@ fun PersonDetailScreen(
                 }
             }
         }
+        LaunchedEffect(unifiedCombineCandidates) {
+            val validIds = unifiedCombineCandidates.mapTo(HashSet(unifiedCombineCandidates.size)) { it.person.personId }
+            if (pickedIds.any { it !in validIds }) {
+                pickedIds = pickedIds.filterTo(LinkedHashSet()) { it in validIds }
+            }
+        }
 
         val filteredCombineCandidates = remember(unifiedCombineCandidates, searchQuery) {
             val q = searchQuery.trim()
