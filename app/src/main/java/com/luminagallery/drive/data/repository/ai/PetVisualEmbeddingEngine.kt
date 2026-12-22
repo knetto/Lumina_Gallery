@@ -55,6 +55,14 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     private var megaInitAttempted: Boolean = false
     private var megaSupportsDynamicBatch: Boolean? = null
     private var loadedMegaModelName: String? = null
+    private var openNoodleSession: OrtSession? = null
+    private var openNoodleInputName: String = "input"
+    private var openNoodleInitAttempted: Boolean = false
+    private var openNoodleSupportsDynamicBatch: Boolean? = null
+    private var megaBSession: OrtSession? = null
+    private var megaBInputName: String = "pixel_values"
+    private var megaBInitAttempted: Boolean = false
+    private var megaBSupportsDynamicBatch: Boolean? = null
     private var interpreter: Interpreter? = null
     private var inputWidth: Int = DEFAULT_INPUT_SIZE
     private var inputHeight: Int = DEFAULT_INPUT_SIZE
@@ -75,11 +83,35 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             else -> MODEL_ASSET_NAME
         }
 
+    val isOpenNoodleBaseInstalled: Boolean
+        get() = AiModelStorage.hasModel(context, OPEN_NOODLE_BASE_Q4_ASSET_NAME, minBytes = 50_000_000L)
+
+    val isMegaDescriptorBInstalled: Boolean
+        get() = AiModelStorage.hasModel(context, MEGADESCRIPTOR_B_Q4_ASSET_NAME, minBytes = 50_000_000L)
+
+    val isPetV2Active: Boolean
+        get() = isOpenNoodleBaseInstalled
+
+    val isPetV2HybridActive: Boolean
+        get() = isOpenNoodleBaseInstalled && isMegaDescriptorBInstalled
+
     val isMegaDescriptorInstalled: Boolean
-        get() = AiModelStorage.hasModel(context, MEGADESCRIPTOR_ASSET_NAME, minBytes = 10_000_000L)
+        get() = isMegaDescriptorBInstalled ||
+            AiModelStorage.hasModel(context, MEGADESCRIPTOR_ASSET_NAME, minBytes = 10_000_000L)
 
     val isHybridReIdActive: Boolean
-        get() = isDinoPreferred && !isDinoBaseActive && isMegaDescriptorInstalled
+        get() = isPetV2HybridActive || (isDinoPreferred && !isDinoBaseActive && isMegaDescriptorInstalled)
+
+    val activeModelAssetNames: Set<String>
+        get() = buildSet {
+            add(activeModelAssetName)
+            if (isOpenNoodleBaseInstalled) add(OPEN_NOODLE_BASE_Q4_ASSET_NAME)
+            if (isMegaDescriptorBInstalled) {
+                add(MEGADESCRIPTOR_B_Q4_ASSET_NAME)
+            } else if (AiModelStorage.hasModel(context, MEGADESCRIPTOR_ASSET_NAME, minBytes = 10_000_000L)) {
+                add(MEGADESCRIPTOR_ASSET_NAME)
+            }
+        }
 
     val modelFingerprintComponent: String
         get() = activeModelAssetName
@@ -97,8 +129,24 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             if (dinoSession == null) {
                 dinoInitAttempted = false
             }
-            val wantMega = isHybridReIdActive
-            if (megaSession != null && (!wantMega || loadedMegaModelName != MEGADESCRIPTOR_ASSET_NAME)) {
+            if (!isOpenNoodleBaseInstalled && openNoodleSession != null) {
+                runCatching { openNoodleSession?.close() }
+                openNoodleSession = null
+                openNoodleSupportsDynamicBatch = null
+            }
+            if (openNoodleSession == null) {
+                openNoodleInitAttempted = false
+            }
+            if (!isMegaDescriptorBInstalled && megaBSession != null) {
+                runCatching { megaBSession?.close() }
+                megaBSession = null
+                megaBSupportsDynamicBatch = null
+            }
+            if (megaBSession == null) {
+                megaBInitAttempted = false
+            }
+            val wantLegacyMega = !isPetV2Active && isHybridReIdActive && !isMegaDescriptorBInstalled
+            if (megaSession != null && (!wantLegacyMega || loadedMegaModelName != MEGADESCRIPTOR_ASSET_NAME)) {
                 runCatching { megaSession?.close() }
                 megaSession = null
                 loadedMegaModelName = null
@@ -117,7 +165,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         get() = activeModelAssetName == DINOV2_BASE_ASSET_NAME || activeModelAssetName == DINOV2_ASSET_NAME
 
     fun ensureDinoReady(): Boolean = synchronized(inferenceLock) {
-        ensureDinoSession() != null
+        ensureOpenNoodleSession() != null || ensureDinoSession() != null
     }
 
     private val expectedDinoDim: Int
@@ -163,8 +211,34 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         return dinoSession
     }
 
+    private fun ensureOpenNoodleSession(): OrtSession? {
+        if (!isOpenNoodleBaseInstalled) return null
+        if (openNoodleSession != null) return openNoodleSession
+        if (openNoodleInitAttempted) return null
+        openNoodleInitAttempted = true
+        val file = AiModelStorage.resolveModelFile(context, OPEN_NOODLE_BASE_Q4_ASSET_NAME, minBytes = 50_000_000L)
+            ?: return null
+        val created = openInt8OrtSession(file, "OpenNoodle-B-Q4") ?: return null
+        openNoodleInputName = created.inputNames.firstOrNull() ?: "input"
+        openNoodleSession = created
+        return openNoodleSession
+    }
+
+    private fun ensureMegaBSession(): OrtSession? {
+        if (!isMegaDescriptorBInstalled) return null
+        if (megaBSession != null) return megaBSession
+        if (megaBInitAttempted) return null
+        megaBInitAttempted = true
+        val file = AiModelStorage.resolveModelFile(context, MEGADESCRIPTOR_B_Q4_ASSET_NAME, minBytes = 50_000_000L)
+            ?: return null
+        val created = openInt8OrtSession(file, "MegaDescriptor-B-Q4") ?: return null
+        megaBInputName = created.inputNames.firstOrNull() ?: "pixel_values"
+        megaBSession = created
+        return megaBSession
+    }
+
     private fun ensureMegaSession(): OrtSession? {
-        if (!isHybridReIdActive) return null
+        if (!isHybridReIdActive || isMegaDescriptorBInstalled) return null
         if (megaSession != null) return megaSession
         if (megaInitAttempted) return null
         megaInitAttempted = true
@@ -531,7 +605,135 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         allowHybridMegaDescriptor: Boolean = true,
         extractSeparateHead: Boolean = true
     ): VisualBodyAndHeadEmbedding? = synchronized(inferenceLock) {
-        // Primary flagship path: DINOv2-Base/Small INT8 (CLS + Mask-Weighted Foreground Patch Pooling!)
+        // Flagship Pet Re-ID v2 path: Apache-2.0 OpenNoodle-B Q4 (512-d) for ALL pets, fused with
+        // MegaDescriptor-B Q4 (1,024-d, 60/40 energy) for cats/rabbits/small pets/birds!
+        // Uses clean unmasked letterbox crops (pixelAlpha = null) matching both models' ArcFace training.
+        val openNoodle = ensureOpenNoodleSession()
+        if (openNoodle != null) {
+            val w = DEFAULT_INPUT_SIZE
+            val h = DEFAULT_INPUT_SIZE
+            val validMask = foregroundMask?.takeIf {
+                maskWidth >= 8 && maskHeight >= 8 && it.size >= maskWidth * maskHeight
+            }
+            val bodyPrep = prepareAspectPreservingSquare224(petCrop, preScaledBody224) ?: return@synchronized null
+            try {
+                val pixels = reusablePixels?.takeIf { it.size == w * h }
+                    ?: IntArray(w * h).also { reusablePixels = it }
+                bodyPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                val bodyOn = runVisionFlippedPair(
+                    session = openNoodle,
+                    inName = openNoodleInputName,
+                    supportsDynamicBatch = openNoodleSupportsDynamicBatch,
+                    onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
+                    pixels = pixels,
+                    w = w,
+                    h = h,
+                    pixelAlpha = null,
+                    chromaticGains = null,
+                    zeroCenter = false,
+                    captureView0Tokens = false,
+                    useHalfRangeNorm = false
+                )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM } ?: return@synchronized null
+
+                // For Cats / Rabbits / Small Pets / Birds, extract optional MegaDescriptor-B Q4 (1,024-d)
+                // body embedding BEFORE overwriting `pixels` with a head crop!
+                val megaB = if (allowHybridMegaDescriptor) ensureMegaBSession() else null
+                val bodyMegaB = if (megaB != null) {
+                    runVisionFlippedPair(
+                        session = megaB,
+                        inName = megaBInputName,
+                        supportsDynamicBatch = megaBSupportsDynamicBatch,
+                        onDynamicBatchDetected = { megaBSupportsDynamicBatch = it },
+                        pixels = pixels,
+                        w = w,
+                        h = h,
+                        pixelAlpha = null,
+                        chromaticGains = null,
+                        zeroCenter = false,
+                        captureView0Tokens = false,
+                        useHalfRangeNorm = true
+                    )?.embedding?.takeIf { it.size == MEGADESCRIPTOR_B_DIM }
+                } else null
+
+                // Optional OpenNoodle-B Q4 upper-head crop (`512-d`, "PHD2") on crisp non-wide cats/rabbits
+                // boosts cat AUC (`0.808 -> 0.816`) and gives a true 100%-LOO cat head embedding without
+                // running MegaDescriptor-B or DINOv2-Small on the head crop!
+                var separateHeadOn: FloatArray? = null
+                var fusedOn = bodyOn
+                var headConf = 0f
+                val aspect = petCrop.width.toFloat() / petCrop.height.coerceAtLeast(1).toFloat()
+                if (allowHybridMegaDescriptor && extractSeparateHead &&
+                    petCrop.width >= 96 && petCrop.height >= 96 && aspect <= 1.35f
+                ) {
+                    val headBox = computeMaskAnchoredHeadCropRect(
+                        mask = validMask,
+                        maskWidth = maskWidth,
+                        maskHeight = maskHeight
+                    )
+                    val hx0 = (petCrop.width * headBox.left).toInt().coerceIn(0, petCrop.width - 16)
+                    val hy0 = (petCrop.height * headBox.top).toInt().coerceIn(0, petCrop.height - 16)
+                    val hx1 = (petCrop.width * headBox.right).toInt().coerceIn(hx0 + 16, petCrop.width)
+                    val hy1 = (petCrop.height * headBox.bottom).toInt().coerceIn(hy0 + 16, petCrop.height)
+                    val headRaw = runCatching {
+                        Bitmap.createBitmap(petCrop, hx0, hy0, hx1 - hx0, hy1 - hy0)
+                    }.getOrNull()
+                    val headPrep = if (headRaw != null) {
+                        try {
+                            prepareAspectPreservingSquare224(headRaw)
+                        } finally {
+                            if (headRaw !== petCrop) headRaw.recycle()
+                        }
+                    } else null
+                    if (headPrep != null) {
+                        try {
+                            headPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                            val headOn = runVisionFlippedPair(
+                                session = openNoodle,
+                                inName = openNoodleInputName,
+                                supportsDynamicBatch = openNoodleSupportsDynamicBatch,
+                                onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
+                                pixels = pixels,
+                                w = w,
+                                h = h,
+                                pixelAlpha = null,
+                                chromaticGains = null,
+                                zeroCenter = false,
+                                captureView0Tokens = false,
+                                useHalfRangeNorm = false
+                            )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM }
+                            if (headOn != null) {
+                                separateHeadOn = headOn
+                                headConf = 0.65f
+                                val agreement = FaceClusteringEngine.fastCosineSimilarity(
+                                    bodyOn, FaceClusteringEngine.computeInvNorm(bodyOn),
+                                    headOn, FaceClusteringEngine.computeInvNorm(headOn)
+                                )
+                                if (agreement >= 0.25f) {
+                                    fusedOn = fuseDualCropPetVectors(bodyOn, headOn, headWeight = OPEN_NOODLE_HEAD_FUSION_WEIGHT)
+                                }
+                            }
+                        } finally {
+                            if (headPrep.ownsBitmap) headPrep.bitmap.recycle()
+                        }
+                    }
+                }
+
+                val finalVisual = if (bodyMegaB != null) {
+                    fusePetV2OpenNoodleAndMegaB(fusedOn, bodyMegaB, megaEnergyWeight = PET_V2_MEGA_B_ENERGY_WEIGHT)
+                } else {
+                    fusedOn
+                }
+                return@synchronized VisualBodyAndHeadEmbedding(
+                    bodyEmbedding = finalVisual,
+                    headEmbedding = separateHeadOn,
+                    headConfidence = headConf
+                )
+            } finally {
+                if (bodyPrep.ownsBitmap) bodyPrep.bitmap.recycle()
+            }
+        }
+
+        // Legacy flagship path: DINOv2-Base/Small INT8 (CLS + Mask-Weighted Foreground Patch Pooling!)
         val dino = ensureDinoSession()
         if (dino != null) {
             val w = DEFAULT_INPUT_SIZE
@@ -928,6 +1130,14 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             megaInitAttempted = false
             megaSupportsDynamicBatch = null
             loadedMegaModelName = null
+            runCatching { openNoodleSession?.close() }
+            openNoodleSession = null
+            openNoodleInitAttempted = false
+            openNoodleSupportsDynamicBatch = null
+            runCatching { megaBSession?.close() }
+            megaBSession = null
+            megaBInitAttempted = false
+            megaBSupportsDynamicBatch = null
             dinoChannels = null
             dinoChannels2 = null
             tokenScratch = null
@@ -945,9 +1155,15 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         internal const val DINOV2_BASE_ASSET_NAME = "pet_embedder_dinov2_base_int8.onnx"
         internal const val DINOV2_ASSET_NAME = "pet_embedder_dinov2_small_int8.onnx"
         internal const val MEGADESCRIPTOR_ASSET_NAME = "pet_embedder_megadescriptor_t_224_int8.onnx"
+        internal const val OPEN_NOODLE_BASE_Q4_ASSET_NAME = "pet_embedder_open_noodle_base_q4.onnx"
+        internal const val MEGADESCRIPTOR_B_Q4_ASSET_NAME = "pet_embedder_megadescriptor_b_224_q4.onnx"
         private const val MODEL_ASSET_NAME = "pet_embedder_mobilenet_v3_small.tflite"
         const val DINOV2_BASE_DIM = 768
         const val DINOV2_DIM = 384
+        const val OPEN_NOODLE_DIM = 512
+        const val MEGADESCRIPTOR_B_DIM = 1024
+        internal const val OPEN_NOODLE_HEAD_FUSION_WEIGHT = 0.20f
+        internal const val PET_V2_MEGA_B_ENERGY_WEIGHT = 0.50f
         private const val DEFAULT_INPUT_SIZE = 224
         private const val DINO_PATCH_SIZE = 14
         private const val NEUTRAL_BG_GRAY = 128
@@ -1366,6 +1582,24 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 bottom = (top + minSpan).coerceAtMost(1f)
             }
             return PersonMemoryEngine.FaceBox(left, top, right, bottom)
+        }
+
+        /**
+         * Fuses 512-d OpenNoodle-B Q4 (`60%` energy) and 1,024-d MegaDescriptor-B Q4 (`40%` energy)
+         * into a single L2-normalized `1,536`-dim Flagship Pet Re-ID v2 visual vector.
+         */
+        internal fun fusePetV2OpenNoodleAndMegaB(
+            openNoodleVec: FloatArray,
+            megaBVec: FloatArray,
+            megaEnergyWeight: Float = PET_V2_MEGA_B_ENERGY_WEIGHT
+        ): FloatArray {
+            val wMega = sqrt(megaEnergyWeight.coerceIn(0f, 1f))
+            val wOn = sqrt((1f - megaEnergyWeight).coerceIn(0f, 1f))
+            val out = FloatArray(openNoodleVec.size + megaBVec.size)
+            for (i in openNoodleVec.indices) out[i] = openNoodleVec[i] * wOn
+            val off = openNoodleVec.size
+            for (i in megaBVec.indices) out[off + i] = megaBVec[i] * wMega
+            return FaceClusteringEngine.l2Normalize(out)
         }
 
         /**

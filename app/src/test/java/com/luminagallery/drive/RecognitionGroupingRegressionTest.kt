@@ -18,6 +18,7 @@ import com.luminagallery.drive.data.repository.ai.PersonalLibraryCalibrator
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine.PetSpecies
+import com.luminagallery.drive.data.repository.ai.PetVisualEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.RecognitionRecovery
 import com.luminagallery.drive.data.repository.ai.DogProfileMetric
 import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
@@ -27,6 +28,7 @@ import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine.Sce
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -2507,5 +2509,167 @@ class RecognitionGroupingRegressionTest {
             FaceClusteringEngine.ClusterMemberFace("same_$i", "is_$i", v, 0.85f, isUserConfirmed = false)
         }
         assertNull("Single real cat must never be falsely split", FaceClusteringEngine.findBimodalCatClusterSplit(singleCatFaces))
+    }
+
+    @Test
+    fun petV2OpenNoodleAndMegaDescriptorBGroupCatsAndDogsAndRescueCrossSpecies() {
+        // 1. "PHD2" 512-d OpenNoodle-B Q4 head codec round-trips cleanly & stays isolated from human torso
+        val head512 = unitAxis(PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS, 7, sim = 0.80f, altAxis = 19)
+        val blob512 = PetRecognitionEngine.encodePetHeadEmbedding(head512)
+        assertEquals(4 + 512, blob512.size)
+        assertTrue(PetRecognitionEngine.isPetHeadBlob(blob512))
+        assertNull(FaceClusteringEngine.decodeTorsoDescriptor(blob512))
+        val decoded512 = PetRecognitionEngine.decodePetHeadEmbedding(blob512)
+        assertNotNull(decoded512)
+        assertTrue(FaceClusteringEngine.cosineSimilarity(head512, decoded512!!) >= 0.998f)
+
+        fun mix(a: FloatArray, b: FloatArray, cos: Float): FloatArray {
+            val s = kotlin.math.sqrt((1f - cos * cos).coerceAtLeast(0f))
+            return FaceClusteringEngine.l2Normalize(FloatArray(a.size) { i -> a[i] * cos + b[i] * s })
+        }
+
+        val coatA = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 0)
+        val coatB = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 1)
+        val spatA = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 0)
+        val spatB = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 1)
+        val onA = unitAxis(PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS, 0)
+        val onB = unitAxis(PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS, 1)
+        val mbA = unitAxis(PetRecognitionEngine.PET_MEGADESCRIPTOR_B_VISUAL_SLOTS, 0)
+        val mbB = unitAxis(PetRecognitionEngine.PET_MEGADESCRIPTOR_B_VISUAL_SLOTS, 1)
+
+        fun buildV2Cat(coatCos: Float, spatCos: Float, onCos: Float, mbCos: Float): FloatArray {
+            val vis = PetVisualEmbeddingEngine.fusePetV2OpenNoodleAndMegaB(
+                mix(onA, onB, onCos),
+                mix(mbA, mbB, mbCos)
+            )
+            return PetRecognitionEngine.buildDeepPetEmbedding(
+                species = PetSpecies.CAT,
+                probs = FloatArray(1000).apply { this[281] = 0.9f },
+                coatDescriptor = mix(coatA, coatB, coatCos),
+                spatialDescriptor = mix(spatA, spatB, spatCos),
+                visualEmbedding = vis
+            )
+        }
+
+        fun buildV2Dog(coatCos: Float, spatCos: Float, onCos: Float): FloatArray =
+            PetRecognitionEngine.buildDeepPetEmbedding(
+                species = PetSpecies.DOG,
+                probs = FloatArray(1000).apply { this[207] = 0.9f },
+                coatDescriptor = mix(coatA, coatB, coatCos),
+                spatialDescriptor = mix(spatA, spatB, spatCos),
+                visualEmbedding = mix(onA, onB, onCos)
+            )
+
+        val tabbyAnchor = buildV2Cat(1f, 1f, 1f, 1f)
+        assertEquals(PetRecognitionEngine.PET_V2_HYBRID_EMBEDDING_DIM, tabbyAnchor.size)
+        val headBase = unitAxis(PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS, 0)
+        val tabbyCand = ClusterCandidate(
+            personId = "tabby_v2",
+            centroid = tabbyAnchor,
+            sampleCount = 4,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            photoIds = setOf("c1", "c2", "c3", "c4"),
+            exemplarEmbeddings = listOf(tabbyAnchor),
+            prototypes = listOf(FacePrototype(tabbyAnchor, FaceClusteringEngine.FaceAgeBand.STANDARD, 1000L, 4000L, 4)),
+            petHeadCentroid = headBase,
+            petHeadPrototypes = listOf(headBase)
+        )
+
+        // 2. Same tabby cat (onCos=0.56, mbCos=0.48, coat 0.85, head 0.52) matches online!
+        val tabbySame = buildV2Cat(coatCos = 0.85f, spatCos = 0.80f, onCos = 0.56f, mbCos = 0.48f)
+        val sameHead = unitAxis(PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS, 0, sim = 0.52f, altAxis = 3)
+        val onlineMatch = PetRecognitionEngine.findBestMatchingPetCluster(
+            species = PetSpecies.CAT,
+            embedding = tabbySame,
+            candidates = listOf(tabbyCand),
+            context = PhotoMatchContext(petHeadEmbedding = sameHead)
+        )
+        assertEquals("tabby_v2", onlineMatch?.personId)
+
+        // 2b. Dual-Backbone Cat Breed-Collapse Veto: purebred lookalike cat with high OpenNoodle-B
+        //     (0.78) but low MegaDescriptor-B (0.34) MUST be blocked!
+        val purebredLookalike = buildV2Cat(coatCos = 0.72f, spatCos = 0.68f, onCos = 0.78f, mbCos = 0.34f)
+        assertNull(
+            "Purebred lookalike cat (OpenNoodle=0.78, MegaB=0.34) must be vetoed by Dual-Backbone Cat Guard",
+            PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetSpecies.CAT,
+                embedding = purebredLookalike,
+                candidates = listOf(tabbyCand)
+            )
+        )
+
+        // 3. Tuxedo cat (visual ~0.34, coat 0.68, head 0.28) MUST NOT match online or consolidate!
+        val tuxedoVec = buildV2Cat(coatCos = 0.68f, spatCos = 0.65f, onCos = 0.36f, mbCos = 0.24f)
+        val tuxedoHead = unitAxis(PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS, 0, sim = 0.28f, altAxis = 5)
+        assertNull(
+            PetRecognitionEngine.findBestMatchingPetCluster(
+                species = PetSpecies.CAT,
+                embedding = tuxedoVec,
+                candidates = listOf(tabbyCand),
+                context = PhotoMatchContext(petHeadEmbedding = tuxedoHead)
+            )
+        )
+        val tuxCand = ClusterCandidate(
+            personId = "tux_v2",
+            centroid = tuxedoVec,
+            sampleCount = 3,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            photoIds = setOf("x1", "x2", "x3"),
+            exemplarEmbeddings = listOf(tuxedoVec),
+            petHeadCentroid = tuxedoHead,
+            petHeadPrototypes = listOf(tuxedoHead)
+        )
+        assertTrue(FaceClusteringEngine.findGlobalGraphConsolidationGroups(listOf(tabbyCand, tuxCand)).isEmpty())
+
+        // 4. 736-d OpenNoodle-B Q4 Dogs match same dog (~0.66) & reject different dog (~0.38)
+        val dogAnchor = buildV2Dog(1f, 1f, 1f)
+        assertEquals(PetRecognitionEngine.PET_V2_DOG_EMBEDDING_DIM, dogAnchor.size)
+        val dogCand = ClusterCandidate(
+            personId = "dog_v2",
+            centroid = dogAnchor,
+            sampleCount = 3,
+            entityKind = PersonClusterEntity.KIND_PET_DOG,
+            photoIds = setOf("d1", "d2", "d3"),
+            exemplarEmbeddings = listOf(dogAnchor),
+            prototypes = listOf(FacePrototype(dogAnchor, FaceClusteringEngine.FaceAgeBand.STANDARD, 1000L, 3000L, 3))
+        )
+        val sameDog = buildV2Dog(coatCos = 0.78f, spatCos = 0.74f, onCos = 0.66f)
+        val diffDog = buildV2Dog(coatCos = 0.65f, spatCos = 0.60f, onCos = 0.38f)
+        assertEquals("dog_v2", PetRecognitionEngine.findBestMatchingPetCluster(PetSpecies.DOG, sameDog, listOf(dogCand))?.personId)
+        assertNull(PetRecognitionEngine.findBestMatchingPetCluster(PetSpecies.DOG, diffDog, listOf(dogCand)))
+
+        // 5. Cross-species 736-d Dog <-> 1,760-d Cat rescue shares the exact 512-d OpenNoodle-B slice!
+        val catMislabeledAsDog = buildV2Dog(coatCos = 0.88f, spatCos = 0.84f, onCos = 0.74f)
+        val rescue = PetRecognitionEngine.findCrossSpeciesEstablishedPetRescue(
+            detectedSpecies = PetSpecies.DOG,
+            embedding = catMislabeledAsDog,
+            candidates = listOf(tabbyCand),
+            minEstablishedSamples = 2
+        )
+        assertNotNull("Cat mislabeled as 736-d Dog must rescue cleanly into 1,760-d Cat via shared OpenNoodle-B subspace", rescue)
+        assertEquals("tabby_v2", rescue!!.personId)
+        assertEquals(PetSpecies.CAT, rescue.targetSpecies)
+        assertEquals(PetRecognitionEngine.PET_V2_HYBRID_EMBEDDING_DIM, rescue.alignedEmbedding.size)
+
+        // 6. Legacy Mega-T is auto-pruned once MegaDescriptor-B Q4 activates while active v2 models stay intact
+        val tmpDir = kotlin.io.path.createTempDirectory("lumina_pet_v2_prune").toFile()
+        try {
+            val legacyMegaT = java.io.File(tmpDir, PetVisualEmbeddingEngine.MEGADESCRIPTOR_ASSET_NAME).apply { writeText("old") }
+            val newOpenNoodle = java.io.File(tmpDir, PetVisualEmbeddingEngine.OPEN_NOODLE_BASE_Q4_ASSET_NAME).apply { writeText("new1") }
+            val newMegaB = java.io.File(tmpDir, PetVisualEmbeddingEngine.MEGADESCRIPTOR_B_Q4_ASSET_NAME).apply { writeText("new2") }
+            val stale = SmartRecognitionManager.listStaleModelFilesToDelete(
+                modelsDir = tmpDir,
+                activeModelNames = setOf(
+                    PetVisualEmbeddingEngine.DINOV2_ASSET_NAME,
+                    PetVisualEmbeddingEngine.OPEN_NOODLE_BASE_Q4_ASSET_NAME,
+                    PetVisualEmbeddingEngine.MEGADESCRIPTOR_B_Q4_ASSET_NAME
+                )
+            )
+            assertEquals(listOf(legacyMegaT.name), stale.map { it.name })
+            assertTrue(newOpenNoodle.name !in stale.map { it.name })
+            assertTrue(newMegaB.name !in stale.map { it.name })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

@@ -948,17 +948,24 @@ class AiModelPackManager(
             ),
             AiModelFileSpec(
                 fileName = "pet_embedder_dinov2_small_int8.onnx",
-                displayName = "DINOv2-Small Pet Re-ID",
+                displayName = "DINOv2-Small Body & Pet Re-ID",
                 sizeBytes = 24_427_763L,
                 sha256 = "7cfc69bd1874d20b9dbecdab057f21aeac7b90c2f560bd0fb66af86c78024f62",
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_dinov2_small_int8.onnx"
             ),
             AiModelFileSpec(
-                fileName = "pet_embedder_megadescriptor_t_224_int8.onnx",
-                displayName = "MegaDescriptor-T Cat/Bird Re-ID",
-                sizeBytes = 30_844_065L,
-                sha256 = "3f9a69dd9fb2ef5ff2507398ce08a509af0eb439cf21fdcc666dfbcaa7608d12",
-                downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_megadescriptor_t_224_int8.onnx"
+                fileName = "pet_embedder_megadescriptor_b_224_q4.onnx",
+                displayName = "MegaDescriptor-B Cat/Pet Re-ID (Q4)",
+                sizeBytes = 60_699_832L,
+                sha256 = "3149cb71057d5b88b033150e4d553025d3601df030fdc91f9be2e4f6bfcef90b",
+                downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_megadescriptor_b_224_q4.onnx"
+            ),
+            AiModelFileSpec(
+                fileName = "pet_embedder_open_noodle_base_q4.onnx",
+                displayName = "OpenNoodle-B Pet Re-ID (Q4)",
+                sizeBytes = 61_464_495L,
+                sha256 = "f922466b33f527041d5e5e43951bac78bac1e63fd2af716e9743ef314ab30f2f",
+                downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_open_noodle_base_q4.onnx"
             ),
             AiModelFileSpec(
                 fileName = "siglip2_base_256_vision_int8.onnx",

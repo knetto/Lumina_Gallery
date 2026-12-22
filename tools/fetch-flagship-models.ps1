@@ -40,10 +40,16 @@ $models = @(
         MinBytes = 20000000
     },
     @{
-        Name = 'pet_embedder_megadescriptor_t_224_int8.onnx'
-        Cache = Join-Path $cacheDir 'pet_embedder_megadescriptor_t_224_int8.onnx'
-        Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/pet_embedder_megadescriptor_t_224_int8.onnx'
-        MinBytes = 25000000
+        Name = 'pet_embedder_open_noodle_base_q4.onnx'
+        Cache = Join-Path $cacheDir 'pet_embedder_open_noodle_base_q4.onnx'
+        Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/pet_embedder_open_noodle_base_q4.onnx'
+        MinBytes = 55000000
+    },
+    @{
+        Name = 'pet_embedder_megadescriptor_b_224_q4.onnx'
+        Cache = Join-Path $cacheDir 'pet_embedder_megadescriptor_b_224_q4.onnx'
+        Url = 'https://github.com/knetto/Lumina_Gallery/releases/download/ai-models-v2/pet_embedder_megadescriptor_b_224_q4.onnx'
+        MinBytes = 55000000
     },
     @{
         Name = 'siglip2_base_256_vision_int8.onnx'

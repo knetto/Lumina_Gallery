@@ -10,7 +10,8 @@
 #>
 param(
     [string]$Tag = 'ai-models-v2',
-    [switch]$ManifestOnly
+    [switch]$ManifestOnly,
+    [switch]$ForceUploadAll
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,16 +31,17 @@ $displayNames = @{
     'yolo11m-seg-int8.tflite'           = 'YOLO11m-seg Object & Pet Masks'
     'depth_anything_v2_vits_int8.onnx'  = 'DepthAnything V2 Poster Guard'
     'rmbg_1_4_uint8.onnx'                        = 'BRIA RMBG-1.4 Studio Cutout'
-    'pet_embedder_dinov2_small_int8.onnx'        = 'DINOv2-Small Pet Re-ID'
-    'pet_embedder_megadescriptor_t_224_int8.onnx'= 'MegaDescriptor-T Cat/Bird Re-ID'
+    'pet_embedder_dinov2_small_int8.onnx'        = 'DINOv2-Small Body & Pet Re-ID'
+    'pet_embedder_open_noodle_base_q4.onnx'      = 'OpenNoodle-B Pet Re-ID (Q4)'
+    'pet_embedder_megadescriptor_b_224_q4.onnx'  = 'MegaDescriptor-B Cat/Pet Re-ID (Q4)'
     'siglip2_base_256_vision_int8.onnx'          = 'SigLIP 2 Vision Search'
     'adaface_ir_101_fp16.onnx'                    = 'AdaFace IR101 Face Re-ID (FP16)'
     'siglip2_base_256_text_int8.onnx'            = 'SigLIP 2 Text Search'
 }
 
 $files = Get-ChildItem -Path $modelsDir -File | Sort-Object Length
-if ($files.Count -lt 13) {
-    throw "Expected 13 flagship model files in $modelsDir, found $($files.Count)"
+if ($files.Count -lt 14) {
+    throw "Expected 14 flagship model files in $modelsDir, found $($files.Count)"
 }
 
 $entries = @()
@@ -104,13 +106,27 @@ try {
         Write-Host "==> Release '$Tag' already exists; uploading/refreshing model assets..." -ForegroundColor Cyan
     }
 
-    # Upload manifest + each model individually so large uploads are resilient and clear
+    $existingSizes = @{}
+    if ($exists -and -not $ForceUploadAll) {
+        try {
+            $relInfo = & gh release view $Tag --json assets | ConvertFrom-Json
+            foreach ($a in $relInfo.assets) {
+                $existingSizes[$a.name] = [int64]$a.size
+            }
+        } catch { }
+    }
+
+    # Upload manifest + each new/changed model individually so large uploads are resilient and fast
     Write-Host '  [UPLOAD] ai-models-manifest.json...' -ForegroundColor Cyan
     & gh release upload $Tag $manifestPath --clobber
     if ($LASTEXITCODE -ne 0) { throw "Failed to upload ai-models-manifest.json" }
 
     foreach ($f in $files) {
         $mb = [math]::Round($f.Length / 1MB, 1)
+        if ($existingSizes.ContainsKey($f.Name) -and $existingSizes[$f.Name] -eq [int64]$f.Length) {
+            Write-Host "  [SKIP]   $($f.Name) ($mb MB already on $Tag)" -ForegroundColor DarkGray
+            continue
+        }
         Write-Host "  [UPLOAD] $($f.Name) ($mb MB)..." -ForegroundColor Cyan
         & gh release upload $Tag $f.FullName --clobber
         if ($LASTEXITCODE -ne 0) { throw "Failed to upload $($f.Name)" }

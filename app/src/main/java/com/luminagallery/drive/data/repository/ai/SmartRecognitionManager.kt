@@ -2394,12 +2394,51 @@ class SmartRecognitionManager(
         studioMattingEngine.onModelPackUpdated()
         runCatching { qwenRoleReasonerEngine.stopSession() }
         pruneUnusedCachedModelFiles()
+        // If OpenNoodle-B Q4 + MegaDescriptor-B Q4 just finished downloading after an earlier
+        // scan, upgrade ONLY existing pet photos cleanly on background IO (zero human rescan!).
+        if (petVisualEngine.isPetV2HybridActive &&
+            metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0) < CURRENT_PET_GROUPING_VERSION
+        ) {
+            managerScope.launch(Dispatchers.IO) {
+                try {
+                    scanMutex.withLock {
+                        if (!userScanPaused &&
+                            petVisualEngine.isPetV2HybridActive &&
+                            metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0) < CURRENT_PET_GROUPING_VERSION
+                        ) {
+                            val blockedFolderIds = computeBlockedFolderIdsFromDb()
+                            val localItems = if (localMediaRepository.hasMediaPermission()) {
+                                localMediaRepository.getCachedAllMedia().ifEmpty {
+                                    runCatching { localMediaRepository.observeAllLocalMedia().first() }.getOrDefault(emptyList())
+                                }.filter { item ->
+                                    item.isLocal && !item.isRaw && !item.localContentUri.isNullOrBlank() &&
+                                        item.parentId !in blockedFolderIds &&
+                                        !HiddenLockedFolderManager.isHiddenFileUri(item.localContentUri)
+                                }
+                            } else emptyList()
+                            val driveItems = eligibleDriveItems(blockedFolderIds)
+                            val allEligible = (localItems + driveItems).distinctBy { it.id }
+                            if (allEligible.isNotEmpty()) {
+                                backfillPetsFromIndexedPhotosIfNeeded(
+                                    allEligible = allEligible,
+                                    runningInBackgroundService = true
+                                )
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
+                    Log.w(TAG, "Deferred pet-only v2 upgrade skipped: ${err.message}")
+                }
+            }
+        }
     }
 
     /**
      * Removes superseded compact ONNX models (e.g. `w600k_mbf.onnx` / `face_detection_scrfd_2.5g.onnx`
-     * once flagship `glintr100.onnx` / `face_detection_scrfd_10g.onnx` are active) and any interrupted
-     * `*.tmp` extraction files from `noBackupFilesDir/models/` to keep flash storage lean.
+     * once flagship `glintr100.onnx` / `face_detection_scrfd_10g.onnx` are active, or legacy
+     * `MegaDescriptor-T` once `MegaDescriptor-B Q4` is active) and any interrupted `*.tmp` files.
      */
     private fun pruneUnusedCachedModelFiles() {
         val modelsDir = File(context.noBackupFilesDir, "models")
@@ -2408,7 +2447,7 @@ class SmartRecognitionManager(
             if (!faceEngine.isAdaFace101Active) add(AdaFaceVerifier.MODEL)
             add(scrfdDetector.activeModelAssetName)
             add(groupDetector.activeModelAssetName)
-            add(petVisualEngine.activeModelAssetName)
+            addAll(petVisualEngine.activeModelAssetNames)
             add(semanticSegmentationEngine.activeModelAssetName)
             add(SubjectSaliencyEngine.MODEL_ASSET_NAME)
             if (depthSubjectEngine.isAvailable) add(DepthSubjectEngine.MODEL_ASSET_NAME)
@@ -3351,6 +3390,8 @@ class SmartRecognitionManager(
             )
             add(
                 when {
+                    petVisualEngine.isPetV2HybridActive -> "OpenNoodle-B Q4 · Mega-B Q4"
+                    petVisualEngine.isPetV2Active -> "OpenNoodle-B Q4"
                     petVisualEngine.isDinoBaseActive -> "DINOv2-Base"
                     petVisualEngine.activeModelAssetName == PetVisualEmbeddingEngine.DINOV2_ASSET_NAME -> "DINOv2-Small"
                     else -> "MV3+EffNet"
@@ -14355,7 +14396,8 @@ class SmartRecognitionManager(
                     species = rescue.targetSpecies,
                     embedding = rescue.alignedEmbedding
                 )
-                val forceNoDrift = rescue.visualSimilarity < 0.90f || rescue.alignedEmbedding.size != pp.embedding.size
+                val forceNoDrift = rescue.visualSimilarity < (if (PetRecognitionEngine.isPetV2Embedding(pp.embedding.size)) 0.72f else 0.90f) ||
+                    rescue.alignedEmbedding.size != pp.embedding.size
                 val pid = attachToPetCluster(matchedState, alignedPet, forceNoDrift = forceNoDrift)
                 rescuedEmbeddingByPetIdx[pp.petIndex] = rescue.alignedEmbedding
                 assignedByPetIdx[pp.petIndex] = pid
@@ -14512,19 +14554,24 @@ class SmartRecognitionManager(
     ) {
         val savedPetVersion = metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0)
         if (savedPetVersion >= CURRENT_PET_GROUPING_VERSION) return
+        // Wait until both OpenNoodle-B Q4 and MegaDescriptor-B Q4 are installed before running the
+        // v5 pet-only Re-ID upgrade on existing libraries (never wipe v4 pets prematurely!).
+        if (savedPetVersion >= 4 && !petVisualEngine.isPetV2HybridActive) return
         val smartEntries = smartDao.getAllSmartIndex()
         if (smartEntries.isEmpty()) {
             metaPrefs.edit()
                 .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
                 .putInt(KEY_PET_GROUPING_RESET_VERSION, CURRENT_PET_GROUPING_VERSION)
+                .remove(KEY_PET_V5_UPGRADE_ITEM_IDS)
                 .apply()
             return
         }
         val itemsById = allEligible.associateBy { it.id }
 
-        // v4 upgrade: perform the pet cluster wipe at most ONCE (tracked by KEY_PET_GROUPING_RESET_VERSION)
-        // so interrupted scans or offline/unreadable Drive photos never re-wipe rebuilt 608-d pets!
-        var existingPetItemIds: Set<String> = emptySet()
+        // v5 upgrade: perform the pet-only cluster wipe at most ONCE (tracked by KEY_PET_GROUPING_RESET_VERSION),
+        // preserving all named/favorited/hidden pet memories & persisting the exact pet itemIds so
+        // interrupted scans resume cleanly without ever touching human clusters or scenery photos!
+        var existingPetItemIds: Set<String> = metaPrefs.getStringSet(KEY_PET_V5_UPGRADE_ITEM_IDS, emptySet()).orEmpty()
         val savedPetResetVersion = metaPrefs.getInt(KEY_PET_GROUPING_RESET_VERSION, 0)
         if (savedPetResetVersion < CURRENT_PET_GROUPING_VERSION) {
             ensurePersonMemoryMigrated()
@@ -14534,7 +14581,7 @@ class SmartRecognitionManager(
             val legacyPetFaces = smartDao.getAllActiveFacesSync().filter { face ->
                 isPetFaceId(face.faceId) || (face.personId != null && face.personId in legacyPetClusterIds)
             }
-            existingPetItemIds = legacyPetFaces.mapTo(HashSet(legacyPetFaces.size)) { it.itemId }
+            existingPetItemIds = legacyPetFaces.mapTo(HashSet(legacyPetFaces.size)) { it.itemId } + existingPetItemIds
             if (legacyPetClusterIds.isNotEmpty() || legacyPetFaces.isNotEmpty()) {
                 database.withTransaction {
                     if (legacyPetFaces.isNotEmpty()) {
@@ -14549,11 +14596,15 @@ class SmartRecognitionManager(
                     }
                 }
             }
-            metaPrefs.edit().putInt(KEY_PET_GROUPING_RESET_VERSION, CURRENT_PET_GROUPING_VERSION).apply()
+            metaPrefs.edit()
+                .putInt(KEY_PET_GROUPING_RESET_VERSION, CURRENT_PET_GROUPING_VERSION)
+                .putStringSet(KEY_PET_V5_UPGRADE_ITEM_IDS, HashSet(existingPetItemIds))
+                .apply()
         }
 
         val activeFaces = smartDao.getAllActiveFacesSync()
         val facesByItemId = activeFaces.groupBy { it.itemId }
+        val requirePetV2 = petVisualEngine.isPetV2Active
 
         val petQueryTokens = listOf("dog", "cat", "rabbit", "bunny", "rodent", "hamster", "guinea", "parrot", "bird", "lorikeet", "pet", "animal")
         val candidatePetItems = smartEntries.mapNotNull { entry ->
@@ -14565,13 +14616,20 @@ class SmartRecognitionManager(
             val existingPetFaces = facesByItemId[entry.itemId].orEmpty().filter { isPetFaceId(it.faceId) }
             val alreadyUpgraded = existingPetFaces.isNotEmpty() && existingPetFaces.all {
                 val dim = it.embeddingBlob.size / 4
-                PetRecognitionEngine.isDeepPetEmbedding(dim) && !PetRecognitionEngine.isHybridPetEmbedding(dim)
+                if (requirePetV2) {
+                    PetRecognitionEngine.isPetV2Embedding(dim)
+                } else {
+                    PetRecognitionEngine.isDeepPetEmbedding(dim) && !PetRecognitionEngine.isHybridPetEmbedding(dim)
+                }
             }
             if (alreadyUpgraded) return@mapNotNull null
             itemsById[entry.itemId]?.let { it to entry.semanticEmbeddingBlob }
         }
         if (candidatePetItems.isEmpty()) {
-            metaPrefs.edit().putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION).apply()
+            metaPrefs.edit()
+                .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
+                .remove(KEY_PET_V5_UPGRADE_ITEM_IDS)
+                .apply()
             return
         }
 
@@ -14583,7 +14641,30 @@ class SmartRecognitionManager(
         val affectedLegacyClusterIds = HashSet<String>()
         val dirtyClusterIds = LinkedHashSet<String>()
         var anyDeferred = false
+        var anyCommitted = false
         val now = System.currentTimeMillis()
+
+        suspend fun flushPetUpgradeBatch() {
+            if (newPetFaces.isEmpty() && dirtyClusterIds.isEmpty() && obsoleteLegacyPetFaceIds.isEmpty()) return
+            val clustersToWrite = dirtyClusterIds.mapNotNull { inMemoryClusters[it]?.entity }
+            database.withTransaction {
+                if (obsoleteLegacyPetFaceIds.isNotEmpty()) {
+                    obsoleteLegacyPetFaceIds.chunked(400).forEach { chunk ->
+                        smartDao.deleteFacesByIds(chunk)
+                    }
+                }
+                if (clustersToWrite.isNotEmpty()) smartDao.upsertPersons(clustersToWrite)
+                if (newPetFaces.isNotEmpty()) smartDao.upsertFaces(newPetFaces)
+                for (pid in affectedLegacyClusterIds) {
+                    recalculateClusterAfterRemoval(pid)
+                }
+            }
+            newPetFaces.clear()
+            obsoleteLegacyPetFaceIds.clear()
+            affectedLegacyClusterIds.clear()
+            dirtyClusterIds.clear()
+            anyCommitted = true
+        }
 
         var petProcessedCount = 0
         for ((item, semanticBlob) in candidatePetItems) {
@@ -14651,9 +14732,13 @@ class SmartRecognitionManager(
                     mediaProvenance = mediaProvenanceFor(item, bitmap, semanticBlob)
                 )
                 if (petFaces.isNotEmpty()) {
-                    // Replace obsolete legacy `_pet0` rows on this item cleanly
+                    // Replace obsolete legacy pet rows on this item cleanly
                     for (oldPet in existingForPhoto.filter {
-                        isPetFaceId(it.faceId) && !PetRecognitionEngine.isDeepPetEmbedding(it.embeddingBlob.size / 4)
+                        val dim = it.embeddingBlob.size / 4
+                        isPetFaceId(it.faceId) && (
+                            (requirePetV2 && !PetRecognitionEngine.isPetV2Embedding(dim)) ||
+                                (!requirePetV2 && !PetRecognitionEngine.isDeepPetEmbedding(dim))
+                            )
                     }) {
                         obsoleteLegacyPetFaceIds.add(oldPet.faceId)
                         oldPet.personId?.let { affectedLegacyClusterIds.add(it) }
@@ -14663,29 +14748,21 @@ class SmartRecognitionManager(
             } finally {
                 bitmap.recycle()
             }
+            if (petProcessedCount % 25 == 0) {
+                flushPetUpgradeBatch()
+            }
         }
 
-        if (newPetFaces.isNotEmpty() || dirtyClusterIds.isNotEmpty() || obsoleteLegacyPetFaceIds.isNotEmpty()) {
-            val clustersToWrite = dirtyClusterIds.mapNotNull { inMemoryClusters[it]?.entity }
-            database.withTransaction {
-                if (obsoleteLegacyPetFaceIds.isNotEmpty()) {
-                    obsoleteLegacyPetFaceIds.chunked(400).forEach { chunk ->
-                        smartDao.deleteFacesByIds(chunk)
-                    }
-                }
-                if (clustersToWrite.isNotEmpty()) smartDao.upsertPersons(clustersToWrite)
-                if (newPetFaces.isNotEmpty()) smartDao.upsertFaces(newPetFaces)
-                for (pid in affectedLegacyClusterIds) {
-                    recalculateClusterAfterRemoval(pid)
-                }
-            }
-            if (!isScanStopRequested(shouldStop)) {
-                runCatching { reconcileSavedPersonMemoriesLocked() }
-                runCatching { consolidateSplitClusters() }
-            }
+        flushPetUpgradeBatch()
+        if (anyCommitted && !isScanStopRequested(shouldStop)) {
+            runCatching { reconcileSavedPersonMemoriesLocked() }
+            runCatching { consolidateSplitClusters() }
         }
         if (!anyDeferred) {
-            metaPrefs.edit().putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION).apply()
+            metaPrefs.edit()
+                .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
+                .remove(KEY_PET_V5_UPGRADE_ITEM_IDS)
+                .apply()
         }
     }
 
@@ -16464,8 +16541,10 @@ class SmartRecognitionManager(
             }
         }
         val petHeadBank: Pair<FloatArray?, List<FloatArray>> = if (person.isPet) {
-            val rawHeads = faces.sortedByDescending { it.qualityScore }
+            val allHeads = faces.sortedByDescending { it.qualityScore }
                 .mapNotNull { PetRecognitionEngine.decodePetHeadEmbedding(it.torsoBlob) }
+            val primaryHeadDim = allHeads.groupingBy { it.size }.eachCount().maxByOrNull { it.value }?.key
+            val rawHeads = if (primaryHeadDim != null) allHeads.filter { it.size == primaryHeadDim } else emptyList()
             if (rawHeads.isEmpty()) {
                 null to emptyList()
             } else {
@@ -16537,8 +16616,10 @@ class SmartRecognitionManager(
                     byPid.getOrPut(f.personId) { ArrayList(4) }.add(head)
                 }
                 for ((pid, heads) in byPid) {
-                    if (heads.isNotEmpty()) {
-                        out[pid] = FaceClusteringEngine.averageNormalizedEmbeddings(heads)
+                    val primaryDim = heads.groupingBy { it.size }.eachCount().maxByOrNull { it.value }?.key
+                    val sameDimHeads = if (primaryDim != null) heads.filter { it.size == primaryDim } else emptyList()
+                    if (sameDimHeads.isNotEmpty()) {
+                        out[pid] = FaceClusteringEngine.averageNormalizedEmbeddings(sameDimHeads)
                     }
                 }
             }
@@ -17083,6 +17164,7 @@ class SmartRecognitionManager(
         if (bank.isNotEmpty() && validPos.isNotEmpty()) {
             val dim = validPos.first().size
             val conflictBar = when {
+                person.isPet && PetRecognitionEngine.isPetV2Embedding(dim) -> 0.56f
                 person.isPet && dim >= 400 -> 0.72f
                 person.isPet -> 0.80f
                 FaceClusteringEngine.isArcFace512(dim) -> 0.56f
@@ -19673,8 +19755,11 @@ class SmartRecognitionManager(
                     if (isRiskyDemotion) (evaluated >= 2 && voteCount >= 2) else (evaluated == 1 || voteCount >= 2)
                 if (passesConsensus && targetSpecies != null) {
                     // Pre-flip visual guard: NEVER flip a cluster away from its current species if it
-                    // already visually matches an established cluster of its CURRENT species (>= 0.85)!
+                    // already visually matches an established cluster of its CURRENT species!
                     val selfCand = mammalStates[pet.personId]
+                    val sameSpeciesGuardBar = if (selfCand != null && PetRecognitionEngine.isPetV2Embedding(selfCand.centroid.size)) {
+                        PetRecognitionEngine.autoConsolidateThresholdFor(selfCand.centroid.size, claimedSpecies) + 0.04f
+                    } else 0.85f
                     val matchesSameSpeciesEstablished = selfCand != null &&
                         PetRecognitionEngine.isValidPetEmbeddingDim(selfCand.centroid.size) &&
                         allMammalCandidates.any { est ->
@@ -19683,7 +19768,7 @@ class SmartRecognitionManager(
                                 est.entityKind == pet.entityKind &&
                                 (est.isNamed || est.sampleCount >= 3) &&
                                 est.centroid.size == selfCand.centroid.size &&
-                                FaceClusteringEngine.bestPrototypePairSimilarity(selfCand, est) >= 0.85f
+                                FaceClusteringEngine.bestPrototypePairSimilarity(selfCand, est) >= sameSpeciesGuardBar
                         }
                     if (matchesSameSpeciesEstablished) continue
                     if (updatePetSpecies(pet.personId, targetSpecies)) {
@@ -26310,12 +26395,14 @@ class SmartRecognitionManager(
         private var momentsDirty: Boolean = false
 
         fun recordPetHeadEmbedding(headVec: FloatArray) {
-            if (headVec.size != PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS) return
-            petHeadCentroid = if (petHeadCentroid == null || petHeadCount <= 0) {
+            if (!PetRecognitionEngine.isValidPetHeadDim(headVec.size)) return
+            val existing = petHeadCentroid
+            petHeadCentroid = if (existing == null || petHeadCount <= 0 || existing.size != headVec.size) {
+                petHeadCount = 0
                 FaceClusteringEngine.l2Normalize(headVec)
             } else {
                 FaceClusteringEngine.updateRunningCentroid(
-                    oldCentroid = petHeadCentroid!!,
+                    oldCentroid = existing,
                     oldCount = petHeadCount,
                     newEmbedding = headVec
                 )
@@ -26518,6 +26605,7 @@ class SmartRecognitionManager(
         private const val KEY_AVATAR_CROP_VERSION = "smart_avatar_crop_version"
         private const val KEY_PERSON_MEMORY_MIGRATED = "smart_person_memory_migrated_v"
         private const val KEY_PET_GROUPING_VERSION = "smart_pet_grouping_version"
+        private const val KEY_PET_V5_UPGRADE_ITEM_IDS = "smart_pet_v5_upgrade_item_ids"
         private const val KEY_PET_GROUPING_RESET_VERSION = "smart_pet_grouping_reset_version"
         private const val KEY_INANIMATE_PRUNE_VERSION = "smart_inanimate_prune_version"
         private const val KEY_JURY_CLEANUP_VERSION = "smart_jury_cleanup_version"
@@ -26555,7 +26643,7 @@ class SmartRecognitionManager(
         private const val CURRENT_FACE_SCAN_REVISION = 23
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
-        private const val CURRENT_PET_GROUPING_VERSION = 4
+        private const val CURRENT_PET_GROUPING_VERSION = 5
         private const val MIN_VISUAL_QUALITY_GRID_SIDE = 6
         private const val CURRENT_INANIMATE_PRUNE_VERSION = 10
         private const val CURRENT_JURY_CLEANUP_VERSION = 1
@@ -26974,6 +27062,9 @@ class SmartRecognitionManager(
             }
             if (ScrfdFaceDetector.FLAGSHIP_MODEL_ASSET_NAME in activeModelNames) {
                 supersededNames.add(ScrfdFaceDetector.MODEL_ASSET_NAME)
+            }
+            if (PetVisualEmbeddingEngine.MEGADESCRIPTOR_B_Q4_ASSET_NAME in activeModelNames) {
+                supersededNames.add(PetVisualEmbeddingEngine.MEGADESCRIPTOR_ASSET_NAME)
             }
             return files.filter { f ->
                 f.isFile && (
