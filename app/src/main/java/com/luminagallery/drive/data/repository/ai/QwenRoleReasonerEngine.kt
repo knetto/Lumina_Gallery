@@ -666,6 +666,152 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Real-Person vs. Poster/Painting/Screen Verifier using the active Qwen3.5-2B loopback session.
+     * Renders a contextual `384×384` crop around [normBox] (expanded ~2.4× to reveal frames, walls,
+     * paper edges, or TV bezels) with a crisp red outline on the target face and returns calibrated
+     * `P(real_person) in 0..1`.
+     */
+    @Synchronized
+    fun evaluateRealVsPrintedFace(
+        sourceBitmap: Bitmap,
+        normBox: PersonMemoryEngine.FaceBox
+    ): Float? {
+        if (sourceBitmap.isRecycled || !normBox.isValidBox) return null
+        val port = activePort
+        val proc = activeProcess
+        if (proc == null || !proc.isAlive || port <= 0) {
+            if (!startSession()) return null
+        }
+        val activePortNow = activePort
+        if (activePortNow <= 0) return null
+
+        val jpegBytes = renderContextualFaceCropJpeg(sourceBitmap, normBox) ?: return null
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val requestJson = buildJsonObject {
+            put("model", "local")
+            put("temperature", 0.0)
+            put("max_tokens", 12)
+            put("cache_prompt", true)
+            put("logprobs", true)
+            put("top_logprobs", 6)
+            put("grammar", QwenRoleReasonerCore.POSTER_JUDGE_GRAMMAR.trim())
+            put(
+                "messages",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("role", "system")
+                            put("content", QwenRoleReasonerCore.POSTER_JUDGE_SYSTEM_PROMPT)
+                        }
+                    )
+                    add(
+                        buildJsonObject {
+                            put("role", "user")
+                            put(
+                                "content",
+                                buildJsonArray {
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "image_url")
+                                            put(
+                                                "image_url",
+                                                buildJsonObject {
+                                                    put("url", "data:image/jpeg;base64,$b64")
+                                                }
+                                            )
+                                        }
+                                    )
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "text")
+                                            put("text", "Is the face inside the red rectangle a real live person (yes) or a printed poster/painting/screen/statue (no)?")
+                                        }
+                                    )
+                                }
+                            )
+                        }
+                    )
+                }
+            )
+        }
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$activePortNow/v1/chat/completions")
+            .post(requestJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return try {
+            loopbackClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val rawBody = resp.body?.string().orEmpty()
+                if (rawBody.isBlank()) return null
+                val root = jsonParser.parseToJsonElement(rawBody).jsonObject
+                val firstChoice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return null
+                val msg = firstChoice["message"]?.jsonObject ?: return null
+                val content = (msg["content"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val lpContent: JsonArray? = runCatching {
+                    firstChoice["logprobs"]?.jsonObject?.get("content")?.jsonArray
+                }.getOrNull()
+                QwenRoleReasonerCore.parsePosterJudgeLogprobsResponse(content, lpContent)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Qwen poster judge failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun renderContextualFaceCropJpeg(
+        source: Bitmap,
+        normBox: PersonMemoryEngine.FaceBox
+    ): ByteArray? {
+        val sw = source.width
+        val sh = source.height
+        if (sw < 16 || sh < 16) return null
+        val fx0 = (normBox.left * sw).coerceIn(0f, (sw - 1).toFloat())
+        val fy0 = (normBox.top * sh).coerceIn(0f, (sh - 1).toFloat())
+        val fx1 = (normBox.right * sw).coerceIn(fx0 + 2f, sw.toFloat())
+        val fy1 = (normBox.bottom * sh).coerceIn(fy0 + 2f, sh.toFloat())
+        val fw = fx1 - fx0
+        val fh = fy1 - fy0
+        val ctxSize = maxOf(fw, fh) * 3.0f
+        val cx = (fx0 + fx1) * 0.5f
+        val cy = (fy0 + fy1) * 0.5f
+        val left = (cx - ctxSize * 0.5f).roundToInt().coerceIn(0, (sw - 16).coerceAtLeast(0))
+        val top = (cy - ctxSize * 0.5f).roundToInt().coerceIn(0, (sh - 16).coerceAtLeast(0))
+        val right = (cx + ctxSize * 0.5f).roundToInt().coerceIn(left + 16, sw)
+        val bottom = (cy + ctxSize * 0.5f).roundToInt().coerceIn(top + 16, sh)
+        val cw = (right - left).coerceAtLeast(1)
+        val ch = (bottom - top).coerceAtLeast(1)
+        val maxEdge = 384
+        val scale = minOf(maxEdge.toFloat() / maxOf(cw, ch).toFloat(), 1f)
+        val outW = (cw * scale).roundToInt().coerceAtLeast(32)
+        val outH = (ch * scale).roundToInt().coerceAtLeast(32)
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = Canvas(out)
+            val srcRect = Rect(left, top, right, bottom)
+            val dstRect = RectF(0f, 0f, outW.toFloat(), outH.toFloat())
+            canvas.drawBitmap(source, srcRect, dstRect, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            val boxRect = RectF(
+                ((fx0 - left) * scale).coerceIn(1f, (outW - 2).toFloat()),
+                ((fy0 - top) * scale).coerceIn(1f, (outH - 2).toFloat()),
+                ((fx1 - left) * scale).coerceIn(2f, (outW - 1).toFloat()),
+                ((fy1 - top) * scale).coerceIn(2f, (outH - 1).toFloat())
+            )
+            val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = Color.rgb(255, 68, 68)
+                strokeWidth = 3f
+            }
+            canvas.drawRect(boxRect, outline)
+            ByteArrayOutputStream(24 * 1024).use { bos ->
+                out.compress(Bitmap.CompressFormat.JPEG, 86, bos)
+                bos.toByteArray()
+            }
+        } finally {
+            out.recycle()
+        }
+    }
+
     private fun fitCenterRect(srcW: Int, srcH: Int, left: Float, top: Float, maxW: Float, maxH: Float): RectF {
         val sw = srcW.coerceAtLeast(1).toFloat()
         val sh = srcH.coerceAtLeast(1).toFloat()

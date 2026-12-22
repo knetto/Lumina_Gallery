@@ -2797,7 +2797,7 @@ class SmartRecognitionTest {
         bank = FaceClusteringEngine.updatePrototypeBank(bank, cosplay, FaceClusteringEngine.FaceAgeBand.STANDARD, now + 3_600_000L)
         bank = FaceClusteringEngine.updatePrototypeBank(bank, sunglasses, FaceClusteringEngine.FaceAgeBand.STANDARD, now + 7_200_000L)
 
-        assertEquals(18, FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
+        assertEquals(32, FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
         assertEquals("Distinct everyday, cosplay, and sunglasses looks should stay crisp separate sub-prototypes", 3, bank.size)
         assertTrue(bank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, everyday) > 0.99f })
         assertTrue(bank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, cosplay) > 0.99f })
@@ -4464,11 +4464,11 @@ class SmartRecognitionTest {
             return FaceClusteringEngine.l2Normalize(v)
         }
 
-        // ── #1: 18-Prototype Bank + Top-K Consensus Bonus (512-dim ArcFace #7) ──
-        assertEquals(18, FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
-        assertEquals(16, FaceClusteringEngine.MAX_PROTOTYPES_PER_PET)
+        // ── #1: 32-Prototype Bank + Top-K Consensus Bonus (512-dim ArcFace #7) ──
+        assertEquals(32, FaceClusteringEngine.MAX_PROTOTYPES_PER_PERSON)
+        assertEquals(24, FaceClusteringEngine.MAX_PROTOTYPES_PER_PET)
         var bank = emptyList<FaceClusteringEngine.FacePrototype>()
-        for (k in 0 until 18) {
+        for (k in 0 until 32) {
             bank = FaceClusteringEngine.updatePrototypeBank(
                 existing = bank,
                 newEmbedding = basis512(k to 1f),
@@ -4476,9 +4476,9 @@ class SmartRecognitionTest {
                 photoEpochMs = 1_700_000_000_000L + k * 86_400_000L
             )
         }
-        assertEquals("Human prototype bank must expand up to 18 distinct looks", 18, bank.size)
+        assertEquals("Human prototype bank must expand up to 32 distinct looks", 32, bank.size)
         val roundTrippedProtos = FaceClusteringEngine.decodePrototypes(FaceClusteringEngine.encodePrototypes(bank))
-        assertEquals("All 18 prototypes must survive binary encode/decode", 18, roundTrippedProtos.size)
+        assertEquals("All 32 prototypes must survive binary encode/decode", 32, roundTrippedProtos.size)
 
         // Tough candid shot with rawSim ~ 0.445 against 4 prototypes (just below 0.46 ArcFace base):
         // 1-prototype cluster rejects, while rich 4-prototype established cluster matches via Top-K consensus!

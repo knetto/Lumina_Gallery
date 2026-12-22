@@ -84,6 +84,86 @@ object MediaDateResolver {
         """(?i)^(?:FB_IMG_|IMG_|VID_|mmexport|wx_camera_)?(1[1-8]\d{11})(?:[^0-9].*)?$"""
     )
 
+    // Standalone 4-digit year (or YYYY-MM) inside folder/album names such as "Wintersport 2015",
+    // "2018 Vakantie", "2014-07 Frankrijk" — ignores 5+ digit numbers & camera model codes.
+    private val FOLDER_YEAR_MONTH_REGEX = Regex(
+        """(?<![A-Za-z0-9])((?:19|20)\d{2})[-_./](0[1-9]|1[0-2])(?![0-9])"""
+    )
+    private val FOLDER_YEAR_ONLY_REGEX = Regex(
+        """(?<![A-Za-z0-9])((?:19|20)\d{2})(?![A-Za-z0-9])"""
+    )
+
+    data class BatchUploadDateProbe(
+        val itemId: String,
+        val epochMs: Long,
+        val hasVerifiedCaptureDate: Boolean
+    )
+
+    /**
+     * Parses a clear standalone year (or YYYY-MM) hint from an album / Drive folder name when a
+     * photo has no EXIF capture date and no date in its filename (e.g. `"Wintersport 2015"` ->
+     * mid-year 2015, `"2014-07 Frankrijk"` -> 2014-07-15). Returns `null` if no unambiguous year
+     * in `[1995..currentYear]` is present.
+     */
+    fun parseFolderYearHint(
+        folderName: String?,
+        zone: ZoneId = ZoneId.systemDefault(),
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): Long? {
+        val raw = folderName?.trim().orEmpty()
+        if (raw.length < 4) return null
+        val maxAllowedMs = nowEpochMs + FUTURE_TOLERANCE_MS
+        val maxYear = Instant.ofEpochMilli(maxAllowedMs).atZone(zone).year
+        FOLDER_YEAR_MONTH_REGEX.find(raw)?.let { m ->
+            val year = m.groupValues[1].toInt()
+            val month = m.groupValues[2].toInt()
+            buildEpochMs(year, month, 15, 12, 0, 0, zone, maxYear, maxAllowedMs)?.let { return it }
+        }
+        FOLDER_YEAR_ONLY_REGEX.find(raw)?.let { m ->
+            val year = m.groupValues[1].toInt()
+            buildEpochMs(year, 7, 1, 12, 0, 0, zone, maxYear, maxAllowedMs)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * O(N) detector for synthetic cloud/transfer batch-upload timestamp spikes (e.g. 150+ undated
+     * Google Drive photos uploaded together on May 27–28, 2025, all receiving `createdTime` within
+     * seconds of each other). Returns the set of item IDs whose `epochMs` sits inside an hourly
+     * bucket containing `>= minBatchCount` unverified fallback timestamps so AI clustering treats
+     * them as date-unknown (or folder-year hinted) instead of faking 0–60s bursts!
+     */
+    fun detectSyntheticBatchUploadItemIds(
+        probes: List<BatchUploadDateProbe>,
+        minBatchCount: Int = 20
+    ): Set<String> {
+        if (probes.size < minBatchCount) return emptySet()
+        val hourCounts = HashMap<Long, Int>()
+        for (p in probes) {
+            if (p.hasVerifiedCaptureDate || p.epochMs <= 0L) continue
+            val hourBucket = p.epochMs / 3_600_000L
+            hourCounts[hourBucket] = (hourCounts[hourBucket] ?: 0) + 1
+        }
+        if (hourCounts.isEmpty()) return emptySet()
+        val syntheticHours = HashSet<Long>()
+        for ((hour, count) in hourCounts) {
+            if (count >= minBatchCount) {
+                syntheticHours.add(hour)
+                // Also absorb adjacent rollover hour if a multi-hour upload spanned the hour mark
+                if ((hourCounts[hour - 1L] ?: 0) >= minBatchCount / 3) syntheticHours.add(hour - 1L)
+                if ((hourCounts[hour + 1L] ?: 0) >= minBatchCount / 3) syntheticHours.add(hour + 1L)
+            }
+        }
+        if (syntheticHours.isEmpty()) return emptySet()
+        val out = HashSet<String>()
+        for (p in probes) {
+            if (!p.hasVerifiedCaptureDate && p.epochMs > 0L && (p.epochMs / 3_600_000L) in syntheticHours) {
+                out.add(p.itemId)
+            }
+        }
+        return out
+    }
+
     fun resolveEffectiveTimestamp(
         fileName: String,
         mediaStoreDateTakenMs: Long,

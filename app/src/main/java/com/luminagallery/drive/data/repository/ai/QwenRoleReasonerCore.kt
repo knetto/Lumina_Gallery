@@ -1005,6 +1005,76 @@ object QwenRoleReasonerCore {
 
     const val PAIR_JUDGE_GRAMMAR = """root ::= "{\"same\":\"" ("yes" | "no") "\"}" """
 
+    const val POSTER_JUDGE_SYSTEM_PROMPT =
+        "Look closely at the face inside the red frame and its surrounding context. " +
+            "Is this a real live human being present in the photographed scene, " +
+            "OR is it a printed poster, painting, drawing, book cover, statue, billboard, TV/monitor screen, or photo-of-a-photo? " +
+            "Reply with JSON only."
+
+    const val POSTER_JUDGE_GRAMMAR = """root ::= "{\"real\":\"" ("yes" | "no") "\"}" """
+
+    /**
+     * Parses `{"real":"yes"|"no"}` plus optional token logprobs into calibrated `P(real_person) in 0..1`.
+     */
+    fun parsePosterJudgeLogprobsResponse(
+        content: String,
+        logprobsContent: JsonArray?
+    ): Float? {
+        if (logprobsContent != null) {
+            var sawRealKey = false
+            for (el in logprobsContent) {
+                val obj = el as? JsonObject ?: continue
+                val tok = (obj["token"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val clean = tok.trim().trim('"').lowercase(Locale.US)
+                if (clean.contains("real")) {
+                    sawRealKey = true
+                    continue
+                }
+                if (sawRealKey && (clean == "yes" || clean == "no")) {
+                    val topArr = obj["top_logprobs"] as? JsonArray
+                    var lpYes = Float.NEGATIVE_INFINITY
+                    var lpNo = Float.NEGATIVE_INFINITY
+                    if (topArr != null) {
+                        for (tEl in topArr) {
+                            val tObj = tEl as? JsonObject ?: continue
+                            val tt = (tObj["token"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                                .trim().trim('"').lowercase(Locale.US)
+                            val lp = (tObj["logprob"] as? JsonPrimitive)?.doubleOrNull?.toFloat() ?: continue
+                            when (tt) {
+                                "yes" -> if (lp > lpYes) lpYes = lp
+                                "no" -> if (lp > lpNo) lpNo = lp
+                            }
+                        }
+                    }
+                    if (lpYes.isFinite() && lpNo.isFinite()) {
+                        val diff = (lpYes - lpNo).coerceIn(-20f, 20f)
+                        return (1f / (1f + exp(-diff))).coerceIn(0f, 1f)
+                    }
+                    return if (clean == "yes") 0.85f else 0.15f
+                }
+            }
+        }
+        val low = content.lowercase(Locale.US)
+        return when {
+            POSTER_REAL_YES_REGEX.containsMatchIn(low) -> 0.85f
+            POSTER_REAL_NO_REGEX.containsMatchIn(low) -> 0.15f
+            else -> null
+        }
+    }
+
+    /**
+     * Ultra-conservative decision rule for removing an uncurated small cluster (`sampleCount <= 4`)
+     * flagged as a poster/painting/TV screen by Qwen3.5-2B: EVERY inspected crop must score
+     * `P(real_person) <= 0.18` with average `<= 0.14` so real people photographed near posters
+     * are NEVER deleted!
+     */
+    fun shouldRemovePrintedFaceCluster(pRealValues: List<Float>): Boolean {
+        val valid = pRealValues.filter { it in 0f..1f }
+        if (valid.isEmpty()) return false
+        val mean = valid.sum() / valid.size.toFloat()
+        return valid.all { it <= 0.18f } && mean <= 0.14f
+    }
+
     enum class PairJudgeVerdict {
         AUTO_MERGE,
         SUPPRESS_PROMPT,
@@ -1095,6 +1165,8 @@ object QwenRoleReasonerCore {
     private val CODE_FENCE_START_REGEX = Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE)
     private val PAIR_YES_REGEX = Regex("\"same\"\\s*:\\s*\"yes\"")
     private val PAIR_NO_REGEX = Regex("\"same\"\\s*:\\s*\"no\"")
+    private val POSTER_REAL_YES_REGEX = Regex("\"real\"\\s*:\\s*\"yes\"")
+    private val POSTER_REAL_NO_REGEX = Regex("\"real\"\\s*:\\s*\"no\"")
     private val CODE_FENCE_END_REGEX = Regex("\\s*```$")
     private val TRAILING_COMMA_REGEX = Regex(",\\s*\\}")
     private val FIRST_INT_REGEX = Regex("\\d+")

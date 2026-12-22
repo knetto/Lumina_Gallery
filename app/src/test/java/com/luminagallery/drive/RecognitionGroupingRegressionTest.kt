@@ -2244,4 +2244,170 @@ class RecognitionGroupingRegressionTest {
         )
         assertEquals(listOf("school_crowd_kid"), demoted.map { it.personId })
     }
+
+    @Test
+    fun youthLvFaceConsensusProtectsLookalikesAndMergesConfirmedSameChild() {
+        val t0 = 1_748_000_000_000L
+        val vKid = unitAxis(512, 5)
+        val vSameKid = unitAxis(512, 5, sim = 0.54f, altAxis = 6) // below single-model child auto threshold
+        val vRivalKid = unitAxis(512, 5, sim = 0.51f, altAxis = 7) // rival within 0.03 -> must block!
+        val vOther = unitAxis(512, 40)
+
+        val kidA = ClusterCandidate(
+            personId = "kid_a", centroid = vKid, sampleCount = 2,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0, maxPhotoEpochMs = t0,
+            exemplarEmbeddings = listOf(vKid)
+        )
+        val kidB = ClusterCandidate(
+            personId = "kid_b", centroid = vSameKid, sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0 + 86_400_000L, maxPhotoEpochMs = t0 + 86_400_000L,
+            exemplarEmbeddings = listOf(vSameKid)
+        )
+        val rivalKid = ClusterCandidate(
+            personId = "kid_rival", centroid = vRivalKid, sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0 + 86_400_000L, maxPhotoEpochMs = t0 + 86_400_000L,
+            exemplarEmbeddings = listOf(vRivalKid)
+        )
+        val other = ClusterCandidate(
+            personId = "kid_other", centroid = vOther, sampleCount = 2,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0, maxPhotoEpochMs = t0,
+            exemplarEmbeddings = listOf(vOther)
+        )
+
+        val clearCands = FaceClusteringEngine.findLvFaceYouthConsolidationCandidates(listOf(kidA, kidB, other))
+        assertEquals(1, clearCands.size)
+        assertEquals("kid_a", clearCands[0].targetPersonId)
+        assertEquals("kid_b", clearCands[0].sourcePersonId)
+
+        // Rival lookalike within 0.085 margin must block LVFace youth candidate!
+        assertTrue(
+            "Ambiguous youth rival near-tie must block LVFace youth candidate",
+            FaceClusteringEngine.findLvFaceYouthConsolidationCandidates(listOf(kidA, kidB, rivalKid)).isEmpty()
+        )
+
+        // Strict ViT + CNN consensus: strong ViT (0.58) merges; weak ViT (0.49) stays separate!
+        assertTrue(FaceClusteringEngine.shouldAutoMergeYouthWithLvFaceConsensus(0.54f, 0.58f))
+        assertTrue(!FaceClusteringEngine.shouldAutoMergeYouthWithLvFaceConsensus(0.54f, 0.49f))
+        assertTrue(FaceClusteringEngine.shouldAutoMergeYouthWithLvFaceConsensus(0.52f, 0.53f, sharedCompanions = 2))
+        // Infants require stricter consensus (0.60 ViT)
+        assertTrue(!FaceClusteringEngine.shouldAutoMergeYouthWithLvFaceConsensus(0.54f, 0.57f, isInfant = true))
+        assertTrue(FaceClusteringEngine.shouldAutoMergeYouthWithLvFaceConsensus(0.56f, 0.62f, isInfant = true))
+    }
+
+    @Test
+    fun syntheticDriveBatchUploadGuardFolderYearHintsAnd32EraPrototypesWork() {
+        val batchHourEpoch = 1_748_353_400_000L // May 27, 2025 upload hour
+        val probes = buildList {
+            // 25 undated Drive files all uploaded in the same hour -> synthetic!
+            for (i in 0 until 25) {
+                add(com.luminagallery.drive.data.local.MediaDateResolver.BatchUploadDateProbe("drive_$i", batchHourEpoch + i * 2_000L, false))
+            }
+            // 1 real EXIF file in that same hour -> NOT synthetic!
+            add(com.luminagallery.drive.data.local.MediaDateResolver.BatchUploadDateProbe("exif_real", batchHourEpoch + 5_000L, true))
+            // 2 undated files in a completely different month -> NOT a batch spike!
+            add(com.luminagallery.drive.data.local.MediaDateResolver.BatchUploadDateProbe("normal_1", batchHourEpoch - 60L * 86_400_000L, false))
+            add(com.luminagallery.drive.data.local.MediaDateResolver.BatchUploadDateProbe("normal_2", batchHourEpoch - 60L * 86_400_000L, false))
+        }
+        val synthetic = com.luminagallery.drive.data.local.MediaDateResolver.detectSyntheticBatchUploadItemIds(probes)
+        assertEquals(25, synthetic.size)
+        assertTrue("drive_0" in synthetic)
+        assertTrue("exif_real" !in synthetic)
+        assertTrue("normal_1" !in synthetic)
+
+        // Folder-name year hints
+        val winter2015 = com.luminagallery.drive.data.local.MediaDateResolver.parseFolderYearHint("Wintersport 2015")
+        val july2014 = com.luminagallery.drive.data.local.MediaDateResolver.parseFolderYearHint("2014-07 Frankrijk")
+        val noYear = com.luminagallery.drive.data.local.MediaDateResolver.parseFolderYearHint("Camera Roll")
+        assertTrue("Folder 'Wintersport 2015' must yield 2015 epoch", winter2015 != null && winter2015 > 1_420_000_000_000L)
+        assertTrue("Folder '2014-07 Frankrijk' must yield July 2014 epoch", july2014 != null && july2014 < winter2015!!)
+        assertNull("Folder without year must return null", noYear)
+
+        // Era-balanced 32-prototype bank protects 2017 era when 2025-2026 selfies fill all 32 slots!
+        val year2017 = 1_500_000_000_000L
+        val year2026 = 1_780_000_000_000L
+        val oldEraVec = unitAxis(512, 0)
+        var bank = listOf(
+            FacePrototype(oldEraVec, FaceClusteringEngine.FaceAgeBand.STANDARD, year2017, year2017, sampleCount = 2)
+        )
+        for (k in 1..34) {
+            // 34 distinct 2026 looks -> bank stays capped at 32 and preserves 2017 era prototype!
+            val vec2026 = unitAxis(512, k, sim = 0.85f, altAxis = k + 50)
+            bank = FaceClusteringEngine.updatePrototypeBank(
+                existing = bank,
+                newEmbedding = vec2026,
+                ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+                photoEpochMs = year2026 + k * 86_400_000L
+            )
+        }
+        assertEquals(32, bank.size)
+        assertTrue(
+            "2017 era prototype must survive when 2026 selfies compact among themselves",
+            bank.any { FaceClusteringEngine.cosineSimilarity(it.embedding, oldEraVec) >= 0.98f }
+        )
+    }
+
+    @Test
+    fun hybridRabbitCoatBoostBimodalClusterDetectionAndQwenPosterPolicyWork() {
+        val coatA = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 0)
+        val coatB = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 1)
+        val spatA = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 0)
+        val spatB = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 1)
+        val visA = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 0)
+        val visB = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 1)
+        val headA = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0)
+        val headMatch = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.723f, altAxis = 1)
+
+        // Exact 10k audit PET_RABBIT split: raw ~ 0.757, head = 0.723, coat = 0.870, spat = 0.850 -> must auto-merge!
+        val rab1 = buildHybridCatVector(coatA, coatB, 1f, spatA, spatB, 1f, visA, visB, 1f)
+        val rab2 = buildHybridCatVector(coatA, coatB, 0.870f, spatA, spatB, 0.850f, visA, visB, 0.750f)
+        val rClusterA = ClusterCandidate(
+            personId = "rab_3", centroid = rab1, sampleCount = 3,
+            entityKind = PersonClusterEntity.KIND_PET_RABBIT, photoIds = setOf("r1", "r2", "r3"),
+            petHeadCentroid = headA
+        )
+        val rClusterB = ClusterCandidate(
+            personId = "rab_1", centroid = rab2, sampleCount = 1,
+            entityKind = PersonClusterEntity.KIND_PET_RABBIT, photoIds = setOf("r4"),
+            petHeadCentroid = headMatch
+        )
+        assertEquals(
+            "Hybrid PET_RABBIT split at raw~0.757, head=0.723, coat=0.870 must auto-consolidate",
+            1,
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(rClusterA, rClusterB)).size
+        )
+
+        // Bimodal mixed-cluster catch: 12 main-person faces + 3 unbridged wrong-person faces (distinct
+        // person at cosine 0.20 to main, matching each other at 1.0 -> LOO simToCore ~ 0.349 < 0.37)
+        // MUST be surfaced in findUncertainFacesInCluster!
+        val vMain = unitAxis(512, 10)
+        val vWrong = unitAxis(512, 10, sim = 0.20f, altAxis = 11)
+        val mixedFaces = buildList {
+            for (i in 0 until 12) {
+                add(FaceClusteringEngine.ClusterMemberFace("m_$i", "im_$i", vMain, 0.85f, isUserConfirmed = false))
+            }
+            for (i in 0 until 3) {
+                add(FaceClusteringEngine.ClusterMemberFace("w_$i", "iw_$i", vWrong, 0.80f, isUserConfirmed = false))
+            }
+        }
+        val uncertain = FaceClusteringEngine.findUncertainFacesInCluster(mixedFaces)
+        assertTrue(
+            "Unbridged 3-photo wrong-person minority sub-cluster must surface in uncertain audit: $uncertain",
+            uncertain.any { it.faceId.startsWith("w_") }
+        )
+
+        // Qwen poster/printed-face verifier conservative policy
+        assertTrue(QwenRoleReasonerCore.shouldRemovePrintedFaceCluster(listOf(0.06f, 0.11f)))
+        assertTrue(!QwenRoleReasonerCore.shouldRemovePrintedFaceCluster(listOf(0.08f, 0.45f)))
+        assertTrue(!QwenRoleReasonerCore.shouldRemovePrintedFaceCluster(emptyList()))
+        assertEquals(0.85f, QwenRoleReasonerCore.parsePosterJudgeLogprobsResponse("{\"real\":\"yes\"}", null)!!, 1e-4f)
+        assertEquals(0.15f, QwenRoleReasonerCore.parsePosterJudgeLogprobsResponse("{\"real\":\"no\"}", null)!!, 1e-4f)
+    }
 }
