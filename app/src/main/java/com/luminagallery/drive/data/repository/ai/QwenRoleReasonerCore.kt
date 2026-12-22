@@ -1136,8 +1136,11 @@ object QwenRoleReasonerCore {
      *  - Cross-age / multi-year bridges -> ALWAYS `KEEP_FOR_USER` (user controls life-stage merges).
      *  - Youth pairs (`isYouthPair = true`) -> NEVER auto-merge silently (suppress on confident NO,
      *    otherwise keep for explicit user confirmation so lookalike toddlers/children stay safe).
-     *  - Same-age adult humans / same-species pets -> auto-merge only at high confidence, suppress
-     *    only on confident mismatch.
+     *  - Multi-photo established pet pairs (`minCount >= 3`) OR pets with disagreeing CIE-LAB coat
+     *    histograms (`petCoatSim < 0.80`) -> NEVER auto-merge silently via 2B VLM (prevents a
+     *    black-and-white tuxedo cat and brown-tabby-and-white cat from ever fusing!).
+     *  - Same-age adult humans / coat-compatible pet splits -> auto-merge only at high confidence,
+     *    suppress only on confident mismatch.
      */
     fun decidePairJudgeVerdict(
         pSame: Float,
@@ -1145,7 +1148,9 @@ object QwenRoleReasonerCore {
         isCrossAgeOrMultiYearBridge: Boolean,
         rawSim: Float,
         hasSamePhotoConflict: Boolean,
-        isYouthPair: Boolean = false
+        isYouthPair: Boolean = false,
+        petCoatSim: Float? = null,
+        isEstablishedMultiPetPair: Boolean = false
     ): PairJudgeVerdict {
         if (hasSamePhotoConflict) return PairJudgeVerdict.SUPPRESS_PROMPT
         if (pSame !in 0f..1f) return PairJudgeVerdict.KEEP_FOR_USER
@@ -1153,7 +1158,14 @@ object QwenRoleReasonerCore {
         if (isYouthPair) {
             return if (pSame <= 0.22f) PairJudgeVerdict.SUPPRESS_PROMPT else PairJudgeVerdict.KEEP_FOR_USER
         }
-        val mergeP = if (isPet) 0.65f else 0.60f
+        if (isPet && (isEstablishedMultiPetPair || (petCoatSim != null && petCoatSim < 0.80f))) {
+            return if (pSame <= 0.22f) PairJudgeVerdict.SUPPRESS_PROMPT else PairJudgeVerdict.KEEP_FOR_USER
+        }
+        val mergeP = when {
+            !isPet -> 0.60f
+            petCoatSim != null && petCoatSim < 0.86f -> 0.78f
+            else -> 0.65f
+        }
         val minRawForMerge = if (isPet) 0.60f else 0.36f
         return when {
             pSame >= mergeP && rawSim >= minRawForMerge -> PairJudgeVerdict.AUTO_MERGE

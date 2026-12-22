@@ -9697,8 +9697,15 @@ object FaceClusteringEngine {
             }
             // Multi-cat households photograph different cats seconds apart in the exact same room/home!
             // Never grant same-room, sequential-filename, venue, or home-geofence boosts to cats when
-            // localized head embeddings visibly disagree (< 0.68) or raw similarity is below floor.
-            if (isCatPair && ((catHeadSim >= 0f && catHeadSim < 0.68f) || rawSim < minPetSceneRaw)) {
+            // localized head embeddings (< 0.72) OR CIE-LAB coat histograms (< 0.80) visibly disagree!
+            val catCoatSim = if (isCatPair && a.centroid.size == b.centroid.size) {
+                PetRecognitionEngine.computePetAppearanceComponents(a.centroid, b.centroid).coatSim
+            } else null
+            if (isCatPair &&
+                ((catHeadSim >= 0f && catHeadSim < 0.72f) ||
+                    (catCoatSim != null && catCoatSim < 0.80f) ||
+                    rawSim < minPetSceneRaw)
+            ) {
                 catContextBlocked = true
             } else if (rawSim >= minPetSceneRaw &&
                 PetRecognitionEngine.passesCoatAndMarkingCompatibility(species, a.centroid, b.centroid, rawSim)
@@ -10041,15 +10048,21 @@ object FaceClusteringEngine {
                 when {
                     species == PetRecognitionEngine.PetSpecies.CAT && isHybridPet -> {
                         // Real 1,376-dim Hybrid DINOv2+MegaDescriptor cats:
-                        // 1) Visible-face same-cat matches reach headSim >= 0.70 (cross-cat stays <= 0.63).
+                        // 1) Visible-face same-cat matches require BOTH crisp head (>= 0.72) AND matching
+                        //    coat (>= 0.78) so bicolor cats (black-and-white vs brown-tabby-and-white at
+                        //    coat=0.716) NEVER get boosted!
                         // 2) Strong coat+spatial with corroborating head (>= 0.655) bridges overhead poses.
                         // 3) Extreme coat+spatial lock (>= 0.90 / >= 0.88) at raw >= 0.650 bridges rare
                         //    overhead/garden shots of an established tabby (cross-cat at coat>=0.90 stays <= 0.56).
                         // 4) Curled-up headless back views (headSim unavailable or < 0.44) require very
-                        //    strong coat (>= 0.875) + spatial (>= 0.795) so bicolor different cats with
-                        //    visible disagreeing faces (headSim 0.44..0.645) NEVER receive coatBoost!
+                        //    strong coat (>= 0.875) + spatial (>= 0.795).
+                        // 5) Active coat-mismatch penalty (-0.065) whenever coatSim <= 0.77 without strong
+                        //    visual/head lock — cleanly separates household bicolor cats (0.701 -> 0.636)!
                         when {
-                            headSim >= 0.70f && coat >= 0.55f && rawBest >= 0.655f -> 0.065f
+                            comp.coatSim != null && comp.coatSim <= 0.77f && rawBest < 0.80f &&
+                                (headSim < 0f || headSim < 0.76f) -> -0.065f
+                            headSim >= 0.76f && coat >= 0.55f && rawBest >= 0.655f -> 0.065f
+                            headSim >= 0.72f && coat >= 0.78f && rawBest >= 0.655f -> 0.065f
                             coat >= 0.84f && spatial >= 0.78f && headSim >= 0.655f && rawBest >= 0.625f -> 0.090f
                             coat >= 0.90f && spatial >= 0.88f && rawBest >= 0.650f -> 0.105f
                             coat >= 0.875f && spatial >= 0.795f && (headSim < 0f || headSim < 0.44f) && rawBest >= 0.605f -> 0.110f
@@ -11613,8 +11626,28 @@ object FaceClusteringEngine {
             if (targetEval.wasNegativeVeto) continue
             if (!isHuman) {
                 val petSpecies = PetRecognitionEngine.PetSpecies.fromEntityKind(target.entityKind)
-                if (!PetRecognitionEngine.passesCoatAndMarkingCompatibility(petSpecies, face.embedding, target.centroid, targetEval.rawSim)) {
+                val comp = PetRecognitionEngine.computePetAppearanceComponents(face.embedding, target.centroid)
+                if (!PetRecognitionEngine.passesCoatAndMarkingCompatibility(petSpecies, comp, targetEval.rawSim)) {
                     continue
+                }
+                if (petSpecies == PetRecognitionEngine.PetSpecies.CAT &&
+                    PetRecognitionEngine.isHybridPetEmbedding(face.embedding.size) &&
+                    comp.coatSim != null && comp.coatSim <= 0.77f && targetEval.rawSim < 0.80f
+                ) {
+                    val headSim = if (face.petHeadEmbedding != null &&
+                        face.petHeadEmbedding.size == PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS
+                    ) {
+                        var bestH = target.petHeadCentroid
+                            ?.takeIf { it.size == face.petHeadEmbedding.size }
+                            ?.let { cosineSimilarity(face.petHeadEmbedding, it) } ?: -1f
+                        for (hp in target.petHeadPrototypes) {
+                            if (hp.size == face.petHeadEmbedding.size) {
+                                bestH = maxOf(bestH, cosineSimilarity(face.petHeadEmbedding, hp))
+                            }
+                        }
+                        bestH
+                    } else -1f
+                    if (headSim < 0.76f) continue
                 }
             }
             if (targetEval.rawSim < minRawSim || targetEval.effectiveSim < minEffSim) continue
@@ -11869,6 +11902,127 @@ object FaceClusteringEngine {
             .sortedBy { it.similarity }
             .distinctBy { it.itemId }
             .take(cap)
+    }
+
+    /**
+     * Detects when an uncurated, unnamed `PET_CAT` cluster accidentally fused two differently
+     * colored household cats (e.g. a brown-grey tabby and a black-and-white tuxedo cat) by running
+     * coat+visual 2-means clustering seeded at the most coat-divergent pair.
+     *
+     * Returns `(keepFaceIds, splitOutFaceIds)` ONLY when ALL strict separation guards pass:
+     *  - At least 6 unconfirmed hybrid/dino cat faces with real CIE-LAB coat histograms (`>= 3` per half)
+     *  - Inter-cluster CIE-LAB coat similarity `< 0.78` AND inter-cluster visual centroid `< 0.74`
+     *  - Both halves are strongly self-coherent in coat color (`meanCoat >= interCoat + 0.08`)
+     * Never splits a single real cat photographed across warm/cool lighting!
+     */
+    fun findBimodalCatClusterSplit(
+        faces: List<ClusterMemberFace>
+    ): Pair<List<String>, List<String>>? {
+        val valid = faces.filter {
+            it.embedding.isNotEmpty() && PetRecognitionEngine.isDinoPetEmbedding(it.embedding.size)
+        }
+        if (valid.size < 6) return null
+        val dim = valid.groupingBy { it.embedding.size }.eachCount().maxByOrNull { it.value }?.key ?: return null
+        val sameDim = valid.filter { it.embedding.size == dim }
+        if (sameDim.size < 6) return null
+        val n = sameDim.size
+        val units = Array(n) { l2Normalize(sameDim[it].embedding) }
+        val coatStart = PetRecognitionEngine.PET_BREED_SLOTS
+        val coatLen = PetRecognitionEngine.PET_COAT_SLOTS
+        val coatUnits = Array(n) { i ->
+            val slice = FloatArray(coatLen) { k -> units[i][coatStart + k] }
+            val norm = l2Normalize(slice)
+            var sumSq = 0f
+            for (v in norm) sumSq += v * v
+            if (sumSq > 0.5f) norm else null
+        }
+        if (coatUnits.count { it != null } < 6) return null
+
+        // 1. Find most coat-divergent pair (with bounded visual agreement) as 2-means seeds
+        var seedA = -1
+        var seedB = -1
+        var minCoat = Float.MAX_VALUE
+        for (i in 0 until n) {
+            val ca = coatUnits[i] ?: continue
+            for (j in (i + 1) until n) {
+                val cb = coatUnits[j] ?: continue
+                val cs = dotFloat(ca, cb)
+                if (cs < minCoat) {
+                    minCoat = cs
+                    seedA = i
+                    seedB = j
+                }
+            }
+        }
+        if (seedA < 0 || seedB < 0 || minCoat >= 0.74f) return null
+
+        // 2. Run 6 iterations of coat+visual 2-means clustering
+        var centA = units[seedA].copyOf()
+        var centB = units[seedB].copyOf()
+        var coatCentA = coatUnits[seedA]!!.copyOf()
+        var coatCentB = coatUnits[seedB]!!.copyOf()
+        val assign = IntArray(n)
+        repeat(6) {
+            val sumA = FloatArray(dim)
+            val sumB = FloatArray(dim)
+            val cSumA = FloatArray(coatLen)
+            val cSumB = FloatArray(coatLen)
+            var cntA = 0
+            var cntB = 0
+            for (i in 0 until n) {
+                val visA = dotFloat(units[i], centA)
+                val visB = dotFloat(units[i], centB)
+                val cu = coatUnits[i]
+                val sA = if (cu != null) 0.55f * dotFloat(cu, coatCentA) + 0.45f * visA else visA
+                val sB = if (cu != null) 0.55f * dotFloat(cu, coatCentB) + 0.45f * visB else visB
+                if (sA >= sB) {
+                    assign[i] = 0
+                    cntA++
+                    for (d in 0 until dim) sumA[d] += units[i][d]
+                    if (cu != null) for (k in 0 until coatLen) cSumA[k] += cu[k]
+                } else {
+                    assign[i] = 1
+                    cntB++
+                    for (d in 0 until dim) sumB[d] += units[i][d]
+                    if (cu != null) for (k in 0 until coatLen) cSumB[k] += cu[k]
+                }
+            }
+            if (cntA < 3 || cntB < 3) return null
+            centA = l2Normalize(sumA)
+            centB = l2Normalize(sumB)
+            coatCentA = l2Normalize(cSumA)
+            coatCentB = l2Normalize(cSumB)
+        }
+
+        val idxA = (0 until n).filter { assign[it] == 0 }
+        val idxB = (0 until n).filter { assign[it] == 1 }
+        if (idxA.size < 3 || idxB.size < 3) return null
+        // Never split if user explicitly confirmed faces in BOTH halves
+        if (idxA.any { sameDim[it].isUserConfirmed } && idxB.any { sameDim[it].isUserConfirmed }) return null
+
+        val interCoat = dotFloat(coatCentA, coatCentB)
+        val interCent = dotFloat(centA, centB)
+        if (interCoat >= 0.78f || interCent >= 0.74f) return null
+
+        fun meanCoatTo(indices: List<Int>, coatCenter: FloatArray): Float {
+            var sum = 0f
+            var cnt = 0
+            for (idx in indices) {
+                val cu = coatUnits[idx] ?: continue
+                sum += dotFloat(cu, coatCenter)
+                cnt++
+            }
+            return if (cnt > 0) sum / cnt.toFloat() else 0f
+        }
+        val meanCoatA = meanCoatTo(idxA, coatCentA)
+        val meanCoatB = meanCoatTo(idxB, coatCentB)
+        if (meanCoatA < interCoat + 0.08f || meanCoatB < interCoat + 0.08f) return null
+
+        val keepGroup = if (idxA.size >= idxB.size) idxA else idxB
+        val splitGroup = if (idxA.size >= idxB.size) idxB else idxA
+        val keepIds = keepGroup.map { sameDim[it].faceId }
+        val splitIds = splitGroup.map { sameDim[it].faceId }
+        return keepIds to splitIds
     }
 
     /**
@@ -13901,8 +14055,28 @@ object FaceClusteringEngine {
                 var eff = maxOf(qeSim, protoMax)
                 if (!isHumanFace) {
                     val species = PetRecognitionEngine.PetSpecies.fromEntityKind(anchor.entityKind)
-                    if (!PetRecognitionEngine.passesCoatAndMarkingCompatibility(species, face.embedding, anchor.centroid, eff)) {
+                    val comp = PetRecognitionEngine.computePetAppearanceComponents(face.embedding, anchor.centroid)
+                    if (!PetRecognitionEngine.passesCoatAndMarkingCompatibility(species, comp, eff)) {
                         continue
+                    }
+                    if (species == PetRecognitionEngine.PetSpecies.CAT &&
+                        PetRecognitionEngine.isHybridPetEmbedding(face.embedding.size) &&
+                        comp.coatSim != null && comp.coatSim <= 0.77f && eff < 0.80f
+                    ) {
+                        val headSim = if (face.petHeadEmbedding != null &&
+                            face.petHeadEmbedding.size == PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS
+                        ) {
+                            var bestH = anchor.petHeadCentroid
+                                ?.takeIf { it.size == face.petHeadEmbedding.size }
+                                ?.let { cosineSimilarity(face.petHeadEmbedding, it) } ?: -1f
+                            for (hp in anchor.petHeadPrototypes) {
+                                if (hp.size == face.petHeadEmbedding.size) {
+                                    bestH = maxOf(bestH, cosineSimilarity(face.petHeadEmbedding, hp))
+                                }
+                            }
+                            bestH
+                        } else -1f
+                        if (headSim < 0.76f) continue
                     }
                     if (species == PetRecognitionEngine.PetSpecies.DOG &&
                         face.embedding.size == PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM

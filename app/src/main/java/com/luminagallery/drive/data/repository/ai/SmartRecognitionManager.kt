@@ -1000,13 +1000,23 @@ class SmartRecognitionManager(
             if (pSame == null) continue
             judgedCount++
 
+            val petCoatSim = if (pA.isPet && pB.isPet) {
+                val cA = FaceClusteringEngine.decodeEmbedding(pA.centroidBlob)
+                val cB = FaceClusteringEngine.decodeEmbedding(pB.centroidBlob)
+                if (cA.isNotEmpty() && cA.size == cB.size) {
+                    PetRecognitionEngine.computePetAppearanceComponents(cA, cB).coatSim
+                } else null
+            } else null
+            val isEstablishedMultiPetPair = pA.isPet && pB.isPet && minOf(pA.sampleCount, pB.sampleCount) >= 3
             val verdict = QwenRoleReasonerCore.decidePairJudgeVerdict(
                 pSame = pSame,
                 isPet = pA.isPet,
                 isCrossAgeOrMultiYearBridge = false,
                 rawSim = sug.similarity,
                 hasSamePhotoConflict = false,
-                isYouthPair = isYouthPair
+                isYouthPair = isYouthPair,
+                petCoatSim = petCoatSim,
+                isEstablishedMultiPetPair = isEstablishedMultiPetPair
             )
             when (verdict) {
                 QwenRoleReasonerCore.PairJudgeVerdict.AUTO_MERGE -> {
@@ -19759,6 +19769,72 @@ class SmartRecognitionManager(
         }
     }
 
+    /**
+     * One-time upgrade repair that cleanly separates any uncurated, unnamed `PET_CAT` cluster that
+     * accidentally fused two differently colored household cats (e.g. a brown-grey tabby and a
+     * black-and-white tuxedo cat). Never touches named, favorited, or user-combined cat groups.
+     */
+    private suspend fun autoSplitBimodalMergedCatClustersLocked(): Int {
+        val catClusters = smartDao.getAllPersons().filter { p ->
+            !p.isHidden &&
+                !p.isFavorite &&
+                p.name.isBlank() &&
+                p.memoryId == null &&
+                p.entityKind == PersonClusterEntity.KIND_PET_CAT &&
+                p.sampleCount >= 6
+        }
+        if (catClusters.isEmpty()) return 0
+        var splitCount = 0
+        val now = System.currentTimeMillis()
+        for (cat in catClusters) {
+            val faces = smartDao.getFacesForPerson(cat.personId).filterNot { it.isExcludedByUser }
+            val memberFaces = faces.mapNotNull { f ->
+                val emb = FaceClusteringEngine.decodeEmbedding(f.embeddingBlob)
+                if (emb.isEmpty()) null else FaceClusteringEngine.ClusterMemberFace(
+                    faceId = f.faceId,
+                    itemId = f.itemId,
+                    embedding = emb,
+                    qualityScore = f.qualityScore,
+                    isUserConfirmed = f.isUserConfirmed || isUserPlacedFace(f.faceId)
+                )
+            }
+            val (_, splitIds) = FaceClusteringEngine.findBimodalCatClusterSplit(memberFaces) ?: continue
+            val seedFace = faces.firstOrNull { it.faceId in splitIds } ?: continue
+            val newId = "person_${UUID.randomUUID().toString().take(12)}"
+            database.withTransaction {
+                val live = smartDao.getPersonById(cat.personId) ?: return@withTransaction
+                if (live.name.isNotBlank() || live.isFavorite || live.memoryId != null) return@withTransaction
+                smartDao.upsertPerson(
+                    PersonClusterEntity(
+                        personId = newId,
+                        name = "",
+                        isHidden = false,
+                        isFavorite = false,
+                        coverFaceId = seedFace.faceId,
+                        coverPhotoId = seedFace.itemId,
+                        coverCropPath = seedFace.cropPath,
+                        centroidBlob = seedFace.embeddingBlob,
+                        sampleCount = splitIds.size,
+                        updatedAtEpochMs = now,
+                        entityKind = PersonClusterEntity.KIND_PET_CAT,
+                        ageBand = PersonClusterEntity.AGE_STANDARD,
+                        minPhotoEpochMs = seedFace.photoEpochMs,
+                        maxPhotoEpochMs = seedFace.photoEpochMs
+                    )
+                )
+                for (fid in splitIds) {
+                    smartDao.reassignSingleFace(fid, newId)
+                }
+                recalculateClusterAfterRemoval(cat.personId)
+                recalculateClusterAfterRemoval(newId)
+            }
+            clusterMutationEpoch.incrementAndGet()
+            splitCount++
+            Log.i(TAG, "Auto-split bimodal cat cluster ${cat.personId} -> separated ${splitIds.size} face(s) into $newId")
+        }
+        return splitCount
+    }
+
     /** Recheck existing people and pets with the updated grouping rules without a full rescan. */
     private suspend fun consolidateUpgradedGroupingIfNeeded() {
         if (metaPrefs.getInt(KEY_GROUPING_UPGRADE_CONSOLIDATE_VERSION, 0) >= CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION) {
@@ -19786,6 +19862,9 @@ class SmartRecognitionManager(
                         clusterMutationEpoch.incrementAndGet()
                     }
                 }
+            }
+            if (prevUpgradeVer < 12) {
+                runCatching { autoSplitBimodalMergedCatClustersLocked() }
             }
             optimizeAllClustersGlobally(alreadyHoldingScanMutex = true)
             metaPrefs.edit()
@@ -26513,7 +26592,7 @@ class SmartRecognitionManager(
         private const val CURRENT_PET_LABEL_SYNC_VERSION = 1
         private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 1
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
-        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 11
+        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 12
         private const val MAX_EXACT_DUPLICATE_CACHE_SIZE = 2_000
         private const val KEY_ARTWORK_STATUE_REVERIFY_VERSION = "artwork_statue_reverify_version"
         private const val CURRENT_ARTWORK_STATUE_REVERIFY_VERSION = 2

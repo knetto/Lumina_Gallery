@@ -2410,4 +2410,102 @@ class RecognitionGroupingRegressionTest {
         assertEquals(0.85f, QwenRoleReasonerCore.parsePosterJudgeLogprobsResponse("{\"real\":\"yes\"}", null)!!, 1e-4f)
         assertEquals(0.15f, QwenRoleReasonerCore.parsePosterJudgeLogprobsResponse("{\"real\":\"no\"}", null)!!, 1e-4f)
     }
+
+    @Test
+    fun householdTabbyAndTuxedoCatsStayStrictlySeparateAcrossConsolidationQwenAndAutoSplit() {
+        val coatA = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 0)
+        val coatB = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 1)
+        val spatA = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 0)
+        val spatB = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 1)
+        val visA = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 0)
+        val visB = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 1)
+        val headA = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0)
+        val headCross = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.695f, altAxis = 1)
+        val t0 = 1_763_659_413_000L
+
+        // Exact real-phone Tabby (n=21) vs Tuxedo (n=5): centroidSim ~ 0.71, headSim = 0.695,
+        // coatSim = 0.716, spatial = 0.853, photographed 37 seconds apart in the same room!
+        val tabbyVec = buildHybridCatVector(coatA, coatB, 1f, spatA, spatB, 1f, visA, visB, 1f)
+        val tuxedoVec = buildHybridCatVector(coatA, coatB, 0.716f, spatA, spatB, 0.853f, visA, visB, 0.690f)
+        val sameScene = ByteArray(768) { if (it == 3) 120.toByte() else 0.toByte() }
+        val tabbyCluster = ClusterCandidate(
+            personId = "tabby_21", centroid = tabbyVec, sampleCount = 21,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            photoIds = setOf("p_t1", "p_t2"),
+            exemplarEmbeddings = listOf(tabbyVec),
+            petHeadCentroid = headA,
+            recentMoments = listOf(RecentPhotoMoment(t0, albumId = "Camera", fileName = "IMG_20261120_182333.jpg", sceneEmbedding = sameScene))
+        )
+        val tuxedoCluster = ClusterCandidate(
+            personId = "tuxedo_5", centroid = tuxedoVec, sampleCount = 5,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            photoIds = setOf("p_x1", "p_x2"),
+            exemplarEmbeddings = listOf(tuxedoVec),
+            petHeadCentroid = headCross,
+            recentMoments = listOf(RecentPhotoMoment(t0 + 37_000L, albumId = "Camera", fileName = "IMG_20261120_182411.jpg", sceneEmbedding = sameScene))
+        )
+
+        // 1. Neither pairwise nor global-graph consolidation may merge Tabby + Tuxedo even 37s apart in same room!
+        assertTrue(
+            "Household Tabby (21) and Tuxedo (5) at coat=0.716 must NEVER auto-consolidate",
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(tabbyCluster, tuxedoCluster)).isEmpty()
+        )
+        assertTrue(
+            "Global graph consolidation must NEVER merge Tabby (21) and Tuxedo (5)",
+            FaceClusteringEngine.findGlobalGraphConsolidationGroups(listOf(tabbyCluster, tuxedoCluster)).isEmpty()
+        )
+
+        // 2. Qwen Pair Judge must NEVER silently AUTO_MERGE two established cats OR any pet with coat < 0.80!
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(
+                pSame = 0.90f, isPet = true, isCrossAgeOrMultiYearBridge = false,
+                rawSim = 0.68f, hasSamePhotoConflict = false,
+                petCoatSim = 0.716f, isEstablishedMultiPetPair = true
+            )
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(
+                pSame = 0.85f, isPet = true, isCrossAgeOrMultiYearBridge = false,
+                rawSim = 0.68f, hasSamePhotoConflict = false,
+                petCoatSim = 0.72f, isEstablishedMultiPetPair = false
+            )
+        )
+        assertEquals(
+            QwenRoleReasonerCore.PairJudgeVerdict.AUTO_MERGE,
+            QwenRoleReasonerCore.decidePairJudgeVerdict(
+                pSame = 0.85f, isPet = true, isCrossAgeOrMultiYearBridge = false,
+                rawSim = 0.68f, hasSamePhotoConflict = false,
+                petCoatSim = 0.91f, isEstablishedMultiPetPair = false
+            )
+        )
+
+        // 3. Bimodal auto-split MUST cleanly separate a merged Tabby (12) + Tuxedo (5) cluster back into 12 & 5!
+        val coatC = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 2)
+        val visC = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 2)
+        val mergedCatFaces = buildList {
+            for (i in 0 until 12) {
+                val v = buildHybridCatVector(coatA, coatC, 0.96f, spatA, spatB, 0.95f, visA, visC, 0.94f)
+                add(FaceClusteringEngine.ClusterMemberFace("tab_$i", "it_$i", v, 0.88f, isUserConfirmed = false))
+            }
+            for (i in 0 until 5) {
+                val v = buildHybridCatVector(coatA, coatB, 0.70f, spatA, spatB, 0.85f, visA, visB, 0.68f)
+                add(FaceClusteringEngine.ClusterMemberFace("tux_$i", "ix_$i", v, 0.86f, isUserConfirmed = false))
+            }
+        }
+        val split = FaceClusteringEngine.findBimodalCatClusterSplit(mergedCatFaces)
+        assertTrue("Accidentally merged Tabby + Tuxedo cluster must auto-split cleanly", split != null)
+        assertEquals(12, split!!.first.size)
+        assertEquals(5, split.second.size)
+        assertTrue(split.first.all { it.startsWith("tab_") })
+        assertTrue(split.second.all { it.startsWith("tux_") })
+
+        // 4. A single real cat (all coatSim >= 0.86) must NEVER be split!
+        val singleCatFaces = (0 until 12).map { i ->
+            val v = buildHybridCatVector(coatA, coatB, if (i < 6) 0.98f else 0.88f, spatA, spatB, 0.90f, visA, visB, 0.82f)
+            FaceClusteringEngine.ClusterMemberFace("same_$i", "is_$i", v, 0.85f, isUserConfirmed = false)
+        }
+        assertNull("Single real cat must never be falsely split", FaceClusteringEngine.findBimodalCatClusterSplit(singleCatFaces))
+    }
 }
