@@ -72,7 +72,14 @@ class PetFaceAlignmentEngine(private val context: Context) {
     private var inputName: String = "input"
     private var initAttempted: Boolean = false
     private var inputChannels: FloatBuffer? = null
+    private var reusableFloatArr: FloatArray? = null
     private var reusablePixels: IntArray? = null
+    private var reusableCanvasBmp: Bitmap? = null
+    private var reusableCanvas: Canvas? = null
+    private var reusableSimccX: FloatArray? = null
+    private var reusableSimccY: FloatArray? = null
+    private val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val dstRect = Rect()
 
     val isInstalled: Boolean
         get() = AiModelStorage.hasModel(context, MODEL_ASSET_NAME, minBytes = MIN_MODEL_BYTES)
@@ -98,6 +105,32 @@ class PetFaceAlignmentEngine(private val context: Context) {
             ?: return null
         val created = runCatching {
             val env = OrtEnvironment.getEnvironment()
+            val sz = INPUT_SIZE
+            val count = 3 * sz * sz
+            val probeBuf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            for (i in 0 until count) probeBuf.put((i % 29 - 14) * 0.06f)
+            fun extractRtmProbe(sess: OrtSession): FloatArray? {
+                val inKey = sess.inputNames.firstOrNull() ?: "input"
+                probeBuf.rewind()
+                return OnnxTensor.createTensor(env, probeBuf, longArrayOf(1L, 3L, sz.toLong(), sz.toLong())).use { t ->
+                    sess.run(mapOf(inKey to t)).use { res ->
+                        if (res.size() < 2) return@use null
+                        val ox = res[0] as? OnnxTensor ?: return@use null
+                        val oy = res[1] as? OnnxTensor ?: return@use null
+                        val sX = ox.info.shape
+                        val bins = if (sX.size >= 3) sX[2].toInt() else return@use null
+                        val needed = 4 * bins
+                        val fx = ox.floatBuffer
+                        val fy = oy.floatBuffer
+                        if (fx.remaining() < needed || fy.remaining() < needed) return@use null
+                        val combined = FloatArray(needed * 2)
+                        fx.get(combined, 0, needed)
+                        fy.get(combined, needed, needed)
+                        combined
+                    }
+                }
+            }
             OnnxRuntimeSupport.createSessionWithFallback(
                 env = env,
                 modelPath = file.absolutePath,
@@ -106,9 +139,33 @@ class PetFaceAlignmentEngine(private val context: Context) {
                 enableNnapi = false,
                 isQuantizedInt8 = false,
                 hasStaticShape = false,
-                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                enableWebGpu = true,
+                context = context,
+                modelKey = file.name,
+                gpuVerifier = { gpuSess ->
+                    OnnxRuntimeSupport.verifySessionParityAgainstCpu(
+                        env = env,
+                        modelPath = file.absolutePath,
+                        gpuSession = gpuSess,
+                        extractVector = ::extractRtmProbe
+                    )
+                },
+                enableQnnHtp = true,
+                qnnSymbolicDims = mapOf("batch" to 1L),
+                qnnVerifier = { qnnSess ->
+                    OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                        env = env,
+                        modelPath = file.absolutePath,
+                        accelSession = qnnSess,
+                        extractVector = ::extractRtmProbe
+                    )
+                }
             ).also {
-                android.util.Log.d("PetFaceAlign", "Loaded RTMPose-AP10K session: ${file.name}")
+                android.util.Log.d(
+                    "PetFaceAlign",
+                    "Loaded RTMPose-AP10K session: ${file.name} (qnn=${OnnxRuntimeSupport.isQnnHtpActiveFor(file.name)}, webgpu=${OnnxRuntimeSupport.isWebGpuActiveFor(file.name)})"
+                )
             }
         }.onFailure { err ->
             android.util.Log.w("PetFaceAlign", "RTMPose-AP10K session init failed: ${err.message}", err)
@@ -143,30 +200,37 @@ class PetFaceAlignmentEngine(private val context: Context) {
         val dx = (sz - nw) / 2
         val dy = (sz - nh) / 2
 
-        val canvasBmp = runCatching { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) }.getOrNull()
-            ?: return@synchronized null
-        val landmarks = try {
-            val canvas = Canvas(canvasBmp)
+        val canvasBmp = reusableCanvasBmp?.takeIf { !it.isRecycled && it.width == sz && it.height == sz }
+            ?: runCatching { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) }.getOrNull()?.also {
+                reusableCanvasBmp = it
+                reusableCanvas = Canvas(it)
+            } ?: return@synchronized null
+        val canvas = reusableCanvas ?: Canvas(canvasBmp).also { reusableCanvas = it }
+        val landmarks = run {
             canvas.drawColor(Color.rgb(PAD_GRAY, PAD_GRAY, PAD_GRAY))
-            canvas.drawBitmap(petCrop, null, Rect(dx, dy, dx + nw, dy + nh), Paint(Paint.FILTER_BITMAP_FLAG))
-
-            val pixels = reusablePixels?.takeIf { it.size == sz * sz }
-                ?: IntArray(sz * sz).also { reusablePixels = it }
-            canvasBmp.getPixels(pixels, 0, sz, 0, 0, sz, sz)
+            dstRect.set(dx, dy, dx + nw, dy + nh)
+            canvas.drawBitmap(petCrop, null, dstRect, filterPaint)
 
             val plane = sz * sz
-            val buf = inputChannels?.takeIf { it.capacity() == plane * 3 }
-                ?: ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
-                    .order(ByteOrder.nativeOrder()).asFloatBuffer().also { inputChannels = it }
+            val pixels = reusablePixels?.takeIf { it.size == plane }
+                ?: IntArray(plane).also { reusablePixels = it }
+            canvasBmp.getPixels(pixels, 0, sz, 0, 0, sz, sz)
+
+            val totalFloats = plane * 3
+            val arr = reusableFloatArr?.takeIf { it.size == totalFloats }
+                ?: FloatArray(totalFloats).also { reusableFloatArr = it }
+            val plane2 = plane * 2
             for (i in 0 until plane) {
                 val px = pixels[i]
-                val r = ((px shr 16) and 0xFF).toFloat()
-                val g = ((px shr 8) and 0xFF).toFloat()
-                val b = (px and 0xFF).toFloat()
-                buf.put(i, (r - MEAN_R) * INV_STD_R)
-                buf.put(i + plane, (g - MEAN_G) * INV_STD_G)
-                buf.put(i + 2 * plane, (b - MEAN_B) * INV_STD_B)
+                arr[i] = (((px shr 16) and 0xFF).toFloat() - MEAN_R) * INV_STD_R
+                arr[i + plane] = (((px shr 8) and 0xFF).toFloat() - MEAN_G) * INV_STD_G
+                arr[i + plane2] = ((px and 0xFF).toFloat() - MEAN_B) * INV_STD_B
             }
+            val buf = inputChannels?.takeIf { it.capacity() == totalFloats }
+                ?: ByteBuffer.allocateDirect(totalFloats * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer().also { inputChannels = it }
+            buf.clear()
+            buf.put(arr, 0, totalFloats)
             buf.rewind()
 
             runCatching {
@@ -187,10 +251,12 @@ class PetFaceAlignmentEngine(private val context: Context) {
                         val fbX = outX.floatBuffer
                         val fbY = outY.floatBuffer
                         if (fbX.remaining() < needed || fbY.remaining() < needed) return@runCatching null
-                        val arrX = FloatArray(needed)
-                        val arrY = FloatArray(needed)
-                        fbX.get(arrX)
-                        fbY.get(arrY)
+                        val arrX = reusableSimccX?.takeIf { it.size == needed }
+                            ?: FloatArray(needed).also { reusableSimccX = it }
+                        val arrY = reusableSimccY?.takeIf { it.size == needed }
+                            ?: FloatArray(needed).also { reusableSimccY = it }
+                        fbX.get(arrX, 0, needed)
+                        fbY.get(arrY, 0, needed)
                         decodeSimCcLandmarks(
                             simccX = arrX,
                             simccY = arrY,
@@ -204,8 +270,6 @@ class PetFaceAlignmentEngine(private val context: Context) {
             }.onFailure { err ->
                 android.util.Log.w("PetFaceAlign", "RTMPose-AP10K inference failed: ${err.message}")
             }.getOrNull()
-        } finally {
-            canvasBmp.recycle()
         } ?: return@synchronized null
 
         val transform = computeAlignedFaceTransform(
@@ -229,7 +293,13 @@ class PetFaceAlignmentEngine(private val context: Context) {
             session = null
             initAttempted = false
             inputChannels = null
+            reusableFloatArr = null
             reusablePixels = null
+            runCatching { reusableCanvasBmp?.recycle() }
+            reusableCanvasBmp = null
+            reusableCanvas = null
+            reusableSimccX = null
+            reusableSimccY = null
         }
     }
 

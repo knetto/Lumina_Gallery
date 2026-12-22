@@ -57,9 +57,208 @@ internal object DogProfileMetric {
     }
 
     private fun visualCosine(a: FloatArray, aVisInv: Float, b: FloatArray, bVisInv: Float): Float {
-        var dot = 0f
-        for (i in OFFSET until a.size) dot += a[i] * b[i]
+        var d0 = 0f
+        var d1 = 0f
+        var d2 = 0f
+        var d3 = 0f
+        val end = a.size
+        var i = OFFSET
+        val limit = OFFSET + ((end - OFFSET) and 3.inv())
+        while (i < limit) {
+            d0 += a[i] * b[i]
+            d1 += a[i + 1] * b[i + 1]
+            d2 += a[i + 2] * b[i + 2]
+            d3 += a[i + 3] * b[i + 3]
+            i += 4
+        }
+        var dot = (d0 + d1) + (d2 + d3)
+        while (i < end) {
+            dot += a[i] * b[i]
+            i++
+        }
         return (dot * aVisInv * bVisInv).coerceIn(-1f, 1f)
+    }
+
+    /** Immutable precomputed Rank-128 dog metric projection for O(128) pairwise comparisons. */
+    internal class VectorProjection(
+        val visInv: Float,
+        val dotMu: Float,
+        val inDogCone: Boolean,
+        val isDistributed: Boolean,
+        val rawAxes: FloatArray,
+        val rawNorm: Float,
+        val centeredAxes: FloatArray?,
+        val centeredNorm: Float
+    ) {
+        val isValid: Boolean get() = visInv > 0f
+    }
+
+    private val INVALID_PROJECTION = VectorProjection(0f, 0f, false, false, FloatArray(0), 0f, null, 0f)
+
+    internal fun projectVector(v: FloatArray): VectorProjection {
+        if (v.size != OFFSET + FEATURES) return INVALID_PROJECTION
+        val m = model ?: return INVALID_PROJECTION
+        val visInv = visualInvNorm(v)
+        if (visInv <= 0f) return INVALID_PROJECTION
+        var maxAbs = 0f
+        for (i in OFFSET until v.size) {
+            val av = kotlin.math.abs(v[i])
+            if (av > maxAbs) maxAbs = av
+        }
+        val isDistributed = maxAbs * visInv <= 0.75f
+        val mu = m.mean
+        var dotMu = 0f
+        if (mu != null) {
+            var m0 = 0f
+            var m1 = 0f
+            var m2 = 0f
+            var m3 = 0f
+            var i = 0
+            while (i < FEATURES) {
+                m0 += v[OFFSET + i] * mu[i]
+                m1 += v[OFFSET + i + 1] * mu[i + 1]
+                m2 += v[OFFSET + i + 2] * mu[i + 2]
+                m3 += v[OFFSET + i + 3] * mu[i + 3]
+                i += 4
+            }
+            dotMu = ((m0 + m1) + (m2 + m3)) * visInv
+        }
+        val inCone = mu != null && dotMu >= MIN_DOG_CONE_DOT_MU
+        val matrix = m.weights
+        val rank = m.rank
+        var rawNorm = 1f
+        var centeredNorm = if (inCone) 1f - 2f * dotMu + m.meanNorm2 else 0f
+        val rawAxes = FloatArray(rank)
+        val centeredAxes = if (inCone) FloatArray(rank) else null
+        // Pre-scale visual slice once (384 ops instead of 128 * 384 ops!)
+        val u = FloatArray(FEATURES) { i -> v[OFFSET + i] * visInv }
+        val uc = if (inCone && mu != null) FloatArray(FEATURES) { i -> u[i] - mu[i] } else null
+        var k = 0
+        for (r in 0 until rank) {
+            var pr0 = 0f; var pr1 = 0f; var pr2 = 0f; var pr3 = 0f
+            if (uc != null && centeredAxes != null) {
+                var pc0 = 0f; var pc1 = 0f; var pc2 = 0f; var pc3 = 0f
+                var i = 0
+                while (i < FEATURES) {
+                    val w0 = matrix[k]; val w1 = matrix[k + 1]; val w2 = matrix[k + 2]; val w3 = matrix[k + 3]
+                    k += 4
+                    pr0 += w0 * u[i]; pr1 += w1 * u[i + 1]; pr2 += w2 * u[i + 2]; pr3 += w3 * u[i + 3]
+                    pc0 += w0 * uc[i]; pc1 += w1 * uc[i + 1]; pc2 += w2 * uc[i + 2]; pc3 += w3 * uc[i + 3]
+                    i += 4
+                }
+                val pRaw = (pr0 + pr1) + (pr2 + pr3)
+                val pCent = (pc0 + pc1) + (pc2 + pc3)
+                rawAxes[r] = pRaw
+                rawNorm -= pRaw * pRaw
+                centeredAxes[r] = pCent
+                centeredNorm -= pCent * pCent
+            } else {
+                var i = 0
+                while (i < FEATURES) {
+                    pr0 += matrix[k] * u[i]
+                    pr1 += matrix[k + 1] * u[i + 1]
+                    pr2 += matrix[k + 2] * u[i + 2]
+                    pr3 += matrix[k + 3] * u[i + 3]
+                    k += 4
+                    i += 4
+                }
+                val pRaw = (pr0 + pr1) + (pr2 + pr3)
+                rawAxes[r] = pRaw
+                rawNorm -= pRaw * pRaw
+            }
+        }
+        return VectorProjection(visInv, dotMu, inCone, isDistributed, rawAxes, rawNorm, centeredAxes, centeredNorm)
+    }
+
+    internal fun projectedSimilarityFast(
+        a: FloatArray,
+        pa: VectorProjection,
+        b: FloatArray,
+        pb: VectorProjection,
+        requireDistributed: Boolean
+    ): Float {
+        if (!pa.isValid || !pb.isValid) return Float.NaN
+        if (requireDistributed && (!pa.isDistributed || !pb.isDistributed)) return Float.NaN
+        val m = model ?: return Float.NaN
+        val rawVis = visualCosine(a, pa.visInv, b, pb.visInv)
+        val rank = m.rank
+        if (pa.inDogCone && pb.inDogCone && pa.centeredAxes != null && pb.centeredAxes != null) {
+            if (minOf(pa.centeredNorm, pb.centeredNorm) <= 0.01f) return Float.NaN
+            val denom = sqrt(pa.centeredNorm * pb.centeredNorm)
+            if (denom <= 0.01f) return Float.NaN
+            val ca = pa.centeredAxes
+            val cb = pb.centeredAxes
+            var d0 = 0f; var d1 = 0f; var d2 = 0f; var d3 = 0f
+            var i = 0
+            val lim = rank and 3.inv()
+            while (i < lim) {
+                d0 += ca[i] * cb[i]
+                d1 += ca[i + 1] * cb[i + 1]
+                d2 += ca[i + 2] * cb[i + 2]
+                d3 += ca[i + 3] * cb[i + 3]
+                i += 4
+            }
+            var sub = (d0 + d1) + (d2 + d3)
+            while (i < rank) { sub += ca[i] * cb[i]; i++ }
+            val ab = rawVis - pa.dotMu - pb.dotMu + m.meanNorm2 - sub
+            val cos = (ab / denom).coerceIn(-1f, 1f)
+            return if (cos.isFinite()) {
+                (CENTERED_SCALE_BIAS + (1f - CENTERED_SCALE_BIAS) * cos).coerceIn(-1f, 1f)
+            } else Float.NaN
+        }
+        if (minOf(pa.rawNorm, pb.rawNorm) <= 0.01f) return Float.NaN
+        val denom = sqrt(pa.rawNorm * pb.rawNorm)
+        if (denom <= 0.01f || 1f - denom < 0.02f) return Float.NaN
+        val ra = pa.rawAxes
+        val rb = pb.rawAxes
+        var d0 = 0f; var d1 = 0f; var d2 = 0f; var d3 = 0f
+        var i = 0
+        val lim = rank and 3.inv()
+        while (i < lim) {
+            d0 += ra[i] * rb[i]
+            d1 += ra[i + 1] * rb[i + 1]
+            d2 += ra[i + 2] * rb[i + 2]
+            d3 += ra[i + 3] * rb[i + 3]
+            i += 4
+        }
+        var sub = (d0 + d1) + (d2 + d3)
+        while (i < rank) { sub += ra[i] * rb[i]; i++ }
+        val cos = ((rawVis - sub) / denom).coerceIn(-1f, 1f)
+        return if (cos.isFinite()) cos else Float.NaN
+    }
+
+    internal fun adjustmentFast(
+        query: FloatArray,
+        queryProj: VectorProjection,
+        best: FloatArray,
+        bestProj: VectorProjection,
+        center: FloatArray,
+        centerProj: VectorProjection,
+        raw: Float,
+        core: Float
+    ): Float {
+        if (raw !in .60f..1f || core !in 0f..1f || query.size != OFFSET + FEATURES ||
+            best.size != query.size || center.size != query.size) return 0f
+        val view = projectedSimilarityFast(query, queryProj, best, bestProj, requireDistributed = false)
+        val mean = projectedSimilarityFast(query, queryProj, center, centerProj, requireDistributed = false)
+        if (!view.isFinite() || !mean.isFinite()) return 0f
+        val corrected = view + PetRecognitionEngine.dogProfileAdjustment(view, mean)
+        val original = raw + PetRecognitionEngine.dogProfileAdjustment(raw, core)
+        return (corrected - original).coerceIn(-.04f, .04f)
+    }
+
+    internal fun pairAdjustmentFast(
+        a: FloatArray,
+        pa: VectorProjection,
+        b: FloatArray,
+        pb: VectorProjection,
+        rawSim: Float
+    ): Float {
+        if (rawSim !in 0.56f..1f) return 0f
+        val view = projectedSimilarityFast(a, pa, b, pb, requireDistributed = true)
+        if (!view.isFinite()) return 0f
+        val recenter = if (model?.mean != null) 0.004f else 0.016f
+        return ((view + recenter) - rawSim).coerceIn(-0.045f, 0.035f)
     }
 
     private fun projectCenteredOrRaw(
@@ -140,12 +339,16 @@ internal object DogProfileMetric {
     fun adjustment(query: FloatArray, best: FloatArray, center: FloatArray, raw: Float, core: Float): Float {
         if (raw !in .60f..1f || core !in 0f..1f || query.size != OFFSET + FEATURES ||
             best.size != query.size || center.size != query.size) return 0f
-        val view = projectCenteredOrRaw(query, best, raw, requireDistributed = false)
-        val mean = projectCenteredOrRaw(query, center, core, requireDistributed = false)
-        if (!view.isFinite() || !mean.isFinite()) return 0f
-        val corrected = view + PetRecognitionEngine.dogProfileAdjustment(view, mean)
-        val original = raw + PetRecognitionEngine.dogProfileAdjustment(raw, core)
-        return (corrected - original).coerceIn(-.04f, .04f)
+        return adjustmentFast(
+            query = query,
+            queryProj = projectVector(query),
+            best = best,
+            bestProj = projectVector(best),
+            center = center,
+            centerProj = projectVector(center),
+            raw = raw,
+            core = core
+        )
     }
 
     /**
@@ -156,66 +359,18 @@ internal object DogProfileMetric {
      */
     fun pairAdjustment(a: FloatArray, b: FloatArray, rawSim: Float): Float {
         if (rawSim !in 0.56f..1f) return 0f
-        val view = projectCenteredOrRaw(a, b, rawSim, requireDistributed = true)
-        if (!view.isFinite()) return 0f
-        val recenter = if (model?.mean != null) 0.004f else 0.016f
-        return ((view + recenter) - rawSim).coerceIn(-0.045f, 0.035f)
+        return pairAdjustmentFast(a, projectVector(a), b, projectVector(b), rawSim)
     }
 
     // A graph compares the same centroid against hundreds of other dogs. Project
-    // each immutable vector once per pass, keeping only its low-rank axes and norm.
+    // each immutable vector once per pass (or reuse cached ClusterCandidate.dogProjection),
+    // keeping only its low-rank axes and norm.
     internal class GraphCache {
-        private class Projection(
-            val visInv: Float,
-            val dotMu: Float,
-            val inDogCone: Boolean,
-            val rawAxes: FloatArray,
-            val rawNorm: Float,
-            val centeredAxes: FloatArray?,
-            val centeredNorm: Float
-        )
-        private val projections = java.util.IdentityHashMap<FloatArray, Projection>()
-        private val invalid = Projection(0f, 0f, false, FloatArray(0), 0f, null, 0f)
+        private val projections = java.util.IdentityHashMap<FloatArray, VectorProjection>()
 
-        private fun project(v: FloatArray, m: MetricModel): Projection {
-            val visInv = visualInvNorm(v)
-            if (visInv <= 0f) return invalid
-            for (i in OFFSET until v.size) if (kotlin.math.abs(v[i]) * visInv > 0.75f) return invalid
-            val mu = m.mean
-            var dotMu = 0f
-            if (mu != null) {
-                for (i in 0 until FEATURES) dotMu += v[OFFSET + i] * mu[i]
-                dotMu *= visInv
-            }
-            val inCone = mu != null && dotMu >= MIN_DOG_CONE_DOT_MU
-            val matrix = m.weights
-            var rawNorm = 1f
-            var centeredNorm = if (inCone) 1f - 2f * dotMu + m.meanNorm2 else 0f
-            var k = 0
-            val rawAxes = FloatArray(m.rank)
-            val centeredAxes = if (inCone) FloatArray(m.rank) else null
-            for (r in 0 until m.rank) {
-                var pRaw = 0f
-                var pCent = 0f
-                if (inCone) {
-                    for (i in 0 until FEATURES) {
-                        val w = matrix[k++]
-                        val u = v[OFFSET + i] * visInv
-                        pRaw += w * u
-                        pCent += w * (u - mu[i])
-                    }
-                } else {
-                    for (i in OFFSET until v.size) pRaw += matrix[k++] * v[i]
-                    pRaw *= visInv
-                }
-                rawAxes[r] = pRaw
-                rawNorm -= pRaw * pRaw
-                if (centeredAxes != null) {
-                    centeredAxes[r] = pCent
-                    centeredNorm -= pCent * pCent
-                }
-            }
-            return Projection(visInv, dotMu, inCone, rawAxes, rawNorm, centeredAxes, centeredNorm)
+        fun getOrProject(v: FloatArray, precomputed: VectorProjection? = null): VectorProjection {
+            if (precomputed != null) return precomputed
+            return projections.getOrPut(v) { projectVector(v) }
         }
 
         fun pairAdjustment(a: FloatArray, b: FloatArray, rawSim: Float): Float {
@@ -226,33 +381,27 @@ internal object DogProfileMetric {
             return ((view + recenter) - rawSim).coerceIn(-0.045f, 0.035f)
         }
 
+        fun pairAdjustment(
+            a: FloatArray,
+            pa: VectorProjection,
+            b: FloatArray,
+            pb: VectorProjection,
+            rawSim: Float
+        ): Float = pairAdjustmentFast(a, pa, b, pb, rawSim)
+
         fun projectedSimilarity(a: FloatArray, b: FloatArray, rawSim: Float): Float {
             if (a.size != OFFSET + FEATURES || b.size != a.size) return Float.NaN
-            val m = model ?: return Float.NaN
-            val pa = projections.getOrPut(a) { project(a, m) }
-            val pb = projections.getOrPut(b) { project(b, m) }
-            if (pa === invalid || pb === invalid) return Float.NaN
-            val rawVis = visualCosine(a, pa.visInv, b, pb.visInv)
-            if (pa.inDogCone && pb.inDogCone && pa.centeredAxes != null && pb.centeredAxes != null) {
-                if (minOf(pa.centeredNorm, pb.centeredNorm) <= 0.01f) return Float.NaN
-                val denom = sqrt(pa.centeredNorm * pb.centeredNorm)
-                if (denom <= 0.01f) return Float.NaN
-                var ab = rawVis - pa.dotMu - pb.dotMu + m.meanNorm2
-                val ca = pa.centeredAxes
-                val cb = pb.centeredAxes
-                for (i in 0 until m.rank) ab -= ca[i] * cb[i]
-                val cos = (ab / denom).coerceIn(-1f, 1f)
-                return if (cos.isFinite()) {
-                    (CENTERED_SCALE_BIAS + (1f - CENTERED_SCALE_BIAS) * cos).coerceIn(-1f, 1f)
-                } else Float.NaN
-            }
-            if (minOf(pa.rawNorm, pb.rawNorm) <= 0.01f) return Float.NaN
-            val denom = sqrt(pa.rawNorm * pb.rawNorm)
-            if (denom <= 0.01f || 1f - denom < 0.02f) return Float.NaN
-            var ab = rawVis
-            for (i in 0 until m.rank) ab -= pa.rawAxes[i] * pb.rawAxes[i]
-            return (ab / denom).coerceIn(-1f, 1f)
+            val pa = projections.getOrPut(a) { projectVector(a) }
+            val pb = projections.getOrPut(b) { projectVector(b) }
+            return projectedSimilarityFast(a, pa, b, pb, requireDistributed = true)
         }
+
+        fun projectedSimilarity(
+            a: FloatArray,
+            pa: VectorProjection,
+            b: FloatArray,
+            pb: VectorProjection
+        ): Float = projectedSimilarityFast(a, pa, b, pb, requireDistributed = true)
     }
 
     /** For a crowded gallery, compare each dog with its own local background.

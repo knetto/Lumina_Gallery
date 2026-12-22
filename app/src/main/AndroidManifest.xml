@@ -2,6 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Qualcomm ORT QNN Plugin EP declares minSdk 27, while the app supports API 26+.
+         All QNN/HTP entrypoints are strictly gated to API >= 29 (Android 10+) + arm64 Snapdragon
+         in OnnxRuntimeSupport and QnnLiteRtSupport, so QNN code/native libs never load on API 26-28. -->
+    <uses-sdk tools:overrideLibrary="ai.onnxruntime.qnnpluginep" />
+
     <!-- Network access for Google Drive REST API v3 & network-state detection -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

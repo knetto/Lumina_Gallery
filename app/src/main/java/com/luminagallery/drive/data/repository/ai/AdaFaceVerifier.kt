@@ -8,6 +8,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 
@@ -18,8 +20,13 @@ internal class AdaFaceVerifier(
     private val detector: ScrfdFaceDetector
 ) {
     private var session: OrtSession? = null
+    private var inputName: String = "input"
     private var failed = false
     private var verifiedStamp: String? = null
+    private var reusablePixels: IntArray? = null
+    private var reusableInputArr: FloatArray? = null
+    private var reusableInputBuf: FloatBuffer? = null
+    private var writesSinceDiskPrune: Int = DISK_PRUNE_INTERVAL
     private val references = LinkedHashMap<String, FloatArray>(32, .75f, true)
     private val diskCacheDir: File by lazy {
         File(context.noBackupFilesDir, DISK_CACHE_DIR_NAME).apply { mkdirs() }
@@ -40,6 +47,9 @@ internal class AdaFaceVerifier(
         references.clear()
         runCatching { session?.close() }
         session = null
+        reusablePixels = null
+        reusableInputArr = null
+        reusableInputBuf = null
         if (resetFailure) {
             failed = false
         }
@@ -47,10 +57,13 @@ internal class AdaFaceVerifier(
 
     private fun diskCacheFileFor(key: String): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
-        val hex = buildString(24) {
-            for (i in 0 until 12) append("%02x".format(digest[i]))
+        val chars = CharArray(24)
+        for (i in 0 until 12) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
         }
-        return File(diskCacheDir, "$hex.adf1")
+        return File(diskCacheDir, "${String(chars)}.adf1")
     }
 
     private fun readDiskCachedReference(key: String): FloatArray? = runCatching {
@@ -63,14 +76,24 @@ internal class AdaFaceVerifier(
         val encoded = encodeDiskCacheVector(vector)
         if (encoded.isEmpty()) return
         runCatching {
-            val files = diskCacheDir.listFiles()
-            if (files != null && files.size >= MAX_DISK_CACHE_FILES) {
-                files.sortedBy { it.lastModified() }
-                    .take((files.size - MAX_DISK_CACHE_FILES + 16).coerceAtLeast(1))
-                    .forEach { it.delete() }
+            if (++writesSinceDiskPrune >= DISK_PRUNE_INTERVAL) {
+                writesSinceDiskPrune = 0
+                val files = diskCacheDir.listFiles()
+                if (files != null && files.size >= MAX_DISK_CACHE_FILES) {
+                    files.sortedBy { it.lastModified() }
+                        .take((files.size - MAX_DISK_CACHE_FILES + 16).coerceAtLeast(1))
+                        .forEach { it.delete() }
+                }
             }
             diskCacheFileFor(key).writeBytes(encoded)
         }
+    }
+
+    private fun hasHeadroomForWebGpu(): Boolean {
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return false
+        if (manager.isLowRamDevice) return false
+        val memory = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
+        return !memory.lowMemory && memory.availMem >= 1_100L * 1024L * 1024L
     }
 
     private fun load(): OrtSession? {
@@ -102,11 +125,52 @@ internal class AdaFaceVerifier(
                 verifiedStamp = expectedStamp
             }
         }
-        val loaded = OrtSession.SessionOptions().use { options ->
-            OnnxRuntimeSupport.configureSessionOptions(options,
-                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(), minimizeMemory = true)
-            OrtEnvironment.getEnvironment().createSession(file.absolutePath, options)
-        }
+        val env = OrtEnvironment.getEnvironment()
+        val loaded = OnnxRuntimeSupport.createSessionWithFallback(
+            env = env,
+            modelPath = file.absolutePath,
+            intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+            enableXnnpack = false,
+            enableNnapi = false,
+            isQuantizedInt8 = false,
+            hasStaticShape = false,
+            minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+            enableWebGpu = hasHeadroomForWebGpu(),
+            context = context,
+            modelKey = MODEL,
+            gpuVerifier = { gpuSess ->
+                val count = 6 * SIDE * SIDE
+                val probeBuf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                val probeArr = FloatArray(count) { i -> ((i % 29) - 14) * 0.055f }
+                probeBuf.put(probeArr)
+                probeBuf.rewind()
+                val shape = longArrayOf(2L, 3L, SIDE.toLong(), SIDE.toLong())
+                OnnxRuntimeSupport.verifySessionParityAgainstCpu(
+                    env = env,
+                    modelPath = file.absolutePath,
+                    gpuSession = gpuSess,
+                    extractVector = { sess ->
+                        val inName = sess.inputNames.firstOrNull() ?: "input"
+                        probeBuf.rewind()
+                        OnnxTensor.createTensor(env, probeBuf, shape).use { t ->
+                            sess.run(mapOf(inName to t)).use { out ->
+                                val rows = out[0].value as? Array<*> ?: return@use null
+                                val a = rows.getOrNull(0) as? FloatArray ?: return@use null
+                                val b = rows.getOrNull(1) as? FloatArray ?: return@use null
+                                if (a.size != EMBED_DIM || b.size != EMBED_DIM) return@use null
+                                val x = FaceClusteringEngine.l2Normalize(a)
+                                val y = FaceClusteringEngine.l2Normalize(b)
+                                FaceClusteringEngine.l2Normalize(FloatArray(EMBED_DIM) { x[it] + y[it] })
+                            }
+                        }
+                    },
+                    minCosine = 0.995f,
+                    maxNormRelDiff = 0.03f
+                )
+            }
+        )
+        inputName = loaded.inputNames.firstOrNull() ?: "input"
         session = loaded
         failed = false
         return loaded
@@ -215,15 +279,22 @@ internal class AdaFaceVerifier(
     private fun embed(source: Bitmap, face: FaceEmbeddingEngine.DetectedFaceCandidate): FloatArray? {
         val model = load() ?: return null
         val crop = crops.extractCanonicalRecognitionCrop(source, face, outputSize = SIDE) ?: return null
-        val pixels = IntArray(SIDE * SIDE)
+        val pixels = reusablePixels ?: IntArray(SIDE * SIDE).also { reusablePixels = it }
         try {
             crop.getPixels(pixels, 0, SIDE, 0, 0, SIDE, SIDE)
         } finally {
             if (crop !== source) crop.recycle()
         }
-        val input = FloatBuffer.wrap(bgrPair(pixels, SIDE))
+        val bufSize = 6 * SIDE * SIDE
+        val arr = reusableInputArr ?: FloatArray(bufSize).also { reusableInputArr = it }
+        fillBgrPair(pixels, SIDE, arr)
+        val input = reusableInputBuf ?: ByteBuffer.allocateDirect(bufSize * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().also { reusableInputBuf = it }
+        input.clear()
+        input.put(arr)
+        input.rewind()
         OnnxTensor.createTensor(OrtEnvironment.getEnvironment(), input, longArrayOf(2, 3, 112, 112)).use { tensor ->
-            model.run(mapOf("input" to tensor)).use { output ->
+            model.run(mapOf(inputName to tensor)).use { output ->
                 val rows = output[0].value as? Array<*> ?: return null
                 val a = rows.getOrNull(0) as? FloatArray ?: return null
                 val b = rows.getOrNull(1) as? FloatArray ?: return null
@@ -243,8 +314,10 @@ internal class AdaFaceVerifier(
         private const val SIDE = 112
         private const val DISK_CACHE_DIR_NAME = "adaface_cache"
         private const val MAX_DISK_CACHE_FILES = 512
+        private const val DISK_PRUNE_INTERVAL = 16
         private const val EMBED_DIM = 512
         private const val DISK_CACHE_BYTES = 4 + EMBED_DIM
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
         private val CACHE_MAGIC = byteArrayOf('A'.code.toByte(), 'D'.code.toByte(), 'F'.code.toByte(), '1'.code.toByte())
 
         internal fun encodeDiskCacheVector(vec: FloatArray): ByteArray {
@@ -290,17 +363,36 @@ internal class AdaFaceVerifier(
         }
 
         fun bgrPair(pixels: IntArray, side: Int): FloatArray {
+            val result = FloatArray(6 * side * side)
+            fillBgrPair(pixels, side, result)
+            return result
+        }
+
+        internal fun fillBgrPair(pixels: IntArray, side: Int, result: FloatArray) {
             val plane = side * side
-            val result = FloatArray(6 * plane)
-            for (i in pixels.indices) {
-                val mirror = i + side - 1 - 2 * (i % side)
-                for (channel in 0..2) {
-                    val v = (((pixels[i] ushr (8 * channel)) and 255) - 127.5f) / 127.5f
-                    result[channel * plane + i] = v
-                    result[(channel + 3) * plane + mirror] = v
+            val plane2 = plane * 2
+            val plane3 = plane * 3
+            val plane4 = plane * 4
+            val plane5 = plane * 5
+            val invScale = 1f / 127.5f
+            for (y in 0 until side) {
+                val rowOff = y * side
+                val mirrorBase = rowOff + side - 1
+                for (x in 0 until side) {
+                    val i = rowOff + x
+                    val argb = pixels[i]
+                    val mirror = mirrorBase - x
+                    val b = ((argb and 255) - 127.5f) * invScale
+                    val g = (((argb ushr 8) and 255) - 127.5f) * invScale
+                    val r = (((argb ushr 16) and 255) - 127.5f) * invScale
+                    result[i] = b
+                    result[plane + i] = g
+                    result[plane2 + i] = r
+                    result[plane3 + mirror] = b
+                    result[plane4 + mirror] = g
+                    result[plane5 + mirror] = r
                 }
             }
-            return result
         }
     }
 }

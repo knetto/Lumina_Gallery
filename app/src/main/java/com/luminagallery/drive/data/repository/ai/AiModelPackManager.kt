@@ -949,8 +949,8 @@ class AiModelPackManager(
             AiModelFileSpec(
                 fileName = "pet_embedder_dinov2_small_int8.onnx",
                 displayName = "DINOv2-Small Body & Pet Re-ID",
-                sizeBytes = 24_427_763L,
-                sha256 = "7cfc69bd1874d20b9dbecdab057f21aeac7b90c2f560bd0fb66af86c78024f62",
+                sizeBytes = 24_820_785L,
+                sha256 = "7a079ab557b03658350882af4e86f932f65a42c0c3d59627dbc38d96be9f33f3",
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_dinov2_small_int8.onnx"
             ),
             AiModelFileSpec(
@@ -970,8 +970,8 @@ class AiModelPackManager(
             AiModelFileSpec(
                 fileName = "pet_embedder_open_noodle_base_q4.onnx",
                 displayName = "OpenNoodle-B Pet Re-ID (Q4)",
-                sizeBytes = 61_464_495L,
-                sha256 = "f922466b33f527041d5e5e43951bac78bac1e63fd2af716e9743ef314ab30f2f",
+                sizeBytes = 62_250_706L,
+                sha256 = "d738394512be914ce3535cab46bedcdfbea10ef41a53a51626cfbd2ab82d77dc",
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/pet_embedder_open_noodle_base_q4.onnx"
             ),
             AiModelFileSpec(
@@ -984,8 +984,8 @@ class AiModelPackManager(
             AiModelFileSpec(
                 fileName = "adaface_ir_101_fp16.onnx",
                 displayName = "AdaFace IR101 Face Re-ID (FP16)",
-                sizeBytes = 130_427_093L,
-                sha256 = "89cd6e21a14c81ac43413870f652e51594c2e10ae0c40a90efd8f6c8c65a267a",
+                sizeBytes = 130_464_193L,
+                sha256 = "fe2e1fd50ca7de60406883bd894e1c5a2c937742347f1b3f3e3e4af2ff93bbf7",
                 downloadUrl = "$MODEL_DOWNLOAD_BASE/adaface_ir_101_fp16.onnx"
             ),
             AiModelFileSpec(

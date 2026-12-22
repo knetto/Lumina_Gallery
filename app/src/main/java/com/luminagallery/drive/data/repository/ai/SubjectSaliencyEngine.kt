@@ -170,17 +170,23 @@ internal object SubjectSaliencyScorer {
             val sy0 = (rt * maskHeight).toInt().coerceIn(0, maskHeight - 1)
             val sx1 = (rr * maskWidth).toInt().coerceIn(sx0 + 1, maskWidth)
             val sy1 = (rb * maskHeight).toInt().coerceIn(sy0 + 1, maskHeight)
+            val spanX = sx1 - sx0
+            val dxLut = IntArray(spanX) { offset ->
+                ((((sx0 + offset) + 0.5f) / maskWidth) * depthWidth).toInt().coerceIn(0, depthWidth - 1)
+            }
+            val depthCutoff = faceDepth + 0.12f
+            val invDepthRamp = 1f / 0.14f
             var sum = 0.0
             var cnt = 0
             for (sy in sy0 until sy1) {
                 val dy = (((sy + 0.5f) / maskHeight) * depthHeight).toInt().coerceIn(0, depthHeight - 1)
                 val sRow = sy * maskWidth
                 val dRow = dy * depthWidth
-                for (sx in sx0 until sx1) {
-                    val dx = (((sx + 0.5f) / maskWidth) * depthWidth).toInt().coerceIn(0, depthWidth - 1)
-                    val pxD = depthMap[dRow + dx]
+                for (i in 0 until spanX) {
+                    val sx = sx0 + i
+                    val pxD = depthMap[dRow + dxLut[i]]
                     val compat = if (pxD.isFinite()) {
-                        1f - ((pxD - (faceDepth + 0.12f)) / 0.14f).coerceIn(0f, 1f)
+                        1f - ((pxD - depthCutoff) * invDepthRamp).coerceIn(0f, 1f)
                     } else 1f
                     sum += (mask[sRow + sx] * compat).toDouble()
                     cnt++
@@ -382,6 +388,9 @@ internal class SubjectSaliencyEngine(private val context: Context) {
     val isAvailable: Boolean
         get() = !unavailable && (session != null || hasAsset(MODEL_ASSET_NAME))
 
+    val isUsingWebGpu: Boolean
+        get() = OnnxRuntimeSupport.isWebGpuActiveFor(MODEL_ASSET_NAME)
+
     private fun hasAsset(name: String): Boolean = runCatching {
         context.assets.open(name).use { true }
     }.getOrDefault(false)
@@ -392,7 +401,9 @@ internal class SubjectSaliencyEngine(private val context: Context) {
 
     private class InputBuffers {
         val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
         val pixels = IntArray(SIZE * SIZE)
+        val channelArr = FloatArray(SIZE * SIZE * 3)
         val channels = ByteBuffer.allocateDirect(SIZE * SIZE * 3 * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -436,8 +447,40 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                 unavailable = true
                 return null
             }
-            // Enable CPU arena on normal-RAM devices (~21.5% faster U2-Net-P: 463ms -> 363ms) while
-            // staying low-RSS on low-RAM phones and avoiding XNNPACK on bilinear Resize graphs.
+            val probeBuf = ByteBuffer.allocateDirect(SIZE * SIZE * 3 * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            val plane = SIZE * SIZE
+            val probeArr = FloatArray(plane * 3)
+            for (y in 0 until SIZE) {
+                val dy = (y - SIZE * 0.5f) / (SIZE * 0.30f)
+                val rowOff = y * SIZE
+                for (x in 0 until SIZE) {
+                    val dx = (x - SIZE * 0.5f) / (SIZE * 0.25f)
+                    val fg = dx * dx + dy * dy <= 1f
+                    val idx = rowOff + x
+                    probeArr[idx] = if (fg) 1.4f else -1.5f
+                    probeArr[idx + plane] = if (fg) 0.9f else -1.3f
+                    probeArr[idx + 2 * plane] = if (fg) 0.3f else -1.1f
+                }
+            }
+            probeBuf.put(probeArr)
+            probeBuf.rewind()
+            val probeShape = longArrayOf(1L, 3L, SIZE.toLong(), SIZE.toLong())
+            fun extractU2NetProbe(sess: OrtSession): FloatArray? {
+                val inName = sess.inputNames.firstOrNull() ?: "input.1"
+                probeBuf.rewind()
+                return OnnxTensor.createTensor(env, probeBuf, probeShape).use { t ->
+                    sess.run(mapOf(inName to t)).use { res ->
+                        val outTensor = res.firstOrNull()?.value as? OnnxTensor ?: return@use null
+                        val fb = outTensor.floatBuffer
+                        val n = fb.remaining()
+                        if (n < 1024) return@use null
+                        FloatArray(n).also { fb.get(it) }
+                    }
+                }
+            }
+            // Prefer verified Qualcomm QNN HTP NPU (Snapdragon arm64) -> WebGPU Vulkan -> CPU MLAS,
+            // offloading all 119 FP32 Convs off CPU so U2-Net-P overlaps DepthAnything V2 cleanly!
             val created = OnnxRuntimeSupport.createSessionWithFallback(
                 env = env,
                 modelPath = file.absolutePath,
@@ -446,7 +489,31 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                 enableNnapi = false,
                 isQuantizedInt8 = false,
                 hasStaticShape = true,
-                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                enableWebGpu = true,
+                context = context,
+                modelKey = MODEL_ASSET_NAME,
+                gpuVerifier = { gpuSess ->
+                    OnnxRuntimeSupport.verifySessionParityAgainstCpu(
+                        env = env,
+                        modelPath = file.absolutePath,
+                        gpuSession = gpuSess,
+                        extractVector = ::extractU2NetProbe,
+                        minCosine = 0.995f,
+                        maxNormRelDiff = 0.03f
+                    )
+                },
+                enableQnnHtp = true,
+                qnnVerifier = { qnnSess ->
+                    OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                        env = env,
+                        modelPath = file.absolutePath,
+                        accelSession = qnnSess,
+                        extractVector = ::extractU2NetProbe,
+                        minCosine = 0.995f,
+                        maxNormRelDiff = 0.03f
+                    )
+                }
             )
             inputName = created.inputNames.firstOrNull() ?: "input.1"
             session = created
@@ -498,20 +565,25 @@ internal class SubjectSaliencyEngine(private val context: Context) {
         val detector = ensureSession() ?: return null
         return try {
             val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
-            Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
+            work.canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
 
             val plane = SIZE * SIZE
+            val plane2 = plane * 2
             val inv255 = 1f / 255f
-            for (i in work.pixels.indices) {
-                val rgb = work.pixels[i]
+            val pixels = work.pixels
+            val arr = work.channelArr
+            for (i in pixels.indices) {
+                val rgb = pixels[i]
                 val r = ((rgb ushr 16) and 0xFF) * inv255
                 val g = ((rgb ushr 8) and 0xFF) * inv255
                 val b = (rgb and 0xFF) * inv255
-                work.channels.put(i, (r - MEAN_R) * INV_STD_R)
-                work.channels.put(i + plane, (g - MEAN_G) * INV_STD_G)
-                work.channels.put(i + 2 * plane, (b - MEAN_B) * INV_STD_B)
+                arr[i] = (r - MEAN_R) * INV_STD_R
+                arr[i + plane] = (g - MEAN_G) * INV_STD_G
+                arr[i + plane2] = (b - MEAN_B) * INV_STD_B
             }
+            work.channels.clear()
+            work.channels.put(arr)
             work.channels.rewind()
 
             OnnxTensor.createTensor(env, work.channels, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong())).use { tensor ->

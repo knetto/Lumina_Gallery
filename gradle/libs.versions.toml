@@ -35,6 +35,8 @@ mlkitImageLabeling = "17.0.9"
 mlkitObjectDetection = "17.0.2"
 litert = "1.4.1"
 onnxruntime = "1.32.0"
+qnnRuntime = "2.53.0"
+qnnOrtPlugin = "2.9.0"
 
 [libraries]
 # AndroidX Core & Lifecycle
@@ -103,6 +105,9 @@ mlkit-image-labeling = { group = "com.google.mlkit", name = "image-labeling", ve
 mlkit-objectDetection = { group = "com.google.mlkit", name = "object-detection", version.ref = "mlkitObjectDetection" }
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
+qnn-runtime = { group = "com.qualcomm.qti", name = "qnn-runtime", version.ref = "qnnRuntime" }
+qnn-litert-delegate = { group = "com.qualcomm.qti", name = "qnn-litert-delegate", version.ref = "qnnRuntime" }
+qnn-ort-plugin = { group = "com.qualcomm.qti", name = "onnxruntime-android-qnn", version.ref = "qnnOrtPlugin" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

@@ -36,17 +36,35 @@ import kotlin.math.sqrt
 class PetVisualEmbeddingEngine(private val context: Context) {
 
     private val inferenceLock = Any()
+    private val humanDinoLock = Any()
     private val landmarkEngine = PetFaceAlignmentEngine(context)
     private var dinoSession: OrtSession? = null
     private var dinoInputName: String = "pixel_values"
     private var dinoInitAttempted: Boolean = false
     private var dinoChannels: FloatBuffer? = null
     private var dinoChannels2: FloatBuffer? = null
+    private var dinoChannels4: FloatBuffer? = null
+    private var reusableNchwArr: FloatArray? = null
+    private var humanDinoPixels: IntArray? = null
+    private var humanDinoChannels: FloatBuffer? = null
+    private var humanDinoFloatArr: FloatArray? = null
+    private var humanDinoTokenScratch: FloatArray? = null
+    private var humanLetterboxBmp: Bitmap? = null
+    private var humanLetterboxCanvas: Canvas? = null
+    private var petLetterboxBmp: Bitmap? = null
+    private var petLetterboxCanvas: Canvas? = null
+    private val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     // Both inference paths hold inferenceLock. Pooling returns a separate vector before reuse.
     private var tokenScratch: FloatArray? = null
 
     private fun readView(buffer: FloatBuffer, size: Int): FloatArray {
         val view = tokenScratch?.takeIf { it.size == size } ?: FloatArray(size).also { tokenScratch = it }
+        buffer.get(view)
+        return view
+    }
+    private fun readHumanDinoView(buffer: FloatBuffer, size: Int): FloatArray {
+        val view = humanDinoTokenScratch?.takeIf { it.size == size }
+            ?: FloatArray(size).also { humanDinoTokenScratch = it }
         buffer.get(view)
         return view
     }
@@ -60,6 +78,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     private var openNoodleInputName: String = "input"
     private var openNoodleInitAttempted: Boolean = false
     private var openNoodleSupportsDynamicBatch: Boolean? = null
+    private var openNoodleSupportsQuadBatch: Boolean? = null
     private var megaBSession: OrtSession? = null
     private var megaBInputName: String = "pixel_values"
     private var megaBInitAttempted: Boolean = false
@@ -73,6 +92,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     private var initAttempted: Boolean = false
     private var loadedDinoModelName: String? = null
     private var reusablePixels: IntArray? = null
+    private var reusableHeadPixels: IntArray? = null
     private var reusableInputBuffer: ByteBuffer? = null
     private var reusableOut2d: Array<FloatArray>? = null
     private var reusableOut4d: Array<Array<Array<FloatArray>>>? = null
@@ -86,6 +106,12 @@ class PetVisualEmbeddingEngine(private val context: Context) {
 
     val isOpenNoodleBaseInstalled: Boolean
         get() = AiModelStorage.hasModel(context, OPEN_NOODLE_BASE_Q4_ASSET_NAME, minBytes = 50_000_000L)
+
+    val isOpenNoodleUsingWebGpu: Boolean
+        get() = OnnxRuntimeSupport.isWebGpuActiveFor(OPEN_NOODLE_BASE_Q4_ASSET_NAME)
+
+    val isDinoUsingQnnNpu: Boolean
+        get() = OnnxRuntimeSupport.isQnnHtpActiveFor(activeModelAssetName)
 
     val isMegaDescriptorBInstalled: Boolean
         get() = AiModelStorage.hasModel(context, MEGADESCRIPTOR_B_Q4_ASSET_NAME, minBytes = 50_000_000L)
@@ -141,6 +167,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 runCatching { openNoodleSession?.close() }
                 openNoodleSession = null
                 openNoodleSupportsDynamicBatch = null
+                openNoodleSupportsQuadBatch = null
             }
             if (openNoodleSession == null) {
                 openNoodleInitAttempted = false
@@ -173,8 +200,20 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     val isDinoPreferred: Boolean
         get() = activeModelAssetName == DINOV2_BASE_ASSET_NAME || activeModelAssetName == DINOV2_ASSET_NAME
 
+    /** Fast non-loading check for whether DINOv2-Small is installed (used for human head/body Re-ID without cold-loading 61 MB OpenNoodle!). */
+    val isDinoSmallInstalled: Boolean
+        get() = activeModelAssetName == DINOV2_ASSET_NAME
+
+    /** Fast non-loading check for whether any flagship deep pet embedder (OpenNoodle-B or DINOv2) is installed. */
+    val isAnyDeepPetModelInstalled: Boolean
+        get() = isOpenNoodleBaseInstalled || isDinoPreferred
+
+    fun ensureDinoOnlyReady(): Boolean = synchronized(humanDinoLock) {
+        isDinoPreferred && ensureDinoSession() != null
+    }
+
     fun ensureDinoReady(): Boolean = synchronized(inferenceLock) {
-        ensureOpenNoodleSession() != null || ensureDinoSession() != null
+        ensureOpenNoodleSession() != null || ensureDinoOnlyReady()
     }
 
     private val expectedDinoDim: Int
@@ -192,6 +231,15 @@ class PetVisualEmbeddingEngine(private val context: Context) {
 
     private fun openInt8OrtSession(file: File, logName: String): OrtSession? = runCatching {
         val env = OrtEnvironment.getEnvironment()
+        val tryQnn = file.name == DINOV2_ASSET_NAME
+        val probeBuf = if (tryQnn) {
+            val count = 2 * 3 * DEFAULT_INPUT_SIZE * DEFAULT_INPUT_SIZE
+            ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                    for (i in 0 until count) put(((i % 23) - 11) * 0.08f)
+                    rewind()
+                }
+        } else null
         OnnxRuntimeSupport.createSessionWithFallback(
             env = env,
             modelPath = file.absolutePath,
@@ -200,24 +248,111 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             enableNnapi = false,
             isQuantizedInt8 = true,
             hasStaticShape = false,
-            minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+            minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+            context = context,
+            modelKey = file.name,
+            enableQnnHtp = tryQnn,
+            qnnSymbolicDims = if (tryQnn) {
+                mapOf(
+                    "batch_size" to 2L,
+                    "num_channels" to 3L,
+                    "height" to DEFAULT_INPUT_SIZE.toLong(),
+                    "width" to DEFAULT_INPUT_SIZE.toLong()
+                )
+            } else emptyMap(),
+            qnnVerifier = if (tryQnn && probeBuf != null) {
+                { qnnSess ->
+                    val sz = DEFAULT_INPUT_SIZE.toLong()
+                    val shape = longArrayOf(2L, 3L, sz, sz)
+                    OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                        env = env,
+                        modelPath = file.absolutePath,
+                        accelSession = qnnSess,
+                        isQuantizedInt8 = true,
+                        extractVector = { sess ->
+                            val inKey = sess.inputNames.firstOrNull() ?: "pixel_values"
+                            probeBuf.rewind()
+                            OnnxTensor.createTensor(env, probeBuf, shape).use { t ->
+                                sess.run(mapOf(inKey to t)).use { res ->
+                                    val outT = res.firstOrNull()?.value as? OnnxTensor ?: return@use null
+                                    val fb = outT.floatBuffer
+                                    val take = minOf(fb.remaining(), 2 * DINOV2_DIM)
+                                    if (take < DINOV2_DIM) return@use null
+                                    FloatArray(take).also { fb.get(it) }
+                                }
+                            }
+                        }
+                    )
+                }
+            } else null
         ).also {
-            android.util.Log.d("PetVisualEmbed", "Loaded $logName session: ${file.name}")
+            android.util.Log.d(
+                "PetVisualEmbed",
+                "Loaded $logName session: ${file.name} (qnn=${OnnxRuntimeSupport.isQnnHtpActiveFor(file.name)})"
+            )
         }
     }.onFailure { err ->
         android.util.Log.w("PetVisualEmbed", "$logName session init failed: ${err.message}", err)
     }.getOrNull()
 
-    private fun ensureDinoSession(): OrtSession? {
-        if (dinoSession != null) return dinoSession
-        if (dinoInitAttempted) return null
+    private fun openQ4WebGpuOrCpuSession(file: File, logName: String, expectedDim: Int): OrtSession? = runCatching {
+        val env = OrtEnvironment.getEnvironment()
+        // OpenNoodle-B Q4 & MegaDescriptor-B Q4 use MatMulNBits (FP32 activations + Q4 weights,
+        // NOT INT8 QDQ), so verified WebGPU Vulkan shaders can accelerate them with strict
+        // one-time CPU-vs-GPU cosine >= 0.995 parity guarding and automatic CPU MLAS fallback.
+        OnnxRuntimeSupport.createSessionWithFallback(
+            env = env,
+            modelPath = file.absolutePath,
+            intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+            enableXnnpack = false,
+            enableNnapi = false,
+            isQuantizedInt8 = false,
+            hasStaticShape = false,
+            minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+            enableWebGpu = true,
+            context = context,
+            modelKey = file.name,
+            gpuVerifier = { gpuSess ->
+                val sz = DEFAULT_INPUT_SIZE
+                val count = 2 * 3 * sz * sz
+                val probeBuf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                for (i in 0 until count) probeBuf.put((i % 23 - 11) * 0.08f)
+                OnnxRuntimeSupport.verifySessionParityAgainstCpu(
+                    env = env,
+                    modelPath = file.absolutePath,
+                    gpuSession = gpuSess,
+                    extractVector = { sess ->
+                        val inKey = sess.inputNames.firstOrNull() ?: "input"
+                        probeBuf.rewind()
+                        OnnxTensor.createTensor(env, probeBuf, longArrayOf(2L, 3L, sz.toLong(), sz.toLong())).use { t ->
+                            sess.run(mapOf(inKey to t)).use { res ->
+                                val outT = res.firstOrNull()?.value as? OnnxTensor ?: return@use null
+                                val fb = outT.floatBuffer
+                                if (fb.remaining() < 2 * expectedDim) return@use null
+                                FloatArray(2 * expectedDim).also { fb.get(it) }
+                            }
+                        }
+                    }
+                )
+            }
+        ).also {
+            android.util.Log.d("PetVisualEmbed", "Loaded $logName session: ${file.name} (webgpu=${OnnxRuntimeSupport.isWebGpuActiveFor(file.name)})")
+        }
+    }.onFailure { err ->
+        android.util.Log.w("PetVisualEmbed", "$logName session init failed: ${err.message}", err)
+    }.getOrNull()
+
+    private fun ensureDinoSession(): OrtSession? = synchronized(humanDinoLock) {
+        if (dinoSession != null) return@synchronized dinoSession
+        if (dinoInitAttempted) return@synchronized null
         dinoInitAttempted = true
-        val file = materializeDinoModel() ?: return null
-        val created = openInt8OrtSession(file, "DINOv2") ?: return null
+        val file = materializeDinoModel() ?: return@synchronized null
+        val created = openInt8OrtSession(file, "DINOv2") ?: return@synchronized null
         dinoInputName = created.inputNames.firstOrNull() ?: "pixel_values"
         dinoSession = created
         loadedDinoModelName = file.name
-        return dinoSession
+        return@synchronized dinoSession
     }
 
     private fun ensureOpenNoodleSession(): OrtSession? {
@@ -227,7 +362,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         openNoodleInitAttempted = true
         val file = AiModelStorage.resolveModelFile(context, OPEN_NOODLE_BASE_Q4_ASSET_NAME, minBytes = 50_000_000L)
             ?: return null
-        val created = openInt8OrtSession(file, "OpenNoodle-B-Q4") ?: return null
+        val created = openQ4WebGpuOrCpuSession(file, "OpenNoodle-B-Q4", OPEN_NOODLE_DIM) ?: return null
         openNoodleInputName = created.inputNames.firstOrNull() ?: "input"
         openNoodleSession = created
         return openNoodleSession
@@ -240,7 +375,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         megaBInitAttempted = true
         val file = AiModelStorage.resolveModelFile(context, MEGADESCRIPTOR_B_Q4_ASSET_NAME, minBytes = 50_000_000L)
             ?: return null
-        val created = openInt8OrtSession(file, "MegaDescriptor-B-Q4") ?: return null
+        val created = openQ4WebGpuOrCpuSession(file, "MegaDescriptor-B-Q4", MEGADESCRIPTOR_B_DIM) ?: return null
         megaBInputName = created.inputNames.firstOrNull() ?: "pixel_values"
         megaBSession = created
         return megaBSession
@@ -271,12 +406,30 @@ class PetVisualEmbeddingEngine(private val context: Context) {
 
     private fun prepareAspectPreservingSquare224(
         src: Bitmap,
-        preScaledBody224: Bitmap? = null
+        preScaledBody224: Bitmap? = null,
+        forHumanPath: Boolean = false
     ): LetterboxedCrop? {
         val sz = DEFAULT_INPUT_SIZE
         val sw = src.width.coerceAtLeast(1)
         val sh = src.height.coerceAtLeast(1)
         val aspect = maxOf(sw.toFloat() / sh.toFloat(), sh.toFloat() / sw.toFloat())
+        val out: Bitmap
+        val canvas: Canvas
+        if (forHumanPath) {
+            val existing = humanLetterboxBmp?.takeIf { !it.isRecycled && it.width == sz && it.height == sz }
+            out = existing ?: runCatching { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) }.getOrNull()?.also {
+                humanLetterboxBmp = it
+                humanLetterboxCanvas = Canvas(it)
+            } ?: return null
+            canvas = humanLetterboxCanvas ?: Canvas(out).also { humanLetterboxCanvas = it }
+        } else {
+            val existing = petLetterboxBmp?.takeIf { !it.isRecycled && it.width == sz && it.height == sz }
+            out = existing ?: runCatching { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) }.getOrNull()?.also {
+                petLetterboxBmp = it
+                petLetterboxCanvas = Canvas(it)
+            } ?: return null
+            canvas = petLetterboxCanvas ?: Canvas(out).also { petLetterboxCanvas = it }
+        }
         // Near-square crops (<= 1.12:1) fill 224x224 cleanly with zero padding; rectangular crops
         // (tall sitting cats, wide lying cats) use aspect-preserving letterbox with exact ImageNet
         // zero-mean RGB (124, 116, 104) so ears/faces/bodies are never 2x squashed!
@@ -287,23 +440,21 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             if (sw == sz && sh == sz) {
                 return LetterboxedCrop(src, ownsBitmap = false, dx = 0, dy = 0, dw = sz, dh = sz)
             }
-            val scaled = runCatching { Bitmap.createScaledBitmap(src, sz, sz, true) }.getOrNull() ?: return null
-            return LetterboxedCrop(scaled, ownsBitmap = scaled !== src, dx = 0, dy = 0, dw = sz, dh = sz)
+            canvas.drawBitmap(src, null, Rect(0, 0, sz, sz), filterPaint)
+            return LetterboxedCrop(out, ownsBitmap = false, dx = 0, dy = 0, dw = sz, dh = sz)
         }
-        val out = runCatching { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) }.getOrNull() ?: return null
         val scale = sz.toFloat() / maxOf(sw, sh).toFloat()
         val dw = (sw * scale + 0.5f).toInt().coerceIn(8, sz)
         val dh = (sh * scale + 0.5f).toInt().coerceIn(8, sz)
         val dx = (sz - dw) / 2
         val dy = (sz - dh) / 2
-        val canvas = Canvas(out)
         canvas.drawColor(Color.rgb(IMAGENET_ZERO_R, IMAGENET_ZERO_G, IMAGENET_ZERO_B))
-        canvas.drawBitmap(src, null, Rect(dx, dy, dx + dw, dy + dh), Paint(Paint.FILTER_BITMAP_FLAG))
-        return LetterboxedCrop(out, ownsBitmap = true, dx = dx, dy = dy, dw = dw, dh = dh)
+        canvas.drawBitmap(src, null, Rect(dx, dy, dx + dw, dy + dh), filterPaint)
+        return LetterboxedCrop(out, ownsBitmap = false, dx = dx, dy = dy, dw = dw, dh = dh)
     }
 
-    private fun fillDinoNchw(
-        buf: FloatBuffer,
+    private fun fillDinoNchwArray(
+        dst: FloatArray,
         batchOffset: Int,
         pixels: IntArray,
         w: Int,
@@ -314,6 +465,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         useHalfRangeNorm: Boolean = false
     ) {
         val plane = w * h
+        val plane2 = plane * 2
         val inv255 = 1f / 255f
         val gains = chromaticGains?.takeIf { it.size >= 3 }
         val applyChroma = gains != null
@@ -341,11 +493,85 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     g = (g * gG).coerceIn(0f, 1f)
                     b = (b * gB).coerceIn(0f, 1f)
                 }
-                buf.put(idx, ((r - meanR) * invStdR) * alpha)
-                buf.put(idx + plane, ((g - meanG) * invStdG) * alpha)
-                buf.put(idx + 2 * plane, ((b - meanB) * invStdB) * alpha)
+                dst[idx] = ((r - meanR) * invStdR) * alpha
+                dst[idx + plane] = ((g - meanG) * invStdG) * alpha
+                dst[idx + plane2] = ((b - meanB) * invStdB) * alpha
             }
         }
+    }
+
+    private fun fillDinoNchw(
+        buf: FloatBuffer,
+        batchOffset: Int,
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        flipHorizontal: Boolean,
+        pixelAlpha: FloatArray?,
+        chromaticGains: FloatArray?,
+        useHalfRangeNorm: Boolean = false
+    ) {
+        val singleFloats = w * h * 3
+        val arr = reusableNchwArr?.takeIf { it.size >= singleFloats }
+            ?: FloatArray(singleFloats).also { reusableNchwArr = it }
+        fillDinoNchwArray(arr, 0, pixels, w, h, flipHorizontal, pixelAlpha, chromaticGains, useHalfRangeNorm)
+        buf.position(batchOffset)
+        buf.put(arr, 0, singleFloats)
+    }
+
+    /**
+     * Runs body (orig + flip) AND head (orig + flip) in a SINGLE `[4, 3, H, W]` ONNX call,
+     * amortizing Q4 weight dequantization & OpenNoodle's fixed positional-embedding Resize op
+     * across both crops (100% mathematically identical to two batch-2 calls!).
+     */
+    private fun runVisionQuadPair(
+        session: OrtSession,
+        inName: String,
+        bodyPixels: IntArray,
+        headPixels: IntArray,
+        w: Int,
+        h: Int,
+        expectedDim: Int
+    ): Pair<FloatArray, FloatArray>? {
+        val singleFloats = w * h * 3
+        val totalFloats = singleFloats * 4
+        val arr = reusableNchwArr?.takeIf { it.size >= totalFloats }
+            ?: FloatArray(totalFloats).also { reusableNchwArr = it }
+        fillDinoNchwArray(arr, 0, bodyPixels, w, h, flipHorizontal = false, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
+        fillDinoNchwArray(arr, singleFloats, bodyPixels, w, h, flipHorizontal = true, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
+        fillDinoNchwArray(arr, singleFloats * 2, headPixels, w, h, flipHorizontal = false, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
+        fillDinoNchwArray(arr, singleFloats * 3, headPixels, w, h, flipHorizontal = true, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
+        val buf4 = dinoChannels4?.takeIf { it.capacity() == totalFloats }
+            ?: ByteBuffer.allocateDirect(totalFloats * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer().also { dinoChannels4 = it }
+        buf4.clear()
+        buf4.put(arr, 0, totalFloats)
+        buf4.rewind()
+        return runCatching {
+            val env = OrtEnvironment.getEnvironment()
+            OnnxTensor.createTensor(env, buf4, longArrayOf(4L, 3L, h.toLong(), w.toLong())).use { tensor ->
+                session.run(mapOf(inName to tensor)).use { result ->
+                    val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@runCatching null
+                    val shape = outTensor.info.shape
+                    val dim = if (shape.isNotEmpty()) shape.last().toInt() else expectedDim
+                    if (dim != expectedDim) return@runCatching null
+                    val fb = outTensor.floatBuffer
+                    val totalOut = fb.remaining()
+                    val tokensPerView = totalOut / (4 * dim)
+                    if (shape.size < 2 || shape[0] != 4L || tokensPerView < 1 || totalOut < 4 * tokensPerView * dim) {
+                        return@runCatching null
+                    }
+                    val size = tokensPerView * dim
+                    val b0 = extractVisionTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, false, null, false)
+                    val b1 = extractVisionTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, true, null, false)
+                    val h0 = extractVisionTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, false, null, false)
+                    val h1 = extractVisionTokenEmbedding(readView(fb, size), tokensPerView, dim, w, h, true, null, false)
+                    val bodyEmb = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(b0, b1))
+                    val headEmb = FaceClusteringEngine.averageNormalizedEmbeddings(listOf(h0, h1))
+                    bodyEmb to headEmb
+                }
+            }
+        }.getOrNull()
     }
 
     private fun extractVisionTokenEmbedding(
@@ -631,49 +857,14 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 val pixels = reusablePixels?.takeIf { it.size == w * h }
                     ?: IntArray(w * h).also { reusablePixels = it }
                 bodyPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-                val bodyOn = runVisionFlippedPair(
-                    session = openNoodle,
-                    inName = openNoodleInputName,
-                    supportsDynamicBatch = openNoodleSupportsDynamicBatch,
-                    onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
-                    pixels = pixels,
-                    w = w,
-                    h = h,
-                    pixelAlpha = null,
-                    chromaticGains = null,
-                    zeroCenter = false,
-                    captureView0Tokens = false,
-                    useHalfRangeNorm = false
-                )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM } ?: return@synchronized null
 
-                // For Cats / Rabbits / Small Pets / Birds, extract optional MegaDescriptor-B Q4 (1,024-d)
-                // body embedding BEFORE overwriting `pixels` with a head crop!
-                val megaB = if (allowHybridMegaDescriptor) ensureMegaBSession() else null
-                val bodyMegaB = if (megaB != null) {
-                    runVisionFlippedPair(
-                        session = megaB,
-                        inName = megaBInputName,
-                        supportsDynamicBatch = megaBSupportsDynamicBatch,
-                        onDynamicBatchDetected = { megaBSupportsDynamicBatch = it },
-                        pixels = pixels,
-                        w = w,
-                        h = h,
-                        pixelAlpha = null,
-                        chromaticGains = null,
-                        zeroCenter = false,
-                        captureView0Tokens = false,
-                        useHalfRangeNorm = true
-                    )?.embedding?.takeIf { it.size == MEGADESCRIPTOR_B_DIM }
-                } else null
-
-                // Landmark-aligned pet face crop (`RTMPose-m AP-10K` -> `OpenNoodle-B Q4`, `"PHD2"`):
-                // Works across ANY pose/aspect ratio (lying sideways, tilted ±80°, close-ups) for
-                // both dogs and cats/rabbits/small pets, boosting visible-face cat head AUC to 0.982
-                // (Rec@0FP 75%) and tilted dog Top-1 to 98-100%, while cleanly returning `null` on
-                // curled-up/back-only photos so blanket/fur crops never pollute head prototypes!
-                var separateHeadOn: FloatArray? = null
-                var fusedOn = bodyOn
+                // Run lightweight RTMPose-m AP-10K FIRST (~15ms) or prepare fallback head crop BEFORE
+                // OpenNoodle-B Q4 so body + aligned head can be fused into ONE [4, 3, 224, 224]
+                // quad batch (amortizing OpenNoodle's 51ms Resize & 61.5 MB Q4 weight reads)!
+                var headPixelsReady: IntArray? = null
                 var headConf = 0f
+                var headAgreementFloor = 0.20f
+                var headFusionWeight = ALIGNED_PET_HEAD_FUSION_WEIGHT
                 if (extractSeparateHead && allowPetFaceAlignment &&
                     petCrop.width >= 64 && petCrop.height >= 64 &&
                     landmarkEngine.isInstalled
@@ -681,36 +872,13 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     val alignedFace = landmarkEngine.detectAndAlignFace(petCrop, outSize = w)
                     if (alignedFace != null) {
                         try {
-                            alignedFace.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-                            val headOn = runVisionFlippedPair(
-                                session = openNoodle,
-                                inName = openNoodleInputName,
-                                supportsDynamicBatch = openNoodleSupportsDynamicBatch,
-                                onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
-                                pixels = pixels,
-                                w = w,
-                                h = h,
-                                pixelAlpha = null,
-                                chromaticGains = null,
-                                zeroCenter = false,
-                                captureView0Tokens = false,
-                                useHalfRangeNorm = false
-                            )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM }
-                            if (headOn != null) {
-                                separateHeadOn = headOn
-                                headConf = alignedFace.confidence
-                                val agreement = FaceClusteringEngine.fastCosineSimilarity(
-                                    bodyOn, FaceClusteringEngine.computeInvNorm(bodyOn),
-                                    headOn, FaceClusteringEngine.computeInvNorm(headOn)
-                                )
-                                if (agreement >= 0.20f) {
-                                    fusedOn = fuseDualCropPetVectors(
-                                        bodyOn,
-                                        headOn,
-                                        headWeight = ALIGNED_PET_HEAD_FUSION_WEIGHT
-                                    )
-                                }
-                            }
+                            val hp = reusableHeadPixels?.takeIf { it.size == w * h }
+                                ?: IntArray(w * h).also { reusableHeadPixels = it }
+                            alignedFace.bitmap.getPixels(hp, 0, w, 0, 0, w, h)
+                            headPixelsReady = hp
+                            headConf = alignedFace.confidence
+                            headAgreementFloor = 0.20f
+                            headFusionWeight = ALIGNED_PET_HEAD_FUSION_WEIGHT
                         } finally {
                             alignedFace.bitmap.recycle()
                         }
@@ -719,7 +887,6 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     petCrop.width >= 96 && petCrop.height >= 96 &&
                     (petCrop.width.toFloat() / petCrop.height.coerceAtLeast(1).toFloat()) <= 1.35f
                 ) {
-                    // Fallback when RTMPose-AP10K is not yet downloaded: mask-anchored upper-head crop
                     val headBox = computeMaskAnchoredHeadCropRect(
                         mask = validMask,
                         maskWidth = maskWidth,
@@ -741,36 +908,137 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     } else null
                     if (headPrep != null) {
                         try {
-                            headPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-                            val headOn = runVisionFlippedPair(
-                                session = openNoodle,
-                                inName = openNoodleInputName,
-                                supportsDynamicBatch = openNoodleSupportsDynamicBatch,
-                                onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
-                                pixels = pixels,
-                                w = w,
-                                h = h,
-                                pixelAlpha = null,
-                                chromaticGains = null,
-                                zeroCenter = false,
-                                captureView0Tokens = false,
-                                useHalfRangeNorm = false
-                            )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM }
-                            if (headOn != null) {
-                                separateHeadOn = headOn
-                                headConf = 0.65f
-                                val agreement = FaceClusteringEngine.fastCosineSimilarity(
-                                    bodyOn, FaceClusteringEngine.computeInvNorm(bodyOn),
-                                    headOn, FaceClusteringEngine.computeInvNorm(headOn)
-                                )
-                                if (agreement >= 0.25f) {
-                                    fusedOn = fuseDualCropPetVectors(bodyOn, headOn, headWeight = OPEN_NOODLE_HEAD_FUSION_WEIGHT)
-                                }
-                            }
+                            val hp = reusableHeadPixels?.takeIf { it.size == w * h }
+                                ?: IntArray(w * h).also { reusableHeadPixels = it }
+                            headPrep.bitmap.getPixels(hp, 0, w, 0, 0, w, h)
+                            headPixelsReady = hp
+                            headConf = 0.65f
+                            headAgreementFloor = 0.25f
+                            headFusionWeight = OPEN_NOODLE_HEAD_FUSION_WEIGHT
                         } finally {
                             if (headPrep.ownsBitmap) headPrep.bitmap.recycle()
                         }
                     }
+                }
+
+                // Single [4, 3, 224, 224] OpenNoodle-B Q4 quad batch when head crop is ready,
+                // falling back cleanly to batch-2 + batch-2 if the runtime declines batch 4.
+                val bodyOn: FloatArray
+                var separateHeadOn: FloatArray? = null
+                if (headPixelsReady != null && openNoodleSupportsQuadBatch != false) {
+                    val quad = runVisionQuadPair(
+                        session = openNoodle,
+                        inName = openNoodleInputName,
+                        bodyPixels = pixels,
+                        headPixels = headPixelsReady,
+                        w = w,
+                        h = h,
+                        expectedDim = OPEN_NOODLE_DIM
+                    )
+                    if (quad != null) {
+                        openNoodleSupportsQuadBatch = true
+                        openNoodleSupportsDynamicBatch = true
+                        bodyOn = quad.first
+                        separateHeadOn = quad.second
+                    } else {
+                        openNoodleSupportsQuadBatch = false
+                        bodyOn = runVisionFlippedPair(
+                            session = openNoodle,
+                            inName = openNoodleInputName,
+                            supportsDynamicBatch = openNoodleSupportsDynamicBatch,
+                            onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
+                            pixels = pixels,
+                            w = w,
+                            h = h,
+                            pixelAlpha = null,
+                            chromaticGains = null,
+                            zeroCenter = false,
+                            captureView0Tokens = false,
+                            useHalfRangeNorm = false
+                        )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM } ?: return@synchronized null
+                        separateHeadOn = runVisionFlippedPair(
+                            session = openNoodle,
+                            inName = openNoodleInputName,
+                            supportsDynamicBatch = openNoodleSupportsDynamicBatch,
+                            onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
+                            pixels = headPixelsReady,
+                            w = w,
+                            h = h,
+                            pixelAlpha = null,
+                            chromaticGains = null,
+                            zeroCenter = false,
+                            captureView0Tokens = false,
+                            useHalfRangeNorm = false
+                        )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM }
+                    }
+                } else {
+                    bodyOn = runVisionFlippedPair(
+                        session = openNoodle,
+                        inName = openNoodleInputName,
+                        supportsDynamicBatch = openNoodleSupportsDynamicBatch,
+                        onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
+                        pixels = pixels,
+                        w = w,
+                        h = h,
+                        pixelAlpha = null,
+                        chromaticGains = null,
+                        zeroCenter = false,
+                        captureView0Tokens = false,
+                        useHalfRangeNorm = false
+                    )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM } ?: return@synchronized null
+                    if (headPixelsReady != null) {
+                        separateHeadOn = runVisionFlippedPair(
+                            session = openNoodle,
+                            inName = openNoodleInputName,
+                            supportsDynamicBatch = openNoodleSupportsDynamicBatch,
+                            onDynamicBatchDetected = { openNoodleSupportsDynamicBatch = it },
+                            pixels = headPixelsReady,
+                            w = w,
+                            h = h,
+                            pixelAlpha = null,
+                            chromaticGains = null,
+                            zeroCenter = false,
+                            captureView0Tokens = false,
+                            useHalfRangeNorm = false
+                        )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM }
+                    }
+                }
+
+                // For Cats / Rabbits / Small Pets / Birds, extract optional MegaDescriptor-B Q4 (1,024-d)
+                // body embedding using `pixels` (untouched because head crop wrote into `reusableHeadPixels`!).
+                val megaB = if (allowHybridMegaDescriptor) ensureMegaBSession() else null
+                val bodyMegaB = if (megaB != null) {
+                    runVisionFlippedPair(
+                        session = megaB,
+                        inName = megaBInputName,
+                        supportsDynamicBatch = megaBSupportsDynamicBatch,
+                        onDynamicBatchDetected = { megaBSupportsDynamicBatch = it },
+                        pixels = pixels,
+                        w = w,
+                        h = h,
+                        pixelAlpha = null,
+                        chromaticGains = null,
+                        zeroCenter = false,
+                        captureView0Tokens = false,
+                        useHalfRangeNorm = true
+                    )?.embedding?.takeIf { it.size == MEGADESCRIPTOR_B_DIM }
+                } else null
+
+                var fusedOn = bodyOn
+                if (separateHeadOn != null) {
+                    val agreement = FaceClusteringEngine.fastCosineSimilarity(
+                        bodyOn, FaceClusteringEngine.computeInvNorm(bodyOn),
+                        separateHeadOn, FaceClusteringEngine.computeInvNorm(separateHeadOn)
+                    )
+                    if (agreement >= headAgreementFloor) {
+                        fusedOn = fuseDualCropPetVectors(
+                            bodyOn,
+                            separateHeadOn,
+                            headWeight = headFusionWeight
+                        )
+                    }
+                } else {
+                    headConf = 0f
                 }
 
                 val finalVisual = if (bodyMegaB != null) {
@@ -1068,7 +1336,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         personMaskWeights: FloatArray? = null,
         maskWidth: Int = 0,
         maskHeight: Int = 0
-    ): FloatArray? = synchronized(inferenceLock) {
+    ): FloatArray? = synchronized(humanDinoLock) {
         if (!isDinoPreferred || isDinoBaseActive) return@synchronized null
         val dino = ensureDinoSession() ?: return@synchronized null
         val w = DEFAULT_INPUT_SIZE
@@ -1076,10 +1344,11 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         val validMask = personMaskWeights?.takeIf {
             maskWidth >= 8 && maskHeight >= 8 && it.size >= maskWidth * maskHeight
         }
-        val prep = prepareAspectPreservingSquare224(bodyCrop) ?: return@synchronized null
+        val prep = prepareAspectPreservingSquare224(bodyCrop, forHumanPath = true) ?: return@synchronized null
         try {
-            val pixels = reusablePixels?.takeIf { it.size == w * h }
-                ?: IntArray(w * h).also { reusablePixels = it }
+            val plane = w * h
+            val pixels = humanDinoPixels?.takeIf { it.size == plane }
+                ?: IntArray(plane).also { humanDinoPixels = it }
             prep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
             val alpha = buildLetterboxedPixelAlpha(
                 width = w,
@@ -1092,17 +1361,35 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 maskWidth = maskWidth,
                 maskHeight = maskHeight
             )
-            runVisionSinglePass(
-                session = dino,
-                inName = dinoInputName,
-                pixels = pixels,
-                w = w,
-                h = h,
-                flipHorizontal = false,
-                pixelAlpha = alpha,
-                chromaticGains = null,
-                zeroCenter = true
-            )?.takeIf { it.size == DINOV2_DIM }
+            val totalFloats = plane * 3
+            val arr = humanDinoFloatArr?.takeIf { it.size == totalFloats }
+                ?: FloatArray(totalFloats).also { humanDinoFloatArr = it }
+            fillDinoNchwArray(arr, 0, pixels, w, h, flipHorizontal = false, pixelAlpha = alpha, chromaticGains = null, useHalfRangeNorm = false)
+            val buf = humanDinoChannels?.takeIf { it.capacity() == totalFloats }
+                ?: ByteBuffer.allocateDirect(totalFloats * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer().also { humanDinoChannels = it }
+            buf.clear()
+            buf.put(arr, 0, totalFloats)
+            buf.rewind()
+            runCatching {
+                val env = OrtEnvironment.getEnvironment()
+                OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, h.toLong(), w.toLong())).use { tensor ->
+                    dino.run(mapOf(dinoInputName to tensor)).use { result ->
+                        val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@runCatching null
+                        val shape = outTensor.info.shape
+                        val dim = if (shape.isNotEmpty()) shape.last().toInt() else expectedDinoDim
+                        if (dim < 64) return@runCatching null
+                        val fb = outTensor.floatBuffer
+                        val remaining = fb.remaining()
+                        if (remaining < dim) return@runCatching null
+                        val numTokens = remaining / dim
+                        val allTokens = readHumanDinoView(fb, numTokens * dim)
+                        extractVisionTokenEmbedding(allTokens, numTokens, dim, w, h, false, alpha, zeroCenter = true)
+                    }
+                }
+            }.onFailure { err ->
+                android.util.Log.w("PetVisualEmbed", "Human DINOv2 single-pass failed: ${err.message}")
+            }.getOrNull()?.takeIf { it.size == DINOV2_DIM }
         } finally {
             if (prep.ownsBitmap) prep.bitmap.recycle()
         }
@@ -1176,10 +1463,19 @@ class PetVisualEmbeddingEngine(private val context: Context) {
 
     fun close() {
         synchronized(inferenceLock) {
-            runCatching { dinoSession?.close() }
-            dinoSession = null
-            dinoInitAttempted = false
-            dinoSupportsDynamicBatch = null
+            synchronized(humanDinoLock) {
+                runCatching { dinoSession?.close() }
+                dinoSession = null
+                dinoInitAttempted = false
+                dinoSupportsDynamicBatch = null
+                humanDinoPixels = null
+                humanDinoChannels = null
+                humanDinoFloatArr = null
+                humanDinoTokenScratch = null
+                runCatching { humanLetterboxBmp?.recycle() }
+                humanLetterboxBmp = null
+                humanLetterboxCanvas = null
+            }
             runCatching { megaSession?.close() }
             megaSession = null
             megaInitAttempted = false
@@ -1189,6 +1485,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             openNoodleSession = null
             openNoodleInitAttempted = false
             openNoodleSupportsDynamicBatch = null
+            openNoodleSupportsQuadBatch = null
             runCatching { megaBSession?.close() }
             megaBSession = null
             megaBInitAttempted = false
@@ -1196,11 +1493,17 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             landmarkEngine.close()
             dinoChannels = null
             dinoChannels2 = null
+            dinoChannels4 = null
+            reusableNchwArr = null
             tokenScratch = null
+            runCatching { petLetterboxBmp?.recycle() }
+            petLetterboxBmp = null
+            petLetterboxCanvas = null
             runCatching { interpreter?.close() }
             interpreter = null
             initAttempted = false
             reusablePixels = null
+            reusableHeadPixels = null
             reusableInputBuffer = null
             reusableOut2d = null
             reusableOut4d = null

@@ -1053,7 +1053,36 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 enableNnapi = true,
                 isQuantizedInt8 = false,
                 hasStaticShape = true,
-                minimizeMemory = true
+                minimizeMemory = true,
+                context = context,
+                modelKey = EDGESAM_ENCODER_ASSET_NAME,
+                enableQnnHtp = true,
+                qnnVerifier = { qnnSess ->
+                    val sz = 1024
+                    val count = 3 * sz * sz
+                    val probeBuf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                        .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                    for (i in 0 until count) probeBuf.put(((i % 19) - 9) * 0.05f)
+                    val shape = longArrayOf(1L, 3L, sz.toLong(), sz.toLong())
+                    OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                        env = env,
+                        modelPath = encFile.absolutePath,
+                        accelSession = qnnSess,
+                        extractVector = { sess ->
+                            val inKey = sess.inputNames.firstOrNull() ?: "image"
+                            probeBuf.rewind()
+                            OnnxTensor.createTensor(env, probeBuf, shape).use { t ->
+                                sess.run(mapOf(inKey to t)).use { res ->
+                                    val outT = res.firstOrNull()?.value as? OnnxTensor ?: return@use null
+                                    val fb = outT.floatBuffer
+                                    val take = minOf(fb.remaining(), 4096)
+                                    if (take < 256) return@use null
+                                    FloatArray(take).also { fb.get(it) }
+                                }
+                            }
+                        }
+                    )
+                }
             ).also { samEncoder = it }
             // EdgeSAM decoder has dynamic `num_points` inputs and opset-11 `Softmax` (axis=3).
             // Keep XNNPACK disabled: ORT 1.32's `xnnpack::Softmax` skips static-dim validation for

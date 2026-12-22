@@ -37,6 +37,7 @@ import com.luminagallery.drive.domain.model.StoryLook
 import com.luminagallery.drive.domain.usecase.ExportMediaUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +48,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -2181,39 +2184,43 @@ class PersonDetailViewModel(
         }
         val activeCompanion = companionId?.let { cid -> companions.firstOrNull { it.personId == cid } }
 
-        // Rank linkable earlier-age / baby / puppy / kitten candidates for both people & same-species pets
+        // Rank linkable earlier-age / baby / puppy / kitten candidates for both people & same-species pets.
+        // Memoize decoded ClusterCandidates ONCE per emission instead of decoding 3x across
+        // linkableEarlier, combineCandidates, and folderMergeRaw!
         val entityById = rawPersons.associateBy { it.personId }
         val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
             persons = rawPersons,
             faces = allFaces
         )
-        fun toClusterCandidate(summary: PersonSummary): FaceClusteringEngine.ClusterCandidate? {
-            val entity = entityById[summary.personId] ?: return null
-            val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
-            if (centroid.isEmpty()) return null
-            val protos = if (entity.prototypesBlob.isNotEmpty()) {
-                FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
-            } else emptyList()
-            val negatives = if (entity.negativePrototypesBlob.isNotEmpty()) {
-                FaceClusteringEngine.decodeNegativePrototypes(entity.negativePrototypesBlob)
-            } else emptyList()
-            return FaceClusteringEngine.ClusterCandidate(
-                personId = summary.personId,
-                centroid = centroid,
-                sampleCount = summary.photoCount,
-                isNamed = summary.isNamed,
-                photoIds = summary.photoIds,
-                memoryId = entity.memoryId,
-                entityKind = entity.entityKind,
-                ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
-                minPhotoEpochMs = entity.minPhotoEpochMs,
-                maxPhotoEpochMs = entity.maxPhotoEpochMs,
-                prototypes = protos,
-                negativePrototypes = negatives,
-                companionAdultCounts = companionsByPerson[summary.personId].orEmpty(),
-                embeddingModelVersion = entity.embeddingModelVersion
-            )
-        }
+        val decodedCandidateCache = HashMap<String, FaceClusteringEngine.ClusterCandidate?>(allPersons.size)
+        fun toClusterCandidate(summary: PersonSummary): FaceClusteringEngine.ClusterCandidate? =
+            decodedCandidateCache.getOrPut(summary.personId) {
+                val entity = entityById[summary.personId] ?: return@getOrPut null
+                val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
+                if (centroid.isEmpty()) return@getOrPut null
+                val protos = if (entity.prototypesBlob.isNotEmpty()) {
+                    FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
+                } else emptyList()
+                val negatives = if (entity.negativePrototypesBlob.isNotEmpty()) {
+                    FaceClusteringEngine.decodeNegativePrototypes(entity.negativePrototypesBlob)
+                } else emptyList()
+                FaceClusteringEngine.ClusterCandidate(
+                    personId = summary.personId,
+                    centroid = centroid,
+                    sampleCount = summary.photoCount,
+                    isNamed = summary.isNamed,
+                    photoIds = summary.photoIds,
+                    memoryId = entity.memoryId,
+                    entityKind = entity.entityKind,
+                    ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
+                    minPhotoEpochMs = entity.minPhotoEpochMs,
+                    maxPhotoEpochMs = entity.maxPhotoEpochMs,
+                    prototypes = protos,
+                    negativePrototypes = negatives,
+                    companionAdultCounts = companionsByPerson[summary.personId].orEmpty(),
+                    embeddingModelVersion = entity.embeddingModelVersion
+                )
+            }
 
         val linkableEarlier = if (current != null) {
             val currentCand = toClusterCandidate(current)
@@ -2260,7 +2267,9 @@ class PersonDetailViewModel(
                 sameKindOthers = nonHiddenOthers.filter { it.isPet == current.isPet },
                 rawPersons = rawPersons,
                 allFaces = allFaces,
-                rejectedPairs = rejectedPairs
+                rejectedPairs = rejectedPairs,
+                precomputedCompanionsByPerson = companionsByPerson,
+                precomputedCandidateProvider = ::toClusterCandidate
             )
         } else {
             emptyList()
@@ -2286,7 +2295,8 @@ class PersonDetailViewModel(
                     clusters = poolCands,
                     rejectedPairs = rejectedPairs,
                     maxSuggestions = 12,
-                    preferredPairKeys = prefKeys
+                    preferredPairKeys = prefKeys,
+                    focusPersonId = current.personId
                 ).mapNotNull { m ->
                     if (m.targetPersonId != current.personId && m.sourcePersonId != current.personId) {
                         return@mapNotNull null
@@ -2416,14 +2426,35 @@ class PersonDetailViewModel(
         )
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private val searchEnrichmentFlow = combine(
         extrasRepository.favoriteItemIdsFlow,
-        extrasRepository.cachedLocationsMapFlow,
-        extrasRepository.mediaAnnotationsFlow,
-        extrasRepository.ocrTextMapFlow,
-        smartRecognitionManager.smartIndexMapFlow
-    ) { favs, locs, anns, ocrs, smartMap ->
-        PersonSearchEnrichment(favs, locs, anns, ocrs, smartMap)
+        combine(isSearchActiveFlow, searchQueryFlow) { active, q -> active || q.isNotBlank() }
+            .distinctUntilChanged()
+            .flatMapLatest { needSearch ->
+                if (!needSearch) {
+                    flowOf(
+                        PersonSearchEnrichment(
+                            favoriteIds = emptySet(),
+                            locationsByItem = emptyMap(),
+                            annotationsByItem = emptyMap(),
+                            ocrByItem = emptyMap(),
+                            smartIndexByItem = emptyMap()
+                        )
+                    )
+                } else {
+                    combine(
+                        extrasRepository.cachedLocationsMapFlow,
+                        extrasRepository.mediaAnnotationsFlow,
+                        extrasRepository.ocrTextMapFlow,
+                        smartRecognitionManager.smartIndexMapFlow
+                    ) { locs, anns, ocrs, smartMap ->
+                        PersonSearchEnrichment(emptySet(), locs, anns, ocrs, smartMap)
+                    }
+                }
+            }
+    ) { favs, searchOnly ->
+        searchOnly.copy(favoriteIds = favs)
     }.flowOn(Dispatchers.Default)
 
     private val resolvedPhotosFlow = combine(
@@ -3982,15 +4013,18 @@ internal fun buildRankedCombineCandidates(
     sameKindOthers: List<PersonSummary>,
     rawPersons: List<PersonClusterEntity>,
     allFaces: List<LightFaceRow>,
-    rejectedPairs: Set<String>
+    rejectedPairs: Set<String>,
+    precomputedCompanionsByPerson: Map<String, Map<String, Int>>? = null,
+    precomputedCandidateProvider: ((PersonSummary) -> FaceClusteringEngine.ClusterCandidate?)? = null
 ): List<CombineCandidateUi> {
     if (sameKindOthers.isEmpty()) return emptyList()
-    val entityById = rawPersons.associateBy { it.personId }
-    val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
+    val entityById = if (precomputedCandidateProvider == null) rawPersons.associateBy { it.personId } else emptyMap()
+    val companionsByPerson = precomputedCompanionsByPerson ?: SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
         persons = rawPersons,
         faces = allFaces
     )
     fun toClusterCandidate(summary: PersonSummary): FaceClusteringEngine.ClusterCandidate? {
+        precomputedCandidateProvider?.let { return it(summary) }
         val entity = entityById[summary.personId] ?: return null
         val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
         if (centroid.isEmpty()) return null

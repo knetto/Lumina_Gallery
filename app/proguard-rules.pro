@@ -101,9 +101,11 @@
 -keep class org.tensorflow.lite.** { *; }
 -keep class com.google.ai.edge.litert.** { *; }
 -keep class ai.onnxruntime.** { *; }
+-keep class com.qualcomm.qti.** { *; }
 -dontwarn org.tensorflow.lite.**
 -dontwarn com.google.ai.edge.litert.**
 -dontwarn ai.onnxruntime.**
+-dontwarn com.qualcomm.qti.**
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.internal.mlkit_**
 -dontwarn androidx.biometric.**

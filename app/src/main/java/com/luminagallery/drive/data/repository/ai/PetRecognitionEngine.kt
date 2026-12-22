@@ -1678,17 +1678,19 @@ object PetRecognitionEngine {
             var bgSumG6 = 0.0
             var bgSumB6 = 0.0
             var bgCount = 0
+            val invH = 1f / height.coerceAtLeast(1)
+            val invW = 1f / width.coerceAtLeast(1)
             for (y in yStart until yEnd step step) {
                 val rowOff = y * width
-                val my = ((y.toFloat() / height.coerceAtLeast(1)) * maskHeight).toInt().coerceIn(0, maskHeight - 1)
+                val my = ((y * invH) * maskHeight).toInt().coerceIn(0, maskHeight - 1)
                 val mRow = my * maskWidth
                 for (x in xStart until xEnd step step) {
-                    val mx = ((x.toFloat() / width.coerceAtLeast(1)) * maskWidth).toInt().coerceIn(0, maskWidth - 1)
+                    val mx = ((x * invW) * maskWidth).toInt().coerceIn(0, maskWidth - 1)
                     if (validMask[mRow + mx] >= 0.25f) continue
                     val px = argbPixels[rowOff + x]
-                    val rl = srgbToLinear(((px shr 16) and 0xFF) / 255f)
-                    val gl = srgbToLinear(((px shr 8) and 0xFF) / 255f)
-                    val bl = srgbToLinear((px and 0xFF) / 255f)
+                    val rl = SRGB_TO_LINEAR_LUT[(px shr 16) and 0xFF]
+                    val gl = SRGB_TO_LINEAR_LUT[(px shr 8) and 0xFF]
+                    val bl = SRGB_TO_LINEAR_LUT[px and 0xFF]
                     val linY = 0.2126f * rl + 0.7152f * gl + 0.0722f * bl
                     if (linY < 0.04f || linY > 0.96f) continue
                     val r2 = rl.toDouble() * rl; val r6 = r2 * r2 * r2
@@ -1723,36 +1725,59 @@ object PetRecognitionEngine {
             }
         }
 
-        val lumSamples = ArrayList<Float>(512)
-        val rLinSamples = ArrayList<Float>(512)
-        val gLinSamples = ArrayList<Float>(512)
-        val bLinSamples = ArrayList<Float>(512)
+        val maxCap = (((yEnd - yStart + step - 1) / step) * ((xEnd - xStart + step - 1) / step)).coerceAtLeast(16)
+        val lumSamples = FloatArray(maxCap)
+        val rLinSamples = FloatArray(maxCap)
+        val gLinSamples = FloatArray(maxCap)
+        val bLinSamples = FloatArray(maxCap)
+        var n = 0
 
         for (y in yStart until yEnd step step) {
             val rowOff = y * width
             for (x in xStart until xEnd step step) {
                 val px = argbPixels[rowOff + x]
-                val rl = srgbToLinear(((px shr 16) and 0xFF) / 255f)
-                val gl = srgbToLinear(((px shr 8) and 0xFF) / 255f)
-                val bl = srgbToLinear((px and 0xFF) / 255f)
+                val rl = SRGB_TO_LINEAR_LUT[(px shr 16) and 0xFF]
+                val gl = SRGB_TO_LINEAR_LUT[(px shr 8) and 0xFF]
+                val bl = SRGB_TO_LINEAR_LUT[px and 0xFF]
                 val linY = 0.2126f * rl + 0.7152f * gl + 0.0722f * bl
                 if (linY < 0.03f || linY > 0.96f) continue
-                lumSamples.add(linY)
-                rLinSamples.add(rl)
-                gLinSamples.add(gl)
-                bLinSamples.add(bl)
+                lumSamples[n] = linY
+                rLinSamples[n] = rl
+                gLinSamples[n] = gl
+                bLinSamples[n] = bl
+                n++
             }
         }
-        val n = lumSamples.size
         if (n < 16) return floatArrayOf(1f, 1f, 1f)
 
-        val sortedIdx = (0 until n).sortedByDescending { lumSamples[it] }
-        val topCount = max(8, (n * 0.14f).toInt())
+        val topCount = max(8, (n * 0.14f).toInt()).coerceAtMost(n)
+        // O(n) primitive quickselect partitioning the top-`topCount` brightest indices (zero boxing!)
+        val idxArr = IntArray(n) { it }
+        var lo = 0
+        var hi = n - 1
+        val targetK = topCount - 1
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val pivot = lumSamples[idxArr[mid]]
+            var i = lo
+            var j = hi
+            while (i <= j) {
+                while (lumSamples[idxArr[i]] > pivot) i++
+                while (lumSamples[idxArr[j]] < pivot) j--
+                if (i <= j) {
+                    val tmp = idxArr[i]; idxArr[i] = idxArr[j]; idxArr[j] = tmp
+                    i++; j--
+                }
+            }
+            if (targetK <= j) hi = j
+            else if (targetK >= i) lo = i
+            else break
+        }
         var sumR = 0.0
         var sumG = 0.0
         var sumB = 0.0
         for (k in 0 until topCount) {
-            val idx = sortedIdx[k]
+            val idx = idxArr[k]
             sumR += rLinSamples[idx]
             sumG += gLinSamples[idx]
             sumB += bLinSamples[idx]
@@ -1801,11 +1826,41 @@ object PetRecognitionEngine {
         for (i in 0 until binCount) hist[offset + i] = tmp[i]
     }
 
+    /** Bit-exact precomputed sRGB `[0..255]` -> linear light lookup table (eliminates ~15k `Math.pow` calls/pet). */
+    private val SRGB_TO_LINEAR_LUT: FloatArray = FloatArray(256) { i ->
+        val c = i / 255f
+        if (c <= 0.04045f) c / 12.92f else Math.pow(((c + 0.055f) / 1.055f).toDouble(), 2.4).toFloat()
+    }
+
     private fun srgbToLinear(c: Float): Float =
         if (c <= 0.04045f) c / 12.92f else Math.pow(((c + 0.055f) / 1.055f).toDouble(), 2.4).toFloat()
 
     private fun labF(t: Float): Float =
         if (t > 0.008856f) Math.cbrt(t.toDouble()).toFloat() else (7.787f * t + 16f / 116f)
+
+    /** Fast bit-exact CIE-LAB conversion directly from 8-bit ARGB pixel using [SRGB_TO_LINEAR_LUT]. */
+    private fun rgb8ToLab(
+        r8: Int,
+        g8: Int,
+        b8: Int,
+        outLab: FloatArray,
+        gR: Float = 1f,
+        gG: Float = 1f,
+        gB: Float = 1f
+    ) {
+        val rl = (SRGB_TO_LINEAR_LUT[r8] * gR).coerceIn(0f, 1.15f)
+        val gl = (SRGB_TO_LINEAR_LUT[g8] * gG).coerceIn(0f, 1.15f)
+        val bl = (SRGB_TO_LINEAR_LUT[b8] * gB).coerceIn(0f, 1.15f)
+        val x = (0.4124564f * rl + 0.3575761f * gl + 0.1804375f * bl) / 0.95047f
+        val y = (0.2126729f * rl + 0.7151522f * gl + 0.0721750f * bl)
+        val z = (0.0193339f * rl + 0.1191920f * gl + 0.9503041f * bl) / 1.08883f
+        val fx = labF(x)
+        val fy = labF(y)
+        val fz = labF(z)
+        outLab[0] = (116f * fy - 16f).coerceIn(0f, 100f)
+        outLab[1] = (500f * (fx - fy)).coerceIn(-110f, 110f)
+        outLab[2] = (200f * (fy - fz)).coerceIn(-110f, 110f)
+    }
 
     /** Converts sRGB `[0..1]` with **linear-space** Von Kries gains to perceptual CIE-LAB (`L* in [0..100]`). */
     private fun rgbToLab(
@@ -1900,10 +1955,13 @@ object PetRecognitionEngine {
                 }
 
                 val px = argbPixels[rowOffset + x]
-                val r = ((px shr 16) and 0xFF) / 255f
-                val g = ((px shr 8) and 0xFF) / 255f
-                val b = (px and 0xFF) / 255f
-                rgbToLab(r, g, b, lab, gR = gR, gG = gG, gB = gB)
+                val r8 = (px shr 16) and 0xFF
+                val g8 = (px shr 8) and 0xFF
+                val b8 = px and 0xFF
+                rgb8ToLab(r8, g8, b8, lab, gR = gR, gG = gG, gB = gB)
+                val r = r8 * (1f / 255f)
+                val g = g8 * (1f / 255f)
+                val b = b8 * (1f / 255f)
                 val lNorm = (lab[0] / 100f).coerceIn(0f, 1f)
                 val aVal = lab[1]
                 val bVal = lab[2]
@@ -2085,10 +2143,13 @@ object PetRecognitionEngine {
                 }
 
                 val px = argbPixels[rowOffset + x]
-                val r = ((px shr 16) and 0xFF) / 255f
-                val g = ((px shr 8) and 0xFF) / 255f
-                val b = (px and 0xFF) / 255f
-                rgbToLab(r, g, b, lab, gR = gR, gG = gG, gB = gB)
+                val r8 = (px shr 16) and 0xFF
+                val g8 = (px shr 8) and 0xFF
+                val b8 = px and 0xFF
+                rgb8ToLab(r8, g8, b8, lab, gR = gR, gG = gG, gB = gB)
+                val r = r8 * (1f / 255f)
+                val g = g8 * (1f / 255f)
+                val b = b8 * (1f / 255f)
                 val lNorm = (lab[0] / 100f).coerceIn(0f, 1f)
                 val aVal = lab[1]
                 val bVal = lab[2]
@@ -2193,6 +2254,347 @@ object PetRecognitionEngine {
         out[62] = (abs(leftLum - rightLum) * 2.6f).coerceIn(0f, 1.3f)
         out[63] = (abs(leftChroma - rightChroma) * 2.6f).coerceIn(0f, 1.3f)
 
+        return FaceClusteringEngine.l2Normalize(out)
+    }
+
+    /**
+     * Single-pass combined coat (`42-d`) + spatial (`64-d`) extractor sharing foreground mask scan,
+     * illuminant gains, and CIE-LAB conversion when mask validity agrees — ~2x faster than running
+     * both separately with identical numerical output!
+     */
+    fun computeMaskedCoatAndSpatialDescriptors(
+        argbPixels: IntArray,
+        width: Int,
+        height: Int,
+        foregroundMask: FloatArray? = null,
+        maskWidth: Int = 0,
+        maskHeight: Int = 0,
+        cropAspectRatio: Float = 0f
+    ): Pair<FloatArray, FloatArray> {
+        if (width <= 0 || height <= 0 || argbPixels.size < width * height) {
+            return FloatArray(PET_COAT_SLOTS) to FloatArray(PET_SPATIAL_SLOTS)
+        }
+        val hasMask = foregroundMask != null && maskWidth > 0 && maskHeight > 0 && foregroundMask.size >= maskWidth * maskHeight
+        val step = max(1, min(width, height) / 48)
+        var fgMinX = width
+        var fgMaxX = 0
+        var fgMinY = height
+        var fgMaxY = 0
+        var maskFgCount = 0
+        if (hasMask) {
+            for (y in 0 until height step step) {
+                for (x in 0 until width step step) {
+                    if (sampleForegroundMaskProb(foregroundMask, maskWidth, maskHeight, x, y, width, height) >= 0.45f) {
+                        maskFgCount++
+                        if (x < fgMinX) fgMinX = x
+                        if (x > fgMaxX) fgMaxX = x
+                        if (y < fgMinY) fgMinY = y
+                        if (y > fgMaxY) fgMaxY = y
+                    }
+                }
+            }
+        }
+        val useMaskCoat = hasMask && maskFgCount >= 18
+        val useMaskSpatial = hasMask && maskFgCount >= 20 && (fgMaxX - fgMinX) >= 4 && (fgMaxY - fgMinY) >= 4
+        if (useMaskCoat != useMaskSpatial) {
+            // Rare edge case (18..19 fg pixels or degenerate thin mask): delegate individually for 100% parity
+            return computeMaskedLabCoatDescriptor(argbPixels, width, height, foregroundMask, maskWidth, maskHeight) to
+                computeMaskedSpatialCoatDescriptor(argbPixels, width, height, foregroundMask, maskWidth, maskHeight, cropAspectRatio)
+        }
+        val gains = computeForegroundIlluminantGains(argbPixels, width, height, foregroundMask, maskWidth, maskHeight, useMaskCoat)
+        val coat = computeMaskedLabCoatDescriptorInternal(
+            argbPixels = argbPixels,
+            width = width,
+            height = height,
+            foregroundMask = foregroundMask,
+            maskWidth = maskWidth,
+            maskHeight = maskHeight,
+            step = step,
+            useMask = useMaskCoat,
+            gains = gains
+        )
+        val spatial = computeMaskedSpatialCoatDescriptorInternal(
+            argbPixels = argbPixels,
+            width = width,
+            height = height,
+            foregroundMask = foregroundMask,
+            maskWidth = maskWidth,
+            maskHeight = maskHeight,
+            cropAspectRatio = cropAspectRatio,
+            step = step,
+            useMask = useMaskSpatial,
+            initFgMinX = fgMinX,
+            initFgMaxX = fgMaxX,
+            initFgMinY = fgMinY,
+            initFgMaxY = fgMaxY,
+            gains = gains
+        )
+        return coat to spatial
+    }
+
+    private fun computeMaskedLabCoatDescriptorInternal(
+        argbPixels: IntArray,
+        width: Int,
+        height: Int,
+        foregroundMask: FloatArray?,
+        maskWidth: Int,
+        maskHeight: Int,
+        step: Int,
+        useMask: Boolean,
+        gains: FloatArray
+    ): FloatArray {
+        val out = FloatArray(PET_COAT_SLOTS)
+        val gR = gains[0]
+        val gG = gains[1]
+        val gB = gains[2]
+        val halfW = (width - 1).coerceAtLeast(1) * 0.5f
+        val halfH = (height - 1).coerceAtLeast(1) * 0.5f
+        val lab = FloatArray(3)
+        var weightSum = 0.0
+        var pigmentWeightSum = 0.0
+        var nonWhiteWeightSum = 0.0
+        var nonWhiteChromaSum = 0.0
+        var lSum = 0.0
+        var lSqSum = 0.0
+        var chromaSum = 0.0
+        var darkMass = 0.0
+        var lightMass = 0.0
+        var edgeSum = 0.0
+        var edgeWeight = 0.0
+
+        for (y in 0 until height step step) {
+            val ny = (y - halfH) / halfH
+            val rowOffset = y * width
+            for (x in 0 until width step step) {
+                val w: Double
+                if (useMask) {
+                    val mp = sampleForegroundMaskProb(foregroundMask, maskWidth, maskHeight, x, y, width, height)
+                    if (mp < 0.45f) continue
+                    w = mp.toDouble()
+                } else {
+                    val nx = (x - halfW) / halfW
+                    val r2 = nx * nx + ny * ny
+                    if (r2 > 1.05f) continue
+                    w = exp((-r2 * 2.2).coerceAtLeast(-10.0))
+                }
+                val px = argbPixels[rowOffset + x]
+                val r8 = (px shr 16) and 0xFF
+                val g8 = (px shr 8) and 0xFF
+                val b8 = px and 0xFF
+                rgb8ToLab(r8, g8, b8, lab, gR = gR, gG = gG, gB = gB)
+                val lNorm = (lab[0] / 100f).coerceIn(0f, 1f)
+                val aVal = lab[1]
+                val bVal = lab[2]
+                val chroma = (sqrt((aVal * aVal + bVal * bVal).toDouble()) / 90.0).toFloat().coerceIn(0f, 1f)
+                val lPos = lNorm * 11f
+                val aPos = ((aVal + 20f) / 60f) * 11f
+                val bPos = ((bVal + 20f) / 75f) * 11f
+                val wf = w.toFloat()
+                val isPureWhiteFur = lNorm > 0.76f && chroma < 0.08f
+                val pigmentWf = if (isPureWhiteFur) wf * 0.35f else wf
+                addSoftBin(out, 0, 12, lPos, wf)
+                addSoftBin(out, 12, 12, aPos, pigmentWf)
+                addSoftBin(out, 24, 12, bPos, pigmentWf)
+                weightSum += w
+                pigmentWeightSum += pigmentWf.toDouble()
+                lSum += w * lNorm
+                lSqSum += w * lNorm * lNorm
+                chromaSum += w * chroma
+                if (lNorm <= 0.74f) {
+                    nonWhiteWeightSum += w
+                    nonWhiteChromaSum += w * chroma
+                }
+                if (lNorm < 0.18f) darkMass += w
+                if (lNorm > 0.72f) lightMass += w
+                if (x + step < width) {
+                    val nextIsFg = !useMask ||
+                        sampleForegroundMaskProb(foregroundMask, maskWidth, maskHeight, x + step, y, width, height) >= 0.45f
+                    if (nextIsFg) {
+                        val pxN = argbPixels[rowOffset + x + step]
+                        val lumCur = (0.299f * r8 + 0.587f * g8 + 0.114f * b8) * (1f / 255f)
+                        val lumNext = (0.299f * ((pxN shr 16) and 0xFF) + 0.587f * ((pxN shr 8) and 0xFF) + 0.114f * (pxN and 0xFF)) * (1f / 255f)
+                        edgeSum += w * abs(lumCur - lumNext)
+                        edgeWeight += w
+                    }
+                }
+            }
+        }
+        if (weightSum > 1e-6) {
+            smoothHistogramRange(out, 0, 12, sideWeight = 0.14f)
+            smoothHistogramRange(out, 12, 12, sideWeight = 0.22f)
+            smoothHistogramRange(out, 24, 12, sideWeight = 0.22f)
+            val invW = (1.0 / weightSum).toFloat()
+            val invPigmentW = if (pigmentWeightSum > 1e-6) (1.0 / pigmentWeightSum).toFloat() else invW
+            for (i in 0 until 12) out[i] = sqrt((out[i] * invW).coerceAtLeast(0f))
+            for (i in 12 until 36) out[i] = sqrt((out[i] * invPigmentW).coerceAtLeast(0f))
+            val meanL = (lSum / weightSum).toFloat()
+            val varL = ((lSqSum / weightSum) - meanL * meanL).coerceAtLeast(0.0)
+            val useNonWhiteStats = nonWhiteWeightSum >= weightSum * 0.25
+            out[36] = meanL
+            out[37] = sqrt(varL).toFloat() * 2f
+            out[38] = if (useNonWhiteStats) (nonWhiteChromaSum / nonWhiteWeightSum).toFloat() else (chromaSum / weightSum).toFloat()
+            out[39] = if (useNonWhiteStats) (darkMass / nonWhiteWeightSum).toFloat().coerceIn(0f, 1f) else (darkMass / weightSum).toFloat()
+            out[40] = (lightMass / weightSum).toFloat()
+            out[41] = if (edgeWeight > 1e-6) ((edgeSum / edgeWeight) * 4.0).toFloat().coerceIn(0f, 1f) else 0f
+        }
+        return FaceClusteringEngine.l2Normalize(out)
+    }
+
+    private fun computeMaskedSpatialCoatDescriptorInternal(
+        argbPixels: IntArray,
+        width: Int,
+        height: Int,
+        foregroundMask: FloatArray?,
+        maskWidth: Int,
+        maskHeight: Int,
+        cropAspectRatio: Float,
+        step: Int,
+        useMask: Boolean,
+        initFgMinX: Int,
+        initFgMaxX: Int,
+        initFgMinY: Int,
+        initFgMaxY: Int,
+        gains: FloatArray
+    ): FloatArray {
+        val out = FloatArray(PET_SPATIAL_SLOTS)
+        var fgMinX = initFgMinX
+        var fgMaxX = initFgMaxX
+        var fgMinY = initFgMinY
+        var fgMaxY = initFgMaxY
+        if (!useMask) {
+            fgMinX = (width * 0.12f).toInt()
+            fgMaxX = (width * 0.88f).toInt().coerceAtLeast(fgMinX + 1)
+            fgMinY = (height * 0.08f).toInt()
+            fgMaxY = (height * 0.95f).toInt().coerceAtLeast(fgMinY + 1)
+        }
+        val gR = gains[0]
+        val gG = gains[1]
+        val gB = gains[2]
+        val zoneWeights = DoubleArray(3)
+        val zoneLumSum = DoubleArray(3)
+        val zoneChromaSum = DoubleArray(3)
+        val zoneDarkSum = DoubleArray(3)
+        val zoneLightSum = DoubleArray(3)
+        val zoneEdgeSum = DoubleArray(3)
+        val zoneEdgeW = DoubleArray(3)
+        var leftLumSum = 0.0
+        var rightLumSum = 0.0
+        var leftChromaSum = 0.0
+        var rightChromaSum = 0.0
+        var leftW = 0.0
+        var rightW = 0.0
+        val spanX = (fgMaxX - fgMinX).coerceAtLeast(1).toFloat()
+        val spanY = (fgMaxY - fgMinY).coerceAtLeast(1).toFloat()
+        val physAspect = when {
+            cropAspectRatio > 0.1f -> cropAspectRatio
+            useMask && maskWidth > 0 && maskHeight > 0 -> maskWidth.toFloat() / maskHeight.toFloat()
+            else -> width.toFloat() / height.coerceAtLeast(1).toFloat()
+        }
+        val physSpanX = (spanX / width.coerceAtLeast(1).toFloat()) * physAspect
+        val physSpanY = spanY / height.coerceAtLeast(1).toFloat()
+        val useHorizontalAxis = physSpanX > physSpanY * 1.25f
+        val lab = FloatArray(3)
+        for (y in fgMinY..min(height - 1, fgMaxY) step step) {
+            val fy = ((y - fgMinY) / spanY).coerceIn(0f, 1f)
+            val rowOffset = y * width
+            for (x in fgMinX..min(width - 1, fgMaxX) step step) {
+                val fx = ((x - fgMinX) / spanX).coerceIn(0f, 1f)
+                val axisCoord = if (useHorizontalAxis) fx else fy
+                val zone = when {
+                    axisCoord < 0.34f -> 0
+                    axisCoord < 0.67f -> 1
+                    else -> 2
+                }
+                val zoneBase = zone * 16
+                val w: Double
+                if (useMask) {
+                    val mp = sampleForegroundMaskProb(foregroundMask, maskWidth, maskHeight, x, y, width, height)
+                    if (mp < 0.45f) continue
+                    w = mp.toDouble()
+                } else {
+                    val crossCoord = if (useHorizontalAxis) fy else fx
+                    val nx = (crossCoord - 0.5f) / 0.5f
+                    w = exp((-nx * nx * 1.4).coerceAtLeast(-8.0))
+                }
+                val px = argbPixels[rowOffset + x]
+                val r8 = (px shr 16) and 0xFF
+                val g8 = (px shr 8) and 0xFF
+                val b8 = px and 0xFF
+                rgb8ToLab(r8, g8, b8, lab, gR = gR, gG = gG, gB = gB)
+                val lNorm = (lab[0] / 100f).coerceIn(0f, 1f)
+                val aVal = lab[1]
+                val bVal = lab[2]
+                val chroma = (sqrt((aVal * aVal + bVal * bVal).toDouble()) / 90.0).toFloat().coerceIn(0f, 1f)
+                val wf = w.toFloat()
+                addSoftBin(out, zoneBase, 4, ((aVal + 20f) / 60f) * 3f, wf)
+                addSoftBin(out, zoneBase + 4, 4, ((bVal + 20f) / 75f) * 3f, wf)
+                addSoftBin(out, zoneBase + 8, 6, lNorm * 5f, wf)
+                zoneWeights[zone] += w
+                zoneLumSum[zone] += w * lNorm
+                zoneChromaSum[zone] += w * chroma
+                if (lNorm < 0.26f) zoneDarkSum[zone] += w
+                if (lNorm > 0.72f) zoneLightSum[zone] += w
+                if (fx < 0.5f) {
+                    leftLumSum += w * lNorm; leftChromaSum += w * chroma; leftW += w
+                } else {
+                    rightLumSum += w * lNorm; rightChromaSum += w * chroma; rightW += w
+                }
+                if (x + step < width) {
+                    val nextFg = !useMask ||
+                        sampleForegroundMaskProb(foregroundMask, maskWidth, maskHeight, x + step, y, width, height) >= 0.45f
+                    if (nextFg) {
+                        val pxN = argbPixels[rowOffset + x + step]
+                        val lumCur = (0.299f * r8 + 0.587f * g8 + 0.114f * b8) * (1f / 255f)
+                        val lumNext = (0.299f * ((pxN shr 16) and 0xFF) + 0.587f * ((pxN shr 8) and 0xFF) + 0.114f * (pxN and 0xFF)) * (1f / 255f)
+                        zoneEdgeSum[zone] += w * abs(lumCur - lumNext)
+                        zoneEdgeW[zone] += w
+                    }
+                }
+            }
+        }
+        val zLum = FloatArray(3)
+        val zChroma = FloatArray(3)
+        val zDark = FloatArray(3)
+        val zLight = FloatArray(3)
+        val zEdge = FloatArray(3)
+        for (z in 0 until 3) {
+            val base = z * 16
+            val wz = zoneWeights[z]
+            if (wz > 1e-6) {
+                val inv = (1.0 / wz).toFloat()
+                for (i in 0 until 14) out[base + i] = sqrt((out[base + i] * inv).coerceAtLeast(0f))
+                zLum[z] = (zoneLumSum[z] / wz).toFloat()
+                zChroma[z] = (zoneChromaSum[z] / wz).toFloat()
+                zDark[z] = (zoneDarkSum[z] / wz).toFloat()
+                zLight[z] = (zoneLightSum[z] / wz).toFloat()
+                zEdge[z] = if (zoneEdgeW[z] > 1e-6) ((zoneEdgeSum[z] / zoneEdgeW[z]) * 4.0).toFloat().coerceIn(0f, 1f) else 0f
+                out[base + 14] = zDark[z]
+                out[base + 15] = zLight[z]
+            }
+        }
+        if (zLum[2] + 0.04f < zLum[0]) {
+            for (k in 0 until 16) {
+                val tmp = out[k]; out[k] = out[32 + k]; out[32 + k] = tmp
+            }
+            fun swap(arr: FloatArray) { val t = arr[0]; arr[0] = arr[2]; arr[2] = t }
+            swap(zLum); swap(zChroma); swap(zDark); swap(zLight); swap(zEdge)
+        }
+        val totalDark = (zDark[0] + zDark[1] + zDark[2]) / 3f
+        val totalLight = (zLight[0] + zLight[1] + zLight[2]) / 3f
+        val leftLum = if (leftW > 1e-6) (leftLumSum / leftW).toFloat() else 0.5f
+        val rightLum = if (rightW > 1e-6) (rightLumSum / rightW).toFloat() else 0.5f
+        val leftChroma = if (leftW > 1e-6) (leftChromaSum / leftW).toFloat() else 0f
+        val rightChroma = if (rightW > 1e-6) (rightChromaSum / rightW).toFloat() else 0f
+        out[48] = zLum[0]; out[49] = zLum[1]; out[50] = zLum[2]
+        out[51] = ((zLum[2] - zLum[0]) * 2.4f).coerceIn(0f, 1.4f)
+        out[52] = ((zLum[1] - zLum[0]) * 2.4f).coerceIn(-1.4f, 1.4f)
+        out[53] = ((zLum[2] - zLum[1]) * 2.0f).coerceIn(-1.2f, 1.2f)
+        out[54] = zChroma[0] * 1.4f; out[55] = zChroma[1] * 1.4f; out[56] = zChroma[2] * 1.4f
+        out[57] = ((zChroma[2] - zChroma[0]) * 2.4f).coerceIn(-1.4f, 1.4f)
+        out[58] = zEdge[0]; out[59] = zEdge[1]; out[60] = zEdge[2]
+        out[61] = (min(totalDark, totalLight) * 2.6f).coerceIn(0f, 1.3f)
+        out[62] = (abs(leftLum - rightLum) * 2.6f).coerceIn(0f, 1.3f)
+        out[63] = (abs(leftChroma - rightChroma) * 2.6f).coerceIn(0f, 1.3f)
         return FaceClusteringEngine.l2Normalize(out)
     }
 
@@ -2787,20 +3189,112 @@ object PetRecognitionEngine {
             }
     }
 
+    private fun sliceNormSq(v: FloatArray, start: Int, endExclusive: Int): Float {
+        var s0 = 0f; var s1 = 0f; var s2 = 0f; var s3 = 0f
+        var i = start
+        val lim = start + ((endExclusive - start) and 3.inv())
+        while (i < lim) {
+            val v0 = v[i]; val v1 = v[i + 1]; val v2 = v[i + 2]; val v3 = v[i + 3]
+            s0 += v0 * v0; s1 += v1 * v1; s2 += v2 * v2; s3 += v3 * v3
+            i += 4
+        }
+        var sum = (s0 + s1) + (s2 + s3)
+        while (i < endExclusive) { val x = v[i]; sum += x * x; i++ }
+        return sum
+    }
+
+    private fun sliceDot(a: FloatArray, b: FloatArray, start: Int, endExclusive: Int): Float {
+        var d0 = 0f; var d1 = 0f; var d2 = 0f; var d3 = 0f
+        var i = start
+        val lim = start + ((endExclusive - start) and 3.inv())
+        while (i < lim) {
+            d0 += a[i] * b[i]
+            d1 += a[i + 1] * b[i + 1]
+            d2 += a[i + 2] * b[i + 2]
+            d3 += a[i + 3] * b[i + 3]
+            i += 4
+        }
+        var sum = (d0 + d1) + (d2 + d3)
+        while (i < endExclusive) { sum += a[i] * b[i]; i++ }
+        return sum
+    }
+
+    /**
+     * Precomputes `[coatInv, spatialInv, visualInv, openNoodleInv, megaBInv, prefixNonZero]` for
+     * O(1) zero-slice short-circuiting and zero redundant norm loops across O(N^2) pet comparisons.
+     */
+    internal fun computePetSliceInvNorms(v: FloatArray): FloatArray? {
+        if (!isValidPetEmbeddingDim(v.size)) return null
+        val coatStart = PET_BREED_SLOTS
+        val spatialStart = PET_BREED_SLOTS + PET_COAT_SLOTS
+        val visualStart = PET_EMBEDDING_DIM
+        val breedNormSq = sliceNormSq(v, 0, coatStart)
+        val coatNormSq = sliceNormSq(v, coatStart, spatialStart)
+        val spatialNormSq = sliceNormSq(v, spatialStart, visualStart)
+        val visNormSq = if (v.size > visualStart) sliceNormSq(v, visualStart, v.size) else 0f
+        val isV2Hybrid = isPetV2HybridEmbedding(v.size)
+        val onNormSq = if (isV2Hybrid) sliceNormSq(v, visualStart, visualStart + PET_OPEN_NOODLE_VISUAL_SLOTS) else 0f
+        val mbNormSq = if (isV2Hybrid) sliceNormSq(v, visualStart + PET_OPEN_NOODLE_VISUAL_SLOTS, v.size) else 0f
+        return floatArrayOf(
+            if (coatNormSq >= 1e-6f) 1f / sqrt(coatNormSq) else 0f,
+            if (spatialNormSq >= 1e-6f) 1f / sqrt(spatialNormSq) else 0f,
+            if (visNormSq >= 1e-6f) 1f / sqrt(visNormSq) else 0f,
+            if (onNormSq >= 1e-6f) 1f / sqrt(onNormSq) else 0f,
+            if (mbNormSq >= 1e-6f) 1f / sqrt(mbNormSq) else 0f,
+            if (breedNormSq >= 1e-6f || coatNormSq >= 1e-6f || spatialNormSq >= 1e-6f) 1f else 0f
+        )
+    }
+
     private fun sliceCosineOrNull(a: FloatArray, b: FloatArray, start: Int, endExclusive: Int): Float? {
         if (a.size < endExclusive || b.size < endExclusive || endExclusive <= start) return null
-        var dot = 0f
-        var na = 0f
-        var nb = 0f
-        for (i in start until endExclusive) {
-            val va = a[i]
-            val vb = b[i]
-            dot += va * vb
-            na += va * va
-            nb += vb * vb
+        val na = sliceNormSq(a, start, endExclusive)
+        if (na < 1e-6f) return null
+        val nb = sliceNormSq(b, start, endExclusive)
+        if (nb < 1e-6f) return null
+        return (sliceDot(a, b, start, endExclusive) / sqrt(na * nb)).coerceIn(-1f, 1f)
+    }
+
+    internal fun computePetAppearanceComponentsFast(
+        a: FloatArray,
+        aInv: FloatArray?,
+        b: FloatArray,
+        bInv: FloatArray?,
+        precomputedOverallSim: Float = Float.NaN
+    ): PetAppearanceComponents {
+        if (aInv == null || bInv == null || a.size != b.size || !isValidPetEmbeddingDim(a.size)) {
+            return computePetAppearanceComponents(a, b)
         }
-        if (na < 1e-6f || nb < 1e-6f) return null
-        return (dot / sqrt(na * nb)).coerceIn(-1f, 1f)
+        val coatStart = PET_BREED_SLOTS
+        val spatialStart = PET_BREED_SLOTS + PET_COAT_SLOTS
+        val visualStart = PET_EMBEDDING_DIM
+        val coatSim = if (aInv[0] > 0f && bInv[0] > 0f) {
+            (sliceDot(a, b, coatStart, spatialStart) * aInv[0] * bInv[0]).coerceIn(-1f, 1f)
+        } else null
+        val spatialSim = if (aInv[1] > 0f && bInv[1] > 0f) {
+            (sliceDot(a, b, spatialStart, visualStart) * aInv[1] * bInv[1]).coerceIn(-1f, 1f)
+        } else null
+        val visualSim = if (aInv[2] > 0f && bInv[2] > 0f) {
+            if (aInv[5] == 0f && bInv[5] == 0f && precomputedOverallSim.isFinite()) {
+                precomputedOverallSim.coerceIn(-1f, 1f)
+            } else {
+                (sliceDot(a, b, visualStart, a.size) * aInv[2] * bInv[2]).coerceIn(-1f, 1f)
+            }
+        } else null
+        val isV2Hybrid = isPetV2HybridEmbedding(a.size)
+        val onSim = if (isV2Hybrid && aInv[3] > 0f && bInv[3] > 0f) {
+            (sliceDot(a, b, visualStart, visualStart + PET_OPEN_NOODLE_VISUAL_SLOTS) * aInv[3] * bInv[3]).coerceIn(-1f, 1f)
+        } else null
+        val mbSim = if (isV2Hybrid && aInv[4] > 0f && bInv[4] > 0f) {
+            (sliceDot(a, b, visualStart + PET_OPEN_NOODLE_VISUAL_SLOTS, a.size) * aInv[4] * bInv[4]).coerceIn(-1f, 1f)
+        } else null
+        return PetAppearanceComponents(
+            coatSim = coatSim,
+            spatialSim = spatialSim,
+            visualSim = visualSim,
+            isPetV2 = isPetV2Embedding(a.size),
+            openNoodleSim = onSim,
+            megaBSim = mbSim
+        )
     }
 
     fun computePetAppearanceComponents(a: FloatArray, b: FloatArray): PetAppearanceComponents {
@@ -3287,7 +3781,9 @@ object PetRecognitionEngine {
         context: FaceClusteringEngine.PhotoMatchContext,
         candidate: FaceClusteringEngine.ClusterCandidate,
         calibrations: ((FaceClusteringEngine.ClusterCandidate) -> FaceClusteringEngine.ClusterCalibration?)? = null,
-        queryInvNorm: Float = FaceClusteringEngine.computeInvNorm(embedding)
+        queryInvNorm: Float = FaceClusteringEngine.computeInvNorm(embedding),
+        querySliceInv: FloatArray? = null,
+        queryDogProjProvider: (() -> DogProfileMetric.VectorProjection)? = null
     ): FaceClusteringEngine.CandidateEval {
         val qInv = queryInvNorm
         if (qInv <= 0f) {
@@ -3299,6 +3795,7 @@ object PetRecognitionEngine {
         var protoCount = 0
         var bestCandRaw = -1f
         var bestMatchingProto: FloatArray? = null
+        var bestMatchingProtoObj: FaceClusteringEngine.FacePrototype? = null
         var bestProtoIsConfirmed = false
         var compatibleProtoMatches = 0
         var hasDistinctViews = false
@@ -3313,23 +3810,36 @@ object PetRecognitionEngine {
             if (s > bestCandRaw) {
                 bestCandRaw = s
                 bestMatchingProto = p.embedding
+                bestMatchingProtoObj = p
                 bestProtoIsConfirmed = p.isUserConfirmed
             }
         }
         if (protoCount == 0 && centroidSim >= 0f) {
             bestCandRaw = centroidSim
             bestMatchingProto = candidate.centroid
+            bestMatchingProtoObj = null
         }
         if (bestCandRaw < 0f) {
             return FaceClusteringEngine.CandidateEval(false, -1f, -1f, FaceClusteringEngine.FaceAgeBand.STANDARD, -1f)
         }
 
-        // Coat & facial-marking conflict guard: prevents a different-colored pet sharing the same
-        // room/table from merging or chaining through a single borderline prototype!
-        val protoCoatOk = bestMatchingProto == null ||
-            passesCoatAndMarkingCompatibility(species, embedding, bestMatchingProto, bestCandRaw)
-        val centroidCoatOk = candidate.centroid.size != embedding.size ||
-            passesCoatAndMarkingCompatibility(species, embedding, candidate.centroid, centroidSim)
+        // Coat & facial-marking conflict guard: compute centroid appearance ONCE using cached slice
+        // inverse norms and reuse across centroidCoatOk, maxCentroidDrop, and bodyCoatComp!
+        val qSlice = querySliceInv ?: computePetSliceInvNorms(embedding)
+        val centroidAppearance = if (candidate.centroid.size == embedding.size) {
+            computePetAppearanceComponentsFast(embedding, qSlice, candidate.centroid, candidate.petSliceInvNorms, centroidSim)
+        } else null
+        val centroidCoatOk = centroidAppearance == null ||
+            passesCoatAndMarkingCompatibility(species, centroidAppearance, centroidSim)
+        val protoCoatOk = when {
+            bestMatchingProto == null -> true
+            bestMatchingProto === candidate.centroid -> centroidCoatOk
+            else -> passesCoatAndMarkingCompatibility(
+                species,
+                computePetAppearanceComponentsFast(embedding, qSlice, bestMatchingProto, bestMatchingProtoObj?.petSliceInvNorms, bestCandRaw),
+                bestCandRaw
+            )
+        }
         if (!protoCoatOk) {
             return FaceClusteringEngine.CandidateEval(false, bestCandRaw, bestCandRaw, FaceClusteringEngine.FaceAgeBand.STANDARD, bestCandRaw)
         }
@@ -3339,7 +3849,12 @@ object PetRecognitionEngine {
             for (p in protos) {
                 if (p.embedding.size != embedding.size) continue
                 val ps = protoSims[index++]
-                if (ps >= baseProtoReq && passesCoatAndMarkingCompatibility(species, embedding, p.embedding, ps)) {
+                if (ps >= baseProtoReq && passesCoatAndMarkingCompatibility(
+                        species,
+                        computePetAppearanceComponentsFast(embedding, qSlice, p.embedding, p.petSliceInvNorms, ps),
+                        ps
+                    )
+                ) {
                     compatibleProtoMatches++
                     if (bestCandRaw < baseProtoReq + 0.02f && !hasDistinctViews && bestMatchingProto != null &&
                         p.embedding !== bestMatchingProto && FaceClusteringEngine.cosineSimilarity(p.embedding, bestMatchingProto) < 0.98f
@@ -3352,11 +3867,8 @@ object PetRecognitionEngine {
             // Anti-chaining anchor: a single outlier prototype inside a multi-photo mammal cluster
             // (cat, dog, rabbit, guinea pig) cannot pull in photos diverging sharply from the core centroid!
             val maxCentroidDrop = if (species == PetSpecies.CAT && candidate.sampleCount >= 3 && compatibleProtoMatches >= 1) {
-                val coatComp = if (embedding.size == candidate.centroid.size) {
-                    computePetAppearanceComponents(embedding, candidate.centroid)
-                } else null
-                val coatSimVal = coatComp?.coatSim
-                val appSimVal = coatComp?.appearanceSim
+                val coatSimVal = centroidAppearance?.coatSim
+                val appSimVal = centroidAppearance?.appearanceSim
                 if ((coatSimVal == null || coatSimVal >= 0.36f) && (appSimVal == null || appSimVal >= 0.42f)) {
                     0.15f
                 } else {
@@ -3389,9 +3901,7 @@ object PetRecognitionEngine {
             )
         }
 
-        val bodyCoatComp = if (embedding.size == candidate.centroid.size) {
-            computePetAppearanceComponents(embedding, candidate.centroid)
-        } else null
+        val bodyCoatComp = centroidAppearance
         val isPetV2 = isPetV2Embedding(embedding.size)
         val qHeadVec = context.petHeadEmbedding
         val headDim = qHeadVec?.size ?: 0
@@ -3553,12 +4063,25 @@ object PetRecognitionEngine {
             centroidCoatOk && bestMatchingProto != null
         ) {
             if (candidate.sampleCount >= 3 && protoCount >= 3) {
-                dogProfileAdjustment(bestCandRaw, centroidSim) + DogProfileMetric.adjustment(
-                    embedding, bestMatchingProto, candidate.centroid, bestCandRaw, centroidSim
-                )
-            } else {
-                DogProfileMetric.pairAdjustment(embedding, bestMatchingProto, bestCandRaw)
-            }
+                if (bestCandRaw in .60f..1f && centroidSim in 0f..1f) {
+                    val qProj = queryDogProjProvider?.invoke() ?: DogProfileMetric.projectVector(embedding)
+                    val bestProj = bestMatchingProtoObj?.dogProjection
+                        ?: if (bestMatchingProto === candidate.centroid) candidate.dogProjection
+                        else DogProfileMetric.projectVector(bestMatchingProto)
+                    dogProfileAdjustment(bestCandRaw, centroidSim) + DogProfileMetric.adjustmentFast(
+                        embedding, qProj, bestMatchingProto, bestProj,
+                        candidate.centroid, candidate.dogProjection, bestCandRaw, centroidSim
+                    )
+                } else {
+                    dogProfileAdjustment(bestCandRaw, centroidSim)
+                }
+            } else if (bestCandRaw in 0.56f..1f) {
+                val qProj = queryDogProjProvider?.invoke() ?: DogProfileMetric.projectVector(embedding)
+                val bestProj = bestMatchingProtoObj?.dogProjection
+                    ?: if (bestMatchingProto === candidate.centroid) candidate.dogProjection
+                    else DogProfileMetric.projectVector(bestMatchingProto)
+                DogProfileMetric.pairAdjustmentFast(embedding, qProj, bestMatchingProto, bestProj, bestCandRaw)
+            } else 0f
         } else 0f
         // Never stack positive profile evidence on top of existing bonuses.
         val adjustedSupport = if (profileAdjustment < 0f) support + profileAdjustment else maxOf(support, profileAdjustment)
@@ -3761,6 +4284,13 @@ object PetRecognitionEngine {
             context
         }
 
+        val querySliceInv = computePetSliceInvNorms(embedding)
+        var cachedQueryDogProj: DogProfileMetric.VectorProjection? = null
+        val queryDogProjProvider: (() -> DogProfileMetric.VectorProjection)? =
+            if (species == PetSpecies.DOG && embedding.size == PET_DINOV2_EMBEDDING_DIM) {
+                { cachedQueryDogProj ?: DogProfileMetric.projectVector(embedding).also { cachedQueryDogProj = it } }
+            } else null
+
         for (candidate in candidates) {
             if (candidate.entityKind != species.entityKind) continue
             if (candidate.personId in forbiddenPersonIds) continue
@@ -3770,7 +4300,9 @@ object PetRecognitionEngine {
                 context = effectiveContext,
                 candidate = candidate,
                 calibrations = effectiveCalibrations,
-                queryInvNorm = queryInvNorm
+                queryInvNorm = queryInvNorm,
+                querySliceInv = querySliceInv,
+                queryDogProjProvider = queryDogProjProvider
             )
             if (eval.rawSim < 0f) continue
 
@@ -3830,16 +4362,26 @@ object PetRecognitionEngine {
                 resolvedByDualHeadTieBreak = true
             }
         }
-        val personalPetModel = if ((isDinoPetEmbedding(embedding.size) || isHybridPetEmbedding(embedding.size)) &&
-            candidates.size >= 3
-        ) {
-            PersonalLibraryCalibrator.getOrFit(
-                candidates = candidates,
-                rejectedPairs = rejectedPairs,
-                targetEntityKind = species.entityKind,
-                targetDim = embedding.size
-            )
-        } else null
+        // Lazy Personal Multi-Class Ridge calibrator: only fit O(N^2 D + N^3) Cholesky head when
+        // a confirmed household rival actually triggers the safety veto or ambiguity tie-breaker!
+        var personalPetModelLoaded = false
+        var cachedPersonalPetModel: PersonalLibraryCalibrator.CalibratedModel? = null
+        fun getPersonalPetModel(): PersonalLibraryCalibrator.CalibratedModel? {
+            if (!personalPetModelLoaded) {
+                personalPetModelLoaded = true
+                if ((isDinoPetEmbedding(embedding.size) || isHybridPetEmbedding(embedding.size)) &&
+                    candidates.size >= 3
+                ) {
+                    cachedPersonalPetModel = PersonalLibraryCalibrator.getOrFit(
+                        candidates = candidates,
+                        rejectedPairs = rejectedPairs,
+                        targetEntityKind = species.entityKind,
+                        targetDim = embedding.size
+                    )
+                }
+            }
+            return cachedPersonalPetModel
+        }
         // Fisher Linear Discriminant + Personal Multi-Class Ridge safety veto against close confirmed household rivals
         val rivalForSafety = runnerUpCandidate
         val rivalSafetyFloor = if (isPetV2Embedding(embedding.size)) 0.36f else 0.65f
@@ -3850,6 +4392,7 @@ object PetRecognitionEngine {
                 (winner.photoIds.isNotEmpty() && rivalForSafety.photoIds.any { it in winner.photoIds })
             if (confirmedRivals) {
                 if (computeRivalFisherPreference(embedding, winner, rivalForSafety) < -0.25f) return null
+                val personalPetModel = getPersonalPetModel()
                 if (personalPetModel != null) {
                     val pW = personalPetModel.score(embedding, winner.personId)
                     val pR = personalPetModel.score(embedding, rivalForSafety.personId)
@@ -3891,7 +4434,7 @@ object PetRecognitionEngine {
                     if (other.personId in forbiddenPersonIds) continue
                     if (other.personId == winner.personId || other.personId == runnerUpCandidate.personId) continue
                     if (FaceClusteringEngine.areLikelySameIdentitySplitFragments(winner, other, rejectedPairs)) continue
-                    val oEval = evaluatePetAgainstCandidate(embedding, effectiveContext, other, effectiveCalibrations, queryInvNorm)
+                    val oEval = evaluatePetAgainstCandidate(embedding, effectiveContext, other, effectiveCalibrations, queryInvNorm, querySliceInv, queryDogProjProvider)
                     if (!oEval.wasNegativeVeto && oEval.effectiveSim > thirdEff) {
                         thirdEff = oEval.effectiveSim
                         thirdRival = other
@@ -3909,7 +4452,8 @@ object PetRecognitionEngine {
                             (winner.photoIds.isNotEmpty() && rival3.photoIds.any { it in winner.photoIds })
                         )
                     val fisherPref = if (confirmed3) computeRivalFisherPreference(embedding, winner, rival3) else 0f
-                    val personalRescue = fisherPref < 0.60f && confirmed3 && personalPetModel != null && run {
+                    val personalRescue = fisherPref < 0.60f && confirmed3 && run {
+                        val personalPetModel = getPersonalPetModel() ?: return@run false
                         val pW = personalPetModel.score(embedding, winner.personId) ?: return@run false
                         if (pW < PersonalLibraryCalibrator.RESCUE_MIN_WINNER_SCORE) return@run false
                         val splitIds = candidates
@@ -3940,7 +4484,8 @@ object PetRecognitionEngine {
                     } else {
                         0f
                     }
-                    val personalRescue = fisherPref < 0.60f && confirmedRivals && personalPetModel != null && run {
+                    val personalRescue = fisherPref < 0.60f && confirmedRivals && run {
+                        val personalPetModel = getPersonalPetModel() ?: return@run false
                         val pW = personalPetModel.score(embedding, winner.personId) ?: return@run false
                         if (pW < PersonalLibraryCalibrator.RESCUE_MIN_WINNER_SCORE) return@run false
                         val splitIds = candidates
@@ -4005,6 +4550,12 @@ object PetRecognitionEngine {
             if (!isValidPetEmbeddingDim(pet.embedding.size)) continue
             val queryInvNorm = FaceClusteringEngine.computeInvNorm(pet.embedding)
             if (queryInvNorm <= 0f) continue
+            val querySliceInv = computePetSliceInvNorms(pet.embedding)
+            var cachedDogProj: DogProfileMetric.VectorProjection? = null
+            val dogProjProvider: (() -> DogProfileMetric.VectorProjection)? =
+                if (pet.species == PetSpecies.DOG && pet.embedding.size == PET_DINOV2_EMBEDDING_DIM) {
+                    { cachedDogProj ?: DogProfileMetric.projectVector(pet.embedding).also { cachedDogProj = it } }
+                } else null
             for (candidate in candidates) {
                 if (candidate.entityKind != pet.species.entityKind) continue
                 if (candidate.personId in alreadyUsedPersonIds) continue
@@ -4014,7 +4565,9 @@ object PetRecognitionEngine {
                     context = pet.context,
                     candidate = candidate,
                     calibrations = calibrations,
-                    queryInvNorm = queryInvNorm
+                    queryInvNorm = queryInvNorm,
+                    querySliceInv = querySliceInv,
+                    queryDogProjProvider = dogProjProvider
                 )
                 if (eval.rawSim < 0f) continue
                 if (eval.eligible) {

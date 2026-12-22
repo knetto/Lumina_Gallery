@@ -66,7 +66,7 @@ import com.luminagallery.drive.data.local.entity.SyncStateEntity
         BackgroundFaceMemoryEntity::class,
         PendingVlmRoleReviewEntity::class
     ],
-    version = 25,
+    version = 26,
     exportSchema = true
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -565,6 +565,38 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_person_clusters_isHidden_entityKind` ON `person_clusters` (`isHidden`, `entityKind`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_detected_faces_isExcludedByUser_personId_itemId_qualityScore_cropPath_faceId` ON `detected_faces` (`isExcludedByUser`, `personId`, `itemId`, `qualityScore`, `cropPath`, `faceId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_detected_faces_personId_isExcludedByUser_qualityScore` ON `detected_faces` (`personId`, `isExcludedByUser`, `qualityScore`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_detected_faces_isExcludedByUser_photoEpochMs` ON `detected_faces` (`isExcludedByUser`, `photoEpochMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_detected_faces_isExcludedByUser_detectedAtEpochMs` ON `detected_faces` (`isExcludedByUser`, `detectedAtEpochMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_photo_smart_index_faceScanRevision` ON `photo_smart_index` (`faceScanRevision`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_background_face_memory_qualityScore_bgFaceId` ON `background_face_memory` (`qualityScore`, `bgFaceId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_vlm_role_reviews_status_updatedAtEpochMs` ON `pending_vlm_role_reviews` (`status`, `updatedAtEpochMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_drive_items_isFolder_trashed_createdTimeEpochMs` ON `drive_items` (`isFolder`, `trashed`, `createdTimeEpochMs`)"
+                )
+            }
+        }
+
         fun build(context: Context): GalleryDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
@@ -595,7 +627,8 @@ abstract class GalleryDatabase : RoomDatabase() {
                     MIGRATION_21_22,
                     MIGRATION_22_23,
                     MIGRATION_23_24,
-                    MIGRATION_24_25
+                    MIGRATION_24_25,
+                    MIGRATION_25_26
                 )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()

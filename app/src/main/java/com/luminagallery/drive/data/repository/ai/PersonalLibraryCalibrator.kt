@@ -41,24 +41,127 @@ internal object PersonalLibraryCalibrator {
     internal const val PERSONAL_RESCUE_MIN_SCORE = 0.72f
     internal const val PERSONAL_RESCUE_MIN_MARGIN = 0.38f
 
-    data class CalibratedModel(
+    class CalibratedModel internal constructor(
         val entityKind: String,
         val embeddingDim: Int,
-        val weightsByPersonId: Map<String, FloatArray>,
-        val fingerprint: Long
+        val fingerprint: Long,
+        private val established: List<FaceClusteringEngine.ClusterCandidate>,
+        private val rejectedPairs: Set<String>,
+        private val basis: List<BasisRow>,
+        private val unitCentroids: Array<FloatArray>,
+        private val chol: DoubleArray,
+        private val indexByPersonId: Map<String, Int>
     ) {
-        fun contains(personId: String): Boolean = personId in weightsByPersonId
+        private val kCount: Int = established.size
+        private val nBasis: Int = basis.size
+        private val weightLock = Any()
+        private val weightComputed = BooleanArray(kCount)
+        private val classWeights = arrayOfNulls<FloatArray>(kCount)
+        private var allComputed = false
+
+        private fun computeClassWeight(k: Int): FloatArray? {
+            if (weightComputed[k]) return classWeights[k]
+            synchronized(weightLock) {
+                if (weightComputed[k]) return classWeights[k]
+                val ckCand = established[k]
+                val target = DoubleArray(nBasis)
+                val alpha = DoubleArray(nBasis)
+                // Compute confirmed-rival / split-fragment flags ONLY for row k vs other classes!
+                val isConfirmedRival = BooleanArray(kCount)
+                val isSplitFrag = BooleanArray(kCount)
+                for (j in 0 until kCount) {
+                    if (j == k) continue
+                    val cj = established[j]
+                    val distinct = (ckCand.isNamed && cj.isNamed) ||
+                        (ckCand.photoIds.isNotEmpty() && cj.photoIds.any { it in ckCand.photoIds }) ||
+                        cj.personId in ckCand.cannotLinkPersonIds ||
+                        ckCand.personId in cj.cannotLinkPersonIds ||
+                        FaceClusteringEngine.isRejectedPair(ckCand, cj, rejectedPairs)
+                    if (distinct) {
+                        isConfirmedRival[j] = true
+                    } else if (FaceClusteringEngine.areLikelySameIdentitySplitFragments(ckCand, cj, rejectedPairs)) {
+                        isSplitFrag[j] = true
+                    }
+                }
+                for (i in 0 until nBasis) {
+                    val row = basis[i]
+                    target[i] = when {
+                        row.ownerClassIndex == k -> 1.0
+                        row.negativeForClassIndex == k -> NEGATIVE_PROTO_TARGET
+                        row.ownerClassIndex >= 0 && isConfirmedRival[row.ownerClassIndex] -> CONFIRMED_RIVAL_TARGET
+                        row.ownerClassIndex >= 0 && isSplitFrag[row.ownerClassIndex] -> 0.85
+                        else -> 0.0
+                    }
+                }
+                solveCholesky(chol, nBasis, target, alpha)
+
+                val w = DoubleArray(embeddingDim)
+                val dimLim = embeddingDim and 3.inv()
+                for (i in 0 until nBasis) {
+                    val a = alpha[i]
+                    if (a == 0.0) continue
+                    val vi = basis[i].vec
+                    var d = 0
+                    while (d < dimLim) {
+                        w[d] += a * vi[d].toDouble()
+                        w[d + 1] += a * vi[d + 1].toDouble()
+                        w[d + 2] += a * vi[d + 2].toDouble()
+                        w[d + 3] += a * vi[d + 3].toDouble()
+                        d += 4
+                    }
+                    while (d < embeddingDim) {
+                        w[d] += a * vi[d].toDouble()
+                        d++
+                    }
+                }
+                val ck = unitCentroids[k]
+                var selfDot = 0.0
+                for (d in 0 until embeddingDim) {
+                    selfDot += ck[d].toDouble() * w[d]
+                }
+                val wf = if (selfDot.isFinite() && selfDot >= MIN_SELF_SCORE) {
+                    val invSelf = 1.0 / selfDot
+                    FloatArray(embeddingDim) { d -> (w[d] * invSelf).toFloat() }
+                } else null
+                classWeights[k] = wf
+                weightComputed[k] = true
+                return wf
+            }
+        }
+
+        private fun ensureAllWeightsComputed() {
+            if (allComputed) return
+            synchronized(weightLock) {
+                if (allComputed) return
+                for (k in 0 until kCount) {
+                    if (!weightComputed[k]) computeClassWeight(k)
+                }
+                allComputed = true
+            }
+        }
+
+        val weightsByPersonId: Map<String, FloatArray>
+            get() {
+                ensureAllWeightsComputed()
+                val out = LinkedHashMap<String, FloatArray>(kCount)
+                for (k in 0 until kCount) {
+                    classWeights[k]?.let { out[established[k].personId] = it }
+                }
+                return out
+            }
+
+        fun contains(personId: String): Boolean {
+            val idx = indexByPersonId[personId] ?: return false
+            return computeClassWeight(idx) != null
+        }
 
         fun score(query: FloatArray, personId: String): Float? {
             if (query.size != embeddingDim) return null
-            val w = weightsByPersonId[personId] ?: return null
+            val idx = indexByPersonId[personId] ?: return null
+            val w = computeClassWeight(idx) ?: return null
             val qInv = FaceClusteringEngine.computeInvNorm(query)
             if (qInv <= 0f) return null
-            var dot = 0f
-            for (i in 0 until embeddingDim) {
-                dot += query[i] * w[i]
-            }
-            val scaled = dot * qInv
+            val scaled = FaceClusteringEngine.dotFloat(query, w) * qInv
             return if (scaled.isFinite()) scaled else null
         }
 
@@ -74,14 +177,13 @@ internal object PersonalLibraryCalibrator {
             if (query.size != embeddingDim) return Float.NEGATIVE_INFINITY
             val qInv = FaceClusteringEngine.computeInvNorm(query)
             if (qInv <= 0f) return Float.NEGATIVE_INFINITY
+            ensureAllWeightsComputed()
             var best = Float.NEGATIVE_INFINITY
-            for ((pid, w) in weightsByPersonId) {
+            for (k in 0 until kCount) {
+                val pid = established[k].personId
                 if (pid == excludePersonId || pid in ignoredPersonIds) continue
-                var dot = 0f
-                for (i in 0 until embeddingDim) {
-                    dot += query[i] * w[i]
-                }
-                val s = dot * qInv
+                val w = classWeights[k] ?: continue
+                val s = FaceClusteringEngine.dotFloat(query, w) * qInv
                 if (s.isFinite() && s > best) best = s
             }
             return best
@@ -191,7 +293,7 @@ internal object PersonalLibraryCalibrator {
         return h
     }
 
-    private class BasisRow(
+    internal class BasisRow(
         val vec: FloatArray,
         val ownerClassIndex: Int, // >= 0 for cluster prototype/centroid; -1 for negative prototype
         val negativeForClassIndex: Int // >= 0 when this row is an explicit negative prototype of that class
@@ -262,15 +364,26 @@ internal object PersonalLibraryCalibrator {
 
         // Precompute symmetric N×N Gram matrix G = X X^T + λ I and Cholesky factor L (G = L L^T)
         val gram = DoubleArray(n * n)
+        val dimLim = targetDim and 3.inv()
         for (i in 0 until n) {
             val vi = basis[i].vec
             val rowOff = i * n
             gram[rowOff + i] = 1.0 + RIDGE_LAMBDA
             for (j in (i + 1) until n) {
                 val vj = basis[j].vec
-                var dot = 0.0
-                for (d in 0 until targetDim) {
+                var s0 = 0.0; var s1 = 0.0; var s2 = 0.0; var s3 = 0.0
+                var d = 0
+                while (d < dimLim) {
+                    s0 += vi[d].toDouble() * vj[d].toDouble()
+                    s1 += vi[d + 1].toDouble() * vj[d + 1].toDouble()
+                    s2 += vi[d + 2].toDouble() * vj[d + 2].toDouble()
+                    s3 += vi[d + 3].toDouble() * vj[d + 3].toDouble()
+                    d += 4
+                }
+                var dot = (s0 + s1) + (s2 + s3)
+                while (d < targetDim) {
                     dot += vi[d].toDouble() * vj[d].toDouble()
+                    d++
                 }
                 gram[rowOff + j] = dot
                 gram[j * n + i] = dot
@@ -278,75 +391,20 @@ internal object PersonalLibraryCalibrator {
         }
 
         val chol = choleskyDecompose(gram, n) ?: return null
-
-        // Precompute confirmed distinct rival matrix and unmerged split-fragment matrix so
-        // temporary split fragments of the same person/pet never push against each other!
-        val confirmedRival = BooleanArray(kCount * kCount)
-        val likelySplitFragment = BooleanArray(kCount * kCount)
-        for (i in 0 until kCount) {
-            val ci = established[i]
-            for (j in (i + 1) until kCount) {
-                val cj = established[j]
-                val distinct = (ci.isNamed && cj.isNamed) ||
-                    (ci.photoIds.isNotEmpty() && cj.photoIds.any { it in ci.photoIds }) ||
-                    cj.personId in ci.cannotLinkPersonIds ||
-                    ci.personId in cj.cannotLinkPersonIds ||
-                    FaceClusteringEngine.isRejectedPair(ci, cj, rejectedPairs)
-                if (distinct) {
-                    confirmedRival[i * kCount + j] = true
-                    confirmedRival[j * kCount + i] = true
-                } else if (FaceClusteringEngine.areLikelySameIdentitySplitFragments(ci, cj, rejectedPairs)) {
-                    likelySplitFragment[i * kCount + j] = true
-                    likelySplitFragment[j * kCount + i] = true
-                }
-            }
-        }
-
-        val weights = LinkedHashMap<String, FloatArray>(kCount)
-        val target = DoubleArray(n)
-        val alpha = DoubleArray(n)
-
+        val indexByPersonId = HashMap<String, Int>(kCount * 2)
         for (k in 0 until kCount) {
-            val kRow = k * kCount
-            for (i in 0 until n) {
-                val row = basis[i]
-                target[i] = when {
-                    row.ownerClassIndex == k -> 1.0
-                    row.negativeForClassIndex == k -> NEGATIVE_PROTO_TARGET
-                    row.ownerClassIndex >= 0 && confirmedRival[kRow + row.ownerClassIndex] -> CONFIRMED_RIVAL_TARGET
-                    row.ownerClassIndex >= 0 && likelySplitFragment[kRow + row.ownerClassIndex] -> 0.85
-                    else -> 0.0
-                }
-            }
-            solveCholesky(chol, n, target, alpha)
-
-            val w = DoubleArray(targetDim)
-            for (i in 0 until n) {
-                val a = alpha[i]
-                if (a == 0.0) continue
-                val vi = basis[i].vec
-                for (d in 0 until targetDim) {
-                    w[d] += a * vi[d].toDouble()
-                }
-            }
-            // Calibrate scale so dot(centroid_k, w_k) == 1.0 across all library sizes K
-            val ck = unitCentroids[k]
-            var selfDot = 0.0
-            for (d in 0 until targetDim) {
-                selfDot += ck[d].toDouble() * w[d]
-            }
-            if (!selfDot.isFinite() || selfDot < MIN_SELF_SCORE) continue
-            val invSelf = 1.0 / selfDot
-            val wf = FloatArray(targetDim) { d -> (w[d] * invSelf).toFloat() }
-            weights[established[k].personId] = wf
+            indexByPersonId[established[k].personId] = k
         }
-
-        if (weights.size < MIN_ESTABLISHED_CLASSES) return null
         return CalibratedModel(
             entityKind = targetEntityKind,
             embeddingDim = targetDim,
-            weightsByPersonId = weights,
-            fingerprint = fingerprint
+            fingerprint = fingerprint,
+            established = established,
+            rejectedPairs = rejectedPairs,
+            basis = basis,
+            unitCentroids = unitCentroids,
+            chol = chol,
+            indexByPersonId = indexByPersonId
         )
     }
 

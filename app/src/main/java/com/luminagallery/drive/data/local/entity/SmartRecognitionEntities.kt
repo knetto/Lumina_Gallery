@@ -17,7 +17,8 @@ internal const val BODY_ONLY_PERSON_FACE_SUFFIX = "_body_reid"
         Index(value = ["isHidden"]),
         Index(value = ["isFavorite"]),
         Index(value = ["memoryId"]),
-        Index(value = ["coverCropPath"])
+        Index(value = ["coverCropPath"]),
+        Index(value = ["isHidden", "entityKind"])
     ]
 )
 data class PersonClusterEntity(
@@ -116,7 +117,11 @@ data class PersonClusterEntity(
         Index(value = ["personId"]),
         Index(value = ["personId", "isExcludedByUser"]),
         Index(value = ["itemId", "isExcludedByUser"]),
-        Index(value = ["cropPath"])
+        Index(value = ["cropPath"]),
+        Index(value = ["isExcludedByUser", "personId", "itemId", "qualityScore", "cropPath", "faceId"]),
+        Index(value = ["personId", "isExcludedByUser", "qualityScore"]),
+        Index(value = ["isExcludedByUser", "photoEpochMs"]),
+        Index(value = ["isExcludedByUser", "detectedAtEpochMs"])
     ]
 )
 data class DetectedFaceEntity(
@@ -196,7 +201,8 @@ data class DetectedFaceEntity(
     tableName = "photo_smart_index",
     indices = [
         Index(value = ["faceCount"]),
-        Index(value = ["isDriveItem"])
+        Index(value = ["isDriveItem"]),
+        Index(value = ["faceScanRevision"])
     ]
 )
 data class PhotoSmartIndexEntity(
@@ -414,7 +420,8 @@ data class IgnoredFaceSignatureEntity(
         Index(value = ["itemId"]),
         Index(value = ["photoEpochMs"]),
         Index(value = ["detectedAtEpochMs"]),
-        Index(value = ["qualityScore"])
+        Index(value = ["qualityScore"]),
+        Index(value = ["qualityScore", "bgFaceId"])
     ]
 )
 data class BackgroundFaceMemoryEntity(
@@ -479,7 +486,8 @@ data class BackgroundFaceMemoryEntity(
     tableName = "pending_vlm_role_reviews",
     indices = [
         Index(value = ["status", "photoEpochMs"]),
-        Index(value = ["albumId", "photoEpochMs"])
+        Index(value = ["albumId", "photoEpochMs"]),
+        Index(value = ["status", "updatedAtEpochMs"])
     ]
 )
 data class PendingVlmRoleReviewEntity(

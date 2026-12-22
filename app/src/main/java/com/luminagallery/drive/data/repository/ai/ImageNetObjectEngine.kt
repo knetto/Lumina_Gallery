@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import com.qualcomm.qti.QnnDelegate
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
@@ -29,7 +30,11 @@ class ImageNetObjectEngine(private val context: Context) {
 
     private val inferenceLock = Any()
     private var interpreter: Interpreter? = null
+    private var qnnDelegate: QnnDelegate? = null
     private var labels: List<String> = emptyList()
+
+    val isUsingQnnNpu: Boolean
+        get() = qnnDelegate != null
     private var inputWidth: Int = DEFAULT_INPUT_SIZE
     private var inputHeight: Int = DEFAULT_INPUT_SIZE
     private var inputDataType: DataType = DataType.UINT8
@@ -45,8 +50,16 @@ class ImageNetObjectEngine(private val context: Context) {
     private var featureOutputScale: Float = 1f
     private var featureOutputZeroPoint: Int = 0
     private var initAttempted: Boolean = false
+    private var inputInt8Lut: ByteArray? = null
     private var reusablePixels: IntArray? = null
+    private var reusableInputByteArr: ByteArray? = null
+    private var reusableInputFloatArr: FloatArray? = null
     private var reusableInputBuffer: ByteBuffer? = null
+    private var reusablePrepBitmap: Bitmap? = null
+    private var reusablePrepCanvas: Canvas? = null
+    private val reusablePrepPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val reusablePrepMatrix = Matrix()
+    private val reusablePrepDstRect = android.graphics.Rect()
     private var reusableProbU8: Array<ByteArray>? = null
     private var reusableProbF32: Array<FloatArray>? = null
     private var reusableFeatI8: Array<ByteArray>? = null
@@ -65,11 +78,17 @@ class ImageNetObjectEngine(private val context: Context) {
                 if (labels.isEmpty()) return@runCatching
 
                 val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
-                val opts = Interpreter.Options().apply {
-                    setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
-                    setUseXNNPACK(true)
-                }
-                val created = Interpreter(modelBuffer, opts)
+                val verified = QnnLiteRtSupport.createInterpreterWithQnnFallback(
+                    context = context,
+                    modelBuffer = modelBuffer,
+                    modelKey = MODEL_ASSET_NAME,
+                    modelSizeBytes = modelBuffer.capacity().toLong(),
+                    quantizedInt8 = true,
+                    cpuFallbackThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    probeOutputVector = { interp -> probeEfficientNetOutput(interp) }
+                )
+                val created = verified.interpreter
+                qnnDelegate = verified.qnnDelegate
 
                 val inTensor = created.getInputTensor(0)
                 val inShape = inTensor.shape() // [1, H, W, 3]
@@ -82,6 +101,15 @@ class ImageNetObjectEngine(private val context: Context) {
                 if (inQ.scale > 0f) {
                     inputScale = inQ.scale
                     inputZeroPoint = inQ.zeroPoint
+                }
+                if (inputDataType == DataType.INT8) {
+                    val invScale = if (inputScale > 0f) 1f / inputScale else 128f
+                    inputInt8Lut = ByteArray(256) { ch ->
+                        val norm = (ch - 127.5f) / 128.0f
+                        (norm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte()
+                    }
+                } else {
+                    inputInt8Lut = null
                 }
 
                 val outTensor = created.getOutputTensor(0)
@@ -113,6 +141,37 @@ class ImageNetObjectEngine(private val context: Context) {
                 interpreter = created
             }
             return interpreter != null && labels.isNotEmpty()
+        }
+    }
+
+    private fun probeEfficientNetOutput(interp: Interpreter): FloatArray? {
+        val inT = interp.getInputTensor(0)
+        val inBytes = inT.numBytes()
+        if (inBytes <= 0) return null
+        val inBuf = ByteBuffer.allocateDirect(inBytes).order(ByteOrder.nativeOrder())
+        when (inT.dataType()) {
+            DataType.INT8, DataType.UINT8 -> {
+                for (i in 0 until inBytes) inBuf.put((((i * 29) % 200) - 100).toByte())
+            }
+            DataType.FLOAT32 -> {
+                val n = inBytes / 4
+                for (i in 0 until n) inBuf.putFloat(((i % 23) - 11) * 0.05f)
+            }
+            else -> return null
+        }
+        inBuf.rewind()
+        val outT = interp.getOutputTensor(0)
+        val outBuf = ByteBuffer.allocateDirect(outT.numBytes()).order(ByteOrder.nativeOrder())
+        interp.run(inBuf, outBuf)
+        outBuf.rewind()
+        val q = outT.quantizationParams()
+        val sc = if (q.scale > 0f) q.scale else 1f
+        val zp = q.zeroPoint
+        return when (outT.dataType()) {
+            DataType.UINT8 -> FloatArray(outT.numBytes()) { i -> ((outBuf.get(i).toInt() and 0xFF) - zp) * sc }
+            DataType.INT8 -> FloatArray(outT.numBytes()) { i -> (outBuf.get(i).toInt() - zp) * sc }
+            DataType.FLOAT32 -> FloatArray(outT.numBytes() / 4) { i -> outBuf.getFloat(i * 4) }
+            else -> null
         }
     }
 
@@ -149,15 +208,11 @@ class ImageNetObjectEngine(private val context: Context) {
                 } else {
                     centerCropScale(bitmap, w, h)
                 }
-                try {
-                    val total = w * h
-                    val pixels = reusablePixels?.takeIf { it.size == total }
-                        ?: IntArray(total).also { reusablePixels = it }
-                    prepared.getPixels(pixels, 0, w, 0, 0, w, h)
-                    runAndDequantize(interp, buildInputBuffer(pixels, w, h))
-                } finally {
-                    if (prepared !== bitmap) prepared.recycle()
-                }
+                val total = w * h
+                val pixels = reusablePixels?.takeIf { it.size == total }
+                    ?: IntArray(total).also { reusablePixels = it }
+                prepared.getPixels(pixels, 0, w, 0, 0, w, h)
+                runAndDequantize(interp, buildInputBuffer(pixels, w, h))
             }.getOrNull()
         }
     }
@@ -205,44 +260,52 @@ class ImageNetObjectEngine(private val context: Context) {
                 val w = inputWidth
                 val h = inputHeight
                 val prepared = centerCropScale(bitmap, w, h)
-                try {
-                    val total = w * h
-                    val pixels = reusablePixels?.takeIf { it.size == total }
-                        ?: IntArray(total).also { reusablePixels = it }
-                    prepared.getPixels(pixels, 0, w, 0, 0, w, h)
+                val total = w * h
+                val pixels = reusablePixels?.takeIf { it.size == total }
+                    ?: IntArray(total).also { reusablePixels = it }
+                prepared.getPixels(pixels, 0, w, 0, 0, w, h)
 
-                    val inputBuffer = buildInputBuffer(pixels, w, h)
-                    val probs = runAndDequantize(interp, inputBuffer)
+                val inputBuffer = buildInputBuffer(pixels, w, h)
+                val probs = runAndDequantize(interp, inputBuffer)
 
-                    val limit = minOf(probs.size, labels.size)
-                    val scored = ArrayList<Pair<String, Float>>(topK * 2)
-                    for (i in 0 until limit) {
-                        val p = probs[i]
-                        if (p >= minConfidence) {
-                            scored.add(labels[i] to p)
-                        }
+                val limit = minOf(probs.size, labels.size)
+                val scored = ArrayList<Pair<String, Float>>(topK * 2)
+                for (i in 0 until limit) {
+                    val p = probs[i]
+                    if (p >= minConfidence) {
+                        scored.add(labels[i] to p)
                     }
-                    scored.sortByDescending { it.second }
-                    if (scored.size > topK) scored.subList(0, topK).toList() else scored
-                } finally {
-                    if (prepared !== bitmap) prepared.recycle()
                 }
+                scored.sortByDescending { it.second }
+                if (scored.size > topK) scored.subList(0, topK).toList() else scored
             }.getOrDefault(emptyList())
         }
     }
 
+    private fun obtainReusablePrepBitmap(targetW: Int, targetH: Int): Pair<Bitmap, Canvas> {
+        val existing = reusablePrepBitmap
+        val canvas = reusablePrepCanvas
+        if (existing != null && !existing.isRecycled && existing.width == targetW && existing.height == targetH && canvas != null) {
+            return existing to canvas
+        }
+        existing?.recycle()
+        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        reusablePrepBitmap = bmp
+        reusablePrepCanvas = c
+        return bmp to c
+    }
+
     private fun centerCropScale(src: Bitmap, targetW: Int, targetH: Int): Bitmap {
         if (src.width == targetW && src.height == targetH) return src
-        val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
+        val (out, canvas) = obtainReusablePrepBitmap(targetW, targetH)
         val scale = max(targetW.toFloat() / src.width.coerceAtLeast(1), targetH.toFloat() / src.height.coerceAtLeast(1))
         val dx = (targetW - src.width * scale) * 0.5f
         val dy = (targetH - src.height * scale) * 0.5f
-        val matrix = Matrix().apply {
-            setScale(scale, scale)
-            postTranslate(dx, dy)
-        }
-        canvas.drawBitmap(src, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        reusablePrepMatrix.reset()
+        reusablePrepMatrix.setScale(scale, scale)
+        reusablePrepMatrix.postTranslate(dx, dy)
+        canvas.drawBitmap(src, reusablePrepMatrix, reusablePrepPaint)
         return out
     }
 
@@ -250,22 +313,22 @@ class ImageNetObjectEngine(private val context: Context) {
         if (src.width == targetW && src.height == targetH) return src
         val sw = src.width.coerceAtLeast(1).toFloat()
         val sh = src.height.coerceAtLeast(1).toFloat()
+        val (out, canvas) = obtainReusablePrepBitmap(targetW, targetH)
         if (max(sw / sh, sh / sw) <= 1.15f) {
-            return Bitmap.createScaledBitmap(src, targetW, targetH, true)
+            reusablePrepDstRect.set(0, 0, targetW, targetH)
+            canvas.drawBitmap(src, null, reusablePrepDstRect, reusablePrepPaint)
+            return out
         }
-        val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
         canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
         val scale = minOf(targetW.toFloat() / sw, targetH.toFloat() / sh)
         val dw = sw * scale
         val dh = sh * scale
         val dx = (targetW - dw) * 0.5f
         val dy = (targetH - dh) * 0.5f
-        val matrix = Matrix().apply {
-            setScale(scale, scale)
-            postTranslate(dx, dy)
-        }
-        canvas.drawBitmap(src, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        reusablePrepMatrix.reset()
+        reusablePrepMatrix.setScale(scale, scale)
+        reusablePrepMatrix.postTranslate(dx, dy)
+        canvas.drawBitmap(src, reusablePrepMatrix, reusablePrepPaint)
         return out
     }
 
@@ -287,31 +350,30 @@ class ImageNetObjectEngine(private val context: Context) {
         val resized = if (petCrop.width == w && petCrop.height == h) {
             petCrop
         } else {
-            runCatching { Bitmap.createScaledBitmap(petCrop, w, h, true) }.getOrNull() ?: return@synchronized null
+            val (out, canvas) = obtainReusablePrepBitmap(w, h)
+            reusablePrepDstRect.set(0, 0, w, h)
+            canvas.drawBitmap(petCrop, null, reusablePrepDstRect, reusablePrepPaint)
+            out
         }
-        try {
-            val total = w * h
-            val pixels = reusablePixels?.takeIf { it.size == total }
-                ?: IntArray(total).also { reusablePixels = it }
-            resized.getPixels(pixels, 0, w, 0, 0, w, h)
-            if (foregroundMask != null && maskWidth >= 8 && maskHeight >= 8 &&
-                foregroundMask.size >= maskWidth * maskHeight
-            ) {
-                PetVisualEmbeddingEngine.applySoftForegroundMaskInPlace(
-                    pixels, w, h, foregroundMask, maskWidth, maskHeight
-                )
-            }
-            val v1 = runFeaturePass(interp, pixels, w, h, flipHorizontal = false) ?: return@synchronized null
-            val v2 = runFeaturePass(interp, pixels, w, h, flipHorizontal = true)
-            val avg = if (v2 != null && v2.size == v1.size) {
-                FloatArray(v1.size) { i -> 0.5f * (v1[i] + v2[i]) }
-            } else {
-                v1
-            }
-            normalizePenultimateEmbedding(avg)
-        } finally {
-            if (resized !== petCrop) resized.recycle()
+        val total = w * h
+        val pixels = reusablePixels?.takeIf { it.size == total }
+            ?: IntArray(total).also { reusablePixels = it }
+        resized.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (foregroundMask != null && maskWidth >= 8 && maskHeight >= 8 &&
+            foregroundMask.size >= maskWidth * maskHeight
+        ) {
+            PetVisualEmbeddingEngine.applySoftForegroundMaskInPlace(
+                pixels, w, h, foregroundMask, maskWidth, maskHeight
+            )
         }
+        val v1 = runFeaturePass(interp, pixels, w, h, flipHorizontal = false) ?: return@synchronized null
+        val v2 = runFeaturePass(interp, pixels, w, h, flipHorizontal = true)
+        val avg = if (v2 != null && v2.size == v1.size) {
+            FloatArray(v1.size) { i -> 0.5f * (v1[i] + v2[i]) }
+        } else {
+            v1
+        }
+        normalizePenultimateEmbedding(avg)
     }
 
     private fun runFeaturePass(
@@ -322,7 +384,7 @@ class ImageNetObjectEngine(private val context: Context) {
         flipHorizontal: Boolean
     ): FloatArray? = runCatching {
         val inputBuf = buildInputBuffer(pixels, w, h, flipHorizontal)
-        runRawOutputs(interp, inputBuf).second
+        runRawOutputs(interp, inputBuf, includeFeatures = true).second
     }.getOrNull()
 
     private fun buildInputBuffer(
@@ -332,63 +394,111 @@ class ImageNetObjectEngine(private val context: Context) {
         flipHorizontal: Boolean = false
     ): ByteBuffer {
         val elemBytes = if (inputDataType == DataType.FLOAT32) 4 else 1
-        val neededBytes = w * h * 3 * elemBytes
+        val numElems = w * h * 3
+        val neededBytes = numElems * elemBytes
         val buf = reusableInputBuffer?.takeIf { it.capacity() == neededBytes }
             ?: ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.nativeOrder()).also {
                 reusableInputBuffer = it
             }
-        buf.rewind()
+        buf.clear()
         when (inputDataType) {
             DataType.UINT8 -> {
+                val arr = reusableInputByteArr?.takeIf { it.size == numElems }
+                    ?: ByteArray(numElems).also { reusableInputByteArr = it }
+                var outIdx = 0
                 for (y in 0 until h) {
                     val row = y * w
-                    for (x in 0 until w) {
-                        val px = pixels[row + if (flipHorizontal) (w - 1 - x) else x]
-                        buf.put(((px shr 16) and 0xFF).toByte())
-                        buf.put(((px shr 8) and 0xFF).toByte())
-                        buf.put((px and 0xFF).toByte())
+                    if (flipHorizontal) {
+                        for (x in w - 1 downTo 0) {
+                            val px = pixels[row + x]
+                            arr[outIdx++] = ((px shr 16) and 0xFF).toByte()
+                            arr[outIdx++] = ((px shr 8) and 0xFF).toByte()
+                            arr[outIdx++] = (px and 0xFF).toByte()
+                        }
+                    } else {
+                        for (x in 0 until w) {
+                            val px = pixels[row + x]
+                            arr[outIdx++] = ((px shr 16) and 0xFF).toByte()
+                            arr[outIdx++] = ((px shr 8) and 0xFF).toByte()
+                            arr[outIdx++] = (px and 0xFF).toByte()
+                        }
                     }
                 }
+                buf.put(arr, 0, numElems)
             }
             DataType.INT8 -> {
-                val invScale = if (inputScale > 0f) 1f / inputScale else 128f
+                val arr = reusableInputByteArr?.takeIf { it.size == numElems }
+                    ?: ByteArray(numElems).also { reusableInputByteArr = it }
+                val lut = inputInt8Lut ?: run {
+                    val invScale = if (inputScale > 0f) 1f / inputScale else 128f
+                    ByteArray(256) { ch ->
+                        val norm = (ch - 127.5f) / 128.0f
+                        (norm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte()
+                    }.also { inputInt8Lut = it }
+                }
+                var outIdx = 0
                 for (y in 0 until h) {
                     val row = y * w
-                    for (x in 0 until w) {
-                        val px = pixels[row + if (flipHorizontal) (w - 1 - x) else x]
-                        val rNorm = (((px shr 16) and 0xFF) - 127.5f) / 128.0f
-                        val gNorm = (((px shr 8) and 0xFF) - 127.5f) / 128.0f
-                        val bNorm = ((px and 0xFF) - 127.5f) / 128.0f
-                        buf.put((rNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
-                        buf.put((gNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
-                        buf.put((bNorm * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                    if (flipHorizontal) {
+                        for (x in w - 1 downTo 0) {
+                            val px = pixels[row + x]
+                            arr[outIdx++] = lut[(px ushr 16) and 0xFF]
+                            arr[outIdx++] = lut[(px ushr 8) and 0xFF]
+                            arr[outIdx++] = lut[px and 0xFF]
+                        }
+                    } else {
+                        for (x in 0 until w) {
+                            val px = pixels[row + x]
+                            arr[outIdx++] = lut[(px ushr 16) and 0xFF]
+                            arr[outIdx++] = lut[(px ushr 8) and 0xFF]
+                            arr[outIdx++] = lut[px and 0xFF]
+                        }
                     }
                 }
+                buf.put(arr, 0, numElems)
             }
             else -> {
+                val arr = reusableInputFloatArr?.takeIf { it.size == numElems }
+                    ?: FloatArray(numElems).also { reusableInputFloatArr = it }
+                val inv128 = 1f / 128.0f
+                var outIdx = 0
                 for (y in 0 until h) {
                     val row = y * w
-                    for (x in 0 until w) {
-                        val px = pixels[row + if (flipHorizontal) (w - 1 - x) else x]
-                        buf.putFloat((((px shr 16) and 0xFF) - 127.5f) / 128.0f)
-                        buf.putFloat((((px shr 8) and 0xFF) - 127.5f) / 128.0f)
-                        buf.putFloat(((px and 0xFF) - 127.5f) / 128.0f)
+                    if (flipHorizontal) {
+                        for (x in w - 1 downTo 0) {
+                            val px = pixels[row + x]
+                            arr[outIdx++] = (((px shr 16) and 0xFF) - 127.5f) * inv128
+                            arr[outIdx++] = (((px shr 8) and 0xFF) - 127.5f) * inv128
+                            arr[outIdx++] = ((px and 0xFF) - 127.5f) * inv128
+                        }
+                    } else {
+                        for (x in 0 until w) {
+                            val px = pixels[row + x]
+                            arr[outIdx++] = (((px shr 16) and 0xFF) - 127.5f) * inv128
+                            arr[outIdx++] = (((px shr 8) and 0xFF) - 127.5f) * inv128
+                            arr[outIdx++] = ((px and 0xFF) - 127.5f) * inv128
+                        }
                     }
                 }
+                buf.asFloatBuffer().put(arr, 0, numElems)
             }
         }
         buf.rewind()
         return buf
     }
 
-    private fun runRawOutputs(interp: Interpreter, inputBuffer: ByteBuffer): Pair<FloatArray, FloatArray?> {
+    private fun runRawOutputs(
+        interp: Interpreter,
+        inputBuffer: ByteBuffer,
+        includeFeatures: Boolean = false
+    ): Pair<FloatArray, FloatArray?> {
         val probObj: Any = when (outputDataType) {
             DataType.UINT8, DataType.INT8 -> reusableProbU8?.takeIf { it[0].size == outputCount }
                 ?: Array(1) { ByteArray(outputCount) }.also { reusableProbU8 = it }
             else -> reusableProbF32?.takeIf { it[0].size == outputCount }
                 ?: Array(1) { FloatArray(outputCount) }.also { reusableProbF32 = it }
         }
-        val featObj: Any? = if (featureOutputIndex >= 0 && featureOutputCount > 0) {
+        val featObj: Any? = if (includeFeatures && featureOutputIndex >= 0 && featureOutputCount > 0) {
             when (featureOutputDataType) {
                 DataType.UINT8, DataType.INT8 -> reusableFeatI8?.takeIf { it[0].size == featureOutputCount }
                     ?: Array(1) { ByteArray(featureOutputCount) }.also { reusableFeatI8 = it }
@@ -435,18 +545,27 @@ class ImageNetObjectEngine(private val context: Context) {
     }
 
     private fun runAndDequantize(interp: Interpreter, inputBuffer: ByteBuffer): FloatArray {
-        val rawFloat = runRawOutputs(interp, inputBuffer).first
+        val rawFloat = runRawOutputs(interp, inputBuffer, includeFeatures = false).first
         return normalizeOutputToProbabilities(rawFloat)
     }
 
     fun close() {
         synchronized(inferenceLock) {
             runCatching { interpreter?.close() }
+            runCatching { qnnDelegate?.close() }
             interpreter = null
+            qnnDelegate = null
             initAttempted = false
             featureOutputIndex = -1
             featureOutputCount = 0
+            inputInt8Lut = null
+            reusablePixels = null
+            reusableInputByteArr = null
+            reusableInputFloatArr = null
             reusableInputBuffer = null
+            reusablePrepBitmap?.recycle()
+            reusablePrepBitmap = null
+            reusablePrepCanvas = null
             reusableProbU8 = null
             reusableProbF32 = null
             reusableFeatI8 = null

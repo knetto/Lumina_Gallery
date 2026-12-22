@@ -1713,11 +1713,14 @@ internal class SemanticSearchEngine(private val context: Context) {
 
     private class VisionBuffers {
         val bitmap = Bitmap.createBitmap(IMAGE_SIZE, IMAGE_SIZE, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
         val pixels = IntArray(IMAGE_SIZE * IMAGE_SIZE)
+        val channelArr = FloatArray(IMAGE_SIZE * IMAGE_SIZE * 3)
         val channels = ByteBuffer.allocateDirect(IMAGE_SIZE * IMAGE_SIZE * 3 * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         val dstRect = Rect(0, 0, IMAGE_SIZE, IMAGE_SIZE)
+        val letterboxRect = Rect()
     }
 
     private var visionBuffers: VisionBuffers? = null
@@ -1773,6 +1776,9 @@ internal class SemanticSearchEngine(private val context: Context) {
     internal val currentVisionModelKey: String
         get() = activeVisionAssetName
 
+    val isVisionUsingQnnNpu: Boolean
+        get() = OnnxRuntimeSupport.isQnnHtpActiveFor(activeVisionAssetName)
+
     val displayModelName: String
         get() = when {
             isSigLip2Active -> "SigLIP 2 Base-256"
@@ -1823,6 +1829,14 @@ internal class SemanticSearchEngine(private val context: Context) {
                 visionUnavailable = true
                 return null
             }
+            val probeBuf = if (isSigLip2Active) {
+                val count = 3 * IMAGE_SIZE * IMAGE_SIZE
+                ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                        for (i in 0 until count) put(((i % 29) - 14) * 0.06f)
+                        rewind()
+                    }
+            } else null
             val created = OnnxRuntimeSupport.createSessionWithFallback(
                 env = env,
                 modelPath = file.absolutePath,
@@ -1831,7 +1845,38 @@ internal class SemanticSearchEngine(private val context: Context) {
                 enableNnapi = false,
                 isQuantizedInt8 = isSigLip2Active,
                 hasStaticShape = false,
-                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                context = context,
+                modelKey = activeVisionAssetName,
+                enableQnnHtp = isSigLip2Active,
+                qnnSymbolicDims = if (isSigLip2Active) {
+                    mapOf(
+                        "batch_size" to 1L,
+                        "num_channels" to 3L,
+                        "height" to IMAGE_SIZE.toLong(),
+                        "width" to IMAGE_SIZE.toLong()
+                    )
+                } else emptyMap(),
+                qnnVerifier = if (isSigLip2Active && probeBuf != null) {
+                    { qnnSess ->
+                        val shape = longArrayOf(1L, 3L, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong())
+                        OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                            env = env,
+                            modelPath = file.absolutePath,
+                            accelSession = qnnSess,
+                            isQuantizedInt8 = true,
+                            extractVector = { sess ->
+                                val inKey = sess.inputNames.firstOrNull() ?: "pixel_values"
+                                probeBuf.rewind()
+                                OnnxTensor.createTensor(env, probeBuf, shape).use { t ->
+                                    runSessionForEmbedding(sess, inKey, t).use { res ->
+                                        extractEmbeddingFromResult(res)
+                                    }
+                                }
+                            }
+                        )
+                    }
+                } else null
             )
             visionInputName = created.inputNames.firstOrNull() ?: "pixel_values"
             visionSession = created
@@ -1901,24 +1946,29 @@ internal class SemanticSearchEngine(private val context: Context) {
 
     private fun writePixelsToVisionBuffer(work: VisionBuffers) {
         val plane = IMAGE_SIZE * IMAGE_SIZE
+        val plane2 = plane * 2
+        val pixels = work.pixels
+        val arr = work.channelArr
         if (isSigLip2Active) {
             // SigLIP 2 normalization: mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5] -> pixel/127.5 - 1.0
             val inv1275 = 1f / 127.5f
-            for (i in work.pixels.indices) {
-                val rgb = work.pixels[i]
-                work.channels.put(i, ((rgb ushr 16) and 0xFF) * inv1275 - 1f)
-                work.channels.put(i + plane, ((rgb ushr 8) and 0xFF) * inv1275 - 1f)
-                work.channels.put(i + 2 * plane, (rgb and 0xFF) * inv1275 - 1f)
+            for (i in pixels.indices) {
+                val rgb = pixels[i]
+                arr[i] = ((rgb ushr 16) and 0xFF) * inv1275 - 1f
+                arr[i + plane] = ((rgb ushr 8) and 0xFF) * inv1275 - 1f
+                arr[i + plane2] = (rgb and 0xFF) * inv1275 - 1f
             }
         } else {
             val inv255 = 1f / 255f
-            for (i in work.pixels.indices) {
-                val rgb = work.pixels[i]
-                work.channels.put(i, ((rgb ushr 16) and 0xFF) * inv255)
-                work.channels.put(i + plane, ((rgb ushr 8) and 0xFF) * inv255)
-                work.channels.put(i + 2 * plane, (rgb and 0xFF) * inv255)
+            for (i in pixels.indices) {
+                val rgb = pixels[i]
+                arr[i] = ((rgb ushr 16) and 0xFF) * inv255
+                arr[i + plane] = ((rgb ushr 8) and 0xFF) * inv255
+                arr[i + plane2] = (rgb and 0xFF) * inv255
             }
         }
+        work.channels.clear()
+        work.channels.put(arr)
         work.channels.rewind()
     }
 
@@ -1960,7 +2010,7 @@ internal class SemanticSearchEngine(private val context: Context) {
                 val srcTop = (source.height - side) / 2
                 Rect(srcLeft, srcTop, srcLeft + side, srcTop + side)
             }
-            Canvas(work.bitmap).drawBitmap(source, srcRect, work.dstRect, work.paint)
+            work.canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
             writePixelsToVisionBuffer(work)
 
@@ -2160,7 +2210,9 @@ internal class SemanticSearchEngine(private val context: Context) {
         val wideScores: FloatArray?,
         val temperature: Float,
         val ageAssessment: SubjectVerificationJury.FaceAgeAssessment? = null,
-        val isBackOfHeadHair: Boolean = false
+        val isBackOfHeadHair: Boolean = false,
+        val tightVec: FloatArray? = null,
+        val wideVec: FloatArray? = null
     ) {
         fun reevaluateWithDepth(
             isDepthFlatPlane: Boolean,
@@ -2177,6 +2229,50 @@ internal class SemanticSearchEngine(private val context: Context) {
     private val juryTemperature: Float
         get() = if (isSigLip2Active) 112.8f else 65f
 
+    private fun scoreSingleConcept(
+        imageVec: FloatArray,
+        centroid: FloatArray,
+        subs: Array<FloatArray>?,
+        useMean: Boolean,
+        gamma: Double
+    ): Float {
+        if (subs != null && subs.size >= 2) {
+            var validCount = 0
+            for (k in subs.indices) {
+                if (subs[k].size == imageVec.size) validCount++
+            }
+            if (validCount >= 2) {
+                if (useMean) {
+                    var sum = 0f
+                    for (k in subs.indices) {
+                        val sv = subs[k]
+                        if (sv.size == imageVec.size) {
+                            sum += FaceClusteringEngine.cosineSimilarity(imageVec, sv)
+                        }
+                    }
+                    return sum / validCount.toFloat()
+                }
+                var maxS = Float.NEGATIVE_INFINITY
+                val sims = FloatArray(validCount)
+                var wIdx = 0
+                for (k in subs.indices) {
+                    val sv = subs[k]
+                    if (sv.size == imageVec.size) {
+                        val s = FaceClusteringEngine.cosineSimilarity(imageVec, sv)
+                        sims[wIdx++] = s
+                        if (s > maxS) maxS = s
+                    }
+                }
+                var sumExp = 0.0
+                for (k in 0 until wIdx) sumExp += kotlin.math.exp((sims[k] - maxS) * gamma)
+                val lse = maxS + (kotlin.math.ln(sumExp / wIdx.toDouble()) / gamma).toFloat()
+                val cent = FaceClusteringEngine.cosineSimilarity(imageVec, centroid)
+                return 0.65f * lse + 0.35f * cent
+            }
+        }
+        return FaceClusteringEngine.cosineSimilarity(imageVec, centroid)
+    }
+
     private fun scoreConceptBank(
         imageVec: FloatArray,
         bank: Array<FloatArray>,
@@ -2192,33 +2288,13 @@ internal class SemanticSearchEngine(private val context: Context) {
         // norm difference (`1/sqrt((1+rho)/2)`) can bias one pet species over another!
         val gamma = if (isSigLip2Active) 28.0 else 18.0
         for (i in bank.indices) {
-            val subs = validSubBanks?.get(i)
-            val validSubs = subs?.filter { it.size == imageVec.size }
-            if (validSubs != null && validSubs.size >= 2) {
-                if (i < useMeanForPrefixCount) {
-                    var sum = 0f
-                    for (k in validSubs.indices) {
-                        sum += FaceClusteringEngine.cosineSimilarity(imageVec, validSubs[k])
-                    }
-                    out[i] = sum / validSubs.size.toFloat()
-                } else {
-                    var maxS = Float.NEGATIVE_INFINITY
-                    val sims = FloatArray(validSubs.size)
-                    for (k in validSubs.indices) {
-                        val s = FaceClusteringEngine.cosineSimilarity(imageVec, validSubs[k])
-                        sims[k] = s
-                        if (s > maxS) maxS = s
-                    }
-                    var sumExp = 0.0
-                    for (s in sims) sumExp += kotlin.math.exp((s - maxS) * gamma)
-                    val lse = maxS + (kotlin.math.ln(sumExp / validSubs.size.toDouble()) / gamma).toFloat()
-                    // Blend 65% atomic LogSumExp + 35% centroid for sharp recall + low noise variance
-                    val cent = FaceClusteringEngine.cosineSimilarity(imageVec, bank[i])
-                    out[i] = 0.65f * lse + 0.35f * cent
-                }
-            } else {
-                out[i] = FaceClusteringEngine.cosineSimilarity(imageVec, bank[i])
-            }
+            out[i] = scoreSingleConcept(
+                imageVec = imageVec,
+                centroid = bank[i],
+                subs = validSubBanks?.get(i),
+                useMean = i < useMeanForPrefixCount,
+                gamma = gamma
+            )
         }
         return out
     }
@@ -2281,7 +2357,16 @@ internal class SemanticSearchEngine(private val context: Context) {
             hasStrongLivingCorroboration = hasStrongLivingCorroboration,
             temperature = temp
         )
-        return FaceJuryEvaluation(verdict, tightScores, wideScores, temp, ageAssessment, isBackOfHeadHair)
+        return FaceJuryEvaluation(
+            verdict = verdict,
+            tightScores = tightScores,
+            wideScores = wideScores,
+            temperature = temp,
+            ageAssessment = ageAssessment,
+            isBackOfHeadHair = isBackOfHeadHair,
+            tightVec = tightVec,
+            wideVec = wideVec
+        )
     }
 
     /**
@@ -2405,9 +2490,18 @@ internal class SemanticSearchEngine(private val context: Context) {
         endIndexExclusive: Int,
         semanticBlob: ByteArray
     ): Float {
+        val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(semanticBlob)
+        if (invNorm <= 0f) return -1f
+        val dim = semanticBlob.size
         var sum = 0f
         for (i in startIndex until endIndexExclusive) {
-            sum += SemanticEmbeddingCodec.scoreQueryAgainstInt8(vectors[i], semanticBlob)
+            val v = vectors[i]
+            val s = if (v.size == dim) {
+                (SemanticEmbeddingCodec.dotQueryAgainstInt8(v, semanticBlob) * invNorm).coerceIn(-1f, 1f)
+            } else {
+                -1f
+            }
+            sum += s
         }
         val count = (endIndexExclusive - startIndex).coerceAtLeast(1)
         return sum / count.toFloat()
@@ -2562,6 +2656,8 @@ internal class SemanticSearchEngine(private val context: Context) {
     ): Boolean {
         val faceBank = cachedFaceJuryVecs ?: return isOnPrintSurface && isDepthFlatPlane
         val subBanks = cachedFaceJurySubVecs
+        val validSubBanks = subBanks?.takeIf { it.size == faceBank.size }
+        val gamma = if (isSigLip2Active) 28.0 else 18.0
         val depictionConcepts = intArrayOf(
             SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal,
             SubjectVerificationJury.FaceConcept.SCREEN.ordinal,
@@ -2570,10 +2666,17 @@ internal class SemanticSearchEngine(private val context: Context) {
         )
         fun maxDepictionCos(vec: FloatArray?): Float {
             if (vec == null) return -1f
-            val faceScores = scoreConceptBank(vec, faceBank, subBanks)
             var best = -1f
             for (idx in depictionConcepts) {
-                if (idx < faceScores.size && faceScores[idx] > best) best = faceScores[idx]
+                if (idx >= faceBank.size) continue
+                val s = scoreSingleConcept(
+                    imageVec = vec,
+                    centroid = faceBank[idx],
+                    subs = validSubBanks?.get(idx),
+                    useMean = false,
+                    gamma = gamma
+                )
+                if (s > best) best = s
             }
             return best
         }
@@ -2625,6 +2728,67 @@ internal class SemanticSearchEngine(private val context: Context) {
             hasLivestockOrZooInScene = false,
             temperature = juryTemperature
         )
+    }
+
+    /**
+     * Zero-cost (`~0.02 ms`) Open-Vocabulary Human World-Knowledge verifier reusing already-encoded
+     * [tightVec] (`1.15x`) and [wideVec] (`1.85x`) vectors from [evaluateFaceWithJury], eliminating
+     * two redundant SigLIP 2 Vision encoder passes (~316 ms on phone CPU) whenever jury already ran!
+     */
+    fun isNonHumanFaceByWorldKnowledgeFromVectors(
+        tightVec: FloatArray?,
+        wideVec: FloatArray?,
+        checkPoster: Boolean = true,
+        checkStatueOrDoll: Boolean = true,
+        checkMonkey: Boolean = true,
+        isDepthFlatPlane: Boolean = false
+    ): Boolean {
+        if (!isAvailable || (tightVec == null && wideVec == null)) return false
+        ensureAllStaticPromptVectors()
+        val realVec = cachedRealFacePromptVec ?: return false
+        val posterVec = cachedPosterPromptVec ?: return false
+        val statueVec = cachedStatuePromptVec ?: return false
+        val dollVec = cachedDollPromptVec ?: return false
+        val monkeyVec = cachedMonkeyFacePromptVec ?: return false
+        if (checkPoster) {
+            val posterQuery = wideVec ?: tightVec
+            if (posterQuery != null && SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                    realFaceScore = FaceClusteringEngine.cosineSimilarity(posterQuery, realVec),
+                    posterScore = FaceClusteringEngine.cosineSimilarity(posterQuery, posterVec),
+                    statueScore = -1f,
+                    dollScore = -1f,
+                    monkeyScore = -1f,
+                    checkPoster = true,
+                    checkStatueOrDoll = false,
+                    checkMonkey = false,
+                    isMobileClip2 = isMobileClip2Active,
+                    isSigLip2 = isSigLip2Active,
+                    isDepthFlatPlane = isDepthFlatPlane
+                )
+            ) {
+                return true
+            }
+        }
+        if (checkStatueOrDoll || checkMonkey) {
+            val tightQuery = tightVec ?: wideVec
+            if (tightQuery != null && SemanticEmbeddingCodec.isNonHumanFaceByWorldKnowledge(
+                    realFaceScore = FaceClusteringEngine.cosineSimilarity(tightQuery, realVec),
+                    posterScore = -1f,
+                    statueScore = FaceClusteringEngine.cosineSimilarity(tightQuery, statueVec),
+                    dollScore = FaceClusteringEngine.cosineSimilarity(tightQuery, dollVec),
+                    monkeyScore = FaceClusteringEngine.cosineSimilarity(tightQuery, monkeyVec),
+                    checkPoster = false,
+                    checkStatueOrDoll = checkStatueOrDoll,
+                    checkMonkey = checkMonkey,
+                    isMobileClip2 = isMobileClip2Active,
+                    isSigLip2 = isSigLip2Active,
+                    isDepthFlatPlane = isDepthFlatPlane
+                )
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -3264,16 +3428,22 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedSmartSceneVecs
         } ?: return emptyList()
         val expectedDim = embeddingDim
+        val isSigLip2 = isSigLip2Active
         val counts = IntArray(scenes.size)
         val bestScores = FloatArray(scenes.size) { -1f }
         val sampleIds = arrayOfNulls<String>(scenes.size)
+        val thresholds = FloatArray(scenes.size) { idx ->
+            if (isSigLip2) scenes[idx].spec.sigLip2Threshold else scenes[idx].spec.threshold
+        }
         for ((itemId, blob) in photoBlobs) {
             if (blob.size != expectedDim) continue
+            val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(blob)
+            if (invNorm <= 0f) continue
             for (idx in scenes.indices) {
-                val entry = scenes[idx]
-                val thr = if (isSigLip2Active) entry.spec.sigLip2Threshold else entry.spec.threshold
-                val s = SemanticEmbeddingCodec.scoreQueryAgainstInt8(entry.vec, blob)
-                if (s >= thr) {
+                val vec = scenes[idx].vec
+                if (vec.size != expectedDim) continue
+                val s = (SemanticEmbeddingCodec.dotQueryAgainstInt8(vec, blob) * invNorm).coerceIn(-1f, 1f)
+                if (s >= thresholds[idx]) {
                     counts[idx]++
                     if (s > bestScores[idx]) {
                         bestScores[idx] = s
@@ -3322,20 +3492,29 @@ internal class SemanticSearchEngine(private val context: Context) {
         val matchesByScene = Array(scenes.size) { ArrayList<Pair<String, Float>>() }
         val excludedLowValueIds = HashSet<String>()
 
+        val lowValDelta = if (isSigLip2) 0.006f else 0.010f
+        val isLowValScene = BooleanArray(scenes.size) { idx ->
+            val id = scenes[idx].spec.id
+            id == "receipts" || id == "screenshots"
+        }
+        val sceneThresholds = FloatArray(scenes.size) { idx ->
+            val baseThr = if (isSigLip2) scenes[idx].spec.sigLip2Threshold else scenes[idx].spec.threshold
+            if (isLowValScene[idx]) baseThr + lowValDelta else baseThr + themeBonusMargin
+        }
         for ((itemId, blob) in photoBlobs) {
             if (blob.size != expectedDim) continue
+            val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(blob)
+            if (invNorm <= 0f) continue
             for (idx in scenes.indices) {
-                val entry = scenes[idx]
-                val specId = entry.spec.id
-                val baseThr = if (isSigLip2) entry.spec.sigLip2Threshold else entry.spec.threshold
-                val s = SemanticEmbeddingCodec.scoreQueryAgainstInt8(entry.vec, blob)
-                if (specId == "receipts" || specId == "screenshots") {
-                    val lowValThr = baseThr + if (isSigLip2) 0.006f else 0.010f
-                    if (s >= lowValThr) {
+                val vec = scenes[idx].vec
+                if (vec.size != expectedDim) continue
+                val s = (SemanticEmbeddingCodec.dotQueryAgainstInt8(vec, blob) * invNorm).coerceIn(-1f, 1f)
+                if (s >= sceneThresholds[idx]) {
+                    if (isLowValScene[idx]) {
                         excludedLowValueIds.add(itemId)
+                    } else {
+                        matchesByScene[idx].add(itemId to s)
                     }
-                } else if (s >= baseThr + themeBonusMargin) {
-                    matchesByScene[idx].add(itemId to s)
                 }
             }
         }
@@ -3461,7 +3640,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             val cropW = srcRect.width().coerceAtLeast(1).toFloat()
             val cropH = srcRect.height().coerceAtLeast(1).toFloat()
             val aspect = maxOf(cropW / cropH, cropH / cropW)
-            val canvas = Canvas(work.bitmap)
+            val canvas = work.canvas
             val applyRotation = kotlin.math.abs(rollDegrees) >= 25f
             if (aspect > 1.45f || applyRotation) {
                 canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
@@ -3478,7 +3657,8 @@ internal class SemanticSearchEngine(private val context: Context) {
                 val dh = (cropH * scale).toInt().coerceIn(2, IMAGE_SIZE)
                 val dx = (IMAGE_SIZE - dw) / 2
                 val dy = (IMAGE_SIZE - dh) / 2
-                canvas.drawBitmap(source, srcRect, Rect(dx, dy, dx + dw, dy + dh), work.paint)
+                work.letterboxRect.set(dx, dy, dx + dw, dy + dh)
+                canvas.drawBitmap(source, srcRect, work.letterboxRect, work.paint)
             } else {
                 canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
             }

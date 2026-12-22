@@ -6,6 +6,9 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -31,10 +34,17 @@ internal class PersonBodyReIdEngine(private val context: Context) {
     private var reusablePixels: IntArray? = null
     private var reusableInputBuffer: FloatBuffer? = null
     private var reusableInputArr: FloatArray? = null
+    private var reusableScaledBitmap: Bitmap? = null
+    private var reusableScaledCanvas: Canvas? = null
+    private val reusableScalePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val reusableDstRect = Rect()
     private var supportsBatch2: Boolean? = null
 
     val isAvailable: Boolean
         get() = AiModelStorage.hasModel(context, ASSET_NAME, minBytes = MIN_MODEL_BYTES)
+
+    val isUsingWebGpu: Boolean
+        get() = OnnxRuntimeSupport.isWebGpuActiveFor(ASSET_NAME)
 
     private fun ensureSession(): OrtSession? {
         session?.let { return it }
@@ -57,7 +67,7 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                     enableNnapi = false,
                     isQuantizedInt8 = false,
                     hasStaticShape = false,
-                    minimizeMemory = true,
+                    minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
                     enableWebGpu = true,
                     context = context,
                     modelKey = ASSET_NAME,
@@ -67,23 +77,31 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                         val shape = inInfo?.shape
                         val vh = shape?.getOrNull(2)?.toInt()?.takeIf { it >= 64 } ?: DEFAULT_INPUT_HEIGHT
                         val vw = shape?.getOrNull(3)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_WIDTH
-                        val count = 3 * vh * vw
-                        val buf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                        val singleCount = 3 * vh * vw
+                        val buf = ByteBuffer.allocateDirect(2 * singleCount * Float.SIZE_BYTES)
                             .order(ByteOrder.nativeOrder()).asFloatBuffer()
-                        for (i in 0 until count) buf.put((i % 23 - 11) * 0.07f)
+                        val probeArr = FloatArray(2 * singleCount) { i -> ((i % 23) - 11) * 0.07f }
+                        buf.put(probeArr)
                         buf.rewind()
-                        OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, vh.toLong(), vw.toLong())).use { t ->
-                            sess.run(mapOf(verifyIn to t)).use { res ->
-                                val raw = extractFlatFloats(res.firstOrNull()?.value) ?: return@use false
-                                if (raw.size != OSNET_DIM) return@use false
-                                var sumSq = 0.0
-                                for (v in raw) {
-                                    if (!v.isFinite()) return@use false
-                                    sumSq += v.toDouble() * v.toDouble()
+                        val shape2 = longArrayOf(2L, 3L, vh.toLong(), vw.toLong())
+                        OnnxRuntimeSupport.verifySessionParityAgainstCpu(
+                            env = env,
+                            modelPath = modelFile.absolutePath,
+                            gpuSession = sess,
+                            extractVector = { s ->
+                                val inN = s.inputNames.firstOrNull() ?: verifyIn
+                                buf.rewind()
+                                OnnxTensor.createTensor(env, buf, shape2).use { t ->
+                                    s.run(mapOf(inN to t)).use { res ->
+                                        val rows = extractBatchFloats(res.firstOrNull()?.value, expectedRows = 2)
+                                            ?: return@use null
+                                        fuseNormalizedPair(rows[0], rows[1])
+                                    }
                                 }
-                                sqrt(sumSq) > 0.5
-                            }
-                        }
+                            },
+                            minCosine = 0.995f,
+                            maxNormRelDiff = 0.03f
+                        )
                     }
                 )
                 val firstIn = created.inputNames.firstOrNull() ?: "input"
@@ -123,8 +141,17 @@ internal class PersonBodyReIdEngine(private val context: Context) {
         val scaled = if (bodyCrop.width == w && bodyCrop.height == h) {
             bodyCrop
         } else {
-            runCatching { Bitmap.createScaledBitmap(bodyCrop, w, h, true) }.getOrNull()
-                ?: return@synchronized null
+            val cachedBmp = reusableScaledBitmap?.takeIf { !it.isRecycled && it.width == w && it.height == h }
+                ?: run {
+                    reusableScaledBitmap?.recycle()
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                        reusableScaledBitmap = it
+                        reusableScaledCanvas = Canvas(it)
+                    }
+                }
+            reusableDstRect.set(0, 0, w, h)
+            reusableScaledCanvas?.drawBitmap(bodyCrop, null, reusableDstRect, reusableScalePaint)
+            cachedBmp
         }
         try {
             val plane = w * h
@@ -215,8 +242,6 @@ internal class PersonBodyReIdEngine(private val context: Context) {
         } catch (err: Exception) {
             Log.w(TAG, "OSNet inference failed: ${err.message}")
             null
-        } finally {
-            if (scaled !== bodyCrop) scaled.recycle()
         }
     }
 
@@ -244,11 +269,9 @@ internal class PersonBodyReIdEngine(private val context: Context) {
         is Array<*> -> {
             if (value.size < expectedRows) null
             else {
-                val out = Array(expectedRows) { idx ->
-                    val row = value[idx] as? FloatArray ?: return null
-                    row.copyOf()
+                Array(expectedRows) { idx ->
+                    value[idx] as? FloatArray ?: return null
                 }
-                out
             }
         }
         is FloatArray -> {
@@ -261,11 +284,8 @@ internal class PersonBodyReIdEngine(private val context: Context) {
     }
 
     private fun extractFlatFloats(value: Any?): FloatArray? = when (value) {
-        is FloatArray -> value.copyOf()
-        is Array<*> -> {
-            val first = value.firstOrNull()
-            if (first is FloatArray) first.copyOf() else null
-        }
+        is FloatArray -> value
+        is Array<*> -> value.firstOrNull() as? FloatArray
         else -> null
     }
 
@@ -280,6 +300,9 @@ internal class PersonBodyReIdEngine(private val context: Context) {
             reusablePixels = null
             reusableInputBuffer = null
             reusableInputArr = null
+            reusableScaledBitmap?.recycle()
+            reusableScaledBitmap = null
+            reusableScaledCanvas = null
             supportsBatch2 = null
             initAttempted = false
         }

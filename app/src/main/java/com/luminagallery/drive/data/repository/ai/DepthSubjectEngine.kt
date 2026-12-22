@@ -689,14 +689,17 @@ internal class DepthSubjectEngine(private val context: Context) {
 
     private class InputBuffers(val width: Int, val height: Int) {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
         val pixels = IntArray(width * height)
+        val channelArr = FloatArray(width * height * 3)
         val channels = ByteBuffer.allocateDirect(width * height * 3 * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         val dstRect = Rect(0, 0, width, height)
     }
 
-    private var inputBuffers: InputBuffers? = null
+    // 2-slot LRU cache eliminates portrait/landscape buffer thrashing across mixed camera rolls.
+    private val inputBufferSlots = ArrayList<InputBuffers>(2)
     private var cachedBitmapRef: java.lang.ref.WeakReference<Bitmap>? = null
     private var cachedBitmapGenId: Int = -1
     private var cachedBitmapW: Int = -1
@@ -766,28 +769,40 @@ internal class DepthSubjectEngine(private val context: Context) {
             // Preserve original photo aspect ratio with ViT-Small patch-14 multiples (~252^2 area)
             // instead of squashing 3:4 / 9:16 photos into a 252x252 square!
             val (targetW, targetH) = computeAspectPreservingGridSize(source.width, source.height)
-            val existing = inputBuffers
-            val work = if (existing != null && existing.width == targetW && existing.height == targetH) {
-                existing
+            val existingIdx = inputBufferSlots.indexOfFirst { it.width == targetW && it.height == targetH }
+            val work = if (existingIdx >= 0) {
+                val found = inputBufferSlots[existingIdx]
+                if (existingIdx != 0) {
+                    inputBufferSlots.removeAt(existingIdx)
+                    inputBufferSlots.add(0, found)
+                }
+                found
             } else {
-                existing?.bitmap?.recycle()
-                InputBuffers(targetW, targetH).also { inputBuffers = it }
+                if (inputBufferSlots.size >= 2) {
+                    inputBufferSlots.removeAt(inputBufferSlots.lastIndex).bitmap.recycle()
+                }
+                InputBuffers(targetW, targetH).also { inputBufferSlots.add(0, it) }
             }
-            Canvas(work.bitmap).drawBitmap(source, null, work.dstRect, work.paint)
+            work.canvas.drawBitmap(source, null, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, targetW, 0, 0, targetW, targetH)
 
             val plane = targetW * targetH
+            val plane2 = plane * 2
             val inv255 = 1f / 255f
-            val buf = work.channels
+            val pixels = work.pixels
+            val arr = work.channelArr
             for (i in 0 until plane) {
-                val px = work.pixels[i]
+                val px = pixels[i]
                 val r = ((px shr 16) and 0xFF) * inv255
                 val g = ((px shr 8) and 0xFF) * inv255
                 val b = (px and 0xFF) * inv255
-                buf.put(i, (r - MEAN_R) * INV_STD_R)
-                buf.put(i + plane, (g - MEAN_G) * INV_STD_G)
-                buf.put(i + 2 * plane, (b - MEAN_B) * INV_STD_B)
+                arr[i] = (r - MEAN_R) * INV_STD_R
+                arr[i + plane] = (g - MEAN_G) * INV_STD_G
+                arr[i + plane2] = (b - MEAN_B) * INV_STD_B
             }
+            val buf = work.channels
+            buf.clear()
+            buf.put(arr)
             buf.rewind()
 
             OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, targetH.toLong(), targetW.toLong())).use { tensor ->
@@ -826,8 +841,10 @@ internal class DepthSubjectEngine(private val context: Context) {
         runCatching { session?.close() }
         session = null
         unavailable = false
-        inputBuffers?.bitmap?.recycle()
-        inputBuffers = null
+        for (slot in inputBufferSlots) {
+            slot.bitmap.recycle()
+        }
+        inputBufferSlots.clear()
         cachedBitmapRef = null
         cachedBitmapGenId = -1
         cachedBitmapW = -1

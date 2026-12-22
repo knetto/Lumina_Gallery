@@ -10,6 +10,7 @@ import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.abs
@@ -190,6 +191,101 @@ object BlazeFaceFullRangeDecoder {
     }
 
     /**
+     * Zero-jagged-array decoder reading directly from direct LiteRT [FloatBuffer] outputs.
+     */
+    fun decodeDetectionsFromBuffers(
+        regressors: FloatBuffer,
+        scores: FloatBuffer,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        minScore: Float = DEFAULT_MIN_SCORE
+    ): List<DecodedFace> {
+        val count = minOf(regressors.remaining() / NUM_COORDS, scores.remaining(), NUM_ANCHORS)
+        if (count <= 0 || sourceWidth <= 0 || sourceHeight <= 0) return emptyList()
+
+        val lb = computeLetterbox(sourceWidth, sourceHeight)
+        val normPadX = lb.drawLeft / INPUT_SIZE.toFloat()
+        val normPadY = lb.drawTop / INPUT_SIZE.toFloat()
+        val normDrawW = lb.drawWidth / INPUT_SIZE.toFloat()
+        val normDrawH = lb.drawHeight / INPUT_SIZE.toFloat()
+        val sw = sourceWidth.toFloat()
+        val sh = sourceHeight.toFloat()
+        val invInput = 1f / INPUT_SIZE.toFloat()
+
+        fun unprojectX(tx: Float): Float = (((tx - normPadX) / normDrawW) * sw).coerceIn(0f, sw)
+        fun unprojectY(ty: Float): Float = (((ty - normPadY) / normDrawH) * sh).coerceIn(0f, sh)
+
+        val rawList = ArrayList<DecodedFace>(16)
+        val minLogit = kotlin.math.ln((minScore / (1f - minScore)).toDouble()).toFloat()
+        val sBase = scores.position()
+        val rBase = regressors.position()
+        for (i in 0 until count) {
+            val logit = scores.get(sBase + i)
+            if (logit < minLogit) continue
+            val prob = sigmoid(logit)
+            if (prob < minScore) continue
+
+            val ro = rBase + i * NUM_COORDS
+            val ax = ANCHOR_CENTERS[i * 2]
+            val ay = ANCHOR_CENTERS[i * 2 + 1]
+
+            val xc = regressors.get(ro) * invInput + ax
+            val yc = regressors.get(ro + 1) * invInput + ay
+            val bw = abs(regressors.get(ro + 2) * invInput)
+            val bh = abs(regressors.get(ro + 3) * invInput)
+            if (bw <= 1e-4f || bh <= 1e-4f) continue
+
+            val left = unprojectX(xc - bw * 0.5f)
+            val top = unprojectY(yc - bh * 0.5f)
+            val right = unprojectX(xc + bw * 0.5f)
+            val bottom = unprojectY(yc + bh * 0.5f)
+            if (right - left < 8f || bottom - top < 8f) continue
+
+            fun kp(k: Int): FaceClusteringEngine.Point2D = FaceClusteringEngine.Point2D(
+                x = unprojectX(regressors.get(ro + 4 + k * 2) * invInput + ax),
+                y = unprojectY(regressors.get(ro + 4 + k * 2 + 1) * invInput + ay)
+            )
+
+            val rightEye = kp(0)
+            val leftEye = kp(1)
+            val nose = kp(2)
+            val mouth = kp(3)
+            val rightEar = kp(4)
+            val leftEar = kp(5)
+
+            val roll = -FaceClusteringEngine.computeUprightEyeRollDegrees(rightEye, leftEye, nose, mouth, maxAbsDegrees = 180f)
+            val yaw = estimateYawDegrees(
+                eyeA = rightEye,
+                eyeB = leftEye,
+                nose = nose,
+                earA = rightEar,
+                earB = leftEar
+            )
+
+            rawList.add(
+                DecodedFace(
+                    left = left,
+                    top = top,
+                    right = right,
+                    bottom = bottom,
+                    score = prob,
+                    rightEye = rightEye,
+                    leftEye = leftEye,
+                    nose = nose,
+                    mouth = mouth,
+                    rightEar = rightEar,
+                    leftEar = leftEar,
+                    estimatedEulerY = yaw,
+                    estimatedEulerZ = roll
+                )
+            )
+        }
+
+        if (rawList.size <= 1) return rawList
+        return weightedNms(rawList, NMS_IOU_THRESHOLD)
+    }
+
+    /**
      * Estimates head yaw angle in degrees (`-65°..+65°`) from MediaPipe's 6 keypoints using
      * roll-invariant nose projection onto the ear-to-ear (or eye-to-eye) unit axis so tilted/rolled
      * heads never pick up false yaw angles!
@@ -321,17 +417,29 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
     private var regressorOutIdx: Int = 0
     private var scoreOutIdx: Int = 1
 
-    // All access is serialized by detectCandidates. Reuse the ~450 KB input and the
-    // 4,608 output rows across full-frame, rotated and tiled passes.
+    // All access is serialized by detectCandidates. Reuse the ~450 KB input, letterbox surface,
+    // and flat direct output ByteBuffers across full-frame, rotated and tiled passes.
     private val size = BlazeFaceFullRangeDecoder.INPUT_SIZE
     private val pixels by lazy { IntArray(size * size) }
+    private val inputFloatArr by lazy { FloatArray(size * size * 3) }
     private val inputBuffer by lazy {
         ByteBuffer.allocateDirect(size * size * 3 * 4).order(ByteOrder.nativeOrder())
     }
-    private val regressors by lazy {
-        Array(1) { Array(BlazeFaceFullRangeDecoder.NUM_ANCHORS) { FloatArray(BlazeFaceFullRangeDecoder.NUM_COORDS) } }
+    private val inputFloatBuf by lazy { inputBuffer.asFloatBuffer() }
+    private val regressorsBuf by lazy {
+        ByteBuffer.allocateDirect(BlazeFaceFullRangeDecoder.NUM_ANCHORS * BlazeFaceFullRangeDecoder.NUM_COORDS * 4)
+            .order(ByteOrder.nativeOrder())
     }
-    private val scores by lazy { Array(1) { Array(BlazeFaceFullRangeDecoder.NUM_ANCHORS) { FloatArray(1) } } }
+    private val regressorsFloatBuf by lazy { regressorsBuf.asFloatBuffer() }
+    private val scoresBuf by lazy {
+        ByteBuffer.allocateDirect(BlazeFaceFullRangeDecoder.NUM_ANCHORS * 4)
+            .order(ByteOrder.nativeOrder())
+    }
+    private val scoresFloatBuf by lazy { scoresBuf.asFloatBuffer() }
+    private var letterboxBitmap: Bitmap? = null
+    private var letterboxCanvas: Canvas? = null
+    private val letterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val letterboxDst = RectF()
 
     private fun ensureInterpreter(): Interpreter? {
         if (interpreter != null) return interpreter
@@ -382,78 +490,81 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
         if (bitmap.width < 32 || bitmap.height < 32) return emptyList()
 
         val lb = BlazeFaceFullRangeDecoder.computeLetterbox(bitmap.width, bitmap.height)
-        val letterboxed = runCatching {
+        val letterboxed = letterboxBitmap?.takeIf { !it.isRecycled } ?: runCatching {
             Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        }.getOrNull() ?: return emptyList()
+        }.getOrNull()?.also {
+            letterboxBitmap = it
+            letterboxCanvas = Canvas(it)
+        } ?: return emptyList()
+        val canvas = letterboxCanvas ?: Canvas(letterboxed).also { letterboxCanvas = it }
 
-        return try {
-            val canvas = Canvas(letterboxed)
-            canvas.drawColor(Color.BLACK)
-            val dst = RectF(lb.drawLeft, lb.drawTop, lb.drawLeft + lb.drawWidth, lb.drawTop + lb.drawHeight)
-            canvas.drawBitmap(bitmap, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
+        canvas.drawColor(Color.BLACK)
+        letterboxDst.set(lb.drawLeft, lb.drawTop, lb.drawLeft + lb.drawWidth, lb.drawTop + lb.drawHeight)
+        canvas.drawBitmap(bitmap, null, letterboxDst, letterboxPaint)
 
-            letterboxed.getPixels(pixels, 0, size, 0, 0, size, size)
-            val input = inputBuffer
-            input.clear()
-            for (px in pixels) {
-                val r = (px ushr 16) and 0xFF
-                val g = (px ushr 8) and 0xFF
-                val b = px and 0xFF
-                input.putFloat((r / 127.5f) - 1.0f)
-                input.putFloat((g / 127.5f) - 1.0f)
-                input.putFloat((b / 127.5f) - 1.0f)
-            }
-            input.rewind()
+        letterboxed.getPixels(pixels, 0, size, 0, 0, size, size)
+        val arr = inputFloatArr
+        val inv1275 = 1f / 127.5f
+        var outIdx = 0
+        for (px in pixels) {
+            arr[outIdx++] = ((px ushr 16) and 0xFF) * inv1275 - 1.0f
+            arr[outIdx++] = ((px ushr 8) and 0xFF) * inv1275 - 1.0f
+            arr[outIdx++] = (px and 0xFF) * inv1275 - 1.0f
+        }
+        inputFloatBuf.clear()
+        inputFloatBuf.put(arr)
+        inputBuffer.rewind()
+        regressorsBuf.rewind()
+        scoresBuf.rewind()
 
-            val outputs = HashMap<Int, Any>(2).apply {
-                put(regressorOutIdx, regressors)
-                put(scoreOutIdx, scores)
-            }
+        val outputs = HashMap<Int, Any>(2).apply {
+            put(regressorOutIdx, regressorsBuf)
+            put(scoreOutIdx, scoresBuf)
+        }
 
-            runCatching { interp.runForMultipleInputsOutputs(arrayOf(input), outputs) }
-                .onFailure { return emptyList() }
+        runCatching { interp.runForMultipleInputsOutputs(arrayOf(inputBuffer), outputs) }
+            .onFailure { return emptyList() }
 
-            val decoded = BlazeFaceFullRangeDecoder.decodeDetections(
-                regressors = regressors[0],
-                scores = scores[0],
-                sourceWidth = bitmap.width,
-                sourceHeight = bitmap.height,
-                minScore = minScore
+        regressorsFloatBuf.rewind()
+        scoresFloatBuf.rewind()
+        val decoded = BlazeFaceFullRangeDecoder.decodeDetectionsFromBuffers(
+            regressors = regressorsFloatBuf,
+            scores = scoresFloatBuf,
+            sourceWidth = bitmap.width,
+            sourceHeight = bitmap.height,
+            minScore = minScore
+        )
+        return decoded.map { d ->
+            // Expand BlazeFace tight square face box slightly vertically to match ML Kit portrait framing
+            val bh = d.bottom - d.top
+            val topPad = bh * 0.10f
+            val botPad = bh * 0.08f
+            val l = (d.left + offsetX).coerceAtLeast(offsetX)
+            val t = (d.top - topPad + offsetY).coerceAtLeast(offsetY)
+            val r = (d.right + offsetX)
+            val b = (d.bottom + botPad + offsetY)
+            FaceEmbeddingEngine.DetectedFaceCandidate(
+                left = l,
+                top = t,
+                right = r,
+                bottom = b,
+                eulerX = 0f,
+                eulerY = d.estimatedEulerY,
+                eulerZ = d.estimatedEulerZ,
+                leftEye = FaceClusteringEngine.Point2D(d.leftEye.x + offsetX, d.leftEye.y + offsetY),
+                rightEye = FaceClusteringEngine.Point2D(d.rightEye.x + offsetX, d.rightEye.y + offsetY),
+                nose = FaceClusteringEngine.Point2D(d.nose.x + offsetX, d.nose.y + offsetY),
+                // BlazeFace measures the mouth center. The aligner supports this landmark
+                // directly, including for a sideways face where horizontal corners are wrong.
+                mouthLeft = null,
+                mouthRight = null,
+                mouthBottom = FaceClusteringEngine.Point2D(d.mouth.x + offsetX, d.mouth.y + offsetY),
+                leftEyeOpenProb = null,
+                rightEyeOpenProb = null,
+                smilingProb = null,
+                sourceTileScale = sourceTileScale,
+                neuralConfidence = d.score
             )
-            decoded.map { d ->
-                // Expand BlazeFace tight square face box slightly vertically to match ML Kit portrait framing
-                val bh = d.bottom - d.top
-                val topPad = bh * 0.10f
-                val botPad = bh * 0.08f
-                val l = (d.left + offsetX).coerceAtLeast(offsetX)
-                val t = (d.top - topPad + offsetY).coerceAtLeast(offsetY)
-                val r = (d.right + offsetX)
-                val b = (d.bottom + botPad + offsetY)
-                FaceEmbeddingEngine.DetectedFaceCandidate(
-                    left = l,
-                    top = t,
-                    right = r,
-                    bottom = b,
-                    eulerX = 0f,
-                    eulerY = d.estimatedEulerY,
-                    eulerZ = d.estimatedEulerZ,
-                    leftEye = FaceClusteringEngine.Point2D(d.leftEye.x + offsetX, d.leftEye.y + offsetY),
-                    rightEye = FaceClusteringEngine.Point2D(d.rightEye.x + offsetX, d.rightEye.y + offsetY),
-                    nose = FaceClusteringEngine.Point2D(d.nose.x + offsetX, d.nose.y + offsetY),
-                    // BlazeFace measures the mouth center. The aligner supports this landmark
-                    // directly, including for a sideways face where horizontal corners are wrong.
-                    mouthLeft = null,
-                    mouthRight = null,
-                    mouthBottom = FaceClusteringEngine.Point2D(d.mouth.x + offsetX, d.mouth.y + offsetY),
-                    leftEyeOpenProb = null,
-                    rightEyeOpenProb = null,
-                    smilingProb = null,
-                    sourceTileScale = sourceTileScale,
-                    neuralConfidence = d.score
-                )
-            }
-        } finally {
-            letterboxed.recycle()
         }
     }
 
@@ -462,6 +573,9 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
         runCatching { interpreter?.close() }
         interpreter = null
         initAttempted = false
+        letterboxBitmap?.recycle()
+        letterboxBitmap = null
+        letterboxCanvas = null
     }
 
     companion object {

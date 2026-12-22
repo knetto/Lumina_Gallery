@@ -38,6 +38,125 @@ internal object ScrfdFaceDecoder {
         val kps: FloatArray
     )
 
+    data class StrideBufferOutputs(
+        val stride: Int,
+        val scores: FloatBuffer,
+        val bboxes: FloatBuffer,
+        val kps: FloatBuffer
+    )
+
+    fun decodeBuffers(
+        strideOutputs: List<StrideBufferOutputs>,
+        dstLeft: Int,
+        dstTop: Int,
+        dstWidth: Int,
+        dstHeight: Int,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        minScore: Float = DEFAULT_MIN_SCORE,
+        sourceTileScale: Float = 1f,
+        inputSize: Int = INPUT_SIZE
+    ): List<FaceEmbeddingEngine.DetectedFaceCandidate> {
+        if (dstWidth <= 0 || dstHeight <= 0 || sourceWidth <= 0 || sourceHeight <= 0) return emptyList()
+        val sx = sourceWidth.toFloat() / dstWidth.toFloat()
+        val sy = sourceHeight.toFloat() / dstHeight.toFloat()
+        val sw = sourceWidth.toFloat()
+        val sh = sourceHeight.toFloat()
+
+        val raw = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(24)
+        for (layer in strideOutputs) {
+            val stride = layer.stride
+            val cols = inputSize / stride
+            val scores = layer.scores
+            val bboxes = layer.bboxes
+            val kps = layer.kps
+            val totalAnchors = minOf(
+                scores.remaining(),
+                bboxes.remaining() / 4,
+                kps.remaining() / 10,
+                cols * cols * ANCHORS_PER_CELL
+            )
+            val sBase = scores.position()
+            val bBase = bboxes.position()
+            val kBase = kps.position()
+            val strideF = stride.toFloat()
+            for (idx in 0 until totalAnchors) {
+                val score = scores.get(sBase + idx)
+                if (!score.isFinite() || score < minScore) continue
+
+                val cell = idx / ANCHORS_PER_CELL
+                val ax = (cell % cols) * strideF
+                val ay = (cell / cols) * strideF
+
+                val bOff = bBase + idx * 4
+                val l = ((ax - bboxes.get(bOff) * strideF - dstLeft) * sx).coerceIn(0f, sw)
+                val t = ((ay - bboxes.get(bOff + 1) * strideF - dstTop) * sy).coerceIn(0f, sh)
+                val r = ((ax + bboxes.get(bOff + 2) * strideF - dstLeft) * sx).coerceIn(0f, sw)
+                val b = ((ay + bboxes.get(bOff + 3) * strideF - dstTop) * sy).coerceIn(0f, sh)
+                if (r - l < 4f || b - t < 4f) continue
+
+                val kOff = kBase + idx * 10
+                fun point(n: Int) = FaceClusteringEngine.Point2D(
+                    x = (ax + kps.get(kOff + 2 * n) * strideF - dstLeft) * sx,
+                    y = (ay + kps.get(kOff + 2 * n + 1) * strideF - dstTop) * sy
+                )
+
+                val rightEye = point(0)
+                val leftEye = point(1)
+                val nose = point(2)
+                val rightMouth = point(3)
+                val leftMouth = point(4)
+                val mouth = FaceClusteringEngine.Point2D(
+                    x = (rightMouth.x + leftMouth.x) * 0.5f,
+                    y = (rightMouth.y + leftMouth.y) * 0.5f
+                )
+                val roll = FaceClusteringEngine.computeUprightEyeRollDegrees(
+                    rightEye, leftEye, nose, mouth, maxAbsDegrees = 180f
+                )
+                val estYaw = estimateYawFromFivePoints(rightEye, leftEye, nose, mouth)
+                val estPitch = estimatePitchFromFivePoints(rightEye, leftEye, nose, mouth)
+
+                raw.add(
+                    FaceEmbeddingEngine.DetectedFaceCandidate(
+                        left = l,
+                        top = t,
+                        right = r,
+                        bottom = b,
+                        eulerX = estPitch,
+                        eulerY = estYaw,
+                        eulerZ = -roll,
+                        leftEye = leftEye,
+                        rightEye = rightEye,
+                        nose = nose,
+                        mouthLeft = leftMouth,
+                        mouthRight = rightMouth,
+                        mouthBottom = null,
+                        leftEyeOpenProb = null,
+                        rightEyeOpenProb = null,
+                        smilingProb = null,
+                        sourceTileScale = sourceTileScale,
+                        scrfdConfidence = score
+                    )
+                )
+            }
+        }
+
+        if (raw.size <= 1) return raw
+        val kept = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(raw.size)
+        val keptBoxes = ArrayList<PersonMemoryEngine.FaceBox>(raw.size)
+        for (face in raw.sortedByDescending { it.scrfdConfidence ?: 0f }) {
+            val box = face.toNormalizedBox(sw, sh)
+            if (keptBoxes.indices.none { i ->
+                    PersonMemoryEngine.computeIoU(keptBoxes[i], box) >= NMS_IOU_THRESHOLD &&
+                        kept[i].canShareFaceLocation(face)
+                }) {
+                kept.add(face)
+                keptBoxes.add(box)
+            }
+        }
+        return kept
+    }
+
     fun decode(
         strideOutputs: List<StrideOutputs>,
         dstLeft: Int,
@@ -358,6 +477,9 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
     val activeModelAssetName: String
         get() = if (compactOnly) MODEL_ASSET_NAME else CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
 
+    val isUsingWebGpu: Boolean
+        get() = !compactOnly && OnnxRuntimeSupport.isWebGpuActiveFor(loadedModelName ?: activeModelAssetName)
+
     fun hasModelFile(): Boolean = hasAsset(activeModelAssetName)
 
     private fun hasAsset(assetName: String): Boolean =
@@ -383,10 +505,13 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
 
     private class InputBuffers(val size: Int) {
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
         val pixels = IntArray(size * size)
+        val channelArr = FloatArray(size * size * 3)
         val channels = ByteBuffer.allocateDirect(size * size * 3 * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val dst = Rect()
     }
 
     private var inputBuffers640: InputBuffers? = null
@@ -512,30 +637,36 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
             val h = (source.height * scale).roundToInt().coerceIn(1, effInputSize)
             val x = (effInputSize - w) / 2
             val y = (effInputSize - h) / 2
-            val dst = Rect(x, y, x + w, y + h)
+            val dst = work.dst
+            dst.set(x, y, x + w, y + h)
             work.bitmap.eraseColor(Color.BLACK)
             if (maxOf(source.width, source.height) > effContentSize * 2) {
                 val halfW = (source.width / 2).coerceAtLeast(1)
                 val halfH = (source.height / 2).coerceAtLeast(1)
                 val preScaled = Bitmap.createScaledBitmap(source, halfW, halfH, true)
                 try {
-                    Canvas(work.bitmap).drawBitmap(preScaled, null, dst, work.paint)
+                    work.canvas.drawBitmap(preScaled, null, dst, work.paint)
                 } finally {
                     if (preScaled !== source) preScaled.recycle()
                 }
             } else {
-                Canvas(work.bitmap).drawBitmap(source, null, dst, work.paint)
+                work.canvas.drawBitmap(source, null, dst, work.paint)
             }
             work.bitmap.getPixels(work.pixels, 0, effInputSize, 0, 0, effInputSize, effInputSize)
 
             val plane = effInputSize * effInputSize
+            val plane2 = plane * 2
             val invStd = 1f / 128f
-            for (i in work.pixels.indices) {
-                val rgb = work.pixels[i]
-                work.channels.put(i, (((rgb ushr 16) and 255) - 127.5f) * invStd)
-                work.channels.put(i + plane, (((rgb ushr 8) and 255) - 127.5f) * invStd)
-                work.channels.put(i + 2 * plane, ((rgb and 255) - 127.5f) * invStd)
+            val pixels = work.pixels
+            val arr = work.channelArr
+            for (i in pixels.indices) {
+                val rgb = pixels[i]
+                arr[i] = (((rgb ushr 16) and 255) - 127.5f) * invStd
+                arr[i + plane] = (((rgb ushr 8) and 255) - 127.5f) * invStd
+                arr[i + plane2] = ((rgb and 255) - 127.5f) * invStd
             }
+            work.channels.clear()
+            work.channels.put(arr)
             work.channels.rewind()
 
             val s8Rows = (effInputSize / 8) * (effInputSize / 8) * 2
@@ -543,9 +674,9 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
             val s32Rows = (effInputSize / 32) * (effInputSize / 32) * 2
             OnnxTensor.createTensor(env, work.channels, longArrayOf(1, 3, effInputSize.toLong(), effInputSize.toLong())).use { tensor ->
                 detector.run(mapOf(inputName to tensor)).use { result ->
-                    val scoresByStride = HashMap<Int, FloatArray>(3)
-                    val bboxesByStride = HashMap<Int, FloatArray>(3)
-                    val kpsByStride = HashMap<Int, FloatArray>(3)
+                    val scoresByStride = HashMap<Int, FloatBuffer>(3)
+                    val bboxesByStride = HashMap<Int, FloatBuffer>(3)
+                    val kpsByStride = HashMap<Int, FloatBuffer>(3)
                     for ((_, rawVal) in result) {
                         val onnxTensor = rawVal as? OnnxTensor ?: continue
                         val shape = onnxTensor.info.shape
@@ -559,22 +690,21 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
                             else -> continue
                         }
                         val fb = onnxTensor.floatBuffer
-                        val arr = FloatArray(fb.remaining()).also { fb.get(it) }
                         when (cols) {
-                            1 -> scoresByStride[stride] = arr
-                            4 -> bboxesByStride[stride] = arr
-                            10 -> kpsByStride[stride] = arr
+                            1 -> scoresByStride[stride] = fb
+                            4 -> bboxesByStride[stride] = fb
+                            10 -> kpsByStride[stride] = fb
                         }
                     }
-                    val layers = ArrayList<ScrfdFaceDecoder.StrideOutputs>(3)
+                    val layers = ArrayList<ScrfdFaceDecoder.StrideBufferOutputs>(3)
                     for (stride in ScrfdFaceDecoder.STRIDES) {
                         val sc = scoresByStride[stride] ?: continue
                         val bb = bboxesByStride[stride] ?: continue
                         val kp = kpsByStride[stride] ?: continue
-                        layers.add(ScrfdFaceDecoder.StrideOutputs(stride, sc, bb, kp))
+                        layers.add(ScrfdFaceDecoder.StrideBufferOutputs(stride, sc, bb, kp))
                     }
                     if (layers.isEmpty()) return null
-                    ScrfdFaceDecoder.decode(
+                    ScrfdFaceDecoder.decodeBuffers(
                         strideOutputs = layers,
                         dstLeft = dst.left,
                         dstTop = dst.top,

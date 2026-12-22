@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import com.qualcomm.qti.QnnDelegate
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
@@ -166,8 +167,12 @@ class SemanticSegmentationEngine(private val context: Context) {
 
     private val inferenceLock = Any()
     private var interpreter: Interpreter? = null
+    private var qnnDelegate: QnnDelegate? = null
     private var initAttempted: Boolean = false
     private var loadedModelName: String? = null
+
+    val isUsingQnnNpu: Boolean
+        get() = qnnDelegate != null
 
     private var inputWidth: Int = DEFAULT_INPUT_SIZE
     private var inputHeight: Int = DEFAULT_INPUT_SIZE
@@ -191,8 +196,15 @@ class SemanticSegmentationEngine(private val context: Context) {
         var snapshot: InferenceSnapshot? = null
     )
 
+    private var inputInt8Lut: ByteArray? = null
     private var reusablePixels: IntArray? = null
+    private var reusableInputByteArr: ByteArray? = null
+    private var reusableInputFloatArr: FloatArray? = null
     private var reusableInputBuffer: ByteBuffer? = null
+    private var reusableLetterboxBitmap: Bitmap? = null
+    private var reusableLetterboxCanvas: Canvas? = null
+    private val reusableLetterboxPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val reusableLetterboxDst = RectF()
     private var reusableOutputBuffers: HashMap<Int, ByteBuffer> = HashMap()
     private val reusableProtosBuffers: Array<ByteBuffer?> = arrayOfNulls(2)
     private val cachedSlots: Array<CachedSnapshotSlot> = Array(2) { CachedSnapshotSlot() }
@@ -209,7 +221,9 @@ class SemanticSegmentationEngine(private val context: Context) {
             val desired = activeModelAssetName
             if (interpreter != null && loadedModelName != desired) {
                 runCatching { interpreter?.close() }
+                runCatching { qnnDelegate?.close() }
                 interpreter = null
+                qnnDelegate = null
                 loadedModelName = null
                 boxesSpec = null
                 scoresSpec = null
@@ -239,11 +253,17 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val chosenName = CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: return@runCatching
                 val modelBuffer = loadModelBuffer(chosenName)
                     ?: return@runCatching
-                val opts = Interpreter.Options().apply {
-                    setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
-                    setUseXNNPACK(true)
-                }
-                val created = Interpreter(modelBuffer, opts)
+                val verified = QnnLiteRtSupport.createInterpreterWithQnnFallback(
+                    context = context,
+                    modelBuffer = modelBuffer,
+                    modelKey = chosenName,
+                    modelSizeBytes = modelBuffer.capacity().toLong(),
+                    quantizedInt8 = chosenName.contains("int8", ignoreCase = true),
+                    cpuFallbackThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    probeOutputVector = { interp -> probeYoloInterpreterOutput(interp) }
+                )
+                val created = verified.interpreter
+                val createdDelegate = verified.qnnDelegate
 
                 val inTensor = created.getInputTensor(0)
                 val inShape = inTensor.shape() // [1, 640, 640, 3]
@@ -256,6 +276,14 @@ class SemanticSegmentationEngine(private val context: Context) {
                 if (inQ.scale > 0f) {
                     inputScale = inQ.scale
                     inputZeroPoint = inQ.zeroPoint
+                }
+                if (inputDataType == DataType.INT8) {
+                    val invScale = 1f / (255f * inputScale.coerceAtLeast(1e-6f))
+                    inputInt8Lut = ByteArray(256) { ch ->
+                        (ch * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte()
+                    }
+                } else {
+                    inputInt8Lut = null
                 }
 
                 val outCount = created.outputTensorCount
@@ -280,13 +308,71 @@ class SemanticSegmentationEngine(private val context: Context) {
                 }
                 if (boxesSpec != null && scoresSpec != null && maskCoefsSpec != null && protosSpec != null) {
                     interpreter = created
+                    qnnDelegate = createdDelegate
                     loadedModelName = chosenName
                 } else {
                     created.close()
+                    runCatching { createdDelegate?.close() }
                 }
             }
             return interpreter != null
         }
+    }
+
+    private fun probeYoloInterpreterOutput(interp: Interpreter): FloatArray? {
+        val inT = interp.getInputTensor(0)
+        val inBytes = inT.numBytes()
+        if (inBytes <= 0) return null
+        val inBuf = ByteBuffer.allocateDirect(inBytes).order(ByteOrder.nativeOrder())
+        when (inT.dataType()) {
+            DataType.INT8, DataType.UINT8 -> {
+                for (i in 0 until inBytes) inBuf.put((((i * 31) % 200) - 100).toByte())
+            }
+            DataType.FLOAT32 -> {
+                val n = inBytes / 4
+                for (i in 0 until n) inBuf.putFloat(((i % 29) - 14) * 0.03f)
+            }
+            else -> return null
+        }
+        inBuf.rewind()
+        val outCount = interp.outputTensorCount
+        val outMap = HashMap<Int, Any>(outCount * 2)
+        val outBufs = ArrayList<Pair<org.tensorflow.lite.Tensor, ByteBuffer>>(outCount)
+        for (i in 0 until outCount) {
+            val t = interp.getOutputTensor(i)
+            val b = ByteBuffer.allocateDirect(t.numBytes()).order(ByteOrder.nativeOrder())
+            outMap[i] = b
+            outBufs.add(t to b)
+        }
+        interp.runForMultipleInputsOutputs(arrayOf(inBuf), outMap)
+        val samples = ArrayList<Float>(1024)
+        for ((t, b) in outBufs) {
+            b.rewind()
+            val q = t.quantizationParams()
+            val sc = if (q.scale > 0f) q.scale else 1f
+            val zp = q.zeroPoint
+            val dt = t.dataType()
+            val elems = when (dt) {
+                DataType.FLOAT32 -> t.numBytes() / 4
+                DataType.INT8, DataType.UINT8 -> t.numBytes()
+                else -> 0
+            }
+            if (elems <= 0) continue
+            val step = (elems / 256).coerceAtLeast(1)
+            var idx = 0
+            while (idx < elems) {
+                val v = when (dt) {
+                    DataType.INT8 -> (b.get(idx).toInt() - zp) * sc
+                    DataType.UINT8 -> ((b.get(idx).toInt() and 0xFF) - zp) * sc
+                    DataType.FLOAT32 -> b.getFloat(idx * 4)
+                    else -> 0f
+                }
+                samples.add(v)
+                idx += step
+            }
+        }
+        if (samples.isEmpty()) return null
+        return FloatArray(samples.size) { samples[it] }
     }
 
     private fun loadModelBuffer(assetName: String): ByteBuffer? =
@@ -342,54 +428,72 @@ class SemanticSegmentationEngine(private val context: Context) {
         val padX = (inW - drawW) / 2
         val padY = (inH - drawH) / 2
 
-        val letterboxed = runCatching { Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888) }.getOrNull()
-            ?: return null
+        val letterboxed = reusableLetterboxBitmap?.takeIf {
+            !it.isRecycled && it.width == inW && it.height == inH
+        } ?: runCatching {
+            reusableLetterboxBitmap?.recycle()
+            Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888).also {
+                reusableLetterboxBitmap = it
+                reusableLetterboxCanvas = Canvas(it)
+            }
+        }.getOrNull() ?: return null
+        val canvas = reusableLetterboxCanvas ?: Canvas(letterboxed).also { reusableLetterboxCanvas = it }
         val totalPx = inW * inH
         val pixels = reusablePixels?.takeIf { it.size == totalPx }
             ?: IntArray(totalPx).also { reusablePixels = it }
-        try {
-            val canvas = Canvas(letterboxed)
-            canvas.drawColor(Color.rgb(114, 114, 114))
-            canvas.drawBitmap(
-                bitmap,
-                null,
-                RectF(padX.toFloat(), padY.toFloat(), (padX + drawW).toFloat(), (padY + drawH).toFloat()),
-                Paint(Paint.FILTER_BITMAP_FLAG)
-            )
-            letterboxed.getPixels(pixels, 0, inW, 0, 0, inW, inH)
-        } finally {
-            letterboxed.recycle()
-        }
+        canvas.drawColor(Color.rgb(114, 114, 114))
+        reusableLetterboxDst.set(padX.toFloat(), padY.toFloat(), (padX + drawW).toFloat(), (padY + drawH).toFloat())
+        canvas.drawBitmap(bitmap, null, reusableLetterboxDst, reusableLetterboxPaint)
+        letterboxed.getPixels(pixels, 0, inW, 0, 0, inW, inH)
 
         val inElemBytes = if (inputDataType == DataType.FLOAT32) 4 else 1
-        val neededInBytes = inW * inH * 3 * inElemBytes
+        val numElems = inW * inH * 3
+        val neededInBytes = numElems * inElemBytes
         val inBuf = reusableInputBuffer?.takeIf { it.capacity() == neededInBytes }
             ?: ByteBuffer.allocateDirect(neededInBytes).order(ByteOrder.nativeOrder()).also {
                 reusableInputBuffer = it
             }
-        inBuf.rewind()
+        inBuf.clear()
         when (inputDataType) {
             DataType.UINT8 -> {
+                val arr = reusableInputByteArr?.takeIf { it.size == numElems }
+                    ?: ByteArray(numElems).also { reusableInputByteArr = it }
+                var outIdx = 0
                 for (px in pixels) {
-                    inBuf.put(((px ushr 16) and 0xFF).toByte())
-                    inBuf.put(((px ushr 8) and 0xFF).toByte())
-                    inBuf.put((px and 0xFF).toByte())
+                    arr[outIdx++] = ((px ushr 16) and 0xFF).toByte()
+                    arr[outIdx++] = ((px ushr 8) and 0xFF).toByte()
+                    arr[outIdx++] = (px and 0xFF).toByte()
                 }
+                inBuf.put(arr, 0, numElems)
             }
             DataType.INT8 -> {
-                val invScale = 1f / (255f * inputScale.coerceAtLeast(1e-6f))
-                for (px in pixels) {
-                    inBuf.put((((px ushr 16) and 0xFF) * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
-                    inBuf.put((((px ushr 8) and 0xFF) * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
-                    inBuf.put(((px and 0xFF) * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte())
+                val arr = reusableInputByteArr?.takeIf { it.size == numElems }
+                    ?: ByteArray(numElems).also { reusableInputByteArr = it }
+                val lut = inputInt8Lut ?: run {
+                    val invScale = 1f / (255f * inputScale.coerceAtLeast(1e-6f))
+                    ByteArray(256) { ch ->
+                        (ch * invScale + inputZeroPoint).roundToInt().coerceIn(-128, 127).toByte()
+                    }.also { inputInt8Lut = it }
                 }
+                var outIdx = 0
+                for (px in pixels) {
+                    arr[outIdx++] = lut[(px ushr 16) and 0xFF]
+                    arr[outIdx++] = lut[(px ushr 8) and 0xFF]
+                    arr[outIdx++] = lut[px and 0xFF]
+                }
+                inBuf.put(arr, 0, numElems)
             }
             else -> {
+                val arr = reusableInputFloatArr?.takeIf { it.size == numElems }
+                    ?: FloatArray(numElems).also { reusableInputFloatArr = it }
+                val inv255 = 1f / 255f
+                var outIdx = 0
                 for (px in pixels) {
-                    inBuf.putFloat(((px ushr 16) and 0xFF) / 255f)
-                    inBuf.putFloat(((px ushr 8) and 0xFF) / 255f)
-                    inBuf.putFloat((px and 0xFF) / 255f)
+                    arr[outIdx++] = ((px ushr 16) and 0xFF) * inv255
+                    arr[outIdx++] = ((px ushr 8) and 0xFF) * inv255
+                    arr[outIdx++] = (px and 0xFF) * inv255
                 }
+                inBuf.asFloatBuffer().put(arr, 0, numElems)
             }
         }
         inBuf.rewind()
@@ -1971,10 +2075,18 @@ class SemanticSegmentationEngine(private val context: Context) {
     fun close() {
         synchronized(inferenceLock) {
             runCatching { interpreter?.close() }
+            runCatching { qnnDelegate?.close() }
             interpreter = null
+            qnnDelegate = null
             initAttempted = false
+            inputInt8Lut = null
             reusablePixels = null
+            reusableInputByteArr = null
+            reusableInputFloatArr = null
             reusableInputBuffer = null
+            reusableLetterboxBitmap?.recycle()
+            reusableLetterboxBitmap = null
+            reusableLetterboxCanvas = null
             reusableOutputBuffers.clear()
             reusableProtosBuffers[0] = null
             reusableProtosBuffers[1] = null

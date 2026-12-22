@@ -11,6 +11,7 @@ import androidx.room.PrimaryKey
         Index(value = ["isFolder"]),
         Index(value = ["parentId", "isFolder", "trashed"]),
         Index(value = ["parentId", "isFolder", "trashed", "createdTimeEpochMs"]),
+        Index(value = ["isFolder", "trashed", "createdTimeEpochMs"]),
         Index(value = ["createdTimeEpochMs"]),
         Index(value = ["mediaType"]),
         Index(value = ["name"])

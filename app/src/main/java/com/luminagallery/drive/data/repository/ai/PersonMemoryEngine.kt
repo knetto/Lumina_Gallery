@@ -453,6 +453,13 @@ object PersonMemoryEngine {
         val facesByItemCount = faces.groupingBy { it.itemId }.eachCount()
         val facesByPerson = faces.groupBy { it.personId }
 
+        val validHumanMemoryIds = memoryById.values
+            .filter { it.entityKind == PersonClusterEntity.KIND_HUMAN }
+            .mapTo(HashSet()) { it.memoryId }
+        val validPetMemoryIds = memoryById.values
+            .filter { it.entityKind != PersonClusterEntity.KIND_HUMAN }
+            .mapTo(HashSet()) { it.memoryId }
+
         // Step A: Determine each active cluster's effective memoryId (existing link OR exact-box anchor vote)
         val clusterToMemory = LinkedHashMap<String, String>()
         for (cluster in clusters) {
@@ -464,9 +471,7 @@ object PersonMemoryEngine {
             val clusterFaces = facesByPerson[cluster.personId].orEmpty()
             if (clusterFaces.isEmpty()) continue
             val clusterIsPet = cluster.entityKind != PersonClusterEntity.KIND_HUMAN
-            val validIdsForKind = memoryById.values
-                .filter { (it.entityKind != PersonClusterEntity.KIND_HUMAN) == clusterIsPet }
-                .mapTo(HashSet()) { it.memoryId }
+            val validIdsForKind = if (clusterIsPet) validPetMemoryIds else validHumanMemoryIds
             if (validIdsForKind.isEmpty()) continue
             val voteCounts = HashMap<String, Int>()
             val userAssignedVotes = HashSet<String>()

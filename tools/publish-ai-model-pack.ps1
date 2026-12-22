@@ -21,6 +21,19 @@ Set-Location $repoRoot
 Write-Host '==> Staging flagship AI models...' -ForegroundColor Cyan
 & (Join-Path $PSScriptRoot 'fetch-flagship-models.ps1')
 
+$optScript = Join-Path $PSScriptRoot 'optimize-flagship-onnx.py'
+if (Test-Path $optScript) {
+    $benchPy = Join-Path $repoRoot 'build\bench-python\python.exe'
+    $pyExe = if (Test-Path $benchPy) { $benchPy } elseif (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { $null }
+    if ($pyExe) {
+        Write-Host '==> Applying lossless bit-exact ONNX graph optimizations (static Resize folding + FP32 PRelu)...' -ForegroundColor Cyan
+        & $pyExe $optScript --models-dir (Join-Path $repoRoot 'app\src\main\flagship_assets')
+        if ($LASTEXITCODE -ne 0) { throw "Lossless ONNX optimization failed (exit $LASTEXITCODE)" }
+    } else {
+        Write-Host '  [WARN] Python not found; skipping lossless ONNX graph optimization.' -ForegroundColor Yellow
+    }
+}
+
 $modelsDir = Join-Path $repoRoot 'app\src\main\flagship_assets'
 $displayNames = @{
     'siglip2_tokenizer.model'           = 'SigLIP 2 Tokenizer'

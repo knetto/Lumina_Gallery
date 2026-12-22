@@ -50,6 +50,7 @@ class FaceEmbeddingEngine(private val context: Context) {
     private var initAttempted: Boolean = false
     private var loadedModelName: String? = null
     private var reusablePixels: IntArray? = null
+    private var reusableNchwArr: FloatArray? = null
     private var reusableNchw1: FloatBuffer? = null
     private var reusableNchw2: FloatBuffer? = null
     private var reusableNchw4: FloatBuffer? = null
@@ -59,6 +60,9 @@ class FaceEmbeddingEngine(private val context: Context) {
 
     val isAdaFace101Active: Boolean
         get() = (loadedModelName ?: activeModelAssetName) == ADAFACE_101_ASSET_NAME
+
+    val isUsingWebGpu: Boolean
+        get() = OnnxRuntimeSupport.isWebGpuActiveFor(loadedModelName ?: activeModelAssetName)
 
     val isFlagshipR50Active: Boolean
         get() {
@@ -770,9 +774,13 @@ class FaceEmbeddingEngine(private val context: Context) {
                 .asFloatBuffer()
         }
 
-    private fun extractAndFillNchw(
+    private fun ensureNchwArray(floatCount: Int): FloatArray =
+        reusableNchwArr?.takeIf { it.size >= floatCount }
+            ?: FloatArray(floatCount).also { reusableNchwArr = it }
+
+    private fun extractAndFillNchwArray(
         bitmap: Bitmap,
-        dstBuf: FloatBuffer,
+        dstArr: FloatArray,
         batchIndex: Int,
         includeFlip: Boolean
     ) {
@@ -790,7 +798,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                 ?: IntArray(planeSize).also { reusablePixels = it }
             resized.getPixels(rawPixels, 0, w, 0, 0, w, h)
             val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
-            writeFaceViews(pixels, w, h, dstBuf, batchIndex * singleSize, includeFlip, bgr = isAdaFace101Active)
+            writeFaceViewsToArray(pixels, w, h, dstArr, batchIndex * singleSize, includeFlip, bgr = isAdaFace101Active)
         } finally {
             if (resized !== bitmap) resized.recycle()
         }
@@ -817,9 +825,12 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val w = inputWidth
                 val h = inputHeight
                 val singleSize = 3 * w * h
-                val buf4 = ensureDirectFloatBuffer(reusableNchw4, 4 * singleSize).also { reusableNchw4 = it }
-                extractAndFillNchw(primary, buf4, batchIndex = 0, includeFlip = true)
-                extractAndFillNchw(secondary, buf4, batchIndex = 2, includeFlip = true)
+                val quadSize = 4 * singleSize
+                val arr4 = ensureNchwArray(quadSize)
+                extractAndFillNchwArray(primary, arr4, batchIndex = 0, includeFlip = true)
+                extractAndFillNchwArray(secondary, arr4, batchIndex = 2, includeFlip = true)
+                val buf4 = ensureDirectFloatBuffer(reusableNchw4, quadSize).also { reusableNchw4 = it }
+                buf4.put(arr4, 0, quadSize)
                 buf4.position(0)
                 val shape = longArrayOf(4L, 3L, h.toLong(), w.toLong())
                 OnnxTensor.createTensor(env, buf4, shape).use { tensor ->
@@ -833,10 +844,10 @@ class FaceEmbeddingEngine(private val context: Context) {
                         if (v0.size < 32 || v1.size < 32 || v2.size < 32 || v3.size < 32) return@runCatching false
                         outRawNorms?.add(vectorL2Norm(v0))
                         outRawNorms?.add(vectorL2Norm(v1))
-                        outWeightedRaw.add(v0.copyOf() to primaryWeight)
-                        outWeightedRaw.add(v1.copyOf() to primaryWeight)
-                        outWeightedRaw.add(v2.copyOf() to secondaryWeight)
-                        outWeightedRaw.add(v3.copyOf() to secondaryWeight)
+                        outWeightedRaw.add(v0 to primaryWeight)
+                        outWeightedRaw.add(v1 to primaryWeight)
+                        outWeightedRaw.add(v2 to secondaryWeight)
+                        outWeightedRaw.add(v3 to secondaryWeight)
                         true
                     }
                 }
@@ -877,28 +888,14 @@ class FaceEmbeddingEngine(private val context: Context) {
                     ?: IntArray(planeSize).also { reusablePixels = it }
                 resized.getPixels(rawPixels, 0, w, 0, 0, w, h)
                 val pixels = stabilizeFaceCropPixelsIfNeeded(rawPixels)
-                val invStd = 1f / 127.5f
-                val firstChannelShift = if (isAdaFace101Active) 0 else 16
-                val lastChannelShift = 16 - firstChannelShift
-
-                fun fillNchw(dstBuf: FloatBuffer, batchOffset: Int, flipHorizontal: Boolean) {
-                    for (y in 0 until h) {
-                        val rowStart = y * w
-                        for (x in 0 until w) {
-                            val srcX = if (flipHorizontal) (w - 1 - x) else x
-                            val px = pixels[rowStart + srcX]
-                            val dst = batchOffset + rowStart + x
-                            dstBuf.put(dst, (((px shr firstChannelShift) and 0xFF) - 127.5f) * invStd)
-                            dstBuf.put(dst + planeSize, (((px shr 8) and 0xFF) - 127.5f) * invStd)
-                            dstBuf.put(dst + 2 * planeSize, (((px shr lastChannelShift) and 0xFF) - 127.5f) * invStd)
-                        }
-                    }
-                }
-
                 val singleSize = 3 * planeSize
+                val pairSize = 2 * singleSize
+                val arr2 = ensureNchwArray(pairSize)
+                writeFaceViewsToArray(pixels, w, h, arr2, 0, includeFlip = true, bgr = isAdaFace101Active)
+
                 if (supportsDynamicBatch) {
-                    val batched = ensureDirectFloatBuffer(reusableNchw2, 2 * singleSize).also { reusableNchw2 = it }
-                    writeFaceViews(pixels, w, h, batched, 0, true, bgr = isAdaFace101Active)
+                    val batched = ensureDirectFloatBuffer(reusableNchw2, pairSize).also { reusableNchw2 = it }
+                    batched.put(arr2, 0, pairSize)
                     batched.position(0)
                     val batchOk = runCatching {
                         val shape = longArrayOf(2L, 3L, h.toLong(), w.toLong())
@@ -912,8 +909,8 @@ class FaceEmbeddingEngine(private val context: Context) {
                                     if (v0 != null && v0.size >= 32 && v1 != null && v1.size >= 32) {
                                         outRawNorms?.add(vectorL2Norm(v0))
                                         outRawNorms?.add(vectorL2Norm(v1))
-                                        outWeightedRaw.add(v0.copyOf() to scaleWeight)
-                                        outWeightedRaw.add(v1.copyOf() to scaleWeight)
+                                        outWeightedRaw.add(v0 to scaleWeight)
+                                        outWeightedRaw.add(v1 to scaleWeight)
                                         true
                                     } else false
                                 } else false
@@ -926,8 +923,9 @@ class FaceEmbeddingEngine(private val context: Context) {
 
                 val nchw = ensureDirectFloatBuffer(reusableNchw1, singleSize).also { reusableNchw1 = it }
                 val shape = longArrayOf(1L, 3L, h.toLong(), w.toLong())
-                for (flip in booleanArrayOf(false, true)) {
-                    fillNchw(nchw, 0, flipHorizontal = flip)
+                for (slot in 0..1) {
+                    nchw.clear()
+                    nchw.put(arr2, slot * singleSize, singleSize)
                     nchw.position(0)
                     OnnxTensor.createTensor(env, nchw, shape).use { inputTensor ->
                         session.run(mapOf(inputName to inputTensor)).use { result ->
@@ -939,7 +937,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                             }
                             if (rawVec != null && rawVec.size >= 32) {
                                 outRawNorms?.add(vectorL2Norm(rawVec))
-                                outWeightedRaw.add(rawVec.copyOf() to scaleWeight)
+                                outWeightedRaw.add(rawVec to scaleWeight)
                             }
                         }
                     }
@@ -981,8 +979,10 @@ class FaceEmbeddingEngine(private val context: Context) {
             loadedModelName = null
             initAttempted = false
             reusablePixels = null
+            reusableNchwArr = null
             reusableNchw1 = null
             reusableNchw2 = null
+            reusableNchw4 = null
         }
     }
 
@@ -994,34 +994,53 @@ class FaceEmbeddingEngine(private val context: Context) {
     )
 
     companion object {
+        /** Normalize each pixel once into a heap FloatArray for single-call bulk transfer into direct NCHW buffer. */
+        internal fun writeFaceViewsToArray(
+            pixels: IntArray, w: Int, h: Int, dst: FloatArray, offset: Int, includeFlip: Boolean,
+            bgr: Boolean = false
+        ) {
+            val plane = w * h
+            val plane2 = plane * 2
+            val flipBase = offset + 3 * plane
+            val invStd = 1f / 127.5f
+            val firstChannelShift = if (bgr) 0 else 16
+            val lastChannelShift = 16 - firstChannelShift
+            for (y in 0 until h) {
+                val row = y * w
+                val rowOff = offset + row
+                val flipRowEnd = flipBase + row + w - 1
+                for (x in 0 until w) {
+                    val px = pixels[row + x]
+                    val first = (((px shr firstChannelShift) and 255) - 127.5f) * invStd
+                    val g = (((px shr 8) and 255) - 127.5f) * invStd
+                    val last = (((px shr lastChannelShift) and 255) - 127.5f) * invStd
+                    val i = rowOff + x
+                    dst[i] = first
+                    dst[i + plane] = g
+                    dst[i + plane2] = last
+                    if (includeFlip) {
+                        val j = flipRowEnd - x
+                        dst[j] = first
+                        dst[j + plane] = g
+                        dst[j + plane2] = last
+                    }
+                }
+            }
+        }
+
         /** Normalize each pixel once, writing its mirrored position into the next batch slot. */
         internal fun writeFaceViews(
             pixels: IntArray, w: Int, h: Int, dst: FloatBuffer, offset: Int, includeFlip: Boolean,
             bgr: Boolean = false
         ) {
             val plane = w * h
-            val invStd = 1f / 127.5f
-            val firstChannelShift = if (bgr) 0 else 16
-            val lastChannelShift = 16 - firstChannelShift
-            for (y in 0 until h) {
-                val row = y * w
-                for (x in 0 until w) {
-                    val px = pixels[row + x]
-                    val first = (((px shr firstChannelShift) and 255) - 127.5f) * invStd
-                    val g = (((px shr 8) and 255) - 127.5f) * invStd
-                    val last = (((px shr lastChannelShift) and 255) - 127.5f) * invStd
-                    val i = offset + row + x
-                    dst.put(i, first)
-                    dst.put(i + plane, g)
-                    dst.put(i + 2 * plane, last)
-                    if (includeFlip) {
-                        val j = offset + 3 * plane + row + w - 1 - x
-                        dst.put(j, first)
-                        dst.put(j + plane, g)
-                        dst.put(j + 2 * plane, last)
-                    }
-                }
-            }
+            val count = (if (includeFlip) 6 else 3) * plane
+            val tmp = FloatArray(count)
+            writeFaceViewsToArray(pixels, w, h, tmp, 0, includeFlip, bgr)
+            val prevPos = dst.position()
+            dst.position(offset)
+            dst.put(tmp, 0, count)
+            dst.position(prevPos)
         }
 
         internal const val ADAFACE_101_ASSET_NAME = "adaface_ir_101_fp16.onnx"

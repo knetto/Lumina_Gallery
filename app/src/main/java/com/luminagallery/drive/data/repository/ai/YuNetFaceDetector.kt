@@ -24,10 +24,13 @@ internal class YuNetFaceDetector(private val context: Context) {
     private var unavailable = false
     private class Input {
         val bitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
         val pixels = IntArray(SIZE * SIZE)
+        val channelArr = FloatArray(SIZE * SIZE * 3)
         val channels = ByteBuffer.allocateDirect(SIZE * SIZE * 3 * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val dst = Rect()
     }
     private var input: Input? = null
 
@@ -40,7 +43,7 @@ internal class YuNetFaceDetector(private val context: Context) {
                 OnnxRuntimeSupport.configureSessionOptions(
                     options,
                     intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    minimizeMemory = true
+                    minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
                 )
                 val bytes = context.assets.open("face_detection_yunet_2023mar.onnx").use { it.readBytes() }
                 env.createSession(bytes, options).also { session = it }
@@ -51,20 +54,26 @@ internal class YuNetFaceDetector(private val context: Context) {
             val h = (source.height * scale).roundToInt().coerceIn(1, SIZE)
             val x = (SIZE - w) / 2
             val y = (SIZE - h) / 2
-            val dst = Rect(x, y, x + w, y + h)
+            work.dst.set(x, y, x + w, y + h)
             work.bitmap.eraseColor(Color.BLACK)
-            Canvas(work.bitmap).drawBitmap(source, null, dst, work.paint)
+            work.canvas.drawBitmap(source, null, work.dst, work.paint)
             work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
             val plane = SIZE * SIZE
-            for (i in work.pixels.indices) {
-                val rgb = work.pixels[i]
-                work.channels.put(i, (rgb and 255).toFloat())
-                work.channels.put(i + plane, ((rgb ushr 8) and 255).toFloat())
-                work.channels.put(i + 2 * plane, ((rgb ushr 16) and 255).toFloat())
+            val plane2 = plane * 2
+            val pixels = work.pixels
+            val arr = work.channelArr
+            for (i in pixels.indices) {
+                val rgb = pixels[i]
+                arr[i] = (rgb and 255).toFloat()
+                arr[i + plane] = ((rgb ushr 8) and 255).toFloat()
+                arr[i + plane2] = ((rgb ushr 16) and 255).toFloat()
             }
+            work.channels.clear()
+            work.channels.put(arr)
+            work.channels.rewind()
             OnnxTensor.createTensor(env, work.channels, longArrayOf(1, 3, 640, 640)).use { tensor ->
                 detector.run(mapOf("input" to tensor)).use { result ->
-                    decode(result, dst, source.width, source.height)
+                    decode(result, work.dst, source.width, source.height)
                 }
             }
         } catch (e: Exception) {
@@ -101,7 +110,11 @@ internal class YuNetFaceDetector(private val context: Context) {
             val boxes = buffer("bbox_$stride")
             val points = buffer("kps_$stride")
             for (i in 0 until cols * cols) {
-                val score = sqrt(cls[i].coerceIn(0f, 1f) * obj[i].coerceIn(0f, 1f))
+                val c = cls[i].coerceIn(0f, 1f)
+                val o = obj[i].coerceIn(0f, 1f)
+                val prod = c * o
+                if (!prod.isFinite() || prod < MIN_SCORE_SQ_GUARD) continue
+                val score = sqrt(prod)
                 if (!score.isFinite() || score < MIN_SCORE) continue
                 val col = i % cols
                 val row = i / cols
@@ -165,6 +178,7 @@ internal class YuNetFaceDetector(private val context: Context) {
 
     companion object {
         const val MIN_SCORE = 0.85f
+        private const val MIN_SCORE_SQ_GUARD = MIN_SCORE * MIN_SCORE - 1e-5f
         private const val SIZE = 640
     }
 }

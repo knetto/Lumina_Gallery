@@ -23,8 +23,8 @@ android {
         applicationId = "com.luminagallery.drive"
         minSdk = 26
         targetSdk = 37
-        versionCode = 84
-        versionName = "2.3.65"
+        versionCode = 85
+        versionName = "2.3.66"
 
         val baseCommitEpochMs = providers.exec {
             commandLine("git", "log", "-1", "--format=%ct")
@@ -130,8 +130,17 @@ android {
 
     packaging {
         jniLibs {
-            // Compress native .so libs inside the APK so GitHub OTA updates stay ~50 MB (well below 100 MB cap)
+            // Compress native .so libs inside the APK and extract to nativeLibraryDir at install
+            // (also required by Qualcomm Hexagon FastRPC skel loading on Android 10+).
             useLegacyPackaging = true
+            // Exclude unused QNN GPU / legacy Snapdragon 845-855 DSP backends (~7.1 MB compressed saved);
+            // keep all modern Hexagon HTP NPU runtimes (V68..V85: SD888 -> SD8 Gen 1/2/3/Elite/Gen 5).
+            excludes += setOf(
+                "lib/**/libQnnGpu.so",
+                "lib/**/libQnnDsp.so",
+                "lib/**/libQnnDspV66Skel.so",
+                "lib/**/libQnnDspV66Stub.so"
+            )
         }
         resources {
             excludes += setOf(
@@ -247,6 +256,9 @@ dependencies {
     implementation(libs.mlkit.objectDetection)
     implementation(libs.litert)
     implementation(libs.onnxruntime.android)
+    implementation(libs.qnn.runtime)
+    implementation(libs.qnn.litert.delegate)
+    implementation(libs.qnn.ort.plugin)
 
     // JVM Unit Tests
     testImplementation("junit:junit:4.13.2")
