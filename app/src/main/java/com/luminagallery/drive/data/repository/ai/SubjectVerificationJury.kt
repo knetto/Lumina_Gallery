@@ -935,13 +935,33 @@ internal object SubjectVerificationJury {
         val larger = if (a.area <= b.area) b else a
         val centerInside = smaller.centerX in larger.left..larger.right && smaller.centerY in larger.top..larger.bottom
         val spatial = (containment >= 0.50f && centerInside && sizeRatio <= 6f) || iou >= 0.30f
-        val offset = max(
-            kotlin.math.abs(a.centerX - b.centerX) / smaller.width,
-            kotlin.math.abs(a.centerY - b.centerY) / smaller.height
-        )
+        val offsetX = kotlin.math.abs(a.centerX - b.centerX) / smaller.width
+        val offsetY = kotlin.math.abs(a.centerY - b.centerY) / smaller.height
+        val offset = max(offsetX, offsetY)
         // A bad crop can still be a duplicate, but containment alone is insufficient:
         // a smaller head may be visible just behind the foreground person's face.
-        if (iou >= 0.72f && offset <= 0.08f) return true
+        if (iou >= 0.72f && (offset <= 0.08f || (containment >= 0.85f && sizeRatio <= 1.25f && offset <= 0.16f))) return true
+        // Detector-framing duplicate (e.g. ML Kit eyebrows->chin vs SCRFD forehead/helmet->chin, or
+        // horizontal 3/4-profile framing shift): high IoU (>= 0.47) and containment (>= 0.80) with
+        // bounded size ratio (<= 1.95) and center shift (<= 0.25), OR dead-centered vertical
+        // forehead/chin shift (offsetX <= 0.08, IoU >= 0.40, containment >= 0.80, sizeRatio <= 1.95),
+        // keeping stacked heads behind foreground subjects (IoU ~0.42 + offsetX >= 0.16 + sizeRatio >= 2.1,
+        // or peeking one row higher with containment ~0.70) separate.
+        if (centerInside && containment >= 0.80f && sizeRatio <= 1.95f &&
+            ((iou >= 0.47f && offsetX <= 0.25f && offsetY <= 0.25f) ||
+                (iou >= 0.40f && offsetX <= 0.08f && offsetY <= 0.32f)) &&
+            (embeddingSimilarity == null || embeddingSimilarity >= 0.20f)
+        ) {
+            return true
+        }
+        // Giant solo close-up half-face ghost (e.g. a tile seam slicing a 50%-wide toddler portrait
+        // into a smaller cheek/ear sub-box >82% contained inside the full face):
+        if (centerInside && larger.width >= 0.42f && larger.height >= 0.60f &&
+            containment >= 0.82f && iou >= 0.34f && sizeRatio <= 2.60f &&
+            (embeddingSimilarity == null || embeddingSimilarity >= 0.12f)
+        ) {
+            return true
+        }
         if (offset > 0.20f || sizeRatio > 2.5f) {
             if (embeddingSimilarity == null || !centerInside) return false
             // Same-size overlapping detector jitter (e.g. ML Kit vs SCRFD on small sunglasses face

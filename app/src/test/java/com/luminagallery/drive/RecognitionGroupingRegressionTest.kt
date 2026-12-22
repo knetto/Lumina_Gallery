@@ -1962,4 +1962,286 @@ class RecognitionGroupingRegressionTest {
         )
         assertTrue("Landscape 4:3 top-edge sushi chin must also be rejected in side-profile recovery", !sideProfile)
     }
+
+    @Test
+    fun verticalDetectorFramingAndGiantCloseupHalfFaceDuplicatesCollapse() {
+        // Real DB pair #1 from 10k audit (IoU=0.667, cont=0.920, offsetY=0.202, left=0.465 vs 0.467)
+        val dbA = FaceBox(0.4654f, 0.2708f, 0.5801f, 0.4516f)
+        val dbB = FaceBox(0.4669f, 0.3179f, 0.5768f, 0.4633f)
+        assertTrue(
+            "Vertical ML Kit vs SCRFD framing duplicate (IoU=0.667, cont=0.920) must collapse even at sim=0.38",
+            SubjectVerificationJury.isSameFaceInPhoto(dbA, dbB, embeddingSimilarity = 0.38f)
+        )
+
+        // Real DB pair #3 (IoU=0.527, cont=0.831, right=0.582 vs 0.583)
+        val db3A = FaceBox(0.5023f, 0.4335f, 0.5818f, 0.5586f)
+        val db3B = FaceBox(0.5191f, 0.4650f, 0.5827f, 0.5761f)
+        assertTrue(
+            "Vertical framing duplicate (IoU=0.527, cont=0.831) must collapse",
+            SubjectVerificationJury.isSameFaceInPhoto(db3A, db3B, embeddingSimilarity = 0.35f)
+        )
+
+        // Screenshot #1 (Baby in bathtub: exact measured brackets IoU=0.493, cont=0.818, oy=0.219)
+        val babyOuter = FaceBox(0.249f, 0.096f, 0.712f, 0.443f)
+        val babyInner = FaceBox(0.320f, 0.212f, 0.635f, 0.492f)
+        assertTrue(
+            "Baby in bathtub vertical duplicate must collapse",
+            SubjectVerificationJury.isSameFaceInPhoto(babyOuter, babyInner, embeddingSimilarity = 0.28f)
+        )
+
+        // Screenshot #2 (Skiing girl in helmet — exact DB pair 17SP5_6_1GU5...: IoU=0.491, cont=0.916, ox=0.234)
+        val skiOuter = FaceBox(0.5356f, 0.1249f, 0.6653f, 0.2349f)
+        val skiInner = FaceBox(0.5766f, 0.1522f, 0.6662f, 0.2416f)
+        assertTrue(
+            "Helmeted skiing girl duplicate box must collapse at real AdaFace cosine 0.404",
+            SubjectVerificationJury.isSameFaceInPhoto(skiOuter, skiInner, embeddingSimilarity = 0.404f)
+        )
+
+        // Real DB pair: IMG_20261121_162925.jpg (horizontal 3/4 framing shift: IoU=0.654, cont=0.860, ox=0.210)
+        val profA = FaceBox(0.5941f, 0.4021f, 0.6774f, 0.4911f)
+        val profB = FaceBox(0.5687f, 0.4007f, 0.6679f, 0.4885f)
+        assertTrue(
+            "Horizontal 3/4-profile framing duplicate (IoU=0.654, ox=0.210) must collapse",
+            SubjectVerificationJury.isSameFaceInPhoto(profA, profB, embeddingSimilarity = 0.30f)
+        )
+
+        // Real DB pair: 1Mmezkcsdo... (IoU=0.741, cont=0.876, sr=1.06, oy=0.135)
+        val mmezA = FaceBox(0.2439f, 0.4577f, 0.6436f, 0.8378f)
+        val mmezB = FaceBox(0.2304f, 0.4021f, 0.6441f, 0.7905f)
+        assertTrue(
+            "Nearly identical duplicate box (IoU=0.741, cont=0.876) must collapse even on bad crop",
+            SubjectVerificationJury.isSameFaceInPhoto(mmezA, mmezB, embeddingSimilarity = 0.05f)
+        )
+
+        // Screenshot #4 (DSC_0004_filtered.jpg: exact measured brackets IoU=0.409, cont=0.867, sim=0.199)
+        val toddlerFull = FaceBox(0.175f, 0.000f, 0.725f, 0.960f)
+        val toddlerHalfGhost = FaceBox(0.125f, 0.030f, 0.502f, 0.735f)
+        assertTrue(
+            "Giant close-up toddler half-face tile ghost must collapse at real AdaFace sim=0.199",
+            SubjectVerificationJury.isSameFaceInPhoto(toddlerFull, toddlerHalfGhost, embeddingSimilarity = 0.199f)
+        )
+    }
+
+    @Test
+    fun lvFaceConsolidationFixesDeadZonesLinkedYouthAndAnchorHijack() {
+        val vAnchor = unitAxis(512, 0)
+        val vChildFlicker = unitAxis(512, 0, sim = 0.65f, altAxis = 1)
+        val vStrandedSingle = unitAxis(512, 0, sim = 0.43f, altAxis = 2)
+        val vPairSingleA = unitAxis(512, 10)
+        val vPairSingleB = unitAxis(512, 10, sim = 0.485f, altAxis = 11)
+        val vUnrelated = unitAxis(512, 30)
+
+        // Large established adult (n=553) holding a linked YOUNG_CHILD prototype PLUS a 0.65 YOUNG_CHILD
+        // neighbor that previously hijacked partner[anchor] and blocked vStrandedSingle from LVFace-S!
+        val anchor = ClusterCandidate(
+            personId = "anchor_553",
+            centroid = vAnchor,
+            sampleCount = 553,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            exemplarEmbeddings = listOf(vAnchor),
+            prototypes = listOf(
+                FacePrototype(vAnchor, FaceClusteringEngine.FaceAgeBand.STANDARD, 1_000L, 9_000L, 550),
+                FacePrototype(vChildFlicker, FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD, 1_000L, 1_000L, 3)
+            )
+        )
+        val youthNeighbor = ClusterCandidate(
+            personId = "youth_neighbor",
+            centroid = vChildFlicker,
+            sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            exemplarEmbeddings = listOf(vChildFlicker)
+        )
+        val strandedSingle = ClusterCandidate(
+            personId = "stranded_single",
+            centroid = vStrandedSingle,
+            sampleCount = 1,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            exemplarEmbeddings = listOf(vStrandedSingle)
+        )
+        val singleA = ClusterCandidate(
+            personId = "single_a", centroid = vPairSingleA, sampleCount = 1,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            exemplarEmbeddings = listOf(vPairSingleA)
+        )
+        val singleB = ClusterCandidate(
+            personId = "single_b", centroid = vPairSingleB, sampleCount = 1,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            exemplarEmbeddings = listOf(vPairSingleB)
+        )
+        val other = ClusterCandidate(
+            personId = "other", centroid = vUnrelated, sampleCount = 5,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            exemplarEmbeddings = listOf(vUnrelated)
+        )
+
+        val cands = FaceClusteringEngine.findAdaFaceConsolidationCandidates(
+            listOf(anchor, youthNeighbor, strandedSingle, singleA, singleB, other)
+        )
+        val keys = cands.map { FaceClusteringEngine.canonicalPairKey(it.targetPersonId, it.sourcePersonId) }.toSet()
+        assertTrue(
+            "Stranded adult singleton must reach LVFace-S despite anchor having linked youth proto & youth neighbor: $keys",
+            FaceClusteringEngine.canonicalPairKey("anchor_553", "stranded_single") in keys
+        )
+        assertTrue(
+            "1+1 AdaFace IR101 pair at 0.485 must reach LVFace-S (no dead zone): $keys",
+            FaceClusteringEngine.canonicalPairKey("single_a", "single_b") in keys
+        )
+        assertTrue(
+            "shouldAutoMergeWithLvFaceConsensus must allow AdaFace primarySim=0.365 with strong LVFace=0.58",
+            FaceClusteringEngine.shouldAutoMergeWithLvFaceConsensus(primarySim = 0.365f, lvFaceSim = 0.58f)
+        )
+    }
+
+    @Test
+    fun adaFaceYouthDeltaDriveBatchGuardAndAgeFlickerWorkCleanly() {
+        val t0 = 1_748_353_400_000L
+        val sceneBath = ByteArray(768) { if (it == 1) 120.toByte() else 0.toByte() }
+        val sceneSki = ByteArray(768) { if (it == 2) 120.toByte() else 0.toByte() }
+
+        // 1. Fake Drive batch-upload 2-second burst across unrelated scenes (bathtub vs skiing) MUST NOT merge!
+        val vKidA = unitAxis(512, 0)
+        val vKidB = unitAxis(512, 0, sim = 0.56f, altAxis = 1)
+        val bathBaby = ClusterCandidate(
+            personId = "bath", centroid = vKidA, sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0, maxPhotoEpochMs = t0,
+            exemplarEmbeddings = listOf(vKidA),
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0, sceneEmbedding = sceneBath))
+        )
+        val skiKid = ClusterCandidate(
+            personId = "ski", centroid = vKidB, sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0 + 2_000L, maxPhotoEpochMs = t0 + 2_000L,
+            exemplarEmbeddings = listOf(vKidB),
+            recentMoments = listOf(RecentPhotoMoment(epochMs = t0 + 2_000L, sceneEmbedding = sceneSki))
+        )
+        assertTrue(
+            "Unrelated Drive batch-upload photos 2s apart with sceneSim=0 must NOT merge via fake burst",
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(bathBaby, skiKid)).isEmpty()
+        )
+
+        // 2. Real AdaFace YOUNG_CHILD + YOUNG_CHILD with 2 shared companions (sim=0.59) MUST auto-consolidate!
+        val vSameKid = unitAxis(512, 0, sim = 0.59f, altAxis = 2)
+        val child1 = ClusterCandidate(
+            personId = "kid1", centroid = vKidA, sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0, maxPhotoEpochMs = t0,
+            exemplarEmbeddings = listOf(vKidA),
+            companionAdultCounts = mapOf("compA" to 1, "compB" to 1)
+        )
+        val child2 = ClusterCandidate(
+            personId = "kid2", centroid = vSameKid, sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0 + 2_000L, maxPhotoEpochMs = t0 + 2_000L,
+            exemplarEmbeddings = listOf(vSameKid),
+            companionAdultCounts = mapOf("compA" to 1, "compB" to 1)
+        )
+        assertEquals(
+            "AdaFace YOUNG_CHILD pair at 0.59 with 2 shared companions must auto-consolidate",
+            1,
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(child1, child2)).size
+        )
+
+        // 3. Established adult (n=553) <-> YOUNG_CHILD flicker (sim=0.653) MUST auto-consolidate!
+        val vAdult = unitAxis(512, 20)
+        val vFlickerYoung = unitAxis(512, 20, sim = 0.653f, altAxis = 21)
+        val vFlickerInfant = unitAxis(512, 20, sim = 0.605f, altAxis = 22)
+        val adult553 = ClusterCandidate(
+            personId = "adult_553", centroid = vAdult, sampleCount = 553,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0 - 80_000_000_000L, maxPhotoEpochMs = t0,
+            exemplarEmbeddings = listOf(vAdult)
+        )
+        val youngFlicker = ClusterCandidate(
+            personId = "young_flicker", centroid = vFlickerYoung, sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0 - 10_000_000_000L, maxPhotoEpochMs = t0 - 10_000_000_000L,
+            exemplarEmbeddings = listOf(vFlickerYoung)
+        )
+        val infantFlicker = ClusterCandidate(
+            personId = "infant_flicker", centroid = vFlickerInfant, sampleCount = 1,
+            ageBand = FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER,
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101,
+            minPhotoEpochMs = t0 - 10_000_000_000L, maxPhotoEpochMs = t0 - 10_000_000_000L,
+            exemplarEmbeddings = listOf(vFlickerInfant)
+        )
+        assertEquals(
+            "Established adult <-> 0.653 YOUNG_CHILD flicker must auto-consolidate",
+            1,
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(adult553, youngFlicker)).size
+        )
+        val infantPrompts = FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(adult553, infantFlicker))
+        assertEquals(
+            "Solo 0.605 INFANT_OR_TODDLER <-> established adult must surface as AGE_PROGRESSION_BRIDGE prompt",
+            1,
+            infantPrompts.size
+        )
+    }
+
+    @Test
+    fun crossDimMammalPetMergesAndLargeCrowdChildSingletonDemotionWork() {
+        val coatA = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 0)
+        val coatB = unitAxis(PetRecognitionEngine.PET_COAT_SLOTS, 1)
+        val spatA = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 0)
+        val spatB = unitAxis(PetRecognitionEngine.PET_SPATIAL_SLOTS, 1)
+        val visA1152 = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 0)
+        val visB1152 = unitAxis(PetRecognitionEngine.PET_HYBRID_VISUAL_SLOTS, 1)
+        val headCat = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0)
+        val headCatMatch = unitAxis(PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS, 0, sim = 0.74f, altAxis = 1)
+
+        // 1376-d Hybrid Tabby Cat (n=21) vs 608-d misclassified Dog singleton (raw~0.76 in common 608-d, head=0.74, coat=0.86, spat=0.86)
+        val tabby1376 = buildHybridCatVector(coatA, coatB, 1f, spatA, spatB, 1f, visA1152, visB1152, 1f)
+        val dog608 = FloatArray(PetRecognitionEngine.PET_DINOV2_EMBEDDING_DIM).apply {
+            this[0] = 0.14f
+            val cMix = FaceClusteringEngine.l2Normalize(FloatArray(coatA.size) { i -> coatA[i] * 0.86f + coatB[i] * 0.51f })
+            val sMix = FaceClusteringEngine.l2Normalize(FloatArray(spatA.size) { i -> spatA[i] * 0.86f + spatB[i] * 0.51f })
+            for (i in cMix.indices) this[PetRecognitionEngine.PET_BREED_SLOTS + i] = cMix[i] * 0.195f
+            for (i in sMix.indices) this[PetRecognitionEngine.PET_BREED_SLOTS + PetRecognitionEngine.PET_COAT_SLOTS + i] = sMix[i] * 0.180f
+            // 384-d DINO visual slice at cosine 0.74 with tabby's DINO slice
+            this[PetRecognitionEngine.PET_EMBEDDING_DIM + 0] = 0.74f * 0.955f
+            this[PetRecognitionEngine.PET_EMBEDDING_DIM + 1] = 0.672f * 0.955f
+        }.let { FaceClusteringEngine.l2Normalize(it) }
+
+        val tabbyCluster = ClusterCandidate(
+            personId = "tabby_21", centroid = tabby1376, sampleCount = 21,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            photoIds = setOf("p1"), petHeadCentroid = headCat
+        )
+        val misclassifiedDog = ClusterCandidate(
+            personId = "tabby_as_dog", centroid = dog608, sampleCount = 1,
+            entityKind = PersonClusterEntity.KIND_PET_DOG,
+            photoIds = setOf("p2"), petHeadCentroid = headCatMatch
+        )
+        val crossMerges = FaceClusteringEngine.findCrossSpeciesMisclassifiedPetMerges(
+            petClusters = listOf(tabbyCluster, misclassifiedDog),
+            photoLabelsByItemId = mapOf("p2" to "Dog,Pet")
+        )
+        assertEquals(
+            "608-d misclassified Dog singleton matching 1376-d established Tabby (n=21) must auto-merge",
+            1,
+            crossMerges.size
+        )
+
+        // 8+-face school/crowd photo YOUNG_CHILD singleton (< 8.5% width) demotes cleanly when uncorroborated
+        val vSchoolKid = unitAxis(512, 99)
+        val demoted = FaceClusteringEngine.findUncorroboratedSingleShotBystanderClusters(
+            candidates = listOf(
+                FaceClusteringEngine.SingleShotBystanderCandidate(
+                    personId = "school_crowd_kid", faceId = "f1", itemId = "i1", embedding = vSchoolKid,
+                    bboxLeft = 0.30f, bboxTop = 0.40f, bboxRight = 0.375f, bboxBottom = 0.50f,
+                    qualityScore = 0.82f, ageBand = FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD,
+                    photoActiveFaceCount = 10
+                )
+            ),
+            referenceEmbeddings = listOf(vSchoolKid),
+            totalIndexedPhotos = 100
+        )
+        assertEquals(listOf("school_crowd_kid"), demoted.map { it.personId })
+    }
 }

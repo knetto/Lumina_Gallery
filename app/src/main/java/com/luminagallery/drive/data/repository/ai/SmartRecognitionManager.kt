@@ -8433,13 +8433,18 @@ class SmartRecognitionManager(
         }
 
         val hasSmallSingleFace = preTileMerged.size == 1 && preTileMerged[0].width < baseW * 0.14f
-        val confirmedPortrait = preTileMerged.singleOrNull()?.let {
+        val isGiantSoloPortrait = preTileMerged.singleOrNull()?.let {
+            it.width >= baseW * 0.28f && (sceneOverview == null || sceneOverview.persons.size <= 1) && !hasGroupLabel
+        } == true
+        val confirmedPortrait = isGiantSoloPortrait || preTileMerged.singleOrNull()?.let {
             (it.width >= baseW * 0.22f && it.detectedByMlKit && it.faceConfidence >= 0.76f) ||
                 (it.width >= baseW * 0.14f && sceneOverview != null && sceneOverview.persons.size <= 1 && !hasGroupLabel && !hasBabyCue)
         } == true
         // If Pass 1 + BlazeFace found 0 faces on a real photo (not a pure close-up animal or text
         // screenshot), ALWAYS run overlapping upscaled tiles so full-body portraits (e.g. cosplay
         // next to a giant plush, scenic travel shots) are caught automatically on the FIRST scan!
+        // Never slice a confirmed giant solo close-up portrait (even with hasBabyCue) across 2x2
+        // tile seams, which splits a 50%-wide toddler face into a ghost half-face detection.
         val dominantSidewaysAngle = FaceClusteringEngine.detectDominantSidewaysRollAngle(
             preTileMerged.map { it.eulerZ }
         )
@@ -8448,7 +8453,8 @@ class SmartRecognitionManager(
             dominantSidewaysAngle != null ||
             hasSmallSingleFace ||
             hasDistantHumanCue ||
-            hasGroupLabel || hasBabyCue ||
+            hasGroupLabel ||
+            (hasBabyCue && !isGiantSoloPortrait) ||
             (preTileMerged.size <= 1 && hasHumanOrGroupCue && !confirmedPortrait) ||
             (preTileMerged.isEmpty() && !item.isVideo && !isPureAnimalOrDocScene)
 
@@ -8696,6 +8702,18 @@ class SmartRecognitionManager(
                         )
                     ) {
                         continue
+                    }
+                    // Skip tile sub-boxes largely contained inside an already-found giant full-frame
+                    // solo face (prevents 2x2 tiles from emitting cheek/ear half-face ghosts!).
+                    if (scaledPass1.size == 1 && !hasGroupLabel) {
+                        val giant = scaledPass1[0]
+                        if (giant.width >= workBitmap.width * 0.28f) {
+                            val gBox = giant.toNormalizedBox(workBitmap.width.toFloat(), workBitmap.height.toFloat())
+                            val mBox = mapped.toNormalizedBox(workBitmap.width.toFloat(), workBitmap.height.toFloat())
+                            val cont = SubjectVerificationJury.containmentOfSmaller(gBox, mBox)
+                            val sr = maxOf(gBox.area, mBox.area) / minOf(gBox.area, mBox.area).coerceAtLeast(1e-6f)
+                            if (cont >= 0.75f && sr <= 3.5f) continue
+                        }
                     }
                     allDetections.add(mapped)
                 }
@@ -11324,6 +11342,7 @@ class SmartRecognitionManager(
                     distinctAnchors -> false
                     overlapContain < 0.1f -> true
                     overlapIoU >= 0.36f && overlapContain >= 0.55f -> true
+                    overlapIoU >= 0.34f && overlapContain >= 0.80f -> true
                     a.matchedPersonHeight > 0f && b.matchedPersonHeight > 0f -> false
                     else -> candidates[a.faceIndex].canShareFaceLocation(candidates[b.faceIndex])
                 }
@@ -19937,7 +19956,7 @@ class SmartRecognitionManager(
         val borderlinePairs = FaceClusteringEngine.findAdaFaceConsolidationCandidates(
             clusters = cands,
             rejectedPairs = rejectedPairs,
-            maxCandidates = 24
+            maxCandidates = 48
         )
         if (borderlinePairs.isEmpty()) return 0
         val personById = allHumans.associateBy { it.personId }
@@ -19990,7 +20009,7 @@ class SmartRecognitionManager(
         val borderlinePairs = FaceClusteringEngine.findAdaFaceConsolidationCandidates(
             clusters = cands,
             rejectedPairs = rejectedPairs,
-            maxCandidates = 24
+            maxCandidates = 48
         )
         if (borderlinePairs.isEmpty()) return 0
         val personById = allHumans.associateBy { it.personId }
@@ -26134,7 +26153,7 @@ class SmartRecognitionManager(
         private const val KEY_PET_GROUPING_RESET_VERSION = "smart_pet_grouping_reset_version"
         private const val KEY_INANIMATE_PRUNE_VERSION = "smart_inanimate_prune_version"
         private const val KEY_JURY_CLEANUP_VERSION = "smart_jury_cleanup_version"
-        private const val KEY_PHOTO_DUPLICATES_CHECKED = "smart_photo_duplicates_checked_v2"
+        private const val KEY_PHOTO_DUPLICATES_CHECKED = "smart_photo_duplicates_checked_v3"
         private const val KEY_INSTANT_CROWD_PRUNE_VERSION = "smart_instant_crowd_prune_version"
         private const val KEY_BIRD_CONSOLIDATE_VERSION = "smart_bird_consolidate_version"
         private const val KEY_PET_SPECIES_REPAIR_VERSION = "smart_pet_species_repair_version"
@@ -26204,7 +26223,7 @@ class SmartRecognitionManager(
         private const val CURRENT_PET_LABEL_SYNC_VERSION = 1
         private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 1
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
-        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 9
+        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 10
         private const val MAX_EXACT_DUPLICATE_CACHE_SIZE = 2_000
         private const val KEY_ARTWORK_STATUE_REVERIFY_VERSION = "artwork_statue_reverify_version"
         private const val CURRENT_ARTWORK_STATUE_REVERIFY_VERSION = 2

@@ -3020,8 +3020,11 @@ object PetRecognitionEngine {
         }
         // Multi-cat visible-head disagreement penalty on Hybrid cats: when both cats show their
         // face/head and DINOv2-Small head similarity lands in the cross-cat band (0.44..0.645)
-        // without strong whole-body agreement, actively separate them so bicolor coats never bridge!
-        if (isHybrid && species == PetSpecies.CAT && headSim in 0.44f..0.645f && bodySim < 0.695f) {
+        // without strong whole-body agreement (nor extreme >=0.90/0.88 overhead coat+spatial lock),
+        // actively separate them so bicolor coats never bridge!
+        if (isHybrid && species == PetSpecies.CAT && headSim in 0.44f..0.645f && bodySim < 0.695f &&
+            !(strongCoatAndSpatial && coatCompatible && bodySim >= 0.650f)
+        ) {
             return -0.045f
         }
         if (headSim < 0.52f && bodySim < 0.90f) {
