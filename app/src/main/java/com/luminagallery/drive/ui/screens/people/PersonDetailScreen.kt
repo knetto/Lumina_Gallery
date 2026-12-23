@@ -253,6 +253,12 @@ fun PersonDetailScreen(
     LaunchedEffect(showPossibleMatchesSheet) {
         viewModel.setPossibleMatchesSheetOpen(showPossibleMatchesSheet)
     }
+    LaunchedEffect(showUncertainFacesSheet) {
+        viewModel.setUncertainFacesSheetOpen(showUncertainFacesSheet)
+    }
+    LaunchedEffect(showCombineSheet) {
+        viewModel.setCombineSheetOpen(showCombineSheet)
+    }
     DisposableEffect(Unit) {
         onDispose {
             viewModel.onLeavePersonDetail()
@@ -2488,7 +2494,10 @@ internal fun computeFittedFaceRect(
     bboxRight: Float,
     bboxBottom: Float
 ): FittedFaceRect? {
+    if (!containerW.isFinite() || !containerH.isFinite() || !imageW.isFinite() || !imageH.isFinite()) return null
+    if (!bboxLeft.isFinite() || !bboxTop.isFinite() || !bboxRight.isFinite() || !bboxBottom.isFinite()) return null
     if (containerW <= 0f || containerH <= 0f || imageW <= 0f || imageH <= 0f) return null
+    if (bboxRight <= bboxLeft || bboxBottom <= bboxTop) return null
     val scale = min(containerW / imageW, containerH / imageH)
     val drawnW = imageW * scale
     val drawnH = imageH * scale
@@ -2519,11 +2528,15 @@ private fun FaceHighlightedPhotoOverlay(
     val otherFaceGray = Color(0xFFA8B0BC)
 
     val item = info.photo
-    val imageModel = remember(item.id, item.localContentUri, item.thumbnailLink) {
+    val decodeMaxPx = if (compactLabels) 900 else 1440
+    val imageModel = remember(item.id, item.localContentUri, item.thumbnailLink, item.isVideo, decodeMaxPx) {
         val data: Any? = when {
-            item.isLocal && !item.localContentUri.isNullOrBlank() -> Uri.parse(item.localContentUri)
+            item.isLocal && !item.localContentUri.isNullOrBlank() && !item.isVideo ->
+                Uri.parse(item.localContentUri)
+            item.isLocal && !item.localContentUri.isNullOrBlank() ->
+                LocalThumbnailRequest(item.localContentUri, isVideo = true)
             else -> {
-                val offlinePath = container.offlineMediaManager.getOfflineFilePath(item.id)
+                val offlinePath = if (!item.isVideo) container.offlineMediaManager.getOfflineFilePath(item.id) else null
                 val offlineFile = offlinePath?.let(::File)?.takeIf { it.exists() }
                 offlineFile ?: DriveThumbnailRequest(
                     fileId = item.id,
@@ -2531,12 +2544,13 @@ private fun FaceHighlightedPhotoOverlay(
                     isUnmeteredWifi = true,
                     isVideo = item.isVideo,
                     sizeBytes = item.sizeBytes,
-                    requestedMaxPx = 1200
+                    requestedMaxPx = decodeMaxPx
                 )
             }
         }
         ImageRequest.Builder(context)
             .data(data)
+            .size(decodeMaxPx)
             .crossfade(true)
             .build()
     }
@@ -2746,11 +2760,12 @@ private fun FaceBoxPhotoInspectorDialog(
         ) {
             HorizontalPager(
                 state = pagerState,
+                key = { idx -> photos.getOrNull(idx)?.photo?.id ?: idx },
                 modifier = Modifier
                     .fillMaxSize()
                     .blockSystemEdgeBackHorizontalScroll()
             ) { page ->
-                val info = photos[page]
+                val info = photos.getOrNull(page) ?: return@HorizontalPager
                 val pageScope = rememberCoroutineScope()
                 val scaleAnim = remember(info.photo.id) { Animatable(1f) }
                 val panXAnim = remember(info.photo.id) { Animatable(0f) }
@@ -3040,18 +3055,22 @@ private fun PossibleMatchesReviewSheet(
     onReject: (PossibleFaceMatchUi) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val active = matches.firstOrNull()
+    if (active == null) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptic = LocalHapticFeedback.current
-    val active = matches.firstOrNull() ?: return
     val displayName = person.displayTitle
     var showZoomInspector by remember(active.faceId) { mutableStateOf(false) }
-    var firstFaceId by remember { mutableStateOf<String?>(null) }
+    val firstFaceIdHolder = remember { arrayOfNulls<String>(1) }
     val isInitialFace = remember(active.faceId) {
-        if (firstFaceId == null) {
-            firstFaceId = active.faceId
+        if (firstFaceIdHolder[0] == null) {
+            firstFaceIdHolder[0] = active.faceId
             true
         } else {
-            firstFaceId == active.faceId
+            firstFaceIdHolder[0] == active.faceId
         }
     }
     val activeShownAtMs = remember(active.faceId) {
@@ -3121,7 +3140,7 @@ private fun PossibleMatchesReviewSheet(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val matchPct = (active.similarity * 100f).roundToInt().coerceIn(1, 99)
+                        val matchPct = ((active.similarity.takeIf { it.isFinite() } ?: 0f) * 100f).roundToInt().coerceIn(1, 99)
                         val datePart = active.item.fullDateLabel.takeIf { it.isNotBlank() }
                         Text(
                             text = buildString {
@@ -3250,7 +3269,7 @@ private fun PossibleMatchesReviewSheet(
     }
 
     if (showZoomInspector) {
-        val matchPct = (active.similarity * 100f).roundToInt().coerceIn(1, 99)
+        val matchPct = ((active.similarity.takeIf { it.isFinite() } ?: 0f) * 100f).roundToInt().coerceIn(1, 99)
         ReviewFaceZoomInspectorDialog(
             item = active.item,
             targetFaceId = active.faceId,
@@ -3328,6 +3347,7 @@ private fun FacePortraitGridTile(
     val request = remember(cropPath) {
         ImageRequest.Builder(context)
             .data(File(cropPath))
+            .size(256)
             .crossfade(true)
             .build()
     }
@@ -3494,20 +3514,24 @@ private fun UncertainFacesReviewSheet(
     onReassign: (UncertainFaceMatchUi, targetPersonId: String?, newPersonName: String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val active = matches.firstOrNull()
+    if (active == null) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptic = LocalHapticFeedback.current
-    val active = matches.firstOrNull() ?: return
     val displayName = person.displayTitle
     var showZoomInspector by remember(active.faceId) { mutableStateOf(false) }
     var showMovePicker by remember(active.faceId) { mutableStateOf(false) }
     var rankedReassignTargets by remember(active.faceId) { mutableStateOf<List<ReassignCandidateUi>>(emptyList()) }
-    var firstFaceId by remember { mutableStateOf<String?>(null) }
+    val firstFaceIdHolder = remember { arrayOfNulls<String>(1) }
     val isInitialFace = remember(active.faceId) {
-        if (firstFaceId == null) {
-            firstFaceId = active.faceId
+        if (firstFaceIdHolder[0] == null) {
+            firstFaceIdHolder[0] = active.faceId
             true
         } else {
-            firstFaceId == active.faceId
+            firstFaceIdHolder[0] == active.faceId
         }
     }
     val activeShownAtMs = remember(active.faceId) {
@@ -3583,7 +3607,7 @@ private fun UncertainFacesReviewSheet(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val matchPct = (active.similarity * 100f).roundToInt().coerceIn(1, 99)
+                        val matchPct = ((active.similarity.takeIf { it.isFinite() } ?: 0f) * 100f).roundToInt().coerceIn(1, 99)
                         val datePart = active.item.fullDateLabel.takeIf { it.isNotBlank() }
                         Text(
                             text = buildString {
@@ -3827,7 +3851,7 @@ private fun UncertainFacesReviewSheet(
     }
 
     if (showZoomInspector) {
-        val matchPct = (active.similarity * 100f).roundToInt().coerceIn(1, 99)
+        val matchPct = ((active.similarity.takeIf { it.isFinite() } ?: 0f) * 100f).roundToInt().coerceIn(1, 99)
         ReviewFaceZoomInspectorDialog(
             item = active.item,
             targetFaceId = active.faceId,
@@ -3889,7 +3913,7 @@ internal fun ReviewPhotoFacePreviewBox(
     val density = LocalDensity.current
 
     val photoFaces by remember(item.id) {
-        container.smartRecognitionManager.observeFacesForPhoto(item.id)
+        container.smartRecognitionManager.observeFaceBoxesForPhoto(item.id)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     val imageModel = remember(item.id, item.localContentUri, item.thumbnailLink, item.isVideo, isUnmeteredWifi) {
@@ -3913,6 +3937,7 @@ internal fun ReviewPhotoFacePreviewBox(
         }
         ImageRequest.Builder(context)
             .data(data)
+            .size(1080)
             .crossfade(true)
             .build()
     }
@@ -4142,13 +4167,10 @@ internal fun ReviewFaceZoomInspectorDialog(
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     val zoomSpring = remember { spring<Float>(dampingRatio = 0.84f, stiffness = 440f) }
 
-    val allPersons by container.smartRecognitionManager.allPersonsFlow
-        .collectAsStateWithLifecycle(initialValue = emptyList())
-    val personNameMap = remember(allPersons) {
-        allPersons.associate { it.personId to it.name }
-    }
+    val personNameMap by container.smartRecognitionManager.personNamesByIdFlow
+        .collectAsStateWithLifecycle()
     val photoFaces by remember(item.id) {
-        container.smartRecognitionManager.observeFacesForPhoto(item.id)
+        container.smartRecognitionManager.observeFaceBoxesForPhoto(item.id)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     val resolvedTargetBox = remember(targetFaceId, bboxLeft, bboxTop, bboxRight, bboxBottom, photoFaces) {

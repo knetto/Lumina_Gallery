@@ -43,6 +43,7 @@ import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.data.local.MediaDateResolver
 import com.luminagallery.drive.data.local.PreferencesManager
 import com.luminagallery.drive.data.local.dao.LightFaceRow
+import com.luminagallery.drive.data.local.dao.FaceBoxRow
 import com.luminagallery.drive.data.local.dao.FaceBoxPruneRow
 import com.luminagallery.drive.data.local.dao.IndexedItemStampRow
 import com.luminagallery.drive.data.local.dao.ClusterFaceRow
@@ -172,11 +173,9 @@ data class PersonSummary(
             if (minEpochMs <= 0L && maxEpochMs <= 0L) return null
             val lo = if (minEpochMs > 0L) minEpochMs else maxEpochMs
             val hi = if (maxEpochMs > 0L) maxEpochMs else minEpochMs
-            val cal = java.util.Calendar.getInstance()
-            cal.timeInMillis = minOf(lo, hi)
-            val y1 = cal.get(java.util.Calendar.YEAR)
-            cal.timeInMillis = maxOf(lo, hi)
-            val y2 = cal.get(java.util.Calendar.YEAR)
+            val zone = java.time.ZoneId.systemDefault()
+            val y1 = java.time.Instant.ofEpochMilli(minOf(lo, hi)).atZone(zone).year
+            val y2 = java.time.Instant.ofEpochMilli(maxOf(lo, hi)).atZone(zone).year
             if (y1 < 1900 || y2 > 2100) return null
             return if (y1 == y2) "$y1" else "$y1–$y2"
         }
@@ -994,6 +993,30 @@ class SmartRecognitionManager(
             started = SharingStarted.Lazily,
             initialValue = emptyList()
         )
+
+    /** Lightweight `personId -> name` lookup map so preview/zoom dialogs never recompose on centroid/prototype updates. */
+    val personNamesByIdFlow: StateFlow<Map<String, String>> = allPersonsFlow
+        .map { list -> list.associate { it.personId to it.name } }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = managerScope,
+            started = SharingStarted.Lazily,
+            initialValue = emptyMap()
+        )
+
+    /** Loads smart-index rows ONLY for [itemIds] in safe 400-ID chunks (avoids 42 MB full-table loads during single-person search). */
+    suspend fun getSmartIndexForItems(itemIds: Collection<String>): Map<String, PhotoSmartIndexEntity> =
+        withContext(Dispatchers.IO) {
+            val distinct = itemIds.distinct()
+            if (distinct.isEmpty()) return@withContext emptyMap()
+            val out = HashMap<String, PhotoSmartIndexEntity>(distinct.size)
+            for (chunk in distinct.chunked(400)) {
+                for (row in smartDao.getSmartIndexForItems(chunk)) {
+                    out[row.itemId] = row
+                }
+            }
+            out
+        }
 
     /** Lightweight face stream omitting 768-byte embedding BLOBs for instant People/Search/Viewer loads. */
     @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
@@ -3043,13 +3066,8 @@ class SmartRecognitionManager(
         val cropPaths = LinkedHashSet<String>(3).apply {
             add(cropPath)
             runCatching {
-                smartDao.getFacesForPerson(personId)
-                    .asSequence()
-                    .filter { !it.isExcludedByUser && !it.cropPath.isNullOrBlank() }
-                    .sortedByDescending { it.qualityScore }
-                    .mapNotNull { it.cropPath }
-                    .take(4)
-                    .forEach { if (size < 3) add(it) }
+                smartDao.getTopCropPathsForPerson(personId, 4)
+                    .forEach { if (size < 3 && it.isNotBlank()) add(it) }
             }
         }
         val files = cropPaths.map(::File).filter { it.isFile }
@@ -3078,18 +3096,21 @@ class SmartRecognitionManager(
 
     /** Appends a pet's classified breed/type (e.g. `Golden Retriever`, `Cockatiel`, `Syrian Hamster`) into its photos' search tokens. */
     private suspend fun indexPetBreedTokensForCluster(personId: String, breedLabel: String) {
-        val itemIds = smartDao.getFacesForPerson(personId)
-            .asSequence()
-            .filter { !it.isExcludedByUser }
-            .map { it.itemId }
-            .distinct()
-            .toList()
+        val itemIds = smartDao.getItemIdsForPerson(personId)
         if (itemIds.isEmpty()) return
-        for (itemId in itemIds) {
-            val row = smartDao.getSmartIndexForPhoto(itemId) ?: continue
-            val updated = SmartObjectVocabulary.appendSearchableBreedTokens(row.labelSearchTokens, breedLabel)
-            if (updated != row.labelSearchTokens) {
-                smartDao.updateSmartIndexLabels(itemId, row.labelsCsv, updated)
+        val updates = ArrayList<Triple<String, String, String>>()
+        for (chunk in itemIds.chunked(400)) {
+            for (row in smartDao.getSmartIndexForItems(chunk)) {
+                val updated = SmartObjectVocabulary.appendSearchableBreedTokens(row.labelSearchTokens, breedLabel)
+                if (updated != row.labelSearchTokens) {
+                    updates.add(Triple(row.itemId, row.labelsCsv, updated))
+                }
+            }
+        }
+        if (updates.isEmpty()) return
+        database.withTransaction {
+            for ((itemId, labelsCsv, updatedTokens) in updates) {
+                smartDao.updateSmartIndexLabels(itemId, labelsCsv, updatedTokens)
             }
         }
     }
@@ -4116,6 +4137,10 @@ class SmartRecognitionManager(
     fun observeFacesForPhoto(itemId: String): Flow<List<DetectedFaceEntity>> =
         smartDao.observeFacesForPhoto(itemId)
 
+    /** Lightweight BLOB-free bounding-box stream for photo preview/review/zoom overlays. */
+    fun observeFaceBoxesForPhoto(itemId: String): Flow<List<FaceBoxRow>> =
+        smartDao.observeFaceBoxesForPhoto(itemId)
+
     fun observeSmartIndexForPhoto(itemId: String): Flow<PhotoSmartIndexEntity?> =
         smartDao.observeSmartIndexForPhoto(itemId)
 
@@ -4428,6 +4453,8 @@ class SmartRecognitionManager(
     }
 
     private var scanEstimate = ScanEstimate()
+    @Volatile
+    private var lastProgressEmitMs: Long = 0L
 
     private suspend fun emitActiveProgressIfAllowed(
         progress: SmartIndexProgress,
@@ -4435,9 +4462,19 @@ class SmartRecognitionManager(
         onProgressUpdate: (suspend (SmartIndexProgress) -> Unit)?
     ) {
         if (isScanStopRequested(shouldStop)) return
+        val nowMs = android.os.SystemClock.elapsedRealtime()
         if (progress.scannedInRun == 0) scanEstimate = ScanEstimate()
+        val prev = _progress.value
+        val isBoundaryState = progress.scannedInRun == 0 ||
+            !progress.isIndexing ||
+            progress.remainingPhotos == 0 ||
+            progress.isPausedByUser ||
+            progress.isDownloadingModels != prev.isDownloadingModels ||
+            progress.isRunningInBackground != prev.isRunningInBackground
+        if (!isBoundaryState && nowMs - lastProgressEmitMs < 300L) return
+        lastProgressEmitMs = nowMs
         val timed = progress.copy(estimatedRemainingMs = scanEstimate.update(
-            progress.totalIndexedPhotos, progress.remainingPhotos, android.os.SystemClock.elapsedRealtime()
+            progress.totalIndexedPhotos, progress.remainingPhotos, nowMs
         ))
         _progress.value = timed
         onProgressUpdate?.invoke(timed)
@@ -4777,7 +4814,14 @@ class SmartRecognitionManager(
         pruneCachedUncertainFace(personId, faceId)
         reviewMutationChannel.trySend {
             val ok = try {
-                confirmUncertainFaceForPerson(personId, faceId)
+                val learned = confirmUncertainFaceForPerson(
+                    personId = personId,
+                    faceId = faceId,
+                    runBackgroundPromotion = false
+                )
+                if (learned) {
+                    pendingDeferredSweepPersonIds.add(personId)
+                }
                 true
             } catch (ce: CancellationException) {
                 throw ce
@@ -4819,11 +4863,16 @@ class SmartRecognitionManager(
         if (ownerPersonId != null) pruneCachedUncertainFace(ownerPersonId, faceId)
         reviewMutationChannel.trySend {
             val ok = try {
-                reassignFaceToPerson(
+                val destId = reassignFaceToPerson(
                     faceId = faceId,
                     targetPersonId = targetPersonId,
-                    newPersonName = newPersonName
-                ) != null
+                    newPersonName = newPersonName,
+                    runActiveLearning = false
+                )
+                if (destId != null) {
+                    pendingDeferredSweepPersonIds.add(destId)
+                }
+                destId != null
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -5589,8 +5638,10 @@ class SmartRecognitionManager(
                             smartDao.upsertRejectedMerges(remapped.values.toList())
                         }
                     }
-                    smartDao.deleteAnchorsForMemories(absorbedMemIds)
-                    smartDao.deleteSavedPersonMemories(absorbedMemIds)
+                    absorbedMemIds.chunked(400).forEach { chunk ->
+                        smartDao.deleteAnchorsForMemories(chunk)
+                        smartDao.deleteSavedPersonMemories(chunk)
+                    }
                 }
             }
         }
@@ -18435,7 +18486,9 @@ class SmartRecognitionManager(
 
     private suspend fun buildClusterCandidatesForConsolidation(
         persons: List<PersonClusterEntity>,
-        libraryContext: ConsolidationLibraryContext? = null
+        libraryContext: ConsolidationLibraryContext? = null,
+        preloadedAllPersons: List<PersonClusterEntity>? = null,
+        preloadedActiveLightFaces: List<LightFaceRow>? = null
     ): List<FaceClusteringEngine.ClusterCandidate> {
         val libCtx = libraryContext ?: buildConsolidationLibraryContext()
         val locByItemId = libCtx.locByItemId
@@ -18445,8 +18498,10 @@ class SmartRecognitionManager(
         val collageItemIds = libCtx.collageItemIds
         val syntheticBatchItemIds = libCtx.syntheticBatchItemIds
         val folderYearHintByItemId = libCtx.folderYearHintByItemId
-        val allPersonsForCompanions = runCatching { smartDao.getAllPersons() }.getOrDefault(emptyList())
-        val activeLightFacesForCompanions = runCatching { smartDao.getAllActiveLightFacesSync() }.getOrDefault(emptyList())
+        val allPersonsForCompanions = preloadedAllPersons
+            ?: runCatching { smartDao.getAllPersons() }.getOrDefault(emptyList())
+        val activeLightFacesForCompanions = preloadedActiveLightFaces
+            ?: runCatching { smartDao.getAllActiveLightFacesSync() }.getOrDefault(emptyList())
         val (companionCountsByPerson, cannotLinkByPerson) = runCatching {
             val adultPersonIds = allPersonsForCompanions
                 .filter { !it.isPet && !it.isHidden && !FaceClusteringEngine.FaceAgeBand.fromStorageKey(it.ageBand).isYouth }
@@ -18491,60 +18546,58 @@ class SmartRecognitionManager(
                 epochByItemId = libCtx.epochByItemId
             )
         }.getOrDefault(emptyMap())
-        return persons.chunked(100).flatMap { batch ->
-            database.withTransaction {
-                val facesByPerson = smartDao.getClusterFaceRows(batch.map { it.personId }).groupBy { it.personId }
-                val momentItemIds = facesByPerson.values.flatten().map { it.itemId }.distinct()
-                val sceneByItemId = if (momentItemIds.isNotEmpty()) {
-                    momentItemIds.chunked(400).flatMap { chunk ->
-                        smartDao.getSemanticEmbeddingsForItems(chunk)
-                    }.associate { it.itemId to it.semanticEmbeddingBlob }
-                } else {
-                    emptyMap()
-                }
-                val memIds = batch.mapNotNull { it.memoryId?.takeIf { id -> id.isNotBlank() } }.distinct()
-                val excludedPhotosByMemId = if (memIds.isNotEmpty()) {
-                    memIds.chunked(400)
-                        .flatMap { smartDao.getAnchorsForMemories(it) }
-                        .filter { it.isExcluded }
-                        .groupBy({ it.memoryId }, { it.itemId })
-                        .mapValues { (_, list) -> list.toHashSet() }
-                } else {
-                    emptyMap()
-                }
-                val exemplarIds = batch.associate { person ->
-                    person.personId to selectReferenceFaces(
-                        faces = facesByPerson[person.personId].orEmpty(),
-                        embeddingSize = person.centroidBlob.size,
-                        primaryAgeBand = if (person.isPet) null else person.ageBand
-                    )
-                }
-                val embeddings = exemplarIds.values.flatten().chunked(400).flatMap { ids ->
-                    smartDao.getFaceEmbeddings(ids)
-                }.associate { it.faceId to FaceClusteringEngine.decodeEmbedding(it.embeddingBlob) }
-                batch.mapNotNull { person ->
-                    val examples = exemplarIds[person.personId].orEmpty().mapNotNull { embeddings[it] }
-                    if (examples.isEmpty()) return@mapNotNull null
-                    val excludedPhotos = person.memoryId?.let { excludedPhotosByMemId[it] }.orEmpty()
-                    consolidationCandidate(
-                        person = person,
-                        faces = facesByPerson[person.personId].orEmpty(),
-                        topExemplars = examples,
-                        excludedPhotoIds = excludedPhotos,
-                        locByItemId = locByItemId,
-                        albumByItemId = albumByItemId,
-                        isUserMerged = person.memoryId != null && person.memoryId in userMergedMemoryIds,
-                        collageItemIds = collageItemIds,
-                        companionAdultCounts = companionCountsByPerson[person.personId].orEmpty(),
-                        companionPetCounts = companionPetCountsByPerson[person.personId].orEmpty(),
-                        cannotLinkPersonIds = cannotLinkByPerson[person.personId].orEmpty(),
-                        recurringLocations = recurringHomeByPerson[person.personId].orEmpty(),
-                        fileNameByItemId = fileNameByItemId,
-                        sceneByItemId = sceneByItemId,
-                        syntheticBatchItemIds = syntheticBatchItemIds,
-                        folderYearHintByItemId = folderYearHintByItemId
-                    )
-                }
+        return persons.chunked(40).flatMap { batch ->
+            val facesByPerson = smartDao.getClusterFaceRows(batch.map { it.personId }).groupBy { it.personId }
+            val momentItemIds = facesByPerson.values.flatten().map { it.itemId }.distinct()
+            val sceneByItemId = if (momentItemIds.isNotEmpty()) {
+                momentItemIds.chunked(400).flatMap { chunk ->
+                    smartDao.getSemanticEmbeddingsForItems(chunk)
+                }.associate { it.itemId to it.semanticEmbeddingBlob }
+            } else {
+                emptyMap()
+            }
+            val memIds = batch.mapNotNull { it.memoryId?.takeIf { id -> id.isNotBlank() } }.distinct()
+            val excludedPhotosByMemId = if (memIds.isNotEmpty()) {
+                memIds.chunked(400)
+                    .flatMap { smartDao.getAnchorsForMemories(it) }
+                    .filter { it.isExcluded }
+                    .groupBy({ it.memoryId }, { it.itemId })
+                    .mapValues { (_, list) -> list.toHashSet() }
+            } else {
+                emptyMap()
+            }
+            val exemplarIds = batch.associate { person ->
+                person.personId to selectReferenceFaces(
+                    faces = facesByPerson[person.personId].orEmpty(),
+                    embeddingSize = person.centroidBlob.size,
+                    primaryAgeBand = if (person.isPet) null else person.ageBand
+                )
+            }
+            val embeddings = exemplarIds.values.flatten().chunked(400).flatMap { ids ->
+                smartDao.getFaceEmbeddings(ids)
+            }.associate { it.faceId to FaceClusteringEngine.decodeEmbedding(it.embeddingBlob) }
+            batch.mapNotNull { person ->
+                val examples = exemplarIds[person.personId].orEmpty().mapNotNull { embeddings[it] }
+                if (examples.isEmpty()) return@mapNotNull null
+                val excludedPhotos = person.memoryId?.let { excludedPhotosByMemId[it] }.orEmpty()
+                consolidationCandidate(
+                    person = person,
+                    faces = facesByPerson[person.personId].orEmpty(),
+                    topExemplars = examples,
+                    excludedPhotoIds = excludedPhotos,
+                    locByItemId = locByItemId,
+                    albumByItemId = albumByItemId,
+                    isUserMerged = person.memoryId != null && person.memoryId in userMergedMemoryIds,
+                    collageItemIds = collageItemIds,
+                    companionAdultCounts = companionCountsByPerson[person.personId].orEmpty(),
+                    companionPetCounts = companionPetCountsByPerson[person.personId].orEmpty(),
+                    cannotLinkPersonIds = cannotLinkByPerson[person.personId].orEmpty(),
+                    recurringLocations = recurringHomeByPerson[person.personId].orEmpty(),
+                    fileNameByItemId = fileNameByItemId,
+                    sceneByItemId = sceneByItemId,
+                    syntheticBatchItemIds = syntheticBatchItemIds,
+                    folderYearHintByItemId = folderYearHintByItemId
+                )
             }
         }
     }
@@ -19463,12 +19516,16 @@ class SmartRecognitionManager(
         allSameKindPersons: List<PersonClusterEntity>,
         maxUnnamedSampleCount: Int,
         maxCandidateFaces: Int = 3_000,
-        forManualReview: Boolean = false
+        forManualReview: Boolean = false,
+        preloadedAllPersons: List<PersonClusterEntity>? = null,
+        preloadedLightFaces: List<LightFaceRow>? = null,
+        libraryContext: ConsolidationLibraryContext? = null
     ): Triple<List<FaceClusteringEngine.ClusterCandidate>, List<FaceClusteringEngine.RetroactiveFaceCandidate>, Set<String>> {
-        val allPersons = smartDao.getAllPersons().filterNot { it.isHidden }
-        val lightFaces = smartDao.getAllActiveLightFacesSync()
-        val locByItemId = loadPhotoLocationInfoByItemIdMap()
-        val albumByItemId = loadAlbumByItemIdMap()
+        val allPersons = preloadedAllPersons ?: smartDao.getAllPersons().filterNot { it.isHidden }
+        val lightFaces = preloadedLightFaces ?: smartDao.getAllActiveLightFacesSync()
+        val libCtx = libraryContext ?: buildConsolidationLibraryContext()
+        val locByItemId = libCtx.locByItemId
+        val albumByItemId = libCtx.albumByItemId
         val companionsByPerson = computeCompanionAdultCountsByPersonId(allPersons, lightFaces)
         val petIdsByItem = buildEstablishedPetIdsByItem(allPersons, lightFaces)
         val adultIdsByItem = HashMap<String, HashSet<String>>()
@@ -19482,7 +19539,12 @@ class SmartRecognitionManager(
             }
         }
 
-        val candidates = buildClusterCandidatesForConsolidation(allSameKindPersons).map { cand ->
+        val candidates = buildClusterCandidatesForConsolidation(
+            persons = allSameKindPersons,
+            libraryContext = libCtx,
+            preloadedAllPersons = allPersons,
+            preloadedActiveLightFaces = lightFaces
+        ).map { cand ->
             val comps = companionsByPerson[cand.personId]
             if (comps.isNullOrEmpty()) cand else cand.copy(companionAdultCounts = comps)
         }
@@ -19514,7 +19576,7 @@ class SmartRecognitionManager(
             emptyList()
         } else {
             val out = ArrayList<FaceClusteringEngine.RetroactiveFaceCandidate>(minOf(maxCandidateFaces, sourcePersonIds.size * 2))
-            for (chunk in sourcePersonIds.chunked(200)) {
+            for (chunk in sourcePersonIds.chunked(60)) {
                 if (out.size >= maxCandidateFaces) break
                 val rows = smartDao.getFacesForPersons(chunk)
                 for (f in rows) {
@@ -19733,17 +19795,19 @@ class SmartRecognitionManager(
                 (local + drive).toHashSet()
             }
             val unavailableItems = excludedItemIds + anchorCand.photoIds + blockedItems
-            val sightings = ArrayList<FaceClusteringEngine.BackgroundMemorySighting>(minOf(totalBg, MAX_BACKGROUND_MEMORY_ROWS))
+            val rejectedPairs = getAllEffectiveRejectedPairKeys()
+            val bestPromotionsByPhoto = HashMap<String, FaceClusteringEngine.BackgroundMemoryPromotion>()
             var pageOffset = 0
-            val pageSize = 1_000
+            val pageSize = 500
             while (pageOffset < MAX_BACKGROUND_MEMORY_ROWS) {
                 val page = smartDao.getBackgroundFaceMemoriesPage(limit = pageSize, offset = pageOffset)
                 if (page.isEmpty()) break
+                val pageSightings = ArrayList<FaceClusteringEngine.BackgroundMemorySighting>(page.size)
                 for (row in page) {
                     if (row.itemId in unavailableItems) continue
                     val emb = FaceClusteringEngine.decodeEmbedding(row.embeddingBlob)
                     if (emb.isEmpty()) continue
-                    sightings.add(
+                    pageSightings.add(
                         FaceClusteringEngine.BackgroundMemorySighting(
                             bgFaceId = row.bgFaceId,
                             itemId = row.itemId,
@@ -19759,18 +19823,28 @@ class SmartRecognitionManager(
                         )
                     )
                 }
+                if (pageSightings.isNotEmpty()) {
+                    val pagePromos = FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(
+                        anchor = anchorCand,
+                        allClusters = allCandidates,
+                        sightings = pageSightings,
+                        excludedPhotoIdsForAnchor = unavailableItems,
+                        maxPromotions = pageSightings.size,
+                        rejectedPairs = rejectedPairs
+                    )
+                    for (promo in pagePromos) {
+                        val existing = bestPromotionsByPhoto[promo.sighting.itemId]
+                        if (existing == null || promo.effectiveSimilarity > existing.effectiveSimilarity) {
+                            bestPromotionsByPhoto[promo.sighting.itemId] = promo
+                        }
+                    }
+                }
                 if (page.size < pageSize) break
                 pageOffset += pageSize
             }
-            if (sightings.isEmpty()) return@runCatching 0
-            val promotions = FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(
-                anchor = anchorCand,
-                allClusters = allCandidates,
-                sightings = sightings,
-                excludedPhotoIdsForAnchor = unavailableItems,
-                maxPromotions = 200,
-                rejectedPairs = getAllEffectiveRejectedPairKeys()
-            )
+            val promotions = bestPromotionsByPhoto.values
+                .sortedByDescending { it.effectiveSimilarity }
+                .take(200)
             if (promotions.isEmpty()) return@runCatching 0
 
             val now = System.currentTimeMillis()
@@ -20470,16 +20544,23 @@ class SmartRecognitionManager(
             candFace.cropPath?.takeIf { it.isNotBlank() }?.let(removedCrops::add)
         }
 
-        // Also purge matching false detections from silent background memory so "Not a face/pet"
-        // never gets promoted back onto a newly named cluster later.
-        val matchingBgIds = smartDao.getAllBackgroundFaceMemories()
-            .asSequence()
-            .filter { bg ->
+        // Also purge matching false detections from silent background memory in bounded 500-row
+        // pages so "Not a face/pet" never blows the 2 MB CursorWindow or heap on 18k-row libraries.
+        val matchingBgIds = ArrayList<String>()
+        var bgOffset = 0
+        val bgPageSize = 500
+        while (bgOffset < MAX_BACKGROUND_MEMORY_ROWS) {
+            val page = smartDao.getBackgroundFaceMemoriesPage(limit = bgPageSize, offset = bgOffset)
+            if (page.isEmpty()) break
+            for (bg in page) {
                 val bgEmb = FaceClusteringEngine.decodeEmbedding(bg.embeddingBlob)
-                bgEmb.size == emb.size && FaceClusteringEngine.cosineSimilarity(emb, bgEmb) >= sweepThreshold
+                if (bgEmb.size == emb.size && FaceClusteringEngine.cosineSimilarity(emb, bgEmb) >= sweepThreshold) {
+                    matchingBgIds.add(bg.bgFaceId)
+                }
             }
-            .map { it.bgFaceId }
-            .toList()
+            if (page.size < bgPageSize) break
+            bgOffset += bgPageSize
+        }
 
         if (extraFaceIds.isNotEmpty() || matchingBgIds.isNotEmpty()) {
             database.withTransaction {
@@ -20767,7 +20848,7 @@ class SmartRecognitionManager(
                 .toList()
             val allPhotoBoxesByItem = HashMap<String, MutableList<PersonMemoryEngine.FaceBox>>(bgItemIds.size)
             for (chunk in bgItemIds.chunked(400)) {
-                for (df in smartDao.getFacesForPhotos(chunk)) {
+                for (df in smartDao.getFaceBoxesForPhotos(chunk)) {
                     if (isPetFaceId(df.faceId)) continue
                     allPhotoBoxesByItem.getOrPut(df.itemId) { ArrayList(2) }
                         .add(PersonMemoryEngine.FaceBox(df.bboxLeft, df.bboxTop, df.bboxRight, df.bboxBottom))
@@ -20855,16 +20936,22 @@ class SmartRecognitionManager(
                     adultIdsByItem.getOrPut(lf.itemId) { HashSet() }.add(pid)
                 }
             }
-            val allCandidatesWithCompanions = buildClusterCandidatesForConsolidation(allPersons, libraryContext = libCtx).map { c ->
+            val allCandidatesWithCompanions = buildClusterCandidatesForConsolidation(
+                persons = allPersons,
+                libraryContext = libCtx,
+                preloadedAllPersons = allPersons,
+                preloadedActiveLightFaces = lightFaces
+            ).map { c ->
                 val comps = companionsByPerson[c.personId]
                 if (comps.isNullOrEmpty()) c else c.copy(companionAdultCounts = comps)
             }
+            val personById = allPersons.associateBy { it.personId }
             val candidatesByKind = allCandidatesWithCompanions.groupBy { it.entityKind }
             val petIdsByItemForReview = buildEstablishedPetIdsByItem(allPersons, lightFaces)
             val unnamedSources = allPersons.filter { it.name.isBlank() && it.sampleCount <= 16 }
             val sourcePool = ArrayList<FaceClusteringEngine.RetroactiveFaceCandidate>(1_200)
             val existingBoxesByItem = HashMap<String, MutableList<PersonMemoryEngine.FaceBox>>()
-            for (chunk in unnamedSources.map { it.personId }.chunked(200)) {
+            for (chunk in unnamedSources.map { it.personId }.chunked(60)) {
                 if (sourcePool.size >= 2_400) break
                 val rows = smartDao.getFacesForPersons(chunk)
                 for (f in rows) {
@@ -20899,7 +20986,7 @@ class SmartRecognitionManager(
                             petHeadEmbedding = if (isPetRow) PetRecognitionEngine.decodePetHeadEmbedding(f.torsoBlob) else null,
                             coOccurringPetIds = petIdsByItemForReview[f.itemId].orEmpty(),
                             entityKind = if (isPetRow) {
-                                allPersons.firstOrNull { it.personId == pid }?.entityKind ?: PersonClusterEntity.KIND_PET_DOG
+                                personById[pid]?.entityKind ?: PersonClusterEntity.KIND_PET_DOG
                             } else {
                                 PersonClusterEntity.KIND_HUMAN
                             }
@@ -21044,18 +21131,22 @@ class SmartRecognitionManager(
         val (allCandidates, facePool, excludedItemIds, rejectedPairs) = withContext(Dispatchers.IO) {
             val allPersons = smartDao.getAllPersons().filterNot { it.isHidden }
             val allSameKind = allPersons.filter { it.entityKind == anchor.entityKind }
+            val lightFaces = smartDao.getAllActiveLightFacesSync()
+            val libCtx = buildConsolidationLibraryContext()
             val (cands, pool, excl) = loadRetroactiveFacePool(
                 anchor = anchor,
                 allSameKindPersons = allSameKind,
                 maxUnnamedSampleCount = 16,
                 maxCandidateFaces = maxCandidateFaces,
-                forManualReview = true
+                forManualReview = true,
+                preloadedAllPersons = allPersons,
+                preloadedLightFaces = lightFaces,
+                libraryContext = libCtx
             )
             val filteredClusterPool = if (visibleItemIds.isEmpty()) pool else pool.filter { it.itemId in visibleItemIds }
             val extraReviewPool = if (anchor.isPet) {
                 emptyList()
             } else {
-                val lightFaces = smartDao.getAllActiveLightFacesSync()
                 val adultIdsByItem = HashMap<String, HashSet<String>>()
                 val adultPersonIds = allPersons
                     .filter { !it.isPet && !FaceClusteringEngine.FaceAgeBand.fromStorageKey(it.ageBand).isYouth }
@@ -21073,8 +21164,8 @@ class SmartRecognitionManager(
                 loadUnclusteredAndBackgroundCandidatesForReview(
                     visibleItemIds = visibleItemIds,
                     adultIdsByItem = adultIdsByItem,
-                    albumByItemId = loadAlbumByItemIdMap(),
-                    locByItemId = loadPhotoLocationInfoByItemIdMap(),
+                    albumByItemId = libCtx.albumByItemId,
+                    locByItemId = libCtx.locByItemId,
                     existingFacesByItem = existingBoxes,
                     maxExtra = 1_200,
                     petIdsByItem = petIdsByItemHere
@@ -21107,9 +21198,10 @@ class SmartRecognitionManager(
     ): List<FaceClusteringEngine.UncertainFaceMatch> = withContext(Dispatchers.Default) {
         val (person, faces, confirmedAnchorsByItem) = withContext(Dispatchers.IO) {
             val p = smartDao.getPersonById(personId) ?: return@withContext Triple(null, emptyList(), emptyMap())
-            // Run leave-one-out auditing across ALL active faces of this cluster so hidden-album filtering
-            // never skews core cohesion, then filter returned matches to visibleItemIds afterward!
-            val allFaces = smartDao.getFacesForPerson(personId)
+            // Run leave-one-out auditing across ALL active faces of this cluster (using lightweight
+            // `UncertainAuditFaceRow` omitting `torsoBlob`) so hidden-album filtering never skews
+            // core cohesion, then filter returned matches to visibleItemIds afterward!
+            val allFaces = smartDao.getUncertainAuditFacesForPersons(listOf(personId))
             val confirmed = p.memoryId?.takeIf { it.isNotBlank() }?.let { memId ->
                 val mem = smartDao.getSavedPersonMemoryById(memId)
                 val anchors = smartDao.getAnchorsForMemory(memId).filter { !it.isExcluded }
@@ -21184,9 +21276,24 @@ class SmartRecognitionManager(
             Triple(allPersons, memories, anchors)
         }
         val out = HashSet<String>()
-        // Stream lightweight `UncertainAuditFaceRow` projections (omitting `torsoBlob`) in small
-        // 24-person chunks and release each chunk immediately to avoid 60-90 MB heap spikes!
-        for (chunk in eligible.chunked(24)) {
+        // Stream lightweight `UncertainAuditFaceRow` projections (omitting `torsoBlob`) in
+        // face-count-budgeted batches so large clusters (e.g., 1,000+ photos) run solo (~2 MB)
+        // instead of packing 24 giant clusters into a single 60–120 MB CursorWindow spike!
+        val batches = ArrayList<List<PersonSummary>>()
+        var currentBatch = ArrayList<PersonSummary>(16)
+        var currentBatchFaces = 0
+        for (summary in eligible) {
+            val estFaces = summary.photoCount.coerceAtLeast(1)
+            if (currentBatch.isNotEmpty() && (currentBatch.size >= 16 || currentBatchFaces + estFaces > 1_200)) {
+                batches.add(currentBatch)
+                currentBatch = ArrayList(16)
+                currentBatchFaces = 0
+            }
+            currentBatch.add(summary)
+            currentBatchFaces += estFaces
+        }
+        if (currentBatch.isNotEmpty()) batches.add(currentBatch)
+        for (chunk in batches) {
             val chunkFacesByPerson = withContext(Dispatchers.IO) {
                 smartDao.getUncertainAuditFacesForPersons(chunk.map { it.personId }).groupBy { it.personId }
             }
@@ -21250,7 +21357,11 @@ class SmartRecognitionManager(
     }
 
     /** Saves the user's confirmation and reinforces matching with a usable reference. */
-    suspend fun confirmUncertainFaceForPerson(personId: String, faceId: String) =
+    suspend fun confirmUncertainFaceForPerson(
+        personId: String,
+        faceId: String,
+        runBackgroundPromotion: Boolean = true
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val learnedReference = withReviewWriteTransactionRetry {
@@ -21305,9 +21416,10 @@ class SmartRecognitionManager(
             }
             pruneCachedUncertainFace(personId, faceId)
             bumpReviewAuditMutationEpoch()
-            if (learnedReference) {
+            if (learnedReference && runBackgroundPromotion) {
                 promoteBackgroundMatchesForNamedPerson(personId)
             }
+            learnedReference
         }
 
     private data class Tuple4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
@@ -27690,7 +27802,7 @@ class SmartRecognitionManager(
             return
         }
         if (remaining.all { isBodyOnlyFaceId(it.faceId) }) {
-            smartDao.deleteFacesByIds(remaining.map { it.faceId })
+            remaining.map { it.faceId }.chunked(400).forEach { smartDao.deleteFacesByIds(it) }
             smartDao.deletePersons(listOf(personId))
             return
         }

@@ -29,7 +29,10 @@ import androidx.compose.material.icons.rounded.WbTwilight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,15 +69,13 @@ fun PersonAvatar(
 ) {
     val context = LocalContext.current
     val imageLoader = LocalGalleryImageLoader.current
-    val cropFile = remember(cropPath) {
-        cropPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
-    }
-    val fileStamp = remember(cropFile) { cropFile?.lastModified() ?: 0L }
-    val request = remember(cropFile, fileStamp) {
-        cropFile?.let { file ->
+    var loadFailed by remember(cropPath) { mutableStateOf(false) }
+    val request = remember(cropPath) {
+        cropPath?.takeIf { it.isNotBlank() }?.let { path ->
+            val file = File(path)
             ImageRequest.Builder(context)
                 .data(file)
-                .memoryCacheKey("person_avatar_${file.name}_$fileStamp")
+                .memoryCacheKey("person_avatar_${file.name}")
                 .size(256)
                 .crossfade(false)
                 .build()
@@ -100,12 +101,13 @@ fun PersonAvatar(
                 .border(ringWidth, ringColor, CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            if (request != null) {
+            if (request != null && !loadFailed) {
                 AsyncImage(
                     model = request,
                     imageLoader = imageLoader,
                     contentDescription = contentDescription,
                     contentScale = ContentScale.Crop,
+                    onError = { loadFailed = true },
                     modifier = Modifier.fillMaxSize()
                 )
             } else {

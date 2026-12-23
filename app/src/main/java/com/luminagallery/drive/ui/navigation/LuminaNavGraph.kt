@@ -28,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.TransformOrigin
@@ -89,7 +90,9 @@ import com.luminagallery.drive.ui.screens.viewer.ExternalMediaViewerOverlay
 import com.luminagallery.drive.ui.screens.viewer.ViewerLaunchContext
 import com.luminagallery.drive.ui.screens.viewer.ViewerScreen
 import com.luminagallery.drive.ui.screens.viewer.ViewerViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -263,6 +266,7 @@ fun LuminaNavGraph(
     onConsumedWidgetItem: () -> Unit = {}
 ) {
     val navController = rememberNavController()
+    val navScope = rememberCoroutineScope()
     val container = LocalAppContainer.current
     val imageLoader = LocalGalleryImageLoader.current
     val activityContext = LocalContext.current
@@ -701,25 +705,27 @@ fun LuminaNavGraph(
                             onConsumedLastViewedPersonId = { backStackEntry.clearLastViewedPersonId() },
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPerson = { personId ->
-                                val prefs = container.preferencesManager.latestPreferences
-                                val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
-                                val blocked = container.galleryRepository.expandBlockedFolderIds(
-                                    container.galleryExtrasRepository.latestLockedAlbumIds +
-                                        container.galleryExtrasRepository.latestHiddenAlbumIds
-                                )
-                                val localById = container.localMediaRepository.getCachedMediaById()
-                                val driveById = container.galleryRepository.getCachedMediaById()
-                                val personItems = container.smartRecognitionManager.getCachedActiveLightFaces()
-                                    .asSequence()
-                                    .filter { it.personId == personId }
-                                    .mapNotNull { localById[it.itemId] ?: driveById[it.itemId] }
-                                    .filterNot { it.parentId in blocked }
-                                    .distinctBy { it.id }
-                                    .sortedByDescending { it.createdTimeEpochMs }
-                                    .take(20)
-                                    .toList()
-                                prefetchAlbumThumbnails(appContext, imageLoader, personItems, highRes, maxItems = 20)
                                 navController.navigate(PersonDetailRoute(personId))
+                                navScope.launch(Dispatchers.Default) {
+                                    val prefs = container.preferencesManager.latestPreferences
+                                    val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
+                                    val blocked = container.galleryRepository.expandBlockedFolderIds(
+                                        container.galleryExtrasRepository.latestLockedAlbumIds +
+                                            container.galleryExtrasRepository.latestHiddenAlbumIds
+                                    )
+                                    val localById = container.localMediaRepository.getCachedMediaById()
+                                    val driveById = container.galleryRepository.getCachedMediaById()
+                                    val personItems = container.smartRecognitionManager.getCachedActiveLightFaces()
+                                        .asSequence()
+                                        .filter { it.personId == personId }
+                                        .mapNotNull { localById[it.itemId] ?: driveById[it.itemId] }
+                                        .filterNot { it.parentId in blocked }
+                                        .distinctBy { it.id }
+                                        .sortedByDescending { it.createdTimeEpochMs }
+                                        .take(20)
+                                        .toList()
+                                    prefetchAlbumThumbnails(appContext, imageLoader, personItems, highRes, maxItems = 20)
+                                }
                             }
                         )
                     }

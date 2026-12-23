@@ -389,4 +389,140 @@ class UiSafetyAuditTest {
             rawMergeBlock.contains(".onStart")
         )
     }
+
+    @Test
+    fun peopleAndAuditOverlays_boundBitmapDecodeSizeAndGuardPagerIndexing() {
+        val personDetailText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/screens/people/PersonDetailScreen.kt"
+        ).readText()
+        val reviewPreviewBlock = personDetailText.substringAfter("internal fun ReviewPhotoFacePreviewBox(")
+            .substringBefore("var intrinsicSize by remember")
+        assertTrue(
+            "ReviewPhotoFacePreviewBox must bound Coil decode via .size(1080) to prevent 12-200MP OOM inside AnimatedContent",
+            reviewPreviewBlock.contains(".size(1080)")
+        )
+        assertTrue(
+            "ReviewPhotoFacePreviewBox must observe BLOB-free FaceBoxRow via observeFaceBoxesForPhoto",
+            reviewPreviewBlock.contains("observeFaceBoxesForPhoto(")
+        )
+
+        val faceOverlayBlock = personDetailText.substringAfter("private fun FaceHighlightedPhotoOverlay(")
+            .substringBefore("var intrinsicSize by remember")
+        assertTrue(
+            "FaceHighlightedPhotoOverlay must guard !item.isVideo so raw video files are never passed to Coil",
+            faceOverlayBlock.contains("!item.isVideo")
+        )
+        assertTrue(
+            "FaceHighlightedPhotoOverlay must bound Coil decode via .size(decodeMaxPx)",
+            faceOverlayBlock.contains(".size(decodeMaxPx)")
+        )
+
+        val facePortraitBlock = personDetailText.substringAfter("private fun FacePortraitGridTile(")
+            .substringBefore("Box(")
+        assertTrue(
+            "FacePortraitGridTile must bound avatar crop decode via .size(256)",
+            facePortraitBlock.contains(".size(256)")
+        )
+
+        val inspectorPagerBlock = personDetailText.substringAfter("private fun FaceBoxPhotoInspectorDialog(")
+            .substringBefore("val scaleAnim = remember")
+        assertTrue(
+            "FaceBoxPhotoInspectorDialog HorizontalPager must use safe photos.getOrNull(page) indexing",
+            inspectorPagerBlock.contains("photos.getOrNull(page)")
+        )
+
+        val peopleScreenText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/screens/people/PeopleScreen.kt"
+        ).readText()
+        val boxAvatarBlock = peopleScreenText.substringAfter("private fun BoxFaceCropAvatar(")
+            .substringBefore("val box = PersonMemoryEngine.FaceBox")
+        assertTrue(
+            "BoxFaceCropAvatar must bound Coil decode via .size(256)",
+            boxAvatarBlock.contains(".size(256)")
+        )
+
+        val previewDialogBlock = peopleScreenText.substringAfter("internal fun PersonFullPhotoPreviewDialog(")
+            .substringBefore("val pageScope = rememberCoroutineScope()")
+        assertTrue(
+            "PersonFullPhotoPreviewDialog must key HorizontalPager on activePerson.personId to prevent OOB when switching people",
+            previewDialogBlock.contains("key(activePerson.personId)")
+        )
+        assertTrue(
+            "PersonFullPhotoPreviewDialog must use safe photos.getOrNull(pageIdx) indexing",
+            previewDialogBlock.contains("photos.getOrNull(pageIdx)")
+        )
+
+        val personAvatarText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/components/PersonAvatar.kt"
+        ).readText()
+        assertFalse(
+            "PersonAvatar must never call blocking File.exists() on the Main thread during Compose composition",
+            personAvatarText.contains(".exists()")
+        )
+        assertFalse(
+            "PersonAvatar must never call blocking File.lastModified() on the Main thread during Compose composition",
+            personAvatarText.contains(".lastModified()")
+        )
+    }
+
+    @Test
+    fun peopleAndAuditFlows_avoidMainThreadAnrsAndCursorWindowOom() {
+        val peopleVmText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/screens/people/PeopleViewModel.kt"
+        ).readText()
+        assertTrue(
+            "PeopleViewModel must pause background library scans while PeopleScreen is stopped via isPeopleScreenActiveFlow",
+            peopleVmText.contains("isPeopleScreenActiveFlow")
+        )
+        val rankPhotosBlock = peopleVmText.substringAfter("suspend fun rankReassignCandidatesForSelectedPhotos(")
+            .substringBefore("suspend fun rankReassignCandidatesForFace(")
+        assertTrue(
+            "rankReassignCandidatesForSelectedPhotos must execute off the Main thread via withContext(Dispatchers.Default)",
+            rankPhotosBlock.contains("withContext(Dispatchers.Default)")
+        )
+        val rankFaceBlock = peopleVmText.substringAfter("suspend fun rankReassignCandidatesForFace(")
+            .substringBefore("private fun rankReassignCandidatesForEmbeddings(")
+        assertTrue(
+            "rankReassignCandidatesForFace must execute off the Main thread via withContext(Dispatchers.Default)",
+            rankFaceBlock.contains("withContext(Dispatchers.Default)")
+        )
+
+        val mgrText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/data/repository/ai/SmartRecognitionManager.kt"
+        ).readText()
+        val uncertainSingleBlock = mgrText.substringAfter("suspend fun getUncertainFacesForPerson(")
+            .substringBefore("suspend fun getPersonIdsWithUncertainFaces(")
+        assertTrue(
+            "getUncertainFacesForPerson must load BLOB-free UncertainAuditFaceRow via getUncertainAuditFacesForPersons",
+            uncertainSingleBlock.contains("getUncertainAuditFacesForPersons(")
+        )
+        val uncertainBatchBlock = mgrText.substringAfter("suspend fun getPersonIdsWithUncertainFaces(")
+            .substringBefore("suspend fun confirmUncertainFaceForPerson(")
+        assertFalse(
+            "getPersonIdsWithUncertainFaces must use face-count-budgeted batches instead of fixed eligible.chunked(24)",
+            uncertainBatchBlock.contains("eligible.chunked(24)")
+        )
+        val teachNotFaceBlock = mgrText.substringAfter("suspend fun teachNotAFaceAndIgnoreSimilar(")
+            .substringBefore("suspend fun removeIgnoredSignature(")
+        assertFalse(
+            "teachNotAFaceAndIgnoreSimilar must page background_face_memory instead of unpaged getAllBackgroundFaceMemories()",
+            teachNotFaceBlock.contains("getAllBackgroundFaceMemories()")
+        )
+
+        val navGraphText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/navigation/LuminaNavGraph.kt"
+        ).readText()
+        val openPersonBlock = navGraphText.substringAfter("onOpenPerson = { personId ->")
+            .substringBefore("lastViewedPersonId =")
+        assertTrue(
+            "LuminaNavGraph onOpenPerson must dispatch thumbnail prefetch asynchronously off Main thread",
+            openPersonBlock.contains("Dispatchers.Default")
+        )
+    }
 }

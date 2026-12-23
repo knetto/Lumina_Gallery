@@ -124,9 +124,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -205,9 +207,11 @@ import com.luminagallery.drive.ui.components.revealItemForReturnMorph
 import com.luminagallery.drive.ui.screens.viewer.drawCameraFocusBrackets
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -784,12 +788,14 @@ fun PeopleScreen(
                     }
                 }
 
-                // Live scan status banner (shown while scanning, paused by user, or if remaining unindexed items exist)
+                // Live scan status banner (collects high-frequency scanProgress locally so per-photo
+                // progress ticks never recompose the entire PeopleScreen avatar grid!)
                 val prog = uiState.progress
                 if (prog.isIndexing || prog.isDownloadingModels || prog.remainingPhotos > 0 || prog.isPausedByUser) {
                     item(key = "smart_scan_banner", span = { GridItemSpan(maxLineSpan) }) {
+                        val liveProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
                         SmartScanProgressBanner(
-                            progress = prog,
+                            progress = liveProgress,
                             onScanAll = startBackgroundScan,
                             onPause = viewModel::pauseScan
                         )
@@ -1426,8 +1432,19 @@ fun PeopleScreen(
         val kindPlural = if (allPets) "pets" else "people"
         val kindSingular = if (allPets) "pet" else "person"
 
-        val existingCandidates = remember(modalKey, uiState.visiblePersons, uiState.singlePhotoPersons) {
-            if (sameKind) viewModel.rankCombineCandidatesForPersons(sourceIds) else emptyList()
+        val existingCandidates by produceState<List<CombineCandidateUi>>(
+            initialValue = emptyList(),
+            key1 = modalKey,
+            key2 = sameKind,
+            key3 = uiState.visiblePersons.size + uiState.singlePhotoPersons.size
+        ) {
+            value = if (sameKind) {
+                withContext(Dispatchers.Default) {
+                    viewModel.rankCombineCandidatesForPersons(sourceIds)
+                }
+            } else {
+                emptyList()
+            }
         }
         val hasStrongExisting = remember(existingCandidates) {
             existingCandidates.firstOrNull()?.tier == FaceClusteringEngine.CombineMatchTier.STRONG
@@ -1744,8 +1761,15 @@ fun PeopleScreen(
 
     // Combine Single Selected Person via AI-ranked high-to-low avatar picker (HyperOS Spring Modal)
     combineSingleSourcePerson?.let { source ->
-        val candidates = remember(uiState.visiblePersons, uiState.singlePhotoPersons, source.personId, source.entityKind) {
-            viewModel.rankCombineCandidatesForPerson(source.personId)
+        val candidates by produceState<List<CombineCandidateUi>>(
+            initialValue = emptyList(),
+            key1 = source.personId,
+            key2 = source.entityKind,
+            key3 = uiState.visiblePersons.size + uiState.singlePhotoPersons.size
+        ) {
+            value = withContext(Dispatchers.Default) {
+                viewModel.rankCombineCandidatesForPerson(source.personId)
+            }
         }
         var selectedTarget by remember(source.personId) { mutableStateOf<CombineCandidateUi?>(null) }
         var dropdownExpanded by remember(source.personId) { mutableStateOf(true) }
@@ -2376,7 +2400,7 @@ private fun PeopleReviewDeckCard(
     // Persist exit direction & first-card identity OUTSIDE AnimatedContent so switching between
     // Merge and PossibleMatch cards animates in place without resetting the tap guard to 0ms.
     var lastExitDirection by remember { mutableStateOf(-1) }
-    var initialCardKey by remember { mutableStateOf<String?>(null) }
+    val initialCardKeyHolder = remember { arrayOfNulls<String>(1) }
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -2418,11 +2442,11 @@ private fun PeopleReviewDeckCard(
         ) { displayed ->
             val cardKey = displayed.deckKey
             val isInitialCard = remember(cardKey) {
-                if (initialCardKey == null) {
-                    initialCardKey = cardKey
+                if (initialCardKeyHolder[0] == null) {
+                    initialCardKeyHolder[0] = cardKey
                     true
                 } else {
-                    initialCardKey == cardKey
+                    initialCardKeyHolder[0] == cardKey
                 }
             }
             val shownAtUptimeMs = remember(cardKey) {
@@ -2490,7 +2514,7 @@ internal fun MergeSuggestionCard(
     // Track last action direction so "Combine" and "Not the same" each have a crisp, intuitive exit:
     //  +1 = Combine (glides right with subtle merge scale), -1 = Not the same (dismisses left)
     var lastExitDirection by remember { mutableStateOf(-1) }
-    var firstSeenPairKey by remember { mutableStateOf<String?>(null) }
+    val firstSeenPairKeyHolder = remember { arrayOfNulls<String>(1) }
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -2532,11 +2556,11 @@ internal fun MergeSuggestionCard(
         ) { displayed ->
             val pairKey = FaceClusteringEngine.canonicalPairKey(displayed.target.personId, displayed.source.personId)
             val isInitialCard = remember(pairKey) {
-                if (firstSeenPairKey == null) {
-                    firstSeenPairKey = pairKey
+                if (firstSeenPairKeyHolder[0] == null) {
+                    firstSeenPairKeyHolder[0] = pairKey
                     true
                 } else {
-                    firstSeenPairKey == pairKey
+                    firstSeenPairKeyHolder[0] == pairKey
                 }
             }
             val shownAtUptimeMs = remember(pairKey) {
@@ -3010,6 +3034,7 @@ private fun BoxFaceCropAvatar(
         }
         ImageRequest.Builder(context)
             .data(data)
+            .size(256)
             .crossfade(true)
             .build()
     }
@@ -3312,11 +3337,8 @@ internal fun PersonFullPhotoPreviewDialog(
     val scope = rememberCoroutineScope()
     val dialogReveal = remember { Animatable(0f) }
     var isDismissing by remember { mutableStateOf(false) }
-    val allPersonsById by appContainer.smartRecognitionManager.allPersonsFlow
-        .collectAsStateWithLifecycle(initialValue = emptyList())
-    val personsNameMap = remember(allPersonsById) {
-        allPersonsById.associate { it.personId to it.name }
-    }
+    val personsNameMap by appContainer.smartRecognitionManager.personNamesByIdFlow
+        .collectAsStateWithLifecycle()
     val activePersonBlue = Color(0xFF3B8BFF)
     val otherFaceGray = Color(0xFFA8B0BC)
 
@@ -3336,9 +3358,15 @@ internal fun PersonFullPhotoPreviewDialog(
     var activePersonIndex by remember(people, initialPersonIndex) {
         mutableIntStateOf(initialPersonIndex.coerceIn(0, people.lastIndex))
     }
-    val activePerson = people[activePersonIndex]
-    val photos = remember(activePerson.personId, activePerson.photoIds) {
-        getPhotosForPerson(activePerson)
+    val activePerson = people.getOrNull(activePersonIndex) ?: people.first()
+    val photos by produceState<List<MediaItem>>(
+        initialValue = emptyList(),
+        key1 = activePerson.personId,
+        key2 = activePerson.photoIds
+    ) {
+        value = withContext(Dispatchers.Default) {
+            getPhotosForPerson(activePerson)
+        }
     }
 
     Dialog(
@@ -3401,22 +3429,20 @@ internal fun PersonFullPhotoPreviewDialog(
                     }
                 }
             } else {
+                key(activePerson.personId) {
                 val pagerState = rememberPagerState(
                     initialPage = 0,
                     pageCount = { photos.size }
                 )
-                LaunchedEffect(activePerson.personId) {
-                    pagerState.scrollToPage(0)
-                }
 
                 HorizontalPager(
                     state = pagerState,
-                    key = { idx -> "${activePerson.personId}_${photos[idx].id}" },
+                    key = { idx -> "${activePerson.personId}_${photos.getOrNull(idx)?.id ?: idx}" },
                     modifier = Modifier
                         .fillMaxSize()
                         .blockSystemEdgeBackHorizontalScroll()
                 ) { pageIdx ->
-                    val item = photos[pageIdx]
+                    val item = photos.getOrNull(pageIdx) ?: return@HorizontalPager
                     val pageScope = rememberCoroutineScope()
                     val scaleAnim = remember(item.id) { Animatable(1f) }
                     val panXAnim = remember(item.id) { Animatable(0f) }
@@ -3452,7 +3478,7 @@ internal fun PersonFullPhotoPreviewDialog(
                     }
 
                     val pageFaces by remember(item.id) {
-                        appContainer.smartRecognitionManager.observeFacesForPhoto(item.id)
+                        appContainer.smartRecognitionManager.observeFaceBoxesForPhoto(item.id)
                     }.collectAsStateWithLifecycle(initialValue = emptyList())
                     var intrinsicSize by remember(item.id) {
                         val fw = (item.effectiveWidth ?: 0).toFloat()
@@ -3683,7 +3709,7 @@ internal fun PersonFullPhotoPreviewDialog(
                             )
                             val datePart = currentPhoto?.fullDateLabel?.takeIf { it.isNotBlank() }
                             val metaLine = buildString {
-                                append("${pagerState.currentPage + 1} of ${photos.size}")
+                                append("${(pagerState.currentPage + 1).coerceAtMost(photos.size)} of ${photos.size}")
                                 if (datePart != null) append(" · $datePart")
                             }
                             Text(
@@ -3695,6 +3721,7 @@ internal fun PersonFullPhotoPreviewDialog(
                             )
                         }
                     }
+                }
                 }
             }
 
@@ -3875,9 +3902,13 @@ private fun TeachAiReviewSheet(
     onNegative: (TeachAiReviewItemUi) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val active = items.firstOrNull()
+    if (active == null) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptic = LocalHapticFeedback.current
-    val active = items.firstOrNull() ?: return
     var showZoomInspector by remember(active.id) { mutableStateOf(false) }
 
     val titleText = when (active) {
@@ -3887,12 +3918,18 @@ private fun TeachAiReviewSheet(
         is TeachAiReviewItemUi.SuspiciousUnnamed -> "Is this a real person?"
     }
     val subText = when (active) {
-        is TeachAiReviewItemUi.MergePair ->
-            "${items.size} left · Combine ${active.suggestion.target.photoCount} + ${active.suggestion.source.photoCount} photos (${(active.suggestion.similarity * 100f).roundToInt().coerceIn(1, 99)}%)"
-        is TeachAiReviewItemUi.PossibleMatch ->
-            "${items.size} left · ${(active.similarity * 100f).roundToInt().coerceIn(1, 99)}% match"
-        is TeachAiReviewItemUi.UncertainOutlier ->
-            "${items.size} left · low confidence (${(active.similarity * 100f).roundToInt().coerceIn(1, 99)}%)"
+        is TeachAiReviewItemUi.MergePair -> {
+            val pct = ((active.suggestion.similarity.takeIf { it.isFinite() } ?: 0f) * 100f).roundToInt().coerceIn(1, 99)
+            "${items.size} left · Combine ${active.suggestion.target.photoCount} + ${active.suggestion.source.photoCount} photos ($pct%)"
+        }
+        is TeachAiReviewItemUi.PossibleMatch -> {
+            val pct = ((active.similarity.takeIf { it.isFinite() } ?: 0f) * 100f).roundToInt().coerceIn(1, 99)
+            "${items.size} left · $pct% match"
+        }
+        is TeachAiReviewItemUi.UncertainOutlier -> {
+            val pct = ((active.similarity.takeIf { it.isFinite() } ?: 0f) * 100f).roundToInt().coerceIn(1, 99)
+            "${items.size} left · low confidence ($pct%)"
+        }
         is TeachAiReviewItemUi.SuspiciousUnnamed ->
             "${items.size} left · low-clarity 1-photo detection"
     }

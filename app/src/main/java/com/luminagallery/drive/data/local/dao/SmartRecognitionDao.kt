@@ -124,6 +124,17 @@ data class UncertainAuditFaceRow(
 
 data class ReviewIndexRow(val itemId: String, val isDriveItem: Boolean, val labelsCsv: String)
 
+data class FaceBoxRow(
+    val itemId: String,
+    val faceId: String,
+    val personId: String?,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float,
+    val isExcludedByUser: Boolean
+)
+
 data class EventParticipant(val itemId: String, val personId: String, val photoEpochMs: Long)
 
 data class RecoveryFrameRow(
@@ -374,6 +385,28 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM detected_faces WHERE itemId = :itemId AND isExcludedByUser = 0")
     fun observeFacesForPhoto(itemId: String): Flow<List<DetectedFaceEntity>>
 
+    @Query(
+        "SELECT itemId, faceId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom, isExcludedByUser " +
+            "FROM detected_faces WHERE itemId = :itemId AND isExcludedByUser = 0"
+    )
+    fun observeFaceBoxesForPhoto(itemId: String): Flow<List<FaceBoxRow>>
+
+    @Query(
+        "SELECT itemId, faceId, personId, bboxLeft, bboxTop, bboxRight, bboxBottom, isExcludedByUser " +
+            "FROM detected_faces WHERE itemId IN (:itemIds)"
+    )
+    suspend fun getFaceBoxesForPhotos(itemIds: List<String>): List<FaceBoxRow>
+
+    @Query(
+        "SELECT cropPath FROM detected_faces " +
+            "WHERE personId = :personId AND isExcludedByUser = 0 AND cropPath IS NOT NULL AND cropPath != '' " +
+            "ORDER BY qualityScore DESC LIMIT :limit"
+    )
+    suspend fun getTopCropPathsForPerson(personId: String, limit: Int = 4): List<String>
+
+    @Query("SELECT DISTINCT itemId FROM detected_faces WHERE personId = :personId AND isExcludedByUser = 0")
+    suspend fun getItemIdsForPerson(personId: String): List<String>
+
     @Query("SELECT * FROM detected_faces WHERE itemId IN (:itemIds)")
     suspend fun getFacesForPhotos(itemIds: List<String>): List<DetectedFaceEntity>
 
@@ -488,6 +521,9 @@ interface SmartRecognitionDao {
 
     @Query("SELECT * FROM photo_smart_index WHERE itemId = :itemId LIMIT 1")
     suspend fun getSmartIndexForPhoto(itemId: String): PhotoSmartIndexEntity?
+
+    @Query("SELECT * FROM photo_smart_index WHERE itemId IN (:itemIds)")
+    suspend fun getSmartIndexForItems(itemIds: List<String>): List<PhotoSmartIndexEntity>
 
     @Query("""UPDATE photo_smart_index SET faceCount = (
         SELECT COUNT(*) FROM detected_faces f LEFT JOIN person_clusters p ON p.personId = f.personId

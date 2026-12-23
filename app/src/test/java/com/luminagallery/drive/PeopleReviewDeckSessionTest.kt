@@ -10,8 +10,12 @@ import com.luminagallery.drive.ui.screens.people.FrozenReviewDeckState
 import com.luminagallery.drive.ui.screens.people.PeopleReviewDeckEngine
 import com.luminagallery.drive.ui.screens.people.PeopleReviewDeckItem
 import com.luminagallery.drive.ui.screens.people.TeachAiReviewItemUi
+import com.luminagallery.drive.ui.screens.people.computeFittedFaceRect
+import com.luminagallery.drive.ui.screens.people.intersectSmallSet
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -324,5 +328,36 @@ class PeopleReviewDeckSessionTest {
         )
         assertEquals(listOf(newCard.deckKey), state.activeItems.map { it.deckKey })
         assertFalse(state.batchCompleted)
+    }
+
+    @Test
+    fun computeFittedFaceRect_rejectsNaNInfiniteAndInvertedBoxes() {
+        assertNull(computeFittedFaceRect(400f, 300f, 1000f, 1000f, Float.NaN, 0.1f, 0.5f, 0.5f))
+        assertNull(computeFittedFaceRect(400f, 300f, 1000f, 1000f, 0.1f, Float.POSITIVE_INFINITY, 0.5f, 0.5f))
+        assertNull(computeFittedFaceRect(Float.NaN, 300f, 1000f, 1000f, 0.1f, 0.1f, 0.5f, 0.5f))
+        assertNull(computeFittedFaceRect(400f, 300f, 1000f, 1000f, 0.6f, 0.2f, 0.4f, 0.5f))
+        assertNull(computeFittedFaceRect(400f, 300f, 1000f, 1000f, 0.2f, 0.6f, 0.5f, 0.6f))
+        assertNull(computeFittedFaceRect(0f, 300f, 1000f, 1000f, 0.2f, 0.2f, 0.5f, 0.5f))
+
+        val valid = computeFittedFaceRect(400f, 300f, 1000f, 1000f, 0.2f, 0.1f, 0.6f, 0.5f)
+        assertNotNull(valid)
+        // Image is 1:1 fitted into 400x300 -> drawn 300x300 centered at offsetX = 50, offsetY = 0
+        assertEquals(110f, valid!!.left, 0.01f)
+        assertEquals(30f, valid.top, 0.01f)
+        assertEquals(120f, valid.width, 0.01f)
+        assertEquals(120f, valid.height, 0.01f)
+    }
+
+    @Test
+    fun intersectSmallSet_matchesExactIntersectionRegardlessOfOperandSizes() {
+        val big = (1..1000).map { "p$it" }.toHashSet()
+        val smallDisjoint = setOf("x1", "x2", "x3")
+        val smallOverlap = setOf("p5", "p999", "missing")
+
+        assertTrue(intersectSmallSet(big, smallDisjoint).isEmpty())
+        assertTrue(intersectSmallSet(smallDisjoint, big).isEmpty())
+        assertTrue(intersectSmallSet(emptySet(), big).isEmpty())
+        assertEquals(setOf("p5", "p999"), intersectSmallSet(big, smallOverlap))
+        assertEquals(setOf("p5", "p999"), intersectSmallSet(smallOverlap, big))
     }
 }
