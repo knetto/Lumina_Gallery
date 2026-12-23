@@ -285,13 +285,18 @@ object PersonMemoryEngine {
             .take(maxExcludedCount)
 
         // Never keep a positive anchor that overlaps an explicit exclusion for the same memory & photo
+        // (including whole-photo manual tags when the user explicitly excludes that whole-photo tag!).
         val excludedByItem = dedupExcluded.groupBy { it.itemId }
         val filteredPositive = rawPositive.filter { pos ->
             val posBox = pos.toFaceBox()
             val exclList = excludedByItem[pos.itemId].orEmpty()
             exclList.none { excl ->
-                !posBox.isLegacyWholePhotoPlaceholder &&
-                    isSameFaceLocation(posBox, excl.toFaceBox(), singleFaceInPhoto = false)
+                val exclBox = excl.toFaceBox()
+                if (posBox.isLegacyWholePhotoPlaceholder) {
+                    exclBox.isLegacyWholePhotoPlaceholder
+                } else {
+                    isSameFaceLocation(posBox, exclBox, singleFaceInPhoto = false)
+                }
             }
         }
 
@@ -501,7 +506,7 @@ object PersonMemoryEngine {
                         winner.key in userAssignedVotes ||
                         clusterFaces.size < 8
                     )
-                if (hasStrongSupport && winner != null && winner.value.toFloat() / totalAnchored.toFloat() >= 0.60f) {
+                if (hasStrongSupport && winner.value.toFloat() / totalAnchored.toFloat() >= 0.60f) {
                     clusterToMemory[cluster.personId] = winner.key
                 }
             }

@@ -1441,7 +1441,7 @@ internal fun ViewerFaceHighlightOverlay(
     } ?: imageRect
 
     val pulseTransition = rememberInfiniteTransition(label = "faceOverlayPulse")
-    val pulsePhase by pulseTransition.animateFloat(
+    val pulsePhaseState = pulseTransition.animateFloat(
         initialValue = 0.45f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -1450,7 +1450,7 @@ internal fun ViewerFaceHighlightOverlay(
         ),
         label = "facePulseAlpha"
     )
-    val shimmerPhase by pulseTransition.animateFloat(
+    val shimmerPhaseState = pulseTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -1785,7 +1785,10 @@ internal fun ViewerFaceHighlightOverlay(
             )
         )
         // 1. Pro Camera Focus Brackets (People — 0 ms instant, zero smudge) + Clean Rim-Only Whole-Pet Shimmer
+        // Read animated phases ONLY inside Canvas draw scope so the overlay never recomposes at 60-120fps!
         Canvas(modifier = Modifier.fillMaxSize()) {
+            val pulsePhase = pulsePhaseState.value
+            val shimmerPhase = shimmerPhaseState.value
             for (item in orderedLocalizedFaces) {
                 val r = FaceOverlayGeometry.mapNormalizedBoxToScreen(item.normalizedBox, effectiveImageRect)
                 if (r.width < 4f || r.height < 4f) continue
@@ -2897,15 +2900,12 @@ internal fun FaceRescanLinkBottomSheet(
             // Create brand-new person/pet directly from typed name
             val trimmed = searchText.trim()
             if (trimmed.isNotEmpty()) {
-                val kindOptions = listOf(
-                    PersonClusterEntity.KIND_HUMAN to "Person",
-                    PersonClusterEntity.KIND_PET_DOG to "Dog",
-                    PersonClusterEntity.KIND_PET_CAT to "Cat",
-                    PersonClusterEntity.KIND_PET_RABBIT to "Rabbit",
-                    PersonClusterEntity.KIND_PET_GUINEA_PIG to "Guinea Pig",
-                    PersonClusterEntity.KIND_PET_SMALL to "Small pet",
-                    PersonClusterEntity.KIND_PET_BIRD to "Bird"
-                )
+                val kindOptions = buildList {
+                    add(PersonClusterEntity.KIND_HUMAN to "Person")
+                    PetRecognitionEngine.PetSpecies.entries.forEach { sp ->
+                        add(sp.entityKind to sp.displayLabel)
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier

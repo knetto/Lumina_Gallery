@@ -67,6 +67,7 @@ class PreferencesManager(private val context: Context) {
             stripLocationOnShare = true,
             lockHiddenAlbums = prefs[KEY_LOCK_HIDDEN_ALBUMS] ?: false,
             skipYoungChildrenInPeople = prefs[KEY_SKIP_YOUNG_CHILDREN_IN_PEOPLE] ?: false,
+            enabledPetSpecies = decodeEnabledPetSpecies(prefs[KEY_ENABLED_PET_SPECIES]),
             qwenSceneReasoningEnabled = prefs[KEY_QWEN_SCENE_REASONING_ENABLED] ?: false,
             qwenChargingOnly = prefs[KEY_QWEN_CHARGING_ONLY] ?: true,
             adaFaceEnabled = prefs[KEY_ADAFACE_ENABLED],
@@ -343,6 +344,23 @@ class PreferencesManager(private val context: Context) {
             prefs[KEY_STRIP_LOCATION_ON_SHARE] = true
             prefs[KEY_LOCK_HIDDEN_ALBUMS] = synced.lockHiddenAlbums
             prefs[KEY_SKIP_YOUNG_CHILDREN_IN_PEOPLE] = synced.skipYoungChildrenInPeople
+            prefs[KEY_ENABLED_PET_SPECIES] = encodeEnabledPetSpecies(synced.enabledPetSpecies)
+        }
+    }
+
+    suspend fun setEnabledPetSpecies(enabled: Set<String>) {
+        val sanitized = enabled.filterTo(LinkedHashSet()) { it in UserPreferences.ALL_PET_SPECIES }
+        context.galleryDataStore.edit { prefs ->
+            prefs[KEY_ENABLED_PET_SPECIES] = encodeEnabledPetSpecies(sanitized)
+        }
+    }
+
+    suspend fun setPetSpeciesEnabled(entityKind: String, enabled: Boolean) {
+        if (entityKind !in UserPreferences.ALL_PET_SPECIES) return
+        context.galleryDataStore.edit { prefs ->
+            val current = decodeEnabledPetSpecies(prefs[KEY_ENABLED_PET_SPECIES]).toMutableSet()
+            if (enabled) current.add(entityKind) else current.remove(entityKind)
+            prefs[KEY_ENABLED_PET_SPECIES] = encodeEnabledPetSpecies(current)
         }
     }
 
@@ -412,6 +430,32 @@ class PreferencesManager(private val context: Context) {
         const val MIN_ALBUM_GRID_COLUMNS = 2
         const val MAX_ALBUM_GRID_COLUMNS = 5
 
+        /**
+         * Encodes a set of enabled pet `entityKind` constants to a stable CSV string.
+         * An explicitly empty set encodes as `""` (distinct from a missing/null preference,
+         * which restores [UserPreferences.DEFAULT_ENABLED_PET_SPECIES]).
+         */
+        fun encodeEnabledPetSpecies(enabled: Set<String>): String =
+            UserPreferences.ALL_PET_SPECIES
+                .filter { it in enabled }
+                .joinToString(",")
+
+        /**
+         * Decodes a persisted CSV string into enabled pet `entityKind` constants:
+         * - `null` (never customized yet) -> [UserPreferences.DEFAULT_ENABLED_PET_SPECIES]
+         * - `""` / blank (user explicitly disabled all pets) -> `emptySet()`
+         */
+        fun decodeEnabledPetSpecies(raw: String?): Set<String> {
+            if (raw == null) return UserPreferences.DEFAULT_ENABLED_PET_SPECIES
+            if (raw.isBlank()) return emptySet()
+            val out = LinkedHashSet<String>()
+            for (token in raw.split(',')) {
+                val clean = token.trim()
+                if (clean in UserPreferences.ALL_PET_SPECIES) out.add(clean)
+            }
+            return out
+        }
+
         private val KEY_MAX_CACHE_MB = intPreferencesKey("max_cache_mb")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
@@ -438,6 +482,7 @@ class PreferencesManager(private val context: Context) {
         private val KEY_STRIP_LOCATION_ON_SHARE = booleanPreferencesKey("strip_location_on_share")
         private val KEY_LOCK_HIDDEN_ALBUMS = booleanPreferencesKey("lock_hidden_albums")
         private val KEY_SKIP_YOUNG_CHILDREN_IN_PEOPLE = booleanPreferencesKey("skip_young_children_in_people")
+        private val KEY_ENABLED_PET_SPECIES = stringPreferencesKey("enabled_pet_species_csv")
         private val KEY_QWEN_SCENE_REASONING_ENABLED = booleanPreferencesKey("qwen_scene_reasoning_enabled")
         private val KEY_QWEN_CHARGING_ONLY = booleanPreferencesKey("qwen_charging_only")
         private val KEY_ADAFACE_ENABLED = booleanPreferencesKey("adaface_enabled")

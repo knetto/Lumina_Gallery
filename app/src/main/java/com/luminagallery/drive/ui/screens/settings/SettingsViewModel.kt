@@ -170,11 +170,11 @@ class SettingsViewModel(
         combine(
             smartRecognitionManager.allPersonsFlow,
             preferencesManager.preferencesFlow
-        ) { persons, prefs -> persons to prefs.skipYoungChildrenInPeople },
+        ) { persons, prefs -> Triple(persons, prefs.skipYoungChildrenInPeople, prefs.enabledPetSpecies) },
         smartRecognitionManager.allActiveLightFacesFlow,
         ocrIndexerManager.progress,
         extrasRepository.ocrTextMapFlow
-    ) { smartProg, (persons, skipYoungChildren), faces, ocrProg, ocrMap ->
+    ) { smartProg, (persons, skipYoungChildren, enabledPetSpecies), faces, ocrProg, ocrMap ->
         val photoCountByPerson = HashMap<String, MutableSet<String>>(persons.size)
         for (f in faces) {
             val pid = f.personId ?: continue
@@ -185,6 +185,7 @@ class SettingsViewModel(
         for (p in persons) {
             if (p.isHidden) continue
             if (skipYoungChildren && p.isInfantOrToddler && p.name.isBlank() && !p.isFavorite) continue
+            if (p.isPet && p.entityKind !in enabledPetSpecies && p.name.isBlank() && !p.isFavorite) continue
             val count = photoCountByPerson[p.personId]?.size ?: 0
             if (count <= 0) continue
             if (!PetRecognitionEngine.shouldDisplayCluster(p.entityKind, count, p.name.isNotBlank(), p.isFavorite)) {
@@ -663,8 +664,9 @@ class SettingsViewModel(
             credentialStore.clearGoogleSignInSession()
             credentialStore.clearImportedCredentials()
             tokenManager.invalidate()
-            // Purge all Drive account data, offline downloads, and Drive thumbnails so the previous
-            // Google account's private metadata never lingers after sign-out.
+            // Purge all Drive account data, Drive smart-recognition faces/clusters, offline downloads,
+            // and Drive thumbnails so the previous Google account's private metadata never lingers!
+            smartRecognitionManager.clearDriveAccountSmartData()
             repository.clearDriveAccountData()
             offlineMediaManager.clearAllOffline()
             coilCacheManager.clearThumbnailCache()
@@ -815,6 +817,32 @@ class SettingsViewModel(
         }
     }
 
+    fun setPetSpeciesEnabled(entityKind: String, enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesManager.setPetSpeciesEnabled(entityKind, enabled)
+            if (enabled && entityKind !in UserPreferences.DEFAULT_ENABLED_PET_SPECIES) {
+                val label = when (PetRecognitionEngine.PetSpecies.fromEntityKind(entityKind)) {
+                    PetRecognitionEngine.PetSpecies.BIRD -> "Pet Birds"
+                    PetRecognitionEngine.PetSpecies.HORSE -> "Horses & Ponies"
+                    PetRecognitionEngine.PetSpecies.REPTILE -> "Reptiles & Turtles"
+                    else -> PetRecognitionEngine.PetSpecies.labelForEntityKind(entityKind)
+                }
+                snackbarFlow.value = "$label enabled · rebuild index below to group older photos"
+            }
+        }
+    }
+
+    fun setEnabledPetSpecies(enabled: Set<String>) {
+        viewModelScope.launch {
+            preferencesManager.setEnabledPetSpecies(enabled)
+            snackbarFlow.value = when {
+                enabled.isEmpty() -> "Pet grouping paused · all 75+ animals remain searchable"
+                enabled == UserPreferences.DEFAULT_ENABLED_PET_SPECIES -> "Restored default pets"
+                else -> null
+            }
+        }
+    }
+
     fun checkForUpdatesManually() {
         viewModelScope.launch {
             when (val result = appUpdateManager.checkForUpdate(manual = true)) {
@@ -853,8 +881,10 @@ class SettingsViewModel(
             preferencesManager.setExternalGallery(defaults.externalGalleryPackage, defaults.externalGalleryLabel)
             preferencesManager.setAutoCheckUpdates(defaults.autoCheckUpdates)
             preferencesManager.setSkipYoungChildrenInPeople(defaults.skipYoungChildrenInPeople)
+            preferencesManager.setEnabledPetSpecies(defaults.enabledPetSpecies)
             preferencesManager.setQwenSceneReasoningEnabled(defaults.qwenSceneReasoningEnabled)
             preferencesManager.setAdaFaceEnabled(false)
+            preferencesManager.setLvFaceVerifierEnabled(defaults.lvFaceVerifierEnabled)
             preferencesManager.setDeveloperAiDiagnostics(false)
             smartRecognitionManager.clearDeveloperAiAuditSnapshot()
             aiAuditStatusFlow.value = null

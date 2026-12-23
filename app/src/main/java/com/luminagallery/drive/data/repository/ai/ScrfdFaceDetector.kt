@@ -517,6 +517,10 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
     private var inputBuffers640: InputBuffers? = null
     private var inputBuffers320: InputBuffers? = null
     private var groupBuffers: InputBuffers? = null
+    private var reusableHalfBitmap: Bitmap? = null
+    private var reusableHalfCanvas: Canvas? = null
+    private val reusableHalfDst = Rect()
+    private val reusableHalfPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     private fun buffersForSize(inputSize: Int): InputBuffers = if (inputSize == HALF_INPUT_SIZE) {
         inputBuffers320 ?: InputBuffers(HALF_INPUT_SIZE).also { inputBuffers320 = it }
@@ -643,12 +647,19 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
             if (maxOf(source.width, source.height) > effContentSize * 2) {
                 val halfW = (source.width / 2).coerceAtLeast(1)
                 val halfH = (source.height / 2).coerceAtLeast(1)
-                val preScaled = Bitmap.createScaledBitmap(source, halfW, halfH, true)
-                try {
-                    work.canvas.drawBitmap(preScaled, null, dst, work.paint)
-                } finally {
-                    if (preScaled !== source) preScaled.recycle()
+                val halfBmp = reusableHalfBitmap?.takeIf {
+                    !it.isRecycled && it.width == halfW && it.height == halfH
+                } ?: run {
+                    reusableHalfBitmap?.recycle()
+                    Bitmap.createBitmap(halfW, halfH, Bitmap.Config.ARGB_8888).also {
+                        reusableHalfBitmap = it
+                        reusableHalfCanvas = Canvas(it)
+                    }
                 }
+                val halfCanvas = reusableHalfCanvas ?: Canvas(halfBmp).also { reusableHalfCanvas = it }
+                reusableHalfDst.set(0, 0, halfW, halfH)
+                halfCanvas.drawBitmap(source, null, reusableHalfDst, reusableHalfPaint)
+                work.canvas.drawBitmap(halfBmp, null, dst, work.paint)
             } else {
                 work.canvas.drawBitmap(source, null, dst, work.paint)
             }
@@ -783,6 +794,9 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
     fun releaseGroupBuffers() {
         groupBuffers?.bitmap?.recycle()
         groupBuffers = null
+        reusableHalfBitmap?.recycle()
+        reusableHalfBitmap = null
+        reusableHalfCanvas = null
     }
 
     @Synchronized
@@ -796,6 +810,9 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         inputBuffers320 = null
         groupBuffers?.bitmap?.recycle()
         groupBuffers = null
+        reusableHalfBitmap?.recycle()
+        reusableHalfBitmap = null
+        reusableHalfCanvas = null
     }
 
     companion object {

@@ -20,6 +20,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.luminagallery.drive.LuminaApplication
@@ -186,11 +187,15 @@ class SmartLibraryScanWorker(
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 val pausedByUser = smartRecognitionManager.isScanPausedByUser
+                val cancelledByApp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    stopReason == WorkInfo.STOP_REASON_CANCELLED_BY_APP
                 if (pausedByUser) {
                     cancelNotification(applicationContext)
-                } else if (smartRecognitionManager.isFullLibraryScanPending) {
+                } else if (!cancelledByApp && smartRecognitionManager.isFullLibraryScanPending) {
                     // Android JobScheduler / HyperOS stopped us while the screen was off — arm an
                     // immediate continuation slice + charging watchdog so overnight scan NEVER stalls!
+                    // Skip when STOP_REASON_CANCELLED_BY_APP (e.g. ExistingWorkPolicy.REPLACE) so we
+                    // never race and enqueue a duplicate continuation slice!
                     SmartScanScheduler.scheduleContinuationSlice(
                         context = applicationContext,
                         wifiOnly = requireWifi,

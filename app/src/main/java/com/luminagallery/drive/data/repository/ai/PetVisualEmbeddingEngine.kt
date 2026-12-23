@@ -152,16 +152,18 @@ class PetVisualEmbeddingEngine(private val context: Context) {
 
     fun onModelPackUpdated() {
         synchronized(inferenceLock) {
-            val desired = activeModelAssetName
-            if (dinoSession != null && loadedDinoModelName != desired) {
-                runCatching { dinoSession?.close() }
-                dinoSession = null
-                loadedDinoModelName = null
-                tokenScratch = null
-                dinoSupportsDynamicBatch = null
-            }
-            if (dinoSession == null) {
-                dinoInitAttempted = false
+            synchronized(humanDinoLock) {
+                val desired = activeModelAssetName
+                if (dinoSession != null && loadedDinoModelName != desired) {
+                    runCatching { dinoSession?.close() }
+                    dinoSession = null
+                    loadedDinoModelName = null
+                    tokenScratch = null
+                    dinoSupportsDynamicBatch = null
+                }
+                if (dinoSession == null) {
+                    dinoInitAttempted = false
+                }
             }
             if (!isOpenNoodleBaseInstalled && openNoodleSession != null) {
                 runCatching { openNoodleSession?.close() }
@@ -1120,19 +1122,22 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     captureTokens: Boolean = false,
                     runMega: Boolean = true
                 ): Triple<FloatArray, FloatArray?, VisionFlippedPairResult>? {
-                    val dinoRes = runVisionFlippedPair(
-                        session = dino,
-                        inName = dinoInputName,
-                        supportsDynamicBatch = dinoSupportsDynamicBatch,
-                        onDynamicBatchDetected = { dinoSupportsDynamicBatch = it },
-                        pixels = pixels,
-                        w = w,
-                        h = h,
-                        pixelAlpha = alpha,
-                        chromaticGains = flipGains,
-                        zeroCenter = true,
-                        captureView0Tokens = captureTokens
-                    ) ?: return null
+                    val dinoRes = synchronized(humanDinoLock) {
+                        val activeDino = dinoSession ?: return@synchronized null
+                        runVisionFlippedPair(
+                            session = activeDino,
+                            inName = dinoInputName,
+                            supportsDynamicBatch = dinoSupportsDynamicBatch,
+                            onDynamicBatchDetected = { dinoSupportsDynamicBatch = it },
+                            pixels = pixels,
+                            w = w,
+                            h = h,
+                            pixelAlpha = alpha,
+                            chromaticGains = flipGains,
+                            zeroCenter = true,
+                            captureView0Tokens = captureTokens
+                        )
+                    } ?: return null
                     val dinoVec = dinoRes.embedding
                     if (!runMega || mega == null) return Triple(dinoVec, dinoVec, dinoRes)
                     val megaVec = runVisionFlippedPair(
@@ -1362,18 +1367,49 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 maskHeight = maskHeight
             )
             val totalFloats = plane * 3
-            val arr = humanDinoFloatArr?.takeIf { it.size == totalFloats }
-                ?: FloatArray(totalFloats).also { humanDinoFloatArr = it }
+            val batchFloats = totalFloats * 2
+            val arr = humanDinoFloatArr?.takeIf { it.size == batchFloats }
+                ?: FloatArray(batchFloats).also { humanDinoFloatArr = it }
+            // Batch-2 horizontal-flip TTA: required on Snapdragon QNN HTP (which freezes symbolic
+            // `batch_size = 2L` for DINOv2-Small INT8) and simultaneously gives left/right pose
+            // invariance for head-and-shoulders / body Re-ID!
             fillDinoNchwArray(arr, 0, pixels, w, h, flipHorizontal = false, pixelAlpha = alpha, chromaticGains = null, useHalfRangeNorm = false)
-            val buf = humanDinoChannels?.takeIf { it.capacity() == totalFloats }
-                ?: ByteBuffer.allocateDirect(totalFloats * Float.SIZE_BYTES)
+            fillDinoNchwArray(arr, totalFloats, pixels, w, h, flipHorizontal = true, pixelAlpha = alpha, chromaticGains = null, useHalfRangeNorm = false)
+            val buf = humanDinoChannels?.takeIf { it.capacity() == batchFloats }
+                ?: ByteBuffer.allocateDirect(batchFloats * Float.SIZE_BYTES)
                     .order(ByteOrder.nativeOrder()).asFloatBuffer().also { humanDinoChannels = it }
+            buf.clear()
+            buf.put(arr, 0, batchFloats)
+            buf.rewind()
+            val env = OrtEnvironment.getEnvironment()
+            val batchResult = runCatching {
+                OnnxTensor.createTensor(env, buf, longArrayOf(2L, 3L, h.toLong(), w.toLong())).use { tensor ->
+                    dino.run(mapOf(dinoInputName to tensor)).use { result ->
+                        val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@runCatching null
+                        val shape = outTensor.info.shape
+                        val dim = if (shape.isNotEmpty()) shape.last().toInt() else expectedDinoDim
+                        if (dim < 64) return@runCatching null
+                        val fb = outTensor.floatBuffer
+                        val remaining = fb.remaining()
+                        if (remaining < dim * 2) return@runCatching null
+                        val tokensPerView = (remaining / 2) / dim
+                        val viewSize = tokensPerView * dim
+                        val view0 = readHumanDinoView(fb, viewSize)
+                        val e0 = extractVisionTokenEmbedding(view0, tokensPerView, dim, w, h, false, alpha, zeroCenter = true)
+                        val view1 = readHumanDinoView(fb, viewSize)
+                        val e1 = extractVisionTokenEmbedding(view1, tokensPerView, dim, w, h, true, alpha, zeroCenter = true)
+                        FaceClusteringEngine.averageNormalizedEmbeddings(listOf(e0, e1))
+                    }
+                }
+            }.getOrNull()?.takeIf { it.size == DINOV2_DIM }
+            if (batchResult != null) return@synchronized batchResult
+            if (isDinoUsingQnnNpu) return@synchronized null
+            // Single-batch fallback only for non-QNN sessions without dynamic batch=2 support
             buf.clear()
             buf.put(arr, 0, totalFloats)
             buf.rewind()
             runCatching {
-                val env = OrtEnvironment.getEnvironment()
-                OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, h.toLong(), w.toLong())).use { tensor ->
+                OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, h.toLong(), w.toLong())).use { tensor ->
                     dino.run(mapOf(dinoInputName to tensor)).use { result ->
                         val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@runCatching null
                         val shape = outTensor.info.shape
@@ -1388,7 +1424,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     }
                 }
             }.onFailure { err ->
-                android.util.Log.w("PetVisualEmbed", "Human DINOv2 single-pass failed: ${err.message}")
+                android.util.Log.w("PetVisualEmbed", "Human DINOv2 fallback failed: ${err.message}")
             }.getOrNull()?.takeIf { it.size == DINOV2_DIM }
         } finally {
             if (prep.ownsBitmap) prep.bitmap.recycle()

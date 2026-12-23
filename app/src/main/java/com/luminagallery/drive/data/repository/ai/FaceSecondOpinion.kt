@@ -21,12 +21,14 @@ internal object FaceSecondOpinion {
         rejectedPairs: Set<String>,
         minSecondOpinionSim: Float = MIN_SECOND_OPINION_SIM,
         minDualConsensusScore: Float = MIN_DUAL_CONSENSUS_SCORE,
+        allowSteepProfile: Boolean = false,
         verify: (String) -> Float?
     ): FaceClusteringEngine.MatchResult? {
         // AdaFace / LVFace second-opinion excels on low-res, blurry, sunglasses & readable background
-        // cameos where the primary backbone misses narrowly; keep youth & extreme side-profiles strict.
-        if (face.ageBand.isYouth || face.isSideProfileOnly || face.embedding.size != 512) return null
-        val isDegradedOrBg = face.isBackgroundPasserby || face.isUnclearBlurryOnly
+        // cameos where the primary backbone misses narrowly; LVFace-S ViT (`allowSteepProfile = true`)
+        // can also verify corroborated 45–62° angled adult faces with a stricter ViT floor.
+        if (face.ageBand.isYouth || (face.isSideProfileOnly && !allowSteepProfile) || face.embedding.size != 512) return null
+        val isDegradedOrBg = face.isBackgroundPasserby || face.isUnclearBlurryOnly || face.isSideProfileOnly
         val engine = FaceClusteringEngine
         var leader: ClusterCandidate? = null
         var best = -1f
@@ -45,7 +47,11 @@ internal object FaceSecondOpinion {
         val winnerAdultDelta = if (!winner.ageBand.isYouth) {
             engine.adultCosineDeltaForModelVersion(512, winner.embeddingModelVersion)
         } else 0f
-        val floor = (if (isDegradedOrBg) engine.ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM else engine.ARCFACE_CLUSTER_MATCH_THRESHOLD) + winnerAdultDelta
+        val floor = when {
+            face.isSideProfileOnly -> engine.ARCFACE_CLUSTER_MATCH_THRESHOLD
+            isDegradedOrBg -> engine.ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM
+            else -> engine.ARCFACE_CLUSTER_MATCH_THRESHOLD
+        } + winnerAdultDelta
         val minBand = if (isDegradedOrBg) floor - 0.055f else floor - engine.MAX_CALIBRATION_RELAXATION
         if (best < minBand || best >= floor ||
             best - runnerUp < (if (isDegradedOrBg) .10f else .09f) || id in unavailable || id in face.forbiddenPersonIds ||
@@ -68,11 +74,17 @@ internal object FaceSecondOpinion {
             calibrations = { candidate ->
                 if (candidate.personId == id) original.copy(thresholdDelta = relaxDelta)
                 else calibrate(candidate)
-            }
+            },
+            maxCalibrationRelaxationOverride = if (isDegradedOrBg) 0.055f else engine.MAX_CALIBRATION_RELAXATION,
+            minAdultAllowedOverride = if (isDegradedOrBg) minBand else null
         ) ?: return null
         if (match.personId != id || match.rawVisualSimilarity < minBand) return null
         val second = verify(id) ?: return null
-        val requiredSecond = if (isDegradedOrBg) minSecondOpinionSim + 0.04f else minSecondOpinionSim
+        val requiredSecond = when {
+            face.isSideProfileOnly -> minSecondOpinionSim + 0.06f
+            isDegradedOrBg -> minSecondOpinionSim + 0.04f
+            else -> minSecondOpinionSim
+        }
         val consensus = dualModelConsensusScore(match.rawVisualSimilarity, second)
         val requiredConsensus = if (isDegradedOrBg) minDualConsensusScore + 0.04f else minDualConsensusScore + 0.02f
         val accepted = second in requiredSecond..1.00001f ||

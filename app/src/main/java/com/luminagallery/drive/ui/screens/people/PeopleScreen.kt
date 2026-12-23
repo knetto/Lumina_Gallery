@@ -1146,8 +1146,13 @@ fun PeopleScreen(
                                 onClick = {
                                     val snapshot = activeList.filter { it.personId in uiState.selectedPersonIds }
                                     if (snapshot.size >= 2) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        multiCombineSources = snapshot
+                                        val allSameKind = snapshot.all { it.isPet } || snapshot.none { it.isPet }
+                                        if (!allSameKind) {
+                                            viewModel.showMessage("People and pets can't be combined together")
+                                        } else {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            multiCombineSources = snapshot
+                                        }
                                     } else if (snapshot.size == 1) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         combineSingleSourcePerson = snapshot.first()
@@ -1571,8 +1576,9 @@ fun PeopleScreen(
                                     .clip(CircleShape)
                                     .oneUiClickable(pressedScale = 0.90f) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        val previewList = if (intoExistingMode && selectedTarget != null) {
-                                            selectedPeople + selectedTarget!!.person
+                                        val targetSnapshot = selectedTarget
+                                        val previewList = if (intoExistingMode && targetSnapshot != null) {
+                                            selectedPeople + targetSnapshot.person
                                         } else selectedPeople
                                         fullPhotoPreview = PersonPhotoPreviewRequest(
                                             people = previewList,

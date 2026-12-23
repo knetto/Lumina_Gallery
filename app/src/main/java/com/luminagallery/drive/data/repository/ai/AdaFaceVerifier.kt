@@ -198,14 +198,14 @@ internal class AdaFaceVerifier(
         }
         val avatar = BitmapFactory.decodeFile(path) ?: return null
         val vector = try {
-            // Skip multi-face covers instead of guessing which face owns the profile.
             val halfHits = detector.detect(
                 avatar, minScore = .60f,
                 contentSize = ScrfdFaceDetector.HALF_INPUT_SIZE,
                 inputSize = ScrfdFaceDetector.HALF_INPUT_SIZE
             ) ?: return null
             val detected = if (halfHits.isNotEmpty()) halfHits else (detector.detect(avatar, minScore = .60f) ?: return null)
-            val hit = detected.singleOrNull() ?: return null
+            val hit = LvFaceVerifier.selectCenteredDominantAvatarFace(detected, avatar.width.toFloat(), avatar.height.toFloat())
+                ?: return null
             if (hit.landmarkCompletenessCount < 4 || hit.width < avatar.width * .25f) return null
             embed(avatar, hit) ?: return null
         } finally {
@@ -231,10 +231,14 @@ internal class AdaFaceVerifier(
         if (failed || face.landmarkCompletenessCount < 4 || paths.isEmpty()) return null
         return try {
             if (!canRunWithinMemoryBudget()) return null
+            val refVecs = ArrayList<FloatArray>(3)
+            for (path in paths.distinct().take(3)) {
+                embedCachedCropFile(path)?.let(refVecs::add)
+            }
+            if (refVecs.isEmpty()) return null
             val query = embed(source, face) ?: return null
             var best: Float? = null
-            for (path in paths.distinct().take(3)) {
-                val reference = embedCachedCropFile(path) ?: continue
+            for (reference in refVecs) {
                 val sim = FaceClusteringEngine.cosineSimilarity(query, reference)
                 if (best == null || sim > best) best = sim
             }
@@ -285,9 +289,10 @@ internal class AdaFaceVerifier(
         } finally {
             if (crop !== source) crop.recycle()
         }
+        val stabilized = FaceEmbeddingEngine.stabilizeFaceCropPixelsIfNeeded(pixels)
         val bufSize = 6 * SIDE * SIDE
         val arr = reusableInputArr ?: FloatArray(bufSize).also { reusableInputArr = it }
-        fillBgrPair(pixels, SIDE, arr)
+        fillBgrPair(stabilized, SIDE, arr)
         val input = reusableInputBuf ?: ByteBuffer.allocateDirect(bufSize * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().also { reusableInputBuf = it }
         input.clear()

@@ -1556,15 +1556,19 @@ class PeopleViewModel(
                     val mergedOut = setOf(personId)
                     pendingMergedAwayIdsFlow.update { it + mergedOut }
                     try {
-                        smartRecognitionManager.mergePersons(
+                        val res = smartRecognitionManager.mergePersonsWithResult(
                             targetPersonId = existing.personId,
                             sourcePersonIds = listOf(personId),
                             overrideName = existing.name
                         )
-                        awaitMergedAwayRemovedFromLivePersons(mergedOut)
-                        resetReviewDeckSession()
-                        possiblePromptsRefreshTick.update { it + 1 }
-                        snackbarFlow.value = "Combined with ${existing.name}"
+                        if (res.mergedSourceCount > 0) {
+                            awaitMergedAwayRemovedFromLivePersons(mergedOut)
+                            resetReviewDeckSession()
+                            possiblePromptsRefreshTick.update { it + 1 }
+                            snackbarFlow.value = "Combined with ${existing.name}"
+                        } else {
+                            snackbarFlow.value = "People and pets can't be combined together"
+                        }
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Throwable) {
@@ -1599,6 +1603,10 @@ class PeopleViewModel(
         }
     }
 
+    fun showMessage(message: String) {
+        snackbarFlow.value = message
+    }
+
     fun combineSelectedPersons(
         combinedName: String,
         explicitSourcePersonIds: List<String>? = null
@@ -1613,6 +1621,10 @@ class PeopleViewModel(
         }
         val all = uiState.value.visiblePersons + uiState.value.singlePhotoPersons + uiState.value.hiddenPersons
         val selectedSummaries = selected.mapNotNull { id -> all.firstOrNull { it.personId == id } }
+        if (selectedSummaries.size >= 2 && !(selectedSummaries.all { it.isPet } || selectedSummaries.none { it.isPet })) {
+            snackbarFlow.value = "People and pets can't be combined together"
+            return
+        }
         val primary = selectedSummaries
             .sortedWith(compareByDescending<PersonSummary> { it.isNamed }.thenByDescending { it.photoCount })
             .firstOrNull()
@@ -1635,16 +1647,20 @@ class PeopleViewModel(
         pendingMergedAwayIdsFlow.update { it + othersSet }
         viewModelScope.launch {
             try {
-                smartRecognitionManager.mergePersons(
+                val res = smartRecognitionManager.mergePersonsWithResult(
                     targetPersonId = primary.personId,
                     sourcePersonIds = others,
                     overrideName = cleanName.takeIf { it.isNotEmpty() },
                     isUserInitiated = true
                 )
-                awaitMergedAwayRemovedFromLivePersons(othersSet)
-                resetReviewDeckSession()
-                possiblePromptsRefreshTick.update { it + 1 }
-                snackbarFlow.value = "Combined ${selected.size} groups into $label"
+                if (res.mergedSourceCount > 0) {
+                    awaitMergedAwayRemovedFromLivePersons(othersSet)
+                    resetReviewDeckSession()
+                    possiblePromptsRefreshTick.update { it + 1 }
+                    snackbarFlow.value = "Combined ${res.mergedSourceCount + 1} groups into $label"
+                } else {
+                    snackbarFlow.value = "People and pets can't be combined together"
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -3299,15 +3315,23 @@ class PersonDetailViewModel(
         viewModelScope.launch {
             val clean = newName.trim()
             if (mergeIfDuplicate && clean.isNotEmpty()) {
-                val existing = smartRecognitionManager.findExistingPersonByName(clean, excludePersonId = personId)
+                val existing = smartRecognitionManager.findExistingPersonByName(
+                    name = clean,
+                    excludePersonId = personId,
+                    isPet = uiState.value.person?.isPet
+                )
                 if (existing != null) {
-                    smartRecognitionManager.mergePersons(
+                    val res = smartRecognitionManager.mergePersonsWithResult(
                         targetPersonId = existing.personId,
                         sourcePersonIds = listOf(personId),
                         overrideName = existing.name
                     )
-                    snackbarFlow.value = "Combined with ${existing.name}"
-                    mergedAwayFlow.value = true
+                    if (res.mergedSourceCount > 0) {
+                        snackbarFlow.value = "Combined with ${existing.name}"
+                        mergedAwayFlow.value = true
+                    } else {
+                        snackbarFlow.value = "People and pets can't be combined together"
+                    }
                     return@launch
                 }
             }
@@ -3346,15 +3370,23 @@ class PersonDetailViewModel(
             }
             val clean = newName.trim()
             if (mergeIfDuplicate && clean.isNotEmpty()) {
-                val existing = smartRecognitionManager.findExistingPersonByName(clean, excludePersonId = personId)
+                val existing = smartRecognitionManager.findExistingPersonByName(
+                    name = clean,
+                    excludePersonId = personId,
+                    isPet = uiState.value.person?.isPet
+                )
                 if (existing != null) {
-                    smartRecognitionManager.mergePersons(
+                    val res = smartRecognitionManager.mergePersonsWithResult(
                         targetPersonId = existing.personId,
                         sourcePersonIds = listOf(personId),
                         overrideName = existing.name
                     )
-                    snackbarFlow.value = "Combined with ${existing.name}"
-                    mergedAwayFlow.value = true
+                    if (res.mergedSourceCount > 0) {
+                        snackbarFlow.value = "Combined with ${existing.name}"
+                        mergedAwayFlow.value = true
+                    } else {
+                        snackbarFlow.value = "People and pets can't be combined together"
+                    }
                     return@launch
                 }
             }
@@ -3562,33 +3594,41 @@ class PersonDetailViewModel(
             } else null
 
             if (singleNamedAdultTarget != null) {
-                smartRecognitionManager.mergePersons(
+                val res = smartRecognitionManager.mergePersonsWithResult(
                     targetPersonId = singleNamedAdultTarget.personId,
                     sourcePersonIds = listOf(personId),
                     isUserInitiated = true
                 )
-                snackbarFlow.value = "Combined into ${singleNamedAdultTarget.displayTitle} · age templates kept"
-                mergedAwayFlow.value = true
+                if (res.mergedSourceCount > 0) {
+                    snackbarFlow.value = "Combined into ${singleNamedAdultTarget.displayTitle} · age templates kept"
+                    mergedAwayFlow.value = true
+                }
             } else if (singleBetterPetTarget != null) {
-                smartRecognitionManager.mergePersons(
+                val res = smartRecognitionManager.mergePersonsWithResult(
                     targetPersonId = singleBetterPetTarget.personId,
                     sourcePersonIds = listOf(personId),
                     isUserInitiated = true
                 )
-                snackbarFlow.value = "Combined into ${singleBetterPetTarget.displayTitle}"
-                mergedAwayFlow.value = true
+                if (res.mergedSourceCount > 0) {
+                    snackbarFlow.value = "Combined into ${singleBetterPetTarget.displayTitle}"
+                    mergedAwayFlow.value = true
+                }
             } else {
-                smartRecognitionManager.mergePersons(
+                val res = smartRecognitionManager.mergePersonsWithResult(
                     targetPersonId = personId,
                     sourcePersonIds = otherPersonIds,
                     isUserInitiated = true
                 )
-                val kindLabel = if (current?.isPet == true) "pet" else "person"
-                val suffix = if (isCrossAgeMerge) " · age templates kept" else ""
-                snackbarFlow.value = if (otherPersonIds.size == 1) {
-                    "Combined 1 group into this $kindLabel$suffix"
+                if (res.mergedSourceCount > 0) {
+                    val kindLabel = if (current?.isPet == true) "pet" else "person"
+                    val suffix = if (isCrossAgeMerge) " · age templates kept" else ""
+                    snackbarFlow.value = if (res.mergedSourceCount == 1) {
+                        "Combined 1 group into this $kindLabel$suffix"
+                    } else {
+                        "Combined ${res.mergedSourceCount} groups into this $kindLabel$suffix"
+                    }
                 } else {
-                    "Combined ${otherPersonIds.size} groups into this $kindLabel$suffix"
+                    snackbarFlow.value = "People and pets can't be combined together"
                 }
             }
             folderDeckStateFlow.value = PeopleReviewDeckEngine.onResetSession()

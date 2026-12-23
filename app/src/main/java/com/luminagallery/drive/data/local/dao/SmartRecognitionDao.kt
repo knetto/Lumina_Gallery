@@ -180,6 +180,12 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM person_clusters ORDER BY isFavorite DESC, CASE WHEN name != '' THEN 0 ELSE 1 END ASC, sampleCount DESC, name COLLATE NOCASE ASC")
     fun observeAllPersons(): Flow<List<PersonClusterEntity>>
 
+    @Query("SELECT COUNT(*) FROM person_clusters")
+    fun observePersonTableTicks(): Flow<Int>
+
+    @Query("SELECT * FROM person_clusters ORDER BY isFavorite DESC, CASE WHEN name != '' THEN 0 ELSE 1 END ASC, sampleCount DESC, name COLLATE NOCASE ASC")
+    suspend fun getAllPersonsSorted(): List<PersonClusterEntity>
+
     @Query("SELECT * FROM person_clusters")
     suspend fun getAllPersons(): List<PersonClusterEntity>
 
@@ -222,6 +228,9 @@ interface SmartRecognitionDao {
 
     @Query("SELECT faceId, itemId, personId, qualityScore, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
     fun observeAllActiveLightFaces(): Flow<List<LightFaceRow>>
+
+    @Query("SELECT COUNT(*) FROM detected_faces WHERE isExcludedByUser = 0")
+    fun observeActiveFaceTableTicks(): Flow<Int>
 
     @Query("SELECT faceId, itemId, personId, qualityScore, cropPath FROM detected_faces WHERE isExcludedByUser = 0")
     suspend fun getAllActiveLightFacesSync(): List<LightFaceRow>
@@ -379,6 +388,15 @@ interface SmartRecognitionDao {
     // Smart photo index (object/scene tags + scan markers)
     @Query("SELECT * FROM photo_smart_index")
     fun observeAllSmartIndex(): Flow<List<PhotoSmartIndexEntity>>
+
+    @Query("SELECT COUNT(*) FROM photo_smart_index")
+    fun observeSmartIndexTableTicks(): Flow<Int>
+
+    @Query("SELECT itemId FROM photo_smart_index WHERE isDriveItem = 1")
+    suspend fun getDriveSmartIndexItemIds(): List<String>
+
+    @Query("SELECT DISTINCT personId FROM detected_faces WHERE itemId IN (:itemIds) AND personId IS NOT NULL")
+    suspend fun getPersonIdsForItems(itemIds: List<String>): List<String>
 
     @Query("SELECT * FROM photo_smart_index")
     suspend fun getAllSmartIndex(): List<PhotoSmartIndexEntity>

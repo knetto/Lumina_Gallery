@@ -168,7 +168,8 @@ data class CloudPreferencesPayload(
     val autoCheckUpdates: Boolean = true,
     val stripLocationOnShare: Boolean = true,
     val lockHiddenAlbums: Boolean = false,
-    val skipYoungChildrenInPeople: Boolean = false
+    val skipYoungChildrenInPeople: Boolean = false,
+    val enabledPetSpecies: List<String>? = null
 )
 
 @Serializable
@@ -411,7 +412,8 @@ class CloudProfileSyncManager(
     private val json: Json,
     private val onPinnedRootsRestored: suspend () -> Unit = {},
     private val onPreferencesRestored: suspend (UserPreferences) -> Unit = {},
-    private val onSavedPeopleRestored: suspend () -> Unit = {}
+    private val onSavedPeopleRestored: suspend () -> Unit = {},
+    private val onSavedPeopleCleared: suspend () -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val syncMutex = Mutex()
@@ -502,8 +504,12 @@ class CloudProfileSyncManager(
                     val hasPreSignInLocalData = pinnedRootDao.getAll().isNotEmpty() ||
                         collectionDao.getAllCollections().isNotEmpty() ||
                         collectionDao.getAllLayouts().isNotEmpty() ||
+                        extrasDao.getAllHiddenAlbumIds().isNotEmpty() ||
+                        extrasDao.getAllLockedAlbumIds().isNotEmpty() ||
                         extrasDao.getAllCustomAlbumCovers().isNotEmpty() ||
                         extrasDao.getAllAnnotations().isNotEmpty() ||
+                        extrasDao.getAllAlbumViewPrefs().isNotEmpty() ||
+                        extrasDao.getAllFavoriteStoryIds().isNotEmpty() ||
                         smartDao.getAllSavedPersonMemories().isNotEmpty()
                     val effectiveSnapshot = if (hasPreSignInLocalData) {
                         mergeSnapshots(local = buildLocalSnapshot(), remote = snapshot, preferLocalConflicts = false)
@@ -716,7 +722,14 @@ class CloudProfileSyncManager(
                     val isFreshInstall = localLastSync == 0L &&
                         pinnedRootDao.getAll().isEmpty() &&
                         collectionDao.getAllCollections().isEmpty() &&
-                        collectionDao.getAllLayouts().isEmpty()
+                        collectionDao.getAllLayouts().isEmpty() &&
+                        extrasDao.getAllHiddenAlbumIds().isEmpty() &&
+                        extrasDao.getAllLockedAlbumIds().isEmpty() &&
+                        extrasDao.getAllCustomAlbumCovers().isEmpty() &&
+                        extrasDao.getAllAnnotations().isEmpty() &&
+                        extrasDao.getAllAlbumViewPrefs().isEmpty() &&
+                        extrasDao.getAllFavoriteStoryIds().isEmpty() &&
+                        smartDao.getAllSavedPersonMemories().isEmpty()
 
                     val remoteAdvanced = snapshot.updatedAtEpochMs > localLastSync + 2_000L
                     if (isDirty && remoteAdvanced && !isFreshInstall) {
@@ -1888,6 +1901,8 @@ class CloudProfileSyncManager(
             // 10. Sync durable saved People memories (names, combines, favorites, hidden, covers, exclusions)
             // Backward-compatible: never wipe local people memories when restoring a pre-v3 cloud backup.
             if (hasSavedPeopleSection) {
+                val existingNegativesByMemoryId = smartDao.getAllSavedPersonMemories()
+                    .associate { it.memoryId to it.negativePrototypesBlob }
                 smartDao.clearAllSavedPersonMemories()
                 smartDao.clearAllSavedPersonAnchors()
                 smartDao.clearAllRejectedMerges()
@@ -1943,7 +1958,8 @@ class CloudProfileSyncManager(
                             coverBboxRight = if (resolvedCoverItemId != null) coverRule.bboxRight else null,
                             coverBboxBottom = if (resolvedCoverItemId != null) coverRule.bboxBottom else null,
                             updatedAtEpochMs = now,
-                            entityKind = person.entityKind
+                            entityKind = person.entityKind,
+                            negativePrototypesBlob = existingNegativesByMemoryId[person.memoryId] ?: ByteArray(0)
                         )
                     )
 
@@ -2001,8 +2017,12 @@ class CloudProfileSyncManager(
             }
         }
 
-        if (hasSavedPeopleSection && snapshot.savedPeople.isNotEmpty()) {
-            runCatching { onSavedPeopleRestored() }
+        if (hasSavedPeopleSection) {
+            if (snapshot.savedPeople.isNotEmpty()) {
+                runCatching { onSavedPeopleRestored() }
+            } else {
+                runCatching { onSavedPeopleCleared() }
+            }
         }
 
         // Persist local DCIM path rules so folders/photos copied later onto a new phone auto-slot into place!
@@ -2409,7 +2429,8 @@ private fun UserPreferences.toCloudPayload(): CloudPreferencesPayload =
         autoCheckUpdates = autoCheckUpdates,
         stripLocationOnShare = stripLocationOnShare,
         lockHiddenAlbums = lockHiddenAlbums,
-        skipYoungChildrenInPeople = skipYoungChildrenInPeople
+        skipYoungChildrenInPeople = skipYoungChildrenInPeople,
+        enabledPetSpecies = UserPreferences.ALL_PET_SPECIES.filter { it in enabledPetSpecies }
     )
 
 private fun CloudPreferencesPayload.toUserPreferences(current: UserPreferences): UserPreferences =
@@ -2443,5 +2464,11 @@ private fun CloudPreferencesPayload.toUserPreferences(current: UserPreferences):
         autoCheckUpdates = autoCheckUpdates,
         stripLocationOnShare = stripLocationOnShare,
         lockHiddenAlbums = lockHiddenAlbums,
-        skipYoungChildrenInPeople = skipYoungChildrenInPeople
+        skipYoungChildrenInPeople = skipYoungChildrenInPeople,
+        enabledPetSpecies = enabledPetSpecies?.let { synced ->
+            synced.asSequence()
+                .map { it.trim() }
+                .filter { it in UserPreferences.ALL_PET_SPECIES }
+                .toCollection(LinkedHashSet())
+        } ?: current.enabledPetSpecies
     )

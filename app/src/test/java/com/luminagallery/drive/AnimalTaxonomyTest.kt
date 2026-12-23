@@ -147,4 +147,147 @@ class AnimalTaxonomyTest {
             AnimalTaxonomy.isNonHumanFace(realMonkey, wholePhoto = null, mlKitHumanConfidence = 0.70f)
         )
     }
+
+    @Test
+    fun pigAndWildBoar_areClassifiedAsPigAndSearchableAsVarkenNotDog() {
+        val pig = AnimalTaxonomy.analyze(probs(341 to 0.58f, 342 to 0.16f, 245 to 0.08f))
+        assertEquals(AnimalTaxonomy.Group.PIG, AnimalTaxonomy.confidentGroup(pig))
+        val merged = SmartObjectVocabulary.mergeSceneAndObjectLabels(
+            mlKitLabels = listOf("Dog" to 0.72f, "Pig" to 0.80f),
+            imageNetLabels = emptyList(),
+            animal = pig,
+            animalSpecificLabel = "hog"
+        )
+        assertTrue("Expected Pig display label, got ${merged.displayLabels}", "Pig" in merged.displayLabels)
+        assertFalse("Pig photo must never get Dog label: ${merged.displayLabels}", "Dog" in merged.displayLabels)
+        assertTrue("Pig must be searchable in Dutch as varken: ${merged.searchTokens}", SmartObjectVocabulary.tokensMatch(merged.searchTokens, "varken"))
+        assertFalse("Pig must not match dog/hond search: ${merged.searchTokens}", SmartObjectVocabulary.tokensMatch(merged.searchTokens, "hond"))
+    }
+
+    @Test
+    fun wideVarietyOfAnimals_getSpecificLabelsAndBilingualDutchEnglishSearch() {
+        val cases = listOf(
+            Triple(277 /* red fox */, "Fox", "vos"),
+            Triple(150 /* sea lion */, "Seal", "zeehond"),
+            Triple(345 /* ox/cow */, "Cow", "koe"),
+            Triple(348 /* ram/sheep */, "Sheep", "schaap"),
+            Triple(350 /* ibex/goat */, "Goat", "geit"),
+            Triple(354 /* camel */, "Camel", "kameel"),
+            Triple(355 /* llama */, "Llama", "alpaca"),
+            Triple(344 /* hippo */, "Hippo", "nijlpaard"),
+            Triple(291 /* lion */, "Lion", "leeuw"),
+            Triple(292 /* tiger */, "Tiger", "tijger"),
+            Triple(145 /* king penguin */, "Penguin", "pinguin"),
+            Triple(24 /* great grey owl */, "Owl", "uil"),
+            Triple(33 /* loggerhead turtle */, "Turtle", "schildpad"),
+            Triple(61 /* boa constrictor */, "Snake", "slang"),
+            Triple(49 /* African crocodile */, "Crocodile", "krokodil"),
+            Triple(360 /* otter */, "Otter", "otter"),
+            Triple(104 /* wallaby/kangaroo */, "Kangaroo", "kangoeroe"),
+            Triple(105 /* koala */, "Koala", "koala"),
+            Triple(335 /* fox squirrel */, "Squirrel", "eekhoorn"),
+            Triple(338 /* guinea pig */, "Guinea Pig", "cavia"),
+            Triple(118 /* crab */, "Crab", "krab"),
+            Triple(107 /* jellyfish */, "Jellyfish", "kwal"),
+            Triple(2 /* great white shark */, "Shark", "haai"),
+            Triple(72 /* spider */, "Spider", "spin"),
+            Triple(366 /* gorilla */, "Gorilla", "gorilla"),
+            Triple(383 /* Madagascar cat / lemur */, "Lemur", "maki")
+        )
+        for ((idx, expectedLabel, dutchToken) in cases) {
+            val analysis = AnimalTaxonomy.analyze(probs(idx to 0.78f))
+            val labels = AnimalTaxonomy.displayLabels(analysis)
+            assertTrue("Index $idx should produce '$expectedLabel', got $labels", expectedLabel in labels)
+            val tokens = SmartObjectVocabulary.buildSearchTokens(labels)
+            assertTrue(
+                "Expected '$expectedLabel' ($idx) to match Dutch query '$dutchToken' in tokens='$tokens'",
+                SmartObjectVocabulary.tokensMatch(tokens, dutchToken)
+            )
+        }
+        // Specific regression checks: Fox must NOT be labeled Wolf; Sea lion must NOT be labeled Whale!
+        val foxLabels = AnimalTaxonomy.displayLabels(AnimalTaxonomy.analyze(probs(277 to 0.80f)))
+        assertFalse("Fox must not be labeled Wolf: $foxLabels", "Wolf" in foxLabels)
+        val sealLabels = AnimalTaxonomy.displayLabels(AnimalTaxonomy.analyze(probs(150 to 0.80f)))
+        assertFalse("Sea lion must not be labeled Whale: $sealLabels", "Whale" in sealLabels)
+
+        // Bilingual Dutch -> English semantic query translation covers wide animal variety
+        val dutchChecks = mapOf(
+            "varken" to "pig",
+            "geit" to "goat",
+            "cavia" to "guinea pig",
+            "valkparkiet" to "cockatiel",
+            "grasparkiet" to "budgie",
+            "schildpad" to "turtle",
+            "zeehond" to "seal",
+            "kangoeroe" to "kangaroo",
+            "luiaard" to "sloth",
+            "kwal" to "jellyfish",
+            "eekhoorn" to "squirrel",
+            "uil" to "owl",
+            "kip" to "chicken"
+        )
+        for ((nl, en) in dutchChecks) {
+            assertTrue("Expected Dutch detection for '$nl'", com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.hasDutchQueryTerms(nl))
+            assertEquals(en, com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec.prepareSemanticQueryText(nl))
+        }
+    }
+
+    @Test
+    fun zeroShotSemanticAnimalTagger_mergeHygiene_andSearchableBreedTokens_workCleanly() {
+        // 1. Open-set animal tag selector: clear Giraffe beats non-animal contrast cleanly; plush/non-animal rejected
+        val giraffeScores = listOf("Giraffe" to 0.142f, "Zebra" to 0.088f, "Dog" to 0.040f)
+        assertEquals(
+            listOf("Giraffe"),
+            com.luminagallery.drive.data.repository.ai.SemanticSearchEngine.selectQualifiedSemanticAnimalTags(
+                animalScores = giraffeScores,
+                maxNonAnimalScore = 0.085f,
+                isSigLip2 = true
+            )
+        )
+        // Plush teddy bear contrast (`0.118`) beats weak Bear score (`0.125`, margin 0.007 < 0.018) -> rejected!
+        assertTrue(
+            com.luminagallery.drive.data.repository.ai.SemanticSearchEngine.selectQualifiedSemanticAnimalTags(
+                animalScores = listOf("Bear" to 0.125f, "Dog" to 0.080f),
+                maxNonAnimalScore = 0.118f,
+                isSigLip2 = true
+            ).isEmpty()
+        )
+        // Two co-occurring animals (e.g. Zebra & Giraffe within 0.008) both survive
+        assertEquals(
+            listOf("Giraffe", "Zebra"),
+            com.luminagallery.drive.data.repository.ai.SemanticSearchEngine.selectQualifiedSemanticAnimalTags(
+                animalScores = listOf("Giraffe" to 0.136f, "Zebra" to 0.131f, "Dog" to 0.050f),
+                maxNonAnimalScore = 0.080f,
+                isSigLip2 = true
+            )
+        )
+
+        // 2. Merging semantic non-pet Pig strips stale Dog/Pet tags when no pet was detected,
+        //    while keeping real pet Dog tags intact when a pet actually exists in the photo!
+        val pigMerged = SmartObjectVocabulary.mergeSemanticAnimalLabels(
+            currentLabels = listOf("Outdoor", "Dog", "Pet"),
+            semanticAnimalTags = listOf("Pig"),
+            hasDetectedPet = false
+        )
+        assertEquals(listOf("Pig", "Outdoor"), pigMerged)
+
+        val dogBesideCow = SmartObjectVocabulary.mergeSemanticAnimalLabels(
+            currentLabels = listOf("Outdoor", "Dog", "Pet"),
+            semanticAnimalTags = listOf("Cow"),
+            hasDetectedPet = true
+        )
+        assertEquals(listOf("Cow", "Outdoor", "Dog", "Pet"), dogBesideCow)
+
+        // 3. Searchable breed/pet-type token enrichment adds bilingual synonyms cleanly & idempotently
+        val cockatielTokens = SmartObjectVocabulary.appendSearchableBreedTokens("pet bird vogel", "Cockatiel")
+        assertTrue("Expected cockatiel in '$cockatielTokens'", SmartObjectVocabulary.tokensMatch(cockatielTokens, "cockatiel"))
+        assertTrue("Expected valkparkiet in '$cockatielTokens'", SmartObjectVocabulary.tokensMatch(cockatielTokens, "valkparkiet"))
+        assertEquals(
+            "Appending same breed twice must be idempotent",
+            cockatielTokens,
+            SmartObjectVocabulary.appendSearchableBreedTokens(cockatielTokens, "Cockatiel")
+        )
+        val goldenTokens = SmartObjectVocabulary.appendSearchableBreedTokens("dog hond pet", "Golden Retriever")
+        assertTrue("Expected 'golden retriever' in '$goldenTokens'", SmartObjectVocabulary.tokensMatch(goldenTokens, "golden retriever"))
+    }
 }

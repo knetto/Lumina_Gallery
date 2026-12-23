@@ -541,7 +541,7 @@ fun PersonDetailScreen(
                                                 modifier = Modifier.size(16.dp)
                                             )
                                         }
-                                        val localCount = uiState.photos.count { it.isLocal }
+                                        val localCount = remember(uiState.photos) { uiState.photos.count { it.isLocal } }
                                         val driveCount = uiState.photos.size - localCount
                                         val originBase = when {
                                             uiState.hasActivePhotoFilters && uiState.allPhotosCount > 0 ->

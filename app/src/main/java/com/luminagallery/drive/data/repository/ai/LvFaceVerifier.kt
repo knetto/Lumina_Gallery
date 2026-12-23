@@ -203,7 +203,6 @@ internal class LvFaceVerifier(
         }
         val avatar = BitmapFactory.decodeFile(path) ?: return null
         val vector = try {
-            // Skip multi-face covers instead of guessing which face owns the profile.
             val halfHits = detector.detect(
                 avatar,
                 minScore = .60f,
@@ -211,7 +210,8 @@ internal class LvFaceVerifier(
                 inputSize = ScrfdFaceDetector.HALF_INPUT_SIZE
             ) ?: return null
             val detected = if (halfHits.isNotEmpty()) halfHits else (detector.detect(avatar, minScore = .60f) ?: return null)
-            val hit = detected.singleOrNull() ?: return null
+            val hit = selectCenteredDominantAvatarFace(detected, avatar.width.toFloat(), avatar.height.toFloat())
+                ?: return null
             if (hit.landmarkCompletenessCount < 4 || hit.width < avatar.width * .25f) return null
             embed(avatar, hit) ?: return null
         } finally {
@@ -236,10 +236,16 @@ internal class LvFaceVerifier(
         if (failed || face.landmarkCompletenessCount < 4 || paths.isEmpty()) return null
         return try {
             if (!canRunWithinMemoryBudget()) return null
+            // Resolve references FIRST (usually instant disk-cache hits) so we skip the expensive
+            // 304 MB ViT live query pass if no reference crop is usable!
+            val refVecs = ArrayList<FloatArray>(3)
+            for (path in paths.distinct().take(3)) {
+                embedCachedCropFile(path)?.let(refVecs::add)
+            }
+            if (refVecs.isEmpty()) return null
             val query = embed(source, face) ?: return null
             var best: Float? = null
-            for (path in paths.distinct().take(3)) {
-                val reference = embedCachedCropFile(path) ?: continue
+            for (reference in refVecs) {
                 val sim = FaceClusteringEngine.cosineSimilarity(query, reference)
                 if (best == null || sim > best) best = sim
             }
@@ -290,9 +296,10 @@ internal class LvFaceVerifier(
         } finally {
             if (crop !== source) crop.recycle()
         }
+        val stabilized = FaceEmbeddingEngine.stabilizeFaceCropPixelsIfNeeded(pixels)
         val bufSize = 6 * SIDE * SIDE
         val arr = reusableInputArr ?: FloatArray(bufSize).also { reusableInputArr = it }
-        fillRgbPair(pixels, SIDE, arr)
+        fillRgbPair(stabilized, SIDE, arr)
         val input = reusableInputBuf ?: ByteBuffer.allocateDirect(bufSize * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().also { reusableInputBuf = it }
         input.clear()
@@ -368,6 +375,31 @@ internal class LvFaceVerifier(
 
         internal fun deleteVerifiedStamp(modelsDir: File) {
             runCatching { File(modelsDir, VERIFIED_STAMP_FILE).delete() }
+        }
+
+        /**
+         * Selects the avatar's owner face when a tight couple/group avatar crop includes a sliver
+         * of a neighboring face at the border (preventing `singleOrNull()` from silently dropping
+         * valid reference covers while still rejecting ambiguous two-equal-faces crops).
+         */
+        internal fun selectCenteredDominantAvatarFace(
+            detected: List<FaceEmbeddingEngine.DetectedFaceCandidate>,
+            avatarWidth: Float,
+            avatarHeight: Float
+        ): FaceEmbeddingEngine.DetectedFaceCandidate? {
+            if (detected.isEmpty()) return null
+            if (detected.size == 1) return detected[0]
+            if (avatarWidth <= 0f || avatarHeight <= 0f) return null
+            val centered = detected.filter { f ->
+                val cx = ((f.left + f.right) * 0.5f) / avatarWidth
+                val cy = ((f.top + f.bottom) * 0.5f) / avatarHeight
+                cx in 0.30f..0.70f && cy in 0.30f..0.70f && f.width >= avatarWidth * 0.35f
+            }
+            val winner = centered.singleOrNull() ?: return null
+            val clearlyDominant = detected.all { other ->
+                other === winner || winner.width >= other.width * 1.60f
+            }
+            return winner.takeIf { clearlyDominant }
         }
 
         /**

@@ -18,6 +18,7 @@ object AnimalTaxonomy {
         PRIMATE("Monkey"),
         DOG("Dog"),
         WILD_CANINE("Wolf", listOf("Animal")),
+        FOX("Fox", listOf("Animal")),
         CAT("Cat"),
         BIG_CAT("Wildcat", listOf("Animal")),
         BEAR("Bear", listOf("Animal")),
@@ -34,6 +35,7 @@ object AnimalTaxonomy {
         RODENT("Rodent", listOf("Animal")),
         HORSE("Horse", listOf("Animal")),
         ZEBRA("Zebra", listOf("Animal")),
+        PIG("Pig", listOf("Animal")),
         HOOFED("Animal"),
         ELEPHANT("Elephant", listOf("Animal")),
         SMALL_MAMMAL("Animal")
@@ -53,7 +55,8 @@ object AnimalTaxonomy {
         127..146 to Group.BIRD,
         147..150 to Group.MARINE_MAMMAL,
         151..268 to Group.DOG,
-        269..280 to Group.WILD_CANINE,
+        269..276 to Group.WILD_CANINE,
+        277..280 to Group.FOX,
         281..285 to Group.CAT,
         286..293 to Group.BIG_CAT,
         294..297 to Group.BEAR,
@@ -65,7 +68,8 @@ object AnimalTaxonomy {
         333..338 to Group.RODENT,
         339..339 to Group.HORSE,
         340..340 to Group.ZEBRA,
-        341..355 to Group.HOOFED,
+        341..343 to Group.PIG,
+        344..355 to Group.HOOFED,
         356..364 to Group.SMALL_MAMMAL,
         365..384 to Group.PRIMATE,
         385..386 to Group.ELEPHANT,
@@ -80,6 +84,128 @@ object AnimalTaxonomy {
 
     /** Parrots inside the BIRD group (African grey, macaw, cockatoo, lorikeet). */
     private val PARROT_INDICES = 87..90
+
+    /**
+     * Fine-grained animal subgroups mapped by ImageNet-1k index -> display label.
+     * Used AFTER a coarse [Group] wins with confidence to attach the exact species/type
+     * (e.g. Lion, Tiger, Cow, Sheep, Goat, Camel, Llama, Hippo, Penguin, Flamingo, Owl,
+     * Duck, Turtle, Snake, Crocodile, Otter, Kangaroo, Koala, Squirrel, Seal, Shark, Crab,
+     * Jellyfish, Spider, Bee, Gorilla, Lemur) whenever that subgroup holds >= 55% of its group mass.
+     */
+    private val SUBGROUP_SPECS: List<Pair<Group, List<Pair<String, IntArray>>>> = listOf(
+        Group.BIRD to listOf(
+            "Parrot" to intArrayOf(87, 88, 89, 90),
+            "Chicken" to intArrayOf(7, 8),
+            "Ostrich" to intArrayOf(9),
+            "Eagle" to intArrayOf(21, 22, 23),
+            "Owl" to intArrayOf(24),
+            "Peacock" to intArrayOf(84),
+            "Hummingbird" to intArrayOf(94),
+            "Toucan" to intArrayOf(96),
+            "Duck" to intArrayOf(97, 98),
+            "Goose" to intArrayOf(99),
+            "Swan" to intArrayOf(100),
+            "Stork" to intArrayOf(127, 128),
+            "Flamingo" to intArrayOf(130),
+            "Heron" to intArrayOf(131, 132, 133, 134),
+            "Pelican" to intArrayOf(144),
+            "Penguin" to intArrayOf(145),
+            "Seagull" to intArrayOf(146)
+        ),
+        Group.HOOFED to listOf(
+            "Hippo" to intArrayOf(344),
+            "Cow" to intArrayOf(345, 346, 347),
+            "Sheep" to intArrayOf(348, 349),
+            "Goat" to intArrayOf(350),
+            "Antelope" to intArrayOf(351, 352, 353),
+            "Camel" to intArrayOf(354),
+            "Llama" to intArrayOf(355)
+        ),
+        Group.BIG_CAT to listOf(
+            "Cougar" to intArrayOf(286),
+            "Lynx" to intArrayOf(287),
+            "Leopard" to intArrayOf(288, 289),
+            "Jaguar" to intArrayOf(290),
+            "Lion" to intArrayOf(291),
+            "Tiger" to intArrayOf(292),
+            "Cheetah" to intArrayOf(293)
+        ),
+        Group.WILD_CANINE to listOf(
+            "Wolf" to intArrayOf(269, 270, 271),
+            "Coyote" to intArrayOf(272),
+            "Hyena" to intArrayOf(276)
+        ),
+        Group.REPTILE to listOf(
+            "Turtle" to intArrayOf(33, 34, 35, 36, 37),
+            "Lizard" to intArrayOf(38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48),
+            "Crocodile" to intArrayOf(49, 50),
+            "Snake" to intArrayOf(52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68)
+        ),
+        Group.RODENT to listOf(
+            "Hamster" to intArrayOf(333),
+            "Porcupine" to intArrayOf(334),
+            "Squirrel" to intArrayOf(335),
+            "Marmot" to intArrayOf(336),
+            "Beaver" to intArrayOf(337),
+            "Guinea Pig" to intArrayOf(338)
+        ),
+        Group.SMALL_MAMMAL to listOf(
+            "Platypus" to intArrayOf(103),
+            "Kangaroo" to intArrayOf(104),
+            "Koala" to intArrayOf(105),
+            "Wombat" to intArrayOf(106),
+            "Meerkat" to intArrayOf(299),
+            "Ferret" to intArrayOf(356, 357, 358, 359),
+            "Otter" to intArrayOf(360),
+            "Skunk" to intArrayOf(361),
+            "Badger" to intArrayOf(362),
+            "Sloth" to intArrayOf(364),
+            "Red Panda" to intArrayOf(387)
+        ),
+        Group.MARINE_MAMMAL to listOf(
+            "Whale" to intArrayOf(147, 148),
+            "Seal" to intArrayOf(150)
+        ),
+        Group.SEA_LIFE to listOf(
+            "Jellyfish" to intArrayOf(107),
+            "Coral" to intArrayOf(108, 109),
+            "Snail" to intArrayOf(113, 114),
+            "Crab" to intArrayOf(118, 119, 120, 121, 125),
+            "Lobster" to intArrayOf(122, 123, 124),
+            "Starfish" to intArrayOf(327)
+        ),
+        Group.FISH to listOf(
+            "Goldfish" to intArrayOf(1),
+            "Shark" to intArrayOf(2, 3, 4),
+            "Stingray" to intArrayOf(5, 6),
+            "Clownfish" to intArrayOf(393),
+            "Pufferfish" to intArrayOf(397)
+        ),
+        Group.INSECT to listOf(
+            "Scorpion" to intArrayOf(71),
+            "Spider" to intArrayOf(72, 73, 74, 75, 76, 77),
+            "Ladybug" to intArrayOf(301),
+            "Beetle" to intArrayOf(300, 302, 303, 304, 305, 306),
+            "Bee" to intArrayOf(309),
+            "Ant" to intArrayOf(310),
+            "Grasshopper" to intArrayOf(311, 312),
+            "Mantis" to intArrayOf(315),
+            "Dragonfly" to intArrayOf(319, 320)
+        ),
+        Group.AMPHIBIAN to listOf(
+            "Salamander" to intArrayOf(25, 26, 27, 28, 29),
+            "Frog" to intArrayOf(30, 31, 32)
+        ),
+        Group.PRIMATE to listOf(
+            "Orangutan" to intArrayOf(365),
+            "Gorilla" to intArrayOf(366),
+            "Chimpanzee" to intArrayOf(367),
+            "Baboon" to intArrayOf(372),
+            "Lemur" to intArrayOf(383, 384)
+        )
+    )
+
+    private val SUBGROUP_MAP: Map<Group, List<Pair<String, IntArray>>> = SUBGROUP_SPECS.toMap()
 
     /**
      * ImageNet classes that only ever show up on real people: clothing, accessories, make-up,
@@ -185,10 +311,15 @@ object AnimalTaxonomy {
         /** Summed probability across ImageNet infant-gear classes (`bib`, `diaper`, `crib`, etc.). */
         val infantCueMass: Float = 0f,
         /** Summed probability across ImageNet sports/motorcycle helmet classes (`518`, `560`). */
-        val sportsHelmetMass: Float = 0f
+        val sportsHelmetMass: Float = 0f,
+        /** Specific subgroup label inside [dominant] when that subgroup holds >= 55% of group mass. */
+        val dominantSubLabel: String? = null
     ) {
         fun massOf(group: Group): Float = masses[group] ?: 0f
         val primateMass: Float get() = massOf(Group.PRIMATE)
+        val pigMass: Float get() = massOf(Group.PIG)
+        val hoofedOrPigMass: Float get() = massOf(Group.HOOFED) + massOf(Group.PIG)
+        val wildCanineOrFoxMass: Float get() = massOf(Group.WILD_CANINE) + massOf(Group.FOX)
     }
 
     fun analyze(probs: FloatArray): Analysis {
@@ -227,19 +358,41 @@ object AnimalTaxonomy {
         val birdMass = masses[Group.BIRD] ?: 0f
         var parrot = 0f
         for (i in PARROT_INDICES) if (i < probs.size) parrot += probs[i]
+        val domGroup = top?.key
+        val domMass = top?.value ?: 0f
+        var bestSubLabel: String? = null
+        if (domGroup != null && domMass > 0f) {
+            val subgroups = SUBGROUP_MAP[domGroup]
+            if (subgroups != null) {
+                var topSubMass = 0f
+                var topSubName: String? = null
+                for ((subName, indices) in subgroups) {
+                    var m = 0f
+                    for (idx in indices) if (idx < probs.size && probs[idx] > 0f) m += probs[idx]
+                    if (m > topSubMass) {
+                        topSubMass = m
+                        topSubName = subName
+                    }
+                }
+                if (topSubName != null && topSubMass >= domMass * 0.55f) {
+                    bestSubLabel = topSubName
+                }
+            }
+        }
         return Analysis(
             masses = masses,
             animalMass = animal,
             humanCueMass = human,
             fakeFaceMass = fake,
             inanimateObjectMass = inanimate,
-            dominant = top?.key,
-            dominantMass = top?.value ?: 0f,
+            dominant = domGroup,
+            dominantMass = domMass,
             runnerUpMass = second,
             parrotShareOfBirds = if (birdMass > 0f) parrot / birdMass else 0f,
-            dominantTopIndex = top?.key?.let { bestIndex[it] } ?: -1,
+            dominantTopIndex = domGroup?.let { bestIndex[it] } ?: -1,
             infantCueMass = infant,
-            sportsHelmetMass = sportsHelmet
+            sportsHelmetMass = sportsHelmet,
+            dominantSubLabel = bestSubLabel
         )
     }
 
@@ -262,11 +415,25 @@ object AnimalTaxonomy {
             // Clearly an animal but ambiguous species: only the safe generic tag.
             return if (a.animalMass >= 0.70f) listOf("Animal") else emptyList()
         }
-        val out = ArrayList<String>(3)
-        if (group == Group.BIRD && a.parrotShareOfBirds >= 0.55f) out.add("Parrot")
-        out.add(group.displayLabel)
+        val out = ArrayList<String>(4)
+        val sub = a.dominantSubLabel
+        // Replace misleading coarse defaults when a distinct sub-animal clearly dominates
+        // (e.g. sea lion -> "Seal" instead of "Whale", salamander instead of "Frog", hyena/coyote instead of "Wolf").
+        val replacesCoarseLabel = (group == Group.MARINE_MAMMAL && sub == "Seal") ||
+            (group == Group.AMPHIBIAN && sub == "Salamander") ||
+            (group == Group.WILD_CANINE && (sub == "Coyote" || sub == "Hyena"))
+        if (sub != null) {
+            out.add(sub)
+        } else if (group == Group.BIRD && a.parrotShareOfBirds >= 0.55f) {
+            out.add("Parrot")
+        }
+        if (!replacesCoarseLabel && group.displayLabel !in out) {
+            out.add(group.displayLabel)
+        }
         group.extraLabels.forEach { if (it !in out) out.add(it) }
-        if (group == Group.DOG || group == Group.CAT) out.add("Pet")
+        if (group == Group.DOG || group == Group.CAT || sub == "Guinea Pig" || sub == "Hamster") {
+            if ("Pet" !in out) out.add("Pet")
+        }
         return out
     }
 
@@ -393,17 +560,33 @@ object AnimalTaxonomy {
     /** ML Kit label text -> taxonomy group, used to cross-check ML Kit's scene labels. */
     fun groupForMlKitLabel(lower: String): Group? = when (lower) {
         "dog", "puppy", "dog breed", "canine" -> Group.DOG
+        "wolf", "coyote", "hyena", "dingo" -> Group.WILD_CANINE
+        "fox" -> Group.FOX
         "cat", "kitten", "feline" -> Group.CAT
-        "bird", "parrot", "duck", "chicken", "owl", "eagle", "penguin", "swan", "goose", "seabird" -> Group.BIRD
-        "monkey", "primate", "ape" -> Group.PRIMATE
-        "horse" -> Group.HORSE
-        "fish" -> Group.FISH
+        "lion", "tiger", "leopard", "cheetah", "jaguar", "cougar", "lynx", "panther", "big cat" -> Group.BIG_CAT
+        "bird", "parrot", "macaw", "cockatoo", "parakeet", "budgie", "cockatiel", "lovebird",
+        "duck", "chicken", "rooster", "hen", "owl", "eagle", "hawk", "falcon", "penguin",
+        "swan", "goose", "seabird", "seagull", "gull", "pigeon", "dove", "crow", "sparrow",
+        "robin", "flamingo", "peacock", "toucan", "pelican", "heron", "stork", "ostrich", "hummingbird" -> Group.BIRD
+        "monkey", "primate", "ape", "gorilla", "chimpanzee", "orangutan", "baboon", "lemur" -> Group.PRIMATE
+        "horse", "pony" -> Group.HORSE
+        "zebra" -> Group.ZEBRA
+        "elephant" -> Group.ELEPHANT
+        "pig", "hog", "swine", "boar", "wild boar", "warthog", "piglet" -> Group.PIG
+        "cow", "cattle", "bull", "ox", "sheep", "lamb", "goat", "deer", "antelope", "bison",
+        "buffalo", "camel", "llama", "alpaca", "hippo", "hippopotamus" -> Group.HOOFED
+        "fish", "shark", "goldfish", "stingray" -> Group.FISH
+        "whale", "dolphin", "seal", "sea lion" -> Group.MARINE_MAMMAL
+        "crab", "lobster", "jellyfish", "starfish", "snail", "coral", "octopus" -> Group.SEA_LIFE
         "butterfly" -> Group.BUTTERFLY
-        "insect", "bee", "spider" -> Group.INSECT
+        "insect", "bee", "spider", "ladybug", "dragonfly", "ant", "beetle", "scorpion" -> Group.INSECT
         "bear" -> Group.BEAR
+        "panda" -> Group.PANDA
         "rabbit", "bunny", "hare", "rabbits and hares" -> Group.RABBIT
-        "rodent", "guinea pig", "cavy", "hamster" -> Group.RODENT
-        "turtle", "reptile", "lizard", "snake" -> Group.REPTILE
+        "rodent", "guinea pig", "cavy", "hamster", "squirrel", "beaver", "porcupine", "marmot" -> Group.RODENT
+        "kangaroo", "koala", "otter", "ferret", "hedgehog", "raccoon", "skunk", "badger", "sloth", "meerkat" -> Group.SMALL_MAMMAL
+        "frog", "toad", "salamander", "amphibian" -> Group.AMPHIBIAN
+        "turtle", "tortoise", "reptile", "lizard", "iguana", "gecko", "chameleon", "crocodile", "alligator", "snake" -> Group.REPTILE
         else -> null
     }
 

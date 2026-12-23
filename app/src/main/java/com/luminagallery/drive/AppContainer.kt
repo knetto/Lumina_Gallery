@@ -245,6 +245,9 @@ class AppContainer(context: Context) {
         },
         onSavedPeopleRestored = {
             smartRecognitionManager.reconcileSavedMemoriesNow()
+        },
+        onSavedPeopleCleared = {
+            smartRecognitionManager.clearRememberedClustersAfterCloudReset()
         }
     )
 

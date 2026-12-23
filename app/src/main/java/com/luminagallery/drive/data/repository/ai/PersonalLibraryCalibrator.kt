@@ -1,6 +1,7 @@
 package com.luminagallery.drive.data.repository.ai
 
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.math.sqrt
 
 /**
@@ -40,6 +41,7 @@ internal object PersonalLibraryCalibrator {
     internal const val MAX_PERSONAL_RESCUE_GAP = 0.018f
     internal const val PERSONAL_RESCUE_MIN_SCORE = 0.72f
     internal const val PERSONAL_RESCUE_MIN_MARGIN = 0.38f
+    private val INVALID_WEIGHT_SENTINEL = FloatArray(0)
 
     class CalibratedModel internal constructor(
         val entityKind: String,
@@ -55,14 +57,14 @@ internal object PersonalLibraryCalibrator {
         private val kCount: Int = established.size
         private val nBasis: Int = basis.size
         private val weightLock = Any()
-        private val weightComputed = BooleanArray(kCount)
-        private val classWeights = arrayOfNulls<FloatArray>(kCount)
-        private var allComputed = false
+        // Thread-safe ARM64 lazy publication: `null` = not yet computed, empty FloatArray = invalid/skipped.
+        private val classWeights = AtomicReferenceArray<FloatArray?>(kCount)
+        @Volatile private var allComputed = false
 
         private fun computeClassWeight(k: Int): FloatArray? {
-            if (weightComputed[k]) return classWeights[k]
+            classWeights.get(k)?.let { return if (it.isEmpty()) null else it }
             synchronized(weightLock) {
-                if (weightComputed[k]) return classWeights[k]
+                classWeights.get(k)?.let { return if (it.isEmpty()) null else it }
                 val ckCand = established[k]
                 val target = DoubleArray(nBasis)
                 val alpha = DoubleArray(nBasis)
@@ -123,8 +125,7 @@ internal object PersonalLibraryCalibrator {
                     val invSelf = 1.0 / selfDot
                     FloatArray(embeddingDim) { d -> (w[d] * invSelf).toFloat() }
                 } else null
-                classWeights[k] = wf
-                weightComputed[k] = true
+                classWeights.set(k, wf ?: INVALID_WEIGHT_SENTINEL)
                 return wf
             }
         }
@@ -134,7 +135,7 @@ internal object PersonalLibraryCalibrator {
             synchronized(weightLock) {
                 if (allComputed) return
                 for (k in 0 until kCount) {
-                    if (!weightComputed[k]) computeClassWeight(k)
+                    if (classWeights.get(k) == null) computeClassWeight(k)
                 }
                 allComputed = true
             }
@@ -145,7 +146,7 @@ internal object PersonalLibraryCalibrator {
                 ensureAllWeightsComputed()
                 val out = LinkedHashMap<String, FloatArray>(kCount)
                 for (k in 0 until kCount) {
-                    classWeights[k]?.let { out[established[k].personId] = it }
+                    classWeights.get(k)?.takeIf { it.isNotEmpty() }?.let { out[established[k].personId] = it }
                 }
                 return out
             }
@@ -182,7 +183,7 @@ internal object PersonalLibraryCalibrator {
             for (k in 0 until kCount) {
                 val pid = established[k].personId
                 if (pid == excludePersonId || pid in ignoredPersonIds) continue
-                val w = classWeights[k] ?: continue
+                val w = classWeights[k]?.takeIf { it.isNotEmpty() } ?: continue
                 val s = FaceClusteringEngine.dotFloat(query, w) * qInv
                 if (s.isFinite() && s > best) best = s
             }
@@ -267,22 +268,43 @@ internal object PersonalLibraryCalibrator {
         val last = targetDim - 1
         for (c in established) {
             h = (h xor c.personId.hashCode().toLong()) * 0x100000001b3L
+            h = (h xor (c.memoryId?.hashCode()?.toLong() ?: 0L)) * 0x100000001b3L
             h = (h xor c.sampleCount.toLong()) * 0x100000001b3L
             val flags = (if (c.isNamed) 1L else 0L) or
                 (if (c.isFavorite) 2L else 0L) or
-                (c.negativePrototypes.size.toLong() shl 2) or
-                (c.cannotLinkPersonIds.size.toLong() shl 10) or
-                (c.prototypes.size.toLong() shl 18) or
-                (c.photoIds.size.toLong() shl 26)
+                (c.ageBand.ordinal.toLong() shl 2) or
+                (c.negativePrototypes.size.toLong() shl 5) or
+                (c.cannotLinkPersonIds.size.toLong() shl 13) or
+                (c.prototypes.size.toLong() shl 21) or
+                (c.photoIds.size.toLong() shl 29)
             h = (h xor flags) * 0x100000001b3L
             var clMix = 0L
             for (cl in c.cannotLinkPersonIds) {
                 clMix = clMix xor (cl.hashCode().toLong() * -0x61c8864680b583ebL)
             }
             h = (h xor clMix) * 0x100000001b3L
+            var photoMix = 0L
+            for (pid in c.photoIds) {
+                photoMix = photoMix xor (pid.hashCode().toLong() * 0x9e3779b97f4a7c15uL.toLong())
+            }
+            h = (h xor photoMix) * 0x100000001b3L
             h = (h xor c.centroid[0].toBits().toLong()) * 0x100000001b3L
             h = (h xor c.centroid[mid].toBits().toLong()) * 0x100000001b3L
             h = (h xor c.centroid[last].toBits().toLong()) * 0x100000001b3L
+            // Hash sample coordinates of negatives & prototypes so in-place compaction/updates invalidate cache
+            for (neg in c.negativePrototypes) {
+                if (neg.size == targetDim) {
+                    h = (h xor neg[0].toBits().toLong()) * 0x100000001b3L
+                    h = (h xor neg[mid].toBits().toLong()) * 0x100000001b3L
+                }
+            }
+            for (p in c.prototypes) {
+                val pv = p.embedding
+                if (pv.size == targetDim) {
+                    h = (h xor pv[0].toBits().toLong()) * 0x100000001b3L
+                    h = (h xor pv[last].toBits().toLong()) * 0x100000001b3L
+                }
+            }
         }
         // Order-independent XOR mix of rejected pairs so rejections always invalidate cache
         var rejMix = 0L

@@ -55,20 +55,43 @@ import java.util.concurrent.TimeUnit
  */
 object AiModelStorage {
 
+    private val modelExistsCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    fun invalidateCache(fileName: String? = null) {
+        if (fileName == null) {
+            modelExistsCache.clear()
+        } else {
+            val prefix = "$fileName:"
+            val it = modelExistsCache.keys.iterator()
+            while (it.hasNext()) {
+                if (it.next().startsWith(prefix)) it.remove()
+            }
+        }
+    }
+
     fun modelsDir(context: Context): File =
         File(context.noBackupFilesDir, "models").apply { if (!exists()) mkdirs() }
 
     /**
      * Returns `true` if [fileName] is ready either in persistent `noBackupFilesDir/models/` OR
-     * bundled inside the APK's `assets/`.
+     * bundled inside the APK's `assets/`. Results are cached in memory and invalidated whenever
+     * [AiModelPackManager] installs, removes, or resolves models (eliminating dozens of `stat()`
+     * and `FileNotFoundException` syscalls per photo/face!).
      */
     fun hasModel(context: Context, fileName: String, minBytes: Long = 1024L): Boolean {
+        val cacheKey = "$fileName:$minBytes"
+        modelExistsCache[cacheKey]?.let { return it }
         val persisted = File(modelsDir(context), fileName)
-        if (persisted.isFile && persisted.length() >= minBytes) return true
-        return runCatching {
-            context.assets.open(fileName).close()
+        val present = if (persisted.isFile && persisted.length() >= minBytes) {
             true
-        }.getOrDefault(false)
+        } else {
+            runCatching {
+                context.assets.open(fileName).close()
+                true
+            }.getOrDefault(false)
+        }
+        modelExistsCache[cacheKey] = present
+        return present
     }
 
     /**
@@ -109,6 +132,7 @@ object AiModelStorage {
             tmp.copyTo(target, overwrite = true)
             tmp.delete()
         }
+        invalidateCache(fileName)
         target.takeIf { it.isFile && it.length() >= minBytes }
     }.getOrNull()
 
@@ -446,6 +470,7 @@ class AiModelPackManager(
             !f.exists() || f.delete()
         }.all { it }
         LvFaceVerifier.deleteVerifiedStamp(modelsDir)
+        AiModelStorage.invalidateCache()
         val missing = findMissingModels(lvFaceSpecs)
         if (missing.isNotEmpty()) {
             _lvFaceState.value = AiModelPackState.NeedsDownload(
@@ -472,6 +497,7 @@ class AiModelPackManager(
             !f.exists() || f.delete()
         }.all { it }
         if (!qwen) AdaFaceVerifier.deleteVerifiedStamp(modelsDir)
+        AiModelStorage.invalidateCache()
         val missing = if (qwen) findMissingQwenModels(files) else findMissingModels(files)
         if (missing.isNotEmpty()) state.value = AiModelPackState.NeedsDownload(
             files.size - missing.size, files.size, missing.size, missing.sumOf { it.sizeBytes }, false
@@ -791,6 +817,7 @@ class AiModelPackManager(
                     partFile.copyTo(targetFile, overwrite = true)
                     partFile.delete()
                 }
+                AiModelStorage.invalidateCache(spec.fileName)
                 if (spec.fileName == AdaFaceVerifier.MODEL) {
                     AdaFaceVerifier.writeVerifiedStamp(modelsDir, targetFile)
                 } else if (spec.fileName == LvFaceVerifier.MODEL) {

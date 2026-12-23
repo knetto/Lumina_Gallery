@@ -1167,11 +1167,16 @@ fun ExifMetadataBottomSheet(
         }
     }
 
-    // Rich Person Quick-Action Dialog (View all photos, Rename, Move to another person, Remove)
+    // Rich Person/Pet Quick-Action Dialog (View all photos, Rename, Move to another person/pet, Remove)
     actionTargetFace?.let { (faceId, personId, currentName) ->
-        val displayTitle = currentName.ifBlank { "Unnamed person" }
-        val otherPeople = remember(allPersons, personId) {
-            allPersons.filter { it.personId != personId && !it.isHidden }
+        val targetEntity = remember(allPersons, personId) {
+            allPersons.firstOrNull { it.personId == personId }
+        }
+        val targetIsPet = targetEntity?.isPet == true
+        val kindWord = if (targetIsPet) "pet" else "person"
+        val displayTitle = currentName.ifBlank { if (targetIsPet) "Unnamed pet" else "Unnamed person" }
+        val otherPeople = remember(allPersons, personId, targetIsPet) {
+            allPersons.filter { it.personId != personId && !it.isHidden && it.isPet == targetIsPet }
         }
         AlertDialog(
             onDismissRequest = { actionTargetFace = null },
@@ -1226,7 +1231,7 @@ fun ExifMetadataBottomSheet(
                             .padding(horizontal = 8.dp, vertical = 10.dp)
                     ) {
                         Icon(Icons.Rounded.SwapHoriz, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface)
-                        Text("Move to another person…", style = MaterialTheme.typography.bodyLarge)
+                        Text("Move to another $kindWord…", style = MaterialTheme.typography.bodyLarge)
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1244,7 +1249,7 @@ fun ExifMetadataBottomSheet(
                             .padding(horizontal = 8.dp, vertical = 10.dp)
                     ) {
                         Icon(Icons.Rounded.PersonRemove, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                        Text("Not this person", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error)
+                        Text("Not this $kindWord", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
@@ -1392,15 +1397,12 @@ fun ExifMetadataBottomSheet(
             }
         }
         val kindOptions = remember {
-            listOf(
-                PersonClusterEntity.KIND_HUMAN to "Person",
-                PersonClusterEntity.KIND_PET_DOG to "Dog",
-                PersonClusterEntity.KIND_PET_CAT to "Cat",
-                PersonClusterEntity.KIND_PET_RABBIT to "Rabbit",
-                PersonClusterEntity.KIND_PET_GUINEA_PIG to "Guinea Pig",
-                PersonClusterEntity.KIND_PET_SMALL to "Small Pet",
-                PersonClusterEntity.KIND_PET_BIRD to "Pet Bird"
-            )
+            buildList {
+                add(PersonClusterEntity.KIND_HUMAN to "Person")
+                PetRecognitionEngine.PetSpecies.entries.forEach { sp ->
+                    add(sp.entityKind to sp.displayLabel)
+                }
+            }
         }
 
         AlertDialog(
@@ -1544,12 +1546,17 @@ fun ExifMetadataBottomSheet(
     }
 
     quickRenamePersonId?.let { targetPid ->
+        val targetEntity = remember(allPersons, targetPid) {
+            allPersons.firstOrNull { it.personId == targetPid }
+        }
+        val targetIsPet = targetEntity?.isPet == true
+        val kindWord = if (targetIsPet) "pet" else "person"
         var draftName by remember(targetPid) { mutableStateOf(quickRenameInitial) }
         AlertDialog(
             onDismissRequest = { quickRenamePersonId = null },
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(24.dp),
-            title = { Text(if (quickRenameInitial.isNotBlank()) "Rename person" else "Name this person") },
+            title = { Text(if (quickRenameInitial.isNotBlank()) "Rename $kindWord" else "Name this $kindWord") },
             text = {
                 OutlinedTextField(
                     value = draftName,
@@ -1567,10 +1574,20 @@ fun ExifMetadataBottomSheet(
                         val clean = draftName.trim()
                         quickRenamePersonId = null
                         scope.launch {
-                            val existing = container.smartRecognitionManager.findExistingPersonByName(clean, targetPid)
+                            val existing = container.smartRecognitionManager.findExistingPersonByName(
+                                name = clean,
+                                excludePersonId = targetPid,
+                                isPet = targetEntity?.isPet
+                            )
                             if (existing != null && clean.isNotEmpty()) {
-                                container.smartRecognitionManager.mergePersons(existing.personId, listOf(targetPid), existing.name)
-                                onCopiedMessage("Combined with ${existing.name}")
+                                val res = container.smartRecognitionManager.mergePersonsWithResult(
+                                    targetPersonId = existing.personId,
+                                    sourcePersonIds = listOf(targetPid),
+                                    overrideName = existing.name
+                                )
+                                if (res.mergedSourceCount > 0) {
+                                    onCopiedMessage("Combined with ${existing.name}")
+                                }
                             } else {
                                 container.smartRecognitionManager.renamePerson(targetPid, clean)
                                 onCopiedMessage(if (clean.isNotEmpty()) "Named \"$clean\"" else "Name cleared")

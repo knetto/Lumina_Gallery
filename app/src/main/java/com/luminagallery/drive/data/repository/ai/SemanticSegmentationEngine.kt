@@ -498,8 +498,19 @@ class SemanticSegmentationEngine(private val context: Context) {
         }
         inBuf.rewind()
 
-        val writeSlotIdx = nextCacheSlot
-        nextCacheSlot = 1 - nextCacheSlot
+        // Pin slot 0 to the full-frame (largest) photo bitmap so zoomed crop inferences rotate into
+        // slot 1 and NEVER evict the full-frame YOLO snapshot across Stage 0B / Step 4 passes!
+        val slot0 = cachedSlots[0]
+        val slot0Alive = slot0.snapshot != null && slot0.bitmapRef?.get() != null
+        val bitmapPixels = bitmap.width.toLong() * bitmap.height.toLong()
+        val slot0Pixels = slot0.w.toLong() * slot0.h.toLong()
+        val writeSlotIdx = when {
+            !slot0Alive -> 0
+            slot0.bitmapRef?.get() === bitmap && slot0.genId == bitmap.generationId -> 0
+            bitmapPixels >= slot0Pixels -> 0
+            else -> 1
+        }
+        nextCacheSlot = 1 - writeSlotIdx
         val outMap = HashMap<Int, Any>(4)
         for (spec in listOf(bSpec, sSpec, mSpec)) {
             val buf = reusableOutputBuffers[spec.index]?.takeIf { it.capacity() == spec.byteCount }
@@ -1650,7 +1661,8 @@ class SemanticSegmentationEngine(private val context: Context) {
      */
     fun detectAnimalRegions(
         bitmap: Bitmap,
-        humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+        humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        allowedCocoClasses: IntArray? = null
     ): List<SemanticAnimalRegion> {
         if (bitmap.width < 32 || bitmap.height < 32) return emptyList()
         if (!ensureInitialized()) return emptyList()
@@ -1665,6 +1677,7 @@ class SemanticSegmentationEngine(private val context: Context) {
 
             val out = ArrayList<SemanticAnimalRegion>(snap.animals.size)
             for (inst in snap.animals) {
+                if (allowedCocoClasses != null && inst.classId !in allowedCocoClasses) continue
                 val traced = decodeAndTraceInstanceLocked(snap, bitmap, inst, humanFaceBoxes)
                 val box = traced?.tightBox ?: inst.origBox
                 if (!box.isValidBox || box.width < 0.045f || box.height < 0.045f) continue
@@ -1702,7 +1715,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         bitmap: Bitmap,
         cropBox: PersonMemoryEngine.FaceBox,
         humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
-        minAnimalScore: Float = 0.14f
+        minAnimalScore: Float = 0.14f,
+        allowedCocoClasses: IntArray? = null
     ): List<SemanticAnimalRegion> {
         val imgW = bitmap.width
         val imgH = bitmap.height
@@ -1732,6 +1746,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val invH = 1f / imgH.toFloat()
                 val out = ArrayList<SemanticAnimalRegion>(snap.animals.size)
                 for (inst in snap.animals) {
+                    if (allowedCocoClasses != null && inst.classId !in allowedCocoClasses) continue
                     // A zoom window can cut through a sleeping animal. Its head alone
                     // must not replace the complete instance already found in the photo.
                     val b = inst.origBox
@@ -1901,12 +1916,19 @@ class SemanticSegmentationEngine(private val context: Context) {
         bitmap: Bitmap,
         targetBox: PersonMemoryEngine.FaceBox,
         humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
-        expectedClass: Int? = null
+        expectedClass: Int? = null,
+        allowedClasses: IntArray? = null
     ): TracedAnimalResult? {
         val imgW = bitmap.width
         val imgH = bitmap.height
         if (imgW < 48 || imgH < 48 || !targetBox.isValidBox) return null
         if (!ensureInitialized()) return null
+
+        fun matchesClass(classId: Int): Boolean = when {
+            allowedClasses != null -> classId in allowedClasses
+            expectedClass != null -> classId == expectedClass
+            else -> true
+        }
 
         val stage1Full: TracedAnimalResult? = synchronized(inferenceLock) {
             val snap = runInferenceLocked(
@@ -1915,7 +1937,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 minPersonScore = 0.26f
             ) ?: return@synchronized null
             val chosen = selectBestAnimalInstance(
-                instances = snap.animals.filter { expectedClass == null || it.classId == expectedClass },
+                instances = snap.animals.filter { matchesClass(it.classId) },
                 boxOf = { it.origBox },
                 scoreOf = { it.score },
                 targetBox = targetBox
@@ -1957,7 +1979,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                             minPersonScore = 0.24f
                         ) ?: return@synchronized
                         val chosenZ = selectBestAnimalInstance(
-                            instances = snapZ.animals.filter { expectedClass == null || it.classId == expectedClass },
+                            instances = snapZ.animals.filter { matchesClass(it.classId) },
                             boxOf = { it.origBox },
                             scoreOf = { it.score },
                             targetBox = targetInCrop

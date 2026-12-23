@@ -494,8 +494,13 @@ fun ViewerScreen(
             flowOf(emptyList())
         }
     }.collectAsStateWithLifecycle(initialValue = emptyList())
-    val allPersonsForOverlay by appContainer.smartRecognitionManager.allPersonsFlow
-        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val allPersonsForOverlay by remember(showFaceOverlay, activeTargetedFaceScan != null) {
+        if (showFaceOverlay || activeTargetedFaceScan != null) {
+            appContainer.smartRecognitionManager.allPersonsFlow
+        } else {
+            flowOf(emptyList())
+        }
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
     val overlayFaceItems = remember(overlayDetectedFaces, allPersonsForOverlay) {
         val byId = allPersonsForOverlay.associateBy { it.personId }
         buildOverlayFaceItems(overlayDetectedFaces, byId)

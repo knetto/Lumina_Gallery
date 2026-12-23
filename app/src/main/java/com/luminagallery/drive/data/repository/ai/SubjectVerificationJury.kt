@@ -60,6 +60,9 @@ internal object SubjectVerificationJury {
         GUINEA_PIG(true),
         SMALL_PET(true),
         PET_BIRD(true),
+        WILD_BIRD(false),
+        PIG_BOAR(false),
+        BEAR_WILD(false),
         MONKEY(false),
         FARM_ANIMAL(false),
         WILD_ZOO_ANIMAL(false),
@@ -459,6 +462,7 @@ internal object SubjectVerificationJury {
                 val tightOod = (1f - tightSum).coerceAtLeast(0f)
                 for (i in 0 until n) {
                     val v = when (PetConcept.entries[i]) {
+                        PetConcept.WILD_BIRD, PetConcept.PIG_BOAR, PetConcept.BEAR_WILD,
                         PetConcept.MONKEY, PetConcept.FARM_ANIMAL, PetConcept.WILD_ZOO_ANIMAL, PetConcept.TOY_OR_STATUE ->
                             max(pTight[i], pWide[i] * 0.85f)
                         else -> pTight[i]
@@ -528,14 +532,50 @@ internal object SubjectVerificationJury {
         val primateOrWild = (top == PetConcept.MONKEY ||
             top == PetConcept.WILD_ZOO_ANIMAL ||
             top == PetConcept.FARM_ANIMAL ||
+            top == PetConcept.PIG_BOAR ||
+            top == PetConcept.BEAR_WILD ||
+            top == PetConcept.WILD_BIRD ||
             top == PetConcept.TOY_OR_STATUE) &&
             topP >= PET_PRIMATE_WILD_PROB && topP >= claimedP
+        val wildBirdP = p[PetConcept.WILD_BIRD.ordinal]
+        val petBirdP = p[PetConcept.PET_BIRD.ordinal]
+        val tightWildBirdBeatsPet = pTight != null &&
+            pTight[PetConcept.WILD_BIRD.ordinal] >= 0.14f &&
+            pTight[PetConcept.WILD_BIRD.ordinal] >= pTight[PetConcept.PET_BIRD.ordinal]
+        val wideWildBirdBeatsPet = pWide != null &&
+            pWide[PetConcept.WILD_BIRD.ordinal] >= 0.16f &&
+            pWide[PetConcept.WILD_BIRD.ordinal] >= pWide[PetConcept.PET_BIRD.ordinal] * 0.90f
+        val fusedWildBirdThreat = (wildBirdP >= 0.20f && wildBirdP >= petBirdP * 0.65f) ||
+            (wildBirdP >= 0.08f && petBirdP < wildBirdP * 2.0f)
+        val wildBirdVeto = (claimed == PetConcept.PET_BIRD || topDom == PetConcept.PET_BIRD) &&
+            (tightWildBirdBeatsPet || wideWildBirdBeatsPet || fusedWildBirdThreat)
+        val pigBoarP = p[PetConcept.PIG_BOAR.ordinal]
+        val tightPigWin = pTight != null &&
+            pTight[PetConcept.PIG_BOAR.ordinal] >= 0.38f &&
+            pTight[PetConcept.PIG_BOAR.ordinal] >= pTight[claimed.ordinal] * 1.25f
+        val widePigWin = pWide != null &&
+            pWide[PetConcept.PIG_BOAR.ordinal] >= 0.42f &&
+            pWide[PetConcept.PIG_BOAR.ordinal] >= pWide[claimed.ordinal] * 1.25f
+        val pigBoarVeto = (pigBoarP >= 0.25f && pigBoarP >= claimedP * 0.90f) || tightPigWin || widePigWin
+        // Combined non-pet animal mass veto: catches farm/zoo/wild animals (sheep, goats, deer,
+        // boars, ducks, bears, alpacas) whose probability splits across two non-pet animal concepts
+        // (e.g. FARM_ANIMAL 0.22 + PIG_BOAR 0.18 = 0.40) without any single concept hitting 0.30.
+        val nonPetAnimalProb = p[PetConcept.WILD_BIRD.ordinal] +
+            p[PetConcept.PIG_BOAR.ordinal] +
+            p[PetConcept.BEAR_WILD.ordinal] +
+            p[PetConcept.MONKEY.ordinal] +
+            p[PetConcept.FARM_ANIMAL.ordinal] +
+            p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+        val combinedWildAnimalVeto = nonPetAnimalProb >= 0.36f && nonPetAnimalProb >= domestic * 0.85f
         val lowDomestic = domestic < minDomestic
         val flatUnsure = isDepthFlatPlane && domestic < 0.72f
-        var reject = clearNonPet || primateOrWild || lowDomestic || flatUnsure
+        var reject = clearNonPet || primateOrWild || wildBirdVeto || pigBoarVeto || combinedWildAnimalVeto || lowDomestic || flatUnsure
         var reason = when {
             clearNonPet -> "clear-${top?.name}"
             primateOrWild -> "wild-${top.name}"
+            wildBirdVeto -> "wild-WILD_BIRD"
+            pigBoarVeto -> "wild-PIG_BOAR"
+            combinedWildAnimalVeto -> "wild-${top?.name ?: "NON_PET_ANIMAL"}"
             flatUnsure -> "flat-depiction"
             lowDomestic -> "low-domestic"
             else -> "accept"
@@ -550,6 +590,9 @@ internal object SubjectVerificationJury {
             strongDualDetectorConfirmation &&
             !hasLivestockOrZooInScene &&
             !primateOrWild &&
+            !wildBirdVeto &&
+            !pigBoarVeto &&
+            !combinedWildAnimalVeto &&
             (top == PetConcept.PERSON || top == PetConcept.NO_ANIMAL) &&
             tightScores != null &&
             tightScores.size == n
@@ -561,6 +604,9 @@ internal object SubjectVerificationJury {
                 claimedTightRaw >= 0.18f
             }
             val threatConcepts = listOf(
+                PetConcept.WILD_BIRD,
+                PetConcept.PIG_BOAR,
+                PetConcept.BEAR_WILD,
                 PetConcept.MONKEY,
                 PetConcept.FARM_ANIMAL,
                 PetConcept.WILD_ZOO_ANIMAL,
@@ -636,6 +682,7 @@ internal object SubjectVerificationJury {
         verdict: PetVerdict,
         detectorCorroboratesClaimed: Boolean = false
     ): PetRecognitionEngine.PetSpecies {
+        if (claimed.isOptInByDefault) return claimed
         if (verdict.reject) return claimed
         if (verdict.reason == "accept-dual-clutter") return claimed
         val winner = verdict.resolvedDomesticConcept ?: return claimed
@@ -660,13 +707,20 @@ internal object SubjectVerificationJury {
 
         return when (winner) {
             PetConcept.CAT -> {
-                // Cats are frequently misclassified as DOG/GUINEA_PIG from loaf, dark, or rear angles.
+                // Cats are frequently misclassified as DOG/GUINEA_PIG from loaf, dark, or rear angles
+                // because ImageNet has 118 dog classes vs only 5 cat classes.
                 val ratioFloor = when (claimed) {
                     PetRecognitionEngine.PetSpecies.DOG,
                     PetRecognitionEngine.PetSpecies.GUINEA_PIG -> 1.65f
                     else -> 1.85f
                 }
-                val minRaw = if (detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.DOG) 0.011f else 0.007f
+                val minRaw = when {
+                    claimed == PetRecognitionEngine.PetSpecies.DOG &&
+                        bothViewsAgreeWithWinner && tightTop != null && wideTop != null ->
+                        if (detectorCorroboratesClaimed) 0.008f else 0.006f
+                    detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.DOG -> 0.010f
+                    else -> 0.007f
+                }
                 if (winnerP >= 0.28f && winnerShare >= 0.62f && effectiveMargin >= 0.26f &&
                     winnerP >= rivalP * ratioFloor &&
                     (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
@@ -676,10 +730,15 @@ internal object SubjectVerificationJury {
                 } else claimed
             }
             PetConcept.DOG -> {
-                val minRaw = if (detectorCorroboratesClaimed) 0.014f else 0.009f
-                val ratioFloor = if (detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.CAT) 2.8f else 2.0f
-                val minShare = if (detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.CAT) 0.75f else 0.68f
-                if (winnerP >= 0.34f && winnerShare >= minShare && effectiveMargin >= 0.32f &&
+                val minRaw = when {
+                    claimed == PetRecognitionEngine.PetSpecies.CAT &&
+                        bothViewsAgreeWithWinner && tightTop != null && wideTop != null && !detectorCorroboratesClaimed -> 0.008f
+                    detectorCorroboratesClaimed -> 0.013f
+                    else -> 0.009f
+                }
+                val ratioFloor = if (detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.CAT) 2.6f else 1.9f
+                val minShare = if (detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.CAT) 0.72f else 0.66f
+                if (winnerP >= 0.34f && winnerShare >= minShare && effectiveMargin >= 0.30f &&
                     winnerP >= rivalP * ratioFloor &&
                     (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
                     (rawClaimedMargin == null || rawClaimedMargin >= minRaw)
@@ -880,11 +939,17 @@ internal object SubjectVerificationJury {
         temperature: Float = DEFAULT_TEMPERATURE
     ): Boolean {
         val n = PetConcept.entries.size
+        // Always evaluate the wide context crop for birds so outdoor trees, water, roofs,
+        // bird feeders, and city streets reveal random wild birds vs indoor/hand-tame pet birds!
+        if (claimed == PetConcept.PET_BIRD) return false
         if (tightScores == null || tightScores.size != n || !claimed.isDomesticPet) return false
         val p = openSetSoftmax(tightScores, temperature)
         if (p.size != n) return false
         if (p[claimed.ordinal] < PET_TIGHT_FASTPATH_DOMESTIC_PROB) return false
         val wildMax = maxOf(
+            p[PetConcept.WILD_BIRD.ordinal],
+            p[PetConcept.PIG_BOAR.ordinal],
+            p[PetConcept.BEAR_WILD.ordinal],
             p[PetConcept.MONKEY.ordinal],
             p[PetConcept.FARM_ANIMAL.ordinal],
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal],
@@ -902,7 +967,111 @@ internal object SubjectVerificationJury {
         PetRecognitionEngine.PetSpecies.GUINEA_PIG -> PetConcept.GUINEA_PIG
         PetRecognitionEngine.PetSpecies.SMALL_PET -> PetConcept.SMALL_PET
         PetRecognitionEngine.PetSpecies.BIRD -> PetConcept.PET_BIRD
+        PetRecognitionEngine.PetSpecies.HORSE -> PetConcept.FARM_ANIMAL
+        PetRecognitionEngine.PetSpecies.REPTILE -> PetConcept.WILD_ZOO_ANIMAL
     }
+
+    /**
+     * Pure-Kotlin verification for user-opted-in companion species (`HORSE`, `REPTILE`) using
+     * pre-encoded animal-tagger + non-animal contrast cosines so the 15-concept `V5B` household
+     * pet bank stays 100% untouched while horses and pet reptiles still receive full SigLIP 2
+     * tight + wide + toy/statue/screen/rival-animal verification!
+     */
+    fun judgeOptInPet(
+        tightTargetCos: Float?,
+        tightBestRivalAnimalCos: Float?,
+        tightBestContrastCos: Float?,
+        tightToyContrastCos: Float?,
+        wideTargetCos: Float?,
+        wideBestRivalAnimalCos: Float?,
+        wideToyContrastCos: Float?,
+        isSigLip2: Boolean = true,
+        isPrintedOrScreenDepiction: Boolean = false,
+        isDepthFlatPlane: Boolean = false,
+        wideBestContrastCos: Float? = null
+    ): PetVerdict {
+        if (isPrintedOrScreenDepiction) {
+            return PetVerdict(
+                domesticPetProb = 0f,
+                claimedSpeciesProb = 0f,
+                topNonPet = PetConcept.TOY_OR_STATUE,
+                topNonPetProb = 1f,
+                reject = true,
+                reason = "printed-or-screen"
+            )
+        }
+        val tTarget = tightTargetCos ?: wideTargetCos
+            ?: return PetVerdict(1f, 1f, null, 0f, reject = false, reason = "no-evidence")
+        val tRival = tightBestRivalAnimalCos ?: Float.NEGATIVE_INFINITY
+        val tContrast = tightBestContrastCos ?: Float.NEGATIVE_INFINITY
+        val tToy = tightToyContrastCos ?: Float.NEGATIVE_INFINITY
+
+        val minCos = if (isSigLip2) 0.088f else 0.230f
+        val minContrastMargin = if (isSigLip2) 0.012f else 0.020f
+        val minRivalMargin = if (isSigLip2) 0.006f else 0.012f
+        val toyWinMargin = if (isSigLip2) 0.002f else 0.008f
+
+        if (tTarget < minCos) {
+            return PetVerdict(0f, 0f, PetConcept.NO_ANIMAL, 1f, reject = true, reason = "optin-ood-noise")
+        }
+        if (tToy.isFinite() && (tTarget - tToy) < toyWinMargin) {
+            return PetVerdict(0.1f, 0.1f, PetConcept.TOY_OR_STATUE, 0.9f, reject = true, reason = "wild-TOY_OR_STATUE")
+        }
+        if (tRival.isFinite() && (tTarget - tRival) < minRivalMargin) {
+            return PetVerdict(0.2f, 0.2f, PetConcept.WILD_ZOO_ANIMAL, 0.8f, reject = true, reason = "optin-rival-animal")
+        }
+        if (tContrast.isFinite() && (tTarget - tContrast) < minContrastMargin) {
+            return PetVerdict(0.2f, 0.2f, PetConcept.NO_ANIMAL, 0.8f, reject = true, reason = "optin-non-animal")
+        }
+        if (wideTargetCos != null) {
+            if (wideToyContrastCos != null && wideToyContrastCos >= minCos &&
+                (wideToyContrastCos - wideTargetCos) >= (if (isSigLip2) 0.010f else 0.018f)
+            ) {
+                return PetVerdict(0.15f, 0.15f, PetConcept.TOY_OR_STATUE, 0.85f, reject = true, reason = "wild-TOY_OR_STATUE")
+            }
+            if (wideBestContrastCos != null && wideBestContrastCos >= minCos &&
+                (wideBestContrastCos - wideTargetCos) >= (if (isSigLip2) 0.022f else 0.036f) &&
+                (!tContrast.isFinite() || (tTarget - tContrast) < (if (isSigLip2) 0.030f else 0.048f))
+            ) {
+                return PetVerdict(0.2f, 0.2f, PetConcept.NO_ANIMAL, 0.8f, reject = true, reason = "optin-wide-non-animal")
+            }
+            if (wideBestRivalAnimalCos != null &&
+                (wideBestRivalAnimalCos - wideTargetCos) >= (if (isSigLip2) 0.018f else 0.028f) &&
+                (tTarget - tRival) < (if (isSigLip2) 0.028f else 0.045f)
+            ) {
+                return PetVerdict(0.2f, 0.2f, PetConcept.WILD_ZOO_ANIMAL, 0.8f, reject = true, reason = "optin-wide-rival")
+            }
+        }
+        if (isDepthFlatPlane && tTarget < (if (isSigLip2) 0.115f else 0.260f)) {
+            return PetVerdict(0.2f, 0.2f, PetConcept.TOY_OR_STATUE, 0.8f, reject = true, reason = "optin-flat-plane")
+        }
+        val confidence = ((tTarget - minCos) / (if (isSigLip2) 0.06f else 0.10f)).coerceIn(0.65f, 0.98f)
+        return PetVerdict(
+            domesticPetProb = confidence,
+            claimedSpeciesProb = confidence,
+            topNonPet = null,
+            topNonPetProb = (1f - confidence).coerceIn(0f, 0.35f),
+            reject = false,
+            reason = "accept-optin"
+        )
+    }
+
+    /** True when [reason] came from a decisive wildlife, farm, pig, wild-bird, bear, monkey, or toy veto. */
+    fun isNonPetWildRejectionReason(reason: String?): Boolean {
+        if (reason.isNullOrBlank()) return false
+        return NON_PET_WILD_REJECTION_PREFIXES.any { reason.startsWith(it) }
+    }
+
+    private val NON_PET_WILD_REJECTION_PREFIXES = listOf(
+        "wild-PIG_BOAR", "clear-PIG_BOAR",
+        "wild-WILD_BIRD", "clear-WILD_BIRD",
+        "wild-BEAR_WILD", "clear-BEAR_WILD",
+        "wild-FARM_ANIMAL", "clear-FARM_ANIMAL",
+        "wild-WILD_ZOO_ANIMAL", "clear-WILD_ZOO_ANIMAL",
+        "wild-MONKEY", "clear-MONKEY",
+        "wild-TOY_OR_STATUE", "clear-TOY_OR_STATUE",
+        "wild-NON_PET_ANIMAL"
+    )
 
     // ---------------------------------------------------------------------------------------------
     // Same-photo identity dedup: one person can't appear twice in the same photo.

@@ -40,7 +40,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -214,12 +216,17 @@ class SearchViewModel(
         GalleryRepository.mergeSortedMediaDesc(local, drive, blockedIds)
     }.flowOn(Dispatchers.Default)
 
+    private val peopleFilterPrefsFlow = preferencesManager.preferencesFlow
+        .map { it.skipYoungChildrenInPeople to it.enabledPetSpecies }
+        .distinctUntilChanged()
+
     private val smartAiEnrichmentFlow = combine(
         smartRecognitionManager.allPersonsFlow,
         smartRecognitionManager.allActiveLightFacesFlow,
         smartRecognitionManager.smartIndexMapFlow,
-        smartRecognitionManager.progress
-    ) { persons, faces, smartMap, smartProg ->
+        smartRecognitionManager.progress,
+        peopleFilterPrefsFlow
+    ) { persons, faces, smartMap, smartProg, (skipYoungChildren, enabledPetSpecies) ->
         val validBlobs = HashMap<String, ByteArray>(smartMap.size)
         for ((itemId, entry) in smartMap) {
             val blob = entry.semanticEmbeddingBlob
@@ -227,7 +234,15 @@ class SearchViewModel(
                 validBlobs[itemId] = blob
             }
         }
-        SmartAiEnrichment(persons, faces, smartMap, validBlobs, smartProg)
+        SmartAiEnrichment(
+            persons = persons,
+            faces = faces,
+            smartIndexByItem = smartMap,
+            semanticBlobsByItem = validBlobs,
+            smartProgress = smartProg,
+            skipYoungChildren = skipYoungChildren,
+            enabledPetSpecies = enabledPetSpecies
+        )
     }.flowOn(Dispatchers.Default)
 
     private val enrichmentFlow = combine(
@@ -249,7 +264,9 @@ class SearchViewModel(
             faces = smartAi.faces,
             smartIndexByItem = smartAi.smartIndexByItem,
             semanticBlobsByItem = smartAi.semanticBlobsByItem,
-            smartProgress = smartAi.smartProgress
+            smartProgress = smartAi.smartProgress,
+            skipYoungChildren = smartAi.skipYoungChildren,
+            enabledPetSpecies = smartAi.enabledPetSpecies
         )
     }.flowOn(Dispatchers.Default)
 
@@ -283,13 +300,20 @@ class SearchViewModel(
 
         val visiblePeople = enrich.persons.mapNotNull { person ->
             if (person.isHidden) return@mapNotNull null
+            val isNamed = person.name.isNotBlank()
+            if (enrich.skipYoungChildren && person.isInfantOrToddler && !isNamed && !person.isFavorite) {
+                return@mapNotNull null
+            }
+            if (person.isPet && person.entityKind !in enrich.enabledPetSpecies && !isNamed && !person.isFavorite) {
+                return@mapNotNull null
+            }
             val pFaces = facesByPerson[person.personId] ?: return@mapNotNull null
             if (pFaces.isEmpty()) return@mapNotNull null
             val photoIds = pFaces.mapTo(LinkedHashSet(pFaces.size)) { it.itemId }
             if (!PetRecognitionEngine.shouldDisplayCluster(
                     entityKind = person.entityKind,
                     photoCount = photoIds.size,
-                    isNamed = person.name.isNotBlank(),
+                    isNamed = isNamed,
                     isFavorite = person.isFavorite
                 )
             ) {
@@ -1138,7 +1162,9 @@ class SearchViewModel(
         val faces: List<LightFaceRow>,
         val smartIndexByItem: Map<String, PhotoSmartIndexEntity>,
         val semanticBlobsByItem: Map<String, ByteArray>,
-        val smartProgress: SmartIndexProgress
+        val smartProgress: SmartIndexProgress,
+        val skipYoungChildren: Boolean = false,
+        val enabledPetSpecies: Set<String> = PersonClusterEntity.DEFAULT_ENABLED_PET_KINDS
     )
 
     private data class SearchEnrichment(
@@ -1151,7 +1177,9 @@ class SearchViewModel(
         val faces: List<LightFaceRow>,
         val smartIndexByItem: Map<String, PhotoSmartIndexEntity>,
         val semanticBlobsByItem: Map<String, ByteArray>,
-        val smartProgress: SmartIndexProgress
+        val smartProgress: SmartIndexProgress,
+        val skipYoungChildren: Boolean = false,
+        val enabledPetSpecies: Set<String> = PersonClusterEntity.DEFAULT_ENABLED_PET_KINDS
     )
 
     fun setSimilarToItem(itemId: String?) {

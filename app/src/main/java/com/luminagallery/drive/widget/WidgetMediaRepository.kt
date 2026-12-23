@@ -213,10 +213,15 @@ internal object WidgetMediaRepository {
         ) ?: return@withContext emptyList()
         val smart = privacy.smartData ?: return@withContext emptyList()
         val visibleLocalIds = queryVisibleLocalPhotoIds(context, privacy.blockedBucketIds)
+        val prefs = (context.applicationContext as? LuminaApplication)?.container?.preferencesManager?.let { pm ->
+            runCatching { pm.getCurrentPreferences() }.getOrNull() ?: pm.latestPreferences
+        }
         WidgetSmartFilter.buildPersonOptions(
             persons = smart.persons,
             faces = smart.faces,
-            visibleLocalPhotoIds = visibleLocalIds
+            visibleLocalPhotoIds = visibleLocalIds,
+            enabledPetSpecies = prefs?.enabledPetSpecies ?: PersonClusterEntity.DEFAULT_ENABLED_PET_KINDS,
+            skipYoungChildren = prefs?.skipYoungChildrenInPeople == true
         )
     }
 

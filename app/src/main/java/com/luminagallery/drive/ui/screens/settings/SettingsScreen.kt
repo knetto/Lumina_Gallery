@@ -112,6 +112,7 @@ import com.luminagallery.drive.domain.model.CredentialSource
 import com.luminagallery.drive.domain.model.MainTab
 import com.luminagallery.drive.domain.model.ServiceAccountState
 import com.luminagallery.drive.domain.model.ThemeMode
+import com.luminagallery.drive.domain.model.UserPreferences
 import com.luminagallery.drive.ui.components.BiometricLockHelper
 import com.luminagallery.drive.ui.components.FormatUtils
 import com.luminagallery.drive.ui.components.LuminaDialogActionRow
@@ -141,7 +142,8 @@ private enum class SettingsPickerSheet {
     ALBUM_SORT,
     CACHE_LIMIT,
     EXTERNAL_GALLERY,
-    WIDGET_MANAGER
+    WIDGET_MANAGER,
+    PET_DETECTION
 }
 
 private val OneUiGroupShape = RoundedCornerShape(26.dp)
@@ -666,6 +668,12 @@ fun SettingsScreen(
                         subtitle = "Children you name still appear in People.",
                         checked = prefs.skipYoungChildrenInPeople,
                         onCheckedChange = viewModel::setSkipYoungChildrenInPeople
+                    )
+                    OneUiDivider()
+                    OneUiActionRow(
+                        title = "Pets to detect",
+                        subtitle = formatEnabledPetsSummary(prefs.enabledPetSpecies),
+                        onClick = { activePicker = SettingsPickerSheet.PET_DETECTION }
                     )
                 }
             }
@@ -1448,6 +1456,20 @@ fun SettingsScreen(
                     WidgetManagerSheetContent(
                         refreshTick = resumeTick,
                         onDismiss = { activePicker = null }
+                    )
+                }
+
+                SettingsPickerSheet.PET_DETECTION -> {
+                    PetDetectionSheetContent(
+                        enabledKinds = prefs.enabledPetSpecies,
+                        onToggleKind = { kind, enabled ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.setPetSpeciesEnabled(kind, enabled)
+                        },
+                        onSetKinds = { kinds ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.setEnabledPetSpecies(kinds)
+                        }
                     )
                 }
             }
@@ -2448,6 +2470,262 @@ private data class PickerOption<T>(
     val label: String,
     val description: String
 )
+
+private data class PetToggleOption(
+    val entityKind: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+    val isOptional: Boolean = false
+)
+
+private val PET_TOGGLE_OPTIONS: List<PetToggleOption> = listOf(
+    PetToggleOption(
+        entityKind = PersonClusterEntity.KIND_PET_DOG,
+        label = "Dogs",
+        shortLabel = "Dogs",
+        description = "Dogs & puppies"
+    ),
+    PetToggleOption(
+        entityKind = PersonClusterEntity.KIND_PET_CAT,
+        label = "Cats",
+        shortLabel = "Cats",
+        description = "Cats & kittens"
+    ),
+    PetToggleOption(
+        entityKind = PersonClusterEntity.KIND_PET_RABBIT,
+        label = "Rabbits",
+        shortLabel = "Rabbits",
+        description = "Rabbits & bunnies"
+    ),
+    PetToggleOption(
+        entityKind = PersonClusterEntity.KIND_PET_GUINEA_PIG,
+        label = "Guinea Pigs",
+        shortLabel = "Guinea pigs",
+        description = "Guinea pigs & cavies"
+    ),
+    PetToggleOption(
+        entityKind = PersonClusterEntity.KIND_PET_SMALL,
+        label = "Hamsters & Small Pets",
+        shortLabel = "Hamsters",
+        description = "Hamsters, gerbils & pet mice"
+    ),
+    PetToggleOption(
+        entityKind = PersonClusterEntity.KIND_PET_BIRD,
+        label = "Pet Birds",
+        shortLabel = "Pet birds",
+        description = "Parrots, budgies, cockatiels & cage birds",
+        isOptional = true
+    ),
+    PetToggleOption(
+        entityKind = PersonClusterEntity.KIND_PET_HORSE,
+        label = "Horses & Ponies",
+        shortLabel = "Horses",
+        description = "Horses, ponies & foals",
+        isOptional = true
+    ),
+    PetToggleOption(
+        entityKind = PersonClusterEntity.KIND_PET_REPTILE,
+        label = "Reptiles & Turtles",
+        shortLabel = "Reptiles",
+        description = "Turtles, tortoises, lizards, geckos & pet snakes",
+        isOptional = true
+    )
+)
+
+internal fun formatEnabledPetsSummary(enabledKinds: Set<String>): String {
+    val active = PET_TOGGLE_OPTIONS.filter { it.entityKind in enabledKinds }
+    return when {
+        active.isEmpty() -> "Off · all 75+ animals still searchable"
+        enabledKinds == UserPreferences.DEFAULT_ENABLED_PET_SPECIES -> "Default pets (5)"
+        enabledKinds == UserPreferences.ALL_PET_SPECIES -> "All 8 pet types"
+        active.size <= 3 -> active.joinToString(", ") { it.shortLabel }
+        else -> "${active.size} selected · ${active.take(2).joinToString(", ") { it.shortLabel }} + ${active.size - 2} more"
+    }
+}
+
+@Composable
+private fun PetDetectionSheetContent(
+    enabledKinds: Set<String>,
+    onToggleKind: (String, Boolean) -> Unit,
+    onSetKinds: (Set<String>) -> Unit
+) {
+    val coreOptions = remember { PET_TOGGLE_OPTIONS.filterNot { it.isOptional } }
+    val optionalOptions = remember { PET_TOGGLE_OPTIONS.filter { it.isOptional } }
+    val isDefaultSelection = enabledKinds == UserPreferences.DEFAULT_ENABLED_PET_SPECIES
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Pets to detect",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (!isDefaultSelection) {
+                    TextButton(onClick = { onSetKinds(UserPreferences.DEFAULT_ENABLED_PET_SPECIES) }) {
+                        Text("Defaults", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (enabledKinds.isNotEmpty()) {
+                    TextButton(onClick = { onSetKinds(emptySet()) }) {
+                        Text("All off", fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = "Choose which pets are detected and grouped in People & Pets. Named or favorited pets stay visible, and all 75+ animals remain searchable in Search.",
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp)
+        )
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 460.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(vertical = 2.dp)
+        ) {
+            item(key = "hdr_core") {
+                Text(
+                    text = "DEFAULT PETS",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.6.sp
+                    ),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(start = 8.dp, top = 2.dp, bottom = 2.dp)
+                )
+            }
+            items(coreOptions, key = { it.entityKind }) { opt ->
+                PetToggleCard(
+                    option = opt,
+                    checked = opt.entityKind in enabledKinds,
+                    onCheckedChange = { onToggleKind(opt.entityKind, it) }
+                )
+            }
+            item(key = "hdr_optional") {
+                Column(
+                    modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "LESS COMMON PETS (OPT-IN)",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.6.sp
+                        ),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "Off by default so wild birds, farm animals, and zoo reptiles stay out of People & Pets.",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            items(optionalOptions, key = { it.entityKind }) { opt ->
+                PetToggleCard(
+                    option = opt,
+                    checked = opt.entityKind in enabledKinds,
+                    onCheckedChange = { onToggleKind(opt.entityKind, it) }
+                )
+            }
+            item(key = "pet_sheet_footer") {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                ) {
+                    Text(
+                        text = "Turning a pet off hides unnamed groups immediately. If you enable a new pet type for older photos, use Rebuild index under Recognition tools.",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PetToggleCard(
+    option: PetToggleOption,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val cardBg by animateColorAsState(
+        targetValue = if (checked) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.11f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f)
+        },
+        animationSpec = tween(180),
+        label = "petOptBg"
+    )
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = cardBg,
+        border = BorderStroke(
+            width = if (checked) 1.dp else 0.6.dp,
+            color = if (checked) MaterialTheme.colorScheme.primary.copy(alpha = 0.40f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.22f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .oneUiClickable(pressedScale = 0.985f) { onCheckedChange(!checked) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = option.label,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 15.5.sp,
+                        fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = option.description,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            LuminaSwitch(
+                checked = checked,
+                onCheckedChange = onCheckedChange
+            )
+        }
+    }
+}
 
 @Composable
 private fun <T> OneUiPickerSheetContent(

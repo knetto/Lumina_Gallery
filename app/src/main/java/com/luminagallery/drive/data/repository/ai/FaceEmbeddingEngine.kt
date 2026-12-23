@@ -41,14 +41,14 @@ class FaceEmbeddingEngine(private val context: Context) {
 
     private val inferenceLock = Any()
     private var ortEnv: OrtEnvironment? = null
-    private var ortSession: OrtSession? = null
-    private var inputName: String = "input.1"
-    private var inputWidth: Int = DEFAULT_INPUT_SIZE
-    private var inputHeight: Int = DEFAULT_INPUT_SIZE
-    private var outputDim: Int = DEFAULT_EMBEDDING_DIM
-    private var supportsDynamicBatch: Boolean = false
+    @Volatile private var ortSession: OrtSession? = null
+    @Volatile private var inputName: String = "input.1"
+    @Volatile private var inputWidth: Int = DEFAULT_INPUT_SIZE
+    @Volatile private var inputHeight: Int = DEFAULT_INPUT_SIZE
+    @Volatile private var outputDim: Int = DEFAULT_EMBEDDING_DIM
+    @Volatile private var supportsDynamicBatch: Boolean = false
     private var initAttempted: Boolean = false
-    private var loadedModelName: String? = null
+    @Volatile private var loadedModelName: String? = null
     private var reusablePixels: IntArray? = null
     private var reusableNchwArr: FloatArray? = null
     private var reusableNchw1: FloatBuffer? = null
@@ -119,75 +119,111 @@ class FaceEmbeddingEngine(private val context: Context) {
             if (ortSession != null) return ortSession
             if (initAttempted) return null
             initAttempted = true
-            runCatching {
-                val modelFile = CANDIDATE_MODEL_ASSETS.firstNotNullOfOrNull { materializeModelFile(it) }
-                    ?: return@runCatching
-                val env = OrtEnvironment.getEnvironment()
-                // Dynamic batch ('None' -> batch 1 or 2) + PRelu/BN layers run natively on ARM64
-                // MLAS FP16/FP32 without XNNPACK NCHW<->NHWC transposes or weight-repack RSS bloat.
-                val session = OnnxRuntimeSupport.createSessionWithFallback(
-                    env = env,
-                    modelPath = modelFile.absolutePath,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    enableXnnpack = false,
-                    enableNnapi = false,
-                    isQuantizedInt8 = false,
-                    hasStaticShape = false,
-                    minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
-                    enableWebGpu = true,
-                    context = context,
-                    modelKey = modelFile.name,
-                    gpuVerifier = { sess ->
-                        val verifyIn = sess.inputNames.firstOrNull() ?: "input.1"
-                        val inInfo = sess.inputInfo[verifyIn]?.info as? TensorInfo
-                        val shape = inInfo?.shape
-                        val vh = shape?.getOrNull(2)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_SIZE
-                        val vw = shape?.getOrNull(3)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_SIZE
-                        val vb = if (shape != null && shape.isNotEmpty() && shape[0] > 0L) shape[0].toInt() else 2
-                        val count = vb * 3 * vh * vw
-                        val buf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
-                            .order(ByteOrder.nativeOrder()).asFloatBuffer()
-                        for (i in 0 until count) buf.put((i % 19 - 9) * 0.08f)
-                        buf.rewind()
-                        OnnxTensor.createTensor(env, buf, longArrayOf(vb.toLong(), 3L, vh.toLong(), vw.toLong())).use { t ->
-                            sess.run(mapOf(verifyIn to t)).use { res ->
-                                val rows = res[0].value as? Array<*> ?: return@use false
-                                val row0 = rows.firstOrNull() as? FloatArray ?: return@use false
-                                row0.size >= 32 && row0.all { it.isFinite() } && vectorL2Norm(row0) > 0.5f
+            val env = OrtEnvironment.getEnvironment()
+            for (candidateAsset in CANDIDATE_MODEL_ASSETS) {
+                val modelFile = materializeModelFile(candidateAsset) ?: continue
+                val opened = runCatching {
+                    // Dynamic batch ('None' -> batch 1, 2, or 4) + PRelu/BN layers run natively on ARM64
+                    // MLAS FP16/FP32 without XNNPACK NCHW<->NHWC transposes or weight-repack RSS bloat.
+                    val session = OnnxRuntimeSupport.createSessionWithFallback(
+                        env = env,
+                        modelPath = modelFile.absolutePath,
+                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                        enableXnnpack = false,
+                        enableNnapi = false,
+                        isQuantizedInt8 = false,
+                        hasStaticShape = false,
+                        minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                        enableWebGpu = true,
+                        context = context,
+                        modelKey = modelFile.name,
+                        gpuVerifier = { gpuSess ->
+                            val verifyIn = gpuSess.inputNames.firstOrNull() ?: "input.1"
+                            val inInfo = gpuSess.inputInfo[verifyIn]?.info as? TensorInfo
+                            val shape = inInfo?.shape
+                            val vh = shape?.getOrNull(2)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_SIZE
+                            val vw = shape?.getOrNull(3)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_SIZE
+                            val isDyn = shape != null && shape.isNotEmpty() && shape[0] <= 0L
+                            val vb = if (isDyn) 2 else (shape?.getOrNull(0)?.toInt()?.takeIf { it > 0 } ?: 2)
+                            val count = vb * 3 * vh * vw
+                            val buf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                            for (i in 0 until count) buf.put((i % 19 - 9) * 0.08f)
+                            val batch2Ok = OnnxRuntimeSupport.verifySessionParityAgainstCpu(
+                                env = env,
+                                modelPath = modelFile.absolutePath,
+                                gpuSession = gpuSess,
+                                extractVector = { sess ->
+                                    val inKey = sess.inputNames.firstOrNull() ?: verifyIn
+                                    buf.rewind()
+                                    OnnxTensor.createTensor(env, buf, longArrayOf(vb.toLong(), 3L, vh.toLong(), vw.toLong())).use { t ->
+                                        sess.run(mapOf(inKey to t)).use { res ->
+                                            val rows = res[0].value as? Array<*> ?: return@use null
+                                            val r0 = rows.getOrNull(0) as? FloatArray ?: return@use null
+                                            if (r0.size < 32 || !r0.all { it.isFinite() }) return@use null
+                                            val r1 = rows.getOrNull(1) as? FloatArray
+                                            if (r1 != null && r1.size == r0.size) {
+                                                FloatArray(r0.size * 2) { idx -> if (idx < r0.size) r0[idx] else r1[idx - r0.size] }
+                                            } else r0
+                                        }
+                                    }
+                                },
+                                minCosine = 0.995f,
+                                maxNormRelDiff = 0.03f
+                            )
+                            if (!batch2Ok) return@createSessionWithFallback false
+                            if (!isDyn) return@createSessionWithFallback true
+                            // Also probe quad-TTA batch=4 so WebGPU shaders don't drift on multi-scale TTA
+                            val count4 = 4 * 3 * vh * vw
+                            val buf4 = ByteBuffer.allocateDirect(count4 * Float.SIZE_BYTES)
+                                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                            for (i in 0 until count4) buf4.put((i % 17 - 8) * 0.08f)
+                            buf4.rewind()
+                            OnnxTensor.createTensor(env, buf4, longArrayOf(4L, 3L, vh.toLong(), vw.toLong())).use { t4 ->
+                                gpuSess.run(mapOf(verifyIn to t4)).use { res4 ->
+                                    val rows4 = res4[0].value as? Array<*> ?: return@use false
+                                    rows4.size == 4 && rows4.all { row ->
+                                        val arr = row as? FloatArray ?: return@all false
+                                        arr.size >= 32 && arr.all { it.isFinite() } && vectorL2Norm(arr) > 0.5f
+                                    }
+                                }
                             }
                         }
+                    )
+                    val firstIn = session.inputNames.firstOrNull()
+                    if (!firstIn.isNullOrBlank()) {
+                        inputName = firstIn
+                        val info = session.inputInfo[firstIn]?.info as? TensorInfo
+                        val shape = info?.shape
+                        if (shape != null && shape.size >= 4) {
+                            supportsDynamicBatch = shape[0] <= 0L
+                            val h = shape[2].toInt()
+                            val w = shape[3].toInt()
+                            if (h >= 32) inputHeight = h
+                            if (w >= 32) inputWidth = w
+                        }
                     }
-                )
-                val firstIn = session.inputNames.firstOrNull()
-                if (!firstIn.isNullOrBlank()) {
-                    inputName = firstIn
-                    val info = session.inputInfo[firstIn]?.info as? TensorInfo
-                    val shape = info?.shape
-                    if (shape != null && shape.size >= 4) {
-                        supportsDynamicBatch = shape[0] <= 0L
-                        val h = shape[2].toInt()
-                        val w = shape[3].toInt()
-                        if (h >= 32) inputHeight = h
-                        if (w >= 32) inputWidth = w
+                    val firstOut = session.outputNames.firstOrNull()
+                    if (!firstOut.isNullOrBlank()) {
+                        val info = session.outputInfo[firstOut]?.info as? TensorInfo
+                        val shape = info?.shape
+                        if (shape != null && shape.isNotEmpty()) {
+                            val dim = shape.last().toInt()
+                            if (dim >= 32) outputDim = dim
+                        }
                     }
-                }
-                val firstOut = session.outputNames.firstOrNull()
-                if (!firstOut.isNullOrBlank()) {
-                    val info = session.outputInfo[firstOut]?.info as? TensorInfo
-                    val shape = info?.shape
-                    if (shape != null && shape.isNotEmpty()) {
-                        val dim = shape.last().toInt()
-                        if (dim >= 32) outputDim = dim
+                    ortEnv = env
+                    // Publish metadata BEFORE `ortSession` (volatile release barrier on ARM64)
+                    loadedModelName = modelFile.name
+                    ortSession = session
+                    true
+                }.onFailure { err ->
+                    if (err is OutOfMemoryError) {
+                        // Allow retrying once transient memory pressure clears
+                        initAttempted = false
                     }
-                }
-                ortEnv = env
-                ortSession = session
-                loadedModelName = modelFile.name
-            }.onFailure { err ->
-                if (err is OutOfMemoryError) {
-                    // Allow retrying once transient memory pressure clears
-                    initAttempted = false
-                }
+                }.getOrDefault(false)
+                if (opened) break
             }
             return ortSession
         }
@@ -1130,6 +1166,10 @@ class FaceEmbeddingEngine(private val context: Context) {
             )
         }
 
+        private val DARK_NEON_GAMMA_LUT: IntArray = IntArray(256) { i ->
+            (Math.pow(i / 255.0, 0.72) * 255.0).roundToInt().coerceIn(0, 255)
+        }
+
         /**
          * Fuses raw (pre-L2) ArcFace TTA vectors with optional per-scale weights so higher-norm
          * (sharper, better-aligned) views naturally carry more weight per QMagFace/ArcFace theory.
@@ -1208,11 +1248,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                     val g = (px shr 8) and 0xFF
                     val b = px and 0xFF
                     val rawM = (mono[i] shr 16) and 0xFF
-                    val m = if (liftDarkNeon) {
-                        (Math.pow(rawM / 255.0, 0.72) * 255.0).roundToInt().coerceIn(0, 255)
-                    } else {
-                        rawM
-                    }
+                    val m = if (liftDarkNeon) DARK_NEON_GAMMA_LUT[rawM] else rawM
                     val nr = (r + (m - r) * monoBlend).roundToInt().coerceIn(0, 255)
                     val ng = (g + (m - g) * monoBlend).roundToInt().coerceIn(0, 255)
                     val nb = (b + (m - b) * monoBlend).roundToInt().coerceIn(0, 255)

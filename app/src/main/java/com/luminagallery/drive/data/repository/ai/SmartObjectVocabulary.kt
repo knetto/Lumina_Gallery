@@ -967,6 +967,11 @@ object SmartObjectVocabulary {
         "hamster" to listOf("Hamster", "Pet"),
         "guinea pig" to listOf("Guinea Pig", "Pet", "Animal"),
         "sorrel" to listOf("Horse", "Animal"),
+        "hog" to listOf("Pig", "Animal"),
+        "wild boar" to listOf("Pig", "Animal"),
+        "warthog" to listOf("Pig", "Animal"),
+        "ox" to listOf("Cow", "Animal"),
+        "ram" to listOf("Sheep", "Animal"),
         "goldfish" to listOf("Fish", "Animal"),
         "great white shark" to listOf("Shark", "Fish"),
         "killer whale" to listOf("Whale", "Ocean"),
@@ -1070,10 +1075,18 @@ object SmartObjectVocabulary {
         AnimalTaxonomy.Group.entries.forEach { add(it.displayLabel); addAll(it.extraLabels) }
         addAll(
             listOf(
-                "Parrot", "Pet", "Animal", "Owl", "Eagle", "Flamingo", "Peacock", "Toucan", "Penguin",
+                "Parrot", "Budgie", "Cockatiel", "Pet", "Animal", "Owl", "Eagle", "Flamingo", "Peacock", "Toucan", "Penguin",
                 "Hummingbird", "Swan", "Duck", "Goose", "Pelican", "Ostrich", "Chicken", "Rooster", "Stork",
-                "Heron", "Lion", "Tiger", "Elephant", "Zebra", "Panda", "Bear", "Fox", "Wolf", "Squirrel",
-                "Rabbit", "Guinea Pig", "Hamster", "Horse", "Shark", "Whale", "Butterfly", "Turtle", "Frog", "Lizard"
+                "Heron", "Seagull", "Pigeon", "Crow", "Lion", "Tiger", "Leopard", "Cheetah", "Jaguar", "Lynx", "Cougar",
+                "Elephant", "Giraffe", "Zebra", "Panda", "Red Panda", "Bear", "Fox", "Wolf", "Coyote", "Hyena",
+                "Squirrel", "Beaver", "Porcupine", "Marmot", "Raccoon", "Hedgehog", "Rabbit", "Guinea Pig", "Hamster",
+                "Horse", "Donkey", "Pig", "Cow", "Sheep", "Goat", "Deer", "Antelope", "Camel", "Llama", "Alpaca", "Hippo", "Rhino",
+                "Kangaroo", "Koala", "Wombat", "Platypus", "Meerkat", "Ferret", "Otter", "Skunk", "Badger", "Sloth",
+                "Gorilla", "Chimpanzee", "Orangutan", "Baboon", "Lemur",
+                "Shark", "Goldfish", "Stingray", "Clownfish", "Pufferfish", "Whale", "Dolphin", "Seal",
+                "Jellyfish", "Octopus", "Coral", "Snail", "Crab", "Lobster", "Starfish",
+                "Butterfly", "Spider", "Scorpion", "Ladybug", "Beetle", "Bee", "Ant", "Grasshopper", "Mantis", "Dragonfly",
+                "Turtle", "Frog", "Salamander", "Lizard", "Crocodile", "Snake"
             )
         )
         remove("Nature")
@@ -1114,7 +1127,54 @@ object SmartObjectVocabulary {
             listOf("elephant", "elephants") to emptyList(),
             listOf("giraffe", "giraffes") to emptyList(),
             listOf("cow", "cows") to emptyList(),
+            listOf("pig", "pigs") to emptyList(),
             listOf("sheep") to emptyList(),
+            listOf("goat", "goats") to emptyList(),
+            listOf("owl", "owls") to emptyList(),
+            listOf("seal", "seals") to emptyList(),
+            listOf("crab", "crabs") to emptyList(),
+            listOf("ant", "ants") to emptyList(),
+            listOf("bee", "bees") to emptyList(),
+            listOf("deer") to emptyList(),
+            listOf("swan", "swans") to emptyList(),
+            listOf("frog", "frogs") to emptyList(),
+            listOf("snake", "snakes") to emptyList(),
+            listOf("shark", "sharks") to emptyList(),
+            listOf("whale", "whales") to emptyList(),
+            listOf("otter", "otters") to emptyList(),
+            listOf("sloth", "sloths") to emptyList(),
+            listOf("hippo", "hippos") to emptyList(),
+            listOf("camel", "camels") to emptyList(),
+            listOf("llama", "llamas") to emptyList(),
+            listOf("koala", "koalas") to emptyList(),
+            listOf("ferret", "ferrets") to emptyList(),
+            listOf("turtle", "turtles") to emptyList(),
+            listOf("monkey", "monkeys") to emptyList(),
+            listOf("hamster", "hamsters") to emptyList(),
+            listOf("penguin", "penguins") to emptyList(),
+            listOf("chicken", "chickens") to emptyList(),
+            listOf("spider", "spiders") to emptyList(),
+            listOf("rat", "rats") to emptyList(),
+            listOf("bij", "bijen") to emptyList(),
+            listOf("uil", "uilen") to emptyList(),
+            listOf("kip", "kippen") to emptyList(),
+            listOf("haai", "haaien") to emptyList(),
+            listOf("krab", "krabben") to emptyList(),
+            listOf("spin", "spinnen") to emptyList(),
+            listOf("slang", "slangen") to emptyList(),
+            listOf("slak", "slakken") to emptyList(),
+            listOf("kwal", "kwallen") to emptyList(),
+            listOf("hert", "herten") to emptyList(),
+            listOf("gans", "ganzen") to emptyList(),
+            listOf("zwaan", "zwanen") to emptyList(),
+            listOf("meeuw", "meeuwen") to emptyList(),
+            listOf("duif", "duiven") to emptyList(),
+            listOf("kikker", "kikkers") to emptyList(),
+            listOf("schildpad", "schildpadden") to emptyList(),
+            listOf("zeehond", "zeehonden") to emptyList(),
+            listOf("cavia", "cavias") to emptyList(),
+            listOf("fret", "fretten") to emptyList(),
+            listOf("egel", "egels") to emptyList(),
             listOf("rabbit", "rabbits") to emptyList(),
             listOf("parrot", "parrots") to emptyList(),
             listOf("fox", "foxes") to emptyList(),
@@ -1136,6 +1196,8 @@ object SmartObjectVocabulary {
             listOf("giraf", "giraffen") to emptyList(),
             listOf("konijn", "konijnen") to emptyList(),
             listOf("koe", "koeien") to emptyList(),
+            listOf("varken", "varkens") to emptyList(),
+            listOf("geit", "geiten") to emptyList(),
             listOf("wolven") to emptyList()
         )
         for ((keys, compounds) in groups) {
@@ -1184,12 +1246,91 @@ object SmartObjectVocabulary {
 
     private val SYNONYM_MAP: Map<String, List<String>> = mapOf(
         "monkey" to listOf("monkeys", "aap", "apen", "aapje", "primate", "primaat", "ape", "animal", "dier", "zoo", "dierentuin", "wildlife"),
+        "gorilla" to listOf("gorilla", "gorillas", "ape", "monkey", "aap", "apen", "primate", "zoo", "dierentuin", "animal", "dier"),
+        "chimpanzee" to listOf("chimpansee", "chimp", "ape", "monkey", "aap", "apen", "primate", "zoo", "dierentuin", "animal", "dier"),
+        "orangutan" to listOf("orang-oetan", "orangoetan", "ape", "monkey", "aap", "apen", "primate", "zoo", "dierentuin", "animal", "dier"),
+        "baboon" to listOf("baviaan", "monkey", "aap", "apen", "primate", "zoo", "dierentuin", "animal", "dier"),
+        "lemur" to listOf("maki", "ringstaartmaki", "monkey", "aap", "primate", "zoo", "dierentuin", "animal", "dier"),
         "reptile" to listOf("reptiel", "reptielen", "animal", "dier"),
+        "crocodile" to listOf("krokodil", "krokodillen", "alligator", "reptile", "reptiel", "animal", "dier", "zoo"),
+        "snake" to listOf("slang", "slangen", "python", "cobra", "viper", "reptile", "reptiel", "animal", "dier"),
+        "salamander" to listOf("salamander", "axolotl", "newt", "amphibian", "amfibie", "animal", "dier"),
         "insect" to listOf("insecten", "bug", "beestje", "nature", "natuur"),
+        "spider" to listOf("spin", "spinnen", "tarantula", "arachnid", "bug", "nature", "natuur"),
+        "scorpion" to listOf("schorpioen", "arachnid", "animal", "dier", "nature"),
+        "ladybug" to listOf("lieveheersbeestje", "insect", "beetle", "nature", "natuur"),
+        "beetle" to listOf("kever", "kevers", "insect", "bug", "nature", "natuur"),
+        "bee" to listOf("bij", "bijen", "hommel", "bumblebee", "wasp", "wesp", "insect", "nature", "natuur"),
+        "ant" to listOf("mier", "mieren", "insect", "nature", "natuur"),
+        "grasshopper" to listOf("sprinkhaan", "cricket", "krekel", "insect", "nature", "natuur"),
+        "mantis" to listOf("bidsprinkhaan", "insect", "nature", "natuur"),
+        "dragonfly" to listOf("libel", "libellen", "insect", "nature", "natuur"),
         "rodent" to listOf("knaagdier", "knaagdieren", "animal", "dier"),
-        "wildcat" to listOf("roofkat", "lion", "leeuw", "tiger", "tijger", "leopard", "luipaard", "animal", "dier", "safari", "zoo", "dierentuin"),
+        "beaver" to listOf("bever", "bevers", "rodent", "knaagdier", "animal", "dier", "wildlife"),
+        "porcupine" to listOf("stekelvarken", "rodent", "animal", "dier", "wildlife"),
+        "marmot" to listOf("marmot", "rodent", "animal", "dier", "wildlife"),
+        "wildcat" to listOf("roofkat", "lion", "leeuw", "tiger", "tijger", "leopard", "luipaard", "cheetah", "animal", "dier", "safari", "zoo", "dierentuin"),
+        "leopard" to listOf("luipaard", "panther", "panter", "wildcat", "animal", "dier", "safari", "zoo", "dierentuin"),
+        "cheetah" to listOf("jachtluipaard", "cheeta", "wildcat", "animal", "dier", "safari", "zoo", "dierentuin"),
+        "jaguar" to listOf("jaguar", "wildcat", "animal", "dier", "zoo", "dierentuin"),
+        "lynx" to listOf("lynx", "bobcat", "wildcat", "animal", "dier", "wildlife"),
+        "cougar" to listOf("poema", "puma", "mountain lion", "wildcat", "animal", "dier", "wildlife"),
+        "coyote" to listOf("coyote", "wolf", "animal", "dier", "wildlife"),
+        "hyena" to listOf("hyena", "animal", "dier", "safari", "zoo", "dierentuin"),
         "sealife" to listOf("zeedier", "ocean", "zee", "animal", "dier"),
-        "parrot" to listOf("parrots", "papegaai", "papegaaien", "macaw", "ara", "cockatoo", "kaketoe", "lorikeet", "parakeet", "parkiet", "bird", "vogel", "pet", "huisdier", "animal", "dier"),
+        "seal" to listOf("zeehond", "zeehonden", "zeeleeuw", "sea lion", "ocean", "zee", "animal", "dier", "zoo"),
+        "jellyfish" to listOf("kwal", "kwallen", "sealife", "ocean", "zee", "aquarium", "animal", "dier"),
+        "coral" to listOf("koraal", "reef", "rif", "sealife", "ocean", "zee", "aquarium"),
+        "snail" to listOf("slak", "slakken", "slug", "nature", "natuur", "animal", "dier"),
+        "crab" to listOf("krab", "krabben", "sealife", "beach", "strand", "ocean", "zee", "animal", "dier"),
+        "lobster" to listOf("kreeft", "crayfish", "sealife", "ocean", "zee", "animal", "dier"),
+        "starfish" to listOf("zeester", "sealife", "beach", "strand", "ocean", "zee", "animal", "dier"),
+        "goldfish" to listOf("goudvis", "fish", "vis", "aquarium", "pet", "huisdier", "animal", "dier"),
+        "stingray" to listOf("rog", "manta", "fish", "vis", "aquarium", "ocean", "zee", "animal", "dier"),
+        "clownfish" to listOf("clownvis", "anemoonvis", "nemo", "fish", "vis", "aquarium", "ocean", "animal", "dier"),
+        "pufferfish" to listOf("kogelvis", "fish", "vis", "aquarium", "ocean", "animal", "dier"),
+        "goose" to listOf("gans", "ganzen", "bird", "vogel", "water", "animal", "dier"),
+        "stork" to listOf("ooievaar", "ooievaars", "bird", "vogel", "animal", "dier", "wildlife"),
+        "heron" to listOf("reiger", "egret", "crane", "kraanvogel", "bird", "vogel", "water", "animal", "dier"),
+        "pelican" to listOf("pelikaan", "bird", "vogel", "water", "animal", "dier"),
+        "ostrich" to listOf("struisvogel", "bird", "vogel", "animal", "dier", "zoo", "safari"),
+        "seagull" to listOf("meeuw", "meeuwen", "gull", "albatross", "bird", "vogel", "beach", "strand", "sea", "zee"),
+        "hippo" to listOf("nijlpaard", "hippopotamus", "animal", "dier", "zoo", "dierentuin", "safari"),
+        "rhino" to listOf("rhinoceros", "neushoorn", "animal", "dier", "zoo", "dierentuin", "safari"),
+        "giraffe" to listOf("giraf", "giraffen", "animal", "dier", "zoo", "dierentuin", "safari"),
+        "deer" to listOf("hert", "herten", "elk", "moose", "eland", "animal", "dier", "wildlife", "forest", "bos"),
+        "donkey" to listOf("ezel", "ezels", "mule", "horse", "paard", "farm", "boerderij", "animal", "dier"),
+        "alpaca" to listOf("alpaca", "llama", "lama", "farm", "boerderij", "animal", "dier"),
+        "raccoon" to listOf("wasbeer", "wasberen", "animal", "dier", "wildlife"),
+        "hedgehog" to listOf("egel", "egels", "animal", "dier", "wildlife", "garden", "tuin"),
+        "dolphin" to listOf("dolfijn", "dolfijnen", "ocean", "zee", "water", "animal", "dier", "zoo"),
+        "octopus" to listOf("octopus", "inktvis", "squid", "sealife", "ocean", "zee", "aquarium", "animal", "dier"),
+        "pigeon" to listOf("duif", "duiven", "dove", "bird", "vogel", "animal", "dier"),
+        "crow" to listOf("kraai", "kraaien", "raven", "raaf", "magpie", "ekster", "bird", "vogel", "animal", "dier"),
+        "budgie" to listOf("grasparkiet", "parkiet", "parakeet", "parrot", "papegaai", "bird", "vogel", "pet", "huisdier", "animal", "dier"),
+        "cockatiel" to listOf("valkparkiet", "parkiet", "parakeet", "parrot", "papegaai", "bird", "vogel", "pet", "huisdier", "animal", "dier"),
+        "macaw" to listOf("ara", "parrot", "papegaai", "bird", "vogel", "pet", "huisdier"),
+        "cockatoo" to listOf("kaketoe", "parrot", "papegaai", "bird", "vogel", "pet", "huisdier"),
+        "lorikeet" to listOf("lori", "parrot", "papegaai", "bird", "vogel", "pet", "huisdier"),
+        "lovebird" to listOf("dwergpapegaai", "agapornis", "parrot", "papegaai", "bird", "vogel", "pet", "huisdier"),
+        "canary" to listOf("kanarie", "bird", "vogel", "pet", "huisdier"),
+        "gerbil" to listOf("gerbil", "woestijnrat", "hamster", "rodent", "pet", "huisdier"),
+        "chinchilla" to listOf("chinchilla", "rodent", "pet", "huisdier"),
+        "antelope" to listOf("antilope", "gazelle", "impala", "deer", "hert", "animal", "dier", "safari", "zoo"),
+        "camel" to listOf("kameel", "dromedaris", "animal", "dier", "desert", "zoo"),
+        "llama" to listOf("lama", "alpaca", "animal", "dier", "farm", "boerderij", "zoo"),
+        "kangaroo" to listOf("kangoeroe", "wallaby", "animal", "dier", "zoo", "dierentuin"),
+        "koala" to listOf("koala", "animal", "dier", "zoo", "dierentuin"),
+        "wombat" to listOf("wombat", "animal", "dier", "zoo"),
+        "platypus" to listOf("vogelbekdier", "animal", "dier", "zoo"),
+        "meerkat" to listOf("stokstaartje", "stokstaartjes", "animal", "dier", "zoo", "dierentuin"),
+        "ferret" to listOf("fret", "fretten", "weasel", "wezel", "mink", "pet", "huisdier", "animal", "dier"),
+        "otter" to listOf("otter", "otters", "animal", "dier", "water", "zoo", "wildlife"),
+        "skunk" to listOf("stinkdier", "animal", "dier", "wildlife"),
+        "badger" to listOf("das", "dassen", "animal", "dier", "wildlife"),
+        "sloth" to listOf("luiaard", "animal", "dier", "zoo", "dierentuin"),
+        "red panda" to listOf("rode panda", "panda", "animal", "dier", "zoo", "dierentuin"),
+        "parrot" to listOf("parrots", "papegaai", "papegaaien", "macaw", "ara", "cockatoo", "kaketoe", "lorikeet", "parakeet", "parkiet", "valkparkiet", "grasparkiet", "budgie", "cockatiel", "lovebird", "bird", "vogel", "pet", "huisdier", "animal", "dier"),
         "owl" to listOf("uil", "uilen", "bird", "vogel", "animal", "dier", "wildlife"),
         "eagle" to listOf("arend", "adelaar", "bird", "vogel", "animal", "dier", "wildlife"),
         "flamingo" to listOf("flamingo", "bird", "vogel", "pink", "animal", "dier"),
@@ -1206,7 +1347,11 @@ object SmartObjectVocabulary {
         "cat" to listOf("cats", "kat", "katten", "poes", "kitten", "pet", "huisdier", "animal", "dier"),
         "pet" to listOf("huisdier", "huisdieren", "animal", "dier", "dieren"),
         "bird" to listOf("vogel", "vogels", "animal", "dier", "wildlife"),
-        "horse" to listOf("paard", "paarden", "animal", "dier"),
+        "horse" to listOf("paard", "paarden", "pony", "ponies", "foal", "veulen", "equine", "pet", "huisdier", "animal", "dier"),
+        "pig" to listOf("pigs", "hog", "boar", "swine", "piglet", "varken", "varkens", "big", "biggetje", "zwijn", "animal", "dier", "farm"),
+        "cow" to listOf("cows", "cattle", "koe", "koeien", "animal", "dier", "farm"),
+        "sheep" to listOf("schaap", "schapen", "lamb", "lam", "animal", "dier", "farm"),
+        "goat" to listOf("goats", "geit", "geiten", "animal", "dier", "farm"),
         "fish" to listOf("vis", "vissen", "aquarium", "animal", "dier"),
         "elephant" to listOf("olifant", "olifanten", "animal", "dier", "safari", "zoo", "dierentuin"),
         "lion" to listOf("leeuw", "animal", "dier", "safari", "zoo", "dierentuin"),
@@ -1221,9 +1366,10 @@ object SmartObjectVocabulary {
         "guinea pig" to listOf("cavia", "cavia's", "cavias", "cavy", "guinea", "pet", "huisdier", "animal", "dier"),
         "hamster" to listOf("hamster", "hamsters", "pet", "huisdier", "animal", "dier"),
         "butterfly" to listOf("vlinder", "vlinders", "insect", "nature", "natuur"),
-        "turtle" to listOf("schildpad", "animal", "dier", "reptile"),
+        "turtle" to listOf("schildpad", "schildpadden", "tortoise", "terrapin", "reptile", "reptiel", "pet", "huisdier", "animal", "dier"),
         "frog" to listOf("kikker", "animal", "dier", "nature"),
-        "lizard" to listOf("hagedis", "gekko", "kameleon", "reptile", "animal", "dier"),
+        "lizard" to listOf("hagedis", "hagedissen", "gecko", "gekko", "chameleon", "kameleon", "iguana", "leguaan", "reptile", "reptiel", "pet", "huisdier", "animal", "dier"),
+        "reptile" to listOf("reptiles", "reptiel", "reptielen", "turtle", "tortoise", "schildpad", "schildpadden", "lizard", "hagedis", "gecko", "gekko", "chameleon", "iguana", "snake", "slang", "pet", "huisdier", "animal", "dier"),
         "whale" to listOf("walvis", "ocean", "zee", "animal", "dier"),
         "shark" to listOf("haai", "fish", "vis", "ocean", "zee"),
         "animal" to listOf("dier", "dieren", "wildlife", "natuur"),
@@ -1306,23 +1452,95 @@ object SmartObjectVocabulary {
 
     private val LABEL_TO_CATEGORY: Map<String, ObjectCategory> = mapOf(
         "monkey" to ObjectCategory.PETS,
+        "gorilla" to ObjectCategory.PETS,
+        "chimpanzee" to ObjectCategory.PETS,
+        "orangutan" to ObjectCategory.PETS,
+        "baboon" to ObjectCategory.PETS,
+        "lemur" to ObjectCategory.PETS,
         "reptile" to ObjectCategory.PETS,
+        "crocodile" to ObjectCategory.PETS,
+        "snake" to ObjectCategory.PETS,
+        "salamander" to ObjectCategory.PETS,
         "rodent" to ObjectCategory.PETS,
+        "beaver" to ObjectCategory.PETS,
+        "porcupine" to ObjectCategory.PETS,
+        "marmot" to ObjectCategory.PETS,
         "wildcat" to ObjectCategory.PETS,
+        "leopard" to ObjectCategory.PETS,
+        "cheetah" to ObjectCategory.PETS,
+        "jaguar" to ObjectCategory.PETS,
+        "lynx" to ObjectCategory.PETS,
+        "cougar" to ObjectCategory.PETS,
+        "coyote" to ObjectCategory.PETS,
+        "hyena" to ObjectCategory.PETS,
         "sealife" to ObjectCategory.PETS,
+        "seal" to ObjectCategory.PETS,
+        "jellyfish" to ObjectCategory.PETS,
+        "coral" to ObjectCategory.PETS,
+        "snail" to ObjectCategory.PETS,
+        "crab" to ObjectCategory.PETS,
+        "lobster" to ObjectCategory.PETS,
+        "starfish" to ObjectCategory.PETS,
+        "goldfish" to ObjectCategory.PETS,
+        "stingray" to ObjectCategory.PETS,
+        "clownfish" to ObjectCategory.PETS,
+        "pufferfish" to ObjectCategory.PETS,
         "insect" to ObjectCategory.NATURE,
+        "spider" to ObjectCategory.NATURE,
+        "scorpion" to ObjectCategory.NATURE,
+        "ladybug" to ObjectCategory.NATURE,
+        "beetle" to ObjectCategory.NATURE,
+        "bee" to ObjectCategory.NATURE,
+        "ant" to ObjectCategory.NATURE,
+        "grasshopper" to ObjectCategory.NATURE,
+        "mantis" to ObjectCategory.NATURE,
+        "dragonfly" to ObjectCategory.NATURE,
         "parrot" to ObjectCategory.PETS,
+        "budgie" to ObjectCategory.PETS,
+        "cockatiel" to ObjectCategory.PETS,
+        "pigeon" to ObjectCategory.PETS,
+        "crow" to ObjectCategory.PETS,
         "owl" to ObjectCategory.PETS,
         "eagle" to ObjectCategory.PETS,
         "flamingo" to ObjectCategory.PETS,
         "penguin" to ObjectCategory.PETS,
         "swan" to ObjectCategory.PETS,
         "duck" to ObjectCategory.PETS,
+        "goose" to ObjectCategory.PETS,
+        "stork" to ObjectCategory.PETS,
+        "heron" to ObjectCategory.PETS,
+        "pelican" to ObjectCategory.PETS,
+        "ostrich" to ObjectCategory.PETS,
+        "seagull" to ObjectCategory.PETS,
         "peacock" to ObjectCategory.PETS,
         "toucan" to ObjectCategory.PETS,
         "hummingbird" to ObjectCategory.PETS,
         "chicken" to ObjectCategory.PETS,
         "rooster" to ObjectCategory.PETS,
+        "hippo" to ObjectCategory.PETS,
+        "rhino" to ObjectCategory.PETS,
+        "giraffe" to ObjectCategory.PETS,
+        "deer" to ObjectCategory.PETS,
+        "donkey" to ObjectCategory.PETS,
+        "alpaca" to ObjectCategory.PETS,
+        "raccoon" to ObjectCategory.PETS,
+        "hedgehog" to ObjectCategory.PETS,
+        "dolphin" to ObjectCategory.PETS,
+        "octopus" to ObjectCategory.PETS,
+        "antelope" to ObjectCategory.PETS,
+        "camel" to ObjectCategory.PETS,
+        "llama" to ObjectCategory.PETS,
+        "kangaroo" to ObjectCategory.PETS,
+        "koala" to ObjectCategory.PETS,
+        "wombat" to ObjectCategory.PETS,
+        "platypus" to ObjectCategory.PETS,
+        "meerkat" to ObjectCategory.PETS,
+        "ferret" to ObjectCategory.PETS,
+        "otter" to ObjectCategory.PETS,
+        "skunk" to ObjectCategory.PETS,
+        "badger" to ObjectCategory.PETS,
+        "sloth" to ObjectCategory.PETS,
+        "red panda" to ObjectCategory.PETS,
         "dog" to ObjectCategory.PETS,
         "puppy" to ObjectCategory.PETS,
         "cat" to ObjectCategory.PETS,
@@ -1330,6 +1548,10 @@ object SmartObjectVocabulary {
         "pet" to ObjectCategory.PETS,
         "bird" to ObjectCategory.PETS,
         "horse" to ObjectCategory.PETS,
+        "pig" to ObjectCategory.PETS,
+        "cow" to ObjectCategory.PETS,
+        "sheep" to ObjectCategory.PETS,
+        "goat" to ObjectCategory.PETS,
         "fish" to ObjectCategory.PETS,
         "elephant" to ObjectCategory.PETS,
         "lion" to ObjectCategory.PETS,
@@ -1470,6 +1692,115 @@ object SmartObjectVocabulary {
         }
         return null
     }
+
+    /**
+     * Merges zero-shot SigLIP 2 animal tags (covering 75 animals including 25+ absent from
+     * ImageNet-1000 like Giraffe, Deer, Raccoon, Hedgehog, Dolphin, Pigeon, Seagull, Cow, Sheep,
+     * Goat, Budgie, Cockatiel) into a photo's display tags. When no domestic pet was detected in
+     * the photo and SigLIP 2 identifies a clear non-pet farm/wild animal (e.g., Pig, Cow, Deer,
+     * Pigeon, Seagull, Bear), drops conflicting stale `"Dog"` / `"Cat"` / `"Pet Bird"` / `"Pet"`
+     * tags from weaker upstream classifiers.
+     */
+    fun mergeSemanticAnimalLabels(
+        currentLabels: List<String>,
+        semanticAnimalTags: List<String>,
+        hasDetectedPet: Boolean
+    ): List<String> {
+        if (semanticAnimalTags.isEmpty()) return currentLabels
+        val hasClearNonPetAnimal = !hasDetectedPet && semanticAnimalTags.any {
+            it.trim().lowercase(Locale.US) !in DOMESTIC_PET_SEMANTIC_TAGS
+        }
+        val stalePetTagsToDrop = if (hasClearNonPetAnimal) {
+            setOf("dog", "cat", "pet bird", "pet")
+        } else {
+            emptySet()
+        }
+        val allOrdered = ArrayList<String>(semanticAnimalTags.size + currentLabels.size)
+        val seen = HashSet<String>(16)
+        for (tag in semanticAnimalTags) {
+            val clean = tag.trim()
+            if (clean.isEmpty()) continue
+            if (seen.add(clean.lowercase(Locale.US))) {
+                allOrdered.add(clean)
+            }
+        }
+        for (raw in currentLabels) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) continue
+            val lower = clean.lowercase(Locale.US)
+            if (lower in stalePetTagsToDrop) continue
+            if (seen.add(lower)) {
+                allOrdered.add(clean)
+            }
+        }
+        if (allOrdered.size <= 8) return allOrdered
+
+        // When exceeding the 8-tag cap, preserve confirmed domestic pet species + "Pet" tags
+        // while keeping every tag in its original relative order (never evicting active pets!).
+        val mustKeepIndices = HashSet<Int>(6)
+        var semKept = 0
+        for (idx in allOrdered.indices) {
+            val lower = allOrdered[idx].lowercase(Locale.US)
+            if (idx < semanticAnimalTags.size && semKept < 2) {
+                mustKeepIndices.add(idx)
+                semKept++
+            } else if (hasDetectedPet && (lower == "pet" || lower in DOMESTIC_PET_SEMANTIC_TAGS)) {
+                mustKeepIndices.add(idx)
+            }
+        }
+        val out = ArrayList<String>(8)
+        var nonProtectedBudget = (8 - mustKeepIndices.size).coerceAtLeast(0)
+        for (idx in allOrdered.indices) {
+            if (out.size >= 8) break
+            val clean = allOrdered[idx]
+            if (idx in mustKeepIndices) {
+                out.add(clean)
+            } else if (nonProtectedBudget > 0) {
+                if (clean.equals("animal", ignoreCase = true) && allOrdered.size > 8) continue
+                out.add(clean)
+                nonProtectedBudget--
+            }
+        }
+        return out
+    }
+
+    /**
+     * Appends a pet's multi-crop detected breed or specific pet type (e.g. `"Golden Retriever"`,
+     * `"Cockatiel"`, `"Budgie"`, `"Orange Tabby"`, `"Syrian Hamster"`) plus its bilingual English
+     * and Dutch synonyms into a photo's `labelSearchTokens` without duplicating existing tokens.
+     */
+    fun appendSearchableBreedTokens(existingTokens: String, breedLabel: String): String {
+        val cleanBreed = breedLabel.trim()
+        if (cleanBreed.length < 2) return existingTokens
+        val extraTokens = buildSearchTokens(listOf(cleanBreed))
+        if (extraTokens.isBlank()) return existingTokens
+        val existingSet = existingTokens.split(' ')
+            .asSequence()
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .toHashSet()
+        val toAppend = ArrayList<String>(8)
+        val breedLower = cleanBreed.lowercase(Locale.US)
+        if (breedLower.contains(' ') && !existingTokens.lowercase(Locale.US).contains(breedLower)) {
+            toAppend.add(breedLower)
+        }
+        for (tok in extraTokens.split(' ')) {
+            val t = tok.trim().lowercase(Locale.US)
+            if (t.isNotEmpty() && existingSet.add(t)) {
+                toAppend.add(t)
+            }
+        }
+        if (toAppend.isEmpty()) return existingTokens
+        return if (existingTokens.isBlank()) {
+            toAppend.joinToString(" ")
+        } else {
+            existingTokens.trimEnd() + " " + toAppend.joinToString(" ")
+        }
+    }
+
+    private val DOMESTIC_PET_SEMANTIC_TAGS: Set<String> = setOf(
+        "dog", "cat", "rabbit", "guinea pig", "hamster", "ferret", "parrot", "budgie", "cockatiel"
+    )
 
     /**
      * Builds a normalized lowercase token string containing every detected label plus English

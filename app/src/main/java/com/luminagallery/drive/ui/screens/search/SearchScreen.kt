@@ -386,8 +386,9 @@ fun SearchScreen(
                             )
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(DateFilterPreset.entries, key = { "date_${it.name}" }) { preset ->
-                                    val label = if (preset == DateFilterPreset.CUSTOM && !uiState.customRangeLabel.isNullOrBlank()) {
-                                        uiState.customRangeLabel!!
+                                    val customLbl = uiState.customRangeLabel
+                                    val label = if (preset == DateFilterPreset.CUSTOM && !customLbl.isNullOrBlank()) {
+                                        customLbl
                                     } else {
                                         preset.label
                                     }
@@ -578,9 +579,10 @@ fun SearchScreen(
                         }
                         if (uiState.datePreset != DateFilterPreset.ANY) {
                             item(key = "active_date") {
+                                val activeCustomLbl = uiState.customRangeLabel
                                 ActiveRemovablePill(
-                                    label = if (uiState.datePreset == DateFilterPreset.CUSTOM && !uiState.customRangeLabel.isNullOrBlank()) {
-                                        uiState.customRangeLabel!!
+                                    label = if (uiState.datePreset == DateFilterPreset.CUSTOM && !activeCustomLbl.isNullOrBlank()) {
+                                        activeCustomLbl
                                     } else {
                                         uiState.datePreset.label
                                     },

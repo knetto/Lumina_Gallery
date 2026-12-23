@@ -100,6 +100,28 @@ data class PersonClusterEntity(
         const val KIND_PET_GUINEA_PIG = "PET_GUINEA_PIG"
         const val KIND_PET_SMALL = "PET_SMALL"
         const val KIND_PET_BIRD = "PET_BIRD"
+        const val KIND_PET_HORSE = "PET_HORSE"
+        const val KIND_PET_REPTILE = "PET_REPTILE"
+
+        val DEFAULT_ENABLED_PET_KINDS: Set<String> = linkedSetOf(
+            KIND_PET_DOG,
+            KIND_PET_CAT,
+            KIND_PET_RABBIT,
+            KIND_PET_GUINEA_PIG,
+            KIND_PET_SMALL
+        )
+
+        val ALL_PET_KINDS: Set<String> = linkedSetOf(
+            KIND_PET_DOG,
+            KIND_PET_CAT,
+            KIND_PET_RABBIT,
+            KIND_PET_GUINEA_PIG,
+            KIND_PET_SMALL,
+            KIND_PET_BIRD,
+            KIND_PET_HORSE,
+            KIND_PET_REPTILE
+        )
+
         const val AGE_STANDARD = "STANDARD"
         const val AGE_YOUNG_CHILD = "YOUNG_CHILD"
         const val AGE_INFANT_OR_TODDLER = "INFANT_OR_TODDLER"
