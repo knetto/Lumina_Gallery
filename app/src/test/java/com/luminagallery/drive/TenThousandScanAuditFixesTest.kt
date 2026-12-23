@@ -303,16 +303,24 @@ class TenThousandScanAuditFixesTest {
         val w = 160
         val h = 160
         val collage = IntArray(w * h)
-        // Textured upper & lower panels separated by a crisp white horizontal divider at y=79..81
+        // Upper warm-toned textured photo panel & lower cool-toned textured photo panel
+        // separated by a crisp white horizontal divider band at y=79..81
         for (y in 0 until h) {
             for (x in 0 until w) {
-                collage[y * w + x] = if (y in 79..81) {
-                    0xFFFFFFFF.toInt()
-                } else {
-                    val r = ((x * 7 + y * 3) and 0x7F) + 20
-                    val g = ((x * 5 + y * 11) and 0x7F) + 30
-                    val b = ((x * 13 + y * 2) and 0x7F) + 15
-                    (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                collage[y * w + x] = when {
+                    y in 79..81 -> 0xFFFFFFFF.toInt()
+                    y < 79 -> {
+                        val r = ((x * 23 + y * 13) % 120) + 110
+                        val g = ((x * 17 + y * 19) % 90) + 50
+                        val b = ((x * 29 + y * 11) % 70) + 20
+                        (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                    else -> {
+                        val r = ((x * 19 + y * 23) % 70) + 15
+                        val g = ((x * 31 + y * 17) % 110) + 70
+                        val b = ((x * 13 + y * 29) % 120) + 110
+                        (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
                 }
             }
         }
@@ -329,6 +337,23 @@ class TenThousandScanAuditFixesTest {
             }
         }
         assertFalse("Natural photo without grid divider must NOT trigger collage detector", SubjectVerificationJury.isPhotoCollageGrid(natural, w, h))
+
+        // Smooth uniform sky/wall band across a normal photo (thickness > 12px) must NEVER false-positive!
+        val skyWall = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                skyWall[y * w + x] = if (y in 40..75) {
+                    val v = 215 + (x * 10 / w)
+                    (0xFF shl 24) or (v shl 16) or (v shl 8) or (v + 5).coerceAtMost(255)
+                } else {
+                    val r = ((x * 23 + y * 17) % 140) + 30
+                    val g = ((x * 19 + y * 29) % 140) + 30
+                    val b = ((x * 13 + y * 31) % 140) + 30
+                    (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+        }
+        assertFalse("Smooth sky/wall band must NEVER trigger collage grid detector", SubjectVerificationJury.isPhotoCollageGrid(skyWall, w, h))
     }
 
     // -------------------------------------------------------------------------
@@ -912,5 +937,167 @@ class TenThousandScanAuditFixesTest {
         assertTrue("PersonAvatar must render notification dot at Alignment.TopEnd", avatarSource.contains("Alignment.TopEnd"))
         assertTrue("PeopleScreen must pass personIdsWithPendingReviews into PersonGridCard", peopleSource.contains("uiState.personIdsWithPendingReviews"))
         assertTrue("PeopleScreen must pass hasNotificationDot to PersonAvatar", peopleSource.contains("hasNotificationDot = hasPendingReviews"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #11: Group-photo foreground protection, viewer-visible group demotion,
+    //            family companion consolidation, and stuck Qwen queue fixes
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun groupPhotoForegroundFriendsProtectedAndLargeGroupMembersStayVisibleWhileBystandersDelete() {
+        val vFriend1 = unitVec(512, 10)
+        val vClubBystander = unitVec(512, 11)
+        val vGroupMember14 = unitVec(512, 12)
+        val vGroupBystander = unitVec(512, 13)
+
+        // 1. Exact FB_IMG_1796156736910.jpg case: 4 posing friends in a nightclub (maxFace=0.119)
+        //    Friend 1 (rw=0.096, q=0.85) MUST stay protected; background bystander (rw=0.050, q=0.50) MUST demote!
+        val clubFriend = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "p_club_friend",
+            faceId = "f_club_friend",
+            itemId = "club_4",
+            embedding = vFriend1,
+            bboxLeft = 0.17f,
+            bboxTop = 0.41f,
+            bboxRight = 0.266f,
+            bboxBottom = 0.59f,
+            qualityScore = 0.85f,
+            photoActiveFaceCount = 4,
+            isCrowdOrStageOrVenueScene = true,
+            photoMaxFaceRelWidth = 0.119f
+        )
+        val clubBystander = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "p_club_bg",
+            faceId = "f_club_bg",
+            itemId = "club_4",
+            embedding = vClubBystander,
+            bboxLeft = 0.65f,
+            bboxTop = 0.29f,
+            bboxRight = 0.70f,
+            bboxBottom = 0.39f,
+            qualityScore = 0.50f,
+            photoActiveFaceCount = 4,
+            isCrowdOrStageOrVenueScene = true,
+            photoMaxFaceRelWidth = 0.119f
+        )
+        // 2. Exact ETEN & ZO 14-person family group case (maxFace=0.036):
+        //    Same-scale member (rw=0.032, q=0.82) demotes from People clusters so People stays clean,
+        //    YET stays visible as an unlinked face box in Viewer! Distant small bystander deletes completely!
+        val groupMember14 = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "p_group14",
+            faceId = "f_group14",
+            itemId = "eten_14",
+            embedding = vGroupMember14,
+            bboxLeft = 0.51f,
+            bboxTop = 0.54f,
+            bboxRight = 0.542f,
+            bboxBottom = 0.59f,
+            qualityScore = 0.82f,
+            photoActiveFaceCount = 14,
+            photoMaxFaceRelWidth = 0.036f
+        )
+        val tinyDistantBystander = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "p_tiny_bg",
+            faceId = "f_tiny_bg",
+            itemId = "street_6",
+            embedding = vGroupBystander,
+            bboxLeft = 0.80f,
+            bboxTop = 0.30f,
+            bboxRight = 0.835f,
+            bboxBottom = 0.36f,
+            qualityScore = 0.66f,
+            photoActiveFaceCount = 6,
+            photoMaxFaceRelWidth = 0.120f
+        )
+
+        val demoted = FaceClusteringEngine.findUncorroboratedSingleShotBystanderClusters(
+            candidates = listOf(clubFriend, clubBystander, groupMember14, tinyDistantBystander),
+            referenceEmbeddings = listOf(vFriend1, vClubBystander, vGroupMember14, vGroupBystander),
+            totalIndexedPhotos = 100
+        )
+        val demotedIds = demoted.mapTo(HashSet()) { it.personId }
+        assertFalse("Crisp foreground club friend (rw=0.096 vs max=0.119) must NOT be demoted", "p_club_friend" in demotedIds)
+        assertTrue("Distant club bystander (rw=0.050, q=0.50) must demote cleanly", "p_club_bg" in demotedIds)
+        assertTrue("Uncorroborated 14-person group member demotes out of People clusters", "p_group14" in demotedIds)
+        assertTrue("Distant small bystander in portrait/group demotes cleanly", "p_tiny_bg" in demotedIds)
+
+        assertTrue(
+            "Same-scale crisp 14-person group member must STAY visible in Photo Viewer as unlinked box",
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(groupMember14)
+        )
+        assertFalse(
+            "Distant low-quality club bystander must be completely hidden from Photo Viewer",
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(clubBystander)
+        )
+        assertFalse(
+            "Distant bystander (rw=0.035 vs max=0.120 = 29% scale) must be completely hidden from Photo Viewer",
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(tinyDistantBystander)
+        )
+    }
+
+    @Test
+    fun familyCompanionBoostConsolidatesGroupSingletonWithoutMergingLookalike() {
+        val eBerniece = unitVec(512, 0, sim = 1f)
+        val eGroupShot = unitVec(512, 0, sim = 0.499f, altAxis = 1)
+        val eStranger = unitVec(512, 0, sim = 0.30f, altAxis = 2)
+        val familyCompanions = mapOf("p_corne" to 5, "p_sara" to 4, "p_mama" to 3, "p_papa" to 3)
+
+        val berniece = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_berniece",
+            centroid = eBerniece,
+            sampleCount = 76,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            isNamed = true,
+            photoIds = (1..76).mapTo(HashSet()) { "b_$it" },
+            companionAdultCounts = familyCompanions,
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eBerniece, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+            exemplarEmbeddings = listOf(eBerniece),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        val splitSingleton = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_3ca5_3d3",
+            centroid = eGroupShot,
+            sampleCount = 1,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            isNamed = false,
+            photoIds = setOf("eten_zo"),
+            companionAdultCounts = mapOf("p_corne" to 1, "p_sara" to 1, "p_mama" to 1),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eGroupShot, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+            exemplarEmbeddings = listOf(eGroupShot),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        val strangerInSameFamilyPhoto = splitSingleton.copy(
+            personId = "p_stranger",
+            centroid = eStranger,
+            photoIds = setOf("other_family_photo"),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eStranger, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+            exemplarEmbeddings = listOf(eStranger)
+        )
+
+        val merges = FaceClusteringEngine.findAutoConsolidationPairs(listOf(berniece, splitSingleton, strangerInSameFamilyPhoto))
+        assertTrue(
+            "Group singleton at AdaFace=0.499 sharing 3+ named family companions must auto-merge into Berniece",
+            merges.any { setOf(it.targetPersonId, it.sourcePersonId) == setOf("p_berniece", "p_3ca5_3d3") }
+        )
+        assertFalse(
+            "Different person (AdaFace=0.30) sharing the same 3+ companions must NEVER merge",
+            merges.any { "p_stranger" in setOf(it.targetPersonId, it.sourcePersonId) }
+        )
+    }
+
+    @Test
+    fun qwenQueueFixes_sliceBudgetRescheduleAndManualTriggerWiredCleanly() {
+        val projectRoot = File(System.getProperty("user.dir") ?: ".").let { dir ->
+            if (File(dir, "src/main/java").isDirectory) dir.parentFile else dir
+        }
+        val mgrSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/data/repository/ai/SmartRecognitionManager.kt").readText()
+        val workerSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/data/repository/sync/SmartLibraryScanWorker.kt").readText()
+        val settingsSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/screens/settings/SettingsScreen.kt").readText()
+
+        assertTrue("SmartRecognitionManager must expose full-table zero-VLM scrubber", mgrSource.contains("suspend fun pruneAllResolvedPendingVlmReviews("))
+        assertTrue("runDeferredQwenRoleReviewPass must enforce a safe wall-clock slice budget", mgrSource.contains("maxWallClockMs: Long = 6L * 60L * 1000L"))
+        assertTrue("SmartLibraryScanWorker must reschedule on JobScheduler preemption instead of silently dropping queue", workerSource.contains("KEY_BYPASS_SCAN_PAUSE") && workerSource.contains("PassEnd.INTERRUPTED"))
+        assertTrue("SettingsScreen must offer 1-tap Review Qwen queue now action", settingsSource.contains("Review Qwen queue now"))
     }
 }

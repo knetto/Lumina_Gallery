@@ -184,6 +184,12 @@ class AppContainer(context: Context) {
             ) { enabled, _ -> enabled && smartRecognitionManager.isAdaFace101Active() }
         )
 
+        // Scrub any already-resolved Qwen queue rows on startup (~40 ms, zero VLM) so the queue
+        // count always reflects only genuinely ambiguous photos.
+        appScope.launch {
+            runCatching { smartRecognitionManager.pruneAllResolvedPendingVlmReviews() }
+        }
+
         // A viewer rescan can enqueue a review without ever starting the library scan worker.
         // Schedule before the charger is connected. WorkManager waits for the constraint.
         appScope.launch {

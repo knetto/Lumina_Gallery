@@ -64,21 +64,26 @@ class SmartLibraryScanWorker(
         val isWatchdog = inputData.getBoolean(KEY_IS_OVERNIGHT_WATCHDOG, false)
         val isQwenPassOnly = inputData.getBoolean(KEY_IS_QWEN_PASS_ONLY, false)
         val ignoreCharging = inputData.getBoolean(KEY_IGNORE_CHARGING, false)
+        val bypassScanPause = inputData.getBoolean(KEY_BYPASS_SCAN_PAUSE, false)
         val requireWifi = inputData.getBoolean(KEY_REQUIRE_WIFI, false)
 
+        if (isQwenPassOnly) {
+            if (smartRecognitionManager.isScanPausedByUser && !bypassScanPause) {
+                return Result.success()
+            }
+            return runQwenPassOnlyWork(
+                ignoreCharging = ignoreCharging,
+                bypassScanPause = bypassScanPause,
+                attempt = inputData.getInt(KEY_QWEN_ATTEMPT, 0)
+            )
+        }
         if (smartRecognitionManager.isScanPausedByUser) {
             SmartScanScheduler.cancelActiveScan(applicationContext)
             return Result.success()
         }
-        if (isQwenPassOnly) {
-            return runQwenPassOnlyWork(
-                ignoreCharging = ignoreCharging,
-                attempt = inputData.getInt(KEY_QWEN_ATTEMPT, 0)
-            )
-        }
         if (isWatchdog && !smartRecognitionManager.isFullLibraryScanPending) {
             if (smartRecognitionManager.hasPendingQwenReviewsForCharging()) {
-                return runQwenPassOnlyWork(ignoreCharging = false, attempt = 0)
+                return runQwenPassOnlyWork(ignoreCharging = false, bypassScanPause = false, attempt = 0)
             }
             return Result.success()
         }
@@ -238,7 +243,11 @@ class SmartLibraryScanWorker(
         }
     }
 
-    private suspend fun runQwenPassOnlyWork(ignoreCharging: Boolean, attempt: Int): Result {
+    private suspend fun runQwenPassOnlyWork(
+        ignoreCharging: Boolean,
+        bypassScanPause: Boolean = false,
+        attempt: Int
+    ): Result {
         ensureNotificationChannel()
         runCatching {
             setForeground(
@@ -264,9 +273,10 @@ class SmartLibraryScanWorker(
 
         return try {
             val stats = smartRecognitionManager.runDeferredQwenRoleReviewPass(
-                maxPhotosPerRun = 90,
+                maxPhotosPerRun = 45,
+                maxWallClockMs = 6L * 60L * 1000L,
                 ignoreChargingRequirement = ignoreCharging,
-                shouldStop = { isStopped || smartRecognitionManager.isScanPausedByUser },
+                shouldStop = { isStopped || (!bypassScanPause && smartRecognitionManager.isScanPausedByUser) },
                 onProgressUpdate = { reviewed, total, statusText ->
                     val now = System.currentTimeMillis()
                     if ((now - lastNotificationUpdateMs) >= NOTIFICATION_UPDATE_INTERVAL_MS) {
@@ -285,9 +295,14 @@ class SmartLibraryScanWorker(
                     }
                 }
             )
-            if (!isStopped && !smartRecognitionManager.isScanPausedByUser) {
-                val next = QwenRoleReasonerCore.planNextPass(
-                    end = when (stats.outcome) {
+            val cancelledByApp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                isStopped && stopReason == WorkInfo.STOP_REASON_CANCELLED_BY_APP
+            val pausedByUser = !bypassScanPause && smartRecognitionManager.isScanPausedByUser
+            if (!cancelledByApp && !pausedByUser) {
+                val passEnd = if (isStopped) {
+                    QwenRoleReasonerCore.PassEnd.INTERRUPTED
+                } else {
+                    when (stats.outcome) {
                         SmartRecognitionManager.QwenPassOutcome.COMPLETED_ALL -> QwenRoleReasonerCore.PassEnd.FINISHED
                         SmartRecognitionManager.QwenPassOutcome.PAUSED_THERMAL -> QwenRoleReasonerCore.PassEnd.THERMAL
                         SmartRecognitionManager.QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING ->
@@ -299,7 +314,10 @@ class SmartLibraryScanWorker(
                             QwenRoleReasonerCore.PassEnd.SESSION_FAILED
                         SmartRecognitionManager.QwenPassOutcome.SKIPPED_DISABLED_OR_INELIGIBLE ->
                             QwenRoleReasonerCore.PassEnd.DISABLED
-                    },
+                    }
+                }
+                val next = QwenRoleReasonerCore.planNextPass(
+                    end = passEnd,
                     readyCount = stats.readyCount,
                     retryCount = stats.retryCount,
                     waitingForWifiCount = stats.waitingForWifiCount,
@@ -313,16 +331,35 @@ class SmartLibraryScanWorker(
                         initialDelayMinutes = next.delayMinutes,
                         ignoreCharging = ignoreCharging && !next.needsCharging,
                         requireWifi = next.needsWifi,
-                        attempt = next.attempt
+                        attempt = next.attempt,
+                        bypassScanPause = bypassScanPause
                     )
                 }
             }
             Result.success()
         } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                val cancelledByApp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    stopReason == WorkInfo.STOP_REASON_CANCELLED_BY_APP
+                val pausedByUser = !bypassScanPause && smartRecognitionManager.isScanPausedByUser
+                if (!cancelledByApp && !pausedByUser &&
+                    runCatching { smartRecognitionManager.hasPendingQwenReviewsForCharging() }.getOrDefault(false)
+                ) {
+                    SmartScanScheduler.scheduleQwenRoleReviewPass(
+                        context = applicationContext,
+                        requireCharging = !ignoreCharging && smartRecognitionManager.qwenChargingOnly,
+                        initialDelayMinutes = 3L,
+                        ignoreCharging = ignoreCharging,
+                        attempt = attempt,
+                        bypassScanPause = bypassScanPause
+                    )
+                }
+            }
             throw ce
         } catch (e: Exception) {
             android.util.Log.w("SmartLibraryScanWorker", "Qwen role review worker failed", e)
-            if (!isStopped && !smartRecognitionManager.isScanPausedByUser &&
+            val pausedByUser = !bypassScanPause && smartRecognitionManager.isScanPausedByUser
+            if (!isStopped && !pausedByUser &&
                 smartRecognitionManager.hasPendingQwenReviewsForCharging()
             ) {
                 val next = QwenRoleReasonerCore.planNextPass(
@@ -340,7 +377,8 @@ class SmartLibraryScanWorker(
                         initialDelayMinutes = next.delayMinutes,
                         ignoreCharging = ignoreCharging && !next.needsCharging,
                         requireWifi = next.needsWifi,
-                        attempt = next.attempt
+                        attempt = next.attempt,
+                        bypassScanPause = bypassScanPause
                     )
                 }
             }
@@ -658,6 +696,7 @@ class SmartLibraryScanWorker(
         const val KEY_IS_OVERNIGHT_WATCHDOG = "is_overnight_watchdog"
         const val KEY_IS_QWEN_PASS_ONLY = "is_qwen_pass_only"
         const val KEY_IGNORE_CHARGING = "ignore_charging"
+        const val KEY_BYPASS_SCAN_PAUSE = "bypass_scan_pause"
         const val KEY_QWEN_ATTEMPT = "qwen_attempt"
         private const val CHANNEL_ID = "lumina_ai_library_scan"
         private const val NOTIFICATION_ID = 4108
@@ -853,10 +892,11 @@ object SmartScanScheduler {
         ignoreCharging: Boolean = false,
         requireWifi: Boolean = false,
         attempt: Int = 0,
-        keepExisting: Boolean = false
+        keepExisting: Boolean = false,
+        bypassScanPause: Boolean = false
     ) {
         val appContext = context.applicationContext
-        if (SmartRecognitionManager.isUserScanPaused(appContext)) return
+        if (!bypassScanPause && SmartRecognitionManager.isUserScanPaused(appContext)) return
         val constraints = Constraints.Builder()
             .setRequiresCharging(requireCharging)
             .setRequiredNetworkType(resolveWorkNetworkType(appContext, wifiOnly = requireWifi))
@@ -864,6 +904,7 @@ object SmartScanScheduler {
         val input = Data.Builder()
             .putBoolean(SmartLibraryScanWorker.KEY_IS_QWEN_PASS_ONLY, true)
             .putBoolean(SmartLibraryScanWorker.KEY_IGNORE_CHARGING, ignoreCharging)
+            .putBoolean(SmartLibraryScanWorker.KEY_BYPASS_SCAN_PAUSE, bypassScanPause)
             .putInt(SmartLibraryScanWorker.KEY_QWEN_ATTEMPT, attempt)
             .build()
         val requestBuilder = OneTimeWorkRequestBuilder<SmartLibraryScanWorker>()

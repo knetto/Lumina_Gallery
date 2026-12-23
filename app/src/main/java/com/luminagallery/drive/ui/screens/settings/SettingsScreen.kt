@@ -634,6 +634,14 @@ fun SettingsScreen(
                             checked = prefs.qwenChargingOnly,
                             onCheckedChange = viewModel::setQwenChargingOnly
                         )
+                        if (count > 0 && !uiState.isQwenReviewRunning && qwenModelPackState is AiModelPackState.Ready) {
+                            OneUiDivider()
+                            OneUiActionRow(
+                                title = "Review Qwen queue now",
+                                subtitle = "Clears settled photos & refines $count queued in safe slices",
+                                onClick = viewModel::runQwenReviewNow
+                            )
+                        }
                     }
                     if (!hasAdaFace101) {
                         OneUiDivider()

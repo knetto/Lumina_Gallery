@@ -10714,6 +10714,8 @@ object FaceClusteringEngine {
                             bestBoost = max(bestBoost, 0.055f)
                         effectiveComp >= 2 && burst30m && (rawSim >= 0.40f || deepBody >= 0.68f) ->
                             bestBoost = max(bestBoost, 0.065f)
+                        effectiveComp >= 3 && rawSim >= 0.46f && max(a.sampleCount, b.sampleCount) >= 10 ->
+                            bestBoost = max(bestBoost, 0.055f)
                         sharedPets >= 1 && rawSim >= 0.43f && (burst30m || bestSceneOutingSim >= 0.78f) ->
                             bestBoost = max(bestBoost, 0.045f)
                     }
@@ -16255,8 +16257,25 @@ object FaceClusteringEngine {
         val isUserConfirmed: Boolean = false,
         val photoActiveFaceCount: Int = 1,
         val isCrowdOrStageOrVenueScene: Boolean = false,
-        val isDegradedNoDrift: Boolean = false
+        val isDegradedNoDrift: Boolean = false,
+        val photoMaxFaceRelWidth: Float = 0f
     )
+
+    /**
+     * When a 1-shot cluster in a posed 4+ person group photo is removed from `person_clusters`
+     * (so `People` never accumulates single-photo group strangers), returns `true` if the face is
+     * a clear, crisp, same-scale group member whose box should STAY visible as an unlinked face
+     * (`_bg_unlinked`) in the Photo Viewer instead of being deleted! True distant bystanders,
+     * blurred/degraded faces, and border-clipped slivers return `false` and are deleted cleanly.
+     */
+    fun shouldKeepDemotedGroupFaceVisibleInViewer(c: SingleShotBystanderCandidate): Boolean {
+        if (c.isDegradedNoDrift || c.photoActiveFaceCount < 4) return false
+        val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
+        val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
+        if (borderClipped || c.qualityScore < 0.62f || relW < 0.020f) return false
+        if (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.58f) return false
+        return true
+    }
 
     /**
      * Two-Pass Gallery Social Recurrence: identifies uncorroborated 1-shot borderline human
@@ -16285,6 +16304,14 @@ object FaceClusteringEngine {
             if (!isArcFace512(c.embedding.size)) continue
             val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
             val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
+            val isCrispForegroundGroupPeer = !c.isDegradedNoDrift &&
+                !borderClipped &&
+                c.qualityScore >= 0.72f &&
+                c.photoActiveFaceCount in 2..5 &&
+                c.photoMaxFaceRelWidth > 0f &&
+                relW >= c.photoMaxFaceRelWidth * 0.65f &&
+                relW >= (if (c.isCrowdOrStageOrVenueScene) 0.085f else 0.055f)
+            if (isCrispForegroundGroupPeer) continue
             val borderline = when {
                 // Tiny uncorroborated background child specks in 3+ face crowd/playground photos,
                 // plus uncorroborated one-off faces in 8+ person school/crowd group shots

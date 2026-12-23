@@ -43,6 +43,7 @@ import com.luminagallery.drive.domain.model.SyncStatus
 import com.luminagallery.drive.domain.model.ThemeMode
 import com.luminagallery.drive.domain.model.UserPreferences
 import com.luminagallery.drive.domain.usecase.SyncGalleryUseCase
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -292,6 +293,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             smartRecognitionManager.refreshProgressSnapshot()
             aiModelPackManager.refreshLocalStatusOnly()
+            runCatching { smartRecognitionManager.pruneAllResolvedPendingVlmReviews() }
             runCatching { smartRecognitionManager.refreshQwenCorrectionStats() }
             refreshAiDiagnostics()
         }
@@ -328,7 +330,42 @@ class SettingsViewModel(
             preferencesManager.setQwenChargingOnly(enabled)
             if (preferencesManager.getCurrentPreferences().qwenSceneReasoningEnabled &&
                 qwenModelPackState.value is AiModelPackState.Ready
-            ) SmartScanScheduler.scheduleQwenRoleReviewPass(appContext, requireCharging = enabled)
+            ) SmartScanScheduler.scheduleQwenRoleReviewPass(
+                appContext,
+                requireCharging = enabled,
+                ignoreCharging = !enabled,
+                bypassScanPause = true
+            )
+        }
+    }
+
+    fun runQwenReviewNow() {
+        viewModelScope.launch {
+            val prefs = preferencesManager.getCurrentPreferences()
+            if (!prefs.qwenSceneReasoningEnabled || qwenModelPackState.value !is AiModelPackState.Ready) return@launch
+            val pruned = runCatching { smartRecognitionManager.pruneAllResolvedPendingVlmReviews() }.getOrDefault(0)
+            val remaining = runCatching { smartRecognitionManager.pendingVlmReviewCountFlow.first() }.getOrDefault(0)
+            if (remaining <= 0) {
+                snackbarFlow.value = if (pruned > 0) {
+                    "Cleared $pruned already-resolved photos · queue empty"
+                } else {
+                    "No photos waiting for Qwen review"
+                }
+                return@launch
+            }
+            SmartScanScheduler.scheduleQwenRoleReviewPass(
+                context = appContext,
+                requireCharging = false,
+                initialDelayMinutes = 0L,
+                ignoreCharging = true,
+                keepExisting = false,
+                bypassScanPause = true
+            )
+            snackbarFlow.value = if (pruned > 0) {
+                "Cleared $pruned settled photos · reviewing $remaining remaining now"
+            } else {
+                "Started Qwen review ($remaining queued)"
+            }
         }
     }
 

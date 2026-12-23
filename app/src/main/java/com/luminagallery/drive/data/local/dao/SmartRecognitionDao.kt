@@ -698,6 +698,12 @@ interface SmartRecognitionDao {
     )
     suspend fun countDistinctPhotoDaysForPerson(personId: String): Int
 
+    @Query("SELECT * FROM pending_vlm_role_reviews WHERE status IN (0, 3, 4, 5) ORDER BY photoEpochMs DESC LIMIT :limit OFFSET :offset")
+    suspend fun getPendingVlmReviewsPage(limit: Int, offset: Int): List<PendingVlmRoleReviewEntity>
+
+    @Query("UPDATE pending_vlm_role_reviews SET status = :status, updatedAtEpochMs = :updatedAt WHERE itemId IN (:itemIds)")
+    suspend fun updatePendingVlmReviewStatusBatch(itemIds: List<String>, status: Int, updatedAt: Long)
+
     @Query("UPDATE pending_vlm_role_reviews SET status = :status, updatedAtEpochMs = :updatedAt WHERE itemId = :itemId")
     suspend fun updatePendingVlmReviewStatus(itemId: String, status: Int, updatedAt: Long)
 
