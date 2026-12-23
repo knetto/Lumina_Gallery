@@ -317,54 +317,85 @@ class SettingsViewModel(
         aiModelPackManager.startManualDownload()
     }
 
+    private val qwenManualTriggerInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun setQwenSceneReasoningEnabled(enabled: Boolean) {
         if (enabled && !qwenDeviceEligible) return
         viewModelScope.launch {
             preferencesManager.setQwenSceneReasoningEnabled(enabled)
-            if (!enabled) SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
+            if (!enabled) {
+                SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
+                smartRecognitionManager.stopActiveQwenReviewNow()
+            }
         }
     }
 
     fun setQwenChargingOnly(enabled: Boolean) {
         viewModelScope.launch {
             preferencesManager.setQwenChargingOnly(enabled)
-            if (preferencesManager.getCurrentPreferences().qwenSceneReasoningEnabled &&
-                qwenModelPackState.value is AiModelPackState.Ready
-            ) SmartScanScheduler.scheduleQwenRoleReviewPass(
-                appContext,
-                requireCharging = enabled,
-                ignoreCharging = !enabled,
-                bypassScanPause = true
-            )
+            val prefs = preferencesManager.getCurrentPreferences()
+            if (prefs.qwenSceneReasoningEnabled &&
+                qwenModelPackState.value is AiModelPackState.Ready &&
+                !smartRecognitionManager.isScanPausedByUser &&
+                smartRecognitionManager.hasAnyPendingQwenReviews()
+            ) {
+                SmartScanScheduler.scheduleQwenRoleReviewPass(
+                    context = appContext,
+                    requireCharging = enabled,
+                    ignoreCharging = !enabled,
+                    keepExisting = smartRecognitionManager.isQwenReviewRunningFlow.value,
+                    bypassScanPause = false
+                )
+            }
         }
     }
 
     fun runQwenReviewNow() {
+        if (!qwenManualTriggerInFlight.compareAndSet(false, true)) return
         viewModelScope.launch {
-            val prefs = preferencesManager.getCurrentPreferences()
-            if (!prefs.qwenSceneReasoningEnabled || qwenModelPackState.value !is AiModelPackState.Ready) return@launch
-            val pruned = runCatching { smartRecognitionManager.pruneAllResolvedPendingVlmReviews() }.getOrDefault(0)
-            val remaining = runCatching { smartRecognitionManager.pendingVlmReviewCountFlow.first() }.getOrDefault(0)
-            if (remaining <= 0) {
-                snackbarFlow.value = if (pruned > 0) {
-                    "Cleared $pruned already-resolved photos · queue empty"
-                } else {
-                    "No photos waiting for Qwen review"
+            try {
+                val prefs = preferencesManager.getCurrentPreferences()
+                if (!prefs.qwenSceneReasoningEnabled || qwenModelPackState.value !is AiModelPackState.Ready) return@launch
+                if (smartRecognitionManager.isQwenReviewRunningFlow.value) {
+                    snackbarFlow.value = "Qwen review is already running"
+                    return@launch
                 }
-                return@launch
-            }
-            SmartScanScheduler.scheduleQwenRoleReviewPass(
-                context = appContext,
-                requireCharging = false,
-                initialDelayMinutes = 0L,
-                ignoreCharging = true,
-                keepExisting = false,
-                bypassScanPause = true
-            )
-            snackbarFlow.value = if (pruned > 0) {
-                "Cleared $pruned settled photos · reviewing $remaining remaining now"
-            } else {
-                "Started Qwen review ($remaining queued)"
+                val pruned = runCatching { smartRecognitionManager.pruneAllResolvedPendingVlmReviews() }.getOrDefault(0)
+                runCatching { smartRecognitionManager.resetDelayedQwenRetriesNow() }
+                val remaining = runCatching { smartRecognitionManager.pendingVlmReviewCountFlow.first() }.getOrDefault(0)
+                if (remaining <= 0) {
+                    snackbarFlow.value = if (pruned > 0) {
+                        "Cleared $pruned already-resolved photos · queue empty"
+                    } else {
+                        "No photos waiting for Qwen review"
+                    }
+                    return@launch
+                }
+                val blockHint = runCatching { smartRecognitionManager.describeManualQwenBlockReason() }.getOrNull()
+                if (blockHint != null) {
+                    snackbarFlow.value = if (pruned > 0) {
+                        "Cleared $pruned settled photos · $blockHint ($remaining queued)"
+                    } else {
+                        "$blockHint ($remaining queued)"
+                    }
+                    return@launch
+                }
+                SmartScanScheduler.scheduleQwenRoleReviewPass(
+                    context = appContext,
+                    requireCharging = false,
+                    initialDelayMinutes = 0L,
+                    ignoreCharging = true,
+                    keepExisting = false,
+                    bypassScanPause = true,
+                    cancelOpposingWork = true
+                )
+                snackbarFlow.value = if (pruned > 0) {
+                    "Cleared $pruned settled photos · reviewing $remaining remaining now"
+                } else {
+                    "Started Qwen review ($remaining queued)"
+                }
+            } finally {
+                qwenManualTriggerInFlight.set(false)
             }
         }
     }

@@ -73,6 +73,11 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     var stopRequested: Boolean = false
         private set
 
+    /** True when [requestStop] was triggered by an interactive viewer rescan rather than low RAM. */
+    @Volatile
+    var preemptedByViewer: Boolean = false
+        private set
+
     private var logDrainThread: Thread? = null
     private val recentLogs = ArrayDeque<String>(32)
 
@@ -107,13 +112,15 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     /** Call once at the start of a review pass, before [startSession]. */
     fun clearStopRequest() {
         stopRequested = false
+        preemptedByViewer = false
     }
 
     /**
      * Ends the native process immediately without waiting for a running photo. Safe on the main
      * thread: [evaluatePhoto] holds this object's lock for up to 90 s, so this must never lock.
      */
-    fun requestStop() {
+    fun requestStop(preemptedByViewer: Boolean = false) {
+        if (preemptedByViewer) this.preemptedByViewer = true
         stopRequested = true
         runCatching { activeProcess?.destroyForcibly() }
     }
@@ -612,6 +619,10 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Qwen pair judge failed: ${e.message}")
+            if (activeProcess?.isAlive != true) {
+                if (activeUsingVulkan) vulkanGpuFailedForSession = true
+                stopSession()
+            }
             null
         }
     }
@@ -755,6 +766,10 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Qwen poster judge failed: ${e.message}")
+            if (activeProcess?.isAlive != true) {
+                if (activeUsingVulkan) vulkanGpuFailedForSession = true
+                stopSession()
+            }
             null
         }
     }

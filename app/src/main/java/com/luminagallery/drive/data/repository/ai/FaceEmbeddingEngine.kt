@@ -319,19 +319,22 @@ class FaceEmbeddingEngine(private val context: Context) {
             val iou = interArea / unionArea
             val containment = interArea / minArea
             val sizeRatio = max(areaA, areaB) / minArea
-            // Unmistakably the same physical head (e.g. ML Kit vs SCRFD framing a close-up face at
-            // IoU >= 0.52 and >= 85% containment) even when landmark predictions jitter > 20%,
-            // while keeping smaller heads peeking behind foreground subjects (IoU ~0.42, sr >= 2.1) separate.
-            if (iou >= 0.52f && containment >= 0.85f && sizeRatio <= 1.85f) return true
             val w = min(width, other.width).coerceAtLeast(1f)
             val h = min(height, other.height).coerceAtLeast(1f)
             var compared = 0
             var shiftedX = 0
             var shiftedY = 0
+            var shiftedEuclidCount = 0
+            var stronglyShiftedCount = 0
+            var euclidSum = 0f
             fun compare(dx: Float, dy: Float) {
                 compared++
                 if (dx > w * 0.20f) shiftedX++ else if (dx < -w * 0.20f) shiftedX--
                 if (dy > h * 0.20f) shiftedY++ else if (dy < -h * 0.20f) shiftedY--
+                val dist = kotlin.math.hypot((dx / w).toDouble(), (dy / h).toDouble()).toFloat()
+                euclidSum += dist
+                if (dist > 0.26f) shiftedEuclidCount++
+                if (dist > 0.38f) stronglyShiftedCount++
             }
             if (leftEye != null && rightEye != null && other.leftEye != null && other.rightEye != null) {
                 compare(
@@ -343,7 +346,18 @@ class FaceEmbeddingEngine(private val context: Context) {
             val mouth = primaryMouthPoint
             val otherMouth = other.primaryMouthPoint
             if (mouth != null && otherMouth != null) compare(mouth.x - otherMouth.x, mouth.y - otherMouth.y)
-            if (compared >= 2) return kotlin.math.abs(shiftedX) < 2 && kotlin.math.abs(shiftedY) < 2
+            // Unmistakably the same physical head (e.g. ML Kit vs SCRFD framing a close-up face at
+            // IoU >= 0.52 and >= 85% containment) even when landmark predictions jitter > 20%,
+            // unless >= 2 compared facial landmarks strongly contradict (> 38% normalized shift),
+            // while keeping smaller heads peeking behind foreground subjects (IoU ~0.42, sr >= 2.1) separate.
+            if (iou >= 0.52f && containment >= 0.85f && sizeRatio <= 1.85f && stronglyShiftedCount < 2) return true
+            if (compared >= 2) {
+                val meanDist = euclidSum / compared.toFloat()
+                return kotlin.math.abs(shiftedX) < 2 &&
+                    kotlin.math.abs(shiftedY) < 2 &&
+                    shiftedEuclidCount < 2 &&
+                    meanDist <= 0.28f
+            }
             // With limited landmarks, leave offset candidates for the embedding check.
             return kotlin.math.abs(centerX - other.centerX) <= w * 0.20f &&
                 kotlin.math.abs(centerY - other.centerY) <= h * 0.20f

@@ -1446,7 +1446,7 @@ data class SmartStorySceneAnalysis(
  */
 internal object ConceptBankCacheCodec {
     private val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
-    private const val FORMAT_VERSION = 10
+    private const val FORMAT_VERSION = 11
 
     data class Snapshot(
         val fingerprint: String,
@@ -2026,6 +2026,10 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedPetJurySubVecs = null
             cachedFaceAgeVecs = null
             cachedFaceAgeSubVecs = null
+            cachedNonFaceObjectVec = null
+            cachedNonFaceObjectSubVecs = null
+            cachedFaceOcclusionVecs = null
+            cachedFaceOcclusionSubVecs = null
             cachedGroupRolePosVecs = null
             cachedGroupRoleNegVecs = null
             cachedIncidentalSceneVecs = null
@@ -3823,7 +3827,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                         cachedFaceAgeSubVecs = builtSubs
                     }
                 }
-                if (cachedNonFaceObjectVec == null || cachedNonFaceObjectSubVecs == null) {
+                if (cachedNonFaceObjectVec == null || cachedNonFaceObjectSubVecs == null ||
+                    cachedNonFaceObjectVec?.size != embeddingDim
+                ) {
                     val subVecs = encodePromptGroupVectors(NON_FACE_OBJECT_PROMPTS)
                     if (subVecs != null && subVecs.size == NON_FACE_OBJECT_PROMPTS.size) {
                         val avg = FaceClusteringEngine.averageNormalizedEmbeddings(subVecs)
@@ -3834,7 +3840,7 @@ internal class SemanticSearchEngine(private val context: Context) {
                         }
                     }
                 }
-                if (cachedFaceOcclusionVecs == null) {
+                if (cachedFaceOcclusionVecs == null || cachedFaceOcclusionVecs?.firstOrNull()?.size != embeddingDim) {
                     val built = ArrayList<FloatArray>(SubjectVerificationJury.FaceOcclusionConcept.entries.size)
                     val builtSubs = ArrayList<Array<FloatArray>>(SubjectVerificationJury.FaceOcclusionConcept.entries.size)
                     for (concept in SubjectVerificationJury.FaceOcclusionConcept.entries) {
@@ -4593,13 +4599,13 @@ internal class SemanticSearchEngine(private val context: Context) {
             ),
             SubjectVerificationJury.PetConcept.TOY_OR_STATUE to listOf(
                 "this is a photo of a stuffed plush teddy bear or plush dog or cat toy",
-                "this is a photo of a bronze or stone animal statue figurine"
+                "this is a photo of a bronze or stone animal statue figurine",
+                "this is a photo of a person wearing a Halloween wolf mask, animal costume mask, or fursuit head"
             ),
             SubjectVerificationJury.PetConcept.PERSON to listOf(
                 "this is a photo of a human person wearing clothes",
                 "this is a photo of a human man, woman, or child",
-                "this is a photo of bare human feet, legs, ankles, hands, or shoes with no animal",
-                "this is a photo of a person wearing a Halloween wolf mask, animal costume mask, or fursuit head"
+                "this is a photo of bare human feet, legs, ankles, hands, or shoes with no animal"
             ),
             SubjectVerificationJury.PetConcept.NO_ANIMAL to listOf(
                 "this is a photo of furniture, walls, buildings, or empty room scenery",

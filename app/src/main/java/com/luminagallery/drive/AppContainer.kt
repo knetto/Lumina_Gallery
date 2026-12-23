@@ -196,15 +196,28 @@ class AppContainer(context: Context) {
             combine(
                 preferences.map { it.qwenSceneReasoningEnabled to it.qwenChargingOnly }.distinctUntilChanged(),
                 aiModelPackManager.qwenState.map { it is AiModelPackState.Ready }.distinctUntilChanged(),
-                smartRecognitionManager.offlineReviewWork.distinctUntilChanged(),
+                combine(
+                    smartRecognitionManager.offlineReviewWork.distinctUntilChanged(),
+                    smartRecognitionManager.driveOnlyReviewWork.distinctUntilChanged()
+                ) { offline, driveOnly -> offline to driveOnly }.distinctUntilChanged(),
                 smartRecognitionManager.progress.map { it.isPausedByUser || it.isIndexing }.distinctUntilChanged()
-            ) { (enabled, charging), ready, pending, busy ->
-                if (enabled && ready && !busy) charging to pending else null
+            ) { (enabled, charging), ready, (offlinePending, drivePending), busy ->
+                if (enabled && ready && !busy) Triple(charging, offlinePending, drivePending) else null
             }.distinctUntilChanged().collect { request ->
-                val (chargingOnly, pending) = request ?: return@collect
-                if (pending || smartRecognitionManager.hasPendingQwenReviewsForCharging()) {
+                val (chargingOnly, offlinePending, drivePending) = request ?: return@collect
+                if (offlinePending || smartRecognitionManager.hasPendingQwenReviewsForCharging()) {
                     SmartScanScheduler.scheduleQwenRoleReviewPass(
-                        appContext, requireCharging = chargingOnly || !pending, keepExisting = true
+                        appContext,
+                        requireCharging = chargingOnly || !offlinePending,
+                        keepExisting = true
+                    )
+                }
+                if (drivePending) {
+                    SmartScanScheduler.scheduleQwenRoleReviewPass(
+                        appContext,
+                        requireCharging = chargingOnly,
+                        requireWifi = true,
+                        keepExisting = true
                     )
                 }
             }

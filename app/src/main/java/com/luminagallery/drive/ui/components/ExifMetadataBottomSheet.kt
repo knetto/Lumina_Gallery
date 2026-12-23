@@ -1242,7 +1242,7 @@ fun ExifMetadataBottomSheet(
                             .clickable {
                                 actionTargetFace = null
                                 scope.launch {
-                                    container.smartRecognitionManager.excludeSingleFaceDetection(faceId)
+                                    container.smartRecognitionManager.removePhotosFromPerson(personId, listOf(item.id))
                                     onCopiedMessage("Removed from $displayTitle")
                                 }
                             }
@@ -1309,7 +1309,11 @@ fun ExifMetadataBottomSheet(
                                         .clickable {
                                             moveFaceIdAndCurrentPerson = null
                                             scope.launch {
-                                                container.smartRecognitionManager.reassignFaceToPerson(faceId, dest.personId)
+                                                container.smartRecognitionManager.reassignPhotosFromPerson(
+                                                    sourcePersonId = currentPersonId,
+                                                    photoIds = listOf(item.id),
+                                                    targetPersonId = dest.personId
+                                                )
                                                 onCopiedMessage("Moved to $destLabel")
                                             }
                                         }

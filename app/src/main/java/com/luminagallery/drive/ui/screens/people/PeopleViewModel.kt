@@ -39,6 +39,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -460,7 +462,7 @@ internal object PeopleReviewDeckEngine {
         val combinedPhotoIds = accepted.target.photoIds + accepted.source.photoIds
         val updatedTarget = accepted.target.copy(
             photoIds = combinedPhotoIds,
-            photoCount = combinedPhotoIds.size.coerceAtLeast(accepted.target.photoCount + accepted.source.photoCount),
+            photoCount = combinedPhotoIds.size,
             name = accepted.target.name.ifBlank { accepted.source.name },
             isFavorite = accepted.target.isFavorite || accepted.source.isFavorite
         )
@@ -888,8 +890,13 @@ class PeopleViewModel(
         val handledPromptKeys = promptsTuple.b
         val inFlightPersonIds = promptsTuple.c
         val uncertainAuditPersonIds = promptsTuple.d
-        val mergePairKeys = suggestions.mapTo(HashSet(suggestions.size)) {
-            FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId)
+        val mergePairKeys = HashSet<String>(
+            suggestions.size + smartRecognitionManager.rejectedMergePairsFlow.value.size +
+                smartRecognitionManager.handledMergePairKeysFlow.value.size
+        ).apply {
+            for (s in suggestions) add(FaceClusteringEngine.canonicalPairKey(s.target.personId, s.source.personId))
+            addAll(smartRecognitionManager.rejectedMergePairsFlow.value)
+            addAll(smartRecognitionManager.handledMergePairKeysFlow.value)
         }
         val filteredPrompts = PeopleReviewQueueStabilizer.filterPossiblePrompts(
             prompts = rawPossiblePrompts,
@@ -904,7 +911,6 @@ class PeopleViewModel(
         val personIdsWithPendingReviews = computePersonIdsWithPendingReviews(
             mergeSuggestions = suggestions,
             possiblePrompts = filteredPrompts,
-            teachAiQueue = teachQueue,
             uncertainAuditPersonIds = uncertainAuditPersonIds,
             pendingMergedAwayIds = pendingMergedAway
         )
@@ -998,82 +1004,9 @@ class PeopleViewModel(
             }
         }
         viewModelScope.launch(Dispatchers.Default) {
-            delay(700L)
-            combine(
-                allPersonsWithHiddenFlow.map { it.size }.distinctUntilChanged(),
-                visibleMediaByIdFlow,
-                smartRecognitionManager.progress.map { it.isIndexing }.distinctUntilChanged(),
-                teachAiRefreshTick
-            ) { personCount, mediaById, isIndexing, tick ->
-                Triple(personCount, mediaById, isIndexing to tick)
-            }
-                .debounce(1_200L)
-                .collectLatest { (personCount, mediaById, scanAndTick) ->
-                    val (isIndexing, tick) = scanAndTick
-                    if (mediaById.isEmpty() || personCount == 0) {
-                        teachAiQueueFlow.value = emptyList()
-                        return@collectLatest
-                    }
-                    // Never fight the active AI library scanner for RAM & Room locks every 20 photos;
-                    // allow explicit manual ticks (e.g., user answered a card) or once scan settles!
-                    if (isIndexing && tick == 0 && teachAiQueueFlow.value.isNotEmpty()) {
-                        return@collectLatest
-                    }
-                    if (isIndexing && tick == 0) {
-                        return@collectLatest
-                    }
-                    val raw = runCatching {
-                        smartRecognitionManager.buildTeachAiReviewQueue(mediaById.keys, maxItems = 15)
-                    }.getOrDefault(emptyList())
-                    teachAiQueueFlow.value = raw.mapNotNull { item ->
-                        when (item) {
-                            is TeachAiReviewItem.MergePair -> TeachAiReviewItemUi.MergePair(item.id, item.suggestion)
-                            is TeachAiReviewItem.PossibleMatch -> mediaById[item.match.itemId]?.let { media ->
-                                TeachAiReviewItemUi.PossibleMatch(
-                                    id = item.id,
-                                    targetPerson = item.targetPerson,
-                                    faceId = item.match.faceId,
-                                    item = media,
-                                    cropPath = item.match.cropPath,
-                                    similarity = item.match.similarity,
-                                    bboxLeft = item.match.bboxLeft,
-                                    bboxTop = item.match.bboxTop,
-                                    bboxRight = item.match.bboxRight,
-                                    bboxBottom = item.match.bboxBottom,
-                                    sourcePersonId = item.match.sourcePersonId
-                                )
-                            }
-                            is TeachAiReviewItem.UncertainOutlier -> mediaById[item.match.itemId]?.let { media ->
-                                TeachAiReviewItemUi.UncertainOutlier(
-                                    id = item.id,
-                                    ownerPerson = item.ownerPerson,
-                                    faceId = item.match.faceId,
-                                    item = media,
-                                    cropPath = item.match.cropPath,
-                                    similarity = item.match.similarity,
-                                    bboxLeft = item.match.bboxLeft,
-                                    bboxTop = item.match.bboxTop,
-                                    bboxRight = item.match.bboxRight,
-                                    bboxBottom = item.match.bboxBottom
-                                )
-                            }
-                            is TeachAiReviewItem.SuspiciousUnnamed -> mediaById[item.itemId]?.let { media ->
-                                TeachAiReviewItemUi.SuspiciousUnnamed(
-                                    id = item.id,
-                                    person = item.person,
-                                    faceId = item.faceId,
-                                    item = media,
-                                    qualityScore = item.qualityScore,
-                                    cropPath = item.cropPath
-                                )
-                            }
-                        }
-                    }
-                }
-        }
-        viewModelScope.launch(Dispatchers.Default) {
             delay(250L)
             var initialPossibleLoadDone = false
+            var lastProcessedAuditEpoch = 0L
             combine(
                 allPersonsWithHiddenFlow,
                 visibleMediaByIdFlow,
@@ -1086,32 +1019,52 @@ class PeopleViewModel(
                     smartRecognitionManager.reviewAuditMutationFlow
                 ) { tick, updatedStamp, auditEpoch -> Triple(tick, updatedStamp, auditEpoch) }
             ) { persons, mediaById, isIndexing, tickMeta ->
-                Tuple4Compat(persons, mediaById, isIndexing, tickMeta.first)
+                Tuple4Compat(persons, mediaById, isIndexing, tickMeta.first to tickMeta.third)
             }
-                .debounce { if (initialPossibleLoadDone) 900L else 150L }
-                .collectLatest { (persons, mediaById, isIndexing, tick) ->
+                .debounce { (_, _, _, tickAndAudit) ->
+                    val auditChanged = tickAndAudit.second != lastProcessedAuditEpoch
+                    when {
+                        !initialPossibleLoadDone -> 150L
+                        auditChanged || tickAndAudit.first > 0 -> 100L
+                        else -> 900L
+                    }
+                }
+                .collectLatest { (persons, mediaById, isIndexing, tickAndAudit) ->
+                    val (tick, auditEpoch) = tickAndAudit
+                    val auditChanged = auditEpoch != lastProcessedAuditEpoch
                     if (mediaById.isEmpty() || persons.isEmpty()) {
                         possibleFacePromptsFlow.value = emptyList()
                         uncertainAuditPersonIdsFlow.value = emptySet()
+                        lastProcessedAuditEpoch = auditEpoch
                         initialPossibleLoadDone = true
                         return@collectLatest
                     }
-                    if (isIndexing && tick == 0 && initialPossibleLoadDone) {
+                    if (isIndexing && tick == 0 && !auditChanged && initialPossibleLoadDone) {
                         return@collectLatest
                     }
-                    val raw = runCatching {
-                        smartRecognitionManager.getLibraryPossibleMatchesForPrompts(
-                            summaries = persons,
-                            visibleItemIds = mediaById.keys,
-                            maxTotal = 96
-                        )
-                    }.getOrDefault(emptyList())
-                    val uncertainIds = runCatching {
-                        smartRecognitionManager.getPersonIdsWithUncertainFaces(
-                            summaries = persons,
-                            visibleItemIds = mediaById.keys
-                        )
-                    }.getOrDefault(emptySet())
+                    lastProcessedAuditEpoch = auditEpoch
+                    val (uncertainIds, raw) = coroutineScope {
+                        val uncertainDef = async {
+                            runCatching {
+                                smartRecognitionManager.getPersonIdsWithUncertainFaces(
+                                    summaries = persons,
+                                    visibleItemIds = mediaById.keys
+                                )
+                            }.getOrDefault(emptySet())
+                        }
+                        val promptsDef = async {
+                            runCatching {
+                                smartRecognitionManager.getLibraryPossibleMatchesForPrompts(
+                                    summaries = persons,
+                                    visibleItemIds = mediaById.keys,
+                                    maxTotal = 96
+                                )
+                            }.getOrDefault(emptyList())
+                        }
+                        val resolvedUncertain = uncertainDef.await()
+                        uncertainAuditPersonIdsFlow.value = resolvedUncertain
+                        resolvedUncertain to promptsDef.await()
+                    }
                     uncertainAuditPersonIdsFlow.value = uncertainIds
                     val mapped = raw.mapNotNull { item ->
                         val media = mediaById[item.match.itemId] ?: return@mapNotNull null
@@ -1165,8 +1118,13 @@ class PeopleViewModel(
                     2 -> possible.filter { it.targetPerson.isPet }
                     else -> possible
                 }
-                val mergePairKeys = filteredMerges.mapTo(HashSet(filteredMerges.size)) {
-                    FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId)
+                val mergePairKeys = HashSet<String>(
+                    filteredMerges.size + smartRecognitionManager.rejectedMergePairsFlow.value.size +
+                        smartRecognitionManager.handledMergePairKeysFlow.value.size
+                ).apply {
+                    for (s in filteredMerges) add(FaceClusteringEngine.canonicalPairKey(s.target.personId, s.source.personId))
+                    addAll(smartRecognitionManager.rejectedMergePairsFlow.value)
+                    addAll(smartRecognitionManager.handledMergePairKeysFlow.value)
                 }
                 val dedupedPossible = PeopleReviewQueueStabilizer.filterPossiblePrompts(
                     prompts = filteredRawPossible,
@@ -2007,19 +1965,18 @@ class PeopleViewModel(
         }
 
         /**
-         * Aggregates all person/pet IDs that currently have pending reviews, audits, merge
-         * suggestions, or possible matches inside them so round avatars on `PeopleScreen` can
-         * show a subtle notification dot until resolved.
+         * Aggregates all person/pet IDs that currently have actionable reviews, audits, merge
+         * suggestions, or possible matches inside `PersonDetailScreen` so round avatars on
+         * `PeopleScreen` show an accurate notification dot with zero stale or phantom dots.
          */
         internal fun computePersonIdsWithPendingReviews(
             mergeSuggestions: List<PersonMergeSuggestionUi>,
             possiblePrompts: List<TeachAiReviewItemUi.PossibleMatch>,
-            teachAiQueue: List<TeachAiReviewItemUi>,
             uncertainAuditPersonIds: Set<String>,
             pendingMergedAwayIds: Set<String> = emptySet()
         ): Set<String> {
             val ids = HashSet<String>(
-                mergeSuggestions.size * 2 + possiblePrompts.size + teachAiQueue.size + uncertainAuditPersonIds.size
+                mergeSuggestions.size * 2 + possiblePrompts.size + uncertainAuditPersonIds.size
             )
             for (s in mergeSuggestions) {
                 ids.add(s.target.personId)
@@ -2027,17 +1984,6 @@ class PeopleViewModel(
             }
             for (p in possiblePrompts) {
                 ids.add(p.targetPerson.personId)
-            }
-            for (item in teachAiQueue) {
-                when (item) {
-                    is TeachAiReviewItemUi.MergePair -> {
-                        ids.add(item.suggestion.target.personId)
-                        ids.add(item.suggestion.source.personId)
-                    }
-                    is TeachAiReviewItemUi.PossibleMatch -> ids.add(item.targetPerson.personId)
-                    is TeachAiReviewItemUi.UncertainOutlier -> ids.add(item.ownerPerson.personId)
-                    is TeachAiReviewItemUi.SuspiciousUnnamed -> ids.add(item.person.personId)
-                }
             }
             ids.addAll(uncertainAuditPersonIds)
             if (pendingMergedAwayIds.isNotEmpty()) {
@@ -2247,8 +2193,11 @@ class PersonDetailViewModel(
         combine(
             smartRecognitionManager.allPersonsFlow,
             smartRecognitionManager.allActiveLightFacesFlow,
-            smartRecognitionManager.rejectedMergePairsFlow
-        ) { rawPersons, allFaces, rejected -> Triple(rawPersons, allFaces, rejected) }
+            smartRecognitionManager.rejectedMergePairsFlow,
+            smartRecognitionManager.qwenSuppressedMergePairsFlow
+        ) { rawPersons, allFaces, rejected, qwenSuppressed ->
+            Triple(rawPersons, allFaces, rejected + qwenSuppressed)
+        }
     ) { allPersons, mediaById, faces, companionId, (rawPersons, allFaces, rejectedPairs) ->
         val current = allPersons.firstOrNull { it.personId == personId }
         val nonHiddenOthers = allPersons.filter { it.personId != personId && !it.isHidden }
@@ -2270,6 +2219,12 @@ class PersonDetailViewModel(
         // Memoize decoded ClusterCandidates ONCE per emission instead of decoding 3x across
         // linkableEarlier, combineCandidates, and folderMergeRaw!
         val entityById = rawPersons.associateBy { it.personId }
+        val petHeadCentroids = if (current?.isPet == true) {
+            val petIds = (listOf(current) + nonHiddenOthers.filter { it.isPet }).map { it.personId }
+            runCatching { smartRecognitionManager.loadPetHeadCentroidsByPersonId(petIds) }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
         val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
             persons = rawPersons,
             faces = allFaces
@@ -2300,6 +2255,7 @@ class PersonDetailViewModel(
                     prototypes = protos,
                     negativePrototypes = negatives,
                     companionAdultCounts = companionsByPerson[summary.personId].orEmpty(),
+                    petHeadCentroid = petHeadCentroids[summary.personId],
                     embeddingModelVersion = entity.embeddingModelVersion
                 )
             }
@@ -2832,22 +2788,28 @@ class PersonDetailViewModel(
             delay(360L)
             combine(
                 personContentFlow
-                    .map { (it.person?.photoCount ?: 0) to (it.person?.isNamed ?: false) }
+                    .map {
+                        Triple(
+                            it.person?.photoCount ?: 0,
+                            it.person?.isNamed ?: false,
+                            it.person?.isFavorite ?: false
+                        )
+                    }
                     .distinctUntilChanged(),
                 visibleMediaIndexFlow,
                 smartRecognitionManager.progress.map { it.isIndexing }.distinctUntilChanged(),
                 possibleMatchesRefreshTick
-            ) { (count, isNamed), mediaById, isIndexing, tick ->
-                Triple(count to isNamed, mediaById, isIndexing to tick)
+            ) { meta, mediaById, isIndexing, tick ->
+                Triple(meta, mediaById, isIndexing to tick)
             }
                 .debounce(700L)
                 .collectLatest { (meta, mediaById, scanAndTick) ->
                     if (isPossibleMatchesSheetOpenFlow.value) {
                         return@collectLatest
                     }
-                    val (photoCount, isNamed) = meta
+                    val (photoCount, isNamed, isFavorite) = meta
                     val (isIndexing, tick) = scanAndTick
-                    if ((photoCount < 2 && !isNamed) || mediaById.isEmpty()) {
+                    if ((photoCount < 2 && !isNamed && !isFavorite) || mediaById.isEmpty()) {
                         possibleMatchesFlow.value = emptyList()
                         return@collectLatest
                     }
@@ -3208,8 +3170,7 @@ class PersonDetailViewModel(
         handledUncertainFaceIdsFlow.update { it + match.faceId }
         val label = uiState.value.person?.displayTitle ?: "person"
         uncertainFacesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
-        viewModelScope.launch {
-            smartRecognitionManager.confirmUncertainFaceForPerson(personId, match.faceId)
+        smartRecognitionManager.confirmUncertainFaceAsync(personId, match.faceId) {
             if (uncertainFacesFlow.value.isEmpty()) uncertainRefreshTick.update { it + 1 }
             snackbarFlow.value = "Confirmed in $label"
         }
@@ -3220,8 +3181,7 @@ class PersonDetailViewModel(
         handledUncertainFaceIdsFlow.update { it + match.faceId }
         val label = uiState.value.person?.displayTitle ?: "this person"
         uncertainFacesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
-        viewModelScope.launch {
-            smartRecognitionManager.excludeSingleFaceDetection(match.faceId)
+        smartRecognitionManager.excludeSingleFaceAsync(match.faceId) {
             if (uncertainFacesFlow.value.isEmpty()) uncertainRefreshTick.update { it + 1 }
             snackbarFlow.value = "Removed from $label"
         }
@@ -3239,12 +3199,11 @@ class PersonDetailViewModel(
         val targetSummary = targetPersonId?.let { tid -> uiState.value.otherPersons.firstOrNull { it.personId == tid } }
         val destLabel = targetSummary?.displayTitle
             ?: newPersonName.trim().ifBlank { if (uiState.value.person?.isPet == true) "new pet" else "new person" }
-        viewModelScope.launch {
-            smartRecognitionManager.reassignFaceToPerson(
-                faceId = match.faceId,
-                targetPersonId = targetPersonId,
-                newPersonName = newPersonName
-            )
+        smartRecognitionManager.reassignFaceAsync(
+            faceId = match.faceId,
+            targetPersonId = targetPersonId,
+            newPersonName = newPersonName
+        ) {
             if (uncertainFacesFlow.value.isEmpty()) uncertainRefreshTick.update { it + 1 }
             snackbarFlow.value = "Moved to $destLabel"
         }
@@ -3581,7 +3540,7 @@ class PersonDetailViewModel(
         val combinedPhotoIds = suggestion.target.photoIds + suggestion.source.photoIds
         val updatedTarget = suggestion.target.copy(
             photoIds = combinedPhotoIds,
-            photoCount = combinedPhotoIds.size.coerceAtLeast(suggestion.target.photoCount + suggestion.source.photoCount),
+            photoCount = combinedPhotoIds.size,
             name = suggestion.target.name.ifBlank { suggestion.source.name },
             isFavorite = suggestion.target.isFavorite || suggestion.source.isFavorite
         )

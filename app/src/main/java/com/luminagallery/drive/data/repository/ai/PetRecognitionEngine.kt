@@ -3532,7 +3532,7 @@ object PetRecognitionEngine {
         val minBody = if (comp.isPetV2 || isV2Head) 0.30f else 0.50f
         if (species == PetSpecies.BIRD || species == PetSpecies.REPTILE || bodySim < minBody || headSim <= HEAD_SIM_UNAVAILABLE_GUARD) return false
         if (comp.coatSim != null && comp.coatSim < 0.35f) return false
-        if (isV2Head) {
+        if (isV2Head || comp.isPetV2) {
             val reqHead = if (species == PetSpecies.CAT) 0.58f else 0.54f
             val strongCatCoatSpatialOverride = species == PetSpecies.CAT &&
                 headSim >= 0.44f &&
@@ -3566,9 +3566,9 @@ object PetRecognitionEngine {
             (candidate.petHeadCentroid?.size == PET_OPEN_NOODLE_VISUAL_SLOTS)
         // Multi-cat households photograph different cats seconds apart in the same room/home!
         // Never allow burst, same-room, owner, or home-geofence priors to rescue a cat whose
-        // localized head embedding visibly disagrees with the candidate cat (including negative
-        // OpenNoodle-B ArcFace cosines in [-1..0)!)
-        val catHeadMinForContext = if (isV2Head) 0.36f else 0.68f
+        // localized head embedding visibly disagrees with the candidate cat (strictly above the
+        // 0.432 empirical Muis-vs-Oreo cross-cat OpenNoodle-B ceiling!).
+        val catHeadMinForContext = if (isV2Head) 0.44f else 0.68f
         if (species == PetSpecies.CAT && headSim > HEAD_SIM_UNAVAILABLE_GUARD && headSim < catHeadMinForContext) return 0f
 
         val baseFloor = when {
@@ -3579,7 +3579,7 @@ object PetRecognitionEngine {
             else -> PET_CONTEXT_VISUAL_FLOOR
         }
         val coatVerifiedWithinBurst = coatSimilarity != null && coatSimilarity >= 0.52f && species != PetSpecies.BIRD
-        val catHeadVerified = species == PetSpecies.CAT && headSim >= (if (isV2Head) 0.42f else 0.70f)
+        val catHeadVerified = species == PetSpecies.CAT && headSim >= (if (isV2Head) 0.48f else 0.70f)
         val visualFloor = when {
             species == PetSpecies.BIRD -> (baseFloor - 0.10f).coerceAtLeast(if (isV2) 0.28f else 0.42f)
             species == PetSpecies.CAT && catHeadVerified && coatVerifiedWithinBurst && coatSimilarity >= 0.56f -> baseFloor + 0.03f

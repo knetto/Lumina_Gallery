@@ -133,9 +133,9 @@ fun PersonAvatar(
                     .align(Alignment.TopEnd)
                     .padding(top = dotInset, end = dotInset)
                     .size(dotSize)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.error)
-                    .border(2.dp, MaterialTheme.colorScheme.background, CircleShape)
+                    .background(MaterialTheme.colorScheme.background, CircleShape)
+                    .padding(2.dp)
+                    .background(MaterialTheme.colorScheme.error, CircleShape)
                     .semantics { this.contentDescription = "Has pending reviews" }
             )
         }

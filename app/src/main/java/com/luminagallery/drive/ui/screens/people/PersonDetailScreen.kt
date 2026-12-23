@@ -1751,6 +1751,7 @@ fun PersonDetailScreen(
                                         info = singlePhotoDetail,
                                         currentPersonName = person.displayTitle,
                                         compactLabels = true,
+                                        isCurrentPersonPet = person.isPet,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                     Surface(
@@ -2507,6 +2508,7 @@ private fun FaceHighlightedPhotoOverlay(
     info: SelectedWrongPersonPhotoInfo,
     currentPersonName: String,
     compactLabels: Boolean,
+    isCurrentPersonPet: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -2617,7 +2619,7 @@ private fun FaceHighlightedPhotoOverlay(
 
                 for ((face, rect) in currentRects) {
                     val faceRect = androidx.compose.ui.geometry.Rect(rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
-                    val isPet = face.faceId.contains("_pet")
+                    val isPet = face.faceId.contains("_pet") || isCurrentPersonPet
                     drawCameraFocusBrackets(
                         rect = faceRect,
                         isAccent = true,

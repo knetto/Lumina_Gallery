@@ -70,9 +70,57 @@ data class ReviewFaceRow(
 )
 
 data class ReviewBackgroundRow(
-    val itemId: String, val bgFaceId: String, val qualityScore: Float,
+    val itemId: String, val bgFaceId: String, val photoEpochMs: Long, val qualityScore: Float,
     val bboxLeft: Float, val bboxTop: Float, val bboxRight: Float, val bboxBottom: Float
 )
+
+data class UncertainAuditFaceRow(
+    val faceId: String,
+    val itemId: String,
+    val personId: String?,
+    val embeddingBlob: ByteArray,
+    val qualityScore: Float,
+    val isUserConfirmed: Boolean,
+    val cropPath: String?,
+    val bboxLeft: Float,
+    val bboxTop: Float,
+    val bboxRight: Float,
+    val bboxBottom: Float,
+    val ageBand: String
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is UncertainAuditFaceRow) return false
+        return faceId == other.faceId &&
+            itemId == other.itemId &&
+            personId == other.personId &&
+            embeddingBlob.contentEquals(other.embeddingBlob) &&
+            qualityScore == other.qualityScore &&
+            isUserConfirmed == other.isUserConfirmed &&
+            cropPath == other.cropPath &&
+            bboxLeft == other.bboxLeft &&
+            bboxTop == other.bboxTop &&
+            bboxRight == other.bboxRight &&
+            bboxBottom == other.bboxBottom &&
+            ageBand == other.ageBand
+    }
+
+    override fun hashCode(): Int {
+        var result = faceId.hashCode()
+        result = 31 * result + itemId.hashCode()
+        result = 31 * result + (personId?.hashCode() ?: 0)
+        result = 31 * result + embeddingBlob.contentHashCode()
+        result = 31 * result + qualityScore.hashCode()
+        result = 31 * result + isUserConfirmed.hashCode()
+        result = 31 * result + (cropPath?.hashCode() ?: 0)
+        result = 31 * result + bboxLeft.hashCode()
+        result = 31 * result + bboxTop.hashCode()
+        result = 31 * result + bboxRight.hashCode()
+        result = 31 * result + bboxBottom.hashCode()
+        result = 31 * result + ageBand.hashCode()
+        return result
+    }
+}
 
 data class ReviewIndexRow(val itemId: String, val isDriveItem: Boolean, val labelsCsv: String)
 
@@ -640,6 +688,12 @@ interface SmartRecognitionDao {
     @Query("SELECT EXISTS(SELECT 1 FROM pending_vlm_role_reviews WHERE status IN (0, 3, 4))")
     fun observeOfflineReviewWork(): Flow<Boolean>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM pending_vlm_role_reviews WHERE status = 5)")
+    fun observeDriveOnlyReviewWork(): Flow<Boolean>
+
+    @Query("UPDATE pending_vlm_role_reviews SET status = 0, updatedAtEpochMs = :updatedAt WHERE status IN (3, 4)")
+    suspend fun resetDelayedVlmReviewsToPending(updatedAt: Long)
+
     @Query("UPDATE pending_vlm_role_reviews SET status = 1, payloadJson = :payloadJson, updatedAtEpochMs = :updatedAt WHERE itemId = :itemId")
     suspend fun completeVlmReview(itemId: String, payloadJson: String, updatedAt: Long)
 
@@ -661,9 +715,16 @@ interface SmartRecognitionDao {
         "qualityScore, bboxLeft, bboxTop, bboxRight, bboxBottom FROM detected_faces WHERE itemId IN (:ids)")
     suspend fun getReviewFaces(ids: List<String>): List<ReviewFaceRow>
 
-    @Query("SELECT itemId, bgFaceId, qualityScore, bboxLeft, bboxTop, bboxRight, bboxBottom " +
+    @Query("SELECT itemId, bgFaceId, photoEpochMs, qualityScore, bboxLeft, bboxTop, bboxRight, bboxBottom " +
         "FROM background_face_memory WHERE itemId IN (:ids)")
     suspend fun getReviewBackgrounds(ids: List<String>): List<ReviewBackgroundRow>
+
+    @Query(
+        "SELECT faceId, itemId, personId, embeddingBlob, qualityScore, isUserConfirmed, cropPath, " +
+            "bboxLeft, bboxTop, bboxRight, bboxBottom, ageBand " +
+            "FROM detected_faces WHERE personId IN (:personIds) AND isExcludedByUser = 0"
+    )
+    suspend fun getUncertainAuditFacesForPersons(personIds: List<String>): List<UncertainAuditFaceRow>
 
     @Query("SELECT itemId, isDriveItem, labelsCsv FROM photo_smart_index WHERE itemId IN (:ids)")
     suspend fun getReviewIndexes(ids: List<String>): List<ReviewIndexRow>
@@ -698,10 +759,21 @@ interface SmartRecognitionDao {
     )
     suspend fun countDistinctPhotoDaysForPerson(personId: String): Int
 
-    @Query("SELECT * FROM pending_vlm_role_reviews WHERE status IN (0, 3, 4, 5) ORDER BY photoEpochMs DESC LIMIT :limit OFFSET :offset")
-    suspend fun getPendingVlmReviewsPage(limit: Int, offset: Int): List<PendingVlmRoleReviewEntity>
+    @Query("SELECT * FROM pending_vlm_role_reviews WHERE status IN (0, 3, 4, 5) ORDER BY photoEpochMs DESC, itemId DESC LIMIT :limit")
+    suspend fun getPendingVlmReviewsFirstPage(limit: Int): List<PendingVlmRoleReviewEntity>
 
-    @Query("UPDATE pending_vlm_role_reviews SET status = :status, updatedAtEpochMs = :updatedAt WHERE itemId IN (:itemIds)")
+    @Query(
+        "SELECT * FROM pending_vlm_role_reviews WHERE status IN (0, 3, 4, 5) " +
+            "AND (photoEpochMs < :afterEpochMs OR (photoEpochMs = :afterEpochMs AND itemId < :afterItemId)) " +
+            "ORDER BY photoEpochMs DESC, itemId DESC LIMIT :limit"
+    )
+    suspend fun getPendingVlmReviewsPageAfter(
+        afterEpochMs: Long,
+        afterItemId: String,
+        limit: Int
+    ): List<PendingVlmRoleReviewEntity>
+
+    @Query("UPDATE pending_vlm_role_reviews SET status = :status, updatedAtEpochMs = :updatedAt WHERE itemId IN (:itemIds) AND status IN (0, 3, 4, 5)")
     suspend fun updatePendingVlmReviewStatusBatch(itemIds: List<String>, status: Int, updatedAt: Long)
 
     @Query("UPDATE pending_vlm_role_reviews SET status = :status, updatedAtEpochMs = :updatedAt WHERE itemId = :itemId")

@@ -896,33 +896,23 @@ class TenThousandScanAuditFixesTest {
                     similarity = 0.56f
                 )
             ),
-            teachAiQueue = listOf(
-                TeachAiReviewItemUi.SuspiciousUnnamed(
-                    id = "sus_p_suspicious_f2",
-                    person = pSuspicious,
-                    faceId = "f2",
-                    item = dummyItem,
-                    qualityScore = 0.35f,
-                    cropPath = null
-                )
-            ),
             uncertainAuditPersonIds = setOf(pUncertain.personId, pMergedAway.personId),
             pendingMergedAwayIds = setOf(pMergedAway.personId)
         )
 
         assertEquals(
-            setOf("p_merge_t", "p_merge_s", "p_possible", "p_uncertain", "p_suspicious"),
+            setOf("p_merge_t", "p_merge_s", "p_possible", "p_uncertain"),
             dotIds
         )
         assertFalse("Clean person without reviews/audits must NOT show notification dot", pClean.personId in dotIds)
         assertFalse("In-flight merged-away person must NOT show notification dot", pMergedAway.personId in dotIds)
+        assertFalse("1-photo unnamed cluster without detail banners must NOT show phantom dot", pSuspicious.personId in dotIds)
 
         // When all reviews are cleared, no notification dots remain
         assertTrue(
             PeopleViewModel.computePersonIdsWithPendingReviews(
                 mergeSuggestions = emptyList(),
                 possiblePrompts = emptyList(),
-                teachAiQueue = emptyList(),
                 uncertainAuditPersonIds = emptySet()
             ).isEmpty()
         )
@@ -1099,5 +1089,307 @@ class TenThousandScanAuditFixesTest {
         assertTrue("runDeferredQwenRoleReviewPass must enforce a safe wall-clock slice budget", mgrSource.contains("maxWallClockMs: Long = 6L * 60L * 1000L"))
         assertTrue("SmartLibraryScanWorker must reschedule on JobScheduler preemption instead of silently dropping queue", workerSource.contains("KEY_BYPASS_SCAN_PAUSE") && workerSource.contains("PassEnd.INTERRUPTED"))
         assertTrue("SettingsScreen must offer 1-tap Review Qwen queue now action", settingsSource.contains("Review Qwen queue now"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #12: 6-Agent Bug Audit Swarm Regression Suite (v2.3.71)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun swarmAudit_occlusionTieOodSafetyAndMaskedPareidoliaProtection() {
+        // Dim-mismatch / OOD tie (`[-1, -1, -1]` or `[0, 0, 0]`) must NEVER mark faces as occluded!
+        val dimMismatchOcc = SubjectVerificationJury.judgeFaceOcclusion(
+            floatArrayOf(-1f, -1f, -1f),
+            temperature = 112.8f
+        )
+        assertNotNull(dimMismatchOcc)
+        assertFalse("Equal -1 OOD scores must NOT mark face as occluded", dimMismatchOcc!!.isMaskedOrHeavilyOccluded)
+
+        val zeroOcc = SubjectVerificationJury.judgeFaceOcclusion(
+            floatArrayOf(0f, 0f, 0f),
+            temperature = 112.8f
+        )
+        assertNotNull(zeroOcc)
+        assertFalse("All-zero tie scores must NOT mark face as occluded", zeroOcc!!.isMaskedOrHeavilyOccluded)
+
+        // Masked/goggled person where FaceMesh fails must NOT be hard-rejected as non-face pareidolia
+        assertFalse(
+            "Cloth-masked person without FaceMesh must route to attach-only occlusion, not pareidolia reject",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.088f,
+                nonFaceObjectCos = 0.087f,
+                isSigLip2 = true,
+                faceMeshConfirmed = false,
+                isMaskedOrOccluded = true
+            )
+        )
+        assertFalse(
+            "MobileCLIP2 masked person without FaceMesh must NOT be rejected as pareidolia",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.21f,
+                nonFaceObjectCos = 0.21f,
+                isSigLip2 = false,
+                faceMeshConfirmed = false,
+                isMaskedOrOccluded = true
+            )
+        )
+        assertTrue(
+            "MobileCLIP2 unmasked jacket/object without FaceMesh must be rejected as pareidolia",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.19f,
+                nonFaceObjectCos = 0.20f,
+                isSigLip2 = false,
+                faceMeshConfirmed = false,
+                isMaskedOrOccluded = false
+            )
+        )
+    }
+
+    @Test
+    fun swarmAudit_canShareFaceLocationBlocksHuggingDiagonalAndOppositeTiltLandmarks() {
+        val base = FaceEmbeddingEngine.DetectedFaceCandidate(
+            left = 200f, top = 200f, right = 400f, bottom = 400f,
+            eulerY = 0f, eulerZ = 0f, eulerX = 0f,
+            leftEye = FaceClusteringEngine.Point2D(260f, 270f),
+            rightEye = FaceClusteringEngine.Point2D(340f, 270f),
+            nose = FaceClusteringEngine.Point2D(300f, 315f),
+            mouthLeft = FaceClusteringEngine.Point2D(270f, 355f),
+            mouthRight = FaceClusteringEngine.Point2D(330f, 355f),
+            mouthBottom = null, leftEyeOpenProb = null, rightEyeOpenProb = null, smilingProb = null,
+            detectedByMlKit = true, scrfdConfidence = null
+        )
+        // Diagonal hug shift (0.19w, 0.19h -> Euclidean 0.269 > 0.26) on all 3 landmarks
+        val diagHug = base.copy(
+            left = 238f, top = 238f, right = 438f, bottom = 438f,
+            leftEye = FaceClusteringEngine.Point2D(298f, 308f),
+            rightEye = FaceClusteringEngine.Point2D(378f, 308f),
+            nose = FaceClusteringEngine.Point2D(338f, 353f),
+            mouthLeft = FaceClusteringEngine.Point2D(308f, 393f),
+            mouthRight = FaceClusteringEngine.Point2D(368f, 393f)
+        )
+        assertFalse("Diagonal hugging neighbors must NOT collapse in canShareFaceLocation", base.canShareFaceLocation(diagHug))
+
+        // Occluded-mouth cheek hug (compared == 2: eyeMid shifted 0.35w, nose shifted 0.30h)
+        val cheekHug = base.copy(
+            left = 250f, top = 220f, right = 450f, bottom = 420f,
+            leftEye = FaceClusteringEngine.Point2D(330f, 300f),
+            rightEye = FaceClusteringEngine.Point2D(410f, 300f),
+            nose = FaceClusteringEngine.Point2D(336f, 375f),
+            mouthLeft = null, mouthRight = null, mouthBottom = null
+        )
+        assertFalse("Cheek-to-cheek hugging neighbors with occluded mouth must NOT collapse", base.canShareFaceLocation(cheekHug))
+    }
+
+    @Test
+    fun swarmAudit_adjacentPetFragmentKeepsRealSecondPetAndCollageVerticalSeam() {
+        val primaryDog = FaceBox(0.15f, 0.45f, 0.52f, 0.99f)
+        // Second real smaller dog sitting next to primary dog on the bottom floor edge (`domProb=0.96`)
+        val secondRealDog = FaceBox(0.51f, 0.58f, 0.78f, 0.99f)
+        assertFalse(
+            "Real second dog touching bottom floor edge (not outer right edge) with domProb=0.96 must NEVER be dropped",
+            SubjectVerificationJury.isAdjacentEdgePetBodyFragment(
+                candidate = secondRealDog,
+                primary = primaryDog,
+                candidateDomesticProb = 0.96f,
+                candidateTopNonPet = SubjectVerificationJury.PetConcept.NO_ANIMAL,
+                candidateConfidence = 0.72f,
+                primaryConfidence = 0.92f
+            )
+        )
+        // High-confidence real pet touching outer right edge with domProb=0.96 must also survive!
+        val outerRealPet = FaceBox(0.52f, 0.50f, 0.99f, 0.72f)
+        assertFalse(
+            "High-domestic-prob (0.96) real second pet touching outer edge must survive confidence gap",
+            SubjectVerificationJury.isAdjacentEdgePetBodyFragment(
+                candidate = outerRealPet,
+                primary = primaryDog,
+                candidateDomesticProb = 0.96f,
+                candidateTopNonPet = SubjectVerificationJury.PetConcept.NO_ANIMAL,
+                candidateConfidence = 0.75f,
+                primaryConfidence = 0.92f
+            )
+        )
+
+        // Vertical collage seam (transposed check) with crisp dark divider
+        val w = 180
+        val h = 120
+        val vertCollage = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                vertCollage[y * w + x] = when {
+                    x in 89..91 -> 0xFF101010.toInt()
+                    x < 89 -> {
+                        val r = ((x * 29 + y * 13) % 100) + 130
+                        val g = ((x * 17 + y * 23) % 100) + 90
+                        val b = ((x * 11 + y * 19) % 80) + 60
+                        (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                    else -> {
+                        val r = ((x * 13 + y * 29) % 80) + 70
+                        val g = ((x * 23 + y * 17) % 100) + 120
+                        val b = ((x * 19 + y * 11) % 100) + 140
+                        (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                }
+            }
+        }
+        assertTrue("Vertical 2-panel collage with dark divider must be detected", SubjectVerificationJury.isPhotoCollageGrid(vertCollage, w, h))
+    }
+
+    @Test
+    fun swarmAudit_hungarianOcclusionDoesNotStealClearPortraitAndCollageDoesNotFalseSplit() {
+        val epoch = 1_700_000_000_000L
+        val eTarget = unitVec(512, 0, sim = 1f)
+        val eClearPortrait = unitVec(512, 0, sim = 0.72f, altAxis = 1)
+        val eWeakOccluded = unitVec(512, 0, sim = 0.34f, altAxis = 2)
+        val outfit = deepBody(512, axis = 10, sim = 1f)
+
+        val person = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_alice",
+            centroid = eTarget,
+            sampleCount = 12,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            isNamed = true,
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(epochMs = epoch, albumId = "outing", torsoDescriptor = outfit)
+            ),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eTarget, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        val clearFace = FaceClusteringEngine.PhotoFaceForAssignment(
+            faceIndex = 0,
+            embedding = eClearPortrait,
+            qualityScore = 0.90f,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            photoEpochMs = epoch + 60_000L,
+            context = FaceClusteringEngine.PhotoMatchContext(photoEpochMs = epoch + 60_000L, albumId = "outing")
+        )
+        val weakOccluded = FaceClusteringEngine.PhotoFaceForAssignment(
+            faceIndex = 1,
+            embedding = eWeakOccluded,
+            qualityScore = 0.55f,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            photoEpochMs = epoch + 60_000L,
+            context = FaceClusteringEngine.PhotoMatchContext(
+                photoEpochMs = epoch + 60_000L,
+                albumId = "outing",
+                torsoDescriptor = outfit
+            ),
+            isUnclearBlurryOnly = true
+        )
+        val matches = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(clearFace, weakOccluded),
+            candidates = listOf(person)
+        )
+        assertEquals(
+            "Clear portrait (0.72) must win the cluster over a weak body-occluded face (0.34) — dummy baseline bug fixed!",
+            "p_alice",
+            matches[0]?.personId
+        )
+        assertFalse("Weak occluded face must NOT steal p_alice", matches[1]?.personId == "p_alice")
+
+        // Readable background passerby monotonicity across [0.024, 0.032, 0.042]
+        val boxSmall = FaceBox(0.10f, 0.10f, 0.125f, 0.125f)
+        val boxMid = FaceBox(0.10f, 0.10f, 0.132f, 0.132f)
+        assertTrue(
+            "0.025 face with high norm=22 passes neural FIQA",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = boxSmall, sharpnessScore = 7.0f, edgeAcuityScore = 14.0f, verifiedFaceMinSidePx = 32f, rawFeatureNorm = 22.0f
+            )
+        )
+        assertTrue(
+            "Larger 0.032 face with same norm=22 must ALSO pass (no dead zone in [0.028, 0.036)!)",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = boxMid, sharpnessScore = 7.0f, edgeAcuityScore = 14.0f, verifiedFaceMinSidePx = 41f, rawFeatureNorm = 22.0f
+            )
+        )
+        assertTrue(
+            "Dark-scene 40px (0.032) face with norm=20.8 must pass darkSceneHighNormBypass",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = boxMid, sharpnessScore = 2.2f, edgeAcuityScore = 4.2f, verifiedFaceMinSidePx = 40f, rawFeatureNorm = 20.8f, meanLuma = 35f
+            )
+        )
+    }
+
+    @Test
+    fun swarmAudit_outingBoostMonotonicityUniformGuardAndConflictingOutfitVeto() {
+        val baseEpoch = 1_700_000_000_000L
+        val eA = unitVec(512, 0, sim = 1f)
+        val eB = unitVec(512, 0, sim = 0.44f, altAxis = 1)
+        val outfitRed = deepBody(512, axis = 5, sim = 1f)
+        val outfitBlue = deepBody(512, axis = 15, sim = 1f)
+
+        // Two sisters 35s apart in TOTALLY DIFFERENT outfits (red vs blue, tSim = 0.0) must NOT merge!
+        val sisterA = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_sister_a",
+            centroid = eA,
+            sampleCount = 4,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            photoIds = setOf("dinner_1"),
+            companionAdultCounts = mapOf("c1" to 2, "c2" to 2, "c3" to 2),
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(epochMs = baseEpoch, albumId = "dinner", torsoDescriptor = outfitRed)
+            ),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eA, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        val sisterB = sisterA.copy(
+            personId = "p_sister_b",
+            centroid = eB,
+            photoIds = setOf("dinner_2"),
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(epochMs = baseEpoch + 35_000L, albumId = "dinner", torsoDescriptor = outfitBlue)
+            ),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eB, FaceClusteringEngine.FaceAgeBand.STANDARD))
+        )
+        val conflictingMerges = FaceClusteringEngine.findAutoConsolidationPairs(listOf(sisterA, sisterB))
+        assertTrue(
+            "Different outfits within 35s burst (cos=0.44) must suppress burst boost and NOT merge",
+            conflictingMerges.isEmpty()
+        )
+
+        // Multi-photo sibling pair (minCount=4) sharing 3 companions at cos=0.46 must NOT trigger singleton family boost!
+        val sibMultiA = sisterA.copy(personId = "sib_a", sampleCount = 15, recentMoments = emptyList())
+        val sibMultiB = sisterB.copy(
+            personId = "sib_b",
+            centroid = unitVec(512, 0, sim = 0.465f, altAxis = 1),
+            sampleCount = 4,
+            recentMoments = emptyList(),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(unitVec(512, 0, sim = 0.465f, altAxis = 1), FaceClusteringEngine.FaceAgeBand.STANDARD))
+        )
+        assertTrue(
+            "Multi-photo siblings (minCount=4) at cos=0.465 must NOT merge on companion count alone",
+            FaceClusteringEngine.findAutoConsolidationPairs(listOf(sibMultiA, sibMultiB)).isEmpty()
+        )
+    }
+
+    @Test
+    fun swarmAudit_sourceGuardrailsForModelUpgradeAutoHealAndQwenBypass() {
+        val projectRoot = File(System.getProperty("user.dir") ?: ".").let { dir ->
+            if (File(dir, "src/main/java").isDirectory) dir.parentFile else dir
+        }
+        val semSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/data/repository/ai/SemanticSearchEngine.kt").readText()
+        val mgrSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/data/repository/ai/SmartRecognitionManager.kt").readText()
+        val daoSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/data/local/dao/SmartRecognitionDao.kt").readText()
+
+        assertTrue(
+            "SemanticSearchEngine.onModelPackUpdated must clear all 4 v10+ cached fields",
+            semSource.contains("cachedNonFaceObjectVec = null") &&
+                semSource.contains("cachedFaceOcclusionVecs = null")
+        )
+        assertTrue(
+            "runDeferredQwenRoleReviewPass must honor bypassScanPause and return ALREADY_BUSY cleanly",
+            mgrSource.contains("bypassScanPause: Boolean = false") &&
+                mgrSource.contains("QwenPassOutcome.ALREADY_BUSY")
+        )
+        assertTrue(
+            "SmartRecognitionManager must run post-update auto-heal on existing scanned photos even while scan is paused",
+            mgrSource.contains("runPostUpdateAutoHealOnExistingScanIfNeeded()") &&
+                mgrSource.contains("KEY_COLLAGE_SPLIT_RECONCILED_VERSION")
+        )
+        assertTrue(
+            "updatePendingVlmReviewStatusBatch must guard against overwriting completed reviews",
+            daoSource.contains("WHERE itemId IN (:itemIds) AND status IN (0, 3, 4, 5)")
+        )
     }
 }

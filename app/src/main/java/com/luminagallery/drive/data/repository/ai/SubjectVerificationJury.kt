@@ -62,7 +62,7 @@ internal object SubjectVerificationJury {
          * and open-face ski helmets!).
          */
         val isMaskedOrHeavilyOccluded: Boolean
-            get() = dominantOccludedProb >= clearFaceProb
+            get() = dominantOccludedProb > clearFaceProb && dominantOccludedProb >= 0.15f
     }
 
     data class FaceAgeAssessment(
@@ -275,11 +275,11 @@ internal object SubjectVerificationJury {
     ): Boolean {
         if (!realHumanCos.isFinite() || !nonFaceObjectCos.isFinite()) return false
         return if (isSigLip2) {
-            (!faceMeshConfirmed && nonFaceObjectCos >= realHumanCos - 0.002f) ||
+            (!isMaskedOrOccluded && !faceMeshConfirmed && nonFaceObjectCos >= realHumanCos - 0.002f) ||
                 (!isMaskedOrOccluded && nonFaceObjectCos >= realHumanCos + 0.002f && nonFaceObjectCos >= 0.095f) ||
                 (!isMaskedOrOccluded && !faceMeshConfirmed && realHumanCos < 0.082f && nonFaceObjectCos >= realHumanCos - 0.012f)
         } else {
-            (!faceMeshConfirmed && nonFaceObjectCos >= realHumanCos - 0.005f) ||
+            (!isMaskedOrOccluded && !faceMeshConfirmed && nonFaceObjectCos >= realHumanCos - 0.005f) ||
                 (!isMaskedOrOccluded && nonFaceObjectCos >= realHumanCos + 0.008f && nonFaceObjectCos >= 0.215f)
         }
     }
@@ -662,6 +662,7 @@ internal object SubjectVerificationJury {
         // let human-hand / glove / feeding-cup clutter (`PERSON` / `NO_ANIMAL`) veto the pet!
         if (reject &&
             strongDualDetectorConfirmation &&
+            !isDepthFlatPlane &&
             !hasLivestockOrZooInScene &&
             !primateOrWild &&
             !wildBirdVeto &&
@@ -677,12 +678,15 @@ internal object SubjectVerificationJury {
                 for (i in 0 until n) if (PetConcept.entries[i].isDomesticPet) s += pt[i]
                 s
             } ?: 1f
-            // Never rescue bare human feet/legs or animal costume masks (`PERSON >= 0.60` while tight
-            // domestic probability collapses below 0.28), and require stronger tight domestic cosine for
-            // dogs/cats (0.065) than tiny perched birds (0.045) in SigLIP 2 space.
-            val tightPersonDominates = pTight != null &&
-                pTight[PetConcept.PERSON.ordinal] >= 0.60f &&
-                tightDomesticProb < 0.28f
+            // Never rescue bare human feet/legs or animal costume masks (`PERSON >= 0.60` or combined
+            // `PERSON + NO_ANIMAL >= 0.72` while tight domestic probability collapses), and require
+            // stronger tight domestic cosine for dogs/cats (0.065) than tiny perched birds (0.045).
+            val tightPersonDominates = pTight != null && (
+                (pTight[PetConcept.PERSON.ordinal] >= 0.60f && tightDomesticProb < 0.28f) ||
+                    ((claimed == PetConcept.DOG || claimed == PetConcept.CAT) &&
+                        (pTight[PetConcept.PERSON.ordinal] + pTight[PetConcept.NO_ANIMAL.ordinal]) >= 0.72f &&
+                        tightDomesticProb < 0.25f)
+                )
             val sigLipMinCosine = if (claimed == PetConcept.DOG || claimed == PetConcept.CAT) {
                 PET_DUAL_CLUTTER_DOG_CAT_MIN_SIGLIP_COSINE
             } else {
@@ -1224,8 +1228,9 @@ internal object SubjectVerificationJury {
         val maxH = max(a.height, b.height)
         val heightRatio = maxH / minH
         val verticalContainment = verticalOverlap / minH
+        val offsetXLarger = kotlin.math.abs(a.centerX - b.centerX) / larger.width.coerceAtLeast(1e-6f)
         if (centerInside && containment >= 0.68f && iou >= 0.30f && sizeRatio <= 2.15f &&
-            heightRatio <= 1.20f && verticalContainment >= 0.88f && offsetY <= 0.12f &&
+            heightRatio <= 1.20f && verticalContainment >= 0.88f && offsetXLarger <= 0.42f && offsetY <= 0.12f &&
             (embeddingSimilarity == null || embeddingSimilarity >= -0.05f)
         ) {
             return true
@@ -1513,20 +1518,28 @@ internal object SubjectVerificationJury {
         primaryConfidence: Float
     ): Boolean {
         if (!candidate.isValidBox || !primary.isValidBox) return false
-        if (candidate.area >= primary.area * 0.55f) return false
-        val touchesBorder = candidate.left <= 0.02f || candidate.right >= 0.98f ||
-            candidate.top <= 0.02f || candidate.bottom >= 0.98f
-        if (!touchesBorder) return false
+        if (candidate.area > 0.12f || candidate.area >= primary.area * 0.55f) return false
         val hGap = max(candidate.left - primary.right, primary.left - candidate.right)
         val vGap = max(candidate.top - primary.bottom, primary.top - candidate.bottom)
         val vOverlap = (min(candidate.bottom, primary.bottom) - max(candidate.top, primary.top)).coerceAtLeast(0f)
         val hOverlap = (min(candidate.right, primary.right) - max(candidate.left, primary.left)).coerceAtLeast(0f)
-        val sideTouching = hGap <= 0.03f && vOverlap >= min(candidate.height, primary.height) * 0.50f
-        val topBottomTouching = vGap <= 0.03f && hOverlap >= min(candidate.width, primary.width) * 0.50f
+        val sideTouching = hGap in -0.04f..0.03f && vOverlap >= min(candidate.height, primary.height) * 0.50f
+        val topBottomTouching = vGap in -0.04f..0.03f && hOverlap >= min(candidate.width, primary.width) * 0.50f
         if (!sideTouching && !topBottomTouching) return false
+        // Require the candidate to be clipped against the OUTER frame edge away from the primary
+        // pet (e.g. a dog's tail clipped on the right edge when right of the primary dog) so two
+        // real side-by-side pets both touching the bottom floor edge are NEVER treated as a sliver!
+        val touchesOuterEdge = when {
+            sideTouching && candidate.centerX >= primary.centerX -> candidate.right >= 0.98f
+            sideTouching -> candidate.left <= 0.02f
+            topBottomTouching && candidate.centerY >= primary.centerY -> candidate.bottom >= 0.98f
+            else -> candidate.top <= 0.02f
+        }
+        if (!touchesOuterEdge) return false
         val weakOrCluttered = (candidateDomesticProb != null && candidateDomesticProb < 0.55f &&
             (candidateTopNonPet == PetConcept.PERSON || candidateTopNonPet == PetConcept.NO_ANIMAL)) ||
-            candidateConfidence < primaryConfidence - 0.12f
+            ((candidateDomesticProb == null || candidateDomesticProb < 0.78f) &&
+                candidateConfidence < primaryConfidence - 0.12f)
         return weakOrCluttered
     }
 

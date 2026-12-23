@@ -90,12 +90,13 @@ class MediaIndexWorker(
             )
         }
         if (!isStopped && !smartRecognitionManager.isScanPausedByUser &&
-            smartRecognitionManager.hasPendingQwenReviewsForCharging()
+            smartRecognitionManager.hasAnyPendingQwenReviews()
         ) {
             runCatching {
-                smartRecognitionManager.runDeferredQwenRoleReviewPass(
-                    maxPhotosPerRun = 40,
-                    shouldStop = { isStopped || smartRecognitionManager.isScanPausedByUser }
+                SmartScanScheduler.scheduleQwenRoleReviewPass(
+                    context = applicationContext,
+                    requireCharging = smartRecognitionManager.isQwenChargingOnly(),
+                    keepExisting = true
                 )
             }
         }
