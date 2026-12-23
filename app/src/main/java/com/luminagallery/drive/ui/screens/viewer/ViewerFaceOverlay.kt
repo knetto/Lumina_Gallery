@@ -1897,30 +1897,18 @@ internal fun ViewerFaceHighlightOverlay(
                 )
             }
 
-            // Live focus lock / rim-only pet mask preview while Link Face sheet is open
+            // Live focus lock camera-corner preview while Link Face sheet is open (humans & pets unified)
             if (previewLockedBox != null && adjustingBox == null) {
                 val pr = FaceOverlayGeometry.mapNormalizedBoxToScreen(previewLockedBox, effectiveImageRect)
                 if (pr.width >= 4f && pr.height >= 4f) {
-                    val activePixelMask = if (previewLockedIsPet) {
-                        activeFaceId?.let { subjectPixelMasksByFaceId[it] }
-                    } else null
-                    if (activePixelMask != null && !activePixelMask.alphaBitmap.isRecycled && !activePixelMask.edgeBitmap.isRecycled) {
-                        drawShimmerPixelMask(
-                            mask = activePixelMask,
-                            imageRect = effectiveImageRect,
-                            shimmerPhase = shimmerPhase,
-                            isAccent = true
-                        )
-                    } else {
-                        drawCameraFocusBrackets(
-                            rect = pr,
-                            isAccent = true,
-                            isPet = previewLockedIsPet,
-                            shimmerPhase = shimmerPhase,
-                            pulsePhase = pulsePhase,
-                            bounds = effectiveImageRect
-                        )
-                    }
+                    drawCameraFocusBrackets(
+                        rect = pr,
+                        isAccent = true,
+                        isPet = previewLockedIsPet,
+                        shimmerPhase = shimmerPhase,
+                        pulsePhase = pulsePhase,
+                        bounds = effectiveImageRect
+                    )
                 }
             }
 

@@ -1446,7 +1446,7 @@ data class SmartStorySceneAnalysis(
  */
 internal object ConceptBankCacheCodec {
     private val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'B'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
-    private const val FORMAT_VERSION = 9
+    private const val FORMAT_VERSION = 10
 
     data class Snapshot(
         val fingerprint: String,
@@ -1472,7 +1472,11 @@ internal object ConceptBankCacheCodec {
         val incidentalScene: Array<FloatArray> = emptyArray(),
         val peopleSubjectScene: Array<FloatArray> = emptyArray(),
         val animalTagger: List<Pair<String, FloatArray>> = emptyList(),
-        val animalTaggerContrasts: Array<FloatArray> = emptyArray()
+        val animalTaggerContrasts: Array<FloatArray> = emptyArray(),
+        val nonFaceObject: FloatArray = FloatArray(0),
+        val nonFaceObjectSubVecs: Array<FloatArray> = emptyArray(),
+        val faceOcclusionJury: Array<FloatArray> = emptyArray(),
+        val faceOcclusionJurySubVecs: List<Array<FloatArray>> = emptyList()
     )
 
     fun computeFingerprint(
@@ -1595,6 +1599,25 @@ internal object ConceptBankCacheCodec {
 
             dos.writeInt(snapshot.animalTaggerContrasts.size)
             for (v in snapshot.animalTaggerContrasts) writeVec(v)
+
+            if (snapshot.nonFaceObject.size == snapshot.embeddingDim) {
+                dos.writeBoolean(true)
+                writeVec(snapshot.nonFaceObject)
+            } else {
+                dos.writeBoolean(false)
+            }
+
+            dos.writeInt(snapshot.nonFaceObjectSubVecs.size)
+            for (v in snapshot.nonFaceObjectSubVecs) writeVec(v)
+
+            dos.writeInt(snapshot.faceOcclusionJury.size)
+            for (v in snapshot.faceOcclusionJury) writeVec(v)
+
+            dos.writeInt(snapshot.faceOcclusionJurySubVecs.size)
+            for (group in snapshot.faceOcclusionJurySubVecs) {
+                dos.writeInt(group.size)
+                for (v in group) writeVec(v)
+            }
             dos.flush()
         }
         val payload = payloadOut.toByteArray()
@@ -1755,6 +1778,26 @@ internal object ConceptBankCacheCodec {
                 if (animalContrastCount < 0 || animalContrastCount > 32) return null
                 val animalTaggerContrasts = Array(animalContrastCount) { readVec() ?: return null }
 
+                val hasNonFaceObject = dis.readBoolean()
+                val nonFaceObject = if (hasNonFaceObject) (readVec() ?: return null) else FloatArray(0)
+
+                val nonFaceObjSubCount = dis.readInt()
+                if (nonFaceObjSubCount < 0 || nonFaceObjSubCount > 16) return null
+                val nonFaceObjectSubVecs = Array(nonFaceObjSubCount) { readVec() ?: return null }
+
+                val faceOccCount = dis.readInt()
+                if (faceOccCount < 0 || faceOccCount > 16) return null
+                val faceOcclusionJury = Array(faceOccCount) { readVec() ?: return null }
+
+                val faceOccSubCount = dis.readInt()
+                if (faceOccSubCount < 0 || faceOccSubCount > 16) return null
+                val faceOcclusionJurySubVecs = ArrayList<Array<FloatArray>>(faceOccSubCount)
+                repeat(faceOccSubCount) {
+                    val k = dis.readInt()
+                    if (k <= 0 || k > 16) return null
+                    faceOcclusionJurySubVecs.add(Array(k) { readVec() ?: return null })
+                }
+
                 Snapshot(
                     fingerprint = fp,
                     embeddingDim = dim,
@@ -1779,7 +1822,11 @@ internal object ConceptBankCacheCodec {
                     incidentalScene = incidentalScene,
                     peopleSubjectScene = peopleSubjectScene,
                     animalTagger = animalTagger,
-                    animalTaggerContrasts = animalTaggerContrasts
+                    animalTaggerContrasts = animalTaggerContrasts,
+                    nonFaceObject = nonFaceObject,
+                    nonFaceObjectSubVecs = nonFaceObjectSubVecs,
+                    faceOcclusionJury = faceOcclusionJury,
+                    faceOcclusionJurySubVecs = faceOcclusionJurySubVecs
                 )
             }
         }.getOrNull()
@@ -1825,6 +1872,10 @@ internal class SemanticSearchEngine(private val context: Context) {
     @Volatile private var cachedPetJurySubVecs: List<Array<FloatArray>>? = null
     @Volatile private var cachedFaceAgeVecs: Array<FloatArray>? = null
     @Volatile private var cachedFaceAgeSubVecs: List<Array<FloatArray>>? = null
+    @Volatile private var cachedNonFaceObjectVec: FloatArray? = null
+    @Volatile private var cachedNonFaceObjectSubVecs: Array<FloatArray>? = null
+    @Volatile private var cachedFaceOcclusionVecs: Array<FloatArray>? = null
+    @Volatile private var cachedFaceOcclusionSubVecs: List<Array<FloatArray>>? = null
     @Volatile private var cachedGroupRolePosVecs: Array<FloatArray>? = null
     @Volatile private var cachedGroupRoleNegVecs: Array<FloatArray>? = null
     @Volatile private var cachedIncidentalSceneVecs: Array<FloatArray>? = null
@@ -2388,7 +2439,10 @@ internal class SemanticSearchEngine(private val context: Context) {
         val ageAssessment: SubjectVerificationJury.FaceAgeAssessment? = null,
         val isBackOfHeadHair: Boolean = false,
         val tightVec: FloatArray? = null,
-        val wideVec: FloatArray? = null
+        val wideVec: FloatArray? = null,
+        val occlusionAssessment: SubjectVerificationJury.FaceOcclusionAssessment? = null,
+        val nonFaceObjectScore: Float = Float.NEGATIVE_INFINITY,
+        val tightRealHumanScore: Float = Float.NEGATIVE_INFINITY
     ) {
         fun reevaluateWithDepth(
             isDepthFlatPlane: Boolean,
@@ -2504,6 +2558,29 @@ internal class SemanticSearchEngine(private val context: Context) {
         } else {
             null
         }
+        // Zero-cost (`~0.02 ms`) mask / ski-goggle / VR / object-occlusion probe reusing `tightVec`
+        val occlusionBank = cachedFaceOcclusionVecs
+        val occlusionAssessment = if (tightVec != null && occlusionBank != null) {
+            val occScores = scoreConceptBank(tightVec, occlusionBank, cachedFaceOcclusionSubVecs)
+            SubjectVerificationJury.judgeFaceOcclusion(occScores, temp)
+        } else {
+            null
+        }
+        // Zero-cost (`~0.01 ms`) non-face fabric/hood/limb pareidolia probe reusing `tightVec`
+        val nonFaceObjectScore = if (tightVec != null) {
+            val objCent = cachedNonFaceObjectVec
+            if (objCent != null) {
+                scoreSingleConcept(
+                    imageVec = tightVec,
+                    centroid = objCent,
+                    subs = cachedNonFaceObjectSubVecs,
+                    useMean = false,
+                    gamma = if (isSigLip2Active) 28.0 else 18.0
+                )
+            } else Float.NEGATIVE_INFINITY
+        } else Float.NEGATIVE_INFINITY
+        val tightRealHumanScore = tightScores?.getOrNull(SubjectVerificationJury.FaceConcept.REAL_HUMAN.ordinal)
+            ?: Float.NEGATIVE_INFINITY
         // Zero-cost back-of-head / hair-blob check reusing `tightVec` (eliminates a redundant
         // ~158 ms SigLIP 2 vision pass on every weak/non-SCRFD candidate!).
         val isBackOfHeadHair = if (tightVec != null) {
@@ -2541,7 +2618,10 @@ internal class SemanticSearchEngine(private val context: Context) {
             ageAssessment = ageAssessment,
             isBackOfHeadHair = isBackOfHeadHair,
             tightVec = tightVec,
-            wideVec = wideVec
+            wideVec = wideVec,
+            occlusionAssessment = occlusionAssessment,
+            nonFaceObjectScore = nonFaceObjectScore,
+            tightRealHumanScore = tightRealHumanScore
         )
     }
 
@@ -2715,6 +2795,67 @@ internal class SemanticSearchEngine(private val context: Context) {
             if (s > maxReal) maxReal = s
         }
         return printedScore >= 0.085f && (printedScore - maxReal) >= 0.012f
+    }
+
+    /**
+     * Zero-cost (`~0.01 ms`) SigLIP 2 whole-photo framed-poster / wall-art / laptop-screen cue for
+     * pets scored directly from the already-computed whole-photo [semanticBlob], ensuring pets shown
+     * inside framed wall paintings or laptop screens trigger wide-crop + Depth flatness verification!
+     */
+    fun isPrintedDepictionSceneForPetFromBlob(semanticBlob: ByteArray?): Boolean {
+        if (!isAvailable || !isSigLip2Active || semanticBlob == null ||
+            semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
+            semanticBlob.size != embeddingDim
+        ) {
+            return false
+        }
+        ensureAllStaticPromptVectors()
+        val faceBank = cachedFaceJuryVecs ?: return false
+        val petBank = cachedPetJuryVecs ?: return false
+        val faceSubs = cachedFaceJurySubVecs
+        val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(semanticBlob)
+        if (invNorm <= 0f) return false
+        fun scoreFromBlob(centroid: FloatArray, subs: Array<FloatArray>?): Float {
+            if (subs != null && subs.size >= 2) {
+                var maxS = Float.NEGATIVE_INFINITY
+                val sims = FloatArray(subs.size)
+                var valid = 0
+                for (sv in subs) {
+                    if (sv.size != semanticBlob.size) continue
+                    val s = (SemanticEmbeddingCodec.dotQueryAgainstInt8(sv, semanticBlob) * invNorm).coerceIn(-1f, 1f)
+                    sims[valid++] = s
+                    if (s > maxS) maxS = s
+                }
+                if (valid >= 2) {
+                    var sumExp = 0.0
+                    for (k in 0 until valid) sumExp += kotlin.math.exp((sims[k] - maxS) * 28.0)
+                    val lse = maxS + (kotlin.math.ln(sumExp / valid.toDouble()) / 28.0).toFloat()
+                    val cent = (SemanticEmbeddingCodec.dotQueryAgainstInt8(centroid, semanticBlob) * invNorm).coerceIn(-1f, 1f)
+                    return 0.65f * lse + 0.35f * cent
+                }
+            }
+            return (SemanticEmbeddingCodec.dotQueryAgainstInt8(centroid, semanticBlob) * invNorm).coerceIn(-1f, 1f)
+        }
+        val printedScore = maxOf(
+            scoreFromBlob(
+                faceBank[SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal],
+                faceSubs?.getOrNull(SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal)
+            ),
+            scoreFromBlob(
+                faceBank[SubjectVerificationJury.FaceConcept.SCREEN.ordinal],
+                faceSubs?.getOrNull(SubjectVerificationJury.FaceConcept.SCREEN.ordinal)
+            ),
+            scoreFromBlob(
+                faceBank[SubjectVerificationJury.FaceConcept.ILLUSTRATION.ordinal],
+                faceSubs?.getOrNull(SubjectVerificationJury.FaceConcept.ILLUSTRATION.ordinal)
+            )
+        )
+        var maxDomesticPet = Float.NEGATIVE_INFINITY
+        for (i in 0 until DOMESTIC_PET_CONCEPT_COUNT.coerceAtMost(petBank.size)) {
+            val s = (SemanticEmbeddingCodec.dotQueryAgainstInt8(petBank[i], semanticBlob) * invNorm).coerceIn(-1f, 1f)
+            if (s > maxDomesticPet) maxDomesticPet = s
+        }
+        return printedScore >= 0.082f && maxDomesticPet.isFinite() && (printedScore - maxDomesticPet) >= 0.032f
     }
 
     /**
@@ -3434,6 +3575,10 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedPetJurySubVecs != null &&
             cachedFaceAgeVecs != null &&
             cachedFaceAgeSubVecs != null &&
+            cachedNonFaceObjectVec != null &&
+            cachedNonFaceObjectSubVecs != null &&
+            cachedFaceOcclusionVecs != null &&
+            cachedFaceOcclusionSubVecs != null &&
             cachedGroupRolePosVecs != null &&
             cachedGroupRoleNegVecs != null &&
             cachedIncidentalSceneVecs != null &&
@@ -3473,6 +3618,9 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (snap.faceJury.size != SubjectVerificationJury.FaceConcept.entries.size) return false
         if (snap.petJury.size != SubjectVerificationJury.PetConcept.entries.size) return false
         if (snap.faceAgeJury.size != SubjectVerificationJury.FaceAgeConcept.entries.size) return false
+        if (snap.nonFaceObject.size != embeddingDim) return false
+        if (snap.nonFaceObjectSubVecs.size != NON_FACE_OBJECT_PROMPTS.size) return false
+        if (snap.faceOcclusionJury.size != SubjectVerificationJury.FaceOcclusionConcept.entries.size) return false
         if (snap.groupRolePositive.size != GROUP_ROLE_POSITIVE_PROMPTS.size) return false
         if (snap.groupRoleNegative.size != GROUP_ROLE_NEGATIVE_PROMPTS.size) return false
         if (snap.incidentalScene.size != INCIDENTAL_BYSTANDER_SCENE_PROMPTS.size) return false
@@ -3516,6 +3664,10 @@ internal class SemanticSearchEngine(private val context: Context) {
         cachedPetJurySubVecs = snap.petJurySubVecs.takeIf { it.size == snap.petJury.size }
         cachedFaceAgeVecs = snap.faceAgeJury
         cachedFaceAgeSubVecs = snap.faceAgeJurySubVecs.takeIf { it.size == snap.faceAgeJury.size }
+        cachedNonFaceObjectVec = snap.nonFaceObject
+        cachedNonFaceObjectSubVecs = snap.nonFaceObjectSubVecs
+        cachedFaceOcclusionVecs = snap.faceOcclusionJury
+        cachedFaceOcclusionSubVecs = snap.faceOcclusionJurySubVecs.takeIf { it.size == snap.faceOcclusionJury.size }
         cachedGroupRolePosVecs = snap.groupRolePositive
         cachedGroupRoleNegVecs = snap.groupRoleNegative
         cachedIncidentalSceneVecs = snap.incidentalScene
@@ -3543,6 +3695,9 @@ internal class SemanticSearchEngine(private val context: Context) {
         val faceJury = cachedFaceJuryVecs ?: return
         val petJury = cachedPetJuryVecs ?: return
         val faceAgeJury = cachedFaceAgeVecs ?: return
+        val nonFaceObject = cachedNonFaceObjectVec ?: return
+        val nonFaceObjectSubVecs = cachedNonFaceObjectSubVecs ?: return
+        val faceOcclusionJury = cachedFaceOcclusionVecs ?: return
         val groupRolePos = cachedGroupRolePosVecs ?: return
         val groupRoleNeg = cachedGroupRoleNegVecs ?: return
         val incScene = cachedIncidentalSceneVecs ?: return
@@ -3585,7 +3740,11 @@ internal class SemanticSearchEngine(private val context: Context) {
                 incidentalScene = incScene,
                 peopleSubjectScene = pplScene,
                 animalTagger = animalTagger,
-                animalTaggerContrasts = animalContrasts
+                animalTaggerContrasts = animalContrasts,
+                nonFaceObject = nonFaceObject,
+                nonFaceObjectSubVecs = nonFaceObjectSubVecs,
+                faceOcclusionJury = faceOcclusionJury,
+                faceOcclusionJurySubVecs = cachedFaceOcclusionSubVecs.orEmpty()
             )
             val encoded = ConceptBankCacheCodec.encode(snapshot)
             val target = conceptBankCacheFile
@@ -3662,6 +3821,32 @@ internal class SemanticSearchEngine(private val context: Context) {
                     if (built.size == SubjectVerificationJury.FaceAgeConcept.entries.size) {
                         cachedFaceAgeVecs = built.toTypedArray()
                         cachedFaceAgeSubVecs = builtSubs
+                    }
+                }
+                if (cachedNonFaceObjectVec == null || cachedNonFaceObjectSubVecs == null) {
+                    val subVecs = encodePromptGroupVectors(NON_FACE_OBJECT_PROMPTS)
+                    if (subVecs != null && subVecs.size == NON_FACE_OBJECT_PROMPTS.size) {
+                        val avg = FaceClusteringEngine.averageNormalizedEmbeddings(subVecs)
+                            .takeIf { it.size == embeddingDim }
+                        if (avg != null) {
+                            cachedNonFaceObjectVec = avg
+                            cachedNonFaceObjectSubVecs = subVecs.toTypedArray()
+                        }
+                    }
+                }
+                if (cachedFaceOcclusionVecs == null) {
+                    val built = ArrayList<FloatArray>(SubjectVerificationJury.FaceOcclusionConcept.entries.size)
+                    val builtSubs = ArrayList<Array<FloatArray>>(SubjectVerificationJury.FaceOcclusionConcept.entries.size)
+                    for (concept in SubjectVerificationJury.FaceOcclusionConcept.entries) {
+                        val subVecs = encodePromptGroupVectors(FACE_OCCLUSION_PROMPT_SPECS.getValue(concept)) ?: break
+                        val avg = FaceClusteringEngine.averageNormalizedEmbeddings(subVecs)
+                            .takeIf { it.size == embeddingDim } ?: break
+                        built.add(avg)
+                        builtSubs.add(subVecs.toTypedArray())
+                    }
+                    if (built.size == SubjectVerificationJury.FaceOcclusionConcept.entries.size) {
+                        cachedFaceOcclusionVecs = built.toTypedArray()
+                        cachedFaceOcclusionSubVecs = builtSubs
                     }
                 }
                 if (cachedGroupRolePosVecs == null) {
@@ -4261,15 +4446,21 @@ internal class SemanticSearchEngine(private val context: Context) {
             SubjectVerificationJury.FaceConcept.POSTER_PRINT to listOf(
                 "this is a photo of a retail storefront window display poster of a model",
                 "this is a photo of a printed advertisement poster or billboard inside a shop window",
-                "this is a photo of a framed poster, magazine cover, or advertisement display on a wall"
+                "this is a photo of a framed poster, magazine cover, or advertisement display on a wall",
+                "this is a photo of a custom trading card, pokemon card, or board game character card with stats and text",
+                "this is a photo of a framed wall picture, framed painting, or wall poster of an animal"
             ),
             SubjectVerificationJury.FaceConcept.SCREEN to listOf(
                 "this is a photo of a television screen displaying a broadcast",
-                "this is a photo of a glowing tv monitor bezel playing a movie"
+                "this is a photo of a glowing tv monitor bezel playing a movie",
+                "this is a photo of a smartphone screenshot of instagram, twitter, youtube, or a social media meme post",
+                "this is a photo of a computer monitor, laptop screen, or tablet screen displaying a photo"
             ),
             SubjectVerificationJury.FaceConcept.STATUE to listOf(
                 "this is a photo of a bronze bust, stone statue, or marble sculpture",
-                "this is a photo of a carved museum monument sculpture"
+                "this is a photo of a carved museum monument sculpture",
+                "this is a photo of an unpainted grey 3d printed resin figurine model statue",
+                "this is a photo of a sand sculpture, clay sculpture, or carved plaster statue"
             ),
             SubjectVerificationJury.FaceConcept.THEME_PARK_FIGURE to listOf(
                 "this is a photo of a fiberglass theme park animatronic figure",
@@ -4293,7 +4484,31 @@ internal class SemanticSearchEngine(private val context: Context) {
             ),
             SubjectVerificationJury.FaceConcept.CARTOON to listOf(
                 "this is a photo of a cartoon character or anime drawing",
-                "this is a photo of a 3d animated fictional caricature"
+                "this is a photo of a 3d animated fictional caricature",
+                "this is a photo of a 3d video game character avatar screen"
+            )
+        )
+
+        private val NON_FACE_OBJECT_PROMPTS: List<String> = listOf(
+            "this is a photo of clothing fabric, a jacket hood, folds of cloth, or inanimate background with no human face",
+            "this is a photo of a finger, hand, ear, object, or blurry texture with no eyes or face"
+        )
+
+        private val FACE_OCCLUSION_PROMPT_SPECS: Map<SubjectVerificationJury.FaceOcclusionConcept, List<String>> = mapOf(
+            SubjectVerificationJury.FaceOcclusionConcept.CLEAR_FACE to listOf(
+                "this is a photo of a person with a clearly visible uncovered face showing eyes, nose, and mouth",
+                "this is a photo of a person wearing regular eyeglasses or sunglasses with nose and mouth clearly visible",
+                "this is a photo of a person wearing a ski helmet or winter hat with their bare face clearly visible",
+                "this is a photo of a smiling baby, child, or adult with an uncovered face"
+            ),
+            SubjectVerificationJury.FaceOcclusionConcept.MASK_OR_GAITER to listOf(
+                "this is a photo of a person wearing a surgical face mask, medical mask, cloth mask, balaclava, or neck gaiter covering their mouth and nose",
+                "this is a photo of a person wearing a cardboard costume mask, halloween mask, or disguise mask covering their whole face"
+            ),
+            SubjectVerificationJury.FaceOcclusionConcept.GOGGLES_VR_OR_OBJECT_OCCLUDED to listOf(
+                "this is a photo of a person wearing large opaque ski goggles completely covering both eyes",
+                "this is a photo of a person wearing a virtual reality vr headset covering their eyes and forehead",
+                "this is a photo of a person holding a smartphone or camera right in front of their face hiding their eyes"
             )
         )
 
@@ -4369,7 +4584,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             ),
             SubjectVerificationJury.PetConcept.FARM_ANIMAL to listOf(
                 "this is a photo of cows, cattle, or sheep grazing in a pasture",
-                "this is a photo of a horse, sheep, or goat on a farm"
+                "this is a photo of a horse, sheep, or goat on a farm",
+                "this is a photo of a mountain goat, ibex, or horned goat on rocks or a hillside"
             ),
             SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to listOf(
                 "this is a photo of a wild wolf, fox, coyote, raccoon, squirrel, hedgehog, or otter in nature",
@@ -4381,7 +4597,9 @@ internal class SemanticSearchEngine(private val context: Context) {
             ),
             SubjectVerificationJury.PetConcept.PERSON to listOf(
                 "this is a photo of a human person wearing clothes",
-                "this is a photo of a human man, woman, or child"
+                "this is a photo of a human man, woman, or child",
+                "this is a photo of bare human feet, legs, ankles, hands, or shoes with no animal",
+                "this is a photo of a person wearing a Halloween wolf mask, animal costume mask, or fursuit head"
             ),
             SubjectVerificationJury.PetConcept.NO_ANIMAL to listOf(
                 "this is a photo of furniture, walls, buildings, or empty room scenery",
@@ -4464,6 +4682,10 @@ internal class SemanticSearchEngine(private val context: Context) {
                 }
                 for (c in SubjectVerificationJury.FaceAgeConcept.entries) {
                     add("fa:${c.name}:" + FACE_AGE_PROMPT_SPECS.getValue(c).joinToString("|"))
+                }
+                add("nonface_obj:" + NON_FACE_OBJECT_PROMPTS.joinToString("|"))
+                for (c in SubjectVerificationJury.FaceOcclusionConcept.entries) {
+                    add("focc:${c.name}:" + FACE_OCCLUSION_PROMPT_SPECS.getValue(c).joinToString("|"))
                 }
                 for (c in SubjectVerificationJury.PetConcept.entries) {
                     add("pj:${c.name}:" + PET_JURY_PROMPT_SPECS.getValue(c).joinToString("|"))

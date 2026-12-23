@@ -309,6 +309,20 @@ class FaceEmbeddingEngine(private val context: Context) {
          * Use the eye midpoint because detectors disagree on left/right eye ordering.
          */
         internal fun canShareFaceLocation(other: DetectedFaceCandidate): Boolean {
+            val interW = (min(right, other.right) - max(left, other.left)).coerceAtLeast(0f)
+            val interH = (min(bottom, other.bottom) - max(top, other.top)).coerceAtLeast(0f)
+            val interArea = interW * interH
+            val areaA = (width * height).coerceAtLeast(1f)
+            val areaB = (other.width * other.height).coerceAtLeast(1f)
+            val minArea = min(areaA, areaB)
+            val unionArea = (areaA + areaB - interArea).coerceAtLeast(1f)
+            val iou = interArea / unionArea
+            val containment = interArea / minArea
+            val sizeRatio = max(areaA, areaB) / minArea
+            // Unmistakably the same physical head (e.g. ML Kit vs SCRFD framing a close-up face at
+            // IoU >= 0.52 and >= 85% containment) even when landmark predictions jitter > 20%,
+            // while keeping smaller heads peeking behind foreground subjects (IoU ~0.42, sr >= 2.1) separate.
+            if (iou >= 0.52f && containment >= 0.85f && sizeRatio <= 1.85f) return true
             val w = min(width, other.width).coerceAtLeast(1f)
             val h = min(height, other.height).coerceAtLeast(1f)
             var compared = 0

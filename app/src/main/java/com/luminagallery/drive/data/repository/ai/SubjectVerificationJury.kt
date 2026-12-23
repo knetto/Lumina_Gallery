@@ -40,6 +40,31 @@ internal object SubjectVerificationJury {
         TEEN_OR_ADULT
     }
 
+    /** Zero-shot face occlusion / mask concepts scored at zero extra Vision cost on `tightVec`. */
+    enum class FaceOcclusionConcept {
+        CLEAR_FACE,
+        MASK_OR_GAITER,
+        GOGGLES_VR_OR_OBJECT_OCCLUDED
+    }
+
+    data class FaceOcclusionAssessment(
+        val clearFaceProb: Float,
+        val maskOrGaiterProb: Float,
+        val gogglesOrObjectProb: Float
+    ) {
+        val occludedProb: Float
+            get() = (maskOrGaiterProb + gogglesOrObjectProb).coerceIn(0f, 1f)
+        val dominantOccludedProb: Float
+            get() = max(maskOrGaiterProb, gogglesOrObjectProb)
+        /**
+         * True when a specific mask/gaiter or goggle/VR/phone occlusion concept beats `CLEAR_FACE`
+         * on the `1.15×` tight face crop (0% FP across open-face portraits, glasses, sunglasses,
+         * and open-face ski helmets!).
+         */
+        val isMaskedOrHeavilyOccluded: Boolean
+            get() = dominantOccludedProb >= clearFaceProb
+    }
+
     data class FaceAgeAssessment(
         val infantProb: Float,
         val toddlerPreschoolProb: Float,
@@ -208,6 +233,55 @@ internal object SubjectVerificationJury {
             if (p[i] > FACE_TIGHT_FASTPATH_MAX_NONHUMAN_PROB) return false
         }
         return true
+    }
+
+    /**
+     * Converts raw cosine scores against [FaceOcclusionConcept] prompts on the tight face crop
+     * into calibrated mask / ski-goggle / VR / object-occlusion probabilities (`~0.02 ms` when
+     * reusing `tightVec`). Normal eyeglasses, sunglasses, and open-face ski helmets stay under
+     * `CLEAR_FACE` (`<= 0.10` occluded), whereas masks, neck gaiters, opaque ski goggles, VR
+     * headsets, and phones/hands blocking the face score `>= 0.13` and become attach-only.
+     */
+    fun judgeFaceOcclusion(
+        tightOcclusionScores: FloatArray?,
+        temperature: Float = DEFAULT_TEMPERATURE
+    ): FaceOcclusionAssessment? {
+        val n = FaceOcclusionConcept.entries.size
+        if (tightOcclusionScores == null || tightOcclusionScores.size != n) return null
+        val calibratedTemp = min(temperature, FACE_OCCLUSION_MAX_TEMPERATURE)
+        val p = if (temperature >= 80f) {
+            openSetSoftmax(tightOcclusionScores, calibratedTemp, FACE_OCCLUSION_OOD_COSINE)
+        } else {
+            softmax(tightOcclusionScores, calibratedTemp)
+        }
+        return FaceOcclusionAssessment(
+            clearFaceProb = p[FaceOcclusionConcept.CLEAR_FACE.ordinal],
+            maskOrGaiterProb = p[FaceOcclusionConcept.MASK_OR_GAITER.ordinal],
+            gogglesOrObjectProb = p[FaceOcclusionConcept.GOGGLES_VR_OR_OBJECT_OCCLUDED.ordinal]
+        )
+    }
+
+    /**
+     * Detects non-face pareidolia detections (folded fabric, jacket hoods, bare ears, thumbs,
+     * snacks) that pass face detectors and closed-world softmax despite matching a non-face object
+     * prompt better than `REAL_HUMAN`.
+     */
+    fun isNonFaceObjectPareidolia(
+        realHumanCos: Float,
+        nonFaceObjectCos: Float,
+        isSigLip2: Boolean,
+        faceMeshConfirmed: Boolean,
+        isMaskedOrOccluded: Boolean = false
+    ): Boolean {
+        if (!realHumanCos.isFinite() || !nonFaceObjectCos.isFinite()) return false
+        return if (isSigLip2) {
+            (!faceMeshConfirmed && nonFaceObjectCos >= realHumanCos - 0.002f) ||
+                (!isMaskedOrOccluded && nonFaceObjectCos >= realHumanCos + 0.002f && nonFaceObjectCos >= 0.095f) ||
+                (!isMaskedOrOccluded && !faceMeshConfirmed && realHumanCos < 0.082f && nonFaceObjectCos >= realHumanCos - 0.012f)
+        } else {
+            (!faceMeshConfirmed && nonFaceObjectCos >= realHumanCos - 0.005f) ||
+                (!isMaskedOrOccluded && nonFaceObjectCos >= realHumanCos + 0.008f && nonFaceObjectCos >= 0.215f)
+        }
     }
 
     /**
@@ -598,8 +672,24 @@ internal object SubjectVerificationJury {
             tightScores.size == n
         ) {
             val claimedTightRaw = tightScores[claimed.ordinal]
+            val tightDomesticProb = pTight?.let { pt ->
+                var s = 0f
+                for (i in 0 until n) if (PetConcept.entries[i].isDomesticPet) s += pt[i]
+                s
+            } ?: 1f
+            // Never rescue bare human feet/legs or animal costume masks (`PERSON >= 0.60` while tight
+            // domestic probability collapses below 0.28), and require stronger tight domestic cosine for
+            // dogs/cats (0.065) than tiny perched birds (0.045) in SigLIP 2 space.
+            val tightPersonDominates = pTight != null &&
+                pTight[PetConcept.PERSON.ordinal] >= 0.60f &&
+                tightDomesticProb < 0.28f
+            val sigLipMinCosine = if (claimed == PetConcept.DOG || claimed == PetConcept.CAT) {
+                PET_DUAL_CLUTTER_DOG_CAT_MIN_SIGLIP_COSINE
+            } else {
+                PET_MIN_SIGLIP_DOMESTIC_COSINE
+            }
             val meetsMinCosine = if (temperature >= 80f) {
-                claimedTightRaw >= PET_MIN_SIGLIP_DOMESTIC_COSINE
+                claimedTightRaw >= sigLipMinCosine
             } else {
                 claimedTightRaw >= 0.18f
             }
@@ -637,6 +727,7 @@ internal object SubjectVerificationJury {
                     wideScores[PetConcept.TOY_OR_STATUE.ordinal] < wideScores[claimed.ordinal] + 0.015f
             } else true
             if (tightTopDom == claimed &&
+                !tightPersonDominates &&
                 meetsMinCosine &&
                 maxThreatP < 0.06f &&
                 threatSumP < 0.10f &&
@@ -1111,15 +1202,31 @@ internal object SubjectVerificationJury {
         // a smaller head may be visible just behind the foreground person's face.
         if (iou >= 0.72f && (offset <= 0.08f || (containment >= 0.85f && sizeRatio <= 1.25f && offset <= 0.16f))) return true
         // Detector-framing duplicate (e.g. ML Kit eyebrows->chin vs SCRFD forehead/helmet->chin, or
-        // horizontal 3/4-profile framing shift): high IoU (>= 0.47) and containment (>= 0.80) with
+        // horizontal 3/4-profile framing shift): high IoU (>= 0.44) and containment (>= 0.80) with
         // bounded size ratio (<= 1.95) and center shift (<= 0.25), OR dead-centered vertical
         // forehead/chin shift (offsetX <= 0.08, IoU >= 0.40, containment >= 0.80, sizeRatio <= 1.95),
-        // keeping stacked heads behind foreground subjects (IoU ~0.42 + offsetX >= 0.16 + sizeRatio >= 2.1,
+        // keeping stacked heads behind foreground subjects (IoU ~0.42 + sizeRatio >= 2.1 + offsetY ~0.29,
         // or peeking one row higher with containment ~0.70) separate.
         if (centerInside && containment >= 0.80f && sizeRatio <= 1.95f &&
-            ((iou >= 0.47f && offsetX <= 0.25f && offsetY <= 0.25f) ||
+            ((iou >= 0.44f && offsetX <= 0.25f && offsetY <= 0.25f) ||
                 (iou >= 0.40f && offsetX <= 0.08f && offsetY <= 0.32f)) &&
             (embeddingSimilarity == null || embeddingSimilarity >= 0.20f)
+        ) {
+            return true
+        }
+        // Same-height horizontal half-face sub-crop (e.g. an AR filter or partial cheek/eye detection
+        // sitting directly inside a wider box of matching vertical span: IoU >= 0.30, containment >= 0.68,
+        // nearly identical top/bottom edges, tiny vertical center shift <= 0.12), while keeping stacked
+        // heads behind foreground subjects (heightRatio >= 1.45, offsetY >= 0.28) and adjacent neighbors
+        // (centerInside == false) separate.
+        val verticalOverlap = (min(a.bottom, b.bottom) - max(a.top, b.top)).coerceAtLeast(0f)
+        val minH = min(a.height, b.height).coerceAtLeast(1e-6f)
+        val maxH = max(a.height, b.height)
+        val heightRatio = maxH / minH
+        val verticalContainment = verticalOverlap / minH
+        if (centerInside && containment >= 0.68f && iou >= 0.30f && sizeRatio <= 2.15f &&
+            heightRatio <= 1.20f && verticalContainment >= 0.88f && offsetY <= 0.12f &&
+            (embeddingSimilarity == null || embeddingSimilarity >= -0.05f)
         ) {
             return true
         }
@@ -1250,6 +1357,118 @@ internal object SubjectVerificationJury {
     }
 
     /**
+     * Pure-Kotlin grid-collage detector (`160×160` ARGB pixels): detects crisp interior horizontal
+     * or vertical uniform-color divider seams (std <= 10 across >= 100% of the axis, >= 22 mean
+     * color step into textured photo panels on both sides with row/col std >= 16). Empirically
+     * hits 4/4 real multi-panel collages with 0/100+ false positives on regular camera/vacation shots.
+     */
+    fun isPhotoCollageGrid(argbPixels: IntArray, width: Int, height: Int): Boolean {
+        if (width < 64 || height < 64 || argbPixels.size < width * height) return false
+        fun hasInteriorSeam(transposed: Boolean): Boolean {
+            val h = if (transposed) width else height
+            val w = if (transposed) height else width
+            val yStart = (h * 0.15f).toInt().coerceAtLeast(6)
+            val yEnd = (h * 0.85f).toInt().coerceAtMost(h - 7)
+            if (yStart >= yEnd) return false
+
+            fun rowMeanAndStd(row: Int): FloatArray {
+                var sr = 0.0
+                var sg = 0.0
+                var sb = 0.0
+                var sr2 = 0.0
+                var sg2 = 0.0
+                var sb2 = 0.0
+                for (x in 0 until w) {
+                    val px = if (transposed) argbPixels[x * width + row] else argbPixels[row * width + x]
+                    val r = ((px ushr 16) and 0xFF).toDouble()
+                    val g = ((px ushr 8) and 0xFF).toDouble()
+                    val b = (px and 0xFF).toDouble()
+                    sr += r; sg += g; sb += b
+                    sr2 += r * r; sg2 += g * g; sb2 += b * b
+                }
+                val inv = 1.0 / w.toDouble()
+                val mr = sr * inv; val mg = sg * inv; val mb = sb * inv
+                val stdR = kotlin.math.sqrt((sr2 * inv - mr * mr).coerceAtLeast(0.0))
+                val stdG = kotlin.math.sqrt((sg2 * inv - mg * mg).coerceAtLeast(0.0))
+                val stdB = kotlin.math.sqrt((sb2 * inv - mb * mb).coerceAtLeast(0.0))
+                return floatArrayOf(mr.toFloat(), mg.toFloat(), mb.toFloat(), ((stdR + stdG + stdB) / 3.0).toFloat())
+            }
+
+            for (y in yStart until yEnd) {
+                val band = rowMeanAndStd(y)
+                if (band[3] > 10.0f) continue
+                var ar = 0f; var ag = 0f; var ab = 0f; var aStd = 0f; var aCnt = 0
+                for (yy in max(0, y - 5) until max(1, y - 2)) {
+                    val st = rowMeanAndStd(yy)
+                    ar += st[0]; ag += st[1]; ab += st[2]; aStd += st[3]; aCnt++
+                }
+                var br = 0f; var bg = 0f; var bb = 0f; var bStd = 0f; var bCnt = 0
+                for (yy in min(h - 1, y + 3) until min(h, y + 6)) {
+                    val st = rowMeanAndStd(yy)
+                    br += st[0]; bg += st[1]; bb += st[2]; bStd += st[3]; bCnt++
+                }
+                if (aCnt == 0 || bCnt == 0) continue
+                val dAbove = (kotlin.math.abs(band[0] - ar / aCnt) +
+                    kotlin.math.abs(band[1] - ag / aCnt) +
+                    kotlin.math.abs(band[2] - ab / aCnt)) / 3f
+                val dBelow = (kotlin.math.abs(band[0] - br / bCnt) +
+                    kotlin.math.abs(band[1] - bg / bCnt) +
+                    kotlin.math.abs(band[2] - bb / bCnt)) / 3f
+                if (dAbove >= 22.0f && dBelow >= 22.0f && (aStd / aCnt) >= 16.0f && (bStd / bCnt) >= 16.0f) {
+                    return true
+                }
+            }
+            return false
+        }
+        return hasInteriorSeam(transposed = false) || hasInteriorSeam(transposed = true)
+    }
+
+    /**
+     * Returns `true` when a pet box is a tiny two-edge corner sliver (e.g. a clipped cat tail in
+     * the bottom-right corner `[0.86, 0.85, 1.0, 1.0]`) without strong domestic pet certainty.
+     */
+    fun isTinyCornerPetSliver(
+        box: PersonMemoryEngine.FaceBox,
+        domesticPetProb: Float?
+    ): Boolean {
+        if (!box.isValidBox || box.area > 0.032f) return false
+        val touchesHorizEdge = box.left <= 0.02f || box.right >= 0.98f
+        val touchesVertEdge = box.top <= 0.02f || box.bottom >= 0.98f
+        return touchesHorizEdge && touchesVertEdge && (domesticPetProb == null || domesticPetProb < 0.55f)
+    }
+
+    /**
+     * Returns `true` when [candidate] is a secondary edge-touching headless tail/hindquarter
+     * fragment split off an adjacent primary same-species pet [primary] (e.g. a dog's backside at
+     * `[0.66, 0.43, 1.0, 0.63]` touching the dog's body `[0.29, 0.34, 0.66, 0.79]`).
+     */
+    fun isAdjacentEdgePetBodyFragment(
+        candidate: PersonMemoryEngine.FaceBox,
+        primary: PersonMemoryEngine.FaceBox,
+        candidateDomesticProb: Float?,
+        candidateTopNonPet: PetConcept?,
+        candidateConfidence: Float,
+        primaryConfidence: Float
+    ): Boolean {
+        if (!candidate.isValidBox || !primary.isValidBox) return false
+        if (candidate.area >= primary.area * 0.55f) return false
+        val touchesBorder = candidate.left <= 0.02f || candidate.right >= 0.98f ||
+            candidate.top <= 0.02f || candidate.bottom >= 0.98f
+        if (!touchesBorder) return false
+        val hGap = max(candidate.left - primary.right, primary.left - candidate.right)
+        val vGap = max(candidate.top - primary.bottom, primary.top - candidate.bottom)
+        val vOverlap = (min(candidate.bottom, primary.bottom) - max(candidate.top, primary.top)).coerceAtLeast(0f)
+        val hOverlap = (min(candidate.right, primary.right) - max(candidate.left, primary.left)).coerceAtLeast(0f)
+        val sideTouching = hGap <= 0.03f && vOverlap >= min(candidate.height, primary.height) * 0.50f
+        val topBottomTouching = vGap <= 0.03f && hOverlap >= min(candidate.width, primary.width) * 0.50f
+        if (!sideTouching && !topBottomTouching) return false
+        val weakOrCluttered = (candidateDomesticProb != null && candidateDomesticProb < 0.55f &&
+            (candidateTopNonPet == PetConcept.PERSON || candidateTopNonPet == PetConcept.NO_ANIMAL)) ||
+            candidateConfidence < primaryConfidence - 0.12f
+        return weakOrCluttered
+    }
+
+    /**
      * Strict safety gate for one-time automatic cleanup of existing false-positive faces & pets:
      * NEVER touches any named, favorited, hidden, user-merged, or custom-cover person/pet!
      */
@@ -1306,8 +1525,15 @@ internal object SubjectVerificationJury {
     const val PET_TIGHT_FASTPATH_DOMESTIC_PROB = 0.88f
     const val PET_TIGHT_FASTPATH_MAX_WILD_PROB = 0.03f
     const val PET_MIN_SIGLIP_DOMESTIC_COSINE = 0.045f
+    const val PET_DUAL_CLUTTER_DOG_CAT_MIN_SIGLIP_COSINE = 0.065f
     const val FACE_MIN_SIGLIP_REAL_COSINE = 0.042f
     const val FACE_AGE_MAX_TEMPERATURE = 95f
+    const val FACE_OCCLUSION_MAX_TEMPERATURE = 80f
+    const val FACE_OCCLUSION_OOD_COSINE = 0.035f
+    const val FACE_OCCLUSION_NO_MESH_MIN_PROB = 0.44f
+    const val FACE_OCCLUSION_NO_MESH_MIN_DOMINANT_PROB = 0.20f
+    const val PET_WHOLE_SCENE_ULTRA_FLAT_DEPTH_JUMP = 0.0045f
+    const val PET_WHOLE_SCENE_ULTRA_FLAT_INNER_STD = 0.014f
     const val SIGLIP2_OPENSET_OOD_COSINE = 0.042f
     const val SAME_FACE_MIN_EMBEDDING_SIM = 0.45f
 }

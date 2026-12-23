@@ -1,0 +1,916 @@
+package com.luminagallery.drive
+
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
+import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
+import com.luminagallery.drive.data.repository.ai.PersonSummary
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
+import com.luminagallery.drive.domain.model.ExifMetadata
+import com.luminagallery.drive.domain.model.MediaItem
+import com.luminagallery.drive.domain.model.MediaType
+import com.luminagallery.drive.ui.screens.people.PeopleViewModel
+import com.luminagallery.drive.ui.screens.people.TeachAiReviewItemUi
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import kotlin.math.sqrt
+
+/**
+ * Exact regression & verification suite for all 8 issues discovered in the 10,870-photo library audit:
+ *  1. Slightly-offset duplicate face boxes on a single face (IMG-20210914-WA0000, IMG-20210916-WA0038, IMG-20220216-WA0002).
+ *  2. Random non-face object pareidolia (blue jacket hood, thumb blob, bare ear sliver) vs 100% living controls.
+ *  3. Missed obvious merges (0° zoomed SCRFD re-fit on cap-shadow Max, 3s/5m/outfit same-outing bursts, grid collages).
+ *  4. Forgotten faces in large/soft/dark group photos (IMG-20230812-WA0002/03/05, Deutschland 2019 WA0009).
+ *  5. Masked / ski-goggle / VR / object-occluded faces attach-only (never spawning new clusters; keeping glasses/sunglasses normal).
+ *  6. Bare human feet as dog + werewolf costume mask + mountain goat + tiny corner tail + split dog hindquarter vs real pets.
+ *  7. 3D-printed statue / sand sculptures / screens / cards via enriched Face Jury & ConceptBankCacheCodec v10.
+ *  8. Unified camera focus brackets for cats/pets across PeopleScreen, PersonDetailScreen, and ViewerFaceOverlay.
+ */
+class TenThousandScanAuditFixesTest {
+
+    private fun unitVec(dim: Int, axis: Int, sim: Float = 1f, altAxis: Int = (axis + 1) % dim): FloatArray {
+        val out = FloatArray(dim)
+        out[axis] = sim
+        if (sim < 1f) {
+            out[altAxis] = sqrt((1f - sim * sim).coerceAtLeast(0f))
+        }
+        return out
+    }
+
+    private fun deepBody(dim: Int = 512, axis: Int = 0, sim: Float = 1f, altAxis: Int = 1): FloatArray {
+        val vec = unitVec(dim, axis, sim, altAxis)
+        // OSNET_TORSO_COMBINED_DIM = 512 (OSNet-AIN) + 32 (HSV histogram) = 544 floats
+        val out = FloatArray(FaceClusteringEngine.OSNET_TORSO_COMBINED_DIM)
+        System.arraycopy(vec, 0, out, 0, dim)
+        out[dim] = 1f
+        return out
+    }
+
+    private fun petScores(vararg entries: Pair<SubjectVerificationJury.PetConcept, Float>): FloatArray {
+        val arr = FloatArray(SubjectVerificationJury.PetConcept.entries.size) { 0.01f }
+        for ((c, v) in entries) arr[c.ordinal] = v
+        return arr
+    }
+
+    private fun faceScores(vararg entries: Pair<SubjectVerificationJury.FaceConcept, Float>): FloatArray {
+        val arr = FloatArray(SubjectVerificationJury.FaceConcept.entries.size) { 0.01f }
+        for ((c, v) in entries) arr[c.ordinal] = v
+        return arr
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #1: Slightly-offset duplicate face boxes on a single physical face
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun issue1_duplicateOffsetFaceBoxesCollapseWhileDistinctNeighborsStaySeparate() {
+        // Exact failing pair #1: WhatsApp Images/IMG-20210914-WA0000.jpg (bennie vs b0-7f6, IoU=0.627, cont=1.00)
+        val babyA = FaceBox(0.311f, 0.200f, 0.622f, 0.443f)
+        val babyB = FaceBox(0.258f, 0.147f, 0.642f, 0.461f)
+        assertTrue(
+            "IMG-20210914-WA0000 duplicate toddler boxes must collapse",
+            SubjectVerificationJury.isSameFaceInPhoto(babyA, babyB, embeddingSimilarity = 0.870f)
+        )
+        // Also verify cross-detector NMS in FaceEmbeddingEngine.canShareFaceLocation merges it even with >20% landmark jitter
+        val candA = FaceEmbeddingEngine.DetectedFaceCandidate(
+            left = 311f, top = 200f, right = 622f, bottom = 443f,
+            eulerY = 0f, eulerZ = 0f, eulerX = 0f,
+            leftEye = FaceClusteringEngine.Point2D(390f, 290f),
+            rightEye = FaceClusteringEngine.Point2D(520f, 290f),
+            nose = FaceClusteringEngine.Point2D(455f, 340f),
+            mouthLeft = FaceClusteringEngine.Point2D(410f, 390f),
+            mouthRight = FaceClusteringEngine.Point2D(500f, 390f),
+            mouthBottom = null, leftEyeOpenProb = null, rightEyeOpenProb = null, smilingProb = null,
+            detectedByMlKit = true, scrfdConfidence = null
+        )
+        val candB = candA.copy(
+            left = 258f, top = 147f, right = 642f, bottom = 461f,
+            leftEye = FaceClusteringEngine.Point2D(460f, 350f),
+            rightEye = FaceClusteringEngine.Point2D(590f, 350f),
+            nose = FaceClusteringEngine.Point2D(525f, 400f),
+            mouthLeft = FaceClusteringEngine.Point2D(480f, 445f),
+            mouthRight = FaceClusteringEngine.Point2D(570f, 445f),
+            detectedByMlKit = false, scrfdConfidence = 0.88f
+        )
+        assertTrue(
+            "Cross-detector NMS must fuse high-IoU/high-containment same-head pair despite landmark jitter",
+            candA.canShareFaceLocation(candB)
+        )
+
+        // Exact failing pair #2: WhatsApp Images/IMG-20210916-WA0038.jpg (IoU=0.450, cont=0.829, sr=1.67, ox=0.23, oy=0.10)
+        val hoodieA = FaceBox(0.676f, 0.440f, 0.854f, 0.664f)
+        val hoodieB = FaceBox(0.649f, 0.462f, 0.807f, 0.613f)
+        assertTrue(
+            "IMG-20210916-WA0038 offset hoodie duplicate (IoU=0.450) must collapse at AdaFace sim=0.314",
+            SubjectVerificationJury.isSameFaceInPhoto(hoodieA, hoodieB, embeddingSimilarity = 0.314f)
+        )
+
+        // Exact failing pair #3: WhatsApp Images/IMG-20220216-WA0002.jpg (IoU=0.324, cont=0.721, same vertical span)
+        val shrekA = FaceBox(0.211f, 0.544f, 0.364f, 0.636f)
+        val shrekB = FaceBox(0.190f, 0.541f, 0.273f, 0.628f)
+        assertTrue(
+            "IMG-20220216-WA0002 horizontal half-face sub-crop must collapse",
+            SubjectVerificationJury.isSameFaceInPhoto(shrekA, shrekB, embeddingSimilarity = -0.018f)
+        )
+
+        // Negative controls: genuinely distinct neighbor faces MUST stay separate
+        val frontHead = FaceBox(0.20f, 0.20f, 0.60f, 0.70f)
+        val backHead = FaceBox(0.22f, 0.18f, 0.49f, 0.52f)
+        assertFalse(
+            "Smaller head behind foreground person must remain separate",
+            SubjectVerificationJury.isSameFaceInPhoto(frontHead, backHead, embeddingSimilarity = 0.45f)
+        )
+        val atheneA = FaceBox(0.42f, 0.30f, 0.50f, 0.41f)
+        val atheneB = FaceBox(0.48f, 0.38f, 0.56f, 0.49f)
+        assertFalse(
+            "Stacked distinct neighbors in group photo must remain separate",
+            SubjectVerificationJury.isSameFaceInPhoto(atheneA, atheneB, embeddingSimilarity = 0.25f)
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #2: Random non-face object pareidolia rejected, living controls kept
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun issue2_nonFaceObjectPareidoliaRejectedWhileLivingFacesAccepted() {
+        // Blue jacket hood (Athene/IMG-20230302-WA0020.jpg): obj=0.105 > real=0.099, mesh=-8.2 (unconfirmed)
+        assertTrue(
+            "Blue jacket hood pareidolia must be rejected",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.099f,
+                nonFaceObjectCos = 0.105f,
+                isSigLip2 = true,
+                faceMeshConfirmed = false
+            )
+        )
+        // Blurry thumb/snack blob: obj=0.108 > real=0.105 even when mesh is borderline
+        assertTrue(
+            "Thumb/snack pareidolia where object beats real human must be rejected",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.105f,
+                nonFaceObjectCos = 0.108f,
+                isSigLip2 = true,
+                faceMeshConfirmed = true
+            )
+        )
+        // Bare ear sliver (School/IMG-20261118-WA0018.jpg): real=0.078 < 0.082, obj=0.068, mesh=-2.3
+        assertTrue(
+            "Bare ear sliver without face mesh and low real cosine must be rejected",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.078f,
+                nonFaceObjectCos = 0.068f,
+                isSigLip2 = true,
+                faceMeshConfirmed = false,
+                isMaskedOrOccluded = false
+            )
+        )
+        // Rochee in VR headset (real=0.081, obj=0.068, mesh=-1.3, isMaskedOrOccluded=true) must NOT be killed as non-face object!
+        assertFalse(
+            "VR headset wearing person (isMaskedOrOccluded=true) must route to attach-only, not non-face object veto",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.081f,
+                nonFaceObjectCos = 0.068f,
+                isSigLip2 = true,
+                faceMeshConfirmed = false,
+                isMaskedOrOccluded = true
+            )
+        )
+        // Positive living controls (normal portrait + tiny rapids face with real=0.099, obj=0.081)
+        assertFalse(
+            "Living human portrait must never be rejected by pareidolia guard",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.112f,
+                nonFaceObjectCos = 0.080f,
+                isSigLip2 = true,
+                faceMeshConfirmed = true
+            )
+        )
+        assertFalse(
+            "Tiny distant living human face (real=0.099, obj=0.081) must survive even without mesh",
+            SubjectVerificationJury.isNonFaceObjectPareidolia(
+                realHumanCos = 0.099f,
+                nonFaceObjectCos = 0.081f,
+                isSigLip2 = true,
+                faceMeshConfirmed = false
+            )
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #3: Missed obvious merges (0° SCRFD re-fit, outing bursts, collages)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun issue3_zoomedScrfdRefitTriggersOnMlKitOnlyCapShadowFaceAndSkipsNormalScrfd() {
+        // Exact failing Max (62-a8e) face: full-frame SCRFD missed cap visor shadow -> norm=18.4, hasScrfdLandmarks=false
+        val angles = FaceClusteringEngine.selectUprightRefinementAngles(
+            eyeRollClockwiseDegrees = 3f,
+            rawFeatureNorm = 18.4f,
+            isFlagshipR50OrR100 = true,
+            minFacePx = 68f,
+            relWidth = 0.07f,
+            hasScrfdLandmarks = false
+        )
+        assertEquals("ML Kit-only cap-shadow face must trigger 0° zoomed SCRFD ROI re-fit", listOf(0f), angles)
+
+        // Normal SCRFD-aligned face at identical norm=18.4 must incur 0 ms extra work!
+        val scrfdAngles = FaceClusteringEngine.selectUprightRefinementAngles(
+            eyeRollClockwiseDegrees = 3f,
+            rawFeatureNorm = 18.4f,
+            isFlagshipR50OrR100 = true,
+            minFacePx = 68f,
+            relWidth = 0.07f,
+            hasScrfdLandmarks = true
+        )
+        assertTrue("Normal SCRFD-aligned face must skip zoomed re-fit", scrfdAngles.isEmpty())
+    }
+
+    @Test
+    fun issue3_tightBurstAndSameOutfitSamePersonAutoConsolidateWhileUniformLookalikesStaySeparate() {
+        val baseEpoch = 1_700_000_000_000L
+        val eA = unitVec(512, 0, sim = 1f)
+        val eSameBurst = unitVec(512, 0, sim = 0.465f, altAxis = 1)
+        val eLookalike = unitVec(512, 0, sim = 0.137f, altAxis = 2)
+        val outfitA = deepBody(512, axis = 5, sim = 1f)
+        val outfitSame = deepBody(512, axis = 5, sim = 0.642f, altAxis = 6)
+
+        // Same person 3 seconds apart in same outfit + shared group companions (IMG-20230812-WA0005/0002)
+        val c1 = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_group_a",
+            centroid = eA,
+            sampleCount = 4,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            isNamed = false,
+            photoIds = setOf("img_1"),
+            companionAdultCounts = mapOf("c1" to 2, "c2" to 2, "c3" to 2),
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(
+                    epochMs = baseEpoch,
+                    albumId = "duitsland_2023",
+                    torsoDescriptor = outfitA
+                )
+            ),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eA, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        val c2 = FaceClusteringEngine.ClusterCandidate(
+            personId = "p_group_b",
+            centroid = eSameBurst,
+            sampleCount = 2,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            isNamed = false,
+            photoIds = setOf("img_2"),
+            companionAdultCounts = mapOf("c1" to 2, "c2" to 2, "c3" to 2),
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(
+                    epochMs = baseEpoch + 3_000L,
+                    albumId = "duitsland_2023",
+                    torsoDescriptor = outfitSame
+                )
+            ),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eSameBurst, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        // Different person wearing matching band uniform / jacket (adaSim=0.137)
+        val cLookalike = c2.copy(
+            personId = "p_lookalike",
+            centroid = eLookalike,
+            photoIds = setOf("img_3"),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(eLookalike, FaceClusteringEngine.FaceAgeBand.STANDARD))
+        )
+
+        val merges = FaceClusteringEngine.findAutoConsolidationPairs(listOf(c1, c2, cLookalike))
+        assertTrue(
+            "3-second same-outfit + 3-companion burst at AdaFace=0.465 must auto-consolidate",
+            merges.any { setOf(it.targetPersonId, it.sourcePersonId) == setOf("p_group_a", "p_group_b") }
+        )
+        assertFalse(
+            "Lookalike jacket different person (AdaFace=0.137) must NEVER merge",
+            merges.any { "p_lookalike" in setOf(it.targetPersonId, it.sourcePersonId) }
+        )
+    }
+
+    @Test
+    fun issue3_collageGridSeamDetectorDistinguishesMultiPanelCollageFromNaturalPhoto() {
+        val w = 160
+        val h = 160
+        val collage = IntArray(w * h)
+        // Textured upper & lower panels separated by a crisp white horizontal divider at y=79..81
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                collage[y * w + x] = if (y in 79..81) {
+                    0xFFFFFFFF.toInt()
+                } else {
+                    val r = ((x * 7 + y * 3) and 0x7F) + 20
+                    val g = ((x * 5 + y * 11) and 0x7F) + 30
+                    val b = ((x * 13 + y * 2) and 0x7F) + 15
+                    (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+        }
+        assertTrue("2-panel collage with crisp white divider must be detected", SubjectVerificationJury.isPhotoCollageGrid(collage, w, h))
+
+        // Natural photo gradient (smooth texture, no uniform full-width divider seam)
+        val natural = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val r = ((x * 3 + y * 5) % 200) + 25
+                val g = ((x * 7 + y * 2) % 180) + 30
+                val b = ((x * 2 + y * 9) % 190) + 20
+                natural[y * w + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        assertFalse("Natural photo without grid divider must NOT trigger collage detector", SubjectVerificationJury.isPhotoCollageGrid(natural, w, h))
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #4: Larger / lower-res / darker group photos keep clear back-row faces
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun issue4_groupPhotoLowContrastAndDarkCrispFacesSurviveBlurGate() {
+        // Exact failing back-row face from IMG-20230812-WA0002 (1600x1200, relWidth=0.023, sharp=9.2, cont=11.4, edge=18.0)
+        assertFalse(
+            "Confirmed back-row face in 46-person group photo (rw=0.023, cont=11.4) must survive blur gate",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 37f,
+                faceHeightPx = 44f,
+                imageWidthPx = 1600f,
+                imageHeightPx = 1200f,
+                sharpnessScore = 9.2f,
+                contrastScore = 11.4f,
+                edgeAcuityScore = 18.0f,
+                minAxisEdgeAcuity = 10.5f,
+                maxAxisEdgeAcuity = 16.0f,
+                isGroupPhoto = true,
+                isConfirmedForegroundSubject = true
+            )
+        )
+
+        // Exact failing face from dark Germany group (Duitsland 2019/IMG-20190816-WA0009, edge=22.8, sharp=8.4, minAx=11.2, maxAx=23.5)
+        assertFalse(
+            "Crisp face in dark posed group photo (edge=22.8, sharp=8.4) must not be killed as directional motion blur",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 68f,
+                faceHeightPx = 82f,
+                imageWidthPx = 1600f,
+                imageHeightPx = 1200f,
+                sharpnessScore = 8.4f,
+                contrastScore = 19.5f,
+                edgeAcuityScore = 22.8f,
+                minAxisEdgeAcuity = 11.2f,
+                maxAxisEdgeAcuity = 23.5f,
+                isGroupPhoto = true,
+                isConfirmedForegroundSubject = true
+            )
+        )
+
+        // Negative control: genuinely unreadable blurry walker (unconfirmed) must still drop
+        assertTrue(
+            "Unconfirmed blurry background walker must remain dropped",
+            FaceClusteringEngine.isFaceTooBlurryOrLowRes(
+                faceWidthPx = 37f,
+                faceHeightPx = 44f,
+                imageWidthPx = 1600f,
+                imageHeightPx = 1200f,
+                sharpnessScore = 9.2f,
+                contrastScore = 11.4f,
+                edgeAcuityScore = 18.0f,
+                minAxisEdgeAcuity = 10.5f,
+                maxAxisEdgeAcuity = 16.0f,
+                isGroupPhoto = false,
+                isConfirmedForegroundSubject = false
+            )
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #5: Masked/occluded faces attach-only via existing person/outfit
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun issue5_maskedFaceBecomesAttachOnlyAndMatchesExistingPersonViaOutfitWithoutSpawningNewCluster() {
+        // Surgical mask / ski goggles / VR headset -> isMaskedOrHeavilyOccluded = true
+        val maskedAssessment = SubjectVerificationJury.judgeFaceOcclusion(
+            floatArrayOf(0.088f, 0.118f, 0.062f),
+            temperature = 112.8f
+        )
+        assertNotNull(maskedAssessment)
+        assertTrue("Surgical mask / gaiter must trigger attach-only occlusion flag", maskedAssessment!!.isMaskedOrHeavilyOccluded)
+
+        // Open-face ski helmet without goggles (`CTRL_SKI_NO_GOG`: raw 0.119 vs 0.117 vs 0.106) -> NOT masked!
+        val openSkiHelmet = SubjectVerificationJury.judgeFaceOcclusion(
+            floatArrayOf(0.119f, 0.117f, 0.106f),
+            temperature = 112.8f
+        )
+        assertNotNull(openSkiHelmet)
+        assertFalse("Open-face ski helmet without goggles must NOT be flagged as masked", openSkiHelmet!!.isMaskedOrHeavilyOccluded)
+
+        // Clean person with regular eyeglasses or sunglasses -> isMaskedOrHeavilyOccluded = false
+        val sunglassesAssessment = SubjectVerificationJury.judgeFaceOcclusion(
+            floatArrayOf(0.112f, 0.055f, 0.052f),
+            temperature = 112.8f
+        )
+        assertNotNull(sunglassesAssessment)
+        assertFalse("Sunglasses / uncovered face must NOT be flagged as masked", sunglassesAssessment!!.isMaskedOrHeavilyOccluded)
+
+        // Verify assignPhotoFacesToClusters attaches a masked face (`isUnclearBlurryOnly = true`)
+        // to an ESTABLISHED person (`sampleCount >= 2`) via same-outing outfit Re-ID (`bodyCorroboratedOcclusion`),
+        // while refusing to attach to a 1-photo unnamed stranger!
+        val epoch = 1_700_000_000_000L
+        val ePerson = unitVec(512, 0, sim = 1f)
+        val eMasked = unitVec(512, 0, sim = 0.34f, altAxis = 1)
+        val outfit = deepBody(512, axis = 10, sim = 1f)
+
+        val established = FaceClusteringEngine.ClusterCandidate(
+            personId = "opa_schipper",
+            centroid = ePerson,
+            sampleCount = 8,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            isNamed = true,
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(epochMs = epoch, albumId = "outing", torsoDescriptor = outfit)
+            ),
+            prototypes = listOf(FaceClusteringEngine.FacePrototype(ePerson, FaceClusteringEngine.FaceAgeBand.STANDARD)),
+            embeddingModelVersion = FaceClusteringEngine.FACE_MODEL_VERSION_ADAFACE_IR101
+        )
+        val maskedFaceInput = FaceClusteringEngine.PhotoFaceForAssignment(
+            faceIndex = 0,
+            embedding = eMasked,
+            qualityScore = 0.65f,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            photoEpochMs = epoch + 120_000L,
+            context = FaceClusteringEngine.PhotoMatchContext(
+                photoEpochMs = epoch + 120_000L,
+                albumId = "outing",
+                torsoDescriptor = outfit
+            ),
+            isUnclearBlurryOnly = true
+        )
+        val matches = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(maskedFaceInput),
+            candidates = listOf(established)
+        )
+        assertEquals(
+            "Masked face matching an established person's same-outing outfit must attach cleanly",
+            "opa_schipper",
+            matches[0]?.personId
+        )
+
+        // Same masked face against an unnamed 1-photo singleton must NOT attach
+        val singleton = established.copy(personId = "stranger_1", isNamed = false, sampleCount = 1)
+        val singletonMatches = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(maskedFaceInput),
+            candidates = listOf(singleton)
+        )
+        assertTrue("Masked face must not attach to an unestablished 1-photo stranger", singletonMatches.isEmpty())
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #6: Bare feet as dog, werewolf mask, goat, corner tail, split dog
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun issue6_bareFeetAsDogAndHiddenPetFalsePositivesRejectedWhileRealPetsAccepted() {
+        // Exact failing Camera/20230610_183702.jpg (bare feet on grass):
+        // Even with strongDualDetectorConfirmation=true (YOLO + EfficientNet misfire), PERSON dominates tight crop!
+        val bareFeetVerdict = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.085f,
+                SubjectVerificationJury.PetConcept.DOG to 0.045f,
+                SubjectVerificationJury.PetConcept.NO_ANIMAL to 0.052f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.088f,
+                SubjectVerificationJury.PetConcept.DOG to 0.044f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertTrue("Bare human feet misdetected as dog must NEVER be rescued by accept-dual-clutter", bareFeetVerdict.reject)
+
+        // Exact failing School/IMG-20240528-WA0009.jpg (werewolf costume mask as CAT):
+        val werewolfVerdict = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.092f,
+                SubjectVerificationJury.PetConcept.CAT to 0.079f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.095f,
+                SubjectVerificationJury.PetConcept.CAT to 0.067f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.CAT,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertTrue("Werewolf costume mask must be rejected as PERSON", werewolfVerdict.reject)
+
+        // Real lap/held dog control (CTRL_DOG_FRONT: domT=0.49, cos=0.089, pT_per=0.48) MUST stay accepted!
+        val realHeldDog = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                SubjectVerificationJury.PetConcept.DOG to 0.089f,
+                SubjectVerificationJury.PetConcept.PERSON to 0.088f
+            ),
+            wideScores = petScores(
+                SubjectVerificationJury.PetConcept.PERSON to 0.100f,
+                SubjectVerificationJury.PetConcept.DOG to 0.071f
+            ),
+            claimed = SubjectVerificationJury.PetConcept.DOG,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = true
+        )
+        assertFalse("Real held lap dog must stay accepted: $realHeldDog", realHeldDog.reject)
+
+        // Tiny corner cat tail sliver (Athene/IMG-20230302-WA0096.jpg)
+        assertTrue(
+            "Tiny two-edge corner tail sliver must be dropped",
+            SubjectVerificationJury.isTinyCornerPetSliver(FaceBox(0.86f, 0.85f, 1.0f, 1.0f), domesticPetProb = 0.36f)
+        )
+        assertFalse(
+            "Normal full cat touching one edge must be kept",
+            SubjectVerificationJury.isTinyCornerPetSliver(FaceBox(0.49f, 0.43f, 0.82f, 1.0f), domesticPetProb = 0.95f)
+        )
+
+        // Split dog backside touching primary dog (IMG-20221224-WA0001.jpg)
+        val primaryDog = FaceBox(0.29f, 0.34f, 0.66f, 0.79f)
+        val splitDogTail = FaceBox(0.66f, 0.43f, 1.00f, 0.63f)
+        assertTrue(
+            "Edge-touching headless dog tail fragment split off adjacent primary dog must be dropped",
+            SubjectVerificationJury.isAdjacentEdgePetBodyFragment(
+                candidate = splitDogTail,
+                primary = primaryDog,
+                candidateDomesticProb = 0.49f,
+                candidateTopNonPet = SubjectVerificationJury.PetConcept.PERSON,
+                candidateConfidence = 0.55f,
+                primaryConfidence = 0.78f
+            )
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #7: 3D-printed statue & sand sculptures rejected + Cache Codec v10
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun issue7_statuesRejectedByEnrichedFaceJuryAndConceptBankCacheRoundTripsV10Fields() {
+        // Exact enriched Face Jury scores from 3D-printed Kratos statue (3d prints/20220130_190045.jpg)
+        val kratos = SubjectVerificationJury.judgeFace(
+            tightScores = faceScores(
+                SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.088f,
+                SubjectVerificationJury.FaceConcept.DOLL_MANNEQUIN to 0.092f,
+                SubjectVerificationJury.FaceConcept.STATUE to 0.089f
+            ),
+            wideScores = faceScores(
+                SubjectVerificationJury.FaceConcept.REAL_HUMAN to 0.075f,
+                SubjectVerificationJury.FaceConcept.STATUE to 0.095f,
+                SubjectVerificationJury.FaceConcept.DOLL_MANNEQUIN to 0.091f
+            ),
+            temperature = 112.8f
+        )
+        assertTrue("3D-printed Kratos statue must be rejected by enriched Face Jury", kratos.reject)
+
+        // ConceptBankCacheCodec v10 round-trip with nonFaceObject & faceOcclusionJury
+        val dim = 8
+        val v = { seed: Float -> FloatArray(dim) { i -> seed + i * 0.01f } }
+        val fp = ConceptBankCacheCodec.computeFingerprint("m.onnx", 1234L, "t.model", dim, listOf("test"))
+        val snap = ConceptBankCacheCodec.Snapshot(
+            fingerprint = fp,
+            embeddingDim = dim,
+            realFace = v(0.1f),
+            poster = v(0.2f),
+            backOfHead = v(0.3f),
+            statue = v(0.4f),
+            doll = v(0.5f),
+            monkeyFace = v(0.6f),
+            faceJury = Array(2) { v(0.1f + it) },
+            petJury = Array(2) { v(0.2f + it) },
+            petConcepts = listOf("DOG" to v(0.3f)),
+            nonPetConcepts = listOf(true to v(0.4f)),
+            smartScenes = listOf("sunsets" to v(0.5f)),
+            nonFaceObject = v(0.7f),
+            nonFaceObjectSubVecs = arrayOf(v(0.71f), v(0.72f)),
+            faceOcclusionJury = Array(3) { v(0.8f + it * 0.01f) },
+            faceOcclusionJurySubVecs = listOf(arrayOf(v(0.81f)), arrayOf(v(0.82f)), arrayOf(v(0.83f)))
+        )
+        val encoded = ConceptBankCacheCodec.encode(snap)
+        val decoded = ConceptBankCacheCodec.decode(encoded, fp, dim)
+        assertNotNull("ConceptBankCacheCodec v10 must round-trip cleanly", decoded)
+        assertEquals(dim, decoded!!.nonFaceObject.size)
+        assertEquals(2, decoded.nonFaceObjectSubVecs.size)
+        assertEquals(3, decoded.faceOcclusionJury.size)
+        assertEquals(3, decoded.faceOcclusionJurySubVecs.size)
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #8: Cat / pet overlay uses camera square focus corners everywhere
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun issue8_catAndPetOverlaysUseCameraFocusBracketsNeverOutlineMask() {
+        val projectRoot = File(System.getProperty("user.dir") ?: ".").let { dir ->
+            if (File(dir, "src/main/java").isDirectory) dir.parentFile else dir
+        }
+        val peopleScreen = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/screens/people/PeopleScreen.kt").readText()
+        val personDetail = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/screens/people/PersonDetailScreen.kt").readText()
+        val viewerOverlay = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/screens/viewer/ViewerFaceOverlay.kt").readText()
+
+        assertFalse("PeopleScreen must not draw plain outline mask on pets", peopleScreen.contains("drawPlainFaceMask("))
+        assertTrue("PeopleScreen must render camera focus brackets", peopleScreen.contains("drawCameraFocusBrackets("))
+
+        assertFalse("PersonDetailScreen must not draw plain outline mask on pets", personDetail.contains("drawPlainFaceMask("))
+        assertTrue("PersonDetailScreen must render camera focus brackets", personDetail.contains("drawCameraFocusBrackets("))
+
+        // ViewerFaceOverlay previewLockedBox block must call drawCameraFocusBrackets, not drawShimmerPixelMask
+        val previewBlock = viewerOverlay.substringAfter("if (previewLockedBox != null && adjustingBox == null)")
+            .substringBefore("if (adjustingBox != null)")
+        assertFalse("ViewerFaceOverlay preview lock must not draw pixel shimmer outline mask on pets", previewBlock.contains("drawShimmerPixelMask("))
+        assertTrue("ViewerFaceOverlay preview lock must draw camera focus brackets", previewBlock.contains("drawCameraFocusBrackets("))
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #9: Missed clear faces & known persons in dinner, group, dark club, and wide shots
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun missedKnownPersons_allSixAuditedRealPhotosPassReadabilityAndBlurRescueWhileRejectingBlurrySmudges() {
+        // 1. Oma Scheurkogel in Christmas dinner (IMG-20251225-WA0079: rw=0.060, norm=23.6, s=6.7, e=18.8)
+        assertTrue(
+            "Oma Scheurkogel (norm=23.6, rw=0.060, s=6.7, e=18.8) must pass known-person readability",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = FaceBox(0.30f, 0.25f, 0.360f, 0.320f),
+                sharpnessScore = 6.7f,
+                edgeAcuityScore = 18.8f,
+                verifiedFaceMinSidePx = 96f,
+                rawFeatureNorm = 23.6f,
+                meanLuma = 145f
+            )
+        )
+
+        // 2. Rochee in sitting group at exact 1280px scan resolution (IMG-20260101-WA0009: rw=0.070, 50.2px, norm=25.8, s=5.3, e=21.0)
+        assertTrue(
+            "Rochee sitting group at 1280px scan (norm=25.8, rw=0.070, s=5.3, e=21.0) must pass known-person readability",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = FaceBox(0.40f, 0.30f, 0.470f, 0.350f),
+                sharpnessScore = 5.3f,
+                edgeAcuityScore = 21.0f,
+                verifiedFaceMinSidePx = 50.2f,
+                rawFeatureNorm = 25.8f,
+                meanLuma = 93f
+            )
+        )
+        assertTrue(
+            "Rochee sitting group at 1280px scan (s=5.3, e=21.0, sc=0.86) must also qualify for blur rescue",
+            SmartRecognitionManager.isHighConfidenceSmallSoftBlurRescueEligible(
+                scrfdConfidence = 0.86f,
+                landmarkCompletenessCount = 5,
+                juryRealHumanProb = 0.88f,
+                absEulerY = 2f,
+                minSidePx = 50.2f,
+                sharpnessScore = 5.3f,
+                contrastScore = 22.9f,
+                edgeAcuityScore = 21.0f
+            )
+        )
+
+        // 3. Rochee in dark club (FB_IMG_1749332277120: luma=32, rw=0.045, 67px, sc=0.83, norm=21.5, s=2.5, c=4.8, e=4.6)
+        assertTrue(
+            "Dark nightclub Rochee must qualify for dark-scene blur rescue",
+            SmartRecognitionManager.isDarkSceneBlurRescueEligible(
+                meanLuma = 32f,
+                scrfdConfidence = 0.83f,
+                landmarkCompletenessCount = 5,
+                juryRealHumanProb = 0.88f,
+                absEulerY = 6f,
+                minSidePx = 67f,
+                sharpnessScore = 2.5f,
+                contrastScore = 4.8f,
+                edgeAcuityScore = 4.6f
+            )
+        )
+        assertTrue(
+            "Dark nightclub Rochee (norm=21.5, luma=32, rw=0.045) must pass known-person readability",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = FaceBox(0.50f, 0.30f, 0.545f, 0.360f),
+                sharpnessScore = 2.5f,
+                edgeAcuityScore = 4.6f,
+                verifiedFaceMinSidePx = 67f,
+                rawFeatureNorm = 21.5f,
+                meanLuma = 32f
+            )
+        )
+        // Negative control in same dark club photo: blurry unknown bystander (norm=17.7, s=1.8, e=3.0)
+        assertFalse(
+            "Blurry low-norm dark club stranger (norm=17.7, s=1.8) must remain rejected",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = FaceBox(0.20f, 0.30f, 0.240f, 0.352f),
+                sharpnessScore = 1.8f,
+                edgeAcuityScore = 3.0f,
+                verifiedFaceMinSidePx = 59f,
+                rawFeatureNorm = 17.7f,
+                meanLuma = 32f
+            )
+        )
+
+        // 4. Mama full-body wide shot at exact 1280px scan resolution (Duitsland 2025/20250811_123033: rw=0.022, 27.9px, sc=0.71, norm=22.5, s=28.4, e=39.8)
+        assertTrue(
+            "Mama full-body wide shot at 1280px scan (rw=0.022, 27.9px, norm=22.5) must pass known-person readability",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = FaceBox(0.45f, 0.22f, 0.472f, 0.279f),
+                sharpnessScore = 28.4f,
+                edgeAcuityScore = 39.8f,
+                verifiedFaceMinSidePx = 27.9f,
+                rawFeatureNorm = 22.5f,
+                meanLuma = 163f
+            )
+        )
+
+        // 5 & 6. Arjo (rw=0.026, 41px, norm=23.0, s=7.8, c=14.3, e=19.1) & Wilko (rw=0.023, 37px, norm=25.1, s=7.3, c=7.9, e=13.4)
+        assertTrue(
+            "Arjo wide car photo must qualify for high-confidence small-soft blur rescue",
+            SmartRecognitionManager.isHighConfidenceSmallSoftBlurRescueEligible(
+                scrfdConfidence = 0.83f,
+                landmarkCompletenessCount = 5,
+                juryRealHumanProb = 0.85f,
+                absEulerY = 5f,
+                minSidePx = 41f,
+                sharpnessScore = 7.8f,
+                contrastScore = 14.3f,
+                edgeAcuityScore = 19.1f
+            )
+        )
+        assertTrue(
+            "Wilko wide car photo must qualify for high-confidence small-soft blur rescue",
+            SmartRecognitionManager.isHighConfidenceSmallSoftBlurRescueEligible(
+                scrfdConfidence = 0.82f,
+                landmarkCompletenessCount = 5,
+                juryRealHumanProb = 0.85f,
+                absEulerY = 4f,
+                minSidePx = 37f,
+                sharpnessScore = 7.3f,
+                contrastScore = 7.9f,
+                edgeAcuityScore = 13.4f
+            )
+        )
+        assertTrue(
+            "Arjo (rw=0.026, 41px, norm=23.0, s=7.8, e=19.1) must pass known-person readability",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = FaceBox(0.30f, 0.30f, 0.326f, 0.340f),
+                sharpnessScore = 7.8f,
+                edgeAcuityScore = 19.1f,
+                verifiedFaceMinSidePx = 41f,
+                rawFeatureNorm = 23.0f,
+                meanLuma = 122f
+            )
+        )
+        assertTrue(
+            "Wilko (rw=0.023, 37px, norm=25.1, s=7.3, e=13.4) must pass known-person readability",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = FaceBox(0.60f, 0.30f, 0.623f, 0.335f),
+                sharpnessScore = 7.3f,
+                edgeAcuityScore = 13.4f,
+                verifiedFaceMinSidePx = 37f,
+                rawFeatureNorm = 25.1f,
+                meanLuma = 122f
+            )
+        )
+
+        // Negative controls: bright blurry bokeh (luma=140, s=2.5) and microscopic 1.5% specks stay rejected
+        assertFalse(
+            "Bright blurry bokeh face must NOT trigger dark-scene blur rescue",
+            SmartRecognitionManager.isDarkSceneBlurRescueEligible(
+                meanLuma = 140f,
+                scrfdConfidence = 0.85f,
+                landmarkCompletenessCount = 5,
+                juryRealHumanProb = 0.85f,
+                absEulerY = 4f,
+                minSidePx = 65f,
+                sharpnessScore = 2.5f,
+                contrastScore = 5.0f,
+                edgeAcuityScore = 5.0f
+            )
+        )
+        assertFalse(
+            "Microscopic 1.5% crowd speck must remain rejected even with high norm",
+            SmartRecognitionManager.isReadableBackgroundPasserbyForKnownMatch(
+                box = FaceBox(0.50f, 0.50f, 0.515f, 0.515f),
+                sharpnessScore = 18f,
+                edgeAcuityScore = 32f,
+                verifiedFaceMinSidePx = 22f,
+                rawFeatureNorm = 23.5f,
+                meanLuma = 120f
+            )
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #10: Notification dot indicator on round person avatars with pending reviews/audits
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun avatarNotificationDots_aggregateAllReviewSourcesAndWireThroughPersonAvatar() {
+        fun person(id: String, name: String) = PersonSummary(
+            personId = id,
+            name = name,
+            isHidden = false,
+            isFavorite = false,
+            coverCropPath = null,
+            coverPhotoId = null,
+            photoCount = 10,
+            photoIds = setOf("item_$id")
+        )
+        val dummyItem = MediaItem(
+            id = "item_1",
+            parentId = "album_camera",
+            name = "IMG_001.jpg",
+            mimeType = "image/jpeg",
+            mediaType = MediaType.PHOTO,
+            sizeBytes = 100_000L,
+            createdTimeEpochMs = 1_700_000_000_000L,
+            monthYearLabel = "Nov 2023",
+            fullDateLabel = "14 Nov 2023",
+            thumbnailLink = null,
+            width = 1600,
+            height = 1200,
+            rotation = 0,
+            durationMillis = null,
+            exif = ExifMetadata(null, null, null, null, null, null, null, null)
+        )
+
+        val pMergeTarget = person("p_merge_t", "Corne")
+        val pMergeSource = person("p_merge_s", "")
+        val pPossible = person("p_possible", "Mama")
+        val pUncertain = person("p_uncertain", "Rochee")
+        val pSuspicious = person("p_suspicious", "")
+        val pClean = person("p_clean", "Opa")
+        val pMergedAway = person("p_merged_away", "")
+
+        val dotIds = PeopleViewModel.computePersonIdsWithPendingReviews(
+            mergeSuggestions = listOf(
+                PersonMergeSuggestionUi(
+                    target = pMergeTarget,
+                    source = pMergeSource,
+                    similarity = 0.61f
+                )
+            ),
+            possiblePrompts = listOf(
+                TeachAiReviewItemUi.PossibleMatch(
+                    id = "pos_p_possible_f1",
+                    targetPerson = pPossible,
+                    faceId = "f1",
+                    item = dummyItem,
+                    cropPath = null,
+                    similarity = 0.56f
+                )
+            ),
+            teachAiQueue = listOf(
+                TeachAiReviewItemUi.SuspiciousUnnamed(
+                    id = "sus_p_suspicious_f2",
+                    person = pSuspicious,
+                    faceId = "f2",
+                    item = dummyItem,
+                    qualityScore = 0.35f,
+                    cropPath = null
+                )
+            ),
+            uncertainAuditPersonIds = setOf(pUncertain.personId, pMergedAway.personId),
+            pendingMergedAwayIds = setOf(pMergedAway.personId)
+        )
+
+        assertEquals(
+            setOf("p_merge_t", "p_merge_s", "p_possible", "p_uncertain", "p_suspicious"),
+            dotIds
+        )
+        assertFalse("Clean person without reviews/audits must NOT show notification dot", pClean.personId in dotIds)
+        assertFalse("In-flight merged-away person must NOT show notification dot", pMergedAway.personId in dotIds)
+
+        // When all reviews are cleared, no notification dots remain
+        assertTrue(
+            PeopleViewModel.computePersonIdsWithPendingReviews(
+                mergeSuggestions = emptyList(),
+                possiblePrompts = emptyList(),
+                teachAiQueue = emptyList(),
+                uncertainAuditPersonIds = emptySet()
+            ).isEmpty()
+        )
+
+        // Verify PersonAvatar & PeopleScreen wire hasNotificationDot -> personIdsWithPendingReviews
+        val projectRoot = File(System.getProperty("user.dir") ?: ".").let { dir ->
+            if (File(dir, "src/main/java").isDirectory) dir.parentFile else dir
+        }
+        val avatarSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/components/PersonAvatar.kt").readText()
+        val peopleSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/screens/people/PeopleScreen.kt").readText()
+        assertTrue("PersonAvatar must accept hasNotificationDot parameter", avatarSource.contains("hasNotificationDot: Boolean = false"))
+        assertTrue("PersonAvatar must render notification dot at Alignment.TopEnd", avatarSource.contains("Alignment.TopEnd"))
+        assertTrue("PeopleScreen must pass personIdsWithPendingReviews into PersonGridCard", peopleSource.contains("uiState.personIdsWithPendingReviews"))
+        assertTrue("PeopleScreen must pass hasNotificationDot to PersonAvatar", peopleSource.contains("hasNotificationDot = hasPendingReviews"))
+    }
+}

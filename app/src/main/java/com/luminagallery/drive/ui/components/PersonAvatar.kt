@@ -37,6 +37,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -58,6 +60,7 @@ fun PersonAvatar(
     isSelected: Boolean = false,
     isFavorite: Boolean = false,
     isPet: Boolean = false,
+    hasNotificationDot: Boolean = false,
     borderColor: Color? = null,
     modifier: Modifier = Modifier
 ) {
@@ -120,6 +123,21 @@ fun PersonAvatar(
                         .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.24f))
                 )
             }
+        }
+
+        if (hasNotificationDot && !isSelected) {
+            val dotSize = (size * 0.17f).coerceIn(10.dp, 15.dp)
+            val dotInset = (size * 0.045f).coerceIn(1.dp, 5.dp)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = dotInset, end = dotInset)
+                    .size(dotSize)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.error)
+                    .border(2.dp, MaterialTheme.colorScheme.background, CircleShape)
+                    .semantics { this.contentDescription = "Has pending reviews" }
+            )
         }
 
         if (isSelected) {

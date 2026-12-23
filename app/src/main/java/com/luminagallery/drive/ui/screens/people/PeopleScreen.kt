@@ -202,9 +202,7 @@ import com.luminagallery.drive.ui.components.blockSystemEdgeBackHorizontalScroll
 import com.luminagallery.drive.ui.components.computeSettledScreenBounds
 import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.ui.components.revealItemForReturnMorph
-import com.luminagallery.drive.ui.screens.viewer.FaceOverlayGeometry
 import com.luminagallery.drive.ui.screens.viewer.drawCameraFocusBrackets
-import com.luminagallery.drive.ui.screens.viewer.drawPlainFaceMask
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -978,9 +976,12 @@ fun PeopleScreen(
                         key = { _, person -> person.personId }
                     ) { index, person ->
                         val isSelected = person.personId in uiState.selectedPersonIds
+                        val hasPendingReviews = !uiState.showHiddenSection &&
+                            person.personId in uiState.personIdsWithPendingReviews
                         PersonGridCard(
                             person = person,
                             isSelected = isSelected,
+                            hasPendingReviews = hasPendingReviews,
                             isBeingDragged = draggedPerson?.personId == person.personId,
                             isDropTarget = hoveredMergeTargetId == person.personId,
                             onClick = {
@@ -2134,6 +2135,7 @@ private data class PersonPhotoPreviewRequest(
 private fun PersonGridCard(
     person: PersonSummary,
     isSelected: Boolean,
+    hasPendingReviews: Boolean,
     isBeingDragged: Boolean,
     isDropTarget: Boolean,
     onClick: () -> Unit,
@@ -2247,6 +2249,7 @@ private fun PersonGridCard(
                 isSelected = isSelected,
                 isFavorite = person.isFavorite,
                 isPet = person.isPet,
+                hasNotificationDot = hasPendingReviews,
                 borderColor = if (isDropTarget) MaterialTheme.colorScheme.primary else null
             )
         }
@@ -3558,33 +3561,6 @@ internal fun PersonFullPhotoPreviewDialog(
                                 }
 
                                 if (localizedFaces.isNotEmpty()) {
-                                    var previewContours by remember(item.id) {
-                                        mutableStateOf<Map<String, List<FaceClusteringEngine.Point2D>>>(emptyMap())
-                                    }
-                                    LaunchedEffect(item.id, pageFaces) {
-                                        if (item.isVideo || item.isRaw) return@LaunchedEffect
-                                        val validFaces = pageFaces.filterNot { f ->
-                                            val box = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
-                                            box.isLegacyWholePhotoPlaceholder ||
-                                                (!f.faceId.contains("_pet") && box == PersonMemoryEngine.FaceBox(0.05f, 0.05f, 0.95f, 0.95f)) ||
-                                                (f.faceId.contains("_manual") && box.width >= 0.85f && box.height >= 0.85f)
-                                        }
-                                        val petIds = validFaces
-                                            .filter { it.faceId.contains("_pet") || (it.personId == activePerson.personId && activePerson.isPet) }
-                                            .mapTo(HashSet()) { it.faceId }
-                                        if (petIds.isNotEmpty()) {
-                                            val petBoxes = validFaces
-                                                .filter { it.faceId in petIds }
-                                                .associate {
-                                                    it.faceId to PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
-                                                }
-                                            previewContours = appContainer.smartRecognitionManager.extractFaceContoursForOverlay(
-                                                item = item,
-                                                faceBoxesById = petBoxes,
-                                                petFaceIds = petIds
-                                            )
-                                        }
-                                    }
                                     val fittedImageRect = remember(containerW, containerH, intrinsicSize) {
                                         val scale = minOf(containerW / intrinsicSize.width, containerH / intrinsicSize.height)
                                         val drawnW = intrinsicSize.width * scale
@@ -3594,46 +3570,15 @@ internal fun PersonFullPhotoPreviewDialog(
                                         androidx.compose.ui.geometry.Rect(ox, oy, ox + drawnW, oy + drawnH)
                                     }
                                     Canvas(modifier = Modifier.fillMaxSize()) {
-                                        val activeRimPx = 1.25.dp.toPx()
-                                        val inactiveRimPx = 0.95.dp.toPx()
-                                        val activeHaloPx = 2.4.dp.toPx()
-                                        val inactiveHaloPx = 1.6.dp.toPx()
-                                        val activeRimBlue = Color(0xFF9AD4FF)
-                                        val inactiveRimGray = Color(0xFFE6ECF4)
-
                                         for ((face, r, isActiveFace) in localizedFaces) {
                                             val faceRect = androidx.compose.ui.geometry.Rect(r.left, r.top, r.left + r.width, r.top + r.height)
                                             val isPet = face.faceId.contains("_pet") || (isActiveFace && activePerson.isPet)
-                                            val contourPts = if (isPet) {
-                                                previewContours[face.faceId]?.let {
-                                                    FaceOverlayGeometry.mapNormalizedContourToScreen(it, fittedImageRect)
-                                                }
-                                            } else null
-                                            if (isPet && contourPts != null && contourPts.size >= 12) {
-                                                val maskPath = FaceOverlayGeometry.buildFaceMaskPath(
-                                                    faceRect = faceRect,
-                                                    contourScreenPoints = contourPts,
-                                                    isPet = true
-                                                )
-                                                drawPlainFaceMask(
-                                                    maskPath = maskPath,
-                                                    fillColor = if (isActiveFace) activePersonBlue else otherFaceGray,
-                                                    rimColor = if (isActiveFace) activeRimBlue else inactiveRimGray,
-                                                    fillAlpha = if (isActiveFace) 0.08f else 0.04f,
-                                                    rimAlpha = if (isActiveFace) 0.96f else 0.74f,
-                                                    haloAlpha = if (isActiveFace) 0.20f else 0.10f,
-                                                    rimWidthPx = if (isActiveFace) activeRimPx else inactiveRimPx,
-                                                    haloWidthPx = if (isActiveFace) activeHaloPx else inactiveHaloPx,
-                                                    boundsRect = faceRect
-                                                )
-                                            } else {
-                                                drawCameraFocusBrackets(
-                                                    rect = faceRect,
-                                                    isAccent = isActiveFace,
-                                                    isPet = isPet,
-                                                    bounds = fittedImageRect
-                                                )
-                                            }
+                                            drawCameraFocusBrackets(
+                                                rect = faceRect,
+                                                isAccent = isActiveFace,
+                                                isPet = isPet,
+                                                bounds = fittedImageRect
+                                            )
                                         }
                                     }
 

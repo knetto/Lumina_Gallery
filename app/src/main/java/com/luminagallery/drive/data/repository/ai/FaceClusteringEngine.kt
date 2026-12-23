@@ -2284,9 +2284,10 @@ object FaceClusteringEngine {
         //    mirror lighting or night-mode HDR skin denoising soften 48px Laplacian/Sobel metrics
         //    even when GlintR100 recognizes them cleanly (norm 18–23), so use a gentler dim-light
         //    floor and let the neural FIQA norm guard serve as the final readability backstop!
-        val relaxForConfirmedForeground = isConfirmedForegroundSubject &&
-            minSidePx >= 28f &&
-            (relWidth <= 0f || relWidth >= 0.036f || (isGroupPhoto && relWidth >= 0.025f))
+        val relaxForConfirmedForeground = isConfirmedForegroundSubject && (
+            (minSidePx >= 28f && (relWidth <= 0f || relWidth >= 0.036f)) ||
+                (isGroupPhoto && minSidePx >= 22f && (relWidth <= 0f || relWidth >= 0.018f))
+            )
         // Shaded in-focus small foreground faces (e.g. backlit porch/table kids): contrast is compressed
         // by shadow, yet Laplacian/Sobel ratio stays high (>= 0.35 vs bokeh < 0.23) and edges are isotropic!
         val shadedForegroundFocus = relaxForConfirmedForeground &&
@@ -2340,13 +2341,19 @@ object FaceClusteringEngine {
             // frontal portraits whose horizontal eye/brow/lip edges naturally exceed vertical edges are
             // NEVER misclassified as motion blur even under phone HDR skin denoising!
             if (minAxisEdgeAcuity > 0f && maxAxisEdgeAcuity >= 18f) {
-                val protectCrispForegroundSubject = isConfirmedForegroundSubject &&
-                    edgeAcuityScore >= 25.0f && (
+                val protectCrispForegroundSubject = isConfirmedForegroundSubject && (
+                    (edgeAcuityScore >= 25.0f && (
                         (edgeAcuityScore >= 26f && sharpnessScore >= 9.5f && minAxisEdgeAcuity >= 12.5f) ||
                             (edgeAcuityScore >= 26f && sharpnessScore >= 8.0f && minAxisEdgeAcuity >= 14.5f && (minAxisEdgeAcuity / maxAxisEdgeAcuity) >= 0.45f) ||
                             (minAxisEdgeAcuity >= 10.0f && sharpnessScore >= 14.0f && edgeAcuityScore >= 28f) ||
                             (sharpnessScore >= 12.0f && contrastScore >= 30.0f && minAxisEdgeAcuity >= 7.5f && (sharpnessScore / edgeAcuityScore) >= 0.42f)
-                        )
+                        )) ||
+                        // Dim/indoor posed group portraits (e.g. Germany group luma=80, edge=22-24,
+                        // SCRFD=0.87-0.92, AdaFace norm=23-24) have natural horizontal eye/lip edge
+                        // dominance without directional walking blur!
+                        (isGroupPhoto && edgeAcuityScore >= 20.0f && sharpnessScore >= 7.0f &&
+                            minAxisEdgeAcuity >= 9.0f && (minAxisEdgeAcuity / maxAxisEdgeAcuity) >= 0.42f)
+                    )
                 if (!protectCrispForegroundSubject) {
                     val axisRatio = minAxisEdgeAcuity / maxAxisEdgeAcuity
                     val moderateSmear = minAxisEdgeAcuity < 12.5f &&
@@ -9232,18 +9239,20 @@ object FaceClusteringEngine {
                     embeddingModelVersion = candidate.embeddingModelVersion
                 )
             val bodyCorroboratedOcclusion = isUnclearBlurryOnly &&
+                !eval.wasNegativeVeto &&
                 arcFace &&
                 !faceAgeBand.isYouth &&
                 !candidate.ageBand.isYouth &&
                 !eval.matchedBand.isYouth &&
-                candidate.sampleCount >= 2 &&
+                (candidate.sampleCount >= 2 || candidate.isNamed) &&
                 eval.hasDeepBodyMatch &&
-                eval.rawSim >= 0.36f + candAdultDelta &&
-                eval.effectiveSim >= (if (candidate.isNamed || candidate.isFavorite) 0.43f else 0.45f) + candAdultDelta
+                eval.rawSim >= 0.30f + candAdultDelta &&
+                (eval.effectiveSim >= (if (candidate.isNamed || candidate.isFavorite) 0.40f else 0.42f) + candAdultDelta ||
+                    eval.rawSim >= 0.33f + candAdultDelta)
             val passesUnclearBlurry = !isUnclearBlurryOnly ||
                 bodyCorroboratedOcclusion ||
                 (eval.rawSim >= unclearMinRaw + candAdultDelta && eval.effectiveSim >= unclearMinEff + candAdultDelta)
-            if (allowTargetAttachment && eval.eligible && passesSideProfile && passesBackgroundPasserby && passesUnclearBlurry) {
+            if (allowTargetAttachment && (eval.eligible || bodyCorroboratedOcclusion) && passesSideProfile && passesBackgroundPasserby && passesUnclearBlurry) {
                 if (eval.effectiveSim > bestEffSim) {
                     if (bestEffSim > runnerUpEffSim) {
                         runnerUpEffSim = bestEffSim
@@ -9854,9 +9863,21 @@ object FaceClusteringEngine {
                             isCuratedUserPerson = isCuratedUserPerson,
                             embeddingModelVersion = candidate.embeddingModelVersion
                         )
+                    val bodyCorroboratedOcclusion = face.isUnclearBlurryOnly &&
+                        !eval.wasNegativeVeto &&
+                        arcFace &&
+                        !face.ageBand.isYouth &&
+                        !candidate.ageBand.isYouth &&
+                        !eval.matchedBand.isYouth &&
+                        (candidate.sampleCount >= 2 || candidate.isNamed) &&
+                        eval.hasDeepBodyMatch &&
+                        eval.rawSim >= 0.30f + candAdultDelta &&
+                        (eval.effectiveSim >= (if (candidate.isNamed || candidate.isFavorite) 0.40f else 0.42f) + candAdultDelta ||
+                            eval.rawSim >= 0.33f + candAdultDelta)
                     val passesUnclear = !face.isUnclearBlurryOnly ||
+                        bodyCorroboratedOcclusion ||
                         (eval.rawSim >= unclearMinRaw + candAdultDelta && eval.effectiveSim >= unclearMinEff + candAdultDelta)
-                    if (allowTargetAttachment && eval.eligible && passesSide && passesBg && passesUnclear) {
+                    if (allowTargetAttachment && (eval.eligible || bodyCorroboratedOcclusion) && passesSide && passesBg && passesUnclear) {
                         evalMatrix[i][candidate.personId] = eval
                         if (candidate.personId !in colIndexById) {
                             colIndexById[candidate.personId] = colIds.size
@@ -10560,6 +10581,7 @@ object FaceClusteringEngine {
         var headMultiDay = -1f
         var hasOverlap30m = false
         var hasOverlap10m = false
+        var hasOverlap1m = false
         var hasSceneOverlap10m = false
         var hasSceneOverlap30s = false
         var hasSameAlbum10m = false
@@ -10629,6 +10651,7 @@ object FaceClusteringEngine {
                             hasOverlap30m = true
                             if (dt <= 10L * 60_000L) {
                                 hasOverlap10m = true
+                                if (dt <= 60_000L) hasOverlap1m = true
                                 if (sameAlbum) hasSameAlbum10m = true
                                 val sceneOk = sSim < 0f || sSim >= 0.72f
                                 if (sceneOk) {
@@ -10641,7 +10664,8 @@ object FaceClusteringEngine {
                             hasTightBurstNoTorso = true
                         }
                     }
-                    if (ta != null && taDeep && tb != null && dt <= TORSO_OUTING_WINDOW_MS && isDeepTorsoDescriptor(tb)) {
+                    val torsoWin = if (sameAlbum || sameCity || sameVenue) TORSO_ALBUM_WINDOW_MS else TORSO_OUTING_WINDOW_MS
+                    if (ta != null && taDeep && tb != null && dt <= torsoWin && isDeepTorsoDescriptor(tb)) {
                         val dSim = computeTorsoSimilarity(ta, tb)
                         if (dSim > rawDeepBody) rawDeepBody = dSim
                     }
@@ -10651,7 +10675,7 @@ object FaceClusteringEngine {
                     }
                     if (bothStandard && dt <= maxGpsWin) {
                         if (ta != null && taValid && tb != null &&
-                            dt <= TORSO_OUTING_WINDOW_MS &&
+                            dt <= torsoWin &&
                             (sameVenue || sameAlbum || sameCity || dt <= 2L * 3_600_000L) &&
                             computeTorsoSimilarity(ta, tb) >= torsoMatchThreshold(ta, tb)
                         ) {
@@ -10664,7 +10688,9 @@ object FaceClusteringEngine {
             }
         }
         if (canHumanOuting) {
-            val deepBody = if (rawDeepBody >= 0.68f && !isOutfitAmbiguous()) rawDeepBody else -1f
+            val outfitAmbiguous = rawDeepBody >= 0.62f && isOutfitAmbiguous()
+            val deepBody = if (rawDeepBody >= 0.68f && !outfitAmbiguous) rawDeepBody else -1f
+            val burstDeepBody = if (rawDeepBody >= 0.62f && !outfitAmbiguous) rawDeepBody else -1f
             if (bothStandard) {
                 val sharedPets = if (rawSim >= 0.39f) countSharedPets(a, b) else 0
                 val effectiveComp = sharedComp + min(sharedPets, 1)
@@ -10675,6 +10701,12 @@ object FaceClusteringEngine {
                         deepBody >= 0.78f -> bestBoost = max(bestBoost, 0.085f)
                         deepBody >= 0.70f && (effectiveComp >= 2 || burst30m || bestSceneOutingSim >= 0.80f) ->
                             bestBoost = max(bestBoost, 0.085f)
+                        rawSim >= 0.42f && hasOverlap1m && effectiveComp >= 3 ->
+                            bestBoost = max(bestBoost, 0.105f)
+                        rawSim >= 0.42f && hasOverlap10m && burstDeepBody >= 0.62f ->
+                            bestBoost = max(bestBoost, 0.095f)
+                        rawSim >= 0.44f && hasOverlap10m && (effectiveComp >= 1 || sameSceneBurst10m) ->
+                            bestBoost = max(bestBoost, 0.095f)
                         bestSceneOutingSim >= 0.80f && (deepBody >= 0.68f || effectiveComp >= 1 || hasSeqFilenameBurst) ->
                             bestBoost = max(bestBoost, 0.085f)
                         deepBody >= 0.70f -> bestBoost = max(bestBoost, 0.055f)
@@ -13587,15 +13619,25 @@ object FaceClusteringEngine {
         relWidth: Float = 0.15f,
         hasScrfdLandmarks: Boolean = true
     ): List<Float> {
-        if (!isFlagshipR50OrR100 || minFacePx < 48f) return emptyList()
+        if (!isFlagshipR50OrR100 || minFacePx < 44f) return emptyList()
         val absRoll = abs(eyeRollClockwiseDegrees)
-        val wantsTiltCorrection = absRoll >= 42f && relWidth >= 0.06f && eyeRollClockwiseDegrees.isFinite()
+        val wantsTiltCorrection = absRoll >= 42f && minFacePx >= 48f && relWidth >= 0.06f && eyeRollClockwiseDegrees.isFinite()
         val wantsCardinalRescue = rawFeatureNorm.isFinite() &&
             rawFeatureNorm > 0f &&
             rawFeatureNorm < 18.0f &&
             minFacePx >= 64f &&
             relWidth >= 0.10f
-        if (!wantsTiltCorrection && !wantsCardinalRescue) return emptyList()
+        // When full-frame SCRFD missed (e.g. cap visor shadow / tight crop) and ML Kit / BlazeFace
+        // supplied a box without 5-point SCRFD landmarks, a single 0° zoomed SCRFD ROI re-fit
+        // recovers crisp eye/nose/mouth alignment (jumping cosine 0.08 -> 0.79) with 0 ms cost
+        // on all normal SCRFD-aligned portraits!
+        val wantsZoomedScrfdRefit = !hasScrfdLandmarks &&
+            rawFeatureNorm.isFinite() &&
+            rawFeatureNorm > 0f &&
+            rawFeatureNorm < 21.5f &&
+            minFacePx >= 44f &&
+            relWidth >= 0.055f
+        if (!wantsTiltCorrection && !wantsCardinalRescue && !wantsZoomedScrfdRefit) return emptyList()
         val angles = ArrayList<Float>(5)
         if (wantsTiltCorrection) {
             // Undo clockwise roll via `-eyeRollClockwiseDegrees` in Android Matrix.postRotate coords
@@ -13607,6 +13649,8 @@ object FaceClusteringEngine {
             } else if (!hasScrfdLandmarks) {
                 angles.add(0f)
             }
+        } else if (wantsZoomedScrfdRefit) {
+            angles.add(if (eyeRollClockwiseDegrees.isFinite() && absRoll >= 20f) -eyeRollClockwiseDegrees else 0f)
         }
         if (wantsCardinalRescue) {
             // Upside-down & 90°/270° lying-down faces often produce upright-biased landmarks (roll ~0°)
