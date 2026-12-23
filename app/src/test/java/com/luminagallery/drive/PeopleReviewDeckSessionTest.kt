@@ -266,4 +266,63 @@ class PeopleReviewDeckSessionTest {
             afterReject.map { it.deckKey }
         )
     }
+
+    @Test
+    fun externallyAuditedOrMergedItemsPrunedImmediatelyFromFrozenPeopleDeckAndOnReenter() {
+        val alex = person("alex", "Alex", setOf("p1", "p2", "p3"))
+        val u1 = person("u1", "", setOf("p4"))
+        val u2 = person("u2", "", setOf("p5"))
+        val bob = person("bob", "Bob", setOf("p6", "p7"))
+        val u3 = person("u3", "", setOf("p8"))
+
+        val mAlexU1 = mergeItem(alex, u1)
+        val mAlexU2 = mergeItem(alex, u2)
+        val mBobU3 = mergeItem(bob, u3)
+
+        var state: FrozenReviewDeckState<PeopleReviewDeckItem> = FrozenReviewDeckState()
+        state = PeopleReviewDeckEngine.onLiveCandidatesUpdated(
+            state = state,
+            liveCandidates = listOf(mAlexU1, mAlexU2, mBobU3),
+            keyOf = { it.deckKey }
+        )
+        assertEquals(3, state.activeItems.size)
+
+        // User opens Alex's folder and dismisses/combines (alex, u1): live updates MUST prune
+        // (alex, u1) immediately from the People screen top banner instead of leaving a dead card!
+        val blockedKeys = setOf(mAlexU1.deckKey)
+        state = PeopleReviewDeckEngine.onLiveCandidatesUpdated(
+            state = state,
+            liveCandidates = listOf(mAlexU2, mBobU3),
+            keyOf = { it.deckKey },
+            isInvalidated = { it.deckKey in blockedKeys }
+        )
+        assertEquals(listOf(mAlexU2.deckKey, mBobU3.deckKey), state.activeItems.map { it.deckKey })
+
+        // User returns to PeopleScreen after auditing (alex, u2) inside Alex's folder, and Bob
+        // gained a new photo: reconcileOnReenter drops (alex, u2) and refreshes Bob's count!
+        val bobUpdated = person("bob", "Bob", setOf("p6", "p7", "p9"))
+        val mBobU3Refreshed = mergeItem(bobUpdated, u3)
+        val newCard = mergeItem(alex, person("u4", "", setOf("p10")))
+        state = PeopleReviewDeckEngine.reconcileOnReenter(
+            state = state,
+            liveCandidates = listOf(mBobU3Refreshed, newCard),
+            keyOf = { it.deckKey },
+            isInvalidated = { it.deckKey == mAlexU2.deckKey }
+        )
+        assertEquals(listOf(mBobU3Refreshed.deckKey), state.activeItems.map { it.deckKey })
+        val keptMerge = state.activeItems.single() as PeopleReviewDeckItem.Merge
+        assertEquals(3, keptMerge.suggestion.target.photoCount)
+        assertEquals(1, state.pendingAvailableCount)
+
+        // If ALL active cards were audited while inside folders, returning immediately surfaces
+        // fresh remaining suggestions rather than getting stuck empty or dead.
+        state = PeopleReviewDeckEngine.reconcileOnReenter(
+            state = state,
+            liveCandidates = listOf(newCard),
+            keyOf = { it.deckKey },
+            isInvalidated = { it.deckKey == mBobU3Refreshed.deckKey }
+        )
+        assertEquals(listOf(newCard.deckKey), state.activeItems.map { it.deckKey })
+        assertFalse(state.batchCompleted)
+    }
 }

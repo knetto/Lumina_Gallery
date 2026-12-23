@@ -2441,6 +2441,12 @@ private fun PeopleReviewDeckCard(
                 label = "PeopleReviewActionSettleAlpha"
             )
             var tappedKey by remember(cardKey) { mutableStateOf<String?>(null) }
+            LaunchedEffect(tappedKey) {
+                if (tappedKey != null) {
+                    kotlinx.coroutines.delay(900L)
+                    tappedKey = null
+                }
+            }
             fun guardTap(direction: Int, action: () -> Unit) {
                 if (tappedKey == cardKey) return
                 if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < REVIEW_CARD_TAP_GUARD_MS) return
@@ -2549,6 +2555,12 @@ internal fun MergeSuggestionCard(
                 label = "MergeActionSettleAlpha"
             )
             var tappedPairKey by remember(pairKey) { mutableStateOf<String?>(null) }
+            LaunchedEffect(tappedPairKey) {
+                if (tappedPairKey != null) {
+                    kotlinx.coroutines.delay(900L)
+                    tappedPairKey = null
+                }
+            }
             fun guardTap(direction: Int, action: () -> Unit) {
                 if (tappedPairKey == pairKey) return
                 if (shownAtUptimeMs > 0L && android.os.SystemClock.uptimeMillis() - shownAtUptimeMs < REVIEW_CARD_TAP_GUARD_MS) return

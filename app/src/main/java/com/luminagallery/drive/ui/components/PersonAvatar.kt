@@ -135,7 +135,7 @@ fun PersonAvatar(
                     .size(dotSize)
                     .background(MaterialTheme.colorScheme.background, CircleShape)
                     .padding(2.dp)
-                    .background(MaterialTheme.colorScheme.error, CircleShape)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape)
                     .semantics { this.contentDescription = "Has pending reviews" }
             )
         }

@@ -3070,6 +3070,12 @@ private fun PossibleMatchesReviewSheet(
         label = "SheetMatchActionSettleAlpha"
     )
     var tappedFaceId by remember(active.faceId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(tappedFaceId) {
+        if (tappedFaceId != null) {
+            kotlinx.coroutines.delay(900L)
+            tappedFaceId = null
+        }
+    }
     fun guardMatchTap(action: () -> Unit) {
         if (tappedFaceId == active.faceId) return
         if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < REVIEW_CARD_TAP_GUARD_MS) return
@@ -3520,6 +3526,12 @@ private fun UncertainFacesReviewSheet(
         label = "UncertainActionSettleAlpha"
     )
     var tappedFaceId by remember(active.faceId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(tappedFaceId) {
+        if (tappedFaceId != null) {
+            kotlinx.coroutines.delay(900L)
+            tappedFaceId = null
+        }
+    }
     fun guardMatchTap(action: () -> Unit) {
         if (tappedFaceId == active.faceId) return
         if (activeShownAtMs > 0L && android.os.SystemClock.uptimeMillis() - activeShownAtMs < REVIEW_CARD_TAP_GUARD_MS) return

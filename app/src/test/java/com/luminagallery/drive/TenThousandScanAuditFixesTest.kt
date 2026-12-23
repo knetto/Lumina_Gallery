@@ -923,10 +923,29 @@ class TenThousandScanAuditFixesTest {
         }
         val avatarSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/components/PersonAvatar.kt").readText()
         val peopleSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/screens/people/PeopleScreen.kt").readText()
+        val vmSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/ui/screens/people/PeopleViewModel.kt").readText()
+        val srmSource = File(projectRoot, "app/src/main/java/com/luminagallery/drive/data/repository/ai/SmartRecognitionManager.kt").readText()
         assertTrue("PersonAvatar must accept hasNotificationDot parameter", avatarSource.contains("hasNotificationDot: Boolean = false"))
         assertTrue("PersonAvatar must render notification dot at Alignment.TopEnd", avatarSource.contains("Alignment.TopEnd"))
+        assertTrue(
+            "PersonAvatar notification dot must use active theme primary color instead of pink error color",
+            avatarSource.contains(".background(MaterialTheme.colorScheme.primary, CircleShape)") &&
+                !avatarSource.contains(".background(MaterialTheme.colorScheme.error, CircleShape)")
+        )
         assertTrue("PeopleScreen must pass personIdsWithPendingReviews into PersonGridCard", peopleSource.contains("uiState.personIdsWithPendingReviews"))
         assertTrue("PeopleScreen must pass hasNotificationDot to PersonAvatar", peopleSource.contains("hasNotificationDot = hasPendingReviews"))
+        assertTrue(
+            "PersonDetailViewModel must hydrate cached reviews/audits synchronously for 0ms display",
+            vmSource.contains("buildInstantInitialSnapshot") &&
+                vmSource.contains("getCachedUncertainFacesForPerson") &&
+                vmSource.contains("getCachedPossibleMatchesForPerson") &&
+                vmSource.contains("getCachedMergeHintsForPerson")
+        )
+        assertTrue(
+            "SmartRecognitionManager must guard optional crop extraction and retry transient SQLite locks on review saves",
+            srmSource.contains("withReviewWriteTransactionRetry") &&
+                srmSource.contains("sameLocationExisting")
+        )
     }
 
     // -------------------------------------------------------------------------

@@ -678,6 +678,131 @@ class SmartRecognitionManager(
     private val _reviewAuditMutationFlow = MutableStateFlow(0L)
     val reviewAuditMutationFlow: StateFlow<Long> = _reviewAuditMutationFlow.asStateFlow()
 
+    data class CachedMergeHint(
+        val targetPersonId: String,
+        val sourcePersonId: String,
+        val similarity: Float,
+        val reason: FaceClusteringEngine.MergeSuggestionReason,
+        val memoryPairKey: String?
+    )
+
+    private val cachedUncertainFacesByPerson =
+        java.util.concurrent.ConcurrentHashMap<String, List<FaceClusteringEngine.UncertainFaceMatch>>()
+    private val cachedPossibleMatchesByPerson =
+        java.util.concurrent.ConcurrentHashMap<String, List<FaceClusteringEngine.PossibleFaceMatch>>()
+    private val cachedMergeHintsByPerson =
+        java.util.concurrent.ConcurrentHashMap<String, List<CachedMergeHint>>()
+
+    fun getCachedUncertainFacesForPerson(personId: String): List<FaceClusteringEngine.UncertainFaceMatch>? =
+        cachedUncertainFacesByPerson[personId]
+
+    fun getCachedPossibleMatchesForPerson(personId: String): List<FaceClusteringEngine.PossibleFaceMatch>? =
+        cachedPossibleMatchesByPerson[personId]
+
+    fun getCachedMergeHintsForPerson(personId: String): List<CachedMergeHint>? =
+        cachedMergeHintsByPerson[personId]
+
+    fun updateCachedMergeHints(hints: List<CachedMergeHint>) {
+        val grouped = HashMap<String, MutableList<CachedMergeHint>>(hints.size * 2)
+        for (h in hints) {
+            grouped.getOrPut(h.targetPersonId) { ArrayList(4) }.add(h)
+            grouped.getOrPut(h.sourcePersonId) { ArrayList(4) }.add(h)
+        }
+        val staleKeys = cachedMergeHintsByPerson.keys.filter { it !in grouped }
+        for (k in staleKeys) cachedMergeHintsByPerson.remove(k)
+        for ((pid, list) in grouped) {
+            cachedMergeHintsByPerson[pid] = list
+        }
+    }
+
+    private fun pruneCachedUncertainFace(personId: String, faceId: String) {
+        cachedUncertainFacesByPerson.computeIfPresent(personId) { _, list ->
+            list.filterNot { it.faceId == faceId }
+        }
+    }
+
+    private fun pruneCachedPossibleMatch(
+        targetPersonId: String,
+        faceId: String,
+        itemId: String? = null,
+        sourcePersonId: String = ""
+    ) {
+        cachedPossibleMatchesByPerson.computeIfPresent(targetPersonId) { _, list ->
+            list.filterNot { m ->
+                m.faceId == faceId ||
+                    (itemId != null && m.itemId == itemId) ||
+                    (sourcePersonId.isNotBlank() && m.sourcePersonId == sourcePersonId)
+            }
+        }
+        if (itemId != null) {
+            for (pid in cachedPossibleMatchesByPerson.keys) {
+                if (pid == targetPersonId) continue
+                cachedPossibleMatchesByPerson.computeIfPresent(pid) { _, list ->
+                    list.filterNot { it.faceId == faceId }
+                }
+            }
+        }
+    }
+
+    private fun pruneCachedMergePair(
+        personIdA: String,
+        personIdB: String,
+        extraPairKeys: Collection<String> = emptyList(),
+        mergedSourceIds: Collection<String> = emptyList()
+    ) {
+        val pairKey = FaceClusteringEngine.canonicalPairKey(personIdA, personIdB)
+        val blockedMemKeys = extraPairKeys.toHashSet()
+        val removedSources = mergedSourceIds.toHashSet()
+        for (srcId in removedSources) {
+            cachedMergeHintsByPerson.remove(srcId)
+            cachedPossibleMatchesByPerson.remove(srcId)
+            cachedUncertainFacesByPerson.remove(srcId)
+        }
+        for (pid in cachedMergeHintsByPerson.keys.toList()) {
+            cachedMergeHintsByPerson.computeIfPresent(pid) { _, list ->
+                list.filterNot { h ->
+                    val pk = FaceClusteringEngine.canonicalPairKey(h.targetPersonId, h.sourcePersonId)
+                    pk == pairKey ||
+                        (h.memoryPairKey != null && h.memoryPairKey in blockedMemKeys) ||
+                        h.targetPersonId in removedSources ||
+                        h.sourcePersonId in removedSources
+                }
+            }
+        }
+        if (removedSources.isNotEmpty()) {
+            for (pid in cachedPossibleMatchesByPerson.keys.toList()) {
+                cachedPossibleMatchesByPerson.computeIfPresent(pid) { _, list ->
+                    list.filterNot { it.sourcePersonId in removedSources }
+                }
+            }
+        }
+    }
+
+    private suspend fun <T> withReviewWriteTransactionRetry(
+        maxAttempts: Int = 3,
+        block: suspend () -> T
+    ): T {
+        var attempt = 0
+        var lastError: Throwable? = null
+        while (attempt < maxAttempts) {
+            try {
+                return database.withTransaction { block() }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: android.database.sqlite.SQLiteException) {
+                val msg = e.message.orEmpty()
+                val isTransientLock = e is android.database.sqlite.SQLiteDatabaseLockedException ||
+                    msg.contains("locked", ignoreCase = true) ||
+                    msg.contains("busy", ignoreCase = true)
+                if (!isTransientLock || attempt + 1 >= maxAttempts) throw e
+                lastError = e
+                delay(120L * (attempt + 1))
+                attempt++
+            }
+        }
+        throw lastError ?: IllegalStateException("Review transaction retry exhausted")
+    }
+
     private fun bumpReviewAuditMutationEpoch(): Long {
         val next = clusterMutationEpoch.incrementAndGet()
         _reviewAuditMutationFlow.value = next
@@ -4450,6 +4575,7 @@ class SmartRecognitionManager(
                 _inFlightMergePersonIds.value = _inFlightMergePersonIds.value + targetPersonId + sourcePersonId
             }
         }
+        pruneCachedMergePair(targetPersonId, sourcePersonId, extraPairKeys, mergedSourceIds = listOf(sourcePersonId))
         if (deferActiveLearning) {
             val sent = reviewMutationChannel.trySend {
                 var ok = false
@@ -4534,10 +4660,16 @@ class SmartRecognitionManager(
             }
         }
         if (deferActiveLearning) {
+            pruneCachedPossibleMatch(targetPersonId, faceId, itemId = itemId, sourcePersonId = sourcePersonId)
             val sent = reviewMutationChannel.trySend {
                 var ok = false
                 try {
-                    ok = confirmPossibleMatchForPerson(targetPersonId, faceId, runActiveLearning = false)
+                    ok = confirmPossibleMatchForPerson(
+                        personId = targetPersonId,
+                        faceId = faceId,
+                        runActiveLearning = false,
+                        itemId = itemId
+                    )
                     if (ok) {
                         pendingDeferredSweepPersonIds.add(targetPersonId)
                     }
@@ -4562,10 +4694,15 @@ class SmartRecognitionManager(
             }
             return true
         }
+        pruneCachedPossibleMatch(targetPersonId, faceId, itemId = itemId, sourcePersonId = sourcePersonId)
         managerScope.launch(Dispatchers.IO) {
             var ok = false
             try {
-                ok = confirmPossibleMatchForPerson(targetPersonId, faceId)
+                ok = confirmPossibleMatchForPerson(
+                    personId = targetPersonId,
+                    faceId = faceId,
+                    itemId = itemId
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "confirmPossibleMatchAsync failed for $promptKey", e)
             } finally {
@@ -4598,6 +4735,7 @@ class SmartRecognitionManager(
             if (promptKey in _handledPossiblePromptKeys.value) return false
             _handledPossiblePromptKeys.value = _handledPossiblePromptKeys.value + promptKey
         }
+        pruneCachedPossibleMatch(targetPersonId, faceId)
         val executeTask: suspend () -> Unit = {
             var ok = false
             try {
@@ -4634,23 +4772,40 @@ class SmartRecognitionManager(
     fun confirmUncertainFaceAsync(
         personId: String,
         faceId: String,
-        onComplete: (() -> Unit)? = null
+        onComplete: ((Boolean) -> Unit)? = null
     ) {
+        pruneCachedUncertainFace(personId, faceId)
         reviewMutationChannel.trySend {
-            runCatching { confirmUncertainFaceForPerson(personId, faceId) }
-                .onFailure { Log.w(TAG, "confirmUncertainFaceAsync failed for $faceId", it) }
-            onComplete?.invoke()
+            val ok = try {
+                confirmUncertainFaceForPerson(personId, faceId)
+                true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w(TAG, "confirmUncertainFaceAsync failed for $faceId", e)
+                false
+            }
+            onComplete?.invoke(ok)
         }
     }
 
     fun excludeSingleFaceAsync(
         faceId: String,
-        onComplete: (() -> Unit)? = null
+        ownerPersonId: String? = null,
+        onComplete: ((Boolean) -> Unit)? = null
     ) {
+        if (ownerPersonId != null) pruneCachedUncertainFace(ownerPersonId, faceId)
         reviewMutationChannel.trySend {
-            runCatching { excludeSingleFaceDetection(faceId) }
-                .onFailure { Log.w(TAG, "excludeSingleFaceAsync failed for $faceId", it) }
-            onComplete?.invoke()
+            val ok = try {
+                excludeSingleFaceDetection(faceId)
+                true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w(TAG, "excludeSingleFaceAsync failed for $faceId", e)
+                false
+            }
+            onComplete?.invoke(ok)
         }
     }
 
@@ -4658,17 +4813,24 @@ class SmartRecognitionManager(
         faceId: String,
         targetPersonId: String?,
         newPersonName: String = "",
-        onComplete: (() -> Unit)? = null
+        ownerPersonId: String? = null,
+        onComplete: ((Boolean) -> Unit)? = null
     ) {
+        if (ownerPersonId != null) pruneCachedUncertainFace(ownerPersonId, faceId)
         reviewMutationChannel.trySend {
-            runCatching {
+            val ok = try {
                 reassignFaceToPerson(
                     faceId = faceId,
                     targetPersonId = targetPersonId,
                     newPersonName = newPersonName
-                )
-            }.onFailure { Log.w(TAG, "reassignFaceAsync failed for $faceId", it) }
-            onComplete?.invoke()
+                ) != null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w(TAG, "reassignFaceAsync failed for $faceId", e)
+                false
+            }
+            onComplete?.invoke(ok)
         }
     }
 
@@ -4681,6 +4843,7 @@ class SmartRecognitionManager(
         synchronized(_handledMergePairKeys) {
             _handledMergePairKeys.value = _handledMergePairKeys.value + key + extraPairKeys
         }
+        pruneCachedMergePair(personIdA, personIdB, extraPairKeys)
         val updated = _rejectedMergePairs.value + key + extraPairKeys
         _rejectedMergePairs.value = updated
         metaPrefs.edit().putStringSet(KEY_REJECTED_MERGE_PAIRS, updated).apply()
@@ -4690,7 +4853,7 @@ class SmartRecognitionManager(
         reviewMutationChannel.trySend {
             runCatching {
                 val now = System.currentTimeMillis()
-                database.withTransaction {
+                withReviewWriteTransactionRetry {
                     val personA = smartDao.getPersonById(personIdA)
                     val personB = smartDao.getPersonById(personIdB)
                     val memA = ensureMemoryForPersonLocked(personId = personIdA, now = now)
@@ -4769,6 +4932,9 @@ class SmartRecognitionManager(
             synchronized(frontSelfieCountsLock) { frontSelfieCountsCache = HashMap() }
             _rejectedMergePairs.value = emptySet()
             _qwenSuppressedMergePairs.value = emptySet()
+            cachedUncertainFacesByPerson.clear()
+            cachedPossibleMatchesByPerson.clear()
+            cachedMergeHintsByPerson.clear()
             synchronized(_handledMergePairKeys) {
                 _handledMergePairKeys.value = emptySet()
                 _handledPossiblePromptKeys.value = emptySet()
@@ -20785,6 +20951,7 @@ class SmartRecognitionManager(
                 maxResults = maxPerPerson,
                 precomputedCalibrations = calibrationsByKind[targetSummary.entityKind]
             )
+            cachedPossibleMatchesByPerson[targetSummary.personId] = matches
             for (m in matches) {
                 val faceKey = "${m.itemId}_${m.faceId}"
                 val targetPhotoKey = "${targetSummary.personId}_${m.itemId}"
@@ -20917,7 +21084,7 @@ class SmartRecognitionManager(
             Tuple4(cands, filteredClusterPool + extraReviewPool, excl, rej)
         }
         val targetCand = allCandidates.firstOrNull { it.personId == personId } ?: return@withContext emptyList()
-        FaceClusteringEngine.findBorderlineMatchesForPerson(
+        val matches = FaceClusteringEngine.findBorderlineMatchesForPerson(
             target = targetCand,
             allClusters = allCandidates,
             candidateFaces = facePool,
@@ -20925,6 +21092,8 @@ class SmartRecognitionManager(
             excludedPhotoIdsForTarget = excludedItemIds,
             maxResults = maxResults
         )
+        cachedPossibleMatchesByPerson[personId] = matches
+        matches
     }
 
     /**
@@ -20985,11 +21154,13 @@ class SmartRecognitionManager(
             entityKind = person.entityKind,
             maxResults = if (visibleItemIds.isEmpty()) maxResults else maxOf(maxResults * 2, 40)
         )
-        if (visibleItemIds.isEmpty()) {
+        val result = if (visibleItemIds.isEmpty()) {
             rawUncertain.take(maxResults)
         } else {
             rawUncertain.filter { it.itemId in visibleItemIds }.take(maxResults)
         }
+        cachedUncertainFacesByPerson[personId] = result
+        result
     }
 
     /**
@@ -21068,7 +21239,9 @@ class SmartRecognitionManager(
                     entityKind = person.entityKind,
                     maxResults = 40
                 )
-                if (uncertain.any { it.itemId in visibleItemIds }) {
+                val visibleUncertain = uncertain.filter { it.itemId in visibleItemIds }.take(20)
+                cachedUncertainFacesByPerson[summary.personId] = visibleUncertain
+                if (visibleUncertain.isNotEmpty()) {
                     out.add(summary.personId)
                 }
             }
@@ -21080,12 +21253,12 @@ class SmartRecognitionManager(
     suspend fun confirmUncertainFaceForPerson(personId: String, faceId: String) =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            val learnedReference = database.withTransaction {
-                val person = smartDao.getPersonById(personId) ?: return@withTransaction false
-                val face = smartDao.getFaceById(faceId) ?: return@withTransaction false
-                if (face.personId != personId || face.isExcludedByUser || face.isUserConfirmed) return@withTransaction false
+            val learnedReference = withReviewWriteTransactionRetry {
+                val person = smartDao.getPersonById(personId) ?: return@withReviewWriteTransactionRetry false
+                val face = smartDao.getFaceById(faceId) ?: return@withReviewWriteTransactionRetry false
+                if (face.personId != personId || face.isExcludedByUser || face.isUserConfirmed) return@withReviewWriteTransactionRetry false
                 val previousMemory = person.memoryId?.let { smartDao.getSavedPersonMemoryById(it) }
-                val mem = ensureMemoryForPersonLocked(personId = personId, now = now) ?: return@withTransaction false
+                val mem = ensureMemoryForPersonLocked(personId = personId, now = now) ?: return@withReviewWriteTransactionRetry false
                 smartDao.markFacesUserConfirmed(listOf(faceId))
                 val anchor = face.toSavedAnchor(
                     memoryId = mem.memoryId,
@@ -21107,7 +21280,7 @@ class SmartRecognitionManager(
                 if (face.isNoDrift || !face.qualityScore.isFinite() || face.qualityScore < 0.35f ||
                     embedding.isEmpty() || (person.centroidBlob.isNotEmpty() && face.embeddingBlob.size != person.centroidBlob.size) ||
                     embedding.any { !it.isFinite() } || embedding.all { it == 0f }
-                ) return@withTransaction false
+                ) return@withReviewWriteTransactionRetry false
                 val prototypes = FaceClusteringEngine.updatePrototypeBank(
                     existing = FaceClusteringEngine.decodePrototypes(person.prototypesBlob),
                     newEmbedding = embedding,
@@ -21130,6 +21303,7 @@ class SmartRecognitionManager(
                 }
                 true
             }
+            pruneCachedUncertainFace(personId, faceId)
             bumpReviewAuditMutationEpoch()
             if (learnedReference) {
                 promoteBackgroundMatchesForNamedPerson(personId)
@@ -21146,16 +21320,22 @@ class SmartRecognitionManager(
     suspend fun confirmPossibleMatchForPerson(
         personId: String,
         faceId: String,
-        runActiveLearning: Boolean = true
+        runActiveLearning: Boolean = true,
+        itemId: String? = null
     ): Boolean =
         withContext(Dispatchers.IO) {
             val face = smartDao.getFaceById(faceId)
+                ?: faceId.takeIf { it.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX) }
+                    ?.let { smartDao.getFaceById(it.removeSuffix(UNLINKED_BACKGROUND_FACE_SUFFIX)) }
             if (face != null) {
                 if (face.personId == personId) {
-                    val alreadyAssignedConfirmed = database.withTransaction {
-                        val person = smartDao.getPersonById(personId) ?: return@withTransaction false
-                        if (person.isHidden) return@withTransaction false
-                        smartDao.markFacesUserConfirmed(listOf(faceId))
+                    val alreadyAssignedConfirmed = withReviewWriteTransactionRetry {
+                        val person = smartDao.getPersonById(personId) ?: return@withReviewWriteTransactionRetry false
+                        if (person.isHidden) return@withReviewWriteTransactionRetry false
+                        if (face.isExcludedByUser) {
+                            smartDao.reassignSingleFace(face.faceId, personId)
+                        }
+                        smartDao.markFacesUserConfirmed(listOf(face.faceId))
                         val now = System.currentTimeMillis()
                         val mem = ensureMemoryForPersonLocked(personId = personId, now = now)
                         if (mem != null) {
@@ -21172,6 +21352,7 @@ class SmartRecognitionManager(
                         true
                     }
                     if (alreadyAssignedConfirmed) {
+                        pruneCachedPossibleMatch(personId, faceId, itemId = face.itemId)
                         bumpReviewAuditMutationEpoch()
                         if (runActiveLearning) {
                             runActiveLearningSweepForPerson(personId)
@@ -21180,54 +21361,111 @@ class SmartRecognitionManager(
                     }
                     return@withContext alreadyAssignedConfirmed
                 }
-                return@withContext reassignFaceToPerson(
-                    faceId = faceId,
+                val reassigned = reassignFaceToPerson(
+                    faceId = face.faceId,
                     targetPersonId = personId,
                     recordNegativeOnSource = false,
                     runActiveLearning = runActiveLearning
                 ) != null
+                if (reassigned) {
+                    pruneCachedPossibleMatch(personId, faceId, itemId = face.itemId, sourcePersonId = face.personId.orEmpty())
+                }
+                return@withContext reassigned
             }
-            val bg = smartDao.getBackgroundFaceMemoryById(faceId) ?: return@withContext false
+            val bg = smartDao.getBackgroundFaceMemoryById(faceId)
+            if (bg == null) {
+                // Idempotent fallback: if a background cameo sweep or prior tap already promoted
+                // this face into `personId` on the same photo, treat it as saved instead of erroring!
+                val alreadyInPhoto = itemId != null && smartDao.getFacesForPhotos(listOf(itemId)).any {
+                    it.personId == personId && !it.isExcludedByUser
+                }
+                if (alreadyInPhoto) {
+                    pruneCachedPossibleMatch(personId, faceId, itemId = itemId)
+                }
+                return@withContext alreadyInPhoto
+            }
             val targetBefore = smartDao.getPersonById(personId) ?: return@withContext false
             if (targetBefore.isHidden || targetBefore.isPet) return@withContext false
 
             val now = System.currentTimeMillis()
             val promotedFaceId = "${bg.itemId}_bgc_${UUID.randomUUID().toString().take(8)}"
+            // Optional avatar crop extraction must NEVER abort saving the SQLite match if the
+            // photo is on Drive, moved, or fails bitmap decode!
             var cropPath: String? = null
-            val localItem = runCatching {
-                localMediaRepository.getCachedAllMedia().firstOrNull { it.id == bg.itemId }
-            }.getOrNull()
-            val bmp = localItem?.let { decodeScanBitmap(it) }
-            if (bmp != null) {
-                try {
-                    val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
-                        source = bmp,
-                        bboxLeft = bg.bboxLeft,
-                        bboxTop = bg.bboxTop,
-                        bboxRight = bg.bboxRight,
-                        bboxBottom = bg.bboxBottom
-                    )
-                    if (crop != null) {
-                        try {
-                            cropPath = faceEngine.saveAvatarBitmap(crop, "${promotedFaceId}_v2")
-                        } finally {
-                            crop.recycle()
+            runCatching {
+                val localItem = localMediaRepository.getCachedAllMedia().firstOrNull { it.id == bg.itemId }
+                val bmp = localItem?.let { decodeScanBitmap(it) }
+                if (bmp != null) {
+                    try {
+                        val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
+                            source = bmp,
+                            bboxLeft = bg.bboxLeft,
+                            bboxTop = bg.bboxTop,
+                            bboxRight = bg.bboxRight,
+                            bboxBottom = bg.bboxBottom
+                        )
+                        if (crop != null) {
+                            try {
+                                cropPath = faceEngine.saveAvatarBitmap(crop, "${promotedFaceId}_v2")
+                            } finally {
+                                crop.recycle()
+                            }
                         }
+                    } finally {
+                        bmp.recycle()
                     }
-                } finally {
-                    bmp.recycle()
                 }
+            }.onFailure { err ->
+                Log.w(TAG, "confirmPossibleMatchForPerson: optional avatar crop failed for ${bg.bgFaceId}", err)
             }
 
             var committedCropPath: String? = null
-            val committed = database.withTransaction {
-                val liveTarget = smartDao.getPersonById(personId) ?: return@withTransaction false
-                if (liveTarget.isHidden || liveTarget.isPet) return@withTransaction false
+            val committed = withReviewWriteTransactionRetry {
+                val liveTarget = smartDao.getPersonById(personId) ?: return@withReviewWriteTransactionRetry false
+                if (liveTarget.isHidden || liveTarget.isPet) return@withReviewWriteTransactionRetry false
                 val existingFaces = smartDao.getFacesForPhotos(listOf(bg.itemId))
-                if (existingFaces.any { it.personId == personId && !it.isExcludedByUser }) {
-                    return@withTransaction false
-                }
                 val bgBox = PersonMemoryEngine.FaceBox(bg.bboxLeft, bg.bboxTop, bg.bboxRight, bg.bboxBottom)
+                val duplicateBgIds = smartDao.getBackgroundFaceMemoriesForItem(bg.itemId)
+                    .filter { r ->
+                        r.bgFaceId == bg.bgFaceId || PersonMemoryEngine.isSameFaceLocation(
+                            bgBox,
+                            PersonMemoryEngine.FaceBox(r.bboxLeft, r.bboxTop, r.bboxRight, r.bboxBottom),
+                            singleFaceInPhoto = false
+                        )
+                    }
+                    .map { it.bgFaceId }
+                    .ifEmpty { listOf(bg.bgFaceId) }
+
+                // If `personId` ALREADY has a confirmed/active face at the exact same location
+                // in this photo, confirm it and clean up the redundant `background_face_memory` row
+                // cleanly (idempotent success!). If `personId` only appears at a DIFFERENT location
+                // (e.g. multi-panel collage), still promote this distinct face cleanly!
+                val sameLocationExisting = existingFaces.firstOrNull { existing ->
+                    existing.personId == personId &&
+                        !existing.isExcludedByUser &&
+                        PersonMemoryEngine.isSameFaceLocation(
+                            bgBox,
+                            PersonMemoryEngine.FaceBox(existing.bboxLeft, existing.bboxTop, existing.bboxRight, existing.bboxBottom),
+                            singleFaceInPhoto = false
+                        )
+                }
+                if (sameLocationExisting != null) {
+                    smartDao.markFacesUserConfirmed(listOf(sameLocationExisting.faceId))
+                    smartDao.deleteBackgroundFaceMemoriesByIds(duplicateBgIds)
+                    committedCropPath = sameLocationExisting.cropPath
+                    val mem = ensureMemoryForPersonLocked(personId = personId, now = now)
+                    if (mem != null) {
+                        val anchor = sameLocationExisting.toSavedAnchor(
+                            memoryId = mem.memoryId,
+                            originGroupId = "bg_confirmed_${sameLocationExisting.faceId}",
+                            isUserAssigned = true,
+                            isExcluded = false,
+                            now = now
+                        )
+                        mergeAnchorsForMemoryLocked(mem.memoryId, mem, listOf(anchor))
+                    }
+                    return@withReviewWriteTransactionRetry true
+                }
                 val overlappingUnlinked = existingFaces.firstOrNull { existing ->
                     !isPetFaceId(existing.faceId) &&
                         !existing.isExcludedByUser &&
@@ -21270,16 +21508,6 @@ class SmartRecognitionManager(
                     )
                 }
                 committedCropPath = committedFace.cropPath
-                val duplicateBgIds = smartDao.getBackgroundFaceMemoriesForItem(bg.itemId)
-                    .filter { r ->
-                        r.bgFaceId == bg.bgFaceId || PersonMemoryEngine.isSameFaceLocation(
-                            bgBox,
-                            PersonMemoryEngine.FaceBox(r.bboxLeft, r.bboxTop, r.bboxRight, r.bboxBottom),
-                            singleFaceInPhoto = false
-                        )
-                    }
-                    .map { it.bgFaceId }
-                    .ifEmpty { listOf(bg.bgFaceId) }
                 smartDao.upsertFaces(listOf(committedFace))
                 smartDao.deleteBackgroundFaceMemoriesByIds(duplicateBgIds)
                 smartDao.refreshHumanFaceCounts(listOf(bg.itemId))
@@ -21324,6 +21552,7 @@ class SmartRecognitionManager(
             if (!committed) {
                 return@withContext false
             }
+            pruneCachedPossibleMatch(personId, faceId, itemId = bg.itemId)
             bumpReviewAuditMutationEpoch()
             if (runActiveLearning) {
                 runActiveLearningSweepForPerson(personId)
@@ -21340,18 +21569,20 @@ class SmartRecognitionManager(
     suspend fun rejectPossibleMatchForPerson(personId: String, faceId: String) =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            database.withTransaction {
-                val person = smartDao.getPersonById(personId) ?: return@withTransaction
+            withReviewWriteTransactionRetry {
+                val person = smartDao.getPersonById(personId) ?: return@withReviewWriteTransactionRetry
                 val face = smartDao.getFaceById(faceId)
+                    ?: faceId.takeIf { it.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX) }
+                        ?.let { smartDao.getFaceById(it.removeSuffix(UNLINKED_BACKGROUND_FACE_SUFFIX)) }
                 val bg = if (face == null) smartDao.getBackgroundFaceMemoryById(faceId) else null
-                if (face == null && bg == null) return@withTransaction
-                if (face != null && face.isExcludedByUser) return@withTransaction
+                if (face == null && bg == null) return@withReviewWriteTransactionRetry
+                if (face != null && face.isExcludedByUser) return@withReviewWriteTransactionRetry
                 if (face != null && face.personId == personId) {
                     smartDao.upsertFaces(listOf(face.copy(personId = null, isUserConfirmed = false)))
                     recalculateClusterAfterRemoval(personId)
                 }
-                val embBlob = face?.embeddingBlob ?: bg?.embeddingBlob ?: return@withTransaction
-                val itemId = face?.itemId ?: bg?.itemId ?: return@withTransaction
+                val embBlob = face?.embeddingBlob ?: bg?.embeddingBlob ?: return@withReviewWriteTransactionRetry
+                val itemId = face?.itemId ?: bg?.itemId ?: return@withReviewWriteTransactionRetry
                 val bLeft = face?.bboxLeft ?: bg?.bboxLeft ?: 0f
                 val bTop = face?.bboxTop ?: bg?.bboxTop ?: 0f
                 val bRight = face?.bboxRight ?: bg?.bboxRight ?: 0f
@@ -21385,6 +21616,7 @@ class SmartRecognitionManager(
                     }
                 }
             }
+            pruneCachedPossibleMatch(personId, faceId)
             bumpReviewAuditMutationEpoch()
         }
 
@@ -23600,7 +23832,8 @@ class SmartRecognitionManager(
                 }
             }
         }
-        clusterMutationEpoch.incrementAndGet()
+        cachedMergeHintsByPerson.remove(personId)
+        bumpReviewAuditMutationEpoch()
         if (clean.isNotEmpty()) promoteBackgroundMatchesForNamedPerson(personId) else 0
     }
 
@@ -23629,7 +23862,12 @@ class SmartRecognitionManager(
                 }
             }
         }
-        clusterMutationEpoch.incrementAndGet()
+        if (hidden) {
+            cachedMergeHintsByPerson.remove(personId)
+            cachedPossibleMatchesByPerson.remove(personId)
+            cachedUncertainFacesByPerson.remove(personId)
+        }
+        bumpReviewAuditMutationEpoch()
     }
 
     suspend fun togglePersonFavorite(personId: String) = withContext(Dispatchers.IO) {
@@ -23725,14 +23963,14 @@ class SmartRecognitionManager(
         val now = System.currentTimeMillis()
         val dupCropPathsToDelete = ArrayList<String>()
         var mergedSourceCount = 0
-        database.withTransaction {
-            val target = smartDao.getPersonById(targetPersonId) ?: return@withTransaction
+        withReviewWriteTransactionRetry {
+            val target = smartDao.getPersonById(targetPersonId) ?: return@withReviewWriteTransactionRetry
             // Never mix humans and pets, while ALLOWING cross-species pet merges (e.g. a Cat
             // misclassified as Dog merged cleanly into the right Cat!).
             val sourceEntities = sourcesToMerge
                 .mapNotNull { smartDao.getPersonById(it) }
                 .filter { it.isPet == target.isPet }
-            if (sourceEntities.isEmpty()) return@withTransaction
+            if (sourceEntities.isEmpty()) return@withReviewWriteTransactionRetry
             val validSourceIds = sourceEntities.map { it.personId }
             mergedSourceCount = validSourceIds.size
 
@@ -24113,6 +24351,12 @@ class SmartRecognitionManager(
                 )
             )
             bumpReviewAuditMutationEpoch()
+        }
+        if (mergedSourceCount > 0) {
+            for (srcId in sourcesToMerge) {
+                pruneCachedMergePair(targetPersonId, srcId, mergedSourceIds = listOf(srcId))
+            }
+            cachedUncertainFacesByPerson.remove(targetPersonId)
         }
         if (dupCropPathsToDelete.isNotEmpty()) {
             val referenced = dupCropPathsToDelete.chunked(400).flatMap { smartDao.getReferencedCropPaths(it) }.toHashSet()
@@ -24542,16 +24786,27 @@ class SmartRecognitionManager(
         val cleanNewName = newPersonName.trim()
         var resolvedDestIdForSweep: String? = null
         var splitRejectedPairKey: String? = null
-        database.withTransaction {
-            val face = smartDao.getFaceById(faceId) ?: return@withTransaction
+        var resolvedOldPersonIdForCache: String? = null
+        withReviewWriteTransactionRetry {
+            val face = smartDao.getFaceById(faceId)
+                ?: faceId.takeIf { it.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX) }
+                    ?.let { smartDao.getFaceById(it.removeSuffix(UNLINKED_BACKGROUND_FACE_SUFFIX)) }
+                ?: return@withReviewWriteTransactionRetry
+            val resolvedFaceId = face.faceId
             val oldPersonId = face.personId
+            resolvedOldPersonIdForCache = oldPersonId
             val oldPersonBefore = oldPersonId?.let { smartDao.getPersonById(it) }
-            val sourceKind = oldPersonBefore?.entityKind ?: PersonClusterEntity.KIND_HUMAN
-            val sourceIsPet = sourceKind != PersonClusterEntity.KIND_HUMAN
-
             val explicitTarget = targetPersonId?.let { smartDao.getPersonById(it) }
+            val sourceIsPet = oldPersonBefore?.isPet ?: isPetFaceId(resolvedFaceId)
+            val sourceKind = oldPersonBefore?.entityKind
+                ?: if (sourceIsPet) {
+                    explicitTarget?.entityKind ?: PersonClusterEntity.KIND_PET_DOG
+                } else {
+                    PersonClusterEntity.KIND_HUMAN
+                }
+
             if (targetPersonId != null && (explicitTarget == null || explicitTarget.isPet != sourceIsPet)) {
-                return@withTransaction
+                return@withReviewWriteTransactionRetry
             }
             val matchedByName = if (explicitTarget == null && cleanNewName.isNotEmpty()) {
                 smartDao.getAllPersons().firstOrNull {
@@ -24580,7 +24835,7 @@ class SmartRecognitionManager(
             if (destClusterExisting == null && (isBodyOnlyFaceId(effectiveFace.faceId) ||
                     (effectiveFace.embeddingBlob.isEmpty() && !effectiveFace.faceId.contains("_manual_")))
             ) {
-                return@withTransaction
+                return@withReviewWriteTransactionRetry
             }
 
             val destId = destClusterExisting?.personId ?: run {
@@ -24602,10 +24857,10 @@ class SmartRecognitionManager(
                 )
                 createdId
             }
-            val targetFaceId = if (faceId.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX)) {
-                val cleanId = faceId.removeSuffix(UNLINKED_BACKGROUND_FACE_SUFFIX)
-                smartDao.deleteFacesByIds(listOf(faceId))
-                smartDao.upsertFaces(listOf(face.copy(faceId = cleanId, personId = destId, isUserConfirmed = true)))
+            val targetFaceId = if (resolvedFaceId.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX)) {
+                val cleanId = resolvedFaceId.removeSuffix(UNLINKED_BACKGROUND_FACE_SUFFIX)
+                smartDao.deleteFacesByIds(listOf(resolvedFaceId))
+                smartDao.upsertFaces(listOf(effectiveFace.copy(faceId = cleanId, personId = destId, isUserConfirmed = true, isExcludedByUser = false)))
                 val faceBox = PersonMemoryEngine.FaceBox(face.bboxLeft, face.bboxTop, face.bboxRight, face.bboxBottom)
                 val staleBgs = smartDao.getBackgroundFaceMemoriesForItem(face.itemId)
                     .filter { bg ->
@@ -24619,11 +24874,11 @@ class SmartRecognitionManager(
                 if (staleBgs.isNotEmpty()) smartDao.deleteBackgroundFaceMemoriesByIds(staleBgs)
                 cleanId
             } else {
-                smartDao.reassignSingleFace(faceId, destId)
-                smartDao.markFacesUserConfirmed(listOf(faceId))
-                faceId
+                smartDao.reassignSingleFace(resolvedFaceId, destId)
+                smartDao.markFacesUserConfirmed(listOf(resolvedFaceId))
+                resolvedFaceId
             }
-            if (targetFaceId != faceId) {
+            if (targetFaceId != resolvedFaceId) {
                 smartDao.refreshHumanFaceCounts(listOf(face.itemId))
             }
             if (isCrossSpeciesPetMove) {
@@ -24740,8 +24995,8 @@ class SmartRecognitionManager(
                 val destFaceAnchors = smartDao.getFacesForPerson(destId).map { f ->
                     f.toSavedAnchor(
                         memoryId = destMemId,
-                        originGroupId = if (f.faceId == face.faceId) "reassigned_${face.faceId}" else destId,
-                        isUserAssigned = f.faceId == face.faceId,
+                        originGroupId = if (f.faceId == targetFaceId) "reassigned_$targetFaceId" else destId,
+                        isUserAssigned = f.faceId == targetFaceId,
                         isExcluded = false,
                         now = now
                     )
@@ -24777,7 +25032,11 @@ class SmartRecognitionManager(
             _rejectedMergePairs.value = updated
             metaPrefs.edit().putStringSet(KEY_REJECTED_MERGE_PAIRS, updated).apply()
         }
-        if (resolvedDestIdForSweep != null) bumpReviewAuditMutationEpoch()
+        if (resolvedDestIdForSweep != null) {
+            resolvedOldPersonIdForCache?.let { pruneCachedUncertainFace(it, faceId) }
+            pruneCachedPossibleMatch(resolvedDestIdForSweep, faceId)
+            bumpReviewAuditMutationEpoch()
+        }
         if (runActiveLearning) {
             resolvedDestIdForSweep?.let {
                 runActiveLearningSweepForPerson(
@@ -27285,9 +27544,11 @@ class SmartRecognitionManager(
      */
     suspend fun excludeSingleFaceDetection(faceId: String) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        database.withTransaction {
-            val face = smartDao.getFaceById(faceId) ?: return@withTransaction
+        var excludedOwnerId: String? = null
+        withReviewWriteTransactionRetry {
+            val face = smartDao.getFaceById(faceId) ?: return@withReviewWriteTransactionRetry
             val oldPersonId = face.personId
+            excludedOwnerId = oldPersonId
             val oldPerson = oldPersonId?.let { smartDao.getPersonById(it) }
             smartDao.excludeFaceFromPerson(faceId)
             smartDao.refreshHumanFaceCounts(listOf(face.itemId))
@@ -27338,6 +27599,7 @@ class SmartRecognitionManager(
                 }
             }
         }
+        excludedOwnerId?.let { pruneCachedUncertainFace(it, faceId) }
         bumpReviewAuditMutationEpoch()
     }
 
