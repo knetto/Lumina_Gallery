@@ -553,4 +553,259 @@ class AuditSwarmRegressionTest {
         assertTrue("Chord-pruned merge suggestions should complete quickly (< 2500 ms), took ${mergeMs}ms", mergeMs < 2500.0)
         assertTrue("Zero-alloc candidate evaluation should complete quickly (< 2500 ms), took ${evalMs}ms", evalMs < 2500.0)
     }
+
+    // Helper: builds a realistic 1,760-d Pet Re-ID v2 Hybrid Cat vector with controlled coat,
+    // spatial, OpenNoodle-B (512-d) and MegaDescriptor-B (1,024-d) slices.
+    private fun buildPetV2CatVector(
+        coat: FloatArray,
+        spatial: FloatArray,
+        openNoodle: FloatArray,
+        megaB: FloatArray
+    ): FloatArray {
+        val out = FloatArray(PetRecognitionEngine.PET_V2_HYBRID_EMBEDDING_DIM)
+        val cN = FaceClusteringEngine.l2Normalize(coat)
+        val sN = FaceClusteringEngine.l2Normalize(spatial)
+        val onN = FaceClusteringEngine.l2Normalize(openNoodle)
+        val mbN = FaceClusteringEngine.l2Normalize(megaB)
+        // Match PetRecognitionEngine.buildDeepPetEmbedding Pet V2 Cat weights:
+        // wVisual=0.955 (50/50 ON+MB energy), wCoat=0.215, wSpatial=0.200
+        val wCoat = 0.215f
+        val wSpatial = 0.200f
+        val wVis = 0.955f
+        val halfSqrt = kotlin.math.sqrt(0.5f)
+        for (i in 0 until PetRecognitionEngine.PET_COAT_SLOTS) out[PetRecognitionEngine.PET_BREED_SLOTS + i] = cN[i] * wCoat
+        val spOff = PetRecognitionEngine.PET_BREED_SLOTS + PetRecognitionEngine.PET_COAT_SLOTS
+        for (i in 0 until PetRecognitionEngine.PET_SPATIAL_SLOTS) out[spOff + i] = sN[i] * wSpatial
+        val onOff = PetRecognitionEngine.PET_EMBEDDING_DIM
+        for (i in 0 until PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS) out[onOff + i] = onN[i] * wVis * halfSqrt
+        val mbOff = onOff + PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS
+        for (i in 0 until PetRecognitionEngine.PET_MEGADESCRIPTOR_B_VISUAL_SLOTS) out[mbOff + i] = mbN[i] * wVis * halfSqrt
+        return FaceClusteringEngine.l2Normalize(out)
+    }
+
+    // 14. Two distinct bicolor household cats (black-and-white tuxedo vs brown-tabby-and-white,
+    //     sharing ~0.88 CIE-LAB coat & ~0.90 spatial cosine and ~0.42 centroid cosine) MUST NEVER
+    //     merge in Pet V2 graph consolidation — neither without head embeddings NOR with heads!
+    @Test
+    fun petV2BicolorCats_neverMergeWithoutOrWithHeads_whileCurledSingletonReunites() {
+        val rng = Random(20261223L)
+        val baseCoat = randUnit(rng, PetRecognitionEngine.PET_COAT_SLOTS)
+        val baseSpatial = randUnit(rng, PetRecognitionEngine.PET_SPATIAL_SLOTS)
+        val tuxCoat = atCosine(baseCoat, randUnit(rng, baseCoat.size), 0.88f)
+        val tabCoat = baseCoat
+        val tuxSpatial = atCosine(baseSpatial, randUnit(rng, baseSpatial.size), 0.90f)
+        val tabSpatial = baseSpatial
+
+        val tabOnBase = randUnit(rng, PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS)
+        val tabMbBase = randUnit(rng, PetRecognitionEngine.PET_MEGADESCRIPTOR_B_VISUAL_SLOTS)
+        // Match real observed TUX vs TAB cross-cat visual centroid cosine (~0.38)
+        val tuxOnBase = atCosine(tabOnBase, randUnit(rng, tabOnBase.size), 0.38f)
+        val tuxMbBase = atCosine(tabMbBase, randUnit(rng, tabMbBase.size), 0.38f)
+
+        fun makeMember(coat: FloatArray, spatial: FloatArray, onBase: FloatArray, mbBase: FloatArray, onSim: Float, mbSim: Float): FloatArray =
+            buildPetV2CatVector(
+                coat = atCosine(coat, randUnit(rng, coat.size), 0.96f),
+                spatial = atCosine(spatial, randUnit(rng, spatial.size), 0.96f),
+                openNoodle = atCosine(onBase, randUnit(rng, onBase.size), onSim),
+                megaB = atCosine(mbBase, randUnit(rng, mbBase.size), mbSim)
+            )
+
+        val tuxMembers = List(3) { makeMember(tuxCoat, tuxSpatial, tuxOnBase, tuxMbBase, 0.78f, 0.72f) }
+        val tabMembers = List(4) { makeMember(tabCoat, tabSpatial, tabOnBase, tabMbBase, 0.78f, 0.72f) }
+        val tuxCent = FaceClusteringEngine.averageNormalizedEmbeddings(tuxMembers)
+        val tabCent = FaceClusteringEngine.averageNormalizedEmbeddings(tabMembers)
+
+        // Verify test faithfully reproduces the real phone's exact failure geometry (~0.42 centroid, ~0.88 coat)
+        val crossCentSim = FaceClusteringEngine.cosineSimilarity(tuxCent, tabCent)
+        val crossComp = PetRecognitionEngine.computePetAppearanceComponents(tuxCent, tabCent)
+        assertTrue("Cross-cat centroid should land in [0.36..0.46], got $crossCentSim", crossCentSim in 0.36f..0.46f)
+        assertTrue("Bicolor coat similarity should be >= 0.85, got ${crossComp.coatSim}", (crossComp.coatSim ?: 0f) >= 0.85f)
+
+        val tuxNoHead = ClusterCandidate(
+            personId = "cat_tux", centroid = tuxCent, sampleCount = 3,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            prototypes = tuxMembers.map { FacePrototype(it) },
+            exemplarEmbeddings = tuxMembers,
+            photoIds = setOf("p_tux_1", "p_tux_2", "p_tux_3")
+        )
+        val tabNoHead = ClusterCandidate(
+            personId = "cat_tab", centroid = tabCent, sampleCount = 4,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            prototypes = tabMembers.map { FacePrototype(it) },
+            exemplarEmbeddings = tabMembers,
+            photoIds = setOf("p_tab_1", "p_tab_2", "p_tab_3", "p_tab_4")
+        )
+
+        // 1. Headless (e.g. RTMPose unavailable): MUST NOT merge!
+        val groupsHeadless = FaceClusteringEngine.findGlobalGraphConsolidationGroups(
+            clusters = listOf(tuxNoHead, tabNoHead),
+            rejectedPairs = emptySet()
+        )
+        assertTrue(
+            "Headless Tuxedo + Tabby multi-photo cats must NEVER merge (got $groupsHeadless)",
+            groupsHeadless.isEmpty()
+        )
+
+        // 2. With aligned RTMPose OpenNoodle-B heads EVEN at worst-case cross-cat centroid inflation
+        //    (headSim = 0.432, coat = 0.88, rawCent ~ 0.435): MUST NEVER merge!
+        val tabHead = randUnit(rng, PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS)
+        val tuxHead = atCosine(tabHead, randUnit(rng, tabHead.size), 0.432f)
+        val groupsWithHeads = FaceClusteringEngine.findGlobalGraphConsolidationGroups(
+            clusters = listOf(
+                tuxNoHead.copy(petHeadCentroid = tuxHead),
+                tabNoHead.copy(petHeadCentroid = tabHead)
+            ),
+            rejectedPairs = emptySet()
+        )
+        assertTrue(
+            "Aligned-head Tuxedo + Tabby cats (headSim=0.432) must NEVER merge (got $groupsWithHeads)",
+            groupsWithHeads.isEmpty()
+        )
+
+        // 3. Genuine 1-photo extreme close-up of Tabby (lower whole-body raw ~ 0.36, strong aligned
+        //    head = 0.61) reunites cleanly with Tabby without ever touching Tuxedo!
+        val closeupTab = makeMember(tabCoat, tabSpatial, tabOnBase, tabMbBase, 0.40f, 0.32f)
+        val closeupHead = atCosine(tabHead, randUnit(rng, tabHead.size), 0.61f)
+        val closeupSingleton = ClusterCandidate(
+            personId = "cat_tab_closeup", centroid = closeupTab, sampleCount = 1,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            prototypes = listOf(FacePrototype(closeupTab)),
+            exemplarEmbeddings = listOf(closeupTab),
+            photoIds = setOf("p_tab_closeup"),
+            petHeadCentroid = closeupHead
+        )
+        val groupsWithCloseup = FaceClusteringEngine.findGlobalGraphConsolidationGroups(
+            clusters = listOf(
+                tuxNoHead.copy(petHeadCentroid = tuxHead),
+                tabNoHead.copy(petHeadCentroid = tabHead),
+                closeupSingleton
+            ),
+            rejectedPairs = emptySet()
+        )
+        assertEquals("Extreme close-up Tabby singleton (headSim=0.61) should reunite cleanly with Tabby only", 1, groupsWithCloseup.size)
+        assertEquals("cat_tab", groupsWithCloseup.first().targetPersonId)
+        assertEquals(listOf("cat_tab_closeup"), groupsWithCloseup.first().sourcePersonIds)
+
+        // 4. Genuine 1-photo curled-up headless Tabby singleton (raw ~ 0.43, ON ~ 0.45, MB ~ 0.38, coat ~ 0.94)
+        //    reunites cleanly with Tabby without ever touching Tuxedo!
+        val curledTab = makeMember(tabCoat, tabSpatial, tabOnBase, tabMbBase, 0.48f, 0.42f)
+        val curledSingleton = ClusterCandidate(
+            personId = "cat_tab_curled", centroid = curledTab, sampleCount = 1,
+            entityKind = PersonClusterEntity.KIND_PET_CAT,
+            prototypes = listOf(FacePrototype(curledTab)),
+            exemplarEmbeddings = listOf(curledTab),
+            photoIds = setOf("p_tab_curled")
+        )
+        val groupsWithCurled = FaceClusteringEngine.findGlobalGraphConsolidationGroups(
+            clusters = listOf(
+                tuxNoHead.copy(petHeadCentroid = tuxHead),
+                tabNoHead.copy(petHeadCentroid = tabHead),
+                curledSingleton
+            ),
+            rejectedPairs = emptySet()
+        )
+        assertEquals("Curled Tabby singleton should reunite cleanly with Tabby only", 1, groupsWithCurled.size)
+        assertEquals("cat_tab", groupsWithCurled.first().targetPersonId)
+        assertEquals(listOf("cat_tab_curled"), groupsWithCurled.first().sourcePersonIds)
+    }
+
+    // 15. findBimodalCatClusterSplit auto-splits a merged Pet V2 (1,760-d) two-cat cluster even
+    //     when both bicolor cats share ~0.88 coat similarity, while NEVER splitting a single cat!
+    @Test
+    fun petV2BimodalCatSplit_splitsMergedBicolorCats_andSparesSingleCat() {
+        val rng = Random(20261224L)
+        val sharedCoat = randUnit(rng, PetRecognitionEngine.PET_COAT_SLOTS)
+        val sharedSpatial = randUnit(rng, PetRecognitionEngine.PET_SPATIAL_SLOTS)
+        val tuxCoat = atCosine(sharedCoat, randUnit(rng, sharedCoat.size), 0.88f)
+        val tabOn = randUnit(rng, PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS)
+        val tabMb = randUnit(rng, PetRecognitionEngine.PET_MEGADESCRIPTOR_B_VISUAL_SLOTS)
+        val tuxOn = atCosine(tabOn, randUnit(rng, tabOn.size), 0.32f)
+        val tuxMb = atCosine(tabMb, randUnit(rng, tabMb.size), 0.30f)
+
+        val tuxFaces = (1..3).map { k ->
+            FaceClusteringEngine.ClusterMemberFace(
+                faceId = "tux_$k", itemId = "item_tux_$k",
+                embedding = buildPetV2CatVector(
+                    coat = atCosine(tuxCoat, randUnit(rng, tuxCoat.size), 0.96f),
+                    spatial = atCosine(sharedSpatial, randUnit(rng, sharedSpatial.size), 0.95f),
+                    openNoodle = atCosine(tuxOn, randUnit(rng, tuxOn.size), 0.78f),
+                    megaB = atCosine(tuxMb, randUnit(rng, tuxMb.size), 0.72f)
+                ),
+                qualityScore = 0.95f
+            )
+        }
+        val tabFaces = (1..5).map { k ->
+            FaceClusteringEngine.ClusterMemberFace(
+                faceId = "tab_$k", itemId = "item_tab_$k",
+                embedding = buildPetV2CatVector(
+                    coat = atCosine(sharedCoat, randUnit(rng, sharedCoat.size), 0.96f),
+                    spatial = atCosine(sharedSpatial, randUnit(rng, sharedSpatial.size), 0.95f),
+                    openNoodle = atCosine(tabOn, randUnit(rng, tabOn.size), 0.78f),
+                    megaB = atCosine(tabMb, randUnit(rng, tabMb.size), 0.72f)
+                ),
+                qualityScore = 0.95f
+            )
+        }
+
+        val split = FaceClusteringEngine.findBimodalCatClusterSplit(tuxFaces + tabFaces)
+        assertNotNull("Merged Pet V2 Tuxedo + Tabby cluster must auto-split cleanly", split)
+        assertEquals(setOf("tab_1", "tab_2", "tab_3", "tab_4", "tab_5"), split!!.first.toSet())
+        assertEquals(setOf("tux_1", "tux_2", "tux_3"), split.second.toSet())
+
+        // Single real Pet V2 cat with 6 varied angles (including 1 hard close-up) must NEVER split!
+        val singleCatFaces = tabFaces + FaceClusteringEngine.ClusterMemberFace(
+            faceId = "tab_closeup", itemId = "item_tab_closeup",
+            embedding = buildPetV2CatVector(
+                coat = atCosine(sharedCoat, randUnit(rng, sharedCoat.size), 0.85f),
+                spatial = atCosine(sharedSpatial, randUnit(rng, sharedSpatial.size), 0.85f),
+                openNoodle = atCosine(tabOn, randUnit(rng, tabOn.size), 0.55f),
+                megaB = atCosine(tabMb, randUnit(rng, tabMb.size), 0.42f)
+            ),
+            qualityScore = 0.90f
+        )
+        assertNull(
+            "Single real Pet V2 cat must NEVER be falsely split",
+            FaceClusteringEngine.findBimodalCatClusterSplit(singleCatFaces)
+        )
+    }
+
+    // 16. Qwen Pair Judge blocks Pet V2 cat auto-merge on cross-cat head disagreement or headless 0.42 rawSim
+    @Test
+    fun qwenPairJudge_blocksPetV2CatMergeOnHeadConflictOrLowHeadlessRaw() {
+        val headlessCatAt42 = QwenRoleReasonerCore.decidePairJudgeVerdict(
+            pSame = 0.92f, isPet = true, isCrossAgeOrMultiYearBridge = false,
+            rawSim = 0.42f, hasSamePhotoConflict = false, petCoatSim = 0.88f,
+            isPetV2 = true, isPetV2Dog = false, isBird = false, requireCoatVerification = true,
+            isCat = true, petHeadSim = PetRecognitionEngine.HEAD_SIM_UNAVAILABLE
+        )
+        assertEquals(
+            "Headless Pet V2 cat pair at 0.42 rawSim must NOT auto-merge via Qwen",
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            headlessCatAt42
+        )
+
+        val headConflictCat = QwenRoleReasonerCore.decidePairJudgeVerdict(
+            pSame = 0.95f, isPet = true, isCrossAgeOrMultiYearBridge = false,
+            rawSim = 0.48f, hasSamePhotoConflict = false, petCoatSim = 0.90f,
+            isPetV2 = true, isPetV2Dog = false, isBird = false, requireCoatVerification = true,
+            isCat = true, petHeadSim = 0.432f
+        )
+        assertEquals(
+            "Pet V2 cat pair with cross-cat aligned head ceiling (0.432) must NEVER auto-merge via Qwen",
+            QwenRoleReasonerCore.PairJudgeVerdict.KEEP_FOR_USER,
+            headConflictCat
+        )
+
+        val headConfirmedSameCat = QwenRoleReasonerCore.decidePairJudgeVerdict(
+            pSame = 0.90f, isPet = true, isCrossAgeOrMultiYearBridge = false,
+            rawSim = 0.43f, hasSamePhotoConflict = false, petCoatSim = 0.88f,
+            isPetV2 = true, isPetV2Dog = false, isBird = false, requireCoatVerification = true,
+            isCat = true, petHeadSim = 0.56f
+        )
+        assertEquals(
+            "Pet V2 cat pair corroborated by aligned head (0.56) + Qwen (0.90) should still auto-merge cleanly",
+            QwenRoleReasonerCore.PairJudgeVerdict.AUTO_MERGE,
+            headConfirmedSameCat
+        )
+    }
 }

@@ -11152,18 +11152,28 @@ object FaceClusteringEngine {
                 when {
                     species == PetRecognitionEngine.PetSpecies.CAT && isPetV2 -> {
                         // Flagship Pet Re-ID v2 (`1,760`-d OpenNoodle-B Q4 + MegaDescriptor-B Q4):
-                        // Both metric backbones already keep distinct domestic cats below ~0.34, so
-                        // only penalize genuine coat clashes (coatSim <= 0.52) while allowing crisp
-                        // OpenNoodle-B head + coat/spatial corroboration to bridge hard poses!
+                        // Bicolor household cats (e.g. black-and-white tuxedo vs brown-tabby-and-white)
+                        // share ~0.85-0.90 CIE-LAB coat histograms and up to ~0.432 averaged head
+                        // centroid cosine, while genuine same-cat aligned OpenNoodle-B heads stay
+                        // >= 0.493 (and >= 0.562 across multi-photo clusters / extreme close-ups)!
+                        // NEVER grant a headless coat boost between multi-photo cat clusters or below
+                        // 0.48 aligned head similarity, and penalize clear head disagreement (<= 0.40).
                         val headUnavailable = headSim <= PetRecognitionEngine.HEAD_SIM_UNAVAILABLE_GUARD
+                        val bothMultiPhoto = a.sampleCount >= 2 && b.sampleCount >= 2
+                        val onSim = comp.openNoodleSim
+                        val mbSim = comp.megaBSim
                         when {
                             comp.coatSim != null && comp.coatSim <= 0.52f && rawBest < 0.52f &&
-                                (headUnavailable || headSim < 0.44f) -> -0.065f
-                            headSim >= 0.46f && coat >= 0.48f && rawBest >= 0.40f -> 0.055f
-                            headSim >= 0.40f && coat >= 0.72f && rawBest >= 0.39f -> 0.055f
-                            coat >= 0.84f && spatial >= 0.78f && headSim >= 0.34f && rawBest >= 0.38f -> 0.065f
-                            coat >= 0.90f && spatial >= 0.88f && (headUnavailable || headSim >= 0.24f) && rawBest >= 0.39f -> 0.075f
-                            coat >= 0.875f && spatial >= 0.795f && headUnavailable && rawBest >= 0.37f -> 0.080f
+                                (headUnavailable || headSim < 0.48f) -> -0.065f
+                            !headUnavailable && headSim <= 0.40f && rawBest < 0.50f -> -0.055f
+                            headSim >= 0.58f && coat >= 0.60f && rawBest >= 0.35f -> 0.095f
+                            headSim >= 0.50f && coat >= 0.48f && rawBest >= 0.40f -> 0.065f
+                            headSim >= 0.48f && coat >= 0.72f && rawBest >= 0.39f -> 0.055f
+                            !bothMultiPhoto && headUnavailable &&
+                                coat >= 0.89f && spatial >= 0.84f &&
+                                rawBest >= 0.415f &&
+                                (onSim == null || onSim >= 0.40f) &&
+                                (mbSim == null || mbSim >= 0.30f) -> 0.048f
                             else -> 0f
                         }
                     }
@@ -13312,76 +13322,190 @@ object FaceClusteringEngine {
                 }
             }
         }
-        if (seedA < 0 || seedB < 0 || minCoat >= 0.74f) return null
-
-        // 2. Run 6 iterations of coat+visual 2-means clustering
-        var centA = units[seedA].copyOf()
-        var centB = units[seedB].copyOf()
-        var coatCentA = coatUnits[seedA]!!.copyOf()
-        var coatCentB = coatUnits[seedB]!!.copyOf()
-        val assign = IntArray(n)
-        repeat(6) {
-            val sumA = FloatArray(dim)
-            val sumB = FloatArray(dim)
-            val cSumA = FloatArray(coatLen)
-            val cSumB = FloatArray(coatLen)
-            var cntA = 0
-            var cntB = 0
-            for (i in 0 until n) {
-                val visA = dotFloat(units[i], centA)
-                val visB = dotFloat(units[i], centB)
-                val cu = coatUnits[i]
-                val sA = if (cu != null) 0.55f * dotFloat(cu, coatCentA) + 0.45f * visA else visA
-                val sB = if (cu != null) 0.55f * dotFloat(cu, coatCentB) + 0.45f * visB else visB
-                if (sA >= sB) {
-                    assign[i] = 0
-                    cntA++
-                    for (d in 0 until dim) sumA[d] += units[i][d]
-                    if (cu != null) for (k in 0 until coatLen) cSumA[k] += cu[k]
-                } else {
-                    assign[i] = 1
-                    cntB++
-                    for (d in 0 until dim) sumB[d] += units[i][d]
-                    if (cu != null) for (k in 0 until coatLen) cSumB[k] += cu[k]
+        if (seedA >= 0 && seedB >= 0 && minCoat < 0.74f) {
+            // 2. Run 6 iterations of coat+visual 2-means clustering
+            var centA = units[seedA].copyOf()
+            var centB = units[seedB].copyOf()
+            var coatCentA = coatUnits[seedA]!!.copyOf()
+            var coatCentB = coatUnits[seedB]!!.copyOf()
+            val assign = IntArray(n)
+            var coatConverged = true
+            repeat(6) {
+                if (!coatConverged) return@repeat
+                val sumA = FloatArray(dim)
+                val sumB = FloatArray(dim)
+                val cSumA = FloatArray(coatLen)
+                val cSumB = FloatArray(coatLen)
+                var cntA = 0
+                var cntB = 0
+                for (i in 0 until n) {
+                    val visA = dotFloat(units[i], centA)
+                    val visB = dotFloat(units[i], centB)
+                    val cu = coatUnits[i]
+                    val sA = if (cu != null) 0.55f * dotFloat(cu, coatCentA) + 0.45f * visA else visA
+                    val sB = if (cu != null) 0.55f * dotFloat(cu, coatCentB) + 0.45f * visB else visB
+                    if (sA >= sB) {
+                        assign[i] = 0
+                        cntA++
+                        for (d in 0 until dim) sumA[d] += units[i][d]
+                        if (cu != null) for (k in 0 until coatLen) cSumA[k] += cu[k]
+                    } else {
+                        assign[i] = 1
+                        cntB++
+                        for (d in 0 until dim) sumB[d] += units[i][d]
+                        if (cu != null) for (k in 0 until coatLen) cSumB[k] += cu[k]
+                    }
+                }
+                if (cntA < 3 || cntB < 3) {
+                    coatConverged = false
+                    return@repeat
+                }
+                centA = l2Normalize(sumA)
+                centB = l2Normalize(sumB)
+                coatCentA = l2Normalize(cSumA)
+                coatCentB = l2Normalize(cSumB)
+            }
+            if (coatConverged) {
+                val idxA = (0 until n).filter { assign[it] == 0 }
+                val idxB = (0 until n).filter { assign[it] == 1 }
+                if (idxA.size >= 3 && idxB.size >= 3 &&
+                    !(idxA.any { sameDim[it].isUserConfirmed } && idxB.any { sameDim[it].isUserConfirmed })
+                ) {
+                    val interCoat = dotFloat(coatCentA, coatCentB)
+                    val interCent = dotFloat(centA, centB)
+                    val maxInterCent = if (PetRecognitionEngine.isPetV2Embedding(dim)) 0.52f else 0.74f
+                    if (interCoat < 0.78f && interCent < maxInterCent) {
+                        fun meanCoatTo(indices: List<Int>, coatCenter: FloatArray): Float {
+                            var sum = 0f
+                            var cnt = 0
+                            for (idx in indices) {
+                                val cu = coatUnits[idx] ?: continue
+                                sum += dotFloat(cu, coatCenter)
+                                cnt++
+                            }
+                            return if (cnt > 0) sum / cnt.toFloat() else 0f
+                        }
+                        val meanCoatA = meanCoatTo(idxA, coatCentA)
+                        val meanCoatB = meanCoatTo(idxB, coatCentB)
+                        if (meanCoatA >= interCoat + 0.08f && meanCoatB >= interCoat + 0.08f) {
+                            val keepGroup = if (idxA.size >= idxB.size) idxA else idxB
+                            val splitGroup = if (idxA.size >= idxB.size) idxB else idxA
+                            return keepGroup.map { sameDim[it].faceId } to splitGroup.map { sameDim[it].faceId }
+                        }
+                    }
                 }
             }
-            if (cntA < 3 || cntB < 3) return null
-            centA = l2Normalize(sumA)
-            centB = l2Normalize(sumB)
-            coatCentA = l2Normalize(cSumA)
-            coatCentB = l2Normalize(cSumB)
         }
 
-        val idxA = (0 until n).filter { assign[it] == 0 }
-        val idxB = (0 until n).filter { assign[it] == 1 }
-        if (idxA.size < 3 || idxB.size < 3) return null
-        // Never split if user explicitly confirmed faces in BOTH halves
-        if (idxA.any { sameDim[it].isUserConfirmed } && idxB.any { sameDim[it].isUserConfirmed }) return null
-
-        val interCoat = dotFloat(coatCentA, coatCentB)
-        val interCent = dotFloat(centA, centB)
-        val maxInterCent = if (PetRecognitionEngine.isPetV2Embedding(dim)) 0.52f else 0.74f
-        if (interCoat >= 0.78f || interCent >= maxInterCent) return null
-
-        fun meanCoatTo(indices: List<Int>, coatCenter: FloatArray): Float {
-            var sum = 0f
-            var cnt = 0
-            for (idx in indices) {
-                val cu = coatUnits[idx] ?: continue
-                sum += dotFloat(cu, coatCenter)
-                cnt++
+        // 3. Pet Re-ID v2 (`1,760`-d OpenNoodle-B + MegaDescriptor-B) deep visual bimodal split:
+        //    Bicolor household cats (e.g. black-and-white tuxedo vs brown-tabby-and-white) can share
+        //    high CIE-LAB coat cosine (~0.85-0.90) while remaining completely disjoint in deep visual
+        //    metric space (interVis <= 0.44, maxCrossPair < 0.40, intraVis >= 0.60 with >= +0.18 gap)!
+        if (!PetRecognitionEngine.isPetV2HybridEmbedding(dim)) return null
+        val visStart = PetRecognitionEngine.PET_EMBEDDING_DIM
+        val visLen = dim - visStart
+        if (visLen < 256) return null
+        val visUnits = Array(n) { i ->
+            val slice = FloatArray(visLen) { k -> units[i][visStart + k] }
+            l2Normalize(slice)
+        }
+        val pairList = ArrayList<Triple<Int, Int, Float>>(n * (n - 1) / 2)
+        for (i in 0 until n) {
+            for (j in (i + 1) until n) {
+                val s = dotFloat(visUnits[i], visUnits[j])
+                if (s <= 0.28f) pairList.add(Triple(i, j, s))
             }
-            return if (cnt > 0) sum / cnt.toFloat() else 0f
         }
-        val meanCoatA = meanCoatTo(idxA, coatCentA)
-        val meanCoatB = meanCoatTo(idxB, coatCentB)
-        if (meanCoatA < interCoat + 0.08f || meanCoatB < interCoat + 0.08f) return null
+        if (pairList.isEmpty()) return null
+        pairList.sortBy { it.third }
+        // Test up to 4 diverse low-similarity seed pairs so an extreme close-up cannot trap 2-means.
+        val seedCandidates = ArrayList<Pair<Int, Int>>(4)
+        val usedSeeds = HashSet<Int>(8)
+        for ((u, v, _) in pairList) {
+            if (seedCandidates.size >= 4) break
+            if (seedCandidates.isEmpty() || (u !in usedSeeds && v !in usedSeeds)) {
+                seedCandidates.add(u to v)
+                usedSeeds.add(u)
+                usedSeeds.add(v)
+            }
+        }
+        if (seedCandidates.size < 4) {
+            for ((u, v, _) in pairList) {
+                if (seedCandidates.size >= 4) break
+                if (seedCandidates.none { it.first == u && it.second == v }) {
+                    seedCandidates.add(u to v)
+                }
+            }
+        }
 
-        val keepGroup = if (idxA.size >= idxB.size) idxA else idxB
-        val splitGroup = if (idxA.size >= idxB.size) idxB else idxA
-        val keepIds = keepGroup.map { sameDim[it].faceId }
-        val splitIds = splitGroup.map { sameDim[it].faceId }
-        return keepIds to splitIds
+        var bestMargin = -1f
+        var bestResult: Pair<List<String>, List<String>>? = null
+        val assignV = IntArray(n)
+        for ((sA, sB) in seedCandidates) {
+            var cA = visUnits[sA].copyOf()
+            var cB = visUnits[sB].copyOf()
+            var ok = true
+            repeat(8) {
+                if (!ok) return@repeat
+                val sumA = FloatArray(visLen)
+                val sumB = FloatArray(visLen)
+                var cntA = 0
+                var cntB = 0
+                for (i in 0 until n) {
+                    if (dotFloat(visUnits[i], cA) >= dotFloat(visUnits[i], cB)) {
+                        assignV[i] = 0
+                        cntA++
+                        for (d in 0 until visLen) sumA[d] += visUnits[i][d]
+                    } else {
+                        assignV[i] = 1
+                        cntB++
+                        for (d in 0 until visLen) sumB[d] += visUnits[i][d]
+                    }
+                }
+                if (cntA < 3 || cntB < 3) {
+                    ok = false
+                    return@repeat
+                }
+                cA = l2Normalize(sumA)
+                cB = l2Normalize(sumB)
+            }
+            if (!ok) continue
+            val idxA = (0 until n).filter { assignV[it] == 0 }
+            val idxB = (0 until n).filter { assignV[it] == 1 }
+            if (idxA.size < 3 || idxB.size < 3) continue
+            if (idxA.any { sameDim[it].isUserConfirmed } && idxB.any { sameDim[it].isUserConfirmed }) continue
+            val interVis = dotFloat(cA, cB)
+            if (interVis > 0.44f) continue
+            var sumA = 0f
+            for (i in idxA) sumA += dotFloat(visUnits[i], cA)
+            var sumB = 0f
+            for (i in idxB) sumB += dotFloat(visUnits[i], cB)
+            val meanA = sumA / idxA.size.toFloat()
+            val meanB = sumB / idxB.size.toFloat()
+            if (meanA < 0.60f || meanB < 0.60f) continue
+            val margin = minOf(meanA, meanB) - interVis
+            if (margin < 0.18f) continue
+            var maxCross = -1f
+            var crossSum = 0f
+            var crossCount = 0
+            for (i in idxA) {
+                for (j in idxB) {
+                    val s = dotFloat(visUnits[i], visUnits[j])
+                    if (s > maxCross) maxCross = s
+                    crossSum += s
+                    crossCount++
+                }
+            }
+            val meanCross = if (crossCount > 0) crossSum / crossCount.toFloat() else 1f
+            if (maxCross >= 0.40f || meanCross >= 0.30f) continue
+            if (margin > bestMargin) {
+                bestMargin = margin
+                val keepGroup = if (idxA.size >= idxB.size) idxA else idxB
+                val splitGroup = if (idxA.size >= idxB.size) idxB else idxA
+                bestResult = keepGroup.map { sameDim[it].faceId } to splitGroup.map { sameDim[it].faceId }
+            }
+        }
+        return bestResult
     }
 
     /**
@@ -14308,14 +14432,21 @@ object FaceClusteringEngine {
                     computeClusterPairOutingContextBoost(a, b, isHuman, effGraphSim, allClusters = kindClusters, outingIndex = outingIndex)
                 } else 0f
                 if (effGraphSim + ctxBoost >= effEdgeTh) {
-                    val petAdjRelief = if (!isHuman) {
-                        (effGraphSim - rawBestNoBoost).coerceIn(0f, 0.15f)
-                    } else 0f
                     val isPetV2Pair = !isHuman && PetRecognitionEngine.isPetV2Embedding(a.centroid.size)
                     val isPetV2Dog736 = !isHuman && PetRecognitionEngine.isPetV2DogEmbedding(a.centroid.size)
+                    val isPetV2Cat = isPetV2Pair && entityKind == PersonClusterEntity.KIND_PET_CAT
                     val isPetV2NonDog = isPetV2Pair && !isPetV2Dog736
+                    val bothMultiCat = isPetV2Cat && a.sampleCount >= 2 && b.sampleCount >= 2
+                    val petHasValidHead = pet != null && pet.headSim > PetRecognitionEngine.HEAD_SIM_UNAVAILABLE_GUARD
+                    val catStrongHeadCloseup = isPetV2Cat && !bothMultiCat && pet != null && pet.headSim >= 0.56f
+                    val petAdjRelief = if (!isHuman && (!bothMultiCat || petHasValidHead)) {
+                        (effGraphSim - rawBestNoBoost).coerceIn(0f, 0.15f)
+                    } else 0f
                     val exFloorMin = when {
                         isHuman && isArcFace512(a.centroid.size) -> 0.34f
+                        bothMultiCat -> 0.38f
+                        catStrongHeadCloseup -> 0.30f
+                        isPetV2Cat -> 0.34f
                         isPetV2NonDog -> 0.30f
                         isPetV2Pair -> 0.40f
                         else -> 0.45f
@@ -14324,7 +14455,9 @@ object FaceClusteringEngine {
                     val isAdultPair = isHuman && a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.STANDARD
                     val minCoh = when {
                         isAdultPair -> if (isArcFace512(a.centroid.size)) 0.45f else 0.55f
-                        isPetV2NonDog -> 0.32f
+                        catStrongHeadCloseup -> 0.36f
+                        isPetV2Cat -> 0.44f
+                        isPetV2NonDog -> 0.34f
                         isPetV2Pair -> 0.42f
                         !isHuman && entityKind == PersonClusterEntity.KIND_PET_BIRD -> 0.45f
                         !isHuman -> 0.52f
@@ -14595,16 +14728,33 @@ object FaceClusteringEngine {
                             (established && (!mutual || cosineSimilarity(a.centroid, b.centroid) <
                                 PetRecognitionEngine.autoConsolidateThresholdFor(a.centroid.size, species) + 0.09f))
                     }
+                    species == PetRecognitionEngine.PetSpecies.CAT && !bothHaveHeads &&
+                        PetRecognitionEngine.isDinoPetEmbedding(a.centroid.size) -> {
+                        // Mirror the dog headless guard for multi-photo cat clusters: without aligned
+                        // facial proof, two established cat clusters (e.g. tuxedo vs tabby-white on
+                        // the same furniture) MUST clear a high raw centroid floor to merge!
+                        val autoFloor = PetRecognitionEngine.autoConsolidateThresholdFor(a.centroid.size, species)
+                        val bothMulti = a.sampleCount >= 2 && b.sampleCount >= 2
+                        val rawCent = cosineSimilarity(a.centroid, b.centroid)
+                        when {
+                            !reciprocal -> true
+                            established -> !mutual || rawCent < autoFloor + 0.09f
+                            bothMulti -> !mutual || rawCent < autoFloor + 0.05f
+                            else -> !mutual && (paired[i] || paired[j])
+                        }
+                    }
                     species == PetRecognitionEngine.PetSpecies.CAT && bothHaveHeads &&
                         PetRecognitionEngine.isDinoPetEmbedding(a.centroid.size) -> {
                         val isV2Head = (a.petHeadCentroid?.size == PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS) ||
                             (a.petHeadPrototypes.firstOrNull()?.size == PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS)
                         val headExtreme = if (isV2Head) 0.68f else 0.94f
                         val headStrong = if (isV2Head) 0.56f else 0.86f
-                        val headMin = if (isV2Head) 0.42f else 0.72f
+                        val headMin = if (isV2Head) 0.48f else 0.72f
+                        val headFloorNonEst = if (isV2Head) 0.44f else 0.64f
+                        val bodyFloor = PetRecognitionEngine.autoConsolidateThresholdFor(a.centroid.size, species) + 0.09f
                         when {
                             !reciprocal -> simMat[i][j] < 1f || headPairSim < headExtreme
-                            !established -> false
+                            !established -> headPairSim < headFloorNonEst && cosineSimilarity(a.centroid, b.centroid) < bodyFloor
                             else -> {
                                 val head = headPairSim
                                 val appearance = PetRecognitionEngine.computePetAppearanceComponents(a.centroid, b.centroid)
@@ -14618,7 +14768,6 @@ object FaceClusteringEngine {
                                     mutual && head >= headStrong &&
                                         (appearance.coatSim ?: 0f) >= 0.78f && (appearance.spatialSim ?: 0f) >= 0.62f
                                 }
-                                val bodyFloor = PetRecognitionEngine.autoConsolidateThresholdFor(a.centroid.size, species) + 0.09f
                                 head < headMin || (!markings && !coatBackedMultiPoseHead && head < headExtreme &&
                                     (!mutual || cosineSimilarity(a.centroid, b.centroid) < bodyFloor))
                             }
@@ -14700,7 +14849,8 @@ object FaceClusteringEngine {
                             val petDim = kindClusters[aIdx].centroid.size
                             val petBridgeFloor = when {
                                 PetRecognitionEngine.isPetV2DogEmbedding(petDim) -> 0.50f
-                                PetRecognitionEngine.isPetV2Embedding(petDim) -> 0.30f
+                                PetRecognitionEngine.isPetV2Embedding(petDim) && entityKind == PersonClusterEntity.KIND_PET_CAT -> 0.38f
+                                PetRecognitionEngine.isPetV2Embedding(petDim) -> 0.32f
                                 PetRecognitionEngine.isHybridPetEmbedding(petDim) -> 0.48f
                                 else -> 0.56f
                             }

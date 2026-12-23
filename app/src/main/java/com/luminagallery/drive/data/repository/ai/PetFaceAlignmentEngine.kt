@@ -67,6 +67,11 @@ class PetFaceAlignmentEngine(private val context: Context) {
         val isProfileFallback: Boolean
     )
 
+    data class AlignedPetFaceOutcome(
+        val face: AlignedPetFace?,
+        val modelRan: Boolean
+    )
+
     private val lock = Any()
     private var session: OrtSession? = null
     private var inputName: String = "input"
@@ -105,32 +110,10 @@ class PetFaceAlignmentEngine(private val context: Context) {
             ?: return null
         val created = runCatching {
             val env = OrtEnvironment.getEnvironment()
-            val sz = INPUT_SIZE
-            val count = 3 * sz * sz
-            val probeBuf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer()
-            for (i in 0 until count) probeBuf.put((i % 29 - 14) * 0.06f)
-            fun extractRtmProbe(sess: OrtSession): FloatArray? {
-                val inKey = sess.inputNames.firstOrNull() ?: "input"
-                probeBuf.rewind()
-                return OnnxTensor.createTensor(env, probeBuf, longArrayOf(1L, 3L, sz.toLong(), sz.toLong())).use { t ->
-                    sess.run(mapOf(inKey to t)).use { res ->
-                        if (res.size() < 2) return@use null
-                        val ox = res[0] as? OnnxTensor ?: return@use null
-                        val oy = res[1] as? OnnxTensor ?: return@use null
-                        val sX = ox.info.shape
-                        val bins = if (sX.size >= 3) sX[2].toInt() else return@use null
-                        val needed = 4 * bins
-                        val fx = ox.floatBuffer
-                        val fy = oy.floatBuffer
-                        if (fx.remaining() < needed || fy.remaining() < needed) return@use null
-                        val combined = FloatArray(needed * 2)
-                        fx.get(combined, 0, needed)
-                        fy.get(combined, needed, needed)
-                        combined
-                    }
-                }
-            }
+            // Keep RTMPose-m AP-10K strictly on deterministic CPU (~14 ms per detected pet crop):
+            // its 2-output rank-3 SimCC head (`[batch, 17, 512]`) with symbolic output dim can fail
+            // or distort coordinates under WebGPU NHWC / QNN HTP FP16 EP, silently dropping all
+            // `"PHD2"` pet head embeddings!
             OnnxRuntimeSupport.createSessionWithFallback(
                 env = env,
                 modelPath = file.absolutePath,
@@ -140,31 +123,14 @@ class PetFaceAlignmentEngine(private val context: Context) {
                 isQuantizedInt8 = false,
                 hasStaticShape = false,
                 minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
-                enableWebGpu = true,
+                enableWebGpu = false,
+                enableQnnHtp = false,
                 context = context,
-                modelKey = file.name,
-                gpuVerifier = { gpuSess ->
-                    OnnxRuntimeSupport.verifySessionParityAgainstCpu(
-                        env = env,
-                        modelPath = file.absolutePath,
-                        gpuSession = gpuSess,
-                        extractVector = ::extractRtmProbe
-                    )
-                },
-                enableQnnHtp = true,
-                qnnSymbolicDims = mapOf("batch" to 1L),
-                qnnVerifier = { qnnSess ->
-                    OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
-                        env = env,
-                        modelPath = file.absolutePath,
-                        accelSession = qnnSess,
-                        extractVector = ::extractRtmProbe
-                    )
-                }
+                modelKey = file.name
             ).also {
                 android.util.Log.d(
                     "PetFaceAlign",
-                    "Loaded RTMPose-AP10K session: ${file.name} (qnn=${OnnxRuntimeSupport.isQnnHtpActiveFor(file.name)}, webgpu=${OnnxRuntimeSupport.isWebGpuActiveFor(file.name)})"
+                    "Loaded deterministic CPU RTMPose-AP10K session: ${file.name}"
                 )
             }
         }.onFailure { err ->
@@ -186,9 +152,22 @@ class PetFaceAlignmentEngine(private val context: Context) {
     fun detectAndAlignFace(
         petCrop: Bitmap,
         outSize: Int = DEFAULT_OUT_SIZE
-    ): AlignedPetFace? = synchronized(lock) {
-        if (petCrop.width < MIN_CROP_SIDE || petCrop.height < MIN_CROP_SIDE) return@synchronized null
-        val ortSession = ensureSession() ?: return@synchronized null
+    ): AlignedPetFace? = detectAndAlignFaceWithStatus(petCrop, outSize).face
+
+    /**
+     * Same as [detectAndAlignFace], additionally reporting whether `RTMPose-AP10K` actually ran
+     * (`modelRan = true`) so callers distinguish a confirmed curled-up/headless pet from an
+     * unavailable/failed landmark session.
+     */
+    fun detectAndAlignFaceWithStatus(
+        petCrop: Bitmap,
+        outSize: Int = DEFAULT_OUT_SIZE
+    ): AlignedPetFaceOutcome = synchronized(lock) {
+        if (petCrop.width < MIN_CROP_SIDE || petCrop.height < MIN_CROP_SIDE) {
+            return@synchronized AlignedPetFaceOutcome(face = null, modelRan = false)
+        }
+        val ortSession = ensureSession()
+            ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = false)
 
         val sw = petCrop.width
         val sh = petCrop.height
@@ -204,8 +183,9 @@ class PetFaceAlignmentEngine(private val context: Context) {
             ?: runCatching { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) }.getOrNull()?.also {
                 reusableCanvasBmp = it
                 reusableCanvas = Canvas(it)
-            } ?: return@synchronized null
+            } ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = false)
         val canvas = reusableCanvas ?: Canvas(canvasBmp).also { reusableCanvas = it }
+        var inferenceSucceeded = false
         val landmarks = run {
             canvas.drawColor(Color.rgb(PAD_GRAY, PAD_GRAY, PAD_GRAY))
             dstRect.set(dx, dy, dx + nw, dy + nh)
@@ -237,16 +217,25 @@ class PetFaceAlignmentEngine(private val context: Context) {
                 val env = OrtEnvironment.getEnvironment()
                 OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, sz.toLong(), sz.toLong())).use { tensor ->
                     ortSession.run(mapOf(inputName to tensor)).use { result ->
-                        if (result.size() < 2) return@runCatching null
+                        if (result.size() < 2) {
+                            android.util.Log.w("PetFaceAlign", "RTMPose-AP10K unexpected output count: ${result.size()}")
+                            return@runCatching null
+                        }
                         val outX = result[0] as? OnnxTensor ?: return@runCatching null
                         val outY = result[1] as? OnnxTensor ?: return@runCatching null
                         val shapeX = outX.info.shape
                         val shapeY = outY.info.shape
-                        if (shapeX.size < 3 || shapeY.size < 3) return@runCatching null
+                        if (shapeX.size < 3 || shapeY.size < 3) {
+                            android.util.Log.w("PetFaceAlign", "RTMPose-AP10K unexpected output rank: ${shapeX.contentToString()}")
+                            return@runCatching null
+                        }
                         val numKps = shapeX[1].toInt()
                         val binsX = shapeX[2].toInt()
                         val binsY = shapeY[2].toInt()
-                        if (numKps < 4 || binsX < 64 || binsY != binsX) return@runCatching null
+                        if (numKps < 4 || binsX < 64 || binsY != binsX) {
+                            android.util.Log.w("PetFaceAlign", "RTMPose-AP10K unexpected output shape: ${shapeX.contentToString()} / ${shapeY.contentToString()}")
+                            return@runCatching null
+                        }
                         val needed = 4 * binsX
                         val fbX = outX.floatBuffer
                         val fbY = outY.floatBuffer
@@ -257,6 +246,7 @@ class PetFaceAlignmentEngine(private val context: Context) {
                             ?: FloatArray(needed).also { reusableSimccY = it }
                         fbX.get(arrX, 0, needed)
                         fbY.get(arrY, 0, needed)
+                        inferenceSucceeded = true
                         decodeSimCcLandmarks(
                             simccX = arrX,
                             simccY = arrY,
@@ -270,20 +260,24 @@ class PetFaceAlignmentEngine(private val context: Context) {
             }.onFailure { err ->
                 android.util.Log.w("PetFaceAlign", "RTMPose-AP10K inference failed: ${err.message}")
             }.getOrNull()
-        } ?: return@synchronized null
+        } ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = inferenceSucceeded)
 
         val transform = computeAlignedFaceTransform(
             landmarks = landmarks,
             imageWidth = sw,
             imageHeight = sh
-        ) ?: return@synchronized null
+        ) ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = true)
 
-        val rendered = renderAlignedPetFace(petCrop, transform, outSize) ?: return@synchronized null
-        AlignedPetFace(
-            bitmap = rendered,
-            confidence = transform.confidence,
-            angleDegrees = Math.toDegrees(transform.angleRad.toDouble()).toFloat(),
-            isProfileFallback = transform.isProfileFallback
+        val rendered = renderAlignedPetFace(petCrop, transform, outSize)
+            ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = true)
+        AlignedPetFaceOutcome(
+            face = AlignedPetFace(
+                bitmap = rendered,
+                confidence = transform.confidence,
+                angleDegrees = Math.toDegrees(transform.angleRad.toDouble()).toFloat(),
+                isProfileFallback = transform.isProfileFallback
+            ),
+            modelRan = true
         )
     }
 

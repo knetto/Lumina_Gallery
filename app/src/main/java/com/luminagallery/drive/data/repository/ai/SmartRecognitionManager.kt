@@ -941,6 +941,7 @@ class SmartRecognitionManager(
         val suppressed = _qwenSuppressedMergePairs.value.toMutableSet()
         val candidates = buildClusterCandidatesForConsolidation(allPersons)
         if (candidates.size < 2) return 0
+        val candidatesById = candidates.associateBy { it.personId }
         val suggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(
             clusters = candidates,
             rejectedPairs = rejected + suppressed,
@@ -1052,7 +1053,21 @@ class SmartRecognitionManager(
                 PetRecognitionEngine.isPetV2DogEmbedding(cB.size)
             val isBirdPair = pA.entityKind == PersonClusterEntity.KIND_PET_BIRD ||
                 pB.entityKind == PersonClusterEntity.KIND_PET_BIRD
-            val isEstablishedMultiPetPair = pA.isPet && pB.isPet && minOf(pA.sampleCount, pB.sampleCount) >= 3
+            val isCatPair = pA.entityKind == PersonClusterEntity.KIND_PET_CAT ||
+                pB.entityKind == PersonClusterEntity.KIND_PET_CAT
+            val petHeadSim = if (pA.isPet && pB.isPet && !isBirdPair) {
+                val candA = candidatesById[pA.personId]
+                val candB = candidatesById[pB.personId]
+                if (candA != null && candB != null) {
+                    PetRecognitionEngine.evaluateDualPetHeadPair(candA, candB)
+                } else null
+            } else null
+            val hasStrongV2CatHead = petHeadSim != null &&
+                petHeadSim >= (if (isPetV2Pair) 0.49f else 0.76f)
+            val isEstablishedMultiPetPair = pA.isPet && pB.isPet && (
+                minOf(pA.sampleCount, pB.sampleCount) >= 3 ||
+                    (isCatPair && minOf(pA.sampleCount, pB.sampleCount) >= 2 && !hasStrongV2CatHead)
+                )
             val verdict = QwenRoleReasonerCore.decidePairJudgeVerdict(
                 pSame = pSame,
                 isPet = pA.isPet,
@@ -1065,7 +1080,9 @@ class SmartRecognitionManager(
                 isPetV2 = isPetV2Pair,
                 isPetV2Dog = isPetV2DogPair,
                 isBird = isBirdPair,
-                requireCoatVerification = pA.isPet && !isBirdPair
+                requireCoatVerification = pA.isPet && !isBirdPair,
+                isCat = isCatPair,
+                petHeadSim = petHeadSim
             )
             when (verdict) {
                 QwenRoleReasonerCore.PairJudgeVerdict.AUTO_MERGE -> {
@@ -2420,6 +2437,7 @@ class SmartRecognitionManager(
                     runCatching { repairStaleConflictingPetTagsIfNeeded() }
                     runCatching { reverifyArtworkAndStatueFacesIfNeeded() }
                     runCatching { consolidateUpgradedGroupingIfNeeded() }
+                    runCatching { repairMissingAlignedPetHeadsIfNeeded() }
                     runCatching { pruneLowQualityUnnamedBackgroundFacesIfNeeded() }
                 }
             }
@@ -15287,20 +15305,45 @@ class SmartRecognitionManager(
         }
         val itemsById = allEligible.associateBy { it.id }
 
-        // v5 upgrade: perform the pet-only cluster wipe at most ONCE (tracked by KEY_PET_GROUPING_RESET_VERSION),
-        // preserving all named/favorited/hidden pet memories & persisting the exact pet itemIds so
-        // interrupted scans resume cleanly without ever touching human clusters or scenery photos!
+        // v7 upgrade: only re-extract pets when upgrading from < v6 OR when v6 was hit by the
+        // WebGPU/QNN RTMPose SimCC bug (mammal pet faces missing `"PHD2"` head embeddings).
+        // Libraries whose v6 pet clusters already carry aligned head blobs skip rescan cleanly!
         var existingPetItemIds: Set<String> = metaPrefs.getStringSet(KEY_PET_V5_UPGRADE_ITEM_IDS, emptySet()).orEmpty()
         val savedPetResetVersion = metaPrefs.getInt(KEY_PET_GROUPING_RESET_VERSION, 0)
         if (savedPetResetVersion < CURRENT_PET_GROUPING_VERSION) {
+            val allPersons = smartDao.getAllPersons()
+            val petClusterIds = allPersons.filter { it.isPet }.mapTo(HashSet()) { it.personId }
+            val mammalPetClusterIds = allPersons.filter {
+                it.isPet &&
+                    it.entityKind != PersonClusterEntity.KIND_PET_BIRD &&
+                    it.entityKind != PersonClusterEntity.KIND_PET_REPTILE
+            }.mapTo(HashSet()) { it.personId }
+            val allActiveFaces = smartDao.getAllActiveFacesSync()
+            if (savedPetVersion == 6 && petVisualEngine.isPetV2AlignedActive) {
+                val mammalPetFaces = allActiveFaces.filter { it.personId != null && it.personId in mammalPetClusterIds }
+                val alignedHeadCount = mammalPetFaces.count { PetRecognitionEngine.isPetHeadBlob(it.torsoBlob) }
+                if (mammalPetFaces.size < 2 || (alignedHeadCount >= 1 && alignedHeadCount * 5 >= mammalPetFaces.size)) {
+                    metaPrefs.edit()
+                        .putInt(KEY_PET_GROUPING_VERSION, CURRENT_PET_GROUPING_VERSION)
+                        .putInt(KEY_PET_GROUPING_RESET_VERSION, CURRENT_PET_GROUPING_VERSION)
+                        .remove(KEY_PET_V5_UPGRADE_ITEM_IDS)
+                        .apply()
+                    return
+                }
+            }
+            val legacyPetClusterIds = petClusterIds.toList()
+            val legacyPetFaces = allActiveFaces.filter { face ->
+                isPetFaceId(face.faceId) || (face.personId != null && face.personId in petClusterIds)
+            }
+            val refreshPetItemIds = legacyPetFaces.mapTo(HashSet(legacyPetFaces.size)) { it.itemId } + existingPetItemIds
+            // Never wipe existing pet clusters if their source media items aren't loaded yet
+            // (e.g. cold startup before MediaStore / Drive cache finishes populating).
+            if (refreshPetItemIds.isNotEmpty() && refreshPetItemIds.none { it in itemsById }) {
+                return
+            }
+            existingPetItemIds = refreshPetItemIds
             ensurePersonMemoryMigrated()
             snapshotActiveRememberedClustersIntoMemory()
-            val allPersons = smartDao.getAllPersons()
-            val legacyPetClusterIds = allPersons.filter { it.isPet }.map { it.personId }
-            val legacyPetFaces = smartDao.getAllActiveFacesSync().filter { face ->
-                isPetFaceId(face.faceId) || (face.personId != null && face.personId in legacyPetClusterIds)
-            }
-            existingPetItemIds = legacyPetFaces.mapTo(HashSet(legacyPetFaces.size)) { it.itemId } + existingPetItemIds
             if (legacyPetClusterIds.isNotEmpty() || legacyPetFaces.isNotEmpty()) {
                 database.withTransaction {
                     if (legacyPetFaces.isNotEmpty()) {
@@ -21186,7 +21229,7 @@ class SmartRecognitionManager(
                     }
                 }
             }
-            if (prevUpgradeVer < 12) {
+            if (prevUpgradeVer < 13) {
                 runCatching { autoSplitBimodalMergedCatClustersLocked() }
             }
             optimizeAllClustersGlobally(alreadyHoldingScanMutex = true)
@@ -21195,6 +21238,45 @@ class SmartRecognitionManager(
                 .apply()
             if (preferencesManager.latestPreferences.developerAiDiagnostics) {
                 runCatching { exportDeveloperAiAuditSnapshot() }
+            }
+        } finally {
+            scanMutex.unlock()
+        }
+    }
+
+    /**
+     * One-time startup pet-only refresh when `RTMPose-AP10K` is installed and `KEY_PET_GROUPING_VERSION`
+     * is behind [CURRENT_PET_GROUPING_VERSION] (e.g. upgrading from v2.3.66/v2.3.67 where WebGPU/QNN
+     * SimCC dropped `"PHD2"` pet head blobs). Touches ONLY pet photos (zero human rescan!).
+     */
+    private suspend fun repairMissingAlignedPetHeadsIfNeeded() {
+        if (!petVisualEngine.isPetV2AlignedActive) return
+        if (metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0) >= CURRENT_PET_GROUPING_VERSION) return
+        if (!scanMutex.tryLock()) return
+        try {
+            if (userScanPaused ||
+                !petVisualEngine.isPetV2AlignedActive ||
+                metaPrefs.getInt(KEY_PET_GROUPING_VERSION, 0) >= CURRENT_PET_GROUPING_VERSION
+            ) {
+                return
+            }
+            val blockedFolderIds = computeBlockedFolderIdsFromDb()
+            val localItems = if (localMediaRepository.hasMediaPermission()) {
+                localMediaRepository.getCachedAllMedia().ifEmpty {
+                    runCatching { localMediaRepository.observeAllLocalMedia().first() }.getOrDefault(emptyList())
+                }.filter { item ->
+                    item.isLocal && !item.isRaw && !item.localContentUri.isNullOrBlank() &&
+                        item.parentId !in blockedFolderIds &&
+                        !HiddenLockedFolderManager.isHiddenFileUri(item.localContentUri)
+                }
+            } else emptyList()
+            val driveItems = eligibleDriveItems(blockedFolderIds)
+            val allEligible = (localItems + driveItems).distinctBy { it.id }
+            if (allEligible.isNotEmpty()) {
+                backfillPetsFromIndexedPhotosIfNeeded(
+                    allEligible = allEligible,
+                    runningInBackgroundService = true
+                )
             }
         } finally {
             scanMutex.unlock()
@@ -28114,7 +28196,7 @@ class SmartRecognitionManager(
         private const val CURRENT_FACE_SCAN_REVISION = 23
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
-        private const val CURRENT_PET_GROUPING_VERSION = 6
+        private const val CURRENT_PET_GROUPING_VERSION = 7
         private const val MIN_VISUAL_QUALITY_GRID_SIDE = 6
         private const val CURRENT_INANIMATE_PRUNE_VERSION = 10
         private const val CURRENT_JURY_CLEANUP_VERSION = 1
@@ -28153,7 +28235,7 @@ class SmartRecognitionManager(
         private const val CURRENT_PET_LABEL_SYNC_VERSION = 1
         private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 1
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
-        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 12
+        private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 13
         private const val MAX_EXACT_DUPLICATE_CACHE_SIZE = 2_000
         private const val KEY_ARTWORK_STATUE_REVERIFY_VERSION = "artwork_statue_reverify_version"
         private const val CURRENT_ARTWORK_STATUE_REVERIFY_VERSION = 2

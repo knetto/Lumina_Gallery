@@ -867,11 +867,13 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 var headConf = 0f
                 var headAgreementFloor = 0.20f
                 var headFusionWeight = ALIGNED_PET_HEAD_FUSION_WEIGHT
+                var rtmRanAndConfirmedHiddenFace = false
                 if (extractSeparateHead && allowPetFaceAlignment &&
                     petCrop.width >= 64 && petCrop.height >= 64 &&
                     landmarkEngine.isInstalled
                 ) {
-                    val alignedFace = landmarkEngine.detectAndAlignFace(petCrop, outSize = w)
+                    val outcome = landmarkEngine.detectAndAlignFaceWithStatus(petCrop, outSize = w)
+                    val alignedFace = outcome.face
                     if (alignedFace != null) {
                         try {
                             val hp = reusableHeadPixels?.takeIf { it.size == w * h }
@@ -884,8 +886,15 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         } finally {
                             alignedFace.bitmap.recycle()
                         }
+                    } else if (outcome.modelRan) {
+                        // RTMPose genuinely ran and confirmed eyes/nose are hidden (curled-up/back-only):
+                        // skip fallback crop so fur/blanket patches never pollute the head prototype bank!
+                        rtmRanAndConfirmedHiddenFace = true
                     }
-                } else if (allowHybridMegaDescriptor && extractSeparateHead &&
+                }
+                if (headPixelsReady == null &&
+                    !rtmRanAndConfirmedHiddenFace &&
+                    allowHybridMegaDescriptor && extractSeparateHead &&
                     petCrop.width >= 96 && petCrop.height >= 96 &&
                     (petCrop.width.toFloat() / petCrop.height.coerceAtLeast(1).toFloat()) <= 1.35f
                 ) {

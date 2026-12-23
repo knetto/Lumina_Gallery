@@ -1154,7 +1154,9 @@ object QwenRoleReasonerCore {
         isPetV2: Boolean = false,
         isPetV2Dog: Boolean = false,
         isBird: Boolean = false,
-        requireCoatVerification: Boolean = false
+        requireCoatVerification: Boolean = false,
+        isCat: Boolean = false,
+        petHeadSim: Float? = null
     ): PairJudgeVerdict {
         if (hasSamePhotoConflict) return PairJudgeVerdict.SUPPRESS_PROMPT
         if (pSame !in 0f..1f) return PairJudgeVerdict.KEEP_FOR_USER
@@ -1162,8 +1164,13 @@ object QwenRoleReasonerCore {
         if (isYouthPair) {
             return if (pSame <= 0.22f) PairJudgeVerdict.SUPPRESS_PROMPT else PairJudgeVerdict.KEEP_FOR_USER
         }
+        val validHeadSim = petHeadSim?.takeIf {
+            it.isFinite() && it > PetRecognitionEngine.HEAD_SIM_UNAVAILABLE_GUARD
+        }
+        val headDisagrees = isPet && !isBird && validHeadSim != null &&
+            validHeadSim < (if (isPetV2) (if (isCat) 0.45f else 0.40f) else 0.68f)
         val missingRequiredCoat = requireCoatVerification && !isBird && petCoatSim == null
-        if (isPet && (isEstablishedMultiPetPair || missingRequiredCoat || (petCoatSim != null && petCoatSim < 0.80f))) {
+        if (isPet && (isEstablishedMultiPetPair || headDisagrees || missingRequiredCoat || (petCoatSim != null && petCoatSim < 0.80f))) {
             return if (pSame <= 0.22f) PairJudgeVerdict.SUPPRESS_PROMPT else PairJudgeVerdict.KEEP_FOR_USER
         }
         val mergeP = when {
@@ -1174,6 +1181,7 @@ object QwenRoleReasonerCore {
         val minRawForMerge = when {
             !isPet -> 0.36f
             isPetV2Dog -> 0.50f
+            isPetV2 && isCat -> if (validHeadSim != null && validHeadSim >= 0.49f) 0.40f else 0.46f
             isPetV2 -> 0.40f
             else -> 0.60f
         }
