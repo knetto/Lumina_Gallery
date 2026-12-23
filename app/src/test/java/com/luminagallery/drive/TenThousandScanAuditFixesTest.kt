@@ -4,6 +4,7 @@ import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.repository.ai.ConceptBankCacheCodec
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.PersonMergeSuggestionUi
 import com.luminagallery.drive.data.repository.ai.PersonSummary
@@ -1410,5 +1411,292 @@ class TenThousandScanAuditFixesTest {
             "updatePendingVlmReviewStatusBatch must guard against overwriting completed reviews",
             daoSource.contains("WHERE itemId IN (:itemIds) AND status IN (0, 3, 4, 5)")
         )
+    }
+
+    @Test
+    fun confirmedLargePosedGroup_recoversSoftHighResAndTurnedMembersWhileExcludingFarEdgeBystanders() {
+        // 20 frontal core members packed cleanly in 3 rows (front kneeling/sitting row + 2 standing rows,
+        // matching real 20-58 person indoor group photos like IMG-20230812-WA0002/03/05)
+        val faces = ArrayList<FaceClusteringEngine.FaceSalienceInput>()
+        var idx = 0
+        for (col in 0 until 6) {
+            val cx = 0.16f + col * 0.095f
+            val cy = 0.63f
+            val w = 0.036f
+            val h = 0.054f
+            faces.add(
+                FaceClusteringEngine.FaceSalienceInput(
+                    index = idx++,
+                    box = PersonMemoryEngine.FaceBox(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f),
+                    sharpnessScore = 9.0f,
+                    edgeAcuityScore = 15f,
+                    matchedPersonHeight = 0.36f,
+                    absEulerY = 6f,
+                    aiSubjectSaliency = 0.88f,
+                    relMaxDim = 0.044f,
+                    scenePersonCount = 19,
+                    aiDepthScore = 0.62f,
+                    rawFeatureNorm = 22.5f,
+                    yoloPersonScore = 0.82f
+                )
+            )
+        }
+        for (row in 0 until 2) {
+            val cy = if (row == 0) 0.40f else 0.50f
+            for (col in 0 until 10) {
+                val cx = 0.14f + col * 0.052f
+                val w = 0.024f
+                val h = 0.036f
+                faces.add(
+                    FaceClusteringEngine.FaceSalienceInput(
+                        index = idx++,
+                        box = PersonMemoryEngine.FaceBox(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f),
+                        sharpnessScore = if (row == 1) 6.2f else 4.8f,
+                        edgeAcuityScore = 12f,
+                        matchedPersonHeight = if (row == 1) 0.30f else 0.22f,
+                        absEulerY = 8f,
+                        aiSubjectSaliency = if (row == 1 && col in 2..7) 0.72f else 0.06f,
+                        relMaxDim = 0.030f,
+                        scenePersonCount = 19,
+                        aiDepthScore = if (row == 1) 0.45f else 0.16f,
+                        rawFeatureNorm = 21.5f,
+                        yoloPersonScore = if (row == 1) 0.72f else 0.30f
+                    )
+                )
+            }
+        }
+        // Soft high-res indoor back-row member (like WA0003 #47: sharpness=2.0, norm=21.6, frontal)
+        val softBackRowIdx = idx++
+        faces.add(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = softBackRowIdx,
+                box = PersonMemoryEngine.FaceBox(0.62f, 0.36f, 0.645f, 0.398f),
+                sharpnessScore = 2.0f,
+                edgeAcuityScore = 6.2f,
+                matchedPersonHeight = 0f,
+                absEulerY = 4.4f,
+                aiSubjectSaliency = 0.0f,
+                relMaxDim = 0.031f,
+                scenePersonCount = 18,
+                aiDepthScore = 0.07f,
+                rawFeatureNorm = 21.6f,
+                yoloPersonScore = 0f
+            )
+        )
+        // Center blonde smiling member just below 19.0 norm (like WA0003 #26: sharpness=4.5, norm=18.96)
+        val centerSoftIdx = idx++
+        faces.add(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = centerSoftIdx,
+                box = PersonMemoryEngine.FaceBox(0.38f, 0.43f, 0.404f, 0.466f),
+                sharpnessScore = 4.5f,
+                edgeAcuityScore = 12.2f,
+                matchedPersonHeight = 0.28f,
+                absEulerY = 12.4f,
+                aiSubjectSaliency = 0.08f,
+                relMaxDim = 0.030f,
+                scenePersonCount = 18,
+                aiDepthScore = 0.14f,
+                rawFeatureNorm = 18.96f,
+                yoloPersonScore = 0.35f
+            )
+        )
+        // Laughing/glancing 54-degree member standing inside the group formation (like WA0002 #7)
+        val turnedGroupIdx = idx++
+        faces.add(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = turnedGroupIdx,
+                box = PersonMemoryEngine.FaceBox(0.45f, 0.44f, 0.474f, 0.476f),
+                sharpnessScore = 7.0f,
+                edgeAcuityScore = 12.9f,
+                matchedPersonHeight = 0f,
+                absEulerY = 54.5f,
+                aiSubjectSaliency = 0.01f,
+                relMaxDim = 0.030f,
+                scenePersonCount = 18,
+                aiDepthScore = 0.14f,
+                rawFeatureNorm = 20.0f,
+                yoloPersonScore = 0f
+            )
+        )
+        // Far-right isolated lobby bystander > 10 face-widths outside the group hull (like Hotel #17B)
+        val farLobbyBystanderIdx = idx++
+        faces.add(
+            FaceClusteringEngine.FaceSalienceInput(
+                index = farLobbyBystanderIdx,
+                box = PersonMemoryEngine.FaceBox(0.92f, 0.42f, 0.942f, 0.454f),
+                sharpnessScore = 12.0f,
+                edgeAcuityScore = 18.0f,
+                matchedPersonHeight = 0f,
+                absEulerY = 22f,
+                aiSubjectSaliency = 0.01f,
+                relMaxDim = 0.028f,
+                scenePersonCount = 18,
+                aiDepthScore = 0.08f,
+                rawFeatureNorm = 19.5f,
+                yoloPersonScore = 0f
+            )
+        )
+
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(faces)
+        assertEquals(
+            "Soft high-res back-row posed group member must stay PRIMARY_SUBJECT",
+            FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+            decisions[softBackRowIdx]?.tier
+        )
+        assertEquals(
+            "Center soft posed group member (norm=18.96) must stay PRIMARY_SUBJECT",
+            FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+            decisions[centerSoftIdx]?.tier
+        )
+        assertEquals(
+            "Laughing 54-degree posed group member inside formation must stay PRIMARY_SUBJECT",
+            FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+            decisions[turnedGroupIdx]?.tier
+        )
+        assertEquals(
+            "Isolated far-edge lobby bystander outside group formation must stay BACKGROUND_PASSERBY",
+            FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+            decisions[farLobbyBystanderIdx]?.tier
+        )
+    }
+
+    @Test
+    fun confirmedLargePosedGroup_neverFiresOnAnonymousStreetCrowd() {
+        val crowdFaces = (0 until 18).map { i ->
+            val col = i % 9
+            val row = i / 9
+            val cx = 0.14f + col * 0.08f
+            val cy = 0.42f + row * 0.08f
+            FaceClusteringEngine.FaceSalienceInput(
+                index = i,
+                box = PersonMemoryEngine.FaceBox(cx - 0.011f, cy - 0.016f, cx + 0.011f, cy + 0.016f),
+                sharpnessScore = 12f,
+                edgeAcuityScore = 16f,
+                matchedPersonHeight = 0f,
+                absEulerY = if (i % 3 == 0) 48f else 18f,
+                aiSubjectSaliency = 0.04f,
+                relMaxDim = 0.026f,
+                scenePersonCount = 20,
+                aiDepthScore = 0.12f,
+                rawFeatureNorm = 20.5f,
+                yoloPersonScore = 0f,
+                isAnonymousCrowdSceneCue = true
+            )
+        }
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(crowdFaces)
+        assertTrue(
+            "Anonymous street crowd must keep every crowd passerby filtered as BACKGROUND_PASSERBY",
+            decisions.values.all { it.tier == FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY }
+        )
+    }
+
+    @Test
+    fun shouldShowUnlinkedBackgroundFace_keepsConfirmedGroupMembersVisibleWhileBlockingBystanders() {
+        assertTrue(
+            "Confirmed 57-degree laughing posed group member in COHERENT_GROUP must be visible in Viewer",
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = false,
+                confirmedFace = true,
+                isSideProfileOnly = true,
+                isUnclearBlurryOnly = true,
+                aiSubjectSaliency = 0.0f,
+                aiDepthScore = 0.14f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                absEulerY = 57.4f,
+                isDegradedNoDrift = true,
+                rawFeatureNorm = 20.8f,
+                isPosedGroupMember = true,
+                scrfdConfidence = 0.78f,
+                juryRealHumanProb = 0.89f
+            )
+        )
+        assertFalse(
+            "Bystander in FOREGROUND_SUBJECTS_WITH_BYSTANDERS must NEVER leak into Viewer",
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = FaceClusteringEngine.PhotoSceneType.FOREGROUND_SUBJECTS_WITH_BYSTANDERS,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = true,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = false,
+                aiSubjectSaliency = 0.05f,
+                aiDepthScore = 0.12f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                absEulerY = 12f,
+                rawFeatureNorm = 21f,
+                isPosedGroupMember = false,
+                scrfdConfidence = 0.85f,
+                juryRealHumanProb = 0.90f
+            )
+        )
+    }
+
+    @Test
+    fun planFaceDetectionUpgrade_v10ToV11TargetsOnlyGroupAndBackgroundMemoryPhotos() {
+        val t0 = 1_700_000_000_000L
+        fun media(id: String) = MediaItem(
+            id = id,
+            parentId = "bucket",
+            name = "$id.jpg",
+            mimeType = "image/jpeg",
+            mediaType = MediaType.PHOTO,
+            sizeBytes = 100_000L,
+            createdTimeEpochMs = t0,
+            monthYearLabel = "Nov 2023",
+            fullDateLabel = "Nov 14, 2023",
+            thumbnailLink = null,
+            width = 1600,
+            height = 1200,
+            rotation = 0,
+            durationMillis = null,
+            exif = ExifMetadata(null, null, null, null, null, null, null, null),
+            isLocal = true
+        )
+        fun idxEntry(id: String, faces: Int, labels: String) =
+            com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity(
+                itemId = id,
+                dateModifiedMs = t0,
+                faceCount = faces,
+                labelsCsv = labels,
+                labelSearchTokens = labels.lowercase(),
+                indexedAtEpochMs = t0,
+                isDriveItem = false,
+                faceScanRevision = 23
+            )
+
+        val eligible = listOf(media("group_wa0003"), media("group_3faces"), media("solo_portrait"), media("receipt_doc"))
+        val entries = listOf(
+            idxEntry("group_wa0003", faces = 1, labels = ""),
+            idxEntry("group_3faces", faces = 4, labels = "Person"),
+            idxEntry("solo_portrait", faces = 1, labels = "Selfie"),
+            idxEntry("receipt_doc", faces = 0, labels = "Document,Receipt")
+        )
+        val plan = SmartRecognitionManager.planFaceDetectionUpgrade(
+            eligible = eligible,
+            entries = entries,
+            previousCutoff = 0L,
+            cutoff = 0L,
+            familyCutoff = 0L,
+            failedDecodeCutoff = 0L,
+            petAndVetoCutoff = t0 + 10_000L,
+            onlyGroupPhotos = true,
+            groupBackfillItemIds = setOf("group_wa0003")
+        )
+        val recheckIds = plan.photosToRecheck.map { it.first.id }.toSet()
+        assertEquals(setOf("group_wa0003", "group_3faces"), recheckIds)
+        assertEquals(2, plan.upToDateCount)
     }
 }

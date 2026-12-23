@@ -1716,7 +1716,9 @@ object FaceClusteringEngine {
         if (absEulerY <= 54f) {
             val foregroundSize = relWidth >= 0.052f ||
                 (maxRelWidth >= 0.065f && relWidth >= maxRelWidth * 0.72f && relWidth >= 0.046f) ||
-                (isPosedGroupMember && relWidth >= 0.036f) ||
+                (isPosedGroupMember && (relWidth >= 0.036f ||
+                    (relWidth >= 0.020f && maxRelWidth > 0f && relWidth >= maxRelWidth * 0.58f &&
+                        minSidePx >= 34f && (isUnitNormFlagship || rawFeatureNorm >= 19.5f)))) ||
                 (yoloPersonScore >= 0.60f && minSidePx >= 36f && relWidth >= 0.040f) ||
                 (relWidth >= 0.048f && relWidth >= maxRelWidth * 0.85f && yoloPersonScore >= 0.80f && (isUnitNormFlagship || rawFeatureNorm >= 20.0f)) ||
                 (isFlagshipR50OrR100 && (isUnitNormFlagship || rawFeatureNorm >= 22.0f) && scrfdConfidence >= 0.80f && yoloPersonScore >= 0.55f && relWidth >= 0.030f) ||
@@ -2707,15 +2709,21 @@ object FaceClusteringEngine {
     }
 
     private fun isInBacklitBackRowChain(face: FaceSalienceInput, faces: List<FaceSalienceInput>): Boolean {
-        if ((face.matchedPersonHeight > 0f && face.matchedPersonHeight < 0.22f) || face.absEulerY > 24f) {
+        val highNormFrontalBackRow = face.rawFeatureNorm >= 20.0f &&
+            face.absEulerY <= 18f &&
+            !face.hasLargerNonFaceForegroundPerson &&
+            (face.aiDepthScore < 0f || face.aiDepthScore >= 0.15f)
+        val minRowBodyH = if (highNormFrontalBackRow) 0.15f else 0.22f
+        val maxRowDepthDiff = if (highNormFrontalBackRow) 0.12f else 0.10f
+        if ((face.matchedPersonHeight > 0f && face.matchedPersonHeight < minRowBodyH) || face.absEulerY > 24f) {
             return false
         }
         val sameRow = faces.filter { peer ->
             peer.absEulerY <= 24f && peer.aiDepthScore >= 0f &&
-                abs(peer.aiDepthScore - face.aiDepthScore) <= 0.10f &&
+                abs(peer.aiDepthScore - face.aiDepthScore) <= maxRowDepthDiff &&
                 abs(peer.box.centerY - face.box.centerY) <= face.box.height &&
                 peer.box.width in (face.box.width * 0.75f)..(face.box.width * 1.33f) &&
-                (peer.matchedPersonHeight <= 0f || peer.matchedPersonHeight >= 0.22f)
+                (peer.matchedPersonHeight <= 0f || peer.matchedPersonHeight >= minRowBodyH)
         }.sortedBy { it.box.centerX }
         val selfIdx = sameRow.indexOfFirst { it.index == face.index }
         if (selfIdx < 0 || sameRow.size < 3) return false
@@ -2927,7 +2935,9 @@ object FaceClusteringEngine {
     internal fun seatedGroupPeerIndices(faces: List<FaceSalienceInput>): Set<Int> {
         val candidates = faces.filter {
             it.box.width in 0.032f..0.15f && it.absEulerY <= 58f && it.aiDepthScore >= 0f &&
-                it.matchedPersonHeight >= 0.28f && it.yoloPersonScore >= 0.68f && it.rawFeatureNorm >= 20f
+                it.matchedPersonHeight >= 0.28f &&
+                (it.yoloPersonScore >= 0.68f || (it.yoloPersonScore >= 0.48f && it.aiSubjectSaliency >= 0.80f)) &&
+                it.rawFeatureNorm >= 19f
         }
         if (candidates.size < 3) return emptySet()
         val peers = HashSet<Int>()
@@ -3109,9 +3119,15 @@ object FaceClusteringEngine {
             cameraFacingMediumCount >= 5 &&
             cameraFacingMediumCount.toFloat() / faces.size.toFloat() >= 0.60f
 
+        val anyAnonymousCrowdCue = faces.any { it.isAnonymousCrowdSceneCue }
         fun isInFocusForGroup(f: FaceSalienceInput, minSharp: Float): Boolean {
             if (f.sharpnessScore <= 0f) return true
             if (f.rawFeatureNorm >= 21.0f && f.sharpnessScore >= 6.5f) return true
+            if (faces.size >= 20 && !anyAnonymousCrowdCue &&
+                maxForegroundSharpness <= 22f && maxRelWidth < 0.055f &&
+                f.rawFeatureNorm >= 19.5f && f.sharpnessScore >= 3.6f &&
+                (f.edgeAcuityScore <= 0f || f.edgeAcuityScore >= 9.0f)
+            ) return true
             if (f.sharpnessScore < minSharp) return false
             return maxForegroundSharpness < 14f ||
                 f.sharpnessScore >= 16f ||
@@ -3193,7 +3209,6 @@ object FaceClusteringEngine {
                     isInFocusForGroup(it, minSharp = 9.5f)
             }
         } else 0
-        val anyAnonymousCrowdCue = faces.any { it.isAnonymousCrowdSceneCue }
         val crowdBlocksWeakGroup = anyAnonymousCrowdCue &&
             maxRelWidth < 0.085f &&
             faces.count { it.absEulerY <= 20f && (it.aiDepthScore < 0f || it.aiDepthScore >= 0.35f) } < 5
@@ -3220,7 +3235,31 @@ object FaceClusteringEngine {
             wideCameraFacingMediumCount.toFloat() / faces.size.toFloat() >= 0.60f &&
             clusteredFaceCount.toFloat() / faces.size.toFloat() >= 0.70f &&
             similarScaleCount.toFloat() / faces.size.toFloat() >= 0.65f
-        val isWideHuddledPosedGroup = isCoherentClusteredPosedGroup || isBodyBackedGroupPhoto || (
+        val salientWideCameraFacingCount = if (faces.size in 8..64) {
+            faces.count {
+                !isBimodalFarPlaneCrowdFace(it) &&
+                    it.absEulerY <= 30f &&
+                    geomScaleOf(it.box) >= 0.018f &&
+                    it.aiSubjectSaliency >= 0.65f &&
+                    (it.aiDepthScore < 0f || it.aiDepthScore >= 0.45f) &&
+                    (it.rawFeatureNorm <= 0f || it.rawFeatureNorm >= 18.0f)
+            }
+        } else 0
+        val isSalientWidePosedGroup = faces.size in 8..64 &&
+            !anyHasNoForegroundSubject &&
+            !anyAnonymousCrowdCue &&
+            faces.none {
+                it.isLandmarkOrScenicNonPortraitScene ||
+                    it.isAnimalOrExhibitNonPortraitScene ||
+                    it.isStagePerformerSceneCue
+            } &&
+            maxGeomScale >= 0.028f &&
+            preMedianGeomScale >= 0.020f &&
+            salientWideCameraFacingCount >= 8 &&
+            salientWideCameraFacingCount.toFloat() / faces.size.toFloat() >= 0.65f &&
+            clusteredFaceCount.toFloat() / faces.size.toFloat() >= 0.75f &&
+            similarScaleCount.toFloat() / faces.size.toFloat() >= 0.75f
+        val isWideHuddledPosedGroup = isCoherentClusteredPosedGroup || isBodyBackedGroupPhoto || isSalientWidePosedGroup || (
             faces.size in 6..64 &&
                 !anyHasNoForegroundSubject &&
                 !crowdBlocksWeakGroup &&
@@ -3248,6 +3287,35 @@ object FaceClusteringEngine {
         val isPosedMultiRowGroupPhoto = isClassicPosedMultiRowGroup || isWideHuddledPosedGroup || isLargeCloseCandidGroup
         val sortedGeomScales = if (isPosedMultiRowGroupPhoto) faces.map { geomScaleOf(it.box) }.sorted() else emptyList()
         val medianGroupGeomScale = if (sortedGeomScales.isNotEmpty()) sortedGeomScales[sortedGeomScales.size / 2] else 0f
+        val sortedGroupRelWidths = if (isPosedMultiRowGroupPhoto) faces.map { it.box.width }.sorted() else emptyList()
+        val medianGroupRelWidth = if (sortedGroupRelWidths.isNotEmpty()) sortedGroupRelWidths[sortedGroupRelWidths.size / 2] else 0f
+        val sortedGroupSharpness = if (isPosedMultiRowGroupPhoto) faces.map { it.sharpnessScore }.filter { it > 0f }.sorted() else emptyList()
+        val medianGroupSharpness = if (sortedGroupSharpness.isNotEmpty()) sortedGroupSharpness[sortedGroupSharpness.size / 2] else 0f
+        val frontalGroupCoreCount = if (isPosedMultiRowGroupPhoto && faces.size >= 12 && medianGroupRelWidth > 0f) {
+            faces.count {
+                it.absEulerY <= 34f &&
+                    it.box.width >= medianGroupRelWidth * 0.55f &&
+                    (it.rawFeatureNorm <= 0f || it.rawFeatureNorm >= 17.5f)
+            }
+        } else 0
+        // Confirmed Large Posed Group Photo mode: separates true large multi-row posed group portraits
+        // (homogeneous face scale, >= 65% frontal camera-facing core, zero anonymous crowd / non-face
+        // foreground / scenic / stage cues) from street crowds, selfies-with-crowd, and collages.
+        val isConfirmedLargePosedGroup = isPosedMultiRowGroupPhoto &&
+            faces.size >= 12 &&
+            !anyAnonymousCrowdCue &&
+            !anyHasNoForegroundSubject &&
+            !faces.any { it.hasLargerNonFaceForegroundPerson } &&
+            faces.none {
+                it.isLandmarkOrScenicNonPortraitScene ||
+                    it.isAnimalOrExhibitNonPortraitScene ||
+                    it.isStagePerformerSceneCue
+            } &&
+            maxRelWidth < 0.085f &&
+            medianGroupRelWidth > 0f &&
+            medianGroupRelWidth >= maxRelWidth * 0.42f &&
+            frontalGroupCoreCount >= 10 &&
+            frontalGroupCoreCount.toFloat() / faces.size.toFloat() >= 0.65f
 
         // Wide-angle group selfie companion cluster (e.g. 2 foreground selfie faces + 3-6 crisp
         // smiling family members huddled right behind them in the upper-mid frame): distinguishes
@@ -3426,6 +3494,30 @@ object FaceClusteringEngine {
                 depthSeparated || noDepthSeparated
             }.mapTo(HashSet()) { it.index }
         } else emptySet()
+        fun isEnclosedInPosedGroupRow(f: FaceSalienceInput): Boolean {
+            if (!isPosedMultiRowGroupPhoto || anyAnonymousCrowdCue) return false
+            if (f.absEulerY > 20f || f.rawFeatureNorm < 17.5f) return false
+            if (f.sharpnessScore > 0f && f.sharpnessScore < 12.0f) return false
+            if (f.aiDepthScore in 0f..0.249f) return false
+            if (medianGroupGeomScale > 0f && geomScaleOf(f.box) < medianGroupGeomScale * 0.58f) return false
+            var hasLeft = false
+            var hasRight = false
+            val isCrispTieredBackRow = f.sharpnessScore >= 20.0f &&
+                f.absEulerY <= 18f &&
+                (f.aiDepthScore < 0f || f.aiDepthScore >= 0.30f) &&
+                (medianGroupGeomScale <= 0f || geomScaleOf(f.box) >= medianGroupGeomScale * 0.65f)
+            val maxDy = if (isCrispTieredBackRow) max(0.11f, f.box.height * 2.0f) else max(0.06f, f.box.height * 1.4f)
+            for (peer in faces) {
+                if (peer.index == f.index || peer.absEulerY > 24f) continue
+                if (abs(peer.box.centerY - f.box.centerY) > maxDy) continue
+                if (peer.box.width !in (f.box.width * 0.72f)..(f.box.width * 1.45f)) continue
+                val dx = peer.box.centerX - f.box.centerX
+                if (dx in -0.14f..-0.02f) hasLeft = true
+                if (dx in 0.02f..0.14f) hasRight = true
+                if (hasLeft && hasRight) return true
+            }
+            return false
+        }
         // 3D depth-plane + scale isolation for solos, couples, AND 3..10 person groups posing in front
         // of a distant crowd (handles sunlit background saliency bleed while keeping 2-row posed back rows safe!).
         val crowdBehindForegroundPlaneIds = if (foregroundAnchors.size in 1..10 && (salientAnchorCount >= 2 || (faces.size == 2 && salientAnchorCount == 1)) && (!isCoherentGroupScene || salientAnchorCount >= 4)) {
@@ -3434,7 +3526,8 @@ object FaceClusteringEngine {
                     f.index in connectedGroupMemberIds ||
                     f.index in fFormationMemberIds ||
                     f.index in selfieCompanionIds ||
-                    f.inCameraSubjectArea
+                    f.inCameraSubjectArea ||
+                    isEnclosedInPosedGroupRow(f)
                 ) {
                     return@filter false
                 }
@@ -3704,7 +3797,60 @@ object FaceClusteringEngine {
                 f.matchedPersonHeight <= 0f && f.aiSubjectSaliency in 0f..0.12f &&
                 f.aiDepthScore in 0f..(maxPhotoDepth - 0.15f)
             val crowdPlaneBystander = f.index in crowdBehindForegroundPlaneIds
-            val distantBystander = (!inConnectedGroup && (isDistantBystander(f, faces) ||
+            val anyHasLargerNonFaceForeground = faces.any { it.hasLargerNonFaceForegroundPerson }
+            val embeddedInLargePosedGroup = isPosedMultiRowGroupPhoto &&
+                faces.size >= 20 &&
+                !anyAnonymousCrowdCue &&
+                !anyHasLargerNonFaceForeground &&
+                maxPhotoSaliency >= 0.45f &&
+                f.absEulerY <= 36f &&
+                f.rawFeatureNorm >= 18.5f &&
+                (medianGroupGeomScale <= 0f || geomScale >= medianGroupGeomScale * 0.62f) &&
+                faces.count { peer ->
+                    peer.index != f.index &&
+                        peer.absEulerY <= 34f &&
+                        peer.box.width in (relW * 0.65f)..(relW * 1.55f) &&
+                        abs(peer.box.centerY - f.box.centerY) <= max(0.08f, relH * 2.2f) &&
+                        hypot(
+                            (peer.box.centerX - f.box.centerX).toDouble(),
+                            (peer.box.centerY - f.box.centerY).toDouble()
+                        ).toFloat() <= max(0.14f, relW * 4.5f)
+                } >= 2
+            val inConfirmedLargePosedGroupFormation = isConfirmedLargePosedGroup &&
+                !behindCrowd &&
+                !anonymousCrowdPasserby &&
+                !stagePerformerBystander &&
+                !farEdgeSmallVisitor &&
+                !exhibitIncidentalBystander &&
+                relW >= medianGroupRelWidth * 0.68f &&
+                (medianGroupGeomScale <= 0f || geomScale >= medianGroupGeomScale * 0.62f) &&
+                f.absEulerY <= 64f &&
+                (f.rawFeatureNorm <= 0f || f.rawFeatureNorm >= 15.5f) &&
+                (f.rawFeatureNorm <= 0f || f.absEulerY <= 52f || f.sharpnessScore >= 10f || f.rawFeatureNorm >= 18.0f) &&
+                (f.sharpnessScore <= 0f || f.sharpnessScore >= max(1.8f, medianGroupSharpness * 0.25f)) &&
+                (
+                    faces.count { peer ->
+                        peer.index != f.index &&
+                            peer.absEulerY <= 34f &&
+                            (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= 17.5f) &&
+                            peer.box.width in (relW * 0.60f)..(relW * 1.65f) &&
+                            abs(peer.box.centerY - f.box.centerY) <= max(0.08f, relH * 2.5f) &&
+                            hypot(
+                                (peer.box.centerX - f.box.centerX).toDouble(),
+                                (peer.box.centerY - f.box.centerY).toDouble()
+                            ).toFloat() <= max(0.14f, medianGroupRelWidth * 4.5f)
+                    } >= 2 ||
+                        faces.any { peer ->
+                            peer.index != f.index &&
+                                peer.absEulerY <= 34f &&
+                                (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= 17.5f) &&
+                                peer.box.width in (relW * 0.68f)..(relW * 1.50f) &&
+                                abs(peer.box.centerX - f.box.centerX) <= medianGroupRelWidth * 3.2f &&
+                                abs(peer.box.centerY - f.box.centerY) <= relH * 2.0f
+                        }
+                    )
+            val enclosedRowMember = isEnclosedInPosedGroupRow(f)
+            val distantBystander = (!inConnectedGroup && !enclosedRowMember && !embeddedInLargePosedGroup && !inConfirmedLargePosedGroupFormation && (isDistantBystander(f, faces) ||
                 (f.index in foregroundSceneBystanderIds) ||
                 crowdPlaneBystander ||
                 nonFaceSceneBystander ||
@@ -3785,6 +3931,7 @@ object FaceClusteringEngine {
             } else {
                 false
             }
+            val bigGroupScaleOk = faces.size >= 12 && medianGroupGeomScale > 0f && geomScale >= medianGroupGeomScale * 0.72f
             val posedGroupYawOk = f.absEulerY <= 40f ||
                 (f.absEulerY <= 54f &&
                     (relW >= 0.036f || geomScale >= 0.044f) &&
@@ -3792,6 +3939,11 @@ object FaceClusteringEngine {
                         (f.matchedPersonHeight >= 0.24f && (f.aiDepthScore < 0f || f.aiDepthScore >= 0.42f)) ||
                         (relW >= 0.072f && f.rawFeatureNorm >= 23.0f && f.edgeAcuityScore >= 22f)) &&
                     (f.sharpnessScore <= 0f || f.sharpnessScore >= 10f || f.rawFeatureNorm >= 21.0f)) ||
+                (f.absEulerY <= 50f &&
+                    !nearOuterBorder &&
+                    bigGroupScaleOk &&
+                    f.rawFeatureNorm >= 18.5f &&
+                    (f.sharpnessScore <= 0f || f.sharpnessScore >= 7.0f)) ||
                 (f.absEulerY <= 58f &&
                     f.matchedPersonHeight >= 0.24f &&
                     f.rawFeatureNorm >= 22.0f &&
@@ -3806,17 +3958,27 @@ object FaceClusteringEngine {
             val backlitSalientGroupMember = f.aiSubjectSaliency >= 0.50f &&
                 f.rawFeatureNorm >= 19.0f &&
                 (f.sharpnessScore <= 0f || f.sharpnessScore >= 2.2f)
-            val disconnectedLowSalBystander = f.aiSubjectSaliency in 0f..0.12f &&
+            val largeSoftHighNormGroupMember = isPosedMultiRowGroupPhoto &&
+                faces.size >= 20 &&
+                !anyAnonymousCrowdCue &&
+                !anyHasLargerNonFaceForeground &&
+                maxForegroundSharpness <= 22f &&
+                maxRelWidth < 0.055f &&
+                f.rawFeatureNorm >= 19.0f &&
+                (f.sharpnessScore <= 0f || f.sharpnessScore >= 3.2f)
+            val disconnectedLowSalBystander = !embeddedInLargePosedGroup && !inConfirmedLargePosedGroupFormation && !enclosedRowMember &&
+                f.aiSubjectSaliency in 0f..0.12f &&
                 (f.aiDepthScore in 0f..0.15f || nearOuterBorder) &&
                 !hasSamePlaneSalientPeer(f, faces) &&
                 !isInBacklitBackRowChain(f, faces)
             val isPosedGroupMember = !distantBystander && (inConnectedGroup ||
+                inConfirmedLargePosedGroupFormation ||
                 (!disconnectedLowSalBystander &&
                     isPosedMultiRowGroupPhoto &&
                     isSpatiallyClusteredInGroup &&
                     posedGroupYawOk &&
                     posedGroupSizeOk &&
-                    (f.sharpnessScore <= 0f || f.sharpnessScore >= 7.5f || f.rawFeatureNorm >= 21.0f || backlitSalientGroupMember)) ||
+                    (f.sharpnessScore <= 0f || f.sharpnessScore >= 7.5f || f.rawFeatureNorm >= 21.0f || backlitSalientGroupMember || largeSoftHighNormGroupMember)) ||
                 (f.index in selfieCompanionIds))
 
             // 0A. AI Foreground Subject Saliency (U2-Net-P) + 3D Depth Separation (Depth Anything V2):
@@ -3875,8 +4037,19 @@ object FaceClusteringEngine {
 
             // 0C. Microscopic distant crowd specks (< 4.2% max(w,h) or < 3.5% maxDim) in ANY scene:
             //     aspect-invariant so vertical 9:16 & wide 16:9 full-body portraits stay primary!
-            val posedSmallGroupException = f.aiSubjectSaliency >= 0.65f &&
-                (relW >= 0.036f || (relW >= 0.028f && geomScale >= 0.044f))
+            val posedSmallGroupException = (f.aiSubjectSaliency >= 0.65f &&
+                (relW >= 0.036f || (relW >= 0.028f && geomScale >= 0.044f))) ||
+                (f.aiSubjectSaliency >= 0.85f &&
+                    f.yoloPersonScore >= 0.80f &&
+                    f.matchedPersonHeight >= 0.24f &&
+                    relW >= 0.028f &&
+                    f.absEulerY <= 20f &&
+                    f.sharpnessScore >= 16f &&
+                    f.rawFeatureNorm >= 20f &&
+                    !f.isAnonymousCrowdSceneCue &&
+                    !f.isLandmarkOrScenicNonPortraitScene &&
+                    !f.isAnimalOrExhibitNonPortraitScene &&
+                    faces.size in 2..6)
             val microscopicCrowdSpeck = !isFullBodyForeground &&
                 (maxRelAxis < 0.042f || (relW < 0.036f && relH < 0.048f) || (relMaxDim > 0f && relMaxDim < 0.035f)) &&
                 !posedSmallGroupException
@@ -3933,9 +4106,11 @@ object FaceClusteringEngine {
             //    Protect crisp co-subjects standing right next to a super-sharp partner (absolute sharpness
             //    ceiling `< 12.0f` on the non-edge clause + foreground subject saliency guard!).
             val sharpPosedBackRowProtection = isPosedGroupMember && (
-                f.sharpnessScore >= 8.5f ||
+                inConfirmedLargePosedGroupFormation ||
+                    f.sharpnessScore >= 8.5f ||
                     (f.rawFeatureNorm >= 23.0f && f.edgeAcuityScore >= 22f) ||
-                    backlitSalientGroupMember
+                    backlitSalientGroupMember ||
+                    largeSoftHighNormGroupMember
                 )
             val bokehBlurredBackground = !aiConfirmedForegroundSubject &&
                 !sharpPosedBackRowProtection &&
@@ -16381,11 +16556,32 @@ object FaceClusteringEngine {
      * blurred/degraded faces, and border-clipped slivers return `false` and are deleted cleanly.
      */
     fun shouldKeepDemotedGroupFaceVisibleInViewer(c: SingleShotBystanderCandidate): Boolean {
-        if (c.isDegradedNoDrift || c.photoActiveFaceCount < 4) return false
+        if (c.photoActiveFaceCount < 3) return false
         val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
         val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
-        if (borderClipped || c.qualityScore < 0.62f || relW < 0.020f) return false
-        if (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.58f) return false
+        val isSmallBorderSliver = borderClipped &&
+            relW < 0.085f &&
+            (c.photoMaxFaceRelWidth <= 0f || relW < c.photoMaxFaceRelWidth * 0.65f || c.qualityScore < 0.50f)
+        if (isSmallBorderSliver) return false
+        if (c.photoActiveFaceCount == 3) {
+            if (c.isCrowdOrStageOrVenueScene || c.isDegradedNoDrift || borderClipped) return false
+            if (c.qualityScore < 0.55f || relW < 0.028f) return false
+            if (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.40f) return false
+            return true
+        }
+        if (c.isCrowdOrStageOrVenueScene) {
+            if (c.isDegradedNoDrift || borderClipped || c.qualityScore < 0.56f || relW < 0.024f) return false
+            if (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.50f) return false
+            return true
+        }
+        val minQuality = if (c.photoActiveFaceCount >= 12 && !c.isDegradedNoDrift) 0.31f else 0.42f
+        if (c.qualityScore < minQuality || relW < 0.014f) return false
+        if (c.isDegradedNoDrift && (c.qualityScore < 0.48f || relW < 0.016f)) return false
+        if (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.34f &&
+            !(c.photoActiveFaceCount >= 10 && relW >= 0.015f)
+        ) {
+            return false
+        }
         return true
     }
 
@@ -16416,9 +16612,13 @@ object FaceClusteringEngine {
             if (!isArcFace512(c.embedding.size)) continue
             val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
             val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
+            val isSmallBorderSliver = borderClipped && (
+                relW < 0.095f || c.qualityScore < 0.60f ||
+                    (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.60f)
+                )
             val isCrispForegroundGroupPeer = !c.isDegradedNoDrift &&
-                !borderClipped &&
-                c.qualityScore >= 0.72f &&
+                !isSmallBorderSliver &&
+                c.qualityScore >= 0.68f &&
                 c.photoActiveFaceCount in 2..5 &&
                 c.photoMaxFaceRelWidth > 0f &&
                 relW >= c.photoMaxFaceRelWidth * 0.65f &&
@@ -16435,10 +16635,10 @@ object FaceClusteringEngine {
                 // that never matched a second photo anywhere in the library!
                 c.isDegradedNoDrift && (relW < 0.24f || c.qualityScore < 0.72f) -> true
                 c.isCrowdOrStageOrVenueScene ->
-                    c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || borderClipped)
+                    c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || isSmallBorderSliver)
                 else ->
                     (c.photoActiveFaceCount >= 10 && relW < 0.100f) ||
-                        (c.photoActiveFaceCount >= 3 && (relW < 0.085f || c.qualityScore < 0.48f || borderClipped)) ||
+                        (c.photoActiveFaceCount >= 3 && (relW < 0.085f || c.qualityScore < 0.48f || isSmallBorderSliver)) ||
                         (c.photoActiveFaceCount >= 2 && relW < 0.050f && c.qualityScore < 0.50f)
             }
             if (!borderline) continue

@@ -755,6 +755,9 @@ interface SmartRecognitionDao {
         "FROM background_face_memory WHERE itemId IN (:ids)")
     suspend fun getReviewBackgrounds(ids: List<String>): List<ReviewBackgroundRow>
 
+    @Query("SELECT DISTINCT itemId FROM background_face_memory")
+    suspend fun getBackgroundFaceMemoryItemIds(): List<String>
+
     @Query(
         "SELECT faceId, itemId, personId, embeddingBlob, qualityScore, isUserConfirmed, cropPath, " +
             "bboxLeft, bboxTop, bboxRight, bboxBottom, ageBand " +
