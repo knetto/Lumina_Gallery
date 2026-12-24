@@ -344,6 +344,7 @@ class SmartRecognitionManager(
     private val yuNetDetector = YuNetFaceDetector(context)
     private val faceOutlineDetector = FaceOutlineDetector(context)
     private val subjectSaliencyEngine = SubjectSaliencyEngine(context)
+    private val faceGazeEngine = FaceGazeEngine(context)
     private val depthSubjectEngine = DepthSubjectEngine(context)
     private val subjectHighlightMaskEngine = SubjectHighlightMaskEngine(context)
     private val studioMattingEngine = StudioMattingEngine(context)
@@ -1675,6 +1676,7 @@ class SmartRecognitionManager(
         yuNetDetector.close()
         faceOutlineDetector.close()
         subjectSaliencyEngine.close()
+        faceGazeEngine.close()
         depthSubjectEngine.close()
         subjectHighlightMaskEngine.close()
         studioMattingEngine.close()
@@ -1703,6 +1705,7 @@ class SmartRecognitionManager(
         runCatching { yuNetDetector.close() }
         runCatching { faceOutlineDetector.close() }
         runCatching { subjectSaliencyEngine.close() }
+        runCatching { faceGazeEngine.close() }
         if (critical) {
             synchronized(exactDuplicateCacheLock) { exactDuplicateCache.clear() }
             runCatching { semanticSearchEngine.releaseVisionEncoder() }
@@ -1755,6 +1758,7 @@ class SmartRecognitionManager(
         runCatching { yuNetDetector.close() }
         runCatching { faceOutlineDetector.close() }
         runCatching { subjectSaliencyEngine.close() }
+        runCatching { faceGazeEngine.close() }
         runCatching { depthSubjectEngine.close() }
         runCatching { subjectHighlightMaskEngine.close() }
         runCatching { studioMattingEngine.close() }
@@ -3248,6 +3252,7 @@ class SmartRecognitionManager(
             addAll(petVisualEngine.activeModelAssetNames)
             add(semanticSegmentationEngine.activeModelAssetName)
             add(SubjectSaliencyEngine.MODEL_ASSET_NAME)
+            add(FaceGazeEngine.MODEL_ASSET_NAME)
             if (depthSubjectEngine.isAvailable) add(DepthSubjectEngine.MODEL_ASSET_NAME)
             if (studioMattingEngine.isAvailable) add(StudioMattingEngine.MODEL_ASSET_NAME)
             addAll(subjectHighlightMaskEngine.activeModelAssetNames)
@@ -14054,10 +14059,6 @@ class SmartRecognitionManager(
         }
         val hasLandmarkMlCue = hasLandmarkOrArchitectureMlCue(wholePhotoMlLabels)
         val totalSceneHumanFaces = dedupedPrepared.size + preservedHumanFaces.size
-        val isLandmarkOrScenicNonPortraitScene = !(totalSceneHumanFaces >= 5 && hasGroupEvidence) && (
-            (incidentalSceneMargin != null && incidentalSceneMargin >= 0.015f) ||
-                (hasLandmarkMlCue && (incidentalSceneMargin == null || incidentalSceneMargin >= -0.005f))
-            )
         val crowdSceneMargin = if (semanticBlob.isNotEmpty()) {
             semanticSearchEngine.evaluateAnonymousCrowdSceneMarginFromBlob(semanticBlob)
         } else {
@@ -14109,6 +14110,20 @@ class SmartRecognitionManager(
                 }
             }
         }
+        val maxSceneFaceSaliency = maxOf(
+            dedupedPrepared.asSequence()
+                .filter { !it.isDepictedIdentityOnly && it.aiSubjectSaliency >= 0f }
+                .maxOfOrNull { it.aiSubjectSaliency } ?: -1f,
+            preservedSalDepth.asSequence()
+                .filter { it.second >= 0f }
+                .maxOfOrNull { it.second } ?: -1f
+        )
+        val isLandmarkOrScenicNonPortraitScene = !(totalSceneHumanFaces >= 5 && hasGroupEvidence) && (
+            (incidentalSceneMargin != null && incidentalSceneMargin >= 0.015f) ||
+                (incidentalSceneMargin != null && incidentalSceneMargin >= 0.012f &&
+                    maxSceneFaceSaliency in 0f..0.24f) ||
+                (hasLandmarkMlCue && (incidentalSceneMargin == null || incidentalSceneMargin >= -0.005f))
+            )
         val depthPlaneAnalysis = DepthSubjectScorer.analyzePersonRelativeDepthPlanes(depthValuesList.toFloatArray())
         val relativeDepthByFaceIdx = HashMap<Int, Float>(depthFaceIds.size)
         val inFgPlaneByFaceIdx = HashMap<Int, Boolean>(depthFaceIds.size)
@@ -14161,7 +14176,15 @@ class SmartRecognitionManager(
                     isFrontCameraSelfie = exifSignals.isFrontCameraSelfie,
                     isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
                     isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene,
-                    isStagePerformerSceneCue = isStagePerformerSceneCue
+                    isStagePerformerSceneCue = isStagePerformerSceneCue,
+                    cameraEyeContactScore = FaceGazeScorer.estimateHeadLensEyeContact(
+                        signedEulerY = pf.signedEulerY,
+                        absEulerY = pf.absEulerY,
+                        eulerX = pf.eulerX,
+                        centerX = pf.box.centerX,
+                        centerY = pf.box.centerY,
+                        eyeOpenProb = pf.eyeOpenProb
+                    )
                 )
             )
         }
@@ -14312,6 +14335,21 @@ class SmartRecognitionManager(
         val adjustedSalienceByFaceIdx = salienceByFaceIdx.toMutableMap()
         val semanticRescuedFaceIds = HashSet<Int>()
         val computedRoleMarginByFaceIdx = HashMap<Int, Float>(6)
+        val neuralGazeScoreByFaceIdx = HashMap<Int, Float>(6)
+        var neuralGazeEvalBudget = 0
+        fun resolveEyeContactInput(
+            pf: PreparedPhotoFace,
+            baseInput: FaceClusteringEngine.FaceSalienceInput
+        ): FaceClusteringEngine.FaceSalienceInput {
+            neuralGazeScoreByFaceIdx[pf.faceIndex]?.let { cached ->
+                return baseInput.copy(cameraEyeContactScore = cached)
+            }
+            if (neuralGazeEvalBudget >= 6 || pf.isDepictedIdentityOnly) return baseInput
+            neuralGazeEvalBudget++
+            val pred = faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb) ?: return baseInput
+            neuralGazeScoreByFaceIdx[pf.faceIndex] = pred.cameraEyeContactScore
+            return baseInput.copy(cameraEyeContactScore = pred.cameraEyeContactScore)
+        }
         if (!isNonCameraClutterPhoto && salienceInputs.isNotEmpty() && semanticSearchEngine.isSigLip2Active) {
             val salienceInputByIdx = salienceInputs.associateBy { it.index }
             val roleCandidates = dedupedPrepared
@@ -14351,8 +14389,9 @@ class SmartRecognitionManager(
                     rollDegrees = rollDeg
                 ) ?: continue
                 computedRoleMarginByFaceIdx[pf.faceIndex] = roleMargin
+                val gazeInput = resolveEyeContactInput(pf, input)
                 val action = FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
-                    face = input,
+                    face = gazeInput,
                     decision = decision,
                     maxPhotoRelWidth = maxPreparedRelWidth,
                     roleMargin = roleMargin
@@ -14374,14 +14413,14 @@ class SmartRecognitionManager(
                     FaceClusteringEngine.SemanticGroupRoleAction.NONE -> Unit
                 }
                 emitTrace {
-                    "ROLE_TIEBREAKER idx=${pf.faceIndex} margin=${"%.4f".format(Locale.US, roleMargin)} action=$action incMargin=${incidentalSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} maxScenePH=${"%.2f".format(Locale.US, maxScenePersonHeight)} nonFaceFg=$hasLargerNonFaceForegroundPerson landmark=$isLandmarkOrScenicNonPortraitScene"
+                    "ROLE_TIEBREAKER idx=${pf.faceIndex} margin=${"%.4f".format(Locale.US, roleMargin)} eyeContact=${"%.2f".format(Locale.US, gazeInput.cameraEyeContactScore)} action=$action incMargin=${incidentalSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} maxScenePH=${"%.2f".format(Locale.US, maxScenePersonHeight)} nonFaceFg=$hasLargerNonFaceForegroundPerson landmark=$isLandmarkOrScenicNonPortraitScene"
                 }
             }
         }
         val evidenceByIndex = salienceInputs.associateBy { it.index }
         // Pass-1 Set-Context Bystander Veto (holdout-proven -14.6% FP, 0 FN on locked V2_SEALED_126):
-        // Lazily queries SigLIP `roleMargin` ONLY for non-posed PRIMARY_SUBJECT faces whose base
-        // geometric+scene logit is already low enough (`<= -0.35`) that veto is reachable (~0 ms on portraits!).
+        // Lazily queries SigLIP `roleMargin` AND MobileOne-S0 Gaze ONLY for non-posed PRIMARY_SUBJECT
+        // faces whose base geometric+scene logit is already low enough (`<= -0.10`) that veto is reachable (~0 ms on portraits!).
         if (!isNonCameraClutterPhoto && salienceInputs.isNotEmpty()) {
             val incM = incidentalSceneMargin ?: 0f
             val crowdM = crowdSceneMargin ?: 0f
@@ -14406,13 +14445,14 @@ class SmartRecognitionManager(
                         0f
                     }
                 }
-                if (FaceClusteringEngine.evaluateSetContextBystanderVeto(ev, salienceInputs, curDec, roleMargin, incM, crowdM)) {
+                val gazeEv = resolveEyeContactInput(pf, ev)
+                if (FaceClusteringEngine.evaluateSetContextBystanderVeto(gazeEv, salienceInputs, curDec, roleMargin, incM, crowdM)) {
                     adjustedSalienceByFaceIdx[pf.faceIndex] = curDec.copy(
                         tier = FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
                         isDistantBystander = true
                     )
                     emitTrace {
-                        "SET_CONTEXT_BYSTANDER_VETO idx=${pf.faceIndex} baseLogit=${"%.3f".format(Locale.US, baseLogit)} roleMargin=${"%.4f".format(Locale.US, roleMargin)}"
+                        "SET_CONTEXT_BYSTANDER_VETO idx=${pf.faceIndex} baseLogit=${"%.3f".format(Locale.US, baseLogit)} roleMargin=${"%.4f".format(Locale.US, roleMargin)} eyeContact=${"%.2f".format(Locale.US, gazeEv.cameraEyeContactScore)}"
                     }
                 }
             }

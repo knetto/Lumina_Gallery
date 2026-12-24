@@ -46,6 +46,25 @@ class RoleClassifierReplay {
         }
         Path inPath = Path.of(args[0]);
         String outPrefix = args[1];
+        Map<String, Float> gazeByKey = new HashMap<>();
+        if (args.length >= 3 && !args[2].isBlank()) {
+            Path gazePath = Path.of(args[2]);
+            String datasetPrefix = args.length >= 4 ? args[3] : "";
+            try (BufferedReader gbr = Files.newBufferedReader(gazePath, StandardCharsets.UTF_8)) {
+                String gline;
+                while ((gline = gbr.readLine()) != null) {
+                    if (gline.isBlank()) continue;
+                    String[] gc = gline.split("\t");
+                    if (gc.length < 3) continue;
+                    String key = gc[0] + ":" + gc[1];
+                    if (!datasetPrefix.isEmpty() && !key.startsWith(datasetPrefix)) {
+                        key = datasetPrefix + key;
+                    }
+                    gazeByKey.put(key, Float.parseFloat(gc[2]));
+                }
+            }
+        }
+        String gazeDatasetPrefix = args.length >= 4 ? args[3] : "";
 
         Map<String, List<Row>> byPhoto = new LinkedHashMap<>();
         try (BufferedReader br = Files.newBufferedReader(inPath, StandardCharsets.UTF_8)) {
@@ -92,13 +111,20 @@ class RoleClassifierReplay {
             for (List<Row> rows : byPhoto.values()) {
                 Row first = rows.get(0);
                 boolean hasGroupEvidence = rows.size() >= 3 && first.scenePersonCnt >= 3;
-                boolean isLandmarkOrScenic = !(rows.size() >= 5 && hasGroupEvidence) && first.incidentalMargin >= 0.015f;
+                float maxFaceSal = -1f;
+                for (Row r : rows) if (r.aiSaliency > maxFaceSal) maxFaceSal = r.aiSaliency;
+                boolean isLandmarkOrScenic = !(rows.size() >= 5 && hasGroupEvidence) && (
+                    first.incidentalMargin >= 0.015f ||
+                    (first.incidentalMargin >= 0.012f && maxFaceSal >= 0f && maxFaceSal <= 0.24f)
+                );
 
                 List<FaceSalienceInput> inputs = new ArrayList<>(rows.size());
                 float maxRelW = 0f;
                 for (Row r : rows) {
                     PersonMemoryEngine.FaceBox box = new PersonMemoryEngine.FaceBox(r.left, r.top, r.right, r.bottom);
                     maxRelW = Math.max(maxRelW, box.getWidth());
+                    String gazeKey = gazeDatasetPrefix + r.photoId + ":" + r.faceIdx;
+                    float eyeContact = gazeByKey.getOrDefault(gazeKey, -1f);
                     inputs.add(new FaceSalienceInput(
                         r.faceIdx,
                         box,
@@ -129,7 +155,8 @@ class RoleClassifierReplay {
                         -1f,
                         false,
                         false,
-                        false, false, false // No crowd, exhibit or stage cue in the saved features.
+                        false, false, false, // No crowd, exhibit or stage cue in the saved features.
+                        eyeContact
                     ));
                 }
 

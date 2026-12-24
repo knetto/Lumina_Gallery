@@ -251,7 +251,8 @@ object FaceClusteringEngine {
         val isFrontCameraSelfie: Boolean = false,
         val isAnonymousCrowdSceneCue: Boolean = false,
         val isAnimalOrExhibitNonPortraitScene: Boolean = false,
-        val isStagePerformerSceneCue: Boolean = false
+        val isStagePerformerSceneCue: Boolean = false,
+        val cameraEyeContactScore: Float = -1f
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -2654,6 +2655,14 @@ object FaceClusteringEngine {
         if (face.isLandmarkOrScenicNonPortraitScene && face.box.width < 0.044f && face.matchedPersonHeight in 0.001f..0.24f) {
             return false
         }
+        // Prevent 3.5× zoomed-in SigLIP crops (which crop out the landmark/scenery!) from rescuing
+        // a low-saliency bottom/corner incidental face.
+        if (face.aiSubjectSaliency in 0f..0.16f &&
+            (face.box.centerY >= 0.78f || face.box.centerX < 0.20f || face.box.centerX > 0.80f) &&
+            (face.matchedPersonHeight <= 0f || face.matchedPersonHeight <= 0.28f)
+        ) {
+            return false
+        }
         if (face.hasLargerNonFaceForegroundPerson && face.maxScenePersonHeight >= 0.32f &&
             face.matchedPersonHeight < face.maxScenePersonHeight * 0.55f
         ) {
@@ -2725,20 +2734,38 @@ object FaceClusteringEngine {
     ): Boolean = isDeepLowSaliencyVetoCandidate(face, decision, maxPhotoRelWidth) ||
         isSmallIncidentalRoleVetoCandidate(face, decision)
 
+    internal fun computeSoftGazeRoleMarginDelta(cameraEyeContactScore: Float): Float {
+        if (!cameraEyeContactScore.isFinite() || cameraEyeContactScore < 0f) return 0f
+        return ((cameraEyeContactScore.coerceIn(0f, 1f) - 0.45f).coerceIn(-0.45f, 0.35f)) * 0.012f
+    }
+
+    internal fun computeSoftGazeSetContextDelta(cameraEyeContactScore: Float): Float {
+        if (!cameraEyeContactScore.isFinite() || cameraEyeContactScore < 0f) return 0f
+        val centered = cameraEyeContactScore.coerceIn(0f, 1f) - 0.50f
+        return if (centered < 0f) {
+            centered * SET_CONTEXT_GAZE_OFF_CAMERA_WEIGHT
+        } else {
+            centered * SET_CONTEXT_GAZE_EYE_CONTACT_WEIGHT
+        }
+    }
+
     internal fun evaluateSemanticGroupRoleTieBreaker(
         face: FaceSalienceInput,
         decision: FaceSalienceDecision,
         maxPhotoRelWidth: Float,
         roleMargin: Float
-    ): SemanticGroupRoleAction = when {
-        isSemanticGroupRoleRescueCandidate(face, decision, maxPhotoRelWidth) && roleMargin >= 0.012f ->
-            SemanticGroupRoleAction.RESCUE_AS_PRIMARY
-        isDeepLowSaliencyVetoCandidate(face, decision, maxPhotoRelWidth) && roleMargin <= -0.002f ->
-            SemanticGroupRoleAction.VETO_AS_BYSTANDER
-        isSmallIncidentalRoleVetoCandidate(face, decision) &&
-            roleMargin <= if (face.isLandmarkOrScenicNonPortraitScene) -0.002f else -0.005f ->
-            SemanticGroupRoleAction.VETO_AS_BYSTANDER
-        else -> SemanticGroupRoleAction.NONE
+    ): SemanticGroupRoleAction {
+        val effectiveRoleMargin = roleMargin + computeSoftGazeRoleMarginDelta(face.cameraEyeContactScore)
+        return when {
+            isSemanticGroupRoleRescueCandidate(face, decision, maxPhotoRelWidth) && effectiveRoleMargin >= 0.012f ->
+                SemanticGroupRoleAction.RESCUE_AS_PRIMARY
+            isDeepLowSaliencyVetoCandidate(face, decision, maxPhotoRelWidth) && effectiveRoleMargin <= -0.002f ->
+                SemanticGroupRoleAction.VETO_AS_BYSTANDER
+            isSmallIncidentalRoleVetoCandidate(face, decision) &&
+                effectiveRoleMargin <= if (face.isLandmarkOrScenicNonPortraitScene) -0.002f else -0.005f ->
+                SemanticGroupRoleAction.VETO_AS_BYSTANDER
+            else -> SemanticGroupRoleAction.NONE
+        }
     }
 
     /**
@@ -2748,8 +2775,10 @@ object FaceClusteringEngine {
      * `roleMargin` so callers can lazily evaluate SigLIP `roleMargin` ONLY when veto is reachable.
      */
     internal const val SET_CONTEXT_BYSTANDER_VETO_LOGIT_THRESHOLD: Float = -1.0459685f // ln(0.26 / 0.74)
-    internal const val SET_CONTEXT_BYSTANDER_LAZY_ROLE_MARGIN_GATE: Float = -0.35f
+    internal const val SET_CONTEXT_BYSTANDER_LAZY_ROLE_MARGIN_GATE: Float = -0.10f
     private const val SET_CONTEXT_ROLE_MARGIN_WEIGHT: Float = 3.422456f
+    private const val SET_CONTEXT_GAZE_OFF_CAMERA_WEIGHT: Float = 0.55f
+    private const val SET_CONTEXT_GAZE_EYE_CONTACT_WEIGHT: Float = 0.25f
 
     internal fun computeSetContextBystanderBaseLogit(
         face: FaceSalienceInput,
@@ -2855,7 +2884,15 @@ object FaceClusteringEngine {
         }
         if (allFaces.isEmpty()) return false
         val baseLogit = computeSetContextBystanderBaseLogit(face, allFaces, incidentalMargin, crowdMargin)
-        val totalLogit = baseLogit + SET_CONTEXT_ROLE_MARGIN_WEIGHT * (roleMargin * 10f)
+        val rawGazeDelta = computeSoftGazeSetContextDelta(face.cameraEyeContactScore)
+        val isCorroboratedCandidSubject = !face.isLandmarkOrScenicNonPortraitScene && (
+            (face.aiSubjectSaliency >= 0.70f && roleMargin > -0.008f) ||
+                (crowdMargin < 0.015f && incidentalMargin < 0f && roleMargin >= 0.005f)
+            )
+        val gazeDelta = if (rawGazeDelta < 0f && isCorroboratedCandidSubject) 0f else rawGazeDelta
+        val totalLogit = baseLogit +
+            SET_CONTEXT_ROLE_MARGIN_WEIGHT * (roleMargin * 10f) +
+            gazeDelta
         return totalLogit <= SET_CONTEXT_BYSTANDER_VETO_LOGIT_THRESHOLD
     }
 
@@ -3604,8 +3641,11 @@ object FaceClusteringEngine {
                 sceneForegroundDepth >= 0.55f &&
                 f.aiDepthScore in 0f..0.28f &&
                 (sceneForegroundDepth - f.aiDepthScore) >= 0.40f
+        val isCompactSalientForegroundNonFaceScene = maxMaskFgFraction >= 0.03f &&
+            maxPhotoSaliency in 0f..0.16f &&
+            sceneForegroundDepth >= 0.55f
         val isNonFaceMainSubjectScene = !isCoherentGroupScene &&
-            maxMaskFgFraction >= 0.05f &&
+            (maxMaskFgFraction >= 0.05f || isCompactSalientForegroundNonFaceScene) &&
             (maxPhotoSaliency in 0f..0.24f ||
                 (faces.isNotEmpty() && faces.all { it.aiSubjectSaliency in 0f..0.24f || isDepthContradictedSaliencyBleed(it) }))
         val foregroundAnchors = if (!isNonFaceMainSubjectScene && faces.size >= 2) {
