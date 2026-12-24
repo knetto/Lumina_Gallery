@@ -672,6 +672,41 @@ internal class DepthSubjectEngine(private val context: Context) {
     val isAvailable: Boolean
         get() = !unavailable && (session != null || hasAsset(MODEL_ASSET_NAME))
 
+    val isUsingQnnNpu: Boolean
+        get() = OnnxRuntimeSupport.isQnnHtpActiveFor(MODEL_ASSET_NAME)
+
+    private fun extractDepthProbe(sess: OrtSession): FloatArray? {
+        val inKey = sess.inputNames.firstOrNull() ?: "pixel_values"
+        val plane = SIZE * SIZE
+        val total = 3 * plane
+        val buf = ByteBuffer.allocateDirect(total * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        for (c in 0 until 3) {
+            val offset = c * 0.17f
+            for (y in 0 until SIZE) {
+                val fy = (y.toFloat() / SIZE.toFloat()) - 0.5f
+                for (x in 0 until SIZE) {
+                    val fx = (x.toFloat() / SIZE.toFloat()) - 0.5f
+                    buf.put((fx * 1.4f - fy * 1.1f + offset).coerceIn(-2.0f, 2.0f))
+                }
+            }
+        }
+        buf.rewind()
+        return OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, SIZE.toLong(), SIZE.toLong())).use { tensor ->
+            sess.run(mapOf(inKey to tensor)).use { result ->
+                val outTensor = result.firstOrNull()?.value as? OnnxTensor ?: return@use null
+                val fb = outTensor.floatBuffer
+                val count = fb.remaining()
+                if (count < 256) return@use null
+                val raw = FloatArray(count)
+                fb.get(raw)
+                if (!DepthSubjectScorer.normalizeDepthMapInPlace(raw)) return@use null
+                val stride = (count / 256).coerceAtLeast(1)
+                FloatArray(256) { k -> raw[(k * stride).coerceAtMost(count - 1)] }
+            }
+        }
+    }
+
     private fun hasAsset(assetName: String): Boolean =
         AiModelStorage.hasModel(context, assetName, minBytes = 10_000_000L)
 
@@ -727,7 +762,25 @@ internal class DepthSubjectEngine(private val context: Context) {
                 enableNnapi = false,
                 isQuantizedInt8 = true,
                 hasStaticShape = false,
-                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                context = context,
+                modelKey = MODEL_ASSET_NAME,
+                enableQnnHtp = true,
+                qnnSymbolicDims = mapOf(
+                    "batch_size" to 1L,
+                    "height" to SIZE.toLong(),
+                    "width" to SIZE.toLong()
+                ),
+                qnnVerifier = { qnnSess ->
+                    OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                        env = env,
+                        modelPath = file.absolutePath,
+                        accelSession = qnnSess,
+                        extractVector = ::extractDepthProbe,
+                        minCosine = 0.995f,
+                        maxNormRelDiff = 0.03f
+                    )
+                }
             )
             inputName = created.inputNames.firstOrNull() ?: "pixel_values"
             session = created
@@ -766,9 +819,13 @@ internal class DepthSubjectEngine(private val context: Context) {
         }
         val detector = ensureSession() ?: return null
         return try {
-            // Preserve original photo aspect ratio with ViT-Small patch-14 multiples (~252^2 area)
-            // instead of squashing 3:4 / 9:16 photos into a 252x252 square!
-            val (targetW, targetH) = computeAspectPreservingGridSize(source.width, source.height)
+            // On Hexagon HTP NPU, use the compiled static 252x252 grid; on CPU, preserve original
+            // photo aspect ratio with ViT-Small patch-14 multiples (~252^2 area) without squashing!
+            val (targetW, targetH) = computeTargetGridSize(
+                srcW = source.width,
+                srcH = source.height,
+                useStaticQnnGrid = isUsingQnnNpu
+            )
             val existingIdx = inputBufferSlots.indexOfFirst { it.width == targetW && it.height == targetH }
             val work = if (existingIdx >= 0) {
                 val found = inputBufferSlots[existingIdx]
@@ -864,6 +921,9 @@ internal class DepthSubjectEngine(private val context: Context) {
         private const val INV_STD_G = 1f / 0.224f
         private const val INV_STD_B = 1f / 0.225f
         private const val PATCH_SIZE = 14
+
+        internal fun computeTargetGridSize(srcW: Int, srcH: Int, useStaticQnnGrid: Boolean): Pair<Int, Int> =
+            if (useStaticQnnGrid) SIZE to SIZE else computeAspectPreservingGridSize(srcW, srcH)
 
         /**
          * Computes aspect-preserving ViT-Small patch-14 dimensions targeting `SIZE * SIZE` total

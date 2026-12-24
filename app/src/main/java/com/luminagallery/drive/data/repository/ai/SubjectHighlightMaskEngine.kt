@@ -1057,6 +1057,7 @@ internal class SubjectHighlightMaskEngine(private val context: Context) {
                 context = context,
                 modelKey = EDGESAM_ENCODER_ASSET_NAME,
                 enableQnnHtp = true,
+                qnnPerformanceMode = OnnxRuntimeSupport.QNN_HTP_BURST_MODE,
                 qnnVerifier = { qnnSess ->
                     val sz = 1024
                     val count = 3 * sz * sz

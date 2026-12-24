@@ -38,6 +38,11 @@ internal object OnnxRuntimeSupport {
     private const val TAG = "OnnxRuntimeSupport"
     private const val PREFS_ACCEL_GUARD = "lumina_ort_accel_guard"
     private const val VULKAN_1_1_VERSION = 0x00401000
+    internal const val QNN_HTP_SUSTAINED_MODE = "sustained_high_performance"
+    internal const val QNN_HTP_BURST_MODE = "burst"
+
+    internal fun resolveQnnHtpPerformanceMode(interactiveBurst: Boolean): String =
+        if (interactiveBurst) QNN_HTP_BURST_MODE else QNN_HTP_SUSTAINED_MODE
     private val xnnpackActive = AtomicBoolean(false)
     private val nnapiActive = AtomicBoolean(false)
     private val webGpuActive = AtomicBoolean(false)
@@ -374,7 +379,8 @@ internal object OnnxRuntimeSupport {
         gpuVerifier: ((OrtSession) -> Boolean)? = null,
         enableQnnHtp: Boolean = false,
         qnnSymbolicDims: Map<String, Long> = emptyMap(),
-        qnnVerifier: ((OrtSession) -> Boolean)? = null
+        qnnVerifier: ((OrtSession) -> Boolean)? = null,
+        qnnPerformanceMode: String = QNN_HTP_SUSTAINED_MODE
     ): OrtSession = createSessionInternal(
         env = env,
         modelPathForCache = modelPath,
@@ -390,7 +396,8 @@ internal object OnnxRuntimeSupport {
         gpuVerifier = gpuVerifier,
         enableQnnHtp = enableQnnHtp,
         qnnSymbolicDims = qnnSymbolicDims,
-        qnnVerifier = qnnVerifier
+        qnnVerifier = qnnVerifier,
+        qnnPerformanceMode = qnnPerformanceMode
     ) { opts -> env.createSession(modelPath, opts) }
 
     fun createSessionWithFallback(
@@ -408,7 +415,8 @@ internal object OnnxRuntimeSupport {
         gpuVerifier: ((OrtSession) -> Boolean)? = null,
         enableQnnHtp: Boolean = false,
         qnnSymbolicDims: Map<String, Long> = emptyMap(),
-        qnnVerifier: ((OrtSession) -> Boolean)? = null
+        qnnVerifier: ((OrtSession) -> Boolean)? = null,
+        qnnPerformanceMode: String = QNN_HTP_SUSTAINED_MODE
     ): OrtSession = createSessionInternal(
         env = env,
         modelPathForCache = null,
@@ -424,7 +432,8 @@ internal object OnnxRuntimeSupport {
         gpuVerifier = gpuVerifier,
         enableQnnHtp = enableQnnHtp,
         qnnSymbolicDims = qnnSymbolicDims,
-        qnnVerifier = qnnVerifier
+        qnnVerifier = qnnVerifier,
+        qnnPerformanceMode = qnnPerformanceMode
     ) { opts -> env.createSession(modelBytes, opts) }
 
     private inline fun createSessionInternal(
@@ -443,6 +452,7 @@ internal object OnnxRuntimeSupport {
         enableQnnHtp: Boolean = false,
         qnnSymbolicDims: Map<String, Long> = emptyMap(),
         noinline qnnVerifier: ((OrtSession) -> Boolean)? = null,
+        qnnPerformanceMode: String = QNN_HTP_SUSTAINED_MODE,
         factory: (OrtSession.SessionOptions) -> OrtSession
     ): OrtSession {
         if (modelKey.isNotBlank()) {
@@ -477,7 +487,7 @@ internal object OnnxRuntimeSupport {
                     } else null
                     val qnnOpts = mapOf(
                         "backend_path" to htpBackendFile.absolutePath,
-                        "htp_performance_mode" to "burst",
+                        "htp_performance_mode" to qnnPerformanceMode,
                         "enable_htp_fp16_precision" to "1",
                         "htp_graph_finalization_optimization_mode" to "2"
                     )

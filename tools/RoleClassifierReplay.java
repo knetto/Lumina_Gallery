@@ -180,6 +180,14 @@ class RoleClassifierReplay {
                     FaceSalienceInput inp = inputs.get(k);
                     FaceSalienceDecision dec = adjusted.get(r.faceIdx);
                     if (!semanticRescued.contains(r.faceIdx) &&
+                        FaceClusteringEngine.INSTANCE.evaluateSetContextBystanderVeto(
+                            inp, inputs, dec, r.roleMargin, r.incidentalMargin, r.s6Crowd - r.s6Posed
+                        )) {
+                        dec = new FaceSalienceDecision(
+                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd()
+                        );
+                    }
+                    if (!semanticRescued.contains(r.faceIdx) &&
                         RecognitionRecovery.INSTANCE.isolatedBackgroundFace(inp, inputs)) {
                         dec = new FaceSalienceDecision(
                             FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd()
