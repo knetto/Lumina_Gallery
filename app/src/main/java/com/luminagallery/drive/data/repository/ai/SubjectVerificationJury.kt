@@ -122,9 +122,36 @@ internal object SubjectVerificationJury {
         val winnerVsClaimedRawMargin: Float? = null,
         val tightTopDomesticConcept: PetConcept? = null,
         val wideTopDomesticConcept: PetConcept? = null,
-        val domesticConceptProbs: Map<PetConcept, Float> = emptyMap()
+        val domesticConceptProbs: Map<PetConcept, Float> = emptyMap(),
+        val rawTightMaxWildProb: Float = 0f,
+        val rawTightToyProb: Float = 0f
     ) {
         fun probOf(concept: PetConcept): Float? = domesticConceptProbs[concept]
+
+        /**
+         * True when this verdict rejected SOLELY due to surrounding human/background clutter
+         * (`clear-PERSON`, `clear-NO_ANIMAL`, or `low-domestic`) with zero wildlife, farm, toy,
+         * or print/screen depiction threat — making it eligible for a person-carved YOLO-masked
+         * second opinion or attach-only household pet rescue.
+         */
+        val isClutterOnlyRejection: Boolean
+            get() = reject &&
+                (reason == "clear-PERSON" || reason == "clear-NO_ANIMAL" || reason == "low-domestic") &&
+                rawTightMaxWildProb < 0.12f &&
+                rawTightToyProb < 0.12f
+
+        /**
+         * Slightly wider toy-bleed cap (`< 0.22`) used EXCLUSIVELY for strict attach-only
+         * established household pet rescue when a curled/sleeping cat on a fluffy duvet or fleece
+         * blanket triggers mild bedding `TOY_OR_STATUE` (~0.15–0.19) while non-toy wildlife stays
+         * strictly clean (`< 0.12`) and EfficientNet confirms zero teddy-bear cue (`teddy850 < 0.08`)
+         * plus domestic cat/dog mass `>= 0.12`!
+         */
+        val isFluffyBedClutterAttachEligible: Boolean
+            get() = reject &&
+                (reason == "clear-PERSON" || reason == "clear-NO_ANIMAL" || reason == "low-domestic") &&
+                rawTightMaxWildProb < 0.12f &&
+                rawTightToyProb < 0.22f
     }
 
     fun softmax(scores: FloatArray, temperature: Float = DEFAULT_TEMPERATURE): FloatArray {
@@ -744,6 +771,26 @@ internal object SubjectVerificationJury {
                 finalResolvedDomP = claimedP
             }
         }
+        // Combine tight AND wide threat probabilities (wide weighted 0.85x) so a plush toy on a
+        // shelf or wild animal clearly visible in the wide view is NEVER treated as clutter-only!
+        fun maxNonToyWildIn(probs: FloatArray?): Float = probs?.let { pr ->
+            maxOf(
+                pr[PetConcept.WILD_BIRD.ordinal],
+                pr[PetConcept.PIG_BOAR.ordinal],
+                pr[PetConcept.BEAR_WILD.ordinal],
+                pr[PetConcept.MONKEY.ordinal],
+                pr[PetConcept.FARM_ANIMAL.ordinal],
+                pr[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+            )
+        } ?: 0f
+        val rawTightToyProb = max(
+            pTight?.get(PetConcept.TOY_OR_STATUE.ordinal) ?: 0f,
+            (pWide?.get(PetConcept.TOY_OR_STATUE.ordinal) ?: 0f) * 0.85f
+        )
+        val rawTightMaxWildProb = max(
+            maxNonToyWildIn(pTight),
+            maxNonToyWildIn(pWide) * 0.85f
+        )
         return PetVerdict(
             domesticPetProb = domestic,
             claimedSpeciesProb = claimedP,
@@ -759,7 +806,157 @@ internal object SubjectVerificationJury {
             winnerVsClaimedRawMargin = rawVsClaimed,
             tightTopDomesticConcept = tightTopDom,
             wideTopDomesticConcept = wideTopDom,
-            domesticConceptProbs = domProbMap
+            domesticConceptProbs = domProbMap,
+            rawTightMaxWildProb = rawTightMaxWildProb,
+            rawTightToyProb = rawTightToyProb
+        )
+    }
+
+    /**
+     * Person-carved YOLO-masked SigLIP 2 second opinion for domestic cats/dogs photographed right
+     * beside or held in front of a person (e.g. selfies with a cat on the owner's chest/lap/counter
+     * where rectangular `+14%` / `+85%` crops let the owner's face, hands, or clothes poison the
+     * raw Pet Jury with `clear-PERSON` / `clear-NO_ANIMAL`).
+     *
+     * Strictly gated: ONLY invoked when [rawVerdict] rejected purely for clutter (`isClutterOnlyRejection`),
+     * never on wildlife/farm/toy/print/depth-flat vetoes! Keeps bare feet (`dom~0.06, PERSON~0.89`),
+     * werewolf masks, plush toys, and embroidered towels 100% rejected while cleanly recovering
+     * real household pets occluded by their owner.
+     */
+    fun judgeMaskedPetClutterSecondOpinion(
+        maskedScores: FloatArray?,
+        claimed: PetConcept,
+        rawVerdict: PetVerdict,
+        hasLivestockOrZooInScene: Boolean = false,
+        temperature: Float = DEFAULT_TEMPERATURE,
+        strongDualDetectorConfirmation: Boolean = false,
+        isDepthFlatPlane: Boolean = false
+    ): PetVerdict? {
+        val n = PetConcept.entries.size
+        if (maskedScores == null || maskedScores.size != n || !maskedScores.all { it.isFinite() }) return null
+        if (hasLivestockOrZooInScene || isDepthFlatPlane) return null
+        if (!rawVerdict.isClutterOnlyRejection) return null
+        if (claimed != PetConcept.CAT && claimed != PetConcept.DOG) return null
+
+        val p = openSetSoftmax(maskedScores, temperature)
+        var domestic = 0f
+        var topDomIdx = -1
+        var topDomP = 0f
+        var runnerDomIdx = -1
+        var runnerDomP = 0f
+        var topIdx = -1
+        var topP = 0f
+        val domProbMap = LinkedHashMap<PetConcept, Float>(6)
+        for (i in 0 until n) {
+            val c = PetConcept.entries[i]
+            if (c.isDomesticPet) {
+                domestic += p[i]
+                domProbMap[c] = p[i]
+                if (p[i] > topDomP) {
+                    runnerDomIdx = topDomIdx
+                    runnerDomP = topDomP
+                    topDomP = p[i]
+                    topDomIdx = i
+                } else if (p[i] > runnerDomP) {
+                    runnerDomP = p[i]
+                    runnerDomIdx = i
+                }
+            } else if (p[i] > topP) {
+                topP = p[i]
+                topIdx = i
+            }
+        }
+        val claimedP = p[claimed.ordinal]
+        val claimedRaw = maskedScores[claimed.ordinal]
+        val top = if (topIdx >= 0) PetConcept.entries[topIdx] else null
+        val topDom = if (topDomIdx >= 0) PetConcept.entries[topDomIdx] else null
+        val runnerDom = if (runnerDomIdx >= 0) PetConcept.entries[runnerDomIdx] else null
+
+        val clearNonPet = topP >= PET_CLEAR_WIN_PROB && topP > domestic
+        val primateOrWild = (top == PetConcept.MONKEY ||
+            top == PetConcept.WILD_ZOO_ANIMAL ||
+            top == PetConcept.FARM_ANIMAL ||
+            top == PetConcept.PIG_BOAR ||
+            top == PetConcept.BEAR_WILD ||
+            top == PetConcept.WILD_BIRD ||
+            top == PetConcept.TOY_OR_STATUE) &&
+            topP >= PET_PRIMATE_WILD_PROB && topP >= claimedP
+        val nonPetAnimalProb = p[PetConcept.WILD_BIRD.ordinal] +
+            p[PetConcept.PIG_BOAR.ordinal] +
+            p[PetConcept.BEAR_WILD.ordinal] +
+            p[PetConcept.MONKEY.ordinal] +
+            p[PetConcept.FARM_ANIMAL.ordinal] +
+            p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+        val combinedWildAnimalVeto = nonPetAnimalProb >= 0.36f && nonPetAnimalProb >= domestic * 0.85f
+        val lowDomestic = domestic < PET_MIN_DOMESTIC_PROB
+        val minCosine = if (temperature >= 80f) PET_DUAL_CLUTTER_DOG_CAT_MIN_SIGLIP_COSINE else 0.18f
+        val maxNonToyWild = maxOf(
+            p[PetConcept.WILD_BIRD.ordinal],
+            p[PetConcept.PIG_BOAR.ordinal],
+            p[PetConcept.BEAR_WILD.ordinal],
+            p[PetConcept.MONKEY.ordinal],
+            p[PetConcept.FARM_ANIMAL.ordinal],
+            p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+        )
+        val rawToyClean = rawVerdict.rawTightToyProb < 0.05f && rawVerdict.rawTightMaxWildProb < 0.06f
+        val maskedToyProb = p[PetConcept.TOY_OR_STATUE.ordinal]
+        val directToyVeto = maskedToyProb >= (if (rawToyClean) 0.30f else 0.15f)
+        val directWildVeto = maxNonToyWild >= 0.18f
+        val directSpeciesMismatch = topDom != claimed && claimedP < topDomP * 0.70f
+
+        var reject = clearNonPet || primateOrWild || combinedWildAnimalVeto || lowDomestic ||
+            claimedRaw < minCosine || directToyVeto || directWildVeto || directSpeciesMismatch
+        var reason = when {
+            clearNonPet -> "masked-clear-${top?.name}"
+            primateOrWild -> "masked-wild-${top.name}"
+            combinedWildAnimalVeto -> "masked-comb-wild"
+            directToyVeto -> "masked-wild-TOY_OR_STATUE"
+            directWildVeto -> "masked-wild-NON_PET_ANIMAL"
+            claimedRaw < minCosine -> "masked-low-cosine"
+            directSpeciesMismatch -> "masked-species-mismatch"
+            lowDomestic -> "masked-low-domestic"
+            else -> "accept-masked"
+        }
+
+        // Masked dual-clutter pass: compositing a tight cropped cat head/ear onto flat studio gray
+        // can mildly nudge `TOY_OR_STATUE` up to ~0.28 even when the raw photo had `TOY_OR_STATUE < 0.05`.
+        // Permit that studio-gray tolerance ONLY when raw tight wild & toy threats were completely clean
+        // AND both YOLO + EfficientNet strongly confirmed this exact domestic species!
+        if (reject &&
+            strongDualDetectorConfirmation &&
+            !primateOrWild &&
+            !combinedWildAnimalVeto &&
+            (top == PetConcept.PERSON || top == PetConcept.NO_ANIMAL) &&
+            topDom == claimed &&
+            claimedRaw >= minCosine
+        ) {
+            val maskedPersonDominates =
+                (p[PetConcept.PERSON.ordinal] >= 0.60f && domestic < 0.28f) ||
+                    ((p[PetConcept.PERSON.ordinal] + p[PetConcept.NO_ANIMAL.ordinal]) >= 0.72f && domestic < 0.25f)
+            val toyCap = if (rawToyClean) 0.30f else 0.06f
+            val wildOk = maxNonToyWild < 0.06f ||
+                (rawToyClean && maxNonToyWild < 0.085f && claimedP >= maxNonToyWild * 1.5f)
+            if (!maskedPersonDominates && wildOk && maskedToyProb < toyCap) {
+                reject = false
+                reason = "accept-dual-clutter-masked"
+            }
+        }
+        return PetVerdict(
+            domesticPetProb = domestic,
+            claimedSpeciesProb = claimedP,
+            topNonPet = top,
+            topNonPetProb = topP,
+            reject = reject,
+            reason = reason,
+            resolvedDomesticConcept = if (!reject && reason == "accept-dual-clutter-masked") claimed else topDom,
+            resolvedDomesticProb = if (!reject && reason == "accept-dual-clutter-masked") claimedP else topDomP,
+            runnerUpDomesticConcept = runnerDom,
+            runnerUpDomesticProb = runnerDomP,
+            tightTopDomesticConcept = topDom,
+            wideTopDomesticConcept = null,
+            domesticConceptProbs = domProbMap,
+            rawTightMaxWildProb = rawVerdict.rawTightMaxWildProb,
+            rawTightToyProb = rawVerdict.rawTightToyProb
         )
     }
 
@@ -779,7 +976,7 @@ internal object SubjectVerificationJury {
     ): PetRecognitionEngine.PetSpecies {
         if (claimed.isOptInByDefault) return claimed
         if (verdict.reject) return claimed
-        if (verdict.reason == "accept-dual-clutter") return claimed
+        if (verdict.reason == "accept-dual-clutter" || verdict.reason == "accept-dual-clutter-masked") return claimed
         val winner = verdict.resolvedDomesticConcept ?: return claimed
         val claimedConcept = petConceptFor(claimed)
         if (winner == claimedConcept) return claimed

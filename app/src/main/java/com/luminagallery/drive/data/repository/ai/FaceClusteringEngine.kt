@@ -3846,7 +3846,8 @@ object FaceClusteringEngine {
                                 (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= 17.5f) &&
                                 peer.box.width in (relW * 0.68f)..(relW * 1.50f) &&
                                 abs(peer.box.centerX - f.box.centerX) <= medianGroupRelWidth * 3.2f &&
-                                abs(peer.box.centerY - f.box.centerY) <= relH * 2.0f
+                                abs(peer.box.centerY - f.box.centerY) <= relH * 2.0f &&
+                                (f.aiDepthScore < 0f || peer.aiDepthScore < 0f || abs(peer.aiDepthScore - f.aiDepthScore) <= 0.25f)
                         }
                     )
             val enclosedRowMember = isEnclosedInPosedGroupRow(f)
@@ -10036,9 +10037,6 @@ object FaceClusteringEngine {
                         faceQuality = face.qualityScore,
                         context = effectiveCtx,
                         candidate = candidate,
-                        calibrations = calibrations,
-                        queryInvNormPrecomputed = qInv
-                    )
                     if (checkClique && candidate.personId in outingCliqueIds && !eval.wasNegativeVeto) {
                         if (eval.rawSim >= cliqueViableFloor) cliqueViableCount++
                         if (eval.rawSim > cliqueBestRaw) {
@@ -15656,6 +15654,12 @@ object FaceClusteringEngine {
             nameLower.startsWith("fb_img_") ||
             nameLower.startsWith("received_")
         if (isMessenger) return MediaProvenance.MESSENGER_SHARED
+
+        // Explicit collage/composite editor exports (Picsart_*, InShot_*, Collage*, etc.) are real
+        // user photo collages, never app UI screenshots — even at tall phone-wallpaper aspect ratios!
+        if (isLikelyCollageOrCompositeFilename(fileName)) {
+            return MediaProvenance.MESSENGER_SHARED
+        }
 
         // A downloaded PNG can be a regular photo without EXIF. A phone-screen aspect ratio
         // remains a screenshot cue when there is no camera metadata.

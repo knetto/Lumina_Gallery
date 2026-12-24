@@ -1,0 +1,536 @@
+package com.luminagallery.drive
+
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity
+import com.luminagallery.drive.data.repository.ai.AnimalTaxonomy
+import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
+import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
+import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.PetConcept
+import com.luminagallery.drive.domain.model.ExifMetadata
+import com.luminagallery.drive.domain.model.MediaItem
+import com.luminagallery.drive.domain.model.MediaType
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.sqrt
+
+/**
+ * End-to-end JVM unit verification for:
+ *  1. Person-carved YOLO-masked SigLIP 2 Pet Jury second opinion (missed cats next to Sara).
+ *  2. Tabby-stripe minor `BIG_CAT` spillover deferral on close-up domestic cats.
+ *  3. Collage overlapping zoom tiles + `MAX_PETS_PER_COLLAGE = 12` + independent multi-cutout
+ *     matching (all 6 cutouts in Picsart_25-07-26_15-16-17-654.png: 4 Muis + 2 Oreo).
+ *  4. Attach-only established household pet rescue (clutter-occluded & dark backlit cats; never
+ *     attaches feet/towels/werewolves or spawns new clusters).
+ *  5. Surgical v12 auto-heal backfill targeting only collages + cached pet-cue photos.
+ */
+class CatAndCollageDetectionTest {
+
+    private fun petScores(vararg entries: Pair<PetConcept, Float>): FloatArray {
+        val arr = FloatArray(PetConcept.entries.size) { 0.020f }
+        for ((c, v) in entries) arr[c.ordinal] = v
+        return arr
+    }
+
+    /** Builds a normalized 1,760-d Pet V2 Hybrid embedding with distinct visual & coat/spatial subspaces. */
+    private fun petV2HybridVec(
+        visualAxis: Int,
+        visualPurity: Float = 1f,
+        altAxis: Int = visualAxis + 1,
+        coatAxis: Int = 0
+    ): FloatArray {
+        val dim = PetRecognitionEngine.PET_V2_HYBRID_EMBEDDING_DIM // 1760
+        val out = FloatArray(dim)
+        // Visual slice: OpenNoodle-B + MegaDescriptor-B occupy indices 118..1653
+        val visStart = 118
+        out[visStart + visualAxis] = 0.90f * visualPurity
+        if (visualPurity < 1f) {
+            out[visStart + altAxis] = 0.90f * sqrt((1f - visualPurity * visualPurity).coerceAtLeast(0f))
+        }
+        // Coat + spatial slices occupy the tail [dim - 106 .. dim)
+        val coatStart = dim - 106
+        out[coatStart + coatAxis] = 0.30f
+        return FaceClusteringEngine.l2Normalize(out)
+    }
+
+    private fun makePetCluster(
+        id: String,
+        name: String,
+        vec: FloatArray,
+        sampleCount: Int = 10,
+        species: PetRecognitionEngine.PetSpecies = PetRecognitionEngine.PetSpecies.CAT
+    ): FaceClusteringEngine.ClusterCandidate = FaceClusteringEngine.ClusterCandidate(
+        personId = id,
+        centroid = vec,
+        sampleCount = sampleCount,
+        entityKind = species.entityKind,
+        isNamed = name.isNotBlank(),
+        prototypes = listOf(FaceClusteringEngine.FacePrototype(vec, FaceClusteringEngine.FaceAgeBand.STANDARD))
+    )
+
+    // -------------------------------------------------------------------------
+    // 1. Person-carved YOLO-masked SigLIP 2 Pet Jury second opinion
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun maskedPetJury_recoversSaraHeldCatsWhileKeepingHardNegativesRejected() {
+        // Case A: Sara + Muis close-up (20260105_184003 / 20250929_142804) — raw killed by PERSON!
+        val rawRejectedPerson = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                PetConcept.CAT to 0.055f,
+                PetConcept.PERSON to 0.088f,
+                PetConcept.NO_ANIMAL to 0.060f
+            ),
+            wideScores = petScores(
+                PetConcept.CAT to 0.045f,
+                PetConcept.PERSON to 0.098f
+            ),
+            claimed = PetConcept.CAT,
+            temperature = 100f,
+            strongDualDetectorConfirmation = true
+        )
+        assertTrue("Raw rectangular crop must reject on PERSON clutter", rawRejectedPerson.reject)
+        assertTrue("Raw verdict must be clutter-only rejection", rawRejectedPerson.isClutterOnlyRejection)
+
+        val maskedAccepted = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(
+                PetConcept.CAT to 0.084f,
+                PetConcept.DOG to 0.055f,
+                PetConcept.PERSON to 0.065f,
+                PetConcept.NO_ANIMAL to 0.055f
+            ),
+            claimed = PetConcept.CAT,
+            rawVerdict = rawRejectedPerson,
+            temperature = 100f,
+            strongDualDetectorConfirmation = true
+        )
+        assertNotNull(maskedAccepted)
+        assertFalse("Person-carved masked Muis crop must pass!", maskedAccepted!!.reject)
+        assertEquals("accept-masked", maskedAccepted.reason)
+
+        // Case B: Tabby forehead close-up (20260313_125403) — studio-gray mask nudges TOY_OR_STATUE
+        // mildly (~0.10) & BEAR_WILD (~0.066) while raw crop had zero wild/toy threat and dual-detector confirmed CAT!
+        val maskedTabbyCloseUp = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(
+                PetConcept.CAT to 0.067f,
+                PetConcept.DOG to 0.057f,
+                PetConcept.RABBIT to 0.057f,
+                PetConcept.SMALL_PET to 0.056f,
+                PetConcept.BEAR_WILD to 0.061f,
+                PetConcept.TOY_OR_STATUE to 0.065f,
+                PetConcept.PERSON to 0.072f,
+                PetConcept.NO_ANIMAL to 0.073f
+            ),
+            claimed = PetConcept.CAT,
+            rawVerdict = rawRejectedPerson,
+            temperature = 100f,
+            strongDualDetectorConfirmation = true
+        )
+        assertNotNull(maskedTabbyCloseUp)
+        assertFalse("Dual-detector confirmed tabby close-up must pass masked clutter guard!", maskedTabbyCloseUp!!.reject)
+        assertEquals("accept-dual-clutter-masked", maskedTabbyCloseUp.reason)
+
+        // Negative Control 1: Bare human feet (20230610_183702) — masked PERSON still dominates (~0.89)!
+        val maskedFeet = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(
+                PetConcept.DOG to 0.052f,
+                PetConcept.PERSON to 0.095f,
+                PetConcept.NO_ANIMAL to 0.065f
+            ),
+            claimed = PetConcept.DOG,
+            rawVerdict = rawRejectedPerson,
+            temperature = 100f,
+            strongDualDetectorConfirmation = false
+        )
+        assertNotNull(maskedFeet)
+        assertTrue("Bare human feet must STAY rejected after masking!", maskedFeet!!.reject)
+
+        // Negative Control 2: Werewolf mask / Plush alpaca — raw crop had TOY_OR_STATUE threat!
+        val rawRejectedToy = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                PetConcept.CAT to 0.058f,
+                PetConcept.TOY_OR_STATUE to 0.088f,
+                PetConcept.PERSON to 0.070f
+            ),
+            wideScores = petScores(
+                PetConcept.TOY_OR_STATUE to 0.090f,
+                PetConcept.PERSON to 0.075f
+            ),
+            claimed = PetConcept.CAT,
+            temperature = 100f
+        )
+        assertFalse("Toy/statue veto must NOT qualify as clutter-only", rawRejectedToy.isClutterOnlyRejection)
+        assertNull(
+            "Masked second opinion must refuse to run on toy/statue vetoes",
+            SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+                maskedScores = petScores(PetConcept.CAT to 0.090f),
+                claimed = PetConcept.CAT,
+                rawVerdict = rawRejectedToy,
+                temperature = 100f
+            )
+        )
+
+        // Negative Control 3: Printed poster / laptop screen (`isDepthFlatPlane = true`) must NEVER run masked rescue!
+        assertNull(
+            "Depth-flat printed/screen depictions must never run masked rescue",
+            SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+                maskedScores = petScores(PetConcept.CAT to 0.095f),
+                claimed = PetConcept.CAT,
+                rawVerdict = rawRejectedPerson,
+                temperature = 100f,
+                isDepthFlatPlane = true
+            )
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Tabby-stripe minor BIG_CAT spillover deferral vs real tiger rejection
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun tabbyCloseUpCat_allowsMinorBigCatStripeBleedWhileRejectingRealTiger() {
+        // Close-up striped tabby forehead (20260313_125403): cat=0.633, lynx(287)=0.055, tiger(292)=0.054
+        val tabbyProbs = FloatArray(1000)
+        tabbyProbs[281] = 0.633f // tabby cat
+        tabbyProbs[287] = 0.055f // lynx
+        tabbyProbs[292] = 0.054f // tiger stripe bleed (< 22% of 0.633 and < 0.14)
+        val tabbyDet = PetRecognitionEngine.detectDomesticPet(
+            probs = tabbyProbs,
+            analysis = AnimalTaxonomy.analyze(tabbyProbs),
+            mlKitLabels = listOf("Cat" to 0.70f),
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.88f,
+            deferWildToJury = true
+        )
+        assertNotNull("Striped tabby forehead close-up must pass to SigLIP 2 Jury!", tabbyDet)
+        assertEquals(PetRecognitionEngine.PetSpecies.CAT, tabbyDet!!.species)
+
+        // Real tiger: big_cat=0.72, cat=0.05 -> MUST STAY REJECTED!
+        val tigerProbs = FloatArray(1000)
+        tigerProbs[292] = 0.72f
+        tigerProbs[281] = 0.05f
+        val tigerDet = PetRecognitionEngine.detectDomesticPet(
+            probs = tigerProbs,
+            analysis = AnimalTaxonomy.analyze(tigerProbs),
+            mlKitLabels = emptyList(),
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.80f,
+            deferWildToJury = true
+        )
+        assertNull("Real tiger must remain strictly rejected!", tigerDet)
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Collage zoom tiles + 6-cutout Muis+Oreo independent multi-cutout match
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun collageZoomTilesAndMultiCutoutAssignment_recoverAllSixMuisAndOreoCutouts() {
+        assertEquals(5, PetRecognitionEngine.MAX_PETS_PER_PHOTO)
+        assertEquals(12, PetRecognitionEngine.MAX_PETS_PER_COLLAGE)
+        assertTrue(FaceClusteringEngine.isLikelyCollageOrCompositeFilename("Picsart_25-07-26_15-16-17-654.png"))
+
+        // Tall 1080x2112 Picsart collage -> 2 overlapping vertical halves covering bottom-left lap Muis!
+        val tallTiles = SemanticSegmentationEngine.computeCollageZoomTiles(1080, 2112)
+        assertEquals(2, tallTiles.size)
+        val botLeftMuis = FaceBox(0.089f, 0.793f, 0.301f, 0.910f)
+        assertTrue(
+            "Bottom-left lap Muis cutout must lie strictly inside tile #2",
+            tallTiles[1].left <= botLeftMuis.left &&
+                tallTiles[1].top <= botLeftMuis.top &&
+                tallTiles[1].right >= botLeftMuis.right &&
+                tallTiles[1].bottom >= botLeftMuis.bottom
+        )
+        assertEquals(2, SemanticSegmentationEngine.computeCollageZoomTiles(2112, 1080).size)
+        assertEquals(4, SemanticSegmentationEngine.computeCollageZoomTiles(1080, 1080).size)
+
+        // Independent multi-cutout matching: 4 non-overlapping Muis cutouts + 2 non-overlapping Oreo cutouts!
+        val muisVec = petV2HybridVec(visualAxis = 0, coatAxis = 0)
+        val oreoVec = petV2HybridVec(visualAxis = 20, coatAxis = 10)
+        val candidates = listOf(
+            makePetCluster("muis", "Muis", muisVec, sampleCount = 24),
+            makePetCluster("oreo", "Oreo", oreoVec, sampleCount = 19)
+        )
+        val boxes = mapOf(
+            0 to FaceBox(0.32f, 0.64f, 0.90f, 1.00f), // Oreo #1 (bottom-center)
+            1 to FaceBox(0.63f, 0.11f, 1.00f, 0.34f), // Oreo #2 (top-right)
+            2 to FaceBox(0.70f, 0.51f, 1.00f, 0.74f), // Muis #1 (mid-right)
+            3 to FaceBox(0.15f, 0.08f, 0.39f, 0.29f), // Muis #2 (top-left)
+            4 to FaceBox(0.00f, 0.38f, 0.36f, 0.68f), // Muis #3 (mid-left)
+            5 to FaceBox(0.09f, 0.79f, 0.29f, 0.92f)  // Muis #4 (bottom-left lap)
+        )
+        val cutouts = listOf(
+            PetRecognitionEngine.PhotoPetForAssignment(0, PetRecognitionEngine.PetSpecies.CAT, petV2HybridVec(20, 0.85f, 21, 10), 0.92f),
+            PetRecognitionEngine.PhotoPetForAssignment(1, PetRecognitionEngine.PetSpecies.CAT, petV2HybridVec(20, 0.88f, 22, 10), 0.90f),
+            PetRecognitionEngine.PhotoPetForAssignment(2, PetRecognitionEngine.PetSpecies.CAT, petV2HybridVec(0, 0.82f, 1, 0), 0.86f),
+            PetRecognitionEngine.PhotoPetForAssignment(3, PetRecognitionEngine.PetSpecies.CAT, petV2HybridVec(0, 0.84f, 2, 0), 0.84f),
+            PetRecognitionEngine.PhotoPetForAssignment(4, PetRecognitionEngine.PetSpecies.CAT, petV2HybridVec(0, 0.78f, 3, 0), 0.78f),
+            PetRecognitionEngine.PhotoPetForAssignment(5, PetRecognitionEngine.PetSpecies.CAT, petV2HybridVec(0, 0.76f, 4, 0), 0.75f)
+        )
+
+        val assigned = PetRecognitionEngine.assignCollagePetsIndependently(
+            pets = cutouts,
+            boxByPetIndex = boxes,
+            candidates = candidates
+        )
+        assertEquals("All 6 collage cutouts must be matched!", 6, assigned.size)
+        assertEquals("oreo", assigned[0]?.personId)
+        assertEquals("oreo", assigned[1]?.personId)
+        assertEquals("muis", assigned[2]?.personId)
+        assertEquals("muis", assigned[3]?.personId)
+        assertEquals("muis", assigned[4]?.personId)
+        assertEquals("muis", assigned[5]?.personId)
+
+        // Verify overlapping duplicate box on the SAME cutout is still blocked from double-attaching!
+        val dupBox = mapOf(6 to FaceBox(0.16f, 0.09f, 0.38f, 0.28f)) // IoU > 0.7 with Muis #2
+        val dupAssigned = PetRecognitionEngine.assignCollagePetsIndependently(
+            pets = listOf(PetRecognitionEngine.PhotoPetForAssignment(6, PetRecognitionEngine.PetSpecies.CAT, muisVec, 0.80f)),
+            boxByPetIndex = dupBox,
+            candidates = candidates,
+            existingBoxesByPersonId = mapOf("muis" to listOf(boxes.getValue(3)))
+        )
+        assertTrue("Overlapping same-cutout box must NOT double-attach to Muis!", dupAssigned.isEmpty())
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Attach-only established household pet rescue
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun attachOnlyEstablishedPetRescue_attachesKnownCatAndRejectsNonPetsAndUnknownClusters() {
+        val muisVec = petV2HybridVec(visualAxis = 0, coatAxis = 0)
+        val oreoVec = petV2HybridVec(visualAxis = 20, coatAxis = 10)
+        val unestablishedVec = petV2HybridVec(visualAxis = 40, coatAxis = 20)
+        val candidates = listOf(
+            makePetCluster("muis", "Muis", muisVec, sampleCount = 24),
+            makePetCluster("oreo", "Oreo", oreoVec, sampleCount = 19),
+            makePetCluster("stranger_1", "", unestablishedVec, sampleCount = 1)
+        )
+
+        // Clutter-rejected Muis (e.g. 20251016_165521 / Picsart mid-left): ~0.55 cosine -> ATTACHES!
+        val heldMuis = petV2HybridVec(visualAxis = 0, visualPurity = 0.55f, altAxis = 50, coatAxis = 0)
+        val rescue = PetRecognitionEngine.findEstablishedHouseholdPetAttachRescue(
+            species = PetRecognitionEngine.PetSpecies.CAT,
+            embedding = heldMuis,
+            candidates = candidates
+        )
+        assertNotNull("Confident visual match to established Muis must attach!", rescue)
+        assertEquals("muis", rescue!!.personId)
+
+        // Non-pet clutter (bare feet / embroidered towel / werewolf mask, sim ~ 0.15) -> REJECTED!
+        val nonPetNoise = petV2HybridVec(visualAxis = 100, visualPurity = 1f, coatAxis = 30)
+        assertNull(
+            "Non-pet noise must NEVER attach to an established pet!",
+            PetRecognitionEngine.findEstablishedHouseholdPetAttachRescue(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = nonPetNoise,
+                candidates = candidates
+            )
+        )
+
+        // Unestablished 1-photo unnamed cluster must NEVER be a rescue target!
+        assertNull(
+            "Attach-only rescue must ignore unestablished 1-photo unnamed clusters",
+            PetRecognitionEngine.findEstablishedHouseholdPetAttachRescue(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = unestablishedVec,
+                candidates = candidates
+            )
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Surgical v12 auto-heal backfill (collages + cached pet-cue photos only)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun v12AutoHealBackfill_targetsOnlyCollagesAndCachedPetPhotosWithoutFullRescan() {
+        fun item(id: String, name: String, isVideo: Boolean = false) = MediaItem(
+            id = id,
+            parentId = "alb1",
+            name = name,
+            mimeType = if (isVideo) "video/mp4" else "image/jpeg",
+            mediaType = if (isVideo) MediaType.VIDEO else MediaType.PHOTO,
+            sizeBytes = 1024L,
+            createdTimeEpochMs = 1000L,
+            monthYearLabel = "Jan 2026",
+            fullDateLabel = "Jan 5, 2026",
+            thumbnailLink = null,
+            width = 1080,
+            height = 1920,
+            rotation = 0,
+            durationMillis = null,
+            exif = ExifMetadata(null, null, null, null, null, null, null, null),
+            isLocal = true
+        )
+
+        fun idx(id: String, faceCount: Int, labels: String) = PhotoSmartIndexEntity(
+            itemId = id,
+            isDriveItem = false,
+            dateModifiedMs = 1000L,
+            indexedAtEpochMs = 500L,
+            faceCount = faceCount,
+            labelsCsv = labels,
+            labelSearchTokens = labels,
+            faceScanRevision = 10
+        )
+
+        val eligible = listOf(
+            item("collage_1", "Picsart_25-07-26_15-16-17-654.png"),
+            item("sara_cat", "20260105_184003.jpg"),
+            item("sara_selfie", "IMG-20260921-WA0005.jpg"),
+            item("landscape", "DSC01000.jpg"),
+            item("doc_1", "Screenshot_20260101.png"),
+            item("vid_1", "VID_20260101.mp4", isVideo = true)
+        )
+        val entries = listOf(
+            idx("collage_1", faceCount = 4, labels = "Person, Smile"),
+            idx("sara_cat", faceCount = 1, labels = "Person, Glasses"),
+            idx("sara_selfie", faceCount = 1, labels = "Person, Glasses"),
+            idx("landscape", faceCount = 0, labels = "Mountain, Sky"),
+            idx("doc_1", faceCount = 0, labels = "Screenshot, Text"),
+            idx("vid_1", faceCount = 1, labels = "Cat")
+        )
+
+        val plan = SmartRecognitionManager.planFaceDetectionUpgrade(
+            eligible = eligible,
+            entries = entries,
+            previousCutoff = 0L,
+            cutoff = 0L,
+            familyCutoff = 0L,
+            failedDecodeCutoff = 0L,
+            petAndVetoCutoff = 2000L,
+            onlyMissedPetsAndCollages = true,
+            petAndCollageBackfillItemIds = setOf("collage_1", "sara_cat")
+        )
+        val selectedIds = plan.photosToRecheck.map { it.first.id }.toSet()
+        assertEquals(setOf("collage_1", "sara_cat"), selectedIds)
+        assertEquals(4, plan.upToDateCount)
+
+        // Collage with "Text, Font" watermark labels must NOT be skipped by !document!
+        val textCollage = listOf(item("collage_txt", "Picsart_25-07-26_15-16-17-654.png"))
+        val textEntries = listOf(idx("collage_txt", faceCount = 4, labels = "Person, Text, Font"))
+        val planTxt = SmartRecognitionManager.planFaceDetectionUpgrade(
+            eligible = textCollage,
+            entries = textEntries,
+            previousCutoff = 0L,
+            cutoff = 0L,
+            familyCutoff = 0L,
+            failedDecodeCutoff = 0L,
+            petAndVetoCutoff = 2000L,
+            onlyMissedPetsAndCollages = true
+        )
+        assertEquals(setOf("collage_txt"), planTxt.photosToRecheck.map { it.first.id }.toSet())
+    }
+
+    @Test
+    fun auditSwarmRegressions_fluffyBedCatsMaskedCapsNegativeRepulsionCollageProvenanceAndUnitNormGroup() {
+        // 1. Curled-up cat on fluffy duvet (7fac20d7 / WA0010 bed / WA0011 lap): TOY=0.17, wild=0.00
+        val fluffyBedVerdict = SubjectVerificationJury.judgePet(
+            tightScores = petScores(
+                PetConcept.PERSON to 0.088f,
+                PetConcept.CAT to 0.082f,
+                PetConcept.TOY_OR_STATUE to 0.078f
+            ),
+            wideScores = petScores(
+                PetConcept.PERSON to 0.095f,
+                PetConcept.TOY_OR_STATUE to 0.076f
+            ),
+            claimed = PetConcept.CAT,
+            temperature = 100f
+        )
+        assertTrue("Fluffy duvet cat must qualify for strict attach-only rescue", fluffyBedVerdict.isFluffyBedClutterAttachEligible)
+        assertFalse("Fluffy duvet cat with TOY ~0.17 stays out of unrestricted masked Jury", fluffyBedVerdict.isClutterOnlyRejection)
+
+        // 2. Masked Jury NaN safety & direct TOY_OR_STATUE / WILD cap (no CAT=0.40, TOY=0.38 leak!)
+        val rawClutter = SubjectVerificationJury.judgePet(
+            tightScores = petScores(PetConcept.CAT to 0.055f, PetConcept.PERSON to 0.090f),
+            wideScores = petScores(PetConcept.PERSON to 0.095f),
+            claimed = PetConcept.CAT,
+            temperature = 100f
+        )
+        val nanScores = FloatArray(PetConcept.entries.size) { Float.NaN }
+        assertNull("NaN masked scores must return null", SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(nanScores, PetConcept.CAT, rawClutter, temperature = 100f))
+        val toyHeavyMasked = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(PetConcept.CAT to 0.080f, PetConcept.TOY_OR_STATUE to 0.079f),
+            claimed = PetConcept.CAT,
+            rawVerdict = rawClutter,
+            temperature = 100f
+        )
+        assertNotNull(toyHeavyMasked)
+        assertTrue("Masked crop with CAT~0.40 and TOY~0.38 must reject!", toyHeavyMasked!!.reject)
+
+        // 3. Hard-negative repulsion & non-established rival guard in findEstablishedHouseholdPetAttachRescue
+        val muisVec = petV2HybridVec(visualAxis = 0, coatAxis = 0)
+        val queryVec = petV2HybridVec(visualAxis = 0, visualPurity = 0.60f, altAxis = 50, coatAxis = 0)
+        val muisWithHardNeg = makePetCluster("muis", "Muis", muisVec, sampleCount = 20).copy(
+            negativePrototypes = listOf(queryVec)
+        )
+        assertNull(
+            "Hard-negative prototype must veto attach-only rescue even when raw similarity is high!",
+            PetRecognitionEngine.findEstablishedHouseholdPetAttachRescue(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = queryVec,
+                candidates = listOf(muisWithHardNeg)
+            )
+        )
+        val unnamedStrongerRival = makePetCluster("stranger_2", "", queryVec, sampleCount = 2)
+        assertNull(
+            "Unnamed better-matching rival must block established pet from stealing attach-only rescue!",
+            PetRecognitionEngine.findEstablishedHouseholdPetAttachRescue(
+                species = PetRecognitionEngine.PetSpecies.CAT,
+                embedding = queryVec,
+                candidates = listOf(makePetCluster("muis", "Muis", muisVec, sampleCount = 20), unnamedStrongerRival)
+            )
+        )
+
+        // 4. Tall Picsart PNG collage wallpaper must NOT be classified as NON_CAMERA_CLUTTER screenshot!
+        assertEquals(
+            FaceClusteringEngine.MediaProvenance.MESSENGER_SHARED,
+            FaceClusteringEngine.classifyMediaProvenance(
+                fileName = "Picsart_25-07-26_15-16-17-654.png",
+                relativePath = "Pictures/Picsart",
+                mimeType = "image/png",
+                width = 1080,
+                height = 2340,
+                hasCameraExif = false
+            )
+        )
+
+        // 5. Unit-norm AdaFace IR101 (rawFeatureNorm == 0f) must NOT hide Confirmed Large Posed Group members!
+        assertTrue(
+            "Unit-norm AdaFace (rawFeatureNorm=0f) posed group member must stay visible in Viewer",
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                sceneType = FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP,
+                isBackgroundPasserby = false,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = true,
+                isDegradedNoDrift = false,
+                isViewerOnlyRecovery = false,
+                aiSubjectSaliency = 0.25f,
+                aiDepthScore = 0.50f,
+                absEulerY = 55f,
+                rawFeatureNorm = 0f,
+                isPosedGroupMember = true,
+                scrfdConfidence = 0.72f,
+                juryRealHumanProb = 0.75f
+            )
+        )
+    }
+}

@@ -334,8 +334,10 @@ object PetRecognitionEngine {
         else -> PET_SUGGEST_MERGE_MIN_THRESHOLD
     }
 
-    /** Maximum distinct pet detections accepted from a single photo. */
+    /** Maximum distinct pet detections accepted from a single standard photo. */
     const val MAX_PETS_PER_PHOTO: Int = 5
+    /** Maximum distinct pet cutouts accepted from a verified multi-panel / sticker collage. */
+    const val MAX_PETS_PER_COLLAGE: Int = 12
 
     private const val DOG_INDEX_START = 151
     private const val DOG_INDEX_END = 268 // 118 domestic dog breeds
@@ -1184,7 +1186,11 @@ object PetRecognitionEngine {
             wildCanineMass
         }
         val effectiveBigCatForCat = if (deferWildToJury && isLocalizedCrop && semIsCat && semanticScore >= 0.60f && catMass >= 0.10f) {
-            nonLynxBigCatMass
+            // Close-up striped tabby cat foreheads/ears can spill minor tiger/leopard mass (< 22% of
+            // domestic cat mass and < 0.14 total) while domestic cat dominates >= 0.45; defer that
+            // minor tabby-stripe bleed to SigLIP 2 Pet Jury (which strictly vetoes real big cats!).
+            if (catMass >= 0.45f && nonLynxBigCatMass < catMass * 0.22f && nonLynxBigCatMass < 0.14f) 0f
+            else nonLynxBigCatMass
         } else {
             bigCatMass
         }
@@ -5230,6 +5236,185 @@ object PetRecognitionEngine {
             )
         }
         return assigned
+    }
+
+    /**
+     * Independent multi-cutout pet matcher for verified sticker / grid collages (e.g. a Picsart
+     * wallpaper showing 4 cutouts of Muis and 2 cutouts of Oreo). Unlike [assignPhotoPetsToClusters]
+     * (which enforces strict 1-to-1 bijection and rejects multiple cutouts of the same cat via
+     * self-contention), each collage cutout matches independently against [candidates], allowing
+     * multiple non-overlapping cutouts (`IoU < 0.08`) to attach to the same pet cluster while
+     * keeping coat compatibility, hard-negative repulsion, and rival ambiguity margin intact!
+     */
+    fun assignCollagePetsIndependently(
+        pets: List<PhotoPetForAssignment>,
+        boxByPetIndex: Map<Int, PersonMemoryEngine.FaceBox>,
+        candidates: List<FaceClusteringEngine.ClusterCandidate>,
+        existingBoxesByPersonId: Map<String, List<PersonMemoryEngine.FaceBox>> = emptyMap(),
+        rejectedPairs: Set<String> = emptySet()
+    ): Map<Int, FaceClusteringEngine.MatchResult> {
+        if (pets.isEmpty() || candidates.isEmpty()) return emptyMap()
+        val calibrations = FaceClusteringEngine.onDemandClusterCalibrations(candidates, rejectedPairs)
+        val assignedBoxesByPerson = HashMap<String, MutableList<PersonMemoryEngine.FaceBox>>().apply {
+            for ((pid, boxes) in existingBoxesByPersonId) {
+                put(pid, boxes.toMutableList())
+            }
+        }
+        val assigned = LinkedHashMap<Int, FaceClusteringEngine.MatchResult>(pets.size)
+        for (pet in pets.sortedByDescending { it.qualityScore }) {
+            val box = boxByPetIndex[pet.petIndex]
+            val overlappingSamePersonIds = if (box != null) {
+                assignedBoxesByPerson.entries
+                    .filter { (_, boxes) -> boxes.any { PersonMemoryEngine.computeIoU(it, box) >= 0.08f } }
+                    .mapTo(HashSet()) { it.key }
+            } else emptySet()
+            val match = findBestMatchingPetCluster(
+                species = pet.species,
+                embedding = pet.embedding,
+                candidates = candidates,
+                forbiddenPersonIds = pet.forbiddenPersonIds + overlappingSamePersonIds,
+                context = pet.context,
+                requireAmbiguityMargin = true,
+                calibrations = calibrations,
+                rejectedPairs = rejectedPairs
+            ) ?: continue
+            assigned[pet.petIndex] = match
+            if (box != null) {
+                assignedBoxesByPerson.getOrPut(match.personId) { mutableListOf() }.add(box)
+            }
+        }
+        return assigned
+    }
+
+    /**
+     * Attach-only household pet rescue for confident YOLO `CAT`/`DOG` detections rejected solely
+     * by `PERSON`/`NO_ANIMAL` clutter (e.g. a cat held right in front of the owner's face, curled
+     * on a lap in a sticker collage, or backlit in a dim bedroom).
+     *
+     * Strictly gated:
+     *  - ONLY considers already-established same-species household pet clusters (`isNamed || sampleCount >= 3`).
+     *  - NEVER spawns a new cluster.
+     *  - Enforces coat & marking compatibility, negative-prototype repulsion, strict visual floor
+     *    (`clusterThreshold - 0.035f`, or `clusterThreshold - 0.01f` for backlit dark-crop rescues),
+     *    and clear rival ambiguity margin (`>= baseMargin`) so bare feet, werewolf masks, plush toys,
+     *    and embroidered towels NEVER attach (`~0.05..0.18` vs `>= 0.385` floor!).
+     */
+    fun findEstablishedHouseholdPetAttachRescue(
+        species: PetSpecies,
+        embedding: FloatArray,
+        candidates: List<FaceClusteringEngine.ClusterCandidate>,
+        forbiddenPersonIds: Set<String> = emptySet(),
+        context: FaceClusteringEngine.PhotoMatchContext = FaceClusteringEngine.PhotoMatchContext(),
+        isBacklitDarkCrop: Boolean = false,
+        rejectedPairs: Set<String> = emptySet()
+    ): FaceClusteringEngine.MatchResult? {
+        if (species != PetSpecies.CAT && species != PetSpecies.DOG) return null
+        if (!isValidPetEmbeddingDim(embedding.size) || candidates.isEmpty()) return null
+        val sameSpecies = candidates.filter { cand ->
+            cand.entityKind == species.entityKind && cand.personId !in forbiddenPersonIds
+        }
+        if (sameSpecies.none { it.isNamed || it.sampleCount >= 3 }) return null
+
+        val queryInvNorm = FaceClusteringEngine.computeInvNorm(embedding)
+        if (queryInvNorm <= 0f) return null
+        val querySliceInv = computePetSliceInvNorms(embedding)
+        val calibrations = FaceClusteringEngine.onDemandClusterCalibrations(sameSpecies, rejectedPairs)
+        val dim = embedding.size
+        val baseCluster = clusterThresholdFor(dim, species)
+        val contextFloor = when {
+            isPetV2Embedding(dim) -> PET_V2_CONTEXT_VISUAL_FLOOR
+            isHybridPetEmbedding(dim) -> PET_HYBRID_CONTEXT_VISUAL_FLOOR
+            isDinoPetEmbedding(dim) -> PET_DINOV2_CONTEXT_VISUAL_FLOOR
+            isDeepPetEmbedding(dim) -> PET_DEEP_CONTEXT_VISUAL_FLOOR
+            else -> PET_CONTEXT_VISUAL_FLOOR
+        }
+        val minVisualFloor = if (isBacklitDarkCrop) {
+            (baseCluster - 0.010f).coerceAtLeast(contextFloor + 0.030f)
+        } else {
+            (baseCluster - 0.035f).coerceAtLeast(contextFloor + 0.020f)
+        }
+        val baseMargin = when {
+            isPetV2Embedding(dim) -> PET_V2_AMBIGUITY_MARGIN
+            isHybridPetEmbedding(dim) -> PET_HYBRID_AMBIGUITY_MARGIN
+            isDinoPetEmbedding(dim) -> PET_DINOV2_AMBIGUITY_MARGIN
+            isDeepPetEmbedding(dim) -> PET_DEEP_AMBIGUITY_MARGIN
+            else -> PET_AMBIGUITY_MARGIN
+        }
+
+        val qHead = context.petHeadEmbedding
+        val minHeadSim = if (qHead != null && qHead.size == PET_OPEN_NOODLE_VISUAL_SLOTS) 0.30f else 0.55f
+
+        var bestCand: FaceClusteringEngine.ClusterCandidate? = null
+        var runnerCand: FaceClusteringEngine.ClusterCandidate? = null
+        var bestEff = -1f
+        var bestRaw = -1f
+        var runnerEff = -1f
+        for (cand in sameSpecies) {
+            val eval = evaluatePetAgainstCandidate(
+                embedding = embedding,
+                context = context,
+                candidate = cand,
+                calibrations = calibrations,
+                queryInvNorm = queryInvNorm,
+                querySliceInv = querySliceInv
+            )
+            if (eval.rawSim < 0f || eval.wasNegativeVeto) continue
+            // Always run hard-negative repulsion explicitly even if evaluatePetAgainstCandidate
+            // returned early before repulsion!
+            val explicitRepulsion = FaceClusteringEngine.evaluateNegativeRepulsionFast(
+                embedding = embedding,
+                queryInvNorm = queryInvNorm,
+                positiveRawSim = eval.rawSim,
+                negativePrototypes = cand.negativePrototypes,
+                negativeInvNorms = cand.negativeInvNorms,
+                isPet = true
+            )
+            if (explicitRepulsion.isHardVeto) continue
+            val adjEff = (eval.effectiveSim - if (eval.eligible) 0f else explicitRepulsion.penalty).coerceAtLeast(-1f)
+            val isEstablished = cand.isNamed || cand.sampleCount >= 3
+            val centroidSim = if (cand.centroid.size == dim) {
+                FaceClusteringEngine.cosineSimilarity(embedding, cand.centroid)
+            } else -1f
+            val antiChainOk = centroidSim < 0f || centroidSim >= eval.rawSim - 0.15f
+            val coatOk = cand.centroid.size == dim &&
+                passesCoatAndMarkingCompatibility(species, embedding, cand.centroid, eval.rawSim)
+            val headOk = qHead == null || cand.petHeadCentroid == null ||
+                cand.petHeadCentroid.size != qHead.size ||
+                FaceClusteringEngine.cosineSimilarity(qHead, cand.petHeadCentroid) >= minHeadSim
+            val canWin = isEstablished && coatOk && antiChainOk && headOk && eval.rawSim >= minVisualFloor
+
+            if (canWin && adjEff > bestEff) {
+                if (bestEff > runnerEff) {
+                    runnerEff = bestEff
+                    runnerCand = bestCand
+                }
+                bestEff = adjEff
+                bestRaw = eval.rawSim
+                bestCand = cand
+            } else if (adjEff > runnerEff) {
+                runnerEff = adjEff
+                runnerCand = cand
+            }
+        }
+        val winner = bestCand ?: return null
+        if (bestRaw < minVisualFloor) return null
+        val extraMargin = calibrations(winner).extraAmbiguityMargin
+        if (runnerEff > 0f && (bestEff - runnerEff) < baseMargin + extraMargin) return null
+        val rival = runnerCand
+        val rivalSafetyFloor = if (isPetV2Embedding(dim)) 0.36f else 0.65f
+        if (rival != null && runnerEff >= rivalSafetyFloor) {
+            val confirmedRivals = (winner.isNamed && rival.isNamed) ||
+                rival.personId in winner.cannotLinkPersonIds ||
+                winner.personId in rival.cannotLinkPersonIds
+            if (confirmedRivals && computeRivalFisherPreference(embedding, winner, rival) < -0.25f) {
+                return null
+            }
+        }
+        return FaceClusteringEngine.MatchResult(
+            personId = winner.personId,
+            similarity = bestEff,
+            rawVisualSimilarity = bestRaw.coerceIn(0f, 1f)
+        )
     }
 
     /**

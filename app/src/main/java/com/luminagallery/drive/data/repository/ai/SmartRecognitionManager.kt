@@ -1207,8 +1207,12 @@ class SmartRecognitionManager(
 
             val facesA = smartDao.getFacesForPerson(pA.personId).filterNot { it.isExcludedByUser }
             val facesB = smartDao.getFacesForPerson(pB.personId).filterNot { it.isExcludedByUser }
-            val photoIdsA = facesA.mapTo(HashSet(facesA.size)) { it.itemId }
-            val hasSamePhotoConflict = facesB.any { it.itemId in photoIdsA }
+            val collageIdsForQwen = loadVerifiedCollageItemIds()
+            val photoIdsA = facesA.asSequence()
+                .map { it.itemId }
+                .filter { it !in collageIdsForQwen }
+                .toHashSet()
+            val hasSamePhotoConflict = facesB.any { it.itemId !in collageIdsForQwen && it.itemId in photoIdsA }
             if (hasSamePhotoConflict) {
                 if (suppressed.add(pairKey)) {
                     suppressedDirty = true
@@ -10675,10 +10679,15 @@ class SmartRecognitionManager(
         }
 
         // Photo-level Confirmed Large Posed Group context for Stage 2 quality rescue:
-        // Only activates on verified large multi-row posed groups (N >= 12, homogeneous scale,
-        // >= 65% frontal core, negative SigLIP crowdMargin, zero scenic/stage/non-face cues).
+        // Only activates on verified large multi-row posed groups (N >= 12 including any preserved
+        // faces on partial backfill/rescan, homogeneous scale, >= 65% frontal core, negative
+        // SigLIP crowdMargin, zero scenic/stage/non-face cues).
+        val totalHumanCandidatesCount = gate1Passed.size + existingHumanCount
+        val preservedHumanBoxesForStage2 = preservedHumanFaces
+            .map { PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom) }
+            .filter { it.isValidBox && !it.isLegacyWholePhotoPlaceholder }
         val largePosedGroupStage2: ConfirmedLargePosedGroupStage2Context? = if (
-            gate1Passed.size >= 12 &&
+            totalHumanCandidatesCount >= 12 &&
             !item.isVideo &&
             !hasPrintCue &&
             !hasToyCue &&
@@ -10694,23 +10703,24 @@ class SmartRecognitionManager(
                 (s2StageMargin == null || s2StageMargin < 0.015f)
             ) {
                 val gate1Boxes = gate1Passed.map { (fIdx, c, _) -> fIdx to c.toNormalizedBox(imgW, imgH) }
+                val allGroupStage2Boxes = gate1Boxes + preservedHumanBoxesForStage2.mapIndexed { k, b -> (-1 - k) to b }
                 val maxMatchedPh = gate1Passed.maxOfOrNull { (fIdx, _, _) ->
                     matchedPersonByFaceIdx[fIdx]?.person?.box?.height ?: 0f
                 } ?: 0f
                 val hasLargerNonFaceFgStage2 = activeScene?.persons?.any { p ->
                     p.score >= 0.50f &&
                         p.box.height >= 0.32f &&
-                        p.box.height >= maxMatchedPh * 1.55f &&
-                        gate1Boxes.none { (_, fb) ->
+                        (maxMatchedPh <= 0f || p.box.height >= maxMatchedPh * 1.55f) &&
+                        allGroupStage2Boxes.none { (_, fb) ->
                             fb.centerX in (p.box.left - 0.02f)..(p.box.right + 0.02f) &&
                                 fb.centerY in (p.box.top - 0.03f)..(p.box.top + p.box.height * 0.48f)
                         }
                 } == true
                 if (!hasLargerNonFaceFgStage2) {
-                    val ws = ArrayList<Float>(gate1Passed.size)
-                    val hs = ArrayList<Float>(gate1Passed.size)
+                    val ws = ArrayList<Float>(allGroupStage2Boxes.size)
+                    val hs = ArrayList<Float>(allGroupStage2Boxes.size)
                     var maxRelW = 0f
-                    val frontalCoreBoxes = ArrayList<Pair<Int, PersonMemoryEngine.FaceBox>>(gate1Passed.size)
+                    val frontalCoreBoxes = ArrayList<Pair<Int, PersonMemoryEngine.FaceBox>>(allGroupStage2Boxes.size)
                     for (k in gate1Passed.indices) {
                         val (fIdx, c, _) = gate1Passed[k]
                         val box = gate1Boxes[k].second
@@ -10721,15 +10731,24 @@ class SmartRecognitionManager(
                             frontalCoreBoxes.add(fIdx to box)
                         }
                     }
+                    // Preserved already-indexed faces on backfill/rescan passed full strict quality
+                    // gates during initial scan and serve as valid peer-scale & formation anchors!
+                    for ((k, pBox) in preservedHumanBoxesForStage2.withIndex()) {
+                        ws.add(pBox.width)
+                        hs.add(pBox.height)
+                        if (pBox.width > maxRelW) maxRelW = pBox.width
+                        frontalCoreBoxes.add((-1 - k) to pBox)
+                    }
                     ws.sort()
                     hs.sort()
                     val medRelW = ws[ws.size / 2]
                     val medRelH = hs[hs.size / 2]
+                    val denomCount = allGroupStage2Boxes.size.coerceAtLeast(1)
                     if (maxRelW < 0.085f &&
                         medRelW > 0f &&
                         medRelW >= maxRelW * 0.42f &&
                         frontalCoreBoxes.size >= 10 &&
-                        frontalCoreBoxes.size.toFloat() / gate1Passed.size.toFloat() >= 0.65f
+                        frontalCoreBoxes.size.toFloat() / denomCount.toFloat() >= 0.65f
                     ) {
                         val shs = ArrayList<Float>(gate1Passed.size)
                         for ((fIdx, c, _) in gate1Passed) {
@@ -10922,7 +10941,8 @@ class SmartRecognitionManager(
             photoDHash64 = photoDHash64,
             isFrontCameraSelfie = exifSignals.isFrontCameraSelfie,
             videoFrameIndex = videoFrameIndex,
-            outUnmatchedVideoHumanTracks = outUnmatchedVideoHumanTracks
+            outUnmatchedVideoHumanTracks = outUnmatchedVideoHumanTracks,
+            preservedHumanFaces = preservedHumanFaces
         )
     }
 
@@ -12162,7 +12182,7 @@ class SmartRecognitionManager(
             visualQualityMinAxisEdgeAcuity >= visualQualityMaxAxisEdgeAcuity * 0.45f
         val canCheckLargeSoftGroupFace = blurry && confirmedHumanGroupScene && confirmedFace &&
             isConfirmedForegroundSubject && !faceIsOnFlatSurface && !hasPrintCue && !hasToyCue && !isHairOnlyCrop &&
-            gate1Size >= 5 &&
+            humanFaceCount >= 5 &&
             ((cand.scrfdConfidence ?: 0f) >= 0.72f ||
                 ((cand.scrfdConfidence ?: 0f) >= 0.66f && yoloPersonScore >= 0.55f &&
                     juryRealHumanProb >= 0.75f && visualQualitySharpness >= 10f && visualQualityEdgeAcuity >= 20f)) &&
@@ -12172,7 +12192,7 @@ class SmartRecognitionManager(
             visualQualitySharpness >= 3.6f && visualQualityContrast >= 8.2f && visualQualityEdgeAcuity >= 11.5f
         val canCheckUltraConfLargeSoftGroupFace = blurry && confirmedHumanGroupScene && confirmedFace &&
             isConfirmedForegroundSubject && !faceIsOnFlatSurface && !hasPrintCue && !hasToyCue && !isHairOnlyCrop &&
-            gate1Size >= 12 && (cand.scrfdConfidence ?: 0f) >= 0.78f && cand.landmarkCompletenessCount >= 4 &&
+            humanFaceCount >= 12 && (cand.scrfdConfidence ?: 0f) >= 0.78f && cand.landmarkCompletenessCount >= 4 &&
             juryRealHumanProb >= 0.80f && kotlin.math.abs(cand.eulerY) <= 38f &&
             minOf(cand.width, cand.height) >= 24f && visualQualitySharpness >= 2.6f &&
             visualQualityContrast >= 6.8f && visualQualityEdgeAcuity >= 8.5f
@@ -12892,6 +12912,10 @@ class SmartRecognitionManager(
         // Same-photo identity dedup: collapse overlapping detections of the SAME physical face
         // (against both preserved faces and sibling passes in this photo) so one face NEVER spawns
         // both a named tag (e.g. Arjo) and a duplicate "Unnamed" tag on top of each other!
+        val isExplicitCollageForDedup = !item.isVideo && (
+            FaceClusteringEngine.isLikelyCollageOrCompositeFilename(item.name) ||
+                item.id in loadVerifiedCollageItemIds()
+            )
         val afterPreservedDedup = if (preservedHumanFaces.isNotEmpty()) {
             val preservedEntries = preservedHumanFaces.map { existing ->
                 val eb = PersonMemoryEngine.FaceBox(existing.bboxLeft, existing.bboxTop, existing.bboxRight, existing.bboxBottom)
@@ -12904,7 +12928,7 @@ class SmartRecognitionManager(
                         FaceClusteringEngine.cosineSimilarity(pf.embedding, eEmb)
                     } else null
                     SubjectVerificationJury.isSameFaceInPhoto(pf.box, eBox, sim) ||
-                        (pf.positiveAnchor == null && !item.isVideo &&
+                        (!isExplicitCollageForDedup && pf.positiveAnchor == null && !item.isVideo &&
                             SubjectVerificationJury.isMirrorCandidate(pf.box, eBox, sim) &&
                             SubjectVerificationJury.isMirroredPortrait(
                                 mirrorPortrait(bitmap, pf.box) ?: return@any false,
@@ -12934,7 +12958,7 @@ class SmartRecognitionManager(
                 val confBonus = if (pf.confirmedFace) 2f else 0f
                 userBonus + namedBonus + confBonus + pf.quality
             },
-            portraitOf = { pf -> mirrorPortrait(bitmap, pf.box) },
+            portraitOf = if (isExplicitCollageForDedup) null else { pf -> mirrorPortrait(bitmap, pf.box) },
             canCollapse = { a, b ->
                 val distinctAnchors = a.positiveAnchor != null && b.positiveAnchor != null &&
                     a.positiveAnchor.memoryId != b.positiveAnchor.memoryId
@@ -13027,7 +13051,8 @@ class SmartRecognitionManager(
             null
         }
         val hasLandmarkMlCue = hasLandmarkOrArchitectureMlCue(wholePhotoMlLabels)
-        val isLandmarkOrScenicNonPortraitScene = !(dedupedPrepared.size >= 5 && hasGroupEvidence) && (
+        val totalSceneHumanFaces = dedupedPrepared.size + preservedHumanFaces.size
+        val isLandmarkOrScenicNonPortraitScene = !(totalSceneHumanFaces >= 5 && hasGroupEvidence) && (
             (incidentalSceneMargin != null && incidentalSceneMargin >= 0.015f) ||
                 (hasLandmarkMlCue && (incidentalSceneMargin == null || incidentalSceneMargin >= -0.005f))
             )
@@ -13047,9 +13072,9 @@ class SmartRecognitionManager(
             null
         }
         val isAnonymousCrowdSceneCue = crowdSceneMargin != null && crowdSceneMargin >= 0.015f
-        val isStagePerformerSceneCue = !(dedupedPrepared.size >= 5 && hasGroupEvidence) &&
+        val isStagePerformerSceneCue = !(totalSceneHumanFaces >= 5 && hasGroupEvidence) &&
             stageSceneMargin != null && stageSceneMargin >= 0.015f
-        val isAnimalOrExhibitNonPortraitScene = !(dedupedPrepared.size >= 4 && hasGroupEvidence) && (
+        val isAnimalOrExhibitNonPortraitScene = !(totalSceneHumanFaces >= 4 && hasGroupEvidence) && (
             (wholePhotoAnimal?.animalMass ?: 0f) >= 0.28f ||
                 (activeScene?.animals?.any { it.box.area >= 0.04f } == true) ||
                 (exhibitSceneMargin != null && exhibitSceneMargin >= 0.015f)
@@ -13585,7 +13610,8 @@ class SmartRecognitionManager(
         photoDHash64: Long = 0L,
         isFrontCameraSelfie: Boolean = false,
         videoFrameIndex: Int = 0,
-        outUnmatchedVideoHumanTracks: MutableList<FaceClusteringEngine.VideoTrackObservation>? = null
+        outUnmatchedVideoHumanTracks: MutableList<FaceClusteringEngine.VideoTrackObservation>? = null,
+        preservedHumanFaces: List<DetectedFaceEntity> = emptyList()
     ): List<DetectedFaceEntity> {
 
         val photoEpochMs = item.createdTimeEpochMs
@@ -14099,12 +14125,22 @@ class SmartRecognitionManager(
         // solid-divider detector: 4/4 real collages, 0/125 normal FP), the SAME person often appears
         // in multiple panels. Attach matching panel faces (`>= 0.54` adult / `>= 0.62` child / `>= 0.66` infant
         // ArcFace-512, non-overlapping boxes) to the already-assigned person instead of spawning duplicates!
-        val isGridCollagePhoto = !item.isVideo && prepared.size >= 2 && isBitmapGridCollage(sourceBitmap)
+        val isGridCollagePhoto = !item.isVideo && (
+            FaceClusteringEngine.isLikelyCollageOrCompositeFilename(item.name) ||
+                ((prepared.size + preservedHumanFaces.size) >= 2 && isBitmapGridCollage(sourceBitmap))
+            )
         if (isGridCollagePhoto) {
             rememberVerifiedCollageItemId(item.id)
         }
         val collageAssignedBoxesByPerson = if (isGridCollagePhoto) {
             HashMap<String, MutableList<PersonMemoryEngine.FaceBox>>().also { map ->
+                for (existing in preservedHumanFaces) {
+                    val pid = existing.personId ?: continue
+                    val eb = PersonMemoryEngine.FaceBox(existing.bboxLeft, existing.bboxTop, existing.bboxRight, existing.bboxBottom)
+                    if (eb.isValidBox && !eb.isLegacyWholePhotoPlaceholder) {
+                        map.getOrPut(pid) { mutableListOf() }.add(eb)
+                    }
+                }
                 for (pf in prepared) {
                     val pid = assignedPersonByFaceIdx[pf.faceIndex] ?: continue
                     map.getOrPut(pid) { mutableListOf() }.add(pf.box)
@@ -14112,8 +14148,8 @@ class SmartRecognitionManager(
             }
         } else null
         fun tryAttachToCollagePerson(pf: PreparedPhotoFace): String? {
-            if (collageAssignedBoxesByPerson == null || isNonCameraClutterPhoto || usedPersonIdsInPhoto.isEmpty()) return null
-            if (pf.isDepictedIdentityOnly || pf.isBackgroundPasserby) return null
+            if (collageAssignedBoxesByPerson == null || usedPersonIdsInPhoto.isEmpty()) return null
+            if (pf.isDepictedIdentityOnly || (!isNonCameraClutterPhoto && pf.isBackgroundPasserby)) return null
             val arcFace = FaceClusteringEngine.isArcFace512(pf.embedding.size)
             var bestPid: String? = null
             var bestSim = -1f
@@ -14632,7 +14668,9 @@ class SmartRecognitionManager(
         val maskWidth: Int = 0,
         val maskHeight: Int = 0,
         val rawProtoMaxDimPx: Float = 0f,
-        val juryVerdict: SubjectVerificationJury.PetVerdict? = null
+        val juryVerdict: SubjectVerificationJury.PetVerdict? = null,
+        val attachOnlyEstablishedPet: Boolean = false,
+        val useShadowLiftedReId: Boolean = false
     )
 
     private data class PreparedPhotoPet(
@@ -14648,7 +14686,9 @@ class SmartRecognitionManager(
         val isUserConfirmedAnchor: Boolean = false,
         val isDistantBackgroundPet: Boolean = false,
         val juryVerdict: SubjectVerificationJury.PetVerdict? = null,
-        val headEmbedding: FloatArray? = null
+        val headEmbedding: FloatArray? = null,
+        val attachOnlyEstablishedPet: Boolean = false,
+        val isBacklitDarkCrop: Boolean = false
     )
 
     /**
@@ -14679,6 +14719,7 @@ class SmartRecognitionManager(
         alreadyAssignedPersonIds: Set<String> = emptySet(),
         previousFramePersonIds: Set<String> = emptySet(),
         preservedBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        preservedPetBoxesByPerson: Map<String, List<PersonMemoryEngine.FaceBox>> = emptyMap(),
         stagedCrops: MutableSet<String>? = null,
         sceneOverview: SemanticSegmentationEngine.SceneOverview? = null,
         sceneSemanticInt8: ByteArray? = null,
@@ -14713,8 +14754,15 @@ class SmartRecognitionManager(
         if (effectiveEnabledSpecies.isEmpty()) return emptyList()
         val allowOptInHorse = PetRecognitionEngine.PetSpecies.HORSE in effectiveEnabledSpecies
         val allowOptInReptile = PetRecognitionEngine.PetSpecies.REPTILE in effectiveEnabledSpecies
+        val isCollagePhoto = !item.isVideo && (
+            FaceClusteringEngine.isLikelyCollageOrCompositeFilename(item.name) ||
+                isBitmapGridCollage(bitmap)
+            )
+        if (isCollagePhoto) {
+            rememberVerifiedCollageItemId(item.id)
+        }
 
-        val animalScene = sceneOverview ?: if (shouldRunSceneSegmentation(
+        val animalScene = sceneOverview ?: if (isCollagePhoto || shouldRunSceneSegmentation(
                 detectedFaceCount = humanFaceBoxes.size,
                 rawMlLabels = rawMlLabels,
                 wholeAnimal = wholeAnimal
@@ -14724,7 +14772,7 @@ class SmartRecognitionManager(
         } else {
             null
         }
-        if (!PetRecognitionEngine.shouldRunMultiPetLocalization(
+        if (!isCollagePhoto && !PetRecognitionEngine.shouldRunMultiPetLocalization(
                 wholeAnimal = wholeAnimal,
                 rawMlLabels = rawMlLabels,
                 humanFaceCount = humanFaceBoxes.size,
@@ -14755,12 +14803,27 @@ class SmartRecognitionManager(
             }
         val effectiveWildCanineSceneMass = if (hasStrongYoloDomesticDogOnly) 0f
         else (wholeAnimal?.wildCanineOrFoxMass ?: 0f)
+        // Close-up striped tabby cat foreheads (e.g. 20260313_125403) can leak minor lynx/tiger
+        // mass (~0.06–0.11) while whole-photo domestic CAT dominates >= 0.45 and YOLO confirms CAT.
+        val wholeCatMass = wholeAnimal?.massOf(AnimalTaxonomy.Group.CAT) ?: 0f
+        val wholeBigCatMass = wholeAnimal?.massOf(AnimalTaxonomy.Group.BIG_CAT) ?: 0f
+        val wholeLynxProb = wholeProbs?.getOrNull(287)?.coerceAtLeast(0f) ?: 0f
+        val wholeNonLynxBigCat = (wholeBigCatMass - wholeLynxProb).coerceAtLeast(0f)
+        val hasStrongYoloDomesticCatOnly = livestockZooAnimals.isEmpty() &&
+            animalScene?.animals.orEmpty().any {
+                it.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT && it.score >= 0.70f
+            } &&
+            wholeCatMass >= 0.45f &&
+            wholeBigCatMass < 0.20f &&
+            wholeLynxProb < wholeCatMass * 0.25f &&
+            wholeNonLynxBigCat < wholeCatMass * 0.22f
+        val effectiveBigCatSceneMass = if (hasStrongYoloDomesticCatOnly) 0f else wholeBigCatMass
         val hasLivestockOrZooInScene = livestockZooAnimals.isNotEmpty() ||
             (wholeAnimal?.hoofedOrPigMass ?: 0f) >= 0.08f ||
             (wholeAnimal?.pigMass ?: 0f) >= 0.05f ||
             (wholeAnimal?.massOf(AnimalTaxonomy.Group.PRIMATE) ?: 0f) >= 0.05f ||
             ((wholeAnimal?.massOf(AnimalTaxonomy.Group.BEAR) ?: 0f) +
-                (wholeAnimal?.massOf(AnimalTaxonomy.Group.BIG_CAT) ?: 0f) +
+                effectiveBigCatSceneMass +
                 effectiveWildCanineSceneMass +
                 (wholeAnimal?.massOf(AnimalTaxonomy.Group.PANDA) ?: 0f)) >= 0.10f ||
             rawMlLabels.any { (lbl, conf) ->
@@ -14896,6 +14959,38 @@ class SmartRecognitionManager(
                 }
             }
         }
+        // 0C. Collage tiled YOLO recovery: tall or multi-panel sticker/grid collages (e.g. a
+        //     1080x2112 Picsart collage with 6 cat cutouts) shrink smaller corner cutouts below
+        //     full-frame 640px resolution; scan 2 overlapping halves (or 2x2 tiles) cleanly!
+        if (isCollagePhoto) {
+            val collageTiles = SemanticSegmentationEngine.computeCollageZoomTiles(imgW, imgH)
+            for (tile in collageTiles) {
+                val tileHits = semanticSegmentationEngine.detectAnimalRegionsInCrop(
+                    bitmap = bitmap,
+                    cropBox = tile,
+                    humanFaceBoxes = humanFaceBoxes,
+                    minAnimalScore = 0.22f,
+                    allowedCocoClasses = allowedCocoAnimalClasses
+                )
+                for (hit in tileHits) {
+                    val clippedOnInternalSeam =
+                        (tile.left > 0.01f && hit.box.left <= tile.left + 0.012f) ||
+                            (tile.top > 0.01f && hit.box.top <= tile.top + 0.012f) ||
+                            (tile.right < 0.99f && hit.box.right >= tile.right - 0.012f) ||
+                            (tile.bottom < 0.99f && hit.box.bottom >= tile.bottom - 0.012f)
+                    if (clippedOnInternalSeam) continue
+                    val alreadyCovered = semanticAnimalRegions.any { ex ->
+                        if (PersonMemoryEngine.computeIoU(ex.box, hit.box) >= 0.45f) return@any true
+                        if (ex.cocoClassId != hit.cocoClassId) return@any false
+                        val minArea = minOf(ex.box.area, hit.box.area).coerceAtLeast(1e-6f)
+                        PetRecognitionEngine.computeIntersectionArea(ex.box, hit.box) / minArea >= 0.72f
+                    }
+                    if (!alreadyCovered) {
+                        semanticAnimalRegions.add(hit)
+                    }
+                }
+            }
+        }
         val semanticAnimalBoxes = semanticAnimalRegions.map { it.box }
         val semanticRegionByBox = semanticAnimalRegions.associateBy { it.box }
 
@@ -14926,6 +15021,7 @@ class SmartRecognitionManager(
             mlKitObjectBoxes = mlObjectBoxes,
             humanFaceBoxes = humanFaceBoxes,
             wholeAnimal = wholeAnimal,
+            maxProposals = if (isCollagePhoto) 18 else 9,
             semanticAnimalBoxes = semanticAnimalBoxes,
             enabledSpecies = effectiveEnabledSpecies
         )
@@ -15071,178 +15167,413 @@ class SmartRecognitionManager(
                 ) PetRecognitionEngine.closeUpProposal(
                     subAnalysis, rawMlLabels, region.box.area, semReg.cocoClassId, semReg.meanAnimalProb
                 )?.takeIf { it.species in effectiveEnabledSpecies } else null
-                val det = localized ?: portrait
-                if (det != null) {
-                    val alreadyAcceptedSameBox = rawDetections.any { ex ->
-                        ex.species == det.species && (!region.fromSemanticMask || ex.fromSemanticMask) && (
-                            PersonMemoryEngine.computeIoU(ex.box, region.box) >= 0.72f ||
-                                (!region.fromSemanticMask && ex.fromSemanticMask && (
-                                    PersonMemoryEngine.computeIoU(ex.box, region.box) >= 0.52f ||
-                                        (PetRecognitionEngine.computeIntersectionArea(ex.box, region.box) /
-                                            minOf(ex.box.area, region.box.area).coerceAtLeast(1e-6f) >= 0.80f &&
-                                            region.box.area <= ex.box.area * 1.75f)
-                                    ))
-                            )
-                    }
-                    if (alreadyAcceptedSameBox) continue
-                    val isWeakOrRepeatedYolo = (cropDetection == null) ||
-                        (semReg != null && subAnalysis.animalMass < 0.15f)
-                    val lowerRawMl = rawMlLabels.map { it.first.trim().lowercase(Locale.US) to it.second }
-                    val detectorCorroborates = doesDetectorCorroboratePetSpecies(
-                        species = det.species,
-                        cocoClassId = effectiveSemCoco,
-                        semanticScore = if (overlapsConfusableLivestock) 0f else (semReg?.meanAnimalProb ?: 0f),
-                        probs = subProbs,
-                        analysis = subAnalysis,
-                        lowerMlLabels = lowerRawMl
-                    )
-                    val portraitConfirmed = portrait?.species == det.species && subAnalysis.primateMass < 0.05f &&
-                        ((det.species == PetRecognitionEngine.PetSpecies.DOG &&
-                            effectiveSemCoco == SemanticSegmentationEngine.COCO_CLASS_DOG) ||
-                            (det.species == PetRecognitionEngine.PetSpecies.CAT &&
-                                effectiveSemCoco == SemanticSegmentationEngine.COCO_CLASS_CAT))
-                    val cropHasWildOrLivestockCue = hasLivestockOrZooInScene ||
-                        subAnalysis.hoofedOrPigMass >= 0.12f ||
-                        subAnalysis.wildCanineOrFoxMass >= 0.12f
-                    // Reject wild foxes/wolves/coyotes in enclosures when EfficientNet spots a clear
-                    // wild canine mass (>= 0.12) while domestic dog confidence stays below 0.55!
-                    if (det.species == PetRecognitionEngine.PetSpecies.DOG &&
-                        subAnalysis.wildCanineOrFoxMass >= 0.12f &&
-                        subAnalysis.massOf(AnimalTaxonomy.Group.DOG) < 0.55f
-                    ) {
-                        continue
-                    }
-                    val strongDualConfirm = !overlapsConfusableLivestock &&
-                        !cropHasWildOrLivestockCue &&
-                        (portraitConfirmed || hasStrongDualDetectorPetConfirmation(
-                            species = det.species,
-                            semReg = semReg,
-                            probs = subProbs,
-                            analysis = subAnalysis,
-                            hasConfirmedSameSpeciesPeer = false
-                        ))
-                    var resolvedSpecies = det.species
-                    var resolvedJuryVerdict: SubjectVerificationJury.PetVerdict? = null
-                    val isYoloPrintSurface = region.box in printedPetBoxes
-                    val forceWideAndDepthCheck = isYoloPrintSurface || wholePhotoIsPrintedOrScreenPet
-                    val isPetDepthFlat = if (forceWideAndDepthCheck && depthSubjectEngine.isAvailable) {
-                        val dMap = lazyPetDepthMap ?: depthSubjectEngine.computeDepthMap(bitmap)?.also { lazyPetDepthMap = it }
-                        val fm = dMap?.measureFlatness(region.box)
-                        if (isYoloPrintSurface) {
-                            fm?.isLikelyFlatPrintedPlane == true
-                        } else {
-                            // Whole-photo printed-scene cue without a YOLO screen/book box requires an
-                            // unmistakable ultra-flat 2D print/screen plane so real 3D pets sitting in
-                            // front of a TV/wall painting or inside dark doorways are NEVER rejected!
-                            fm != null &&
-                                fm.depthJump <= SubjectVerificationJury.PET_WHOLE_SCENE_ULTRA_FLAT_DEPTH_JUMP &&
-                                fm.innerStdDev <= SubjectVerificationJury.PET_WHOLE_SCENE_ULTRA_FLAT_INNER_STD
-                        }
-                    } else false
-                    val isConfirmedPrintSurface = isYoloPrintSurface || isPetDepthFlat
-                    val allowTightFastPath = !overlapsConfusableLivestock &&
-                        !cropHasWildOrLivestockCue &&
-                        !forceWideAndDepthCheck &&
-                        subAnalysis.primateMass < 0.08f &&
-                        (wholeAnimal?.primateMass ?: 0f) < 0.12f
-                    val vetoedByVlm = if (semanticSearchEngine.isAvailable) {
-                        val juryVerdict = semanticSearchEngine.verifyPetWithJury(
+
+                // Person-carved YOLO-masked EfficientNet second opinion: when a confident YOLO
+                // cat/dog sits right next to or in front of a person (e.g. selfie with cat on chest
+                // or behind hair), rectangular crops can let the person's face/hands poison raw
+                // EfficientNet into PRIMATE / low cat mass. Re-classify the person-carved mask!
+                val isConfidentYoloCatOrDog = semReg != null &&
+                    !overlapsConfusableLivestock &&
+                    !overlapsTeddyBear &&
+                    (semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
+                        semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG)
+                val claimedYoloSpecies = when (semReg?.cocoClassId) {
+                    SemanticSegmentationEngine.COCO_CLASS_CAT -> PetRecognitionEngine.PetSpecies.CAT
+                    SemanticSegmentationEngine.COCO_CLASS_DOG -> PetRecognitionEngine.PetSpecies.DOG
+                    else -> null
+                }
+                var maskedBmpForSecondOpinion: Bitmap? = null
+                var maskedProbs: FloatArray? = null
+                var maskedAnalysis: AnimalTaxonomy.Analysis? = null
+                var maskedCropDetection: PetRecognitionEngine.PetDetection? = null
+                try {
+                    val rawWildSafeForMaskedEff = subAnalysis.wildCanineOrFoxMass < 0.12f &&
+                        subAnalysis.hoofedOrPigMass < 0.08f &&
+                        subAnalysis.pigMass < 0.04f &&
+                        subAnalysis.massOf(AnimalTaxonomy.Group.BEAR) < 0.05f &&
+                        (subProbs.getOrNull(850) ?: 0f) < 0.25f
+                    val fgMaskForSecondOpinion = if (isConfidentYoloCatOrDog) semReg.foregroundMask else null
+                    val shouldTryMaskedEff = isConfidentYoloCatOrDog &&
+                        fgMaskForSecondOpinion != null &&
+                        rawWildSafeForMaskedEff &&
+                        semReg.meanAnimalProb >= 0.55f &&
+                        claimedYoloSpecies != null &&
+                        claimedYoloSpecies in effectiveEnabledSpecies &&
+                        (localized == null ||
+                            subAnalysis.primateMass >= 0.05f ||
+                            subAnalysis.humanCueMass >= 0.20f ||
+                            (subAnalysis.massOf(AnimalTaxonomy.Group.CAT) + subAnalysis.massOf(AnimalTaxonomy.Group.DOG)) < 0.42f) &&
+                        (humanFaceBoxes.isNotEmpty() || isCollagePhoto)
+                    if (shouldTryMaskedEff) {
+                        maskedBmpForSecondOpinion = buildPersonCarvedMaskedPetBitmap(
                             source = bitmap,
                             petBox = region.box,
-                            claimedSpecies = det.species,
-                            hasLivestockOrZooInScene = cropHasWildOrLivestockCue,
-                            allowTightFastPath = allowTightFastPath,
-                            strongDualDetectorConfirmation = strongDualConfirm && !isConfirmedPrintSurface,
-                            isOnPrintSurface = isConfirmedPrintSurface,
-                            isDepthFlatPlane = isPetDepthFlat
+                            foregroundMask = fgMaskForSecondOpinion,
+                            maskWidth = semReg.maskWidth,
+                            maskHeight = semReg.maskHeight,
+                            humanFaceBoxes = humanFaceBoxes
                         )
-                        resolvedJuryVerdict = juryVerdict
-                        if (juryVerdict != null) {
-                            val failedConfusableDoubleLock = overlapsConfusableLivestock &&
-                                (juryVerdict.domesticPetProb < 0.65f || juryVerdict.topNonPetProb >= 0.15f)
-                            if (!juryVerdict.reject && !failedConfusableDoubleLock) {
-                                val corrected = SubjectVerificationJury.resolveCorrectedPetSpecies(
-                                    claimed = det.species,
-                                    verdict = juryVerdict,
-                                    detectorCorroboratesClaimed = detectorCorroborates
-                                )
-                                if (corrected != det.species) {
-                                    Log.d(
-                                        TAG,
-                                        "PetJury species override ${item.name}: ${det.species} -> $corrected " +
-                                            "(corroborated=$detectorCorroborates, " +
-                                            "claimedP=${"%.2f".format(Locale.US, juryVerdict.claimedSpeciesProb)}, " +
-                                            "winner=${juryVerdict.resolvedDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.resolvedDomesticProb)}, " +
-                                            "rawMargin=${juryVerdict.winnerVsRunnerUpRawMargin?.let { "%.4f".format(Locale.US, it) }})"
+                        val mBmp = maskedBmpForSecondOpinion
+                        if (mBmp != null) {
+                            val mp = objectEngine.classifyProbabilities(mBmp, preserveFullFrame = true)
+                            if (mp != null) {
+                                maskedProbs = mp
+                                val ma = AnimalTaxonomy.analyze(mp)
+                                maskedAnalysis = ma
+                                if (localized == null) {
+                                    maskedCropDetection = PetRecognitionEngine.detectDomesticPet(
+                                        probs = mp,
+                                        analysis = ma,
+                                        mlKitLabels = rawMlLabels,
+                                        isLocalizedCrop = true,
+                                        semanticCocoClassId = effectiveSemCoco,
+                                        semanticScore = semReg.meanAnimalProb,
+                                        deferWildToJury = semanticSearchEngine.isAvailable,
+                                        enabledSpecies = effectiveEnabledSpecies
                                     )
-                                    resolvedSpecies = corrected
                                 }
                             }
-                            Log.d(
-                                TAG,
-                                "PetJury ${item.name} species=$resolvedSpecies reject=${juryVerdict.reject || failedConfusableDoubleLock} " +
-                                    "reason=${if (failedConfusableDoubleLock) "confusable-livestock-lock" else juryVerdict.reason} " +
-                                    "dom=${"%.2f".format(Locale.US, juryVerdict.domesticPetProb)} " +
-                                    "top=${juryVerdict.topNonPet}:${"%.2f".format(Locale.US, juryVerdict.topNonPetProb)} " +
-                                    "wildScene=$hasLivestockOrZooInScene"
-                            )
-                            emitTrace {
-                                "PET_JURY box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
-                                    "claimed=${det.species}->resolved=$resolvedSpecies rej=${juryVerdict.reject || failedConfusableDoubleLock}(${if (failedConfusableDoubleLock) "livestockLock" else juryVerdict.reason}) " +
-                                    "dom=${"%.2f".format(Locale.US, juryVerdict.domesticPetProb)} topNon=${juryVerdict.topNonPet}:${"%.2f".format(Locale.US, juryVerdict.topNonPetProb)} " +
-                                    "win=${juryVerdict.resolvedDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.resolvedDomesticProb)} " +
-                                    "run=${juryVerdict.runnerUpDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.runnerUpDomesticProb)} " +
-                                    "t=${juryVerdict.tightTopDomesticConcept} w=${juryVerdict.wideTopDomesticConcept} dual=$strongDualConfirm"
+                        }
+                    }
+
+                    val activeProbs = if (localized == null && maskedCropDetection != null && maskedProbs != null) maskedProbs else subProbs
+                    val activeAnalysis = if (localized == null && maskedCropDetection != null && maskedAnalysis != null) maskedAnalysis else subAnalysis
+                    val det = localized ?: portrait ?: maskedCropDetection
+                    val hasEstablishedClusterForYoloSpecies = claimedYoloSpecies != null &&
+                        claimedYoloSpecies in effectiveEnabledSpecies &&
+                        clusters.values.any { st ->
+                            st.entity.entityKind == claimedYoloSpecies.entityKind &&
+                                !st.entity.isHidden &&
+                                (st.entity.name.isNotBlank() || st.entity.sampleCount >= 3)
+                        }
+                    val cropWildCleanForAttachRescue = subAnalysis.pigMass < 0.04f &&
+                        subAnalysis.hoofedOrPigMass < 0.05f &&
+                        subAnalysis.massOf(AnimalTaxonomy.Group.BEAR) < 0.05f &&
+                        subAnalysis.massOf(AnimalTaxonomy.Group.BIG_CAT) < 0.14f &&
+                        (subAnalysis.wildCanineOrFoxMass < 0.12f || subAnalysis.massOf(AnimalTaxonomy.Group.DOG) >= 0.55f) &&
+                        (subProbs.getOrNull(850) ?: 0f) < 0.25f &&
+                        (maskedAnalysis?.primateMass ?: subAnalysis.primateMass) < 0.28f
+                    val isBacklitAttachEligible = isConfidentYoloCatOrDog &&
+                        semReg.meanAnimalProb >= 0.32f &&
+                        semReg.meanAnimalProb < 0.62f &&
+                        humanFaceBoxes.isNotEmpty() &&
+                        isDarkOrBacklitCrop(subBmp)
+                    val eligibleForAttachOnlyFallback = det == null &&
+                        isConfidentYoloCatOrDog &&
+                        claimedYoloSpecies != null &&
+                        hasEstablishedClusterForYoloSpecies &&
+                        cropWildCleanForAttachRescue &&
+                        semanticSearchEngine.isAvailable &&
+                        (semReg.meanAnimalProb >= 0.62f || isBacklitAttachEligible)
+
+                    val effectiveDet = det ?: if (eligibleForAttachOnlyFallback) {
+                        PetRecognitionEngine.PetDetection(claimedYoloSpecies, semReg.meanAnimalProb)
+                    } else null
+
+                    if (effectiveDet != null) {
+                        val isPreFallbackAttachOnly = det == null
+                        val alreadyAcceptedSameBox = rawDetections.any { ex ->
+                            ex.species == effectiveDet.species && (!region.fromSemanticMask || ex.fromSemanticMask) && (
+                                PersonMemoryEngine.computeIoU(ex.box, region.box) >= 0.72f ||
+                                    (!region.fromSemanticMask && ex.fromSemanticMask && (
+                                        PersonMemoryEngine.computeIoU(ex.box, region.box) >= 0.52f ||
+                                            (PetRecognitionEngine.computeIntersectionArea(ex.box, region.box) /
+                                                minOf(ex.box.area, region.box.area).coerceAtLeast(1e-6f) >= 0.80f &&
+                                                region.box.area <= ex.box.area * 1.75f)
+                                        ))
+                                )
+                        }
+                        if (alreadyAcceptedSameBox) continue
+                        val isWeakOrRepeatedYolo = (cropDetection == null) ||
+                            (semReg != null && activeAnalysis.animalMass < 0.15f)
+                        val lowerRawMl = rawMlLabels.map { it.first.trim().lowercase(Locale.US) to it.second }
+                        val detectorCorroborates = doesDetectorCorroboratePetSpecies(
+                            species = effectiveDet.species,
+                            cocoClassId = effectiveSemCoco,
+                            semanticScore = if (overlapsConfusableLivestock) 0f else (semReg?.meanAnimalProb ?: 0f),
+                            probs = activeProbs,
+                            analysis = activeAnalysis,
+                            lowerMlLabels = lowerRawMl
+                        )
+                        val portraitConfirmed = portrait?.species == effectiveDet.species && activeAnalysis.primateMass < 0.05f &&
+                            ((effectiveDet.species == PetRecognitionEngine.PetSpecies.DOG &&
+                                effectiveSemCoco == SemanticSegmentationEngine.COCO_CLASS_DOG) ||
+                                (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT &&
+                                    effectiveSemCoco == SemanticSegmentationEngine.COCO_CLASS_CAT))
+                        val cropHasWildOrLivestockCue = hasLivestockOrZooInScene ||
+                            activeAnalysis.hoofedOrPigMass >= 0.12f ||
+                            activeAnalysis.wildCanineOrFoxMass >= 0.12f
+                        // Reject wild foxes/wolves/coyotes in enclosures when EfficientNet spots a clear
+                        // wild canine mass (>= 0.12) while domestic dog confidence stays below 0.55!
+                        if (effectiveDet.species == PetRecognitionEngine.PetSpecies.DOG &&
+                            activeAnalysis.wildCanineOrFoxMass >= 0.12f &&
+                            activeAnalysis.massOf(AnimalTaxonomy.Group.DOG) < 0.55f
+                        ) {
+                            continue
+                        }
+                        val strongDualConfirm = !overlapsConfusableLivestock &&
+                            !cropHasWildOrLivestockCue &&
+                            (portraitConfirmed ||
+                                hasStrongDualDetectorPetConfirmation(
+                                    species = effectiveDet.species,
+                                    semReg = semReg,
+                                    probs = activeProbs,
+                                    analysis = activeAnalysis,
+                                    hasConfirmedSameSpeciesPeer = false
+                                ) ||
+                                (maskedProbs != null && maskedAnalysis != null && hasStrongDualDetectorPetConfirmation(
+                                    species = effectiveDet.species,
+                                    semReg = semReg,
+                                    probs = maskedProbs,
+                                    analysis = maskedAnalysis,
+                                    hasConfirmedSameSpeciesPeer = false
+                                )))
+                        var resolvedSpecies = effectiveDet.species
+                        var resolvedJuryVerdict: SubjectVerificationJury.PetVerdict? = null
+                        val isYoloPrintSurface = region.box in printedPetBoxes
+                        val forceWideAndDepthCheck = isYoloPrintSurface || wholePhotoIsPrintedOrScreenPet
+                        val isPetDepthFlat = if (forceWideAndDepthCheck && depthSubjectEngine.isAvailable) {
+                            val dMap = lazyPetDepthMap ?: depthSubjectEngine.computeDepthMap(bitmap)?.also { lazyPetDepthMap = it }
+                            val fm = dMap?.measureFlatness(region.box)
+                            if (isYoloPrintSurface) {
+                                fm?.isLikelyFlatPrintedPlane == true
+                            } else {
+                                // Whole-photo printed-scene cue without a YOLO screen/book box requires an
+                                // unmistakable ultra-flat 2D print/screen plane so real 3D pets sitting in
+                                // front of a TV/wall painting or inside dark doorways are NEVER rejected!
+                                fm != null &&
+                                    fm.depthJump <= SubjectVerificationJury.PET_WHOLE_SCENE_ULTRA_FLAT_DEPTH_JUMP &&
+                                    fm.innerStdDev <= SubjectVerificationJury.PET_WHOLE_SCENE_ULTRA_FLAT_INNER_STD
                             }
-                            juryVerdict.reject || failedConfusableDoubleLock
-                        } else {
-                            semanticSearchEngine.isNonPetCropByWorldKnowledge(
+                        } else false
+                        val isConfirmedPrintSurface = isYoloPrintSurface || isPetDepthFlat
+                        val allowTightFastPath = !overlapsConfusableLivestock &&
+                            !cropHasWildOrLivestockCue &&
+                            !forceWideAndDepthCheck &&
+                            activeAnalysis.primateMass < 0.08f &&
+                            (wholeAnimal?.primateMass ?: 0f) < 0.12f
+                        var vetoedByVlm = if (semanticSearchEngine.isAvailable) {
+                            val juryVerdict = semanticSearchEngine.verifyPetWithJury(
                                 source = bitmap,
                                 petBox = region.box,
-                                claimedSpecies = det.species,
-                                sceneSemanticInt8 = sceneSemanticInt8,
-                                isWeakOrRepeatedYolo = isWeakOrRepeatedYolo,
-                                hasLivestockOrZooInScene = hasLivestockOrZooInScene,
-                                petAreaFraction = region.box.area
+                                claimedSpecies = effectiveDet.species,
+                                hasLivestockOrZooInScene = cropHasWildOrLivestockCue,
+                                allowTightFastPath = allowTightFastPath,
+                                strongDualDetectorConfirmation = strongDualConfirm && !isConfirmedPrintSurface,
+                                isOnPrintSurface = isConfirmedPrintSurface,
+                                isDepthFlatPlane = isPetDepthFlat
+                            )
+                            resolvedJuryVerdict = juryVerdict
+                            if (juryVerdict != null) {
+                                val failedConfusableDoubleLock = overlapsConfusableLivestock &&
+                                    (juryVerdict.domesticPetProb < 0.65f || juryVerdict.topNonPetProb >= 0.15f)
+                                if (!juryVerdict.reject && !failedConfusableDoubleLock) {
+                                    val corrected = SubjectVerificationJury.resolveCorrectedPetSpecies(
+                                        claimed = effectiveDet.species,
+                                        verdict = juryVerdict,
+                                        detectorCorroboratesClaimed = detectorCorroborates
+                                    )
+                                    if (corrected != effectiveDet.species) {
+                                        Log.d(
+                                            TAG,
+                                            "PetJury species override ${item.name}: ${effectiveDet.species} -> $corrected " +
+                                                "(corroborated=$detectorCorroborates, " +
+                                                "claimedP=${"%.2f".format(Locale.US, juryVerdict.claimedSpeciesProb)}, " +
+                                                "winner=${juryVerdict.resolvedDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.resolvedDomesticProb)}, " +
+                                                "rawMargin=${juryVerdict.winnerVsRunnerUpRawMargin?.let { "%.4f".format(Locale.US, it) }})"
+                                        )
+                                        resolvedSpecies = corrected
+                                    }
+                                }
+                                Log.d(
+                                    TAG,
+                                    "PetJury ${item.name} species=$resolvedSpecies reject=${juryVerdict.reject || failedConfusableDoubleLock} " +
+                                        "reason=${if (failedConfusableDoubleLock) "confusable-livestock-lock" else juryVerdict.reason} " +
+                                        "dom=${"%.2f".format(Locale.US, juryVerdict.domesticPetProb)} " +
+                                        "top=${juryVerdict.topNonPet}:${"%.2f".format(Locale.US, juryVerdict.topNonPetProb)} " +
+                                        "wildScene=$hasLivestockOrZooInScene"
+                                )
+                                emitTrace {
+                                    "PET_JURY box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
+                                        "claimed=${effectiveDet.species}->resolved=$resolvedSpecies rej=${juryVerdict.reject || failedConfusableDoubleLock}(${if (failedConfusableDoubleLock) "livestockLock" else juryVerdict.reason}) " +
+                                        "dom=${"%.2f".format(Locale.US, juryVerdict.domesticPetProb)} topNon=${juryVerdict.topNonPet}:${"%.2f".format(Locale.US, juryVerdict.topNonPetProb)} " +
+                                        "win=${juryVerdict.resolvedDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.resolvedDomesticProb)} " +
+                                        "run=${juryVerdict.runnerUpDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.runnerUpDomesticProb)} " +
+                                        "t=${juryVerdict.tightTopDomesticConcept} w=${juryVerdict.wideTopDomesticConcept} dual=$strongDualConfirm"
+                                }
+                                juryVerdict.reject || failedConfusableDoubleLock
+                            } else {
+                                semanticSearchEngine.isNonPetCropByWorldKnowledge(
+                                    source = bitmap,
+                                    petBox = region.box,
+                                    claimedSpecies = effectiveDet.species,
+                                    sceneSemanticInt8 = sceneSemanticInt8,
+                                    isWeakOrRepeatedYolo = isWeakOrRepeatedYolo,
+                                    hasLivestockOrZooInScene = hasLivestockOrZooInScene,
+                                    petAreaFraction = region.box.area
+                                )
+                            }
+                        } else false
+
+                        // Person-carved YOLO-masked SigLIP 2 second opinion: when raw rectangular
+                        // crops rejected SOLELY due to owner/background clutter (`clear-PERSON`,
+                        // `clear-NO_ANIMAL`, `low-domestic`) with ZERO wild/toy/print/flat veto!
+                        var acceptedByMaskedJury = false
+                        var maskedVerdictForAttachGuard: SubjectVerificationJury.PetVerdict? = null
+                        val rawJuryForMask = resolvedJuryVerdict
+                        if (vetoedByVlm &&
+                            rawJuryForMask != null &&
+                            rawJuryForMask.isClutterOnlyRejection &&
+                            !isConfirmedPrintSurface &&
+                            !overlapsConfusableLivestock &&
+                            !cropHasWildOrLivestockCue &&
+                            semReg != null &&
+                            semReg.foregroundMask != null &&
+                            semReg.meanAnimalProb >= 0.55f &&
+                            (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT ||
+                                effectiveDet.species == PetRecognitionEngine.PetSpecies.DOG)
+                        ) {
+                            val mBmp = maskedBmpForSecondOpinion ?: buildPersonCarvedMaskedPetBitmap(
+                                source = bitmap,
+                                petBox = region.box,
+                                foregroundMask = semReg.foregroundMask,
+                                maskWidth = semReg.maskWidth,
+                                maskHeight = semReg.maskHeight,
+                                humanFaceBoxes = humanFaceBoxes
+                            ).also { maskedBmpForSecondOpinion = it }
+                            if (mBmp != null) {
+                                val maskedVerdict = semanticSearchEngine.verifyMaskedPetCropWithJury(
+                                    maskedCrop = mBmp,
+                                    claimedSpecies = effectiveDet.species,
+                                    rawVerdict = rawJuryForMask,
+                                    hasLivestockOrZooInScene = cropHasWildOrLivestockCue,
+                                    strongDualDetectorConfirmation = strongDualConfirm,
+                                    isDepthFlatPlane = false
+                                )
+                                maskedVerdictForAttachGuard = maskedVerdict
+                                val effDomMass = if (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT) {
+                                    maxOf(
+                                        subAnalysis.massOf(AnimalTaxonomy.Group.CAT),
+                                        maskedAnalysis?.massOf(AnimalTaxonomy.Group.CAT) ?: 0f
+                                    )
+                                } else {
+                                    maxOf(
+                                        subAnalysis.massOf(AnimalTaxonomy.Group.DOG),
+                                        maskedAnalysis?.massOf(AnimalTaxonomy.Group.DOG) ?: 0f
+                                    )
+                                }
+                                val mskEffOk = if (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT) {
+                                    effDomMass >= 0.10f || (maskedVerdict != null && maskedVerdict.domesticPetProb >= 0.35f && semReg.meanAnimalProb >= 0.65f)
+                                } else {
+                                    effDomMass >= 0.18f || (maskedVerdict != null && maskedVerdict.domesticPetProb >= 0.42f && semReg.meanAnimalProb >= 0.68f)
+                                }
+                                if (maskedVerdict != null && !maskedVerdict.reject && mskEffOk) {
+                                    resolvedJuryVerdict = maskedVerdict
+                                    vetoedByVlm = false
+                                    acceptedByMaskedJury = true
+                                    emitTrace {
+                                        "PET_JURY_MASKED_ACCEPT box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
+                                            "species=$resolvedSpecies reason=${maskedVerdict.reason} dom=${"%.2f".format(Locale.US, maskedVerdict.domesticPetProb)}"
+                                    }
+                                }
+                            }
+                        }
+
+                        // If masked Jury explicitly found a toy/statue, printed depiction, wildlife,
+                        // or OOD noise once the person was carved out, strictly veto attach-only rescue!
+                        val maskedVetoedWildOrToy = maskedVerdictForAttachGuard?.let { mv ->
+                            mv.reject && (
+                                mv.reason.startsWith("masked-wild-") ||
+                                    mv.reason == "masked-comb-wild" ||
+                                    mv.reason == "masked-clear-TOY_OR_STATUE" ||
+                                    mv.reason == "masked-low-cosine"
+                                )
+                        } == true
+                        val effDomForAttach = when (effectiveDet.species) {
+                            PetRecognitionEngine.PetSpecies.CAT -> maxOf(
+                                subAnalysis.massOf(AnimalTaxonomy.Group.CAT),
+                                maskedAnalysis?.massOf(AnimalTaxonomy.Group.CAT) ?: 0f
+                            )
+                            PetRecognitionEngine.PetSpecies.DOG -> maxOf(
+                                subAnalysis.massOf(AnimalTaxonomy.Group.DOG),
+                                maskedAnalysis?.massOf(AnimalTaxonomy.Group.DOG) ?: 0f
+                            )
+                            else -> 0f
+                        }
+                        // Curled-up cats sleeping on fluffy duvets/blankets can trigger mild
+                        // TOY_OR_STATUE (0.15–0.19) with zero teddy-bear cue (t850 < 0.08) and
+                        // clear EfficientNet domestic mass (>= 0.12); allow strict attach-only
+                        // Re-ID rescue to match already-established household pets cleanly!
+                        val rawClutterOrFluffyBedEligible = rawJuryForMask != null && (
+                            rawJuryForMask.isClutterOnlyRejection ||
+                                (rawJuryForMask.isFluffyBedClutterAttachEligible &&
+                                    (subProbs.getOrNull(850) ?: 0f) < 0.08f &&
+                                    effDomForAttach >= 0.12f)
+                            )
+                        val hasEstablishedClusterForEffective = clusters.values.any { st ->
+                            st.entity.entityKind == effectiveDet.species.entityKind &&
+                                !st.entity.isHidden &&
+                                (st.entity.name.isNotBlank() || st.entity.sampleCount >= 3)
+                        }
+
+                        // Attach-Only Established Household Pet Rescue: also handles monotonicity
+                        // when `isPreFallbackAttachOnly` passed SigLIP 2 (`!vetoedByVlm`) so a
+                        // Jury-confirmed cat is NEVER silently dropped!
+                        val attachOnlyRescuePass = !maskedVetoedWildOrToy &&
+                            !isConfirmedPrintSurface &&
+                            !overlapsConfusableLivestock &&
+                            !cropHasWildOrLivestockCue &&
+                            cropWildCleanForAttachRescue &&
+                            hasEstablishedClusterForEffective &&
+                            semReg != null &&
+                            (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT ||
+                                effectiveDet.species == PetRecognitionEngine.PetSpecies.DOG) &&
+                            (semReg.meanAnimalProb >= 0.62f || isBacklitAttachEligible) &&
+                            ((!vetoedByVlm && isPreFallbackAttachOnly) || (vetoedByVlm && rawClutterOrFluffyBedEligible))
+
+                        val verifiedProposal = !isPreFallbackAttachOnly && (
+                            localized != null || maskedCropDetection != null || acceptedByMaskedJury || resolvedJuryVerdict?.let {
+                                !it.reject && resolvedSpecies == effectiveDet.species &&
+                                    (it.claimedSpeciesProb >= 0.45f || (portraitConfirmed && it.reason == "accept-dual-clutter"))
+                            } == true
+                            )
+                        val standardPass = verifiedProposal && !vetoedByVlm && resolvedSpecies in effectiveEnabledSpecies &&
+                            PetRecognitionEngine.passesPrimateScenePetCheck(
+                                species = resolvedSpecies,
+                                scene = wholeAnimal,
+                                crop = activeAnalysis,
+                                semanticCocoClassId = effectiveSemCoco,
+                                semanticScore = semReg?.meanAnimalProb ?: 0f,
+                                verdict = resolvedJuryVerdict
+                            )
+                        if (standardPass || attachOnlyRescuePass) {
+                            rawDetections.add(
+                                LocalizedPetCandidate(
+                                    species = if (standardPass) resolvedSpecies else effectiveDet.species,
+                                    confidence = effectiveDet.confidence,
+                                    box = region.box,
+                                    probs = activeProbs,
+                                    fromObjectDetector = region.fromObjectDetector,
+                                    fromSemanticMask = region.fromSemanticMask,
+                                    foregroundMask = semReg?.foregroundMask,
+                                    maskWidth = semReg?.maskWidth ?: 0,
+                                    maskHeight = semReg?.maskHeight ?: 0,
+                                    rawProtoMaxDimPx = semReg?.rawProtoMaxDimPx ?: 0f,
+                                    juryVerdict = resolvedJuryVerdict,
+                                    attachOnlyEstablishedPet = !standardPass,
+                                    useShadowLiftedReId = !standardPass && isBacklitAttachEligible
+                                )
                             )
                         }
-                    } else false
-                    val verifiedProposal = localized != null || resolvedJuryVerdict?.let {
-                        !it.reject && resolvedSpecies == det.species &&
-                            (it.claimedSpeciesProb >= 0.45f || (portraitConfirmed && it.reason == "accept-dual-clutter"))
-                    } == true
-                    if (verifiedProposal && !vetoedByVlm && resolvedSpecies in effectiveEnabledSpecies &&
-                        PetRecognitionEngine.passesPrimateScenePetCheck(
-                            species = resolvedSpecies,
-                            scene = wholeAnimal,
-                            crop = subAnalysis,
-                            semanticCocoClassId = effectiveSemCoco,
-                            semanticScore = semReg?.meanAnimalProb ?: 0f,
-                            verdict = resolvedJuryVerdict
-                        )
+                    } else if ((semReg != null && semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD) ||
+                        (region.fromObjectDetector && subAnalysis.dominant == AnimalTaxonomy.Group.BIRD && subAnalysis.parrotShareOfBirds >= 0.65f)
                     ) {
-                        rawDetections.add(
-                            LocalizedPetCandidate(
-                                species = resolvedSpecies,
-                                confidence = det.confidence,
-                                box = region.box,
-                                probs = subProbs,
-                                fromObjectDetector = region.fromObjectDetector,
-                                fromSemanticMask = region.fromSemanticMask,
-                                foregroundMask = semReg?.foregroundMask,
-                                maskWidth = semReg?.maskWidth ?: 0,
-                                maskHeight = semReg?.maskHeight ?: 0,
-                                rawProtoMaxDimPx = semReg?.rawProtoMaxDimPx ?: 0f,
-                                juryVerdict = resolvedJuryVerdict
-                            )
-                        )
+                        deferredParrotCandidates.add(Triple(region, semReg, subProbs))
+                    } else {
+                        emitTrace { "PET_DROP reason=detectNull box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] semCls=${semReg?.cocoClassId} semSc=${"%.2f".format(Locale.US, semReg?.meanAnimalProb ?: 0f)} ovLv=$overlapsConfusableLivestock eff(d=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.DOG))},c=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.CAT))},rab=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.RABBIT))},rod=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.RODENT))},h=${"%.2f".format(Locale.US, subAnalysis.hoofedOrPigMass)},wc=${"%.2f".format(Locale.US, subAnalysis.wildCanineOrFoxMass)},bc=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BIG_CAT))},b=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BEAR))},p=${"%.2f".format(Locale.US, subAnalysis.primateMass)},bird=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BIRD))},rep=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.REPTILE))},t850=${"%.2f".format(Locale.US, if (subProbs.size > 850) subProbs[850] else 0f)}) ml=${rawMlLabels.take(4)}" }
                     }
-                } else if ((semReg != null && semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD) ||
-                    (region.fromObjectDetector && subAnalysis.dominant == AnimalTaxonomy.Group.BIRD && subAnalysis.parrotShareOfBirds >= 0.65f)
-                ) {
-                    deferredParrotCandidates.add(Triple(region, semReg, subProbs))
-                } else {
-                    emitTrace { "PET_DROP reason=detectNull box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] semCls=${semReg?.cocoClassId} semSc=${"%.2f".format(Locale.US, semReg?.meanAnimalProb ?: 0f)} ovLv=$overlapsConfusableLivestock eff(d=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.DOG))},c=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.CAT))},rab=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.RABBIT))},rod=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.RODENT))},h=${"%.2f".format(Locale.US, subAnalysis.hoofedOrPigMass)},wc=${"%.2f".format(Locale.US, subAnalysis.wildCanineOrFoxMass)},bc=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BIG_CAT))},b=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BEAR))},p=${"%.2f".format(Locale.US, subAnalysis.primateMass)},bird=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BIRD))},rep=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.REPTILE))},t850=${"%.2f".format(Locale.US, if (subProbs.size > 850) subProbs[850] else 0f)}) ml=${rawMlLabels.take(4)}" }
+                } finally {
+                    maskedBmpForSecondOpinion?.recycle()
                 }
             } finally {
                 if (subBmp !== bitmap) subBmp.recycle()
@@ -15438,8 +15769,13 @@ class SmartRecognitionManager(
 
         if (rawDetections.isEmpty()) return emptyList()
 
-        // 4. Mask-IoU-aware NMS deduplication keeping up to MAX_PETS_PER_PHOTO distinct pets
-        //    (overlapping/cuddling pets with separate YOLO instance masks BOTH survive!)
+        // 4. Mask-IoU-aware NMS deduplication keeping up to MAX_PETS_PER_PHOTO (or MAX_PETS_PER_COLLAGE
+        //    on verified collages) distinct pets (overlapping/cuddling pets with separate YOLO masks BOTH survive!)
+        val maxKeepPets = if (isCollagePhoto) {
+            PetRecognitionEngine.MAX_PETS_PER_COLLAGE
+        } else {
+            PetRecognitionEngine.MAX_PETS_PER_PHOTO
+        }
         val dedupedRaw = PetRecognitionEngine.deduplicatePetDetections(
             items = rawDetections,
             boxOf = { it.box },
@@ -15450,9 +15786,11 @@ class SmartRecognitionManager(
                 }
                 cand.confidence +
                     (if (cand.fromSemanticMask) 0.20f else if (cand.fromObjectDetector) 0.08f else 0f) -
+                    (if (cand.attachOnlyEstablishedPet) 0.15f else 0f) -
                     (if (swallowsHuman) 0.25f else 0f) -
                     (cand.box.area * 0.06f)
             },
+            maxKeep = maxKeepPets,
             maskIoUProvider = { a, b ->
                 val ma = a.foregroundMask
                 val mb = b.foregroundMask
@@ -15683,9 +16021,11 @@ class SmartRecognitionManager(
                 }
                 cand.confidence +
                     (if (cand.fromSemanticMask) 0.22f else if (cand.fromObjectDetector) 0.08f else 0f) -
+                    (if (cand.attachOnlyEstablishedPet) 0.15f else 0f) -
                     (if (swallowsHuman) 0.25f else 0f) -
                     (cand.box.area * 0.06f)
             },
+            maxKeep = maxKeepPets,
             maskIoUProvider = { a, b ->
                 val ma = a.foregroundMask
                 val mb = b.foregroundMask
@@ -15712,12 +16052,13 @@ class SmartRecognitionManager(
             },
             isSemanticMaskOf = { it.fromSemanticMask }
         )
-        // Drop tiny clipped corner tail slivers and edge-touching headless body fragments split off
-        // an adjacent primary same-species pet in the same photo.
+        // Drop tiny clipped corner tail slivers and (on standard photos) edge-touching headless body
+        // fragments split off an adjacent primary same-species pet in the same photo.
         val deduped = dedupedPreClean.filterIndexed { i, cand ->
             if (SubjectVerificationJury.isTinyCornerPetSliver(cand.box, cand.juryVerdict?.domesticPetProb)) {
                 return@filterIndexed false
             }
+            if (isCollagePhoto) return@filterIndexed true
             val isSplitFragment = dedupedPreClean.indices.any { j ->
                 if (i == j) return@any false
                 val other = dedupedPreClean[j]
@@ -15792,23 +16133,29 @@ class SmartRecognitionManager(
             val tightT = (det.box.top * imgH).toInt().coerceIn(0, (imgH - 1).coerceAtLeast(0))
             val tightW = ((det.box.right - det.box.left) * imgW).toInt().coerceIn(1, imgW - tightL)
             val tightH = ((det.box.bottom - det.box.top) * imgH).toInt().coerceIn(1, imgH - tightT)
-            val detail = if (idx < 4 && maxOf(tightW, tightH) < 224 && det.fromSemanticMask)
+            val maxLocalDetailIdx = if (isCollagePhoto) PetRecognitionEngine.MAX_PETS_PER_COLLAGE else 4
+            val detail = if (idx < maxLocalDetailIdx && maxOf(tightW, tightH) < 224 && det.fromSemanticMask)
                 decodeLocalDetail(item, bitmap, det.box, padding = 0f) else null
             val tightCrop = detail?.bitmap ?:
                 runCatching { Bitmap.createBitmap(bitmap, tightL, tightT, tightW, tightH) }.getOrNull() ?: continue
 
             val sharpnessHolder = FloatArray(1) { 16f }
+            var reidCrop: Bitmap? = null
             val bodyAndHead = try {
+                val activeCrop = if (det.useShadowLiftedReId) {
+                    createBacklitShadowLiftedBitmap(tightCrop, gamma = 0.50f)?.also { reidCrop = it } ?: tightCrop
+                } else tightCrop
                 extractMaskedDeepPetEmbeddingWithHead(
-                    tightCrop = tightCrop,
+                    tightCrop = activeCrop,
                     species = effectiveSpecies,
                     probs = det.probs,
-                    foregroundMask = det.foregroundMask,
-                    maskWidth = det.maskWidth,
-                    maskHeight = det.maskHeight,
+                    foregroundMask = if (det.useShadowLiftedReId) null else det.foregroundMask,
+                    maskWidth = if (det.useShadowLiftedReId) 0 else det.maskWidth,
+                    maskHeight = if (det.useShadowLiftedReId) 0 else det.maskHeight,
                     outSharpness = sharpnessHolder
                 )
             } finally {
+                reidCrop?.let { if (it !== tightCrop && it !== bitmap) it.recycle() }
                 if (tightCrop !== bitmap) tightCrop.recycle()
             }
             val petSharpness = sharpnessHolder[0]
@@ -15858,7 +16205,9 @@ class SmartRecognitionManager(
                     isUserConfirmedAnchor = matchedAnchor?.isUserAssigned == true,
                     isDistantBackgroundPet = isDistantBackgroundPet,
                     juryVerdict = det.juryVerdict,
-                    headEmbedding = bodyAndHead.second
+                    headEmbedding = bodyAndHead.second,
+                    attachOnlyEstablishedPet = det.attachOnlyEstablishedPet,
+                    isBacklitDarkCrop = det.useShadowLiftedReId
                 )
             )
         }
@@ -15986,7 +16335,9 @@ class SmartRecognitionManager(
             }
             val nextMinEpoch = if (effectiveNoDrift) state.entity.minPhotoEpochMs else mergeMinEpoch(state.entity.minPhotoEpochMs, photoEpochMs)
             val nextMaxEpoch = if (effectiveNoDrift) state.entity.maxPhotoEpochMs else mergeMaxEpoch(state.entity.maxPhotoEpochMs, photoEpochMs)
-            val nextSampleCount = if (state.entity.personId in usedPetClusterIds) {
+            val nextSampleCount = if (state.entity.personId in usedPetClusterIds ||
+                state.entity.personId in preservedPetBoxesByPerson
+            ) {
                 state.entity.sampleCount
             } else {
                 state.entity.sampleCount + 1
@@ -16010,11 +16361,35 @@ class SmartRecognitionManager(
             return state.entity.personId
         }
 
+        fun excludedOnlyIdsFor(pp: PreparedPhotoPet): Set<String> {
+            if (pp.excludedMemoryIds.isEmpty()) return emptySet()
+            val excluded = HashSet<String>(pp.excludedMemoryIds.size)
+            for ((pid, st) in clusters) {
+                if (st.entity.memoryId != null && st.entity.memoryId in pp.excludedMemoryIds) {
+                    excluded.add(pid)
+                }
+            }
+            return excluded
+        }
+        val collageAssignedPetBoxes = HashMap<String, MutableList<PersonMemoryEngine.FaceBox>>().apply {
+            if (isCollagePhoto) {
+                for ((pid, boxes) in preservedPetBoxesByPerson) {
+                    put(pid, boxes.toMutableList())
+                }
+            }
+        }
+        fun collageForbiddenIdsFor(pp: PreparedPhotoPet): Set<String> {
+            val overlapping = collageAssignedPetBoxes.entries
+                .filter { (_, boxes) -> boxes.any { PersonMemoryEngine.computeIoU(it, pp.box) >= 0.08f } }
+                .mapTo(HashSet()) { it.key }
+            return excludedOnlyIdsFor(pp) + overlapping
+        }
+
         // Phase P1: Restore durable saved-memory anchored pets first
         for (pp in prepared.filter { it.positiveMemoryId != null }.sortedByDescending { it.quality }) {
             val memId = pp.positiveMemoryId ?: continue
             val memory = savedMemoryLookup.memoriesById[memId]
-            val forbidden = forbiddenIdsFor(pp)
+            val forbidden = if (isCollagePhoto) collageForbiddenIdsFor(pp) else forbiddenIdsFor(pp)
             val normPetName = memory?.name?.trim()?.lowercase(Locale.US).orEmpty()
             val anyOwnerForPetMem = clusters.values.firstOrNull { st ->
                 st.entity.isPet && (
@@ -16027,7 +16402,9 @@ class SmartRecognitionManager(
                 continue
             }
             val pid = if (anyOwnerForPetMem != null) {
-                attachToPetCluster(anyOwnerForPetMem, pp, claimMemory = memory)
+                val repeatOnCollage = isCollagePhoto &&
+                    (anyOwnerForPetMem.entity.personId in usedPetClusterIds || anyOwnerForPetMem.entity.personId in preservedPetBoxesByPerson)
+                attachToPetCluster(anyOwnerForPetMem, pp, claimMemory = memory, forceNoDrift = repeatOnCollage)
             } else {
                 val unlinkedCandidates = clusters.values
                     .filter {
@@ -16065,101 +16442,201 @@ class SmartRecognitionManager(
             if (pp.isUserConfirmedAnchor) phaseP1ConfirmedPetIndices.add(pp.petIndex)
             assignedByPetIdx[pp.petIndex] = pid
             usedPetClusterIds.add(pid)
+            if (isCollagePhoto) {
+                collageAssignedPetBoxes.getOrPut(pid) { mutableListOf() }.add(pp.box)
+            }
             dirtyClusterIds.add(pid)
         }
 
-        // Phase P2: Optimal 1-to-1 per-photo matching for remaining pets so 2+ pets never collide
-        val remainingPets = prepared.filter { it.petIndex !in assignedByPetIdx }
-        if (remainingPets.isNotEmpty()) {
+        // Phase P2: Match remaining pets (independent multi-cutout matching on verified collages
+        // so 4 cutouts of Muis + 2 cutouts of Oreo all attach without 1-to-1 self-contention;
+        // optimal 1-to-1 Hungarian assignment on normal photos so 2 pets never collide).
+        val remainingRegularPets = prepared.filter { it.petIndex !in assignedByPetIdx && !it.attachOnlyEstablishedPet }
+        if (remainingRegularPets.isNotEmpty()) {
             val petClusterCandidates = clusters.values
                 .filter { it.entity.isPet }
                 .map { it.toClusterCandidate() }
-            val assignmentInputs = remainingPets.map { pp ->
-                PetRecognitionEngine.PhotoPetForAssignment(
-                    petIndex = pp.petIndex,
-                    species = pp.species,
-                    embedding = pp.embedding,
-                    qualityScore = pp.quality,
-                    context = if (pp.headEmbedding != null) petContext.copy(petHeadEmbedding = pp.headEmbedding) else petContext,
-                    forbiddenPersonIds = forbiddenIdsFor(pp)
-                )
-            }
-            val optimalMatches = PetRecognitionEngine.assignPhotoPetsToClusters(
-                pets = assignmentInputs,
-                candidates = petClusterCandidates,
-                alreadyUsedPersonIds = usedPetClusterIds,
-                rejectedPairs = savedMemoryLookup.rejectedPairs
-            )
-            for (pp in remainingPets) {
-                val match = optimalMatches[pp.petIndex] ?: continue
-                if (match.personId in forbiddenIdsFor(pp)) continue
-                val matchedState = clusters[match.personId] ?: continue
-                val petVisualFloor = if (matchedState.entity.sampleCount <= 1) {
-                    PetRecognitionEngine.singletonThresholdFor(pp.embedding.size, pp.species)
-                } else {
-                    PetRecognitionEngine.clusterThresholdFor(pp.embedding.size, pp.species)
-                }
-                val petContextNoDrift = match.rawVisualSimilarity < petVisualFloor
-                val allowAuxPose = petContextNoDrift &&
-                    !isClutterPetMedia &&
-                    !pp.isDistantBackgroundPet &&
-                    match.rawVisualSimilarity >= petVisualFloor - 0.045f &&
-                    PetRecognitionEngine.passesCoatAndMarkingCompatibility(
-                        pp.species, pp.embedding, matchedState.centroid, match.rawVisualSimilarity
-                    )
-                val pid = attachToPetCluster(
-                    matchedState,
-                    pp,
-                    forceNoDrift = petContextNoDrift,
-                    allowAuxPosePrototype = allowAuxPose
-                )
-                if (petContextNoDrift) {
-                    noDriftPetPersonIds.add(pid)
-                    noDriftPetIndices.add(pp.petIndex)
-                }
-                assignedByPetIdx[pp.petIndex] = pid
-                usedPetClusterIds.add(pid)
-                dirtyClusterIds.add(pid)
-            }
-            // Household Pet-to-Pet Wave 2: if at least one established pet was confidently locked
-            // in this multi-pet photo, let remaining unmatched pets benefit from pet-to-pet co-occurrence!
-            val lockedEstablishedPets = assignedByPetIdx.values.filterTo(HashSet()) { pid ->
-                pid !in noDriftPetPersonIds && clusters[pid]?.let { st ->
-                    st.entity.isPet && (st.entity.name.isNotBlank() || st.entity.sampleCount >= 3)
-                } == true
-            }
-            val wave2Pets = remainingPets.filter { it.petIndex !in assignedByPetIdx }
-            if (lockedEstablishedPets.isNotEmpty() && wave2Pets.isNotEmpty()) {
-                val wave2Inputs = wave2Pets.map { pp ->
-                    val w2Ctx = petContext.copy(
-                        petHeadEmbedding = pp.headEmbedding,
-                        coOccurringPetIds = lockedEstablishedPets
-                    )
+            if (isCollagePhoto) {
+                val collageInputs = remainingRegularPets.map { pp ->
                     PetRecognitionEngine.PhotoPetForAssignment(
                         petIndex = pp.petIndex,
                         species = pp.species,
                         embedding = pp.embedding,
                         qualityScore = pp.quality,
-                        context = w2Ctx,
+                        context = if (pp.headEmbedding != null) petContext.copy(petHeadEmbedding = pp.headEmbedding) else petContext,
+                        forbiddenPersonIds = excludedOnlyIdsFor(pp)
+                    )
+                }
+                val boxByIdx = remainingRegularPets.associate { it.petIndex to it.box }
+                val collageMatches = PetRecognitionEngine.assignCollagePetsIndependently(
+                    pets = collageInputs,
+                    boxByPetIndex = boxByIdx,
+                    candidates = petClusterCandidates,
+                    existingBoxesByPersonId = collageAssignedPetBoxes,
+                    rejectedPairs = savedMemoryLookup.rejectedPairs
+                )
+                for (pp in remainingRegularPets) {
+                    val match = collageMatches[pp.petIndex] ?: continue
+                    val matchedState = clusters[match.personId] ?: continue
+                    val alreadySeenInCollage = match.personId in usedPetClusterIds || match.personId in preservedPetBoxesByPerson
+                    val petVisualFloor = if (matchedState.entity.sampleCount <= 1) {
+                        PetRecognitionEngine.singletonThresholdFor(pp.embedding.size, pp.species)
+                    } else {
+                        PetRecognitionEngine.clusterThresholdFor(pp.embedding.size, pp.species)
+                    }
+                    val noDrift = alreadySeenInCollage || match.rawVisualSimilarity < petVisualFloor
+                    val pid = attachToPetCluster(matchedState, pp, forceNoDrift = noDrift)
+                    if (noDrift) {
+                        noDriftPetPersonIds.add(pid)
+                        noDriftPetIndices.add(pp.petIndex)
+                    }
+                    assignedByPetIdx[pp.petIndex] = pid
+                    usedPetClusterIds.add(pid)
+                    collageAssignedPetBoxes.getOrPut(pid) { mutableListOf() }.add(pp.box)
+                    dirtyClusterIds.add(pid)
+                }
+            } else {
+                val assignmentInputs = remainingRegularPets.map { pp ->
+                    PetRecognitionEngine.PhotoPetForAssignment(
+                        petIndex = pp.petIndex,
+                        species = pp.species,
+                        embedding = pp.embedding,
+                        qualityScore = pp.quality,
+                        context = if (pp.headEmbedding != null) petContext.copy(petHeadEmbedding = pp.headEmbedding) else petContext,
                         forbiddenPersonIds = forbiddenIdsFor(pp)
                     )
                 }
-                val wave2Matches = PetRecognitionEngine.assignPhotoPetsToClusters(
-                    pets = wave2Inputs,
+                val optimalMatches = PetRecognitionEngine.assignPhotoPetsToClusters(
+                    pets = assignmentInputs,
                     candidates = petClusterCandidates,
                     alreadyUsedPersonIds = usedPetClusterIds,
                     rejectedPairs = savedMemoryLookup.rejectedPairs
                 )
-                for (pp in wave2Pets) {
-                    val match = wave2Matches[pp.petIndex] ?: continue
+                for (pp in remainingRegularPets) {
+                    val match = optimalMatches[pp.petIndex] ?: continue
                     if (match.personId in forbiddenIdsFor(pp)) continue
+                    val matchedState = clusters[match.personId] ?: continue
+                    val petVisualFloor = if (matchedState.entity.sampleCount <= 1) {
+                        PetRecognitionEngine.singletonThresholdFor(pp.embedding.size, pp.species)
+                    } else {
+                        PetRecognitionEngine.clusterThresholdFor(pp.embedding.size, pp.species)
+                    }
+                    val petContextNoDrift = match.rawVisualSimilarity < petVisualFloor
+                    val allowAuxPose = petContextNoDrift &&
+                        !isClutterPetMedia &&
+                        !pp.isDistantBackgroundPet &&
+                        match.rawVisualSimilarity >= petVisualFloor - 0.045f &&
+                        PetRecognitionEngine.passesCoatAndMarkingCompatibility(
+                            pp.species, pp.embedding, matchedState.centroid, match.rawVisualSimilarity
+                        )
+                    val pid = attachToPetCluster(
+                        matchedState,
+                        pp,
+                        forceNoDrift = petContextNoDrift,
+                        allowAuxPosePrototype = allowAuxPose
+                    )
+                    if (petContextNoDrift) {
+                        noDriftPetPersonIds.add(pid)
+                        noDriftPetIndices.add(pp.petIndex)
+                    }
+                    assignedByPetIdx[pp.petIndex] = pid
+                    usedPetClusterIds.add(pid)
+                    dirtyClusterIds.add(pid)
+                }
+                // Household Pet-to-Pet Wave 2: if at least one established pet was confidently locked
+                // in this multi-pet photo, let remaining unmatched pets benefit from pet-to-pet co-occurrence!
+                val lockedEstablishedPets = assignedByPetIdx.values.filterTo(HashSet()) { pid ->
+                    pid !in noDriftPetPersonIds && clusters[pid]?.let { st ->
+                        st.entity.isPet && (st.entity.name.isNotBlank() || st.entity.sampleCount >= 3)
+                    } == true
+                }
+                val wave2Pets = remainingRegularPets.filter { it.petIndex !in assignedByPetIdx }
+                if (lockedEstablishedPets.isNotEmpty() && wave2Pets.isNotEmpty()) {
+                    val wave2Inputs = wave2Pets.map { pp ->
+                        val w2Ctx = petContext.copy(
+                            petHeadEmbedding = pp.headEmbedding,
+                            coOccurringPetIds = lockedEstablishedPets
+                        )
+                        PetRecognitionEngine.PhotoPetForAssignment(
+                            petIndex = pp.petIndex,
+                            species = pp.species,
+                            embedding = pp.embedding,
+                            qualityScore = pp.quality,
+                            context = w2Ctx,
+                            forbiddenPersonIds = forbiddenIdsFor(pp)
+                        )
+                    }
+                    val wave2Matches = PetRecognitionEngine.assignPhotoPetsToClusters(
+                        pets = wave2Inputs,
+                        candidates = petClusterCandidates,
+                        alreadyUsedPersonIds = usedPetClusterIds,
+                        rejectedPairs = savedMemoryLookup.rejectedPairs
+                    )
+                    for (pp in wave2Pets) {
+                        val match = wave2Matches[pp.petIndex] ?: continue
+                        if (match.personId in forbiddenIdsFor(pp)) continue
+                        val matchedState = clusters[match.personId] ?: continue
+                        val pid = attachToPetCluster(matchedState, pp, forceNoDrift = true)
+                        noDriftPetPersonIds.add(pid)
+                        noDriftPetIndices.add(pp.petIndex)
+                        assignedByPetIdx[pp.petIndex] = pid
+                        usedPetClusterIds.add(pid)
+                        dirtyClusterIds.add(pid)
+                    }
+                }
+            }
+        }
+
+        // Phase P2A: Attach-Only Established Household Pet Rescue for clutter-rejected confident
+        // YOLO cats/dogs (strictly attaches to named / >= 3-photo household pets with forceNoDrift;
+        // NEVER spawns new clusters!).
+        val attachOnlyPets = prepared.filter { it.petIndex !in assignedByPetIdx && it.attachOnlyEstablishedPet }
+            .sortedByDescending { it.quality }
+        if (attachOnlyPets.isNotEmpty()) {
+            val establishedCandidates = clusters.values
+                .filter { it.entity.isPet && !it.entity.isHidden && (it.entity.name.isNotBlank() || it.entity.sampleCount >= 3) }
+                .map { it.toClusterCandidate() }
+            if (establishedCandidates.isNotEmpty()) {
+                val lockedPeers = assignedByPetIdx.values.filterTo(HashSet()) { pid ->
+                    clusters[pid]?.let { st -> st.entity.isPet && (st.entity.name.isNotBlank() || st.entity.sampleCount >= 3) } == true
+                }
+                for (pp in attachOnlyPets) {
+                    val forbidden = if (isCollagePhoto) {
+                        val overlapping = collageAssignedPetBoxes.entries
+                            .filter { (_, boxes) -> boxes.any { PersonMemoryEngine.computeIoU(it, pp.box) >= 0.08f } }
+                            .mapTo(HashSet()) { it.key }
+                        excludedOnlyIdsFor(pp) + overlapping
+                    } else {
+                        forbiddenIdsFor(pp)
+                    }
+                    val attachCtx = petContext.copy(
+                        petHeadEmbedding = pp.headEmbedding,
+                        coOccurringPetIds = if (isCollagePhoto) emptySet() else lockedPeers
+                    )
+                    val match = PetRecognitionEngine.findEstablishedHouseholdPetAttachRescue(
+                        species = pp.species,
+                        embedding = pp.embedding,
+                        candidates = establishedCandidates,
+                        forbiddenPersonIds = forbidden,
+                        context = attachCtx,
+                        isBacklitDarkCrop = pp.isBacklitDarkCrop,
+                        rejectedPairs = savedMemoryLookup.rejectedPairs
+                    ) ?: continue
                     val matchedState = clusters[match.personId] ?: continue
                     val pid = attachToPetCluster(matchedState, pp, forceNoDrift = true)
                     noDriftPetPersonIds.add(pid)
                     noDriftPetIndices.add(pp.petIndex)
                     assignedByPetIdx[pp.petIndex] = pid
                     usedPetClusterIds.add(pid)
+                    if (isCollagePhoto) {
+                        collageAssignedPetBoxes.getOrPut(pid) { mutableListOf() }.add(pp.box)
+                    }
                     dirtyClusterIds.add(pid)
+                    Log.d(
+                        TAG,
+                        "Attach-only pet rescue ${item.name}: ${pp.species} -> ${matchedState.entity.name.ifBlank { pid }} " +
+                            "(sim=${"%.3f".format(Locale.US, match.rawVisualSimilarity)}, backlit=${pp.isBacklitDarkCrop})"
+                    )
                 }
             }
         }
@@ -16170,7 +16647,7 @@ class SmartRecognitionManager(
         // embedding unmistakably matches an established Cat cluster (e.g. 93%!), rescue its species
         // and attach it cleanly instead of spawning a bogus wrong-species cluster!
         val rescuedEmbeddingByPetIdx = HashMap<Int, FloatArray>()
-        val unmatchedAfterP2 = prepared.filter { it.petIndex !in assignedByPetIdx }.sortedByDescending { it.quality }
+        val unmatchedAfterP2 = prepared.filter { it.petIndex !in assignedByPetIdx && !it.attachOnlyEstablishedPet }.sortedByDescending { it.quality }
         if (unmatchedAfterP2.isNotEmpty()) {
             val allPetCandidates = clusters.values
                 .filter { it.entity.isPet && !it.entity.isHidden }
@@ -16179,7 +16656,7 @@ class SmartRecognitionManager(
                 // `forbiddenIdsFor(pp)` already excludes `usedPetClusterIds` (same pet cannot appear
                 // twice in the same photo), while allowing housemate pets (`Muis` + `Oreo`) who share
                 // a `cannotLinkPersonIds` edge (do-not-merge) to still co-occur in the same photo!
-                val forbidden = HashSet<String>(forbiddenIdsFor(pp))
+                val forbidden = HashSet<String>(if (isCollagePhoto) collageForbiddenIdsFor(pp) else forbiddenIdsFor(pp))
                 val rescue = PetRecognitionEngine.findCrossSpeciesEstablishedPetRescue(
                     detectedSpecies = pp.species,
                     embedding = pp.embedding,
@@ -16193,12 +16670,16 @@ class SmartRecognitionManager(
                     species = rescue.targetSpecies,
                     embedding = rescue.alignedEmbedding
                 )
-                val forceNoDrift = rescue.visualSimilarity < (if (PetRecognitionEngine.isPetV2Embedding(pp.embedding.size)) 0.72f else 0.90f) ||
+                val forceNoDrift = isCollagePhoto ||
+                    rescue.visualSimilarity < (if (PetRecognitionEngine.isPetV2Embedding(pp.embedding.size)) 0.72f else 0.90f) ||
                     rescue.alignedEmbedding.size != pp.embedding.size
                 val pid = attachToPetCluster(matchedState, alignedPet, forceNoDrift = forceNoDrift)
                 rescuedEmbeddingByPetIdx[pp.petIndex] = rescue.alignedEmbedding
                 assignedByPetIdx[pp.petIndex] = pid
                 usedPetClusterIds.add(pid)
+                if (isCollagePhoto) {
+                    collageAssignedPetBoxes.getOrPut(pid) { mutableListOf() }.add(pp.box)
+                }
                 dirtyClusterIds.add(pid)
                 Log.d(
                     TAG,
@@ -16209,23 +16690,43 @@ class SmartRecognitionManager(
         }
 
         // Phase P3: Create new pet clusters for any remaining unmatched foreground pets
-        // (skip screenshots/memes AND tiny distant background park dogs behind portraits!)
+        // (skip screenshots/memes, attach-only rescues, AND tiny distant background park dogs!)
         if (!isClutterPetMedia) {
-            for (pp in prepared.filter { it.petIndex !in assignedByPetIdx && !it.isDistantBackgroundPet }.sortedByDescending { it.quality }) {
-                val pid = createNewCluster(
-                    clusters = clusters,
-                    faceId = pp.faceId,
-                    photoId = item.id,
-                    cropPath = pp.cropPath,
-                    embedding = pp.embedding,
-                    quality = pp.quality,
-                    now = now,
-                    entityKind = pp.species.entityKind,
-                    photoEpochMs = photoEpochMs,
-                    petHeadEmbedding = pp.headEmbedding
-                )
+            for (pp in prepared.filter { it.petIndex !in assignedByPetIdx && !it.isDistantBackgroundPet && !it.attachOnlyEstablishedPet }.sortedByDescending { it.quality }) {
+                // On a collage showing multiple cutouts of a brand-new unseen pet, attach cutout
+                // #2+ to the newly spawned cluster instead of creating duplicate clusters!
+                val collageReuseMatch = if (isCollagePhoto && usedPetClusterIds.isNotEmpty()) {
+                    val samePhotoCands = usedPetClusterIds.mapNotNull { clusters[it]?.takeIf { st -> st.entity.isPet }?.toClusterCandidate() }
+                    PetRecognitionEngine.findBestMatchingPetCluster(
+                        species = pp.species,
+                        embedding = pp.embedding,
+                        candidates = samePhotoCands,
+                        forbiddenPersonIds = collageForbiddenIdsFor(pp),
+                        context = if (pp.headEmbedding != null) petContext.copy(petHeadEmbedding = pp.headEmbedding) else petContext,
+                        rejectedPairs = savedMemoryLookup.rejectedPairs
+                    )?.let { clusters[it.personId] }
+                } else null
+                val pid = if (collageReuseMatch != null) {
+                    attachToPetCluster(collageReuseMatch, pp, forceNoDrift = true)
+                } else {
+                    createNewCluster(
+                        clusters = clusters,
+                        faceId = pp.faceId,
+                        photoId = item.id,
+                        cropPath = pp.cropPath,
+                        embedding = pp.embedding,
+                        quality = pp.quality,
+                        now = now,
+                        entityKind = pp.species.entityKind,
+                        photoEpochMs = photoEpochMs,
+                        petHeadEmbedding = pp.headEmbedding
+                    )
+                }
                 assignedByPetIdx[pp.petIndex] = pid
                 usedPetClusterIds.add(pid)
+                if (isCollagePhoto) {
+                    collageAssignedPetBoxes.getOrPut(pid) { mutableListOf() }.add(pp.box)
+                }
                 dirtyClusterIds.add(pid)
             }
         }
@@ -16233,10 +16734,7 @@ class SmartRecognitionManager(
         // Automatic Same-Photo Co-Occurrence Cannot-Link & Hard-Negative Mining for Multi-Pet Households:
         // when >= 2 same-species pets with clean non-overlapping boxes are assigned to distinct clusters
         // in the same photo, record live cannot-link edges AND teach mutual hard-negative repulsion!
-        val isGridCollageForPets = !item.isVideo && assignedByPetIdx.size >= 2 && isBitmapGridCollage(bitmap)
-        if (isGridCollageForPets) {
-            rememberVerifiedCollageItemId(item.id)
-        }
+        val isGridCollageForPets = isCollagePhoto
         if (!isGridCollageForPets && assignedByPetIdx.size >= 2) {
             val assignedPetsList = prepared.mapNotNull { pp ->
                 val pid = assignedByPetIdx[pp.petIndex] ?: return@mapNotNull null
@@ -16827,12 +17325,18 @@ class SmartRecognitionManager(
                 .apply()
             return FaceBackfillOutcome()
         }
-        val storedCutoff = metaPrefs.getLong(KEY_FACE_BACKFILL_CUTOFF_MS, 0L)
+        val storedCutoffVersion = metaPrefs.getInt(KEY_FACE_BACKFILL_CUTOFF_VERSION, 0)
+        val storedCutoff = if (storedCutoffVersion == CURRENT_FACE_DETECTION_BACKFILL_VERSION) {
+            metaPrefs.getLong(KEY_FACE_BACKFILL_CUTOFF_MS, 0L)
+        } else 0L
         val cutoffMs = if (maintenance) 0L else if (storedCutoff > 0L) {
             storedCutoff
         } else {
             val nowCutoff = System.currentTimeMillis()
-            metaPrefs.edit().putLong(KEY_FACE_BACKFILL_CUTOFF_MS, nowCutoff).apply()
+            metaPrefs.edit()
+                .putLong(KEY_FACE_BACKFILL_CUTOFF_MS, nowCutoff)
+                .putInt(KEY_FACE_BACKFILL_CUTOFF_VERSION, CURRENT_FACE_DETECTION_BACKFILL_VERSION)
+                .apply()
             nowCutoff
         }
 
@@ -17065,7 +17569,12 @@ class SmartRecognitionManager(
                 val existingActiveHumanCount = existingHumanFaces.count { !it.isExcludedByUser }
 
                 val nearbyChildren = if (skipYoungChildren) emptyList() else burst.nearbyBoxes(item)
-                val sceneOverview = if (maintenance || shouldRunSceneSegmentation(
+                val isBackfillCollage = !item.isVideo && (
+                    FaceClusteringEngine.isLikelyCollageOrCompositeFilename(item.name) ||
+                        isBitmapGridCollage(bitmap)
+                    )
+                val hasCachedPetCue = semanticSearchEngine.hasCachedPetSceneCue(entry.semanticEmbeddingBlob)
+                val sceneOverview = if (maintenance || isBackfillCollage || hasCachedPetCue || shouldRunSceneSegmentation(
                         detectedFaceCount = pass1Faces.size,
                         rawMlLabels = rawMlLabels,
                         wholeAnimal = wholeAnimal,
@@ -17201,19 +17710,40 @@ class SmartRecognitionManager(
                     }
                 }
                 val hasPetSignalForBackfill = recoveredLabels != null ||
+                    isBackfillCollage ||
+                    hasCachedPetCue ||
                     sceneOverview?.animals?.isNotEmpty() == true ||
                     (wholeAnimal != null && wholeAnimal.animalMass >= 0.07f) ||
                     rawMlLabels.any { (lbl, conf) -> conf >= 0.42f && lbl.trim().lowercase(Locale.US) in PET_UPGRADE_SCENE_LABELS }
                 val existingPetBoxes = existingForPhoto
                     .filter { isPetFaceId(it.faceId) }
                     .map { PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom) }
-                val mayHaveUnfoundPeerPet = RecognitionRecovery.needsPetPass(
+                val mayHaveUnfoundPeerPet = isBackfillCollage || RecognitionRecovery.needsPetPass(
                     existingPetBoxes, sceneOverview?.animals.orEmpty()
                 )
+                var newlyAddedPets: List<DetectedFaceEntity> = emptyList()
                 if (hasPetSignalForBackfill && mayHaveUnfoundPeerPet) {
                     val owners = existingAssignedPersonIds.filterTo(HashSet()) { pid ->
                         val state = inMemoryClusters[pid]
                         state != null && !state.entity.isPet && !state.resolvedAgeBand().isYouth
+                    }
+                    // On collages, allow newly discovered cutouts to reuse already-present pet
+                    // clusters (e.g. 4x Muis + 2x Oreo); preservedPetBoxesByPerson keeps existing
+                    // sampleCount & overlap guards accurate!
+                    val existingPetBoxesByPerson = HashMap<String, MutableList<PersonMemoryEngine.FaceBox>>()
+                    for (pf in existingPetFaces) {
+                        val pid = pf.personId ?: continue
+                        val b = PersonMemoryEngine.FaceBox(pf.bboxLeft, pf.bboxTop, pf.bboxRight, pf.bboxBottom)
+                        if (b.isValidBox && !b.isLegacyWholePhotoPlaceholder) {
+                            existingPetBoxesByPerson.getOrPut(pid) { mutableListOf() }.add(b)
+                        }
+                    }
+                    val backfillAlreadyAssignedForPets = if (isBackfillCollage) {
+                        existingAssignedPersonIds.filterTo(HashSet()) { pid ->
+                            inMemoryClusters[pid]?.entity?.isPet != true
+                        }
+                    } else {
+                        existingAssignedPersonIds
                     }
                     val pets = processDomesticPets(
                         bitmap = bitmap, item = item, wholeProbs = wholeProbs, wholeAnimal = wholeAnimal,
@@ -17224,11 +17754,14 @@ class SmartRecognitionManager(
                         photoLatitude = locByItemId[item.id]?.latitude,
                         photoLongitude = locByItemId[item.id]?.longitude,
                         frameSuffix = recoverySuffix,
-                        alreadyAssignedPersonIds = existingAssignedPersonIds,
+                        alreadyAssignedPersonIds = backfillAlreadyAssignedForPets,
                         preservedBoxes = existingPetBoxes,
+                        preservedPetBoxesByPerson = existingPetBoxesByPerson,
                         sceneOverview = sceneOverview,
+                        sceneSemanticInt8 = entry.semanticEmbeddingBlob,
                         mediaProvenance = backfillProvenance
                     )
+                    newlyAddedPets = pets
                     pendingFacesBatch.addAll(pets)
                     pets.mapNotNullTo(existingAssignedPersonIds) { it.personId }
                     if (pets.isNotEmpty()) facesAddedSinceConsolidation = true
@@ -17259,11 +17792,18 @@ class SmartRecognitionManager(
                     }
                 }
 
+                val enrichedBackfillLabels = if (newlyAddedPets.isNotEmpty()) {
+                    val baseLabels = recoveredLabels ?: SmartObjectVocabulary.MergedObjectResult(
+                        displayLabels = entry.labelsCsv.split(',').map(String::trim).filter(String::isNotEmpty),
+                        searchTokens = entry.labelSearchTokens
+                    )
+                    enrichLabelsWithDetectedPets(baseLabels, newlyAddedPets, inMemoryClusters, entry.semanticEmbeddingBlob)
+                } else recoveredLabels
                 pendingIndexBatch.add(
                     entry.copy(
                         faceCount = existingActiveHumanCount + newlyAddedHumans.size + extraVideoHumansAdded,
-                        labelsCsv = recoveredLabels?.displayLabels?.joinToString(",") ?: entry.labelsCsv,
-                        labelSearchTokens = recoveredLabels?.searchTokens ?: entry.labelSearchTokens,
+                        labelsCsv = enrichedBackfillLabels?.displayLabels?.joinToString(",") ?: entry.labelsCsv,
+                        labelSearchTokens = enrichedBackfillLabels?.searchTokens ?: entry.labelSearchTokens,
                         indexedAtEpochMs = now,
                         faceScanRevision = maxOf(entry.faceScanRevision, currentFaceScanRevision() + if (maintenance) 2 else 0)
                     )
@@ -18166,7 +18706,9 @@ class SmartRecognitionManager(
                     if (plausiblePairs.isEmpty()) continue
                     val mediaItem = eligibleByIdForCollage[itemId] ?: continue
                     if (mediaItem.isVideo) continue
-                    val verifiedCollage = if (itemId in verifiedCollageIds) {
+                    val verifiedCollage = if (itemId in verifiedCollageIds ||
+                        FaceClusteringEngine.isLikelyCollageOrCompositeFilename(mediaItem.name)
+                    ) {
                         true
                     } else {
                         val thumb = decodeScanBitmap(
@@ -18997,13 +19539,16 @@ class SmartRecognitionManager(
             emptyList()
         }
         val humanPhotoIdsByPerson by lazy {
+            val verifiedCollagesForSelfHeal = loadVerifiedCollageItemIds()
             val map = HashMap<String, MutableSet<String>>(allHumans.size)
             val byPhoto = HashMap<String, MutableList<String>>()
             for (lf in allLightFacesForSelfHeal) {
                 val pid = lf.personId ?: continue
                 if (isBodyOnlyFaceId(lf.faceId) || isPetFaceId(lf.faceId)) continue
                 map.getOrPut(pid) { HashSet() }.add(lf.itemId)
-                byPhoto.getOrPut(lf.itemId) { ArrayList(2) }.add(pid)
+                if (lf.itemId !in verifiedCollagesForSelfHeal) {
+                    byPhoto.getOrPut(lf.itemId) { ArrayList(2) }.add(pid)
+                }
             }
             val cannotLink = HashMap<String, MutableSet<String>>()
             for (pids in byPhoto.values) {
@@ -19362,10 +19907,15 @@ class SmartRecognitionManager(
                     if (!PetRecognitionEngine.isValidPetEmbeddingDim(vec.size)) continue
                     val faceBox = PersonMemoryEngine.FaceBox(face.bboxLeft, face.bboxTop, face.bboxRight, face.bboxBottom)
 
-                    val samePhotoPids = smartDao.getFacesForPhotos(listOf(face.itemId))
-                        .filterNot { it.isExcludedByUser }
-                        .mapNotNullTo(HashSet()) { it.personId }
-                    samePhotoPids.add(pet.personId)
+                    val isCollageItemForRehome = face.itemId in loadVerifiedCollageItemIds()
+                    val samePhotoPids = if (isCollageItemForRehome) {
+                        hashSetOf(pet.personId)
+                    } else {
+                        smartDao.getFacesForPhotos(listOf(face.itemId))
+                            .filterNot { it.isExcludedByUser }
+                            .mapNotNullTo(HashSet()) { it.personId }
+                            .apply { add(pet.personId) }
+                    }
                     val excludedMemIdsForPet = PersonMemoryEngine.findExcludedMemoryIds(
                         detected = faceBox,
                         anchorsForItem = excludedAnchorsByItem[face.itemId].orEmpty(),
@@ -22240,6 +22790,165 @@ class SmartRecognitionManager(
     }
 
     /**
+     * Composites a pet box with its person-carved YOLO [foregroundMask] AND explicit human-face
+     * box erasure onto neutral mid-gray (`rgb(128,128,128)`) so surrounding owner faces, hands,
+     * hair, or clothes never poison EfficientNet-Lite2 or the SigLIP 2 Pet Jury second opinion!
+     */
+    private fun buildPersonCarvedMaskedPetBitmap(
+        source: Bitmap,
+        petBox: PersonMemoryEngine.FaceBox,
+        foregroundMask: FloatArray,
+        maskWidth: Int,
+        maskHeight: Int,
+        humanFaceBoxes: List<PersonMemoryEngine.FaceBox>
+    ): Bitmap? {
+        if (source.isRecycled || maskWidth < 4 || maskHeight < 4 || foregroundMask.size < maskWidth * maskHeight) return null
+        val imgW = source.width
+        val imgH = source.height
+        val x0 = (petBox.left * imgW).toInt().coerceIn(0, (imgW - 1).coerceAtLeast(0))
+        val y0 = (petBox.top * imgH).toInt().coerceIn(0, (imgH - 1).coerceAtLeast(0))
+        val cropW = ((petBox.right - petBox.left) * imgW).toInt().coerceIn(1, imgW - x0)
+        val cropH = ((petBox.bottom - petBox.top) * imgH).toInt().coerceIn(1, imgH - y0)
+        if (cropW < 16 || cropH < 16) return null
+        val maxOut = 256
+        val scale = if (maxOf(cropW, cropH) > maxOut) maxOut.toFloat() / maxOf(cropW, cropH).toFloat() else 1f
+        val outW = (cropW * scale).toInt().coerceIn(16, maxOut)
+        val outH = (cropH * scale).toInt().coerceIn(16, maxOut)
+        val rawCrop = runCatching { Bitmap.createBitmap(source, x0, y0, cropW, cropH) }.getOrNull() ?: return null
+        val pixels = IntArray(outW * outH)
+        var scaled: Bitmap? = null
+        try {
+            val active = if (outW == cropW && outH == cropH) {
+                rawCrop
+            } else {
+                Bitmap.createScaledBitmap(rawCrop, outW, outH, true).also { scaled = it }
+            }
+            active.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+        } catch (_: OutOfMemoryError) {
+            return null
+        } finally {
+            scaled?.let { if (it !== rawCrop && it !== source) it.recycle() }
+            if (rawCrop !== source) rawCrop.recycle()
+        }
+
+        // Precompute local human-face exclusion rects inside [0..outW, 0..outH]
+        val faceRects = ArrayList<IntArray>(humanFaceBoxes.size)
+        val invBoxW = 1f / (petBox.right - petBox.left).coerceAtLeast(1e-4f)
+        val invBoxH = 1f / (petBox.bottom - petBox.top).coerceAtLeast(1e-4f)
+        for (hf in humanFaceBoxes) {
+            val padX = hf.width * 0.10f
+            val padTop = hf.height * 0.14f
+            val padBot = hf.height * 0.10f
+            val fl = (((hf.left - padX) - petBox.left) * invBoxW * outW).toInt().coerceIn(0, outW)
+            val ft = (((hf.top - padTop) - petBox.top) * invBoxH * outH).toInt().coerceIn(0, outH)
+            val fr = (((hf.right + padX) - petBox.left) * invBoxW * outW).toInt().coerceIn(0, outW)
+            val fb = (((hf.bottom + padBot) - petBox.top) * invBoxH * outH).toInt().coerceIn(0, outH)
+            if (fr > fl && fb > ft) {
+                faceRects.add(intArrayOf(fl, ft, fr, fb))
+            }
+        }
+
+        val scaleMX = maskWidth.toFloat() / outW.toFloat()
+        val scaleMY = maskHeight.toFloat() / outH.toFloat()
+        for (y in 0 until outH) {
+            val my = (y * scaleMY).toInt().coerceIn(0, maskHeight - 1)
+            val maskRowOff = my * maskWidth
+            val rowOff = y * outW
+            for (x in 0 until outW) {
+                var inHumanFace = false
+                for (r in faceRects) {
+                    if (x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) {
+                        inHumanFace = true
+                        break
+                    }
+                }
+                val m = if (inHumanFace) 0f else foregroundMask[maskRowOff + (x * scaleMX).toInt().coerceIn(0, maskWidth - 1)]
+                val fgW = ((m - 0.20f) / 0.30f).coerceIn(0f, 1f)
+                if (fgW < 0.999f) {
+                    val argb = pixels[rowOff + x]
+                    val r = (((argb ushr 16) and 0xFF) * fgW + 128f * (1f - fgW)).toInt().coerceIn(0, 255)
+                    val g = (((argb ushr 8) and 0xFF) * fgW + 128f * (1f - fgW)).toInt().coerceIn(0, 255)
+                    val b = ((argb and 0xFF) * fgW + 128f * (1f - fgW)).toInt().coerceIn(0, 255)
+                    pixels[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+        }
+        return runCatching {
+            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).apply {
+                setPixels(pixels, 0, outW, 0, 0, outW, outH)
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Detects dim or backlit pet crops (median luminance `< 62`, or median `< 72` with blown-out
+     * backlight highlight `p90 >= 195`, e.g. a cat in front of a bright bedroom window curtain).
+     */
+    private fun isDarkOrBacklitCrop(crop: Bitmap): Boolean {
+        if (crop.isRecycled || crop.width < 16 || crop.height < 16) return false
+        val sample = 32
+        val small = runCatching { Bitmap.createScaledBitmap(crop, sample, sample, true) }.getOrNull() ?: return false
+        val pixels = IntArray(sample * sample)
+        try {
+            small.getPixels(pixels, 0, sample, 0, 0, sample, sample)
+        } finally {
+            if (small !== crop) small.recycle()
+        }
+        val lumas = FloatArray(pixels.size)
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            lumas[i] = 0.299f * r + 0.587f * g + 0.114f * b
+        }
+        lumas.sort()
+        val p50 = lumas[lumas.size / 2]
+        val p90 = lumas[(lumas.size * 9) / 10]
+        return p50 < 62f || (p50 < 72f && p90 >= 195f)
+    }
+
+    /**
+     * Gamma-lifts shadows on dark backlit pet crops (`gamma = 0.50`, capped to `<= 384px` for
+     * OOM safety) so OpenNoodle-B + MegaDescriptor can read coat markings on dim silhouettes.
+     */
+    private fun createBacklitShadowLiftedBitmap(crop: Bitmap, gamma: Float = 0.50f): Bitmap? {
+        if (crop.isRecycled || crop.width < 16 || crop.height < 16) return null
+        val maxSide = 384
+        val scale = if (maxOf(crop.width, crop.height) > maxSide) {
+            maxSide.toFloat() / maxOf(crop.width, crop.height).toFloat()
+        } else 1f
+        val w = (crop.width * scale).toInt().coerceIn(16, maxSide)
+        val h = (crop.height * scale).toInt().coerceIn(16, maxSide)
+        val work = if (w == crop.width && h == crop.height) {
+            crop
+        } else {
+            runCatching { Bitmap.createScaledBitmap(crop, w, h, true) }.getOrNull() ?: return null
+        }
+        return try {
+            val pixels = IntArray(w * h)
+            work.getPixels(pixels, 0, w, 0, 0, w, h)
+            val lut = IntArray(256) { v ->
+                (Math.pow(v / 255.0, gamma.toDouble()) * 255.0).toInt().coerceIn(0, 255)
+            }
+            for (i in pixels.indices) {
+                val px = pixels[i]
+                val r = lut[(px ushr 16) and 0xFF]
+                val g = lut[(px ushr 8) and 0xFF]
+                val b = lut[px and 0xFF]
+                pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                setPixels(pixels, 0, w, 0, 0, w, h)
+            }
+        } catch (_: OutOfMemoryError) {
+            null
+        } finally {
+            if (work !== crop) work.recycle()
+        }
+    }
+
+    /**
      * Strict dual-detector confirmation used by [SubjectVerificationJury.judgePet] so a held or
      * hand-fed domestic pet confirmed by BOTH YOLO instance segmentation AND EfficientNet-Lite2
      * is not falsely vetoed solely by surrounding owner-hand / cup `PERSON` / `NO_ANIMAL` clutter.
@@ -22274,11 +22983,19 @@ class SmartRecognitionManager(
                         (hasConfirmedSameSpeciesPeer && semReg.meanAnimalProb >= 0.22f && parrotMass >= 0.28f && analysis.parrotShareOfBirds >= 0.72f))
             }
             PetRecognitionEngine.PetSpecies.CAT -> {
+                val catMass = analysis.massOf(AnimalTaxonomy.Group.CAT)
+                val bigCatMass = analysis.massOf(AnimalTaxonomy.Group.BIG_CAT)
+                val lynxProb = probs.getOrNull(287)?.coerceAtLeast(0f) ?: 0f
+                val nonLynxBigCat = (bigCatMass - lynxProb).coerceAtLeast(0f)
+                val tabbyBleedSafe = bigCatMass < 0.20f &&
+                    lynxProb < catMass * 0.25f &&
+                    (nonLynxBigCat < 0.04f ||
+                        (catMass >= 0.45f && nonLynxBigCat < catMass * 0.22f && nonLynxBigCat < 0.14f))
                 semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT &&
                     semReg.meanAnimalProb >= 0.55f &&
                     analysis.dominant == AnimalTaxonomy.Group.CAT &&
-                    analysis.massOf(AnimalTaxonomy.Group.CAT) >= 0.42f &&
-                    analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) < 0.04f
+                    catMass >= 0.42f &&
+                    tabbyBleedSafe
             }
             PetRecognitionEngine.PetSpecies.DOG -> {
                 semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG &&
@@ -29479,8 +30196,35 @@ class SmartRecognitionManager(
         val failedDecodeCutoff = if (version >= 3) 0L else metaPrefs.getLong(KEY_V3_FACE_BACKFILL_CUTOFF_MS, cutoff)
         val childBurstCutoff = if (version >= 4) 0L else metaPrefs.getLong(KEY_V4_FACE_BACKFILL_CUTOFF_MS, cutoff)
         val petAndVetoCutoff = if (version >= CURRENT_FACE_DETECTION_BACKFILL_VERSION) 0L else cutoff
-        val groupBackfillItemIds = if (version == 10) {
+        val groupBackfillItemIds = if (version in 9..11) {
             runCatching { smartDao.getBackgroundFaceMemoryItemIds().toHashSet() }.getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
+        val petAndCollageBackfillItemIds = if (version in 9..11) {
+            val verifiedCollages = loadVerifiedCollageItemIds()
+            val existingPetPhotoIds = runCatching {
+                smartDao.getAllActiveLightFacesSync()
+                    .asSequence()
+                    .filter { isPetFaceId(it.faceId) }
+                    .mapTo(HashSet()) { it.itemId }
+            }.getOrDefault(emptySet())
+            val entriesById = entries.associateBy { it.itemId }
+            val matched = HashSet<String>()
+            for (item in eligible) {
+                if (item.isVideo) continue
+                val entry = entriesById[item.id] ?: continue
+                if (entry.indexedAtEpochMs >= petAndVetoCutoff) continue
+                val isCollage = item.id in verifiedCollages ||
+                    FaceClusteringEngine.isLikelyCollageOrCompositeFilename(item.name)
+                // Target collages + human-with-pet photos + solo cat/dog photos that had NO pet detected yet!
+                val hasMissedPetCue = (entry.faceCount >= 1 || item.id !in existingPetPhotoIds) &&
+                    semanticSearchEngine.hasCachedPetSceneCue(entry.semanticEmbeddingBlob)
+                if (isCollage || hasMissedPetCue) {
+                    matched.add(item.id)
+                }
+            }
+            matched
         } else {
             emptySet()
         }
@@ -29495,7 +30239,9 @@ class SmartRecognitionManager(
             petAndVetoCutoff = petAndVetoCutoff,
             onlyLikelyMisses = version == 9,
             onlyGroupPhotos = version == 10,
-            groupBackfillItemIds = groupBackfillItemIds
+            groupBackfillItemIds = groupBackfillItemIds,
+            onlyMissedPetsAndCollages = version == 11,
+            petAndCollageBackfillItemIds = petAndCollageBackfillItemIds
         )
     }
 
@@ -29696,7 +30442,16 @@ class SmartRecognitionManager(
             }
         }
 
-        val verifiedCollageIdsForReload = loadVerifiedCollageItemIds()
+        val verifiedCollageIdsForReload = HashSet(loadVerifiedCollageItemIds()).apply {
+            runCatching {
+                for (m in localMediaRepository.getCachedAllMedia()) {
+                    if (FaceClusteringEngine.isLikelyCollageOrCompositeFilename(m.name)) add(m.id)
+                }
+                for (d in driveItemDao.getAllNonTrashedMediaSync()) {
+                    if (FaceClusteringEngine.isLikelyCollageOrCompositeFilename(d.name)) add(d.id)
+                }
+            }
+        }
         val coverQualityByFaceId = HashMap<String, Float>(lightFaces.size)
         val personsByPhotoId = HashMap<String, MutableList<String>>(lightFaces.size)
         val topCropsByPersonId = HashMap<String, MutableList<Pair<Float, String>>>(persons.size)
@@ -30041,7 +30796,7 @@ class SmartRecognitionManager(
         private const val KEY_JURY_CLEANUP_VERSION = "smart_jury_cleanup_version"
         private const val KEY_PHOTO_DUPLICATES_CHECKED = "smart_photo_duplicates_checked_v5"
         private const val KEY_COLLAGE_SPLIT_RECONCILED_VERSION = "smart_collage_split_reconciled_version"
-        private const val CURRENT_COLLAGE_SPLIT_RECONCILED_VERSION = 1
+        private const val CURRENT_COLLAGE_SPLIT_RECONCILED_VERSION = 2
         private const val KEY_VERIFIED_COLLAGE_ITEM_IDS = "smart_verified_collage_item_ids_v1"
         private const val MAX_VERIFIED_COLLAGE_IDS = 2_000
         private const val KEY_INSTANT_CROWD_PRUNE_VERSION = "smart_instant_crowd_prune_version"
@@ -30060,6 +30815,7 @@ class SmartRecognitionManager(
         private const val KEY_V3_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v3_ms"
         private const val KEY_V4_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v4_ms"
         private const val KEY_FACE_BACKFILL_CUTOFF_MS = "smart_face_backfill_cutoff_v6_ms"
+        private const val KEY_FACE_BACKFILL_CUTOFF_VERSION = "smart_face_backfill_cutoff_version"
         private const val KEY_REJECTED_MERGE_PAIRS = "rejected_merge_pairs"
         private const val KEY_QWEN_SUPPRESSED_MERGE_PAIRS = "qwen_suppressed_merge_pairs"
         private const val KEY_QWEN_CHECKED_KEEP_PAIRS = "qwen_checked_keep_pairs_v1"
@@ -30123,7 +30879,7 @@ class SmartRecognitionManager(
         private const val KEY_ARTWORK_STATUE_REVERIFY_VERSION = "artwork_statue_reverify_version"
         private const val CURRENT_ARTWORK_STATUE_REVERIFY_VERSION = 2
         private const val CURRENT_BLURRY_DRAWN_PRUNE_VERSION = 1
-        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 11
+        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 12
         private const val MAX_CONTOUR_DISK_FILES = 650
         private const val CONTOUR_DISK_TRIM_TARGET = 520
 
@@ -30905,13 +31661,15 @@ class SmartRecognitionManager(
                 }
                 if (sceneType == FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP &&
                     isSideProfileOnly && !isUnclearBlurryOnly &&
-                    absEulerY <= 44f && aiSubjectSaliency >= 0.55f && rawFeatureNorm >= 19.5f
+                    absEulerY <= 44f && aiSubjectSaliency >= 0.55f &&
+                    (rawFeatureNorm <= 0f || rawFeatureNorm >= 19.5f)
                 ) {
                     return true
                 }
                 if (sceneType == FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP &&
                     !isSideProfileOnly && isUnclearBlurryOnly &&
-                    absEulerY <= 48f && rawFeatureNorm >= 18.5f
+                    absEulerY <= 48f &&
+                    (rawFeatureNorm <= 0f || rawFeatureNorm >= 18.5f)
                 ) {
                     return true
                 }
@@ -30922,7 +31680,7 @@ class SmartRecognitionManager(
                     absEulerY <= 64f &&
                     scrfdConfidence >= 0.67f &&
                     (juryRealHumanProb < 0f || juryRealHumanProb >= 0.64f) &&
-                    rawFeatureNorm >= 15.5f
+                    (rawFeatureNorm <= 0f || rawFeatureNorm >= 15.5f)
                 ) {
                     return true
                 }
@@ -31179,7 +31937,9 @@ class SmartRecognitionManager(
             petAndVetoCutoff: Long = 0L,
             onlyLikelyMisses: Boolean = false,
             onlyGroupPhotos: Boolean = false,
-            groupBackfillItemIds: Set<String> = emptySet()
+            groupBackfillItemIds: Set<String> = emptySet(),
+            onlyMissedPetsAndCollages: Boolean = false,
+            petAndCollageBackfillItemIds: Set<String> = emptySet()
         ): FaceUpgradePlan {
             val entriesById = entries.associateBy { it.itemId }
             val pending = ArrayList<Pair<MediaItem, PhotoSmartIndexEntity>>()
@@ -31210,19 +31970,30 @@ class SmartRecognitionManager(
                         continue
                     }
                 }
-                // v5..v11 upgrades: automatically recover previously vetoed faces in human/group scenes
-                // (v11 targets ONLY already-scanned group / background-memory photos so the full
-                // 10k-photo library never needs a rescan!).
+                // v5..v12 upgrades: automatically recover previously vetoed faces & pets without
+                // requiring a full library rescan (v11 targets group photos; v12 targets ONLY
+                // collages + human-with-pet scenes detected via cached SigLIP 2 pet cue / labels!).
                 if (entry.indexedAtEpochMs < petAndVetoCutoff) {
                     val labels = entry.labelsCsv.lowercase(Locale.US).split(',').map(String::trim).filter(String::isNotEmpty)
-                    val document = !item.isVideo && labels.any { it in DOCUMENT_OR_SCREENSHOT_LABELS }
-                    if (onlyGroupPhotos) {
-                        val isGroupCandidate = !item.isVideo && !document && (
-                            entry.faceCount >= 3 ||
-                                entry.itemId in groupBackfillItemIds ||
-                                labels.any { it in WHOLE_PHOTO_GROUP_SCENE_LABELS }
-                            )
-                        if (isGroupCandidate) {
+                    val isExplicitCollage = !item.isVideo && FaceClusteringEngine.isLikelyCollageOrCompositeFilename(item.name)
+                    val document = !item.isVideo && !isExplicitCollage && labels.any { it in DOCUMENT_OR_SCREENSHOT_LABELS }
+                    val isPetOrCollageCandidate = !item.isVideo && !document && (
+                        isExplicitCollage ||
+                            entry.itemId in petAndCollageBackfillItemIds ||
+                            (entry.faceCount >= 1 && labels.any { it in PET_UPGRADE_SCENE_LABELS })
+                        )
+                    val isGroupCandidate = !item.isVideo && !document && (
+                        entry.faceCount >= 3 ||
+                            entry.itemId in groupBackfillItemIds ||
+                            labels.any { it in WHOLE_PHOTO_GROUP_SCENE_LABELS }
+                        )
+                    if (onlyMissedPetsAndCollages) {
+                        if (isPetOrCollageCandidate || entry.itemId in groupBackfillItemIds) {
+                            pending.add(item to entry)
+                            continue
+                        }
+                    } else if (onlyGroupPhotos) {
+                        if (isGroupCandidate || isPetOrCollageCandidate) {
                             pending.add(item to entry)
                             continue
                         }
@@ -31234,7 +32005,7 @@ class SmartRecognitionManager(
                         }
                         val likelyMiss = entry.faceScanRevision < CURRENT_FACE_SCAN_REVISION &&
                             (entry.faceCount >= 2 || relevantScene)
-                        if (!document && (if (onlyLikelyMisses) likelyMiss else (entry.faceCount > 0 || relevantScene))) {
+                        if (!document && (if (onlyLikelyMisses) (likelyMiss || isPetOrCollageCandidate || entry.itemId in groupBackfillItemIds) else (entry.faceCount > 0 || relevantScene || isPetOrCollageCandidate))) {
                             pending.add(item to entry)
                             continue
                         }

@@ -2863,6 +2863,37 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
+     * Zero-cost (`~0.01 ms`) check against the already-persisted whole-photo SigLIP 2 Int8
+     * embedding [semanticBlob] for domestic cat / dog scene presence. Used by targeted v12 pet
+     * auto-heal backfill so existing scanned photos where a cat/dog beside a human was previously
+     * missed are healed automatically without rescanning non-pet photos!
+     */
+    fun hasCachedPetSceneCue(
+        semanticBlob: ByteArray?,
+        minScore: Float = 0.070f
+    ): Boolean {
+        if (!isAvailable || !isSigLip2Active || semanticBlob == null ||
+            semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
+            semanticBlob.size != embeddingDim
+        ) {
+            return false
+        }
+        ensureAllStaticPromptVectors()
+        val petBank = cachedPetJuryVecs ?: return false
+        val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(semanticBlob)
+        if (invNorm <= 0f) return false
+        val catIdx = SubjectVerificationJury.PetConcept.CAT.ordinal
+        val dogIdx = SubjectVerificationJury.PetConcept.DOG.ordinal
+        val catScore = if (catIdx < petBank.size && petBank[catIdx].size == semanticBlob.size) {
+            (SemanticEmbeddingCodec.dotQueryAgainstInt8(petBank[catIdx], semanticBlob) * invNorm).coerceIn(-1f, 1f)
+        } else Float.NEGATIVE_INFINITY
+        val dogScore = if (dogIdx < petBank.size && petBank[dogIdx].size == semanticBlob.size) {
+            (SemanticEmbeddingCodec.dotQueryAgainstInt8(petBank[dogIdx], semanticBlob) * invNorm).coerceIn(-1f, 1f)
+        } else Float.NEGATIVE_INFINITY
+        return maxOf(catScore, dogScore) >= minScore
+    }
+
+    /**
      * Zero-shot SigLIP 2 developmental age classifier on a single face box (used by interactive
      * tap-to-scan when [evaluateFaceWithJury] was not already invoked).
      */
@@ -2972,6 +3003,65 @@ internal class SemanticSearchEngine(private val context: Context) {
             temperature = temp,
             strongDualDetectorConfirmation = strongDualDetectorConfirmation,
             isPrintedOrScreenDepiction = isPrintedOrScreenDepiction,
+            isDepthFlatPlane = isDepthFlatPlane
+        )
+    }
+
+    /**
+     * Person-carved YOLO-masked SigLIP 2 second opinion for domestic cats/dogs whose raw
+     * rectangular `+14%` / `+85%` crops were rejected solely due to surrounding human/background
+     * clutter (`clear-PERSON` / `clear-NO_ANIMAL` / `low-domestic`).
+     */
+    fun verifyMaskedPetCropWithJury(
+        maskedCrop: Bitmap,
+        claimedSpecies: PetRecognitionEngine.PetSpecies,
+        rawVerdict: SubjectVerificationJury.PetVerdict,
+        hasLivestockOrZooInScene: Boolean = false,
+        strongDualDetectorConfirmation: Boolean = false,
+        isDepthFlatPlane: Boolean = false
+    ): SubjectVerificationJury.PetVerdict? {
+        if (!isAvailable || maskedCrop.isRecycled || maskedCrop.width < 16 || maskedCrop.height < 16) return null
+        if (!rawVerdict.isClutterOnlyRejection || claimedSpecies.isOptInByDefault) return null
+        ensureAllStaticPromptVectors()
+        val bank = cachedPetJuryVecs ?: return null
+        val subBanks = cachedPetJurySubVecs
+        val temp = juryTemperature
+        val maskedVec = encodeRectCropFloat(
+            source = maskedCrop,
+            srcRect = Rect(0, 0, maskedCrop.width, maskedCrop.height)
+        ) ?: return null
+        val maskedScores = scoreConceptBank(
+            maskedVec,
+            bank,
+            subBanks,
+            useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT
+        )
+        // Guard against printed/cartoon/embroidered t-shirt or tote-bag cats carved onto neutral gray!
+        if (evaluatePetDepictionFromVectors(
+                tightVec = maskedVec,
+                wideVec = null,
+                tightScores = maskedScores,
+                wideScores = null,
+                isOnPrintSurface = false,
+                isDepthFlatPlane = isDepthFlatPlane
+            )
+        ) {
+            return SubjectVerificationJury.PetVerdict(
+                domesticPetProb = 0f,
+                claimedSpeciesProb = 0f,
+                topNonPet = SubjectVerificationJury.PetConcept.TOY_OR_STATUE,
+                topNonPetProb = 1f,
+                reject = true,
+                reason = "masked-wild-printed-or-screen"
+            )
+        }
+        return SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = maskedScores,
+            claimed = SubjectVerificationJury.petConceptFor(claimedSpecies),
+            rawVerdict = rawVerdict,
+            hasLivestockOrZooInScene = hasLivestockOrZooInScene,
+            temperature = temp,
+            strongDualDetectorConfirmation = strongDualDetectorConfirmation,
             isDepthFlatPlane = isDepthFlatPlane
         )
     }

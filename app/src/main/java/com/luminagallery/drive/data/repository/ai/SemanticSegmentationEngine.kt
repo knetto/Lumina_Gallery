@@ -3010,6 +3010,36 @@ class SemanticSegmentationEngine(private val context: Context) {
         }
 
         /**
+         * Builds overlapping zoom tiles for multi-cutout sticker / grid collages (e.g. tall
+         * `Picsart_*` phone wallpapers with 4–6 pet cutouts) so small cutouts at the bottom or
+         * corners receive full 640px YOLO resolution instead of dropping below confidence floor.
+         */
+        internal fun computeCollageZoomTiles(
+            imageWidth: Int,
+            imageHeight: Int
+        ): List<PersonMemoryEngine.FaceBox> {
+            if (imageWidth <= 0 || imageHeight <= 0) return emptyList()
+            val w = imageWidth.toFloat()
+            val h = imageHeight.toFloat()
+            return when {
+                h >= w * 1.15f -> listOf(
+                    PersonMemoryEngine.FaceBox(0f, 0f, 1f, 0.56f),
+                    PersonMemoryEngine.FaceBox(0f, 0.44f, 1f, 1f)
+                )
+                w >= h * 1.15f -> listOf(
+                    PersonMemoryEngine.FaceBox(0f, 0f, 0.56f, 1f),
+                    PersonMemoryEngine.FaceBox(0.44f, 0f, 1f, 1f)
+                )
+                else -> listOf(
+                    PersonMemoryEngine.FaceBox(0f, 0f, 0.56f, 0.56f),
+                    PersonMemoryEngine.FaceBox(0.44f, 0f, 1f, 0.56f),
+                    PersonMemoryEngine.FaceBox(0f, 0.44f, 0.56f, 1f),
+                    PersonMemoryEngine.FaceBox(0.44f, 0.44f, 1f, 1f)
+                )
+            }
+        }
+
+        /**
          * Pure-Kotlin instance selector (JVM-testable!) that matches the best detected animal
          * instance overlapping [targetBox] — gracefully handling BOTH tight boxes AND older loose
          * legacy boxes that span owner + pet + background (where IoU is modest ~0.15 but 95%+ of
