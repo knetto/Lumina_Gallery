@@ -1699,4 +1699,131 @@ class TenThousandScanAuditFixesTest {
         assertEquals(setOf("group_wa0003", "group_3faces"), recheckIds)
         assertEquals(2, plan.upToDateCount)
     }
+
+    @Test
+    fun confirmedLargePosedGroup_gate1ProfileAndDenseCrowdBandAndViewerAlignment() {
+        // 1) Compact turned / peeking peer in a confirmed large posed group passes neural profile geometry,
+        //    whereas an identical tiny face outside a confirmed posed group (e.g. street crowd) stays rejected.
+        assertTrue(
+            FaceClusteringEngine.shouldAllowNeuralProfileGeometry(
+                scrfdConfidence = 0.58f,
+                faceWidthPx = 32f,
+                faceHeightPx = 46f,
+                imageWidthPx = 1600f,
+                isConfirmedLargeGroup = true,
+                isConfirmedLargePosedGroupPeer = true
+            )
+        )
+        assertFalse(
+            FaceClusteringEngine.shouldAllowNeuralProfileGeometry(
+                scrfdConfidence = 0.58f,
+                faceWidthPx = 32f,
+                faceHeightPx = 46f,
+                imageWidthPx = 1600f,
+                isConfirmedLargeGroup = true,
+                isConfirmedLargePosedGroupPeer = false
+            )
+        )
+        // Narrow peeking face in 2560x1920 confirmed posed group (rw=0.0127, aspect=0.533):
+        assertTrue(
+            FaceClusteringEngine.shouldAllowNeuralProfileGeometry(
+                scrfdConfidence = 0.65f,
+                faceWidthPx = 32.6f,
+                faceHeightPx = 61.2f,
+                imageWidthPx = 2560f,
+                isConfirmedLargeGroup = true,
+                isConfirmedLargePosedGroupPeer = true
+            )
+        )
+
+        // 2) Dense full-width crowd-band tile helper creates 4 overlapping full-width tiles for >= 12 small faces
+        //    and returns empty for portraits or small groups (< 12 faces).
+        val denseBoxes = (0 until 16).map { i ->
+            val l = 0.05f + i * 0.055f
+            PersonMemoryEngine.FaceBox(l, 0.34f, l + 0.022f, 0.38f)
+        }
+        val bandTiles = FaceClusteringEngine.computeDenseCrowdBandTileRegions(1600, 1200, denseBoxes)
+        assertEquals(4, bandTiles.size)
+        assertEquals(0, bandTiles.first().left)
+        assertEquals(1600, bandTiles.last().left + bandTiles.last().width)
+        assertTrue(FaceClusteringEngine.computeDenseCrowdBandTileRegions(1600, 1200, denseBoxes.take(6)).isEmpty())
+
+        // 3) Confirmed posed group peeking face with strong SigLIP jury (>= 0.78) & norm >= 15.0 stays visible
+        //    in Viewer, while a weak-jury or non-posed-group face stays hidden.
+        assertTrue(
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = false,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = true,
+                aiSubjectSaliency = 0.12f,
+                aiDepthScore = 0.25f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                absEulerY = 7f,
+                rawFeatureNorm = 15.6f,
+                isPosedGroupMember = true,
+                scrfdConfidence = 0.60f,
+                juryRealHumanProb = 0.84f
+            )
+        )
+        assertFalse(
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = false,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = true,
+                aiSubjectSaliency = 0.12f,
+                aiDepthScore = 0.25f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                absEulerY = 7f,
+                rawFeatureNorm = 15.6f,
+                isPosedGroupMember = true,
+                scrfdConfidence = 0.60f,
+                juryRealHumanProb = 0.65f
+            )
+        )
+
+        // 4) Same-scale dense non-venue group member demoted to 1-shot stays visible in Viewer down to q=0.24,
+        //    while crowd-venue or tiny non-group bystanders remain hidden.
+        val denseGroupCand = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "p54",
+            faceId = "f54",
+            itemId = "wa0002",
+            embedding = FloatArray(512).apply { this[0] = 1f },
+            bboxLeft = 0.322f,
+            bboxTop = 0.420f,
+            bboxRight = 0.339f,
+            bboxBottom = 0.451f,
+            qualityScore = 0.27f,
+            ageBand = FaceClusteringEngine.FaceAgeBand.STANDARD,
+            photoEpochMs = 0L,
+            torsoBlob = ByteArray(0),
+            isNamedOrFavorited = false,
+            isUserConfirmed = false,
+            photoActiveFaceCount = 54,
+            isCrowdOrStageOrVenueScene = false,
+            isDegradedNoDrift = false,
+            photoMaxFaceRelWidth = 0.035f
+        )
+        assertTrue(FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(denseGroupCand))
+        assertFalse(
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(
+                denseGroupCand.copy(isCrowdOrStageOrVenueScene = true)
+            )
+        )
+    }
 }

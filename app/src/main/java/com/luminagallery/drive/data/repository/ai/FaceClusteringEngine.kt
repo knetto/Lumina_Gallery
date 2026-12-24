@@ -1264,20 +1264,28 @@ object FaceClusteringEngine {
         imageWidthPx: Float,
         isConfirmedLargeGroup: Boolean = false,
         isCorroborated: Boolean = false,
-        yoloPersonScore: Float = -1f
+        yoloPersonScore: Float = -1f,
+        isConfirmedLargePosedGroupPeer: Boolean = false
     ): Boolean {
         val sc = scrfdConfidence ?: return false
-        if (sc < 0.60f || imageWidthPx <= 0f) return false
+        if (sc < 0.56f || imageWidthPx <= 0f) return false
         val relWidth = faceWidthPx / imageWidthPx
         val maxDim = max(faceWidthPx, faceHeightPx)
-        val standardProfile = maxDim >= 48f && faceWidthPx >= 40f && faceHeightPx >= 44f &&
+        val standardProfile = sc >= 0.60f && maxDim >= 48f && faceWidthPx >= 40f && faceHeightPx >= 44f &&
             (relWidth >= 0.060f || (isCorroborated && relWidth >= 0.048f))
         val strongGroupProfile = sc >= 0.65f && maxDim >= 36f && faceWidthPx >= 28f && faceHeightPx >= 32f && relWidth >= 0.040f
         val hiResCrispProfile = sc >= 0.72f && faceWidthPx >= 48f && faceHeightPx >= 44f && relWidth >= 0.025f
         val crispCompactGroupProfile = isConfirmedLargeGroup &&
             (sc >= 0.68f || (sc >= 0.64f && (isCorroborated || yoloPersonScore >= 0.70f))) &&
             maxDim >= 28f && faceWidthPx >= 24f && faceHeightPx >= 28f && relWidth >= 0.022f
-        return standardProfile || strongGroupProfile || hiResCrispProfile || crispCompactGroupProfile
+        val confirmedLargePosedGroupPeerProfile = isConfirmedLargePosedGroupPeer &&
+            sc >= 0.56f &&
+            maxDim >= 24f &&
+            faceWidthPx >= 20f &&
+            faceHeightPx >= 24f &&
+            relWidth >= 0.012f
+        return standardProfile || strongGroupProfile || hiResCrispProfile ||
+            crispCompactGroupProfile || confirmedLargePosedGroupPeerProfile
     }
 
     /**
@@ -3289,6 +3297,8 @@ object FaceClusteringEngine {
         val medianGroupGeomScale = if (sortedGeomScales.isNotEmpty()) sortedGeomScales[sortedGeomScales.size / 2] else 0f
         val sortedGroupRelWidths = if (isPosedMultiRowGroupPhoto) faces.map { it.box.width }.sorted() else emptyList()
         val medianGroupRelWidth = if (sortedGroupRelWidths.isNotEmpty()) sortedGroupRelWidths[sortedGroupRelWidths.size / 2] else 0f
+        val sortedGroupRelHeights = if (isPosedMultiRowGroupPhoto) faces.map { it.box.height }.sorted() else emptyList()
+        val medianGroupRelHeight = if (sortedGroupRelHeights.isNotEmpty()) sortedGroupRelHeights[sortedGroupRelHeights.size / 2] else 0f
         val sortedGroupSharpness = if (isPosedMultiRowGroupPhoto) faces.map { it.sharpnessScore }.filter { it > 0f }.sorted() else emptyList()
         val medianGroupSharpness = if (sortedGroupSharpness.isNotEmpty()) sortedGroupSharpness[sortedGroupSharpness.size / 2] else 0f
         val frontalGroupCoreCount = if (isPosedMultiRowGroupPhoto && faces.size >= 12 && medianGroupRelWidth > 0f) {
@@ -3816,16 +3826,20 @@ object FaceClusteringEngine {
                             (peer.box.centerY - f.box.centerY).toDouble()
                         ).toFloat() <= max(0.14f, relW * 4.5f)
                 } >= 2
+            val matchesLargePosedGroupScale = relW >= medianGroupRelWidth * 0.68f ||
+                (medianGroupRelHeight > 0f && relH >= medianGroupRelHeight * 0.78f && relW >= medianGroupRelWidth * 0.54f)
+            val effPeerScaleW = max(relW, relH * 0.62f)
             val inConfirmedLargePosedGroupFormation = isConfirmedLargePosedGroup &&
                 !behindCrowd &&
                 !anonymousCrowdPasserby &&
                 !stagePerformerBystander &&
                 !farEdgeSmallVisitor &&
                 !exhibitIncidentalBystander &&
-                relW >= medianGroupRelWidth * 0.68f &&
+                matchesLargePosedGroupScale &&
                 (medianGroupGeomScale <= 0f || geomScale >= medianGroupGeomScale * 0.62f) &&
                 f.absEulerY <= 64f &&
-                (f.rawFeatureNorm <= 0f || f.rawFeatureNorm >= 15.5f) &&
+                (f.rawFeatureNorm <= 0f || f.rawFeatureNorm >= 15.5f ||
+                    (f.absEulerY <= 28f && f.rawFeatureNorm >= 15.0f)) &&
                 (f.rawFeatureNorm <= 0f || f.absEulerY <= 52f || f.sharpnessScore >= 10f || f.rawFeatureNorm >= 18.0f) &&
                 (f.sharpnessScore <= 0f || f.sharpnessScore >= max(1.8f, medianGroupSharpness * 0.25f)) &&
                 (
@@ -3833,7 +3847,7 @@ object FaceClusteringEngine {
                         peer.index != f.index &&
                             peer.absEulerY <= 34f &&
                             (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= 17.5f) &&
-                            peer.box.width in (relW * 0.60f)..(relW * 1.65f) &&
+                            peer.box.width in (effPeerScaleW * 0.60f)..(effPeerScaleW * 1.65f) &&
                             abs(peer.box.centerY - f.box.centerY) <= max(0.08f, relH * 2.5f) &&
                             hypot(
                                 (peer.box.centerX - f.box.centerX).toDouble(),
@@ -3844,7 +3858,7 @@ object FaceClusteringEngine {
                             peer.index != f.index &&
                                 peer.absEulerY <= 34f &&
                                 (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= 17.5f) &&
-                                peer.box.width in (relW * 0.68f)..(relW * 1.50f) &&
+                                peer.box.width in (effPeerScaleW * 0.68f)..(effPeerScaleW * 1.50f) &&
                                 abs(peer.box.centerX - f.box.centerX) <= medianGroupRelWidth * 3.2f &&
                                 abs(peer.box.centerY - f.box.centerY) <= relH * 2.0f &&
                                 (f.aiDepthScore < 0f || peer.aiDepthScore < 0f || abs(peer.aiDepthScore - f.aiDepthScore) <= 0.25f)
@@ -4617,6 +4631,40 @@ object FaceClusteringEngine {
         // Skip if the band already covers almost the entire photo (no meaningful zoom gain)
         if (w >= imageWidth * 0.90f && h >= imageHeight * 0.85f) return null
         return TileRegion(left = bandL, top = bandT, width = w, height = h)
+    }
+
+    /**
+     * For crowded multi-row group photos (>= 12 small Pass-1 faces where the single neighbor band
+     * spans the full width with no zoom gain), splits the detected vertical crowd band into 4
+     * overlapping full-width horizontal tiles (~34% width each) with zero horizontal interior seam
+     * cutting across middle-row heads.
+     */
+    fun computeDenseCrowdBandTileRegions(
+        imageWidth: Int,
+        imageHeight: Int,
+        detectedBoxes: List<PersonMemoryEngine.FaceBox>
+    ): List<TileRegion> {
+        if (imageWidth < 960 || imageHeight < 720 || detectedBoxes.size < 12) return emptyList()
+        val maxW = detectedBoxes.maxOf { it.width }
+        if (maxW <= 0.005f || maxW >= 0.095f) return emptyList()
+        val sortedH = detectedBoxes.map { it.height }.sorted()
+        val medH = sortedH[sortedH.size / 2]
+        if (medH <= 0.005f) return emptyList()
+
+        val minT = detectedBoxes.minOf { it.top }
+        val maxB = detectedBoxes.maxOf { it.bottom }
+        val bandT = ((minT - medH * 1.8f).coerceAtLeast(0f) * imageHeight).roundToInt()
+        val bandB = ((maxB + medH * 1.4f).coerceAtMost(1f) * imageHeight).roundToInt()
+        val bandH = (bandB - bandT).coerceIn(0, imageHeight - bandT)
+        if (bandH < 180) return emptyList()
+
+        val tileW = (imageWidth * 0.34f).roundToInt().coerceIn(240, imageWidth)
+        if (tileW >= imageWidth) return emptyList()
+        val stepX = (imageWidth - tileW) / 3f
+        return (0..3).map { i ->
+            val left = (i * stepX).roundToInt().coerceIn(0, imageWidth - tileW)
+            TileRegion(left = left, top = bandT, width = tileW, height = bandH)
+        }.distinct()
     }
 
     /**
@@ -16581,7 +16629,15 @@ object FaceClusteringEngine {
             if (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.50f) return false
             return true
         }
-        val minQuality = if (c.photoActiveFaceCount >= 12 && !c.isDegradedNoDrift) 0.31f else 0.42f
+        val sameScaleDenseGroupMember = c.photoActiveFaceCount >= 12 &&
+            !c.isDegradedNoDrift &&
+            relW >= 0.015f &&
+            (c.photoMaxFaceRelWidth <= 0f || relW >= c.photoMaxFaceRelWidth * 0.42f)
+        val minQuality = when {
+            sameScaleDenseGroupMember -> 0.24f
+            c.photoActiveFaceCount >= 12 && !c.isDegradedNoDrift -> 0.31f
+            else -> 0.42f
+        }
         if (c.qualityScore < minQuality || relW < 0.014f) return false
         if (c.isDegradedNoDrift && (c.qualityScore < 0.48f || relW < 0.016f)) return false
         if (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.34f &&
