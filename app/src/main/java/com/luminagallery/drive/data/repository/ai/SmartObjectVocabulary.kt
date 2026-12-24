@@ -249,6 +249,17 @@ object SmartObjectVocabulary {
         "phone", "smartphone", "mobile phone"
     )
 
+    private val EXPLICIT_POSTER_OR_PRINT_MEDIA_SCENE_LABELS = setOf(
+        "poster", "advertising", "billboard", "magazine", "book",
+        "comics", "comic", "comic book", "painting", "portrait painting",
+        "drawing", "illustration", "cartoon", "artwork", "visual arts"
+    )
+
+    internal fun hasExplicitPosterOrPrintMediaSceneCue(labels: List<Pair<String, Float>>): Boolean =
+        labels.any { (label, score) ->
+            score >= 0.50f && label.trim().lowercase(Locale.US) in EXPLICIT_POSTER_OR_PRINT_MEDIA_SCENE_LABELS
+        }
+
     internal fun hasLocalizedToyEvidence(labels: List<Pair<String, Float>>): Boolean {
         val toy = labels.filter { matchesAnyKeyword(it.first.lowercase(Locale.US), FIGURINE_OR_TOY_SCENE_KEYWORDS) }
             .maxOfOrNull { it.second } ?: return false

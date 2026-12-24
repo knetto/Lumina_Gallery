@@ -383,9 +383,13 @@ object PetRecognitionEngine {
         "horse", "pony", "foal", "equine", "sheep", "lamb", "goat", "pig", "swine", "hog", "boar", "wild boar", "warthog", "piglet", "farm animal",
         "deer", "elk", "moose", "antelope", "gazelle", "bison", "buffalo", "camel", "kangaroo", "koala",
         "squirrel", "chipmunk", "beaver", "porcupine", "raccoon", "otter", "badger", "hedgehog",
+        "red panda", "meerkat", "mongoose", "coati", "sloth", "capybara", "wombat", "wallaby",
+        "skunk", "ferret", "weasel", "marten", "civet", "genet", "serval", "caracal", "ocelot", "bobcat",
+        "gibbon", "sifaka", "marmoset", "tamarin", "capuchin", "langur", "tapir", "anteater", "armadillo",
+        "prairie dog", "groundhog", "chinchilla",
         "bird of prey", "raptor", "songbird", "waterfowl", "seabird",
         "eagle", "hawk", "owl", "falcon", "vulture", "seagull", "gull", "pigeon", "dove",
-        "sparrow", "robin", "crow", "raven", "magpie", "heron", "stork", "pelican",
+        "sparrow", "robin", "crow", "raven", "magpie", "heron", "stork", "pelican", "toucan", "hornbill", "ostrich", "emu",
         "duck", "goose", "swan", "flamingo", "penguin", "chicken", "rooster", "hen", "turkey", "peacock"
     )
 
@@ -1122,9 +1126,14 @@ object PetRecognitionEngine {
         if (probs.size > 850 && probs[850] >= teddyVetoCeil) return null
         val minorWildCeil = if (juryVerifiedStrongDomesticCatOrDog) minorSpilloverCap else 0.05f
         val minorReptileBirdCeil = if (juryVerifiedStrongDomesticCatOrDog) minorSpilloverCap else 0.08f
+        val lemurMass = (if (probs.size > 383) probs[383].coerceAtLeast(0f) else 0f) +
+            (if (probs.size > 384) probs[384].coerceAtLeast(0f) else 0f)
+        if (lemurMass >= 0.05f) return null
         val primateVetoCeil = when {
             deferWildToJury && isLocalizedCrop && (semIsDog || semIsCat) && semanticScore >= 0.60f &&
-                (dogMass >= 0.25f || catMass >= 0.25f) -> 0.28f
+                (dogMass >= 0.30f || catMass >= 0.30f) && analysis.humanCueMass >= 0.12f -> 0.22f
+            deferWildToJury && isLocalizedCrop && (semIsDog || semIsCat) && semanticScore >= 0.60f &&
+                (dogMass >= 0.25f || catMass >= 0.25f) -> 0.08f
             else -> minorWildCeil
         }
         if (analysis.primateMass >= primateVetoCeil) return null

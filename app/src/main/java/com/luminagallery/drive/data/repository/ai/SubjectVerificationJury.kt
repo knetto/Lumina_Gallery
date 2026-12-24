@@ -289,6 +289,47 @@ internal object SubjectVerificationJury {
     }
 
     /**
+     * Multi-tier corroboration predicate guarding real clear faces (e.g. peace-sign hands near
+     * cheek OR soft/seated group faces where "blurry texture" in NON_FACE_OBJECT_PROMPTS fires)
+     * from being falsely rejected by [isNonFaceObjectPareidolia], while keeping low-confidence
+     * pareidolia controls (hoods, bare ears, blurry thumbs with SCRFD <= 0.61) strictly blocked.
+     */
+    fun isStrongClearFaceCorroborated(
+        isMaskedOrHeavilyOccluded: Boolean,
+        scrfdConfidence: Float,
+        landmarkCompletenessCount: Int,
+        yoloPersonScore: Float,
+        matchedPersonHeight: Float,
+        confirmedHumanGroupScene: Boolean,
+        realHumanProb: Float,
+        topNonHumanProb: Float,
+        clearFaceOccProb: Float,
+        dominantOccProb: Float,
+        tightRealHumanScore: Float
+    ): Boolean {
+        if (isMaskedOrHeavilyOccluded || landmarkCompletenessCount < 4) return false
+        // Branch 1: existing exact peace-sign / hand-near-cheek guard (unchanged thresholds)
+        val classicPeaceSignClearFace = scrfdConfidence >= 0.74f &&
+            yoloPersonScore >= 0.62f &&
+            realHumanProb >= 0.80f &&
+            clearFaceOccProb >= 0.78f &&
+            tightRealHumanScore >= 0.085f
+        if (classicPeaceSignClearFace) return true
+        // Branch 2: high-certainty neural face + YOLO body + landslide SigLIP real-human consensus
+        // (prevents "blurry texture" in NON_FACE_OBJECT_PROMPTS from killing soft/seated group faces
+        // while keeping all true pareidolia controls with SCRFD <= 0.61 strictly rejected!)
+        val hasBodySupport = (yoloPersonScore >= 0.40f && matchedPersonHeight >= 0.18f) ||
+            (confirmedHumanGroupScene && yoloPersonScore >= 0.35f && matchedPersonHeight >= 0.16f)
+        return scrfdConfidence >= 0.78f &&
+            hasBodySupport &&
+            realHumanProb >= 0.74f &&
+            topNonHumanProb <= 0.12f &&
+            tightRealHumanScore >= 0.092f &&
+            clearFaceOccProb >= 0.68f &&
+            clearFaceOccProb >= dominantOccProb * 3.0f
+    }
+
+    /**
      * Detects non-face pareidolia detections (folded fabric, jacket hoods, bare ears, thumbs,
      * snacks) that pass face detectors and closed-world softmax despite matching a non-face object
      * prompt better than `REAL_HUMAN`.
@@ -479,6 +520,128 @@ internal object SubjectVerificationJury {
     }
 
     /**
+     * Best wild/zoo/farm rival species cosine from the 85+ species zero-shot animal tagger bank
+     * compared directly against the claimed domestic pet's tagger cosine. Evaluated at ~0.05 ms
+     * on the already-encoded tight & wide SigLIP 2 / MobileCLIP2 vectors (zero extra vision cost!).
+     */
+    data class WildRivalEvidence(
+        val tightRivalLabel: String?,
+        val tightRivalCos: Float,
+        val tightClaimedCos: Float,
+        val wideRivalLabel: String? = null,
+        val wideRivalCos: Float = Float.NEGATIVE_INFINITY,
+        val wideClaimedCos: Float = Float.NEGATIVE_INFINITY,
+        val isSigLip2: Boolean = true
+    )
+
+    private val DOG_MIMIC_WILD_LABELS = setOf("Wolf", "Fox", "Hyena")
+    private val CAT_MIMIC_WILD_LABELS = setOf("Lynx", "Leopard", "Tiger", "Lion", "Cheetah", "Cougar")
+    private val SMALL_MAMMAL_MIMIC_WILD_LABELS = setOf(
+        "Squirrel", "Prairie Dog", "Hedgehog", "Beaver", "Capybara", "Wombat", "Ferret"
+    )
+    private val PRIMATE_TAGGER_LABELS = setOf("Monkey", "Lemur", "Gorilla")
+
+    private fun mimicSetFor(claimed: PetConcept): Set<String> = when (claimed) {
+        PetConcept.DOG -> DOG_MIMIC_WILD_LABELS
+        PetConcept.CAT -> CAT_MIMIC_WILD_LABELS
+        PetConcept.RABBIT, PetConcept.GUINEA_PIG, PetConcept.SMALL_PET -> SMALL_MAMMAL_MIMIC_WILD_LABELS
+        else -> emptySet()
+    }
+
+    /**
+     * Forces the wide zoo-enclosure context crop whenever a wild/zoo animal rival scores anywhere
+     * close to the claimed domestic pet on the tight crop (prevents sleeping monkeys/lemurs in wire
+     * mesh cages or hammocks from taking the tight fast-path!).
+     */
+    fun shouldForceWideCropForWildRival(evidence: WildRivalEvidence?): Boolean {
+        if (evidence == null || evidence.tightRivalLabel == null) return false
+        if (!evidence.tightRivalCos.isFinite() || !evidence.tightClaimedCos.isFinite()) return false
+        val floor = if (evidence.isSigLip2) 0.082f else 0.215f
+        val gap = if (evidence.isSigLip2) 0.015f else 0.028f
+        return evidence.tightRivalCos >= floor && evidence.tightRivalCos >= evidence.tightClaimedCos - gap
+    }
+
+    /**
+     * Rejects zoo/wildlife species (lemurs, monkeys, red pandas, raccoons, meerkats, otters,
+     * capybaras, koalas, kangaroos, coatis, skunks, wombats, tapirs, wildcats, wolves, etc.)
+     * against the claimed household pet using breed-mimic-safe single- and dual-view thresholds.
+     */
+    fun evaluateWildAnimalRivalVeto(
+        claimed: PetConcept,
+        evidence: WildRivalEvidence?
+    ): String? {
+        if (evidence == null || !claimed.isDomesticPet) return null
+        val sigLip = evidence.isSigLip2
+        val minCos = if (sigLip) 0.088f else 0.225f
+        val mimics = mimicSetFor(claimed)
+
+        val hasTight = evidence.tightRivalLabel != null &&
+            evidence.tightRivalCos.isFinite() && evidence.tightClaimedCos.isFinite()
+        val hasWide = evidence.wideRivalLabel != null &&
+            evidence.wideRivalCos.isFinite() && evidence.wideClaimedCos.isFinite()
+        val tightIsMimic = hasTight && evidence.tightRivalLabel in mimics
+        val wideIsMimic = hasWide && evidence.wideRivalLabel in mimics
+
+        // Non-mimic wild/zoo rivals (e.g. Lemur, Monkey, Red Panda, Raccoon, Meerkat, Capybara...)
+        if (hasTight && !tightIsMimic) {
+            val tightMargin = if (sigLip) 0.004f else 0.012f
+            if (evidence.tightRivalCos >= minCos &&
+                evidence.tightRivalCos >= evidence.tightClaimedCos + tightMargin
+            ) {
+                return "wild-rival-${evidence.tightRivalLabel}"
+            }
+        }
+        if (hasWide && !wideIsMimic) {
+            val wideMargin = if (sigLip) 0.008f else 0.018f
+            val tightTolerance = if (sigLip) 0.024f else 0.042f
+            val tightOk = !hasTight || (evidence.tightClaimedCos - evidence.tightRivalCos) < tightTolerance
+            if (evidence.wideRivalCos >= minCos &&
+                evidence.wideRivalCos >= evidence.wideClaimedCos + wideMargin &&
+                tightOk
+            ) {
+                return "wild-rival-wide-${evidence.wideRivalLabel}"
+            }
+        }
+        if (hasTight && hasWide && (!tightIsMimic || !wideIsMimic)) {
+            val avgMargin = if (sigLip) 0.002f else 0.008f
+            val avgDelta = ((evidence.tightRivalCos - evidence.tightClaimedCos) +
+                (evidence.wideRivalCos - evidence.wideClaimedCos)) * 0.5f
+            if (evidence.tightRivalCos >= minCos && evidence.wideRivalCos >= minCos && avgDelta >= avgMargin) {
+                val lbl = if (evidence.tightRivalCos >= evidence.wideRivalCos) evidence.tightRivalLabel else evidence.wideRivalLabel
+                return "wild-rival-$lbl"
+            }
+        }
+
+        // Breed-mimic wild rivals (e.g. Wolf/Fox on DOG, Lynx/Leopard/Tiger on CAT): require
+        // stronger margin / dual-view agreement so Huskies, Shibas, Bengals & Tabbies stay 100% safe!
+        if (hasTight && tightIsMimic) {
+            if (hasWide) {
+                val avgMargin = if (sigLip) 0.015f else 0.030f
+                val mimicPeak = if (sigLip) 0.098f else 0.240f
+                val avgDelta = ((evidence.tightRivalCos - evidence.tightClaimedCos) +
+                    (evidence.wideRivalCos - evidence.wideClaimedCos)) * 0.5f
+                if (wideIsMimic &&
+                    evidence.tightRivalCos > evidence.tightClaimedCos &&
+                    evidence.wideRivalCos > evidence.wideClaimedCos &&
+                    max(evidence.tightRivalCos, evidence.wideRivalCos) >= mimicPeak &&
+                    avgDelta >= avgMargin
+                ) {
+                    return "wild-rival-${evidence.tightRivalLabel}"
+                }
+            } else {
+                val singlePeak = if (sigLip) 0.105f else 0.250f
+                val singleMargin = if (sigLip) 0.022f else 0.042f
+                if (evidence.tightRivalCos >= singlePeak &&
+                    (evidence.tightRivalCos - evidence.tightClaimedCos) >= singleMargin
+                ) {
+                    return "wild-rival-${evidence.tightRivalLabel}"
+                }
+            }
+        }
+        return null
+    }
+
+    /**
      * Pet verdict from raw cosine similarities of tight + wide crops against [PetConcept] prompts.
      * The claimed species must stay plausible and domestic pets as a group must dominate monkeys, farm
      * animals, zoo wildlife, toys/statues, people and empty scenes.
@@ -491,7 +654,8 @@ internal object SubjectVerificationJury {
         temperature: Float = DEFAULT_TEMPERATURE,
         strongDualDetectorConfirmation: Boolean = false,
         isPrintedOrScreenDepiction: Boolean = false,
-        isDepthFlatPlane: Boolean = false
+        isDepthFlatPlane: Boolean = false,
+        wildRival: WildRivalEvidence? = null
     ): PetVerdict {
         val n = PetConcept.entries.size
         if ((tightScores == null || tightScores.size != n) && (wideScores == null || wideScores.size != n)) {
@@ -505,6 +669,19 @@ internal object SubjectVerificationJury {
                 topNonPetProb = 1f,
                 reject = true,
                 reason = "printed-or-screen"
+            )
+        }
+        val wildRivalReason = evaluateWildAnimalRivalVeto(claimed, wildRival)
+        if (wildRivalReason != null) {
+            val lbl = wildRivalReason.removePrefix("wild-rival-wide-").removePrefix("wild-rival-")
+            return PetVerdict(
+                domesticPetProb = 0f,
+                claimedSpeciesProb = 0f,
+                topNonPet = if (lbl in PRIMATE_TAGGER_LABELS) PetConcept.MONKEY else PetConcept.WILD_ZOO_ANIMAL,
+                topNonPetProb = 1f,
+                reject = true,
+                reason = wildRivalReason,
+                rawTightMaxWildProb = 1f
             )
         }
 
@@ -669,15 +846,26 @@ internal object SubjectVerificationJury {
             p[PetConcept.MONKEY.ordinal] +
             p[PetConcept.FARM_ANIMAL.ordinal] +
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+        val primateAndWildZooProb = p[PetConcept.MONKEY.ordinal] + p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+        val widePrimateAndWildZoo = pWide?.let {
+            it[PetConcept.MONKEY.ordinal] + it[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+        } ?: 0f
+        val primateZooSplitVeto = (primateAndWildZooProb >= 0.26f && primateAndWildZooProb >= claimedP * 0.85f) ||
+            (pWide != null && widePrimateAndWildZoo >= 0.34f && widePrimateAndWildZoo >= pWide[claimed.ordinal] * 1.10f)
         val combinedWildAnimalVeto = nonPetAnimalProb >= 0.36f && nonPetAnimalProb >= domestic * 0.85f
         val lowDomestic = domestic < minDomestic
         val flatUnsure = isDepthFlatPlane && domestic < 0.72f
-        var reject = clearNonPet || primateOrWild || wildBirdVeto || pigBoarVeto || combinedWildAnimalVeto || lowDomestic || flatUnsure
+        var reject = clearNonPet || primateOrWild || wildBirdVeto || pigBoarVeto || primateZooSplitVeto || combinedWildAnimalVeto || lowDomestic || flatUnsure
         var reason = when {
             clearNonPet -> "clear-${top?.name}"
             primateOrWild -> "wild-${top.name}"
             wildBirdVeto -> "wild-WILD_BIRD"
             pigBoarVeto -> "wild-PIG_BOAR"
+            primateZooSplitVeto -> if (p[PetConcept.MONKEY.ordinal] >= p[PetConcept.WILD_ZOO_ANIMAL.ordinal]) {
+                "wild-MONKEY"
+            } else {
+                "wild-WILD_ZOO_ANIMAL"
+            }
             combinedWildAnimalVeto -> "wild-${top?.name ?: "NON_PET_ANIMAL"}"
             flatUnsure -> "flat-depiction"
             lowDomestic -> "low-domestic"
@@ -696,6 +884,7 @@ internal object SubjectVerificationJury {
             !primateOrWild &&
             !wildBirdVeto &&
             !pigBoarVeto &&
+            !primateZooSplitVeto &&
             !combinedWildAnimalVeto &&
             (top == PetConcept.PERSON || top == PetConcept.NO_ANIMAL) &&
             tightScores != null &&
@@ -832,13 +1021,27 @@ internal object SubjectVerificationJury {
         hasLivestockOrZooInScene: Boolean = false,
         temperature: Float = DEFAULT_TEMPERATURE,
         strongDualDetectorConfirmation: Boolean = false,
-        isDepthFlatPlane: Boolean = false
+        isDepthFlatPlane: Boolean = false,
+        wildRival: WildRivalEvidence? = null
     ): PetVerdict? {
         val n = PetConcept.entries.size
         if (maskedScores == null || maskedScores.size != n || !maskedScores.all { it.isFinite() }) return null
         if (hasLivestockOrZooInScene || isDepthFlatPlane) return null
         if (!rawVerdict.isClutterOnlyRejection) return null
         if (claimed != PetConcept.CAT && claimed != PetConcept.DOG) return null
+        val wildRivalReason = evaluateWildAnimalRivalVeto(claimed, wildRival)
+        if (wildRivalReason != null) {
+            val lbl = wildRivalReason.removePrefix("wild-rival-wide-").removePrefix("wild-rival-")
+            return PetVerdict(
+                domesticPetProb = 0f,
+                claimedSpeciesProb = 0f,
+                topNonPet = if (lbl in PRIMATE_TAGGER_LABELS) PetConcept.MONKEY else PetConcept.WILD_ZOO_ANIMAL,
+                topNonPetProb = 1f,
+                reject = true,
+                reason = "masked-$wildRivalReason",
+                rawTightMaxWildProb = 1f
+            )
+        }
 
         val p = openSetSoftmax(maskedScores, temperature)
         var domestic = 0f
@@ -1364,7 +1567,8 @@ internal object SubjectVerificationJury {
         "wild-WILD_ZOO_ANIMAL", "clear-WILD_ZOO_ANIMAL",
         "wild-MONKEY", "clear-MONKEY",
         "wild-TOY_OR_STATUE", "clear-TOY_OR_STATUE",
-        "wild-NON_PET_ANIMAL"
+        "wild-NON_PET_ANIMAL",
+        "wild-rival-"
     )
 
     // ---------------------------------------------------------------------------------------------

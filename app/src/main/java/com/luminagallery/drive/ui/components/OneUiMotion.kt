@@ -57,6 +57,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -154,20 +155,26 @@ object OneUiMotion {
     /** Predictive right-edge card pop duration so release commits smoothly regardless of drag depth. */
     const val PREDICTIVE_PAGE_POP_MS = 420
 
-    /** Photo / album / person card bloom-out (thumbnail -> full screen): instant tactile lift, silky settle. */
-    val MorphOpenEasing = CubicBezierEasing(0.16f, 0.94f, 0.24f, 1.0f)
-    const val MORPH_OPEN_MS = 330
+    /** Photo / album / person card bloom-out (thumbnail -> full screen): Apple iOS / HyperOS fluid curve. */
+    val MorphOpenEasing = CubicBezierEasing(0.32f, 0.72f, 0.0f, 1.0f)
+    const val MORPH_OPEN_MS = 380
+
+    /** NavHost transition hold budget on open so parent stays rendered through compose stall + full bloom. */
+    const val MORPH_OPEN_HOLD_MS = 680
 
     /**
-     * Photo / album / person card fly-home (full screen -> thumbnail). Starts immediately on release with
-     * spring-like velocity and lands cleanly right into the exact grid slot.
+     * Photo / album / person card fly-home (full screen -> thumbnail). Smooth, visible momentum
+     * across every frame with a velvety settle right into the exact grid slot.
      */
-    val MorphCloseEasing = CubicBezierEasing(0.18f, 0.90f, 0.24f, 1.0f)
+    val MorphCloseEasing = CubicBezierEasing(0.32f, 0.72f, 0.0f, 1.0f)
 
     /**
-     * Button-back / swipe-down close budget. Linear in NavHost; [MorphCloseEasing] is applied in the draw phase.
+     * Button-back / swipe-down close animation duration (first-frame-anchored local clock).
      */
-    const val MORPH_CLOSE_MS = 310
+    const val MORPH_CLOSE_MS = 340
+
+    /** NavHost exit hold budget on button-back close so screen survives parent re-compose + full fly-home. */
+    const val MORPH_CLOSE_HOLD_MS = 640
 
     /**
      * Predictive-back close budget. Slightly taller than [MORPH_CLOSE_MS] so releasing a back swipe
@@ -1384,17 +1391,18 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     // returning behind a closing photo) so it never extends NavHost's transition duration.
     val morphProgressState = transition.animateFloat(
         transitionSpec = {
-            if (!originTracker.isMorphEnabled(entryId)) {
+            val enabled = originTracker.isMorphEnabled(entryId)
+            if (!enabled) {
                 snap()
             } else if (targetState == EnterExitState.Visible) {
-                tween(durationMillis = OneUiMotion.MORPH_OPEN_MS, easing = OneUiMotion.MorphOpenEasing)
+                tween(durationMillis = OneUiMotion.MORPH_OPEN_HOLD_MS, easing = LinearEasing)
             } else {
                 val closeDuration = if (
                     originTracker.isPredictivePopEntry(entryId) || originTracker.backGestureActive
                 ) {
                     OneUiMotion.PREDICTIVE_MORPH_CLOSE_MS
                 } else {
-                    OneUiMotion.MORPH_CLOSE_MS
+                    OneUiMotion.MORPH_CLOSE_HOLD_MS
                 }
                 tween(durationMillis = closeDuration, easing = LinearEasing)
             }
@@ -1410,38 +1418,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     val animTransition = transition
     val seekHandoff = remember(entryId) { PredictiveSeekHandoff() }
     val screenCoordsRef = remember(entryId) { ScreenCoordsHolder() }
-
-    // Self-healing open: if the enter transition never reports completion (interrupted / stuck
-    // NavHost seek), stop treating the screen as "morphing" so the photo renders full-screen and the
-    // viewer's controls come back instead of staying hidden forever.
-    val openInFlight = animTransition.targetState == EnterExitState.Visible &&
-        animTransition.currentState != EnterExitState.Visible
-    var openWatchdogFired by remember(entryId) { mutableStateOf(false) }
-    LaunchedEffect(entryId, openInFlight) {
-        openWatchdogFired = false
-        if (openInFlight) {
-            delay(OneUiMotion.MORPH_OPEN_MS + MORPH_STUCK_GRACE_MS)
-            openWatchdogFired = true
-        }
-    }
-    val morphActiveFor: () -> Boolean = {
-        originTracker.isMorphEnabled(entryId) &&
-            !(openWatchdogFired && animTransition.targetState == EnterExitState.Visible)
-    }
-
-    val isTransitionActive by remember(entryId, animTransition) {
-        derivedStateOf {
-            (animTransition.currentState != EnterExitState.Visible ||
-                animTransition.targetState != EnterExitState.Visible) &&
-                morphActiveFor()
-        }
-    }
-    val isMorphing by remember(entryId, animTransition) {
-        derivedStateOf {
-            morphActiveFor() &&
-                (morphProgressState.value > 0.002f || isTransitionActive)
-        }
-    }
+    val frameSizeRef = remember(entryId) { FrameSizeHolder() }
 
     val albumCoverInfo = if (useAlbumCoverCrossfade) originTracker.albumCoverFor(targetKey) else null
     val canSolidlyHandOff = !useAlbumCoverCrossfade || albumCoverInfo != null
@@ -1462,22 +1439,174 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         collageChildIds.size == collageCover.previews.size &&
         collageChildIdSet.size == collageChildIds.size
 
+    fun hasValidTargetRect(w: Float, h: Float): Boolean {
+        if (w <= 1f || h <= 1f) return false
+        val target = originTracker.boundsFor(
+            key = targetKey,
+            fallbackToLast = fallbackToLastBounds,
+            scopeId = parentScopeId
+        ) ?: return false
+        return target.width >= 16f && target.height >= 16f &&
+            target.bottom > 0f && target.top < h && target.right > 0f && target.left < w
+    }
+
+    fun areAllChildRectsValid(w: Float, h: Float): Boolean {
+        if (!canAttemptPerTileCollage || w <= 1f || h <= 1f) return false
+        for (i in collageChildIds.indices) {
+            val rect = originTracker.strictScopedBoundsFor(entryId, collageChildIds[i]) ?: return false
+            if (!rect.left.isFinite() || !rect.top.isFinite() ||
+                !rect.right.isFinite() || !rect.bottom.isFinite() ||
+                rect.width < 16f || rect.height < 16f ||
+                rect.bottom <= 0f || rect.top >= h || rect.right <= 0f || rect.left >= w
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun resolveChildRect(index: Int, w: Float, h: Float): Rect? {
+        if (!areAllChildRectsValid(w, h)) return null
+        val childId = collageChildIds.getOrNull(index) ?: return null
+        return originTracker.strictScopedBoundsFor(entryId, childId)
+    }
+
+    // Decoupled first-frame-anchored animation clocks for non-predictive open & button-back close.
+    // Prevents compose/layout stalls (150–270ms when NavHost mounts the destination or re-mounts
+    // HomeScreen) from eating through transition.animateFloat's wall-clock before Frame 1 draws!
+    val initiallySettled = remember(entryId) {
+        animTransition.currentState == EnterExitState.Visible || !originTracker.isMorphEnabled(entryId)
+    }
+    val openAnim = remember(entryId) { Animatable(if (initiallySettled) 0f else 1f) }
+    var openAnimDone by remember(entryId) { mutableStateOf(initiallySettled) }
+    val closeAnim = remember(entryId) { Animatable(0f) }
+    var closeAnimDone by remember(entryId) { mutableStateOf(false) }
+
+    // Self-healing open: if the enter transition never reports completion (interrupted / stuck
+    // NavHost seek), stop treating the screen as "morphing" so the photo renders full-screen and the
+    // viewer's controls come back instead of staying hidden forever.
+    val openInFlight = animTransition.targetState == EnterExitState.Visible &&
+        !openAnimDone &&
+        originTracker.isMorphEnabled(entryId)
+    var openWatchdogFired by remember(entryId) { mutableStateOf(false) }
+    LaunchedEffect(entryId, animTransition.targetState == EnterExitState.Visible) {
+        openWatchdogFired = false
+        if (animTransition.targetState == EnterExitState.Visible && !openAnimDone) {
+            delay(OneUiMotion.MORPH_OPEN_HOLD_MS + MORPH_STUCK_GRACE_MS)
+            openWatchdogFired = true
+            openAnimDone = true
+        }
+    }
+
+    LaunchedEffect(entryId, openInFlight) {
+        if (!openInFlight) return@LaunchedEffect
+        openAnimDone = false
+        openAnim.snapTo(1f)
+        var firstFrameNanos = Long.MIN_VALUE
+        var ready = false
+        while (!ready) {
+            withFrameNanos { nanos ->
+                if (firstFrameNanos == Long.MIN_VALUE) firstFrameNanos = nanos
+                val s = frameSizeRef.value
+                val sw = s.width.toFloat()
+                val sh = s.height.toFloat()
+                val hasTarget = hasValidTargetRect(sw, sh)
+                val childrenReady = !canAttemptPerTileCollage || areAllChildRectsValid(sw, sh)
+                val elapsedNs = nanos - firstFrameNanos
+                if ((sw > 1f && sh > 1f && hasTarget && childrenReady) || elapsedNs >= 120_000_000L) {
+                    ready = true
+                }
+            }
+        }
+        openAnim.animateTo(
+            targetValue = 0f,
+            animationSpec = tween(
+                durationMillis = OneUiMotion.MORPH_OPEN_MS,
+                easing = OneUiMotion.MorphOpenEasing
+            )
+        )
+        openAnimDone = true
+    }
+
+    val isClosingState = animTransition.targetState == EnterExitState.PostExit
+    val isPredictiveClose = originTracker.backGestureActive ||
+        originTracker.isPredictivePopEntry(entryId) ||
+        seekHandoff.releaseProgress >= 0f
+    val buttonCloseInFlight = isClosingState &&
+        originTracker.isMorphEnabled(entryId) &&
+        !isPredictiveClose
+
+    LaunchedEffect(entryId, buttonCloseInFlight) {
+        if (!buttonCloseInFlight) {
+            if (!isClosingState) closeAnimDone = false
+            return@LaunchedEffect
+        }
+        closeAnimDone = false
+        val startFlight = if (!openAnimDone) openAnim.value.coerceIn(0f, 0.98f) else 0f
+        closeAnim.snapTo(startFlight)
+        // Wait one rendered frame so CollagePerTileMorphOverlay is composed & HomeScreen is ready before t=0.
+        withFrameNanos { }
+        val dur = (OneUiMotion.MORPH_CLOSE_MS * (1f - startFlight))
+            .toInt()
+            .coerceIn(140, OneUiMotion.MORPH_CLOSE_MS)
+        closeAnim.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(
+                durationMillis = dur,
+                easing = OneUiMotion.MorphCloseEasing
+            )
+        )
+        closeAnimDone = true
+    }
+
+    val morphActiveFor: () -> Boolean = {
+        originTracker.isMorphEnabled(entryId) &&
+            !(openWatchdogFired && animTransition.targetState == EnterExitState.Visible)
+    }
+
+    val openActive by remember(entryId, animTransition) {
+        derivedStateOf {
+            animTransition.targetState == EnterExitState.Visible &&
+                !openAnimDone &&
+                morphActiveFor()
+        }
+    }
+    val closeActive by remember(entryId, animTransition) {
+        derivedStateOf {
+            animTransition.targetState == EnterExitState.PostExit &&
+                morphActiveFor()
+        }
+    }
+    val isTransitionActive by remember(entryId, animTransition) {
+        derivedStateOf {
+            openActive || closeActive
+        }
+    }
+    val isMorphing by remember(entryId, animTransition) {
+        derivedStateOf {
+            openActive || (closeActive && !closeAnimDone)
+        }
+    }
+
     val shouldHideSource by remember(entryId, targetKey, parentScopeId, hideSourceWhileMorphing, canSolidlyHandOff, animTransition) {
         derivedStateOf {
             if (!hideSourceWhileMorphing || !canSolidlyHandOff || targetKey == null) return@derivedStateOf false
             if (!morphActiveFor()) return@derivedStateOf false
-            if (!isTransitionActive) return@derivedStateOf false
             // Subscribe to targeted bounds updates when ReturnMorphScrollEffect scrolls an item into view.
             val rev = originTracker.boundsRevision
             if (rev < 0) return@derivedStateOf false
-            val t = morphProgressState.value.coerceIn(0f, 1f)
-            val isClosingNow = animTransition.targetState == EnterExitState.PostExit
-            val inFlight = if (isClosingNow) t < 0.990f else t > 0.015f
-            inFlight && originTracker.boundsFor(
+            val hasBounds = originTracker.boundsFor(
                 key = targetKey,
                 fallbackToLast = false,
                 scopeId = parentScopeId
             ) != null
+            if (!hasBounds) return@derivedStateOf false
+            if (animTransition.targetState == EnterExitState.PostExit) {
+                val predictive = originTracker.backGestureActive || originTracker.isPredictivePopEntry(entryId)
+                if (predictive) morphProgressState.value.coerceIn(0f, 1f) < 0.990f else !closeAnimDone
+            } else {
+                openActive
+            }
         }
     }
 
@@ -1513,7 +1642,6 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     val pageMotion = remember(animTransition, pageFraction) {
         PageSlideMotion(animTransition, originTracker, pageFraction)
     }
-    val frameSizeRef = remember(entryId) { FrameSizeHolder() }
 
     fun resolvePose(): MorphPose {
         val raw = morphProgressState.value.coerceIn(0f, 1f)
@@ -1523,10 +1651,18 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
             if (animTransition.currentState == EnterExitState.Visible) {
                 originTracker.setPredictivePopEntry(entryId, false)
             }
-            return MorphPose(previewStart = 0f, flight = raw, closing = false)
+            val flight = if (openAnimDone) 0f else openAnim.value.coerceIn(0f, 1f)
+            return MorphPose(previewStart = 0f, flight = flight, closing = false)
         }
         val seeking = originTracker.backGestureActive ||
             (originTracker.isPredictivePopEntry(entryId) && raw <= 0.002f && seekHandoff.releaseProgress < 0f)
+        val predictive = seeking ||
+            originTracker.isPredictivePopEntry(entryId) ||
+            seekHandoff.releaseProgress >= 0f
+        if (!predictive) {
+            val flight = if (closeAnimDone) 1f else closeAnim.value.coerceIn(0f, 1f)
+            return MorphPose(previewStart = 0f, flight = flight, closing = true)
+        }
         seekHandoff.update(raw, seeking, settled = false)
         val release = seekHandoff.releaseProgress
         return when {
@@ -1606,27 +1742,6 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         )
     }
 
-    fun areAllChildRectsValid(w: Float, h: Float): Boolean {
-        if (!canAttemptPerTileCollage || w <= 1f || h <= 1f) return false
-        for (i in collageChildIds.indices) {
-            val rect = originTracker.strictScopedBoundsFor(entryId, collageChildIds[i]) ?: return false
-            if (!rect.left.isFinite() || !rect.top.isFinite() ||
-                !rect.right.isFinite() || !rect.bottom.isFinite() ||
-                rect.width < 16f || rect.height < 16f ||
-                rect.bottom <= 0f || rect.top >= h || rect.right <= 0f || rect.left >= w
-            ) {
-                return false
-            }
-        }
-        return true
-    }
-
-    fun resolveChildRect(index: Int, w: Float, h: Float): Rect? {
-        if (!areAllChildRectsValid(w, h)) return null
-        val childId = collageChildIds.getOrNull(index) ?: return null
-        return originTracker.strictScopedBoundsFor(entryId, childId)
-    }
-
     // Zero-recomposition draw-phase predicate registered ONCE per transition (never reads morphProgress in composition!).
     val drawPhaseCollageHidePredicate: (String) -> Boolean = remember(
         entryId,
@@ -1690,21 +1805,41 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         }
     }
 
+    val surfaceBg = MaterialTheme.colorScheme.background
+    val subtleLiftPx = with(density) { 10.dp.toPx() }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .hyperOsPageMotion(pageMotion, originTracker, enabled = { !originTracker.isMorphEnabled(entryId) })
     ) {
         // Full-screen depth / theater backdrop behind the flying photo, album, or person card.
-        if (backdropMaxAlpha > 0f) {
+        if (backdropMaxAlpha > 0f || canAttemptPerTileCollage) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .drawBehind {
                         if (!morphActiveFor()) return@drawBehind
                         val pose = resolvePose()
+                        if (pose.closing && closeAnimDone &&
+                            !originTracker.backGestureActive &&
+                            !originTracker.isPredictivePopEntry(entryId)
+                        ) return@drawBehind
                         if (pose.isRest && !isTransitionActive) return@drawBehind
                         val e = pose.flight
+                        if (canAttemptPerTileCollage && pose.previewStart <= 0f) {
+                            // Unclipped full-screen surface crossover for collage open/close:
+                            // Open: covers Albums cleanly before Trips title/labels reach full opacity.
+                            // Close: stays solid until Trips title/labels dissolve, then melts back to Albums.
+                            val bgAlpha = if (!pose.closing) {
+                                ((1f - e) / 0.48f).coerceIn(0f, 1f)
+                            } else {
+                                (1f - ((e - 0.22f) / 0.68f)).coerceIn(0f, 1f)
+                            }
+                            if (bgAlpha > 0.003f) drawRect(surfaceBg.copy(alpha = bgAlpha))
+                            return@drawBehind
+                        }
+                        if (backdropMaxAlpha <= 0f) return@drawBehind
                         val curve = if (pose.closing) (1f - e).pow(1.25f) else (1f - e).pow(0.75f)
                         val startFactor = 1f - previewBackdropDrop * pose.previewStart
                         val a = (curve * startFactor * backdropMaxAlpha * backdropAlphaProvider().coerceIn(0f, 1f))
@@ -1721,6 +1856,13 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 .graphicsLayer {
                     if (!morphActiveFor()) return@graphicsLayer
                     val pose = resolvePose()
+                    if (pose.closing && closeAnimDone &&
+                        !originTracker.backGestureActive &&
+                        !originTracker.isPredictivePopEntry(entryId)
+                    ) {
+                        alpha = 0f
+                        return@graphicsLayer
+                    }
                     if (pose.isRest) return@graphicsLayer
 
                     val w = size.width
@@ -1728,18 +1870,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                     if (w <= 1f || h <= 1f) return@graphicsLayer
 
                     val g = computeGeometry(w, h, pose)
-                    val cropBias = if (g.sourceProvided) 0.5f else verticalCropBias.coerceIn(0f, 1f)
                     val cur = g.current
-                    // Uniform aspect-preserving scale so the photo / album fills cur with zero stretch
-                    val uniformScale = morphScale(g.contentFrame, cur)
-                    // Exact local clip window that projects pixel-for-pixel onto `cur`
-                    val localClip = morphClipRect(g.contentFrame, cur, uniformScale, cropBias)
-
-                    scaleX = uniformScale
-                    scaleY = uniformScale
-                    translationX = cur.center.x - w * 0.5f - (localClip.center.x - w * 0.5f) * uniformScale
-                    translationY = cur.center.y - h * 0.5f - (localClip.center.y - h * 0.5f) * uniformScale
-
                     val e = g.flight
                     val bell = sin(e * PI.toFloat()).coerceIn(0f, 1f)
                     val draggedStartCornerPx = sourceCornerPxProvider?.invoke()?.coerceAtLeast(0f) ?: 0f
@@ -1759,10 +1890,48 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                     val maxVisualCorner = min(cur.width, cur.height) * 0.5f
                     val visualCornerPx = (startCornerPx + (endCornerPx - startCornerPx) * cornerProgress + effectiveBump * bell)
                         .coerceIn(0f, maxVisualCorner)
+
+                    // True Apple / HyperOS 1:1 unclipped decoupled collage bloom:
+                    // On normal open/close, keep the full-screen surface unclipped at scale = 1f so
+                    // TopAppBar, breadcrumbs, and labels NEVER get sliced in half by the growing card rect;
+                    // the 4 hero cover tiles fly freely above while the full-screen surface backdrop handles
+                    // the seamless fade crossover. Keep rounded card clipping only for predictive-back preview.
+                    if (canAttemptPerTileCollage && g.hasTarget) {
+                        scaleX = 1f
+                        scaleY = 1f
+                        translationX = 0f
+                        translationY = 0f
+                        shadowElevation = 0f
+                        if (pose.previewStart > 0f) {
+                            clip = true
+                            shape = MorphRoundRectShape(
+                                left = cur.left,
+                                top = cur.top,
+                                right = cur.right,
+                                bottom = cur.bottom,
+                                radius = visualCornerPx
+                            )
+                        } else {
+                            clip = false
+                        }
+                        alpha = 1f
+                        return@graphicsLayer
+                    }
+
+                    val cropBias = if (g.sourceProvided) 0.5f else verticalCropBias.coerceIn(0f, 1f)
+                    // Uniform aspect-preserving scale so the photo / album fills cur with zero stretch
+                    val uniformScale = morphScale(g.contentFrame, cur)
+                    // Exact local clip window that projects pixel-for-pixel onto `cur`
+                    val localClip = morphClipRect(g.contentFrame, cur, uniformScale, cropBias)
+
+                    scaleX = uniformScale
+                    scaleY = uniformScale
+                    translationX = cur.center.x - w * 0.5f - (localClip.center.x - w * 0.5f) * uniformScale
+                    translationY = cur.center.y - h * 0.5f - (localClip.center.y - h * 0.5f) * uniformScale
+
                     val localRadius = (visualCornerPx / uniformScale).coerceAtLeast(0f)
 
                     val previewShadowPx = maxShadowPx * 0.55f * pose.previewStart * (1f - e)
-                    // Avoid expensive full-screen Skia/HWUI shadow blur tessellation during per-tile collage flight
                     shadowElevation = if (canAttemptPerTileCollage) {
                         0f
                     } else {
@@ -1790,10 +1959,75 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                     }
                 }
         ) {
+            if (canAttemptPerTileCollage) {
+                // Opaque surface backing during predictive-back card preview (normal open/close uses
+                // the full-screen backdrop drawBehind crossover for zero sliced-text edges).
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawBehind {
+                            if (morphActiveFor() && resolvePose().previewStart > 0f) {
+                                drawRect(surfaceBg)
+                            }
+                        }
+                )
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .onGloballyPositioned { screenCoordsRef.coords = it }
+                    .graphicsLayer {
+                        if (!canAttemptPerTileCollage || !morphActiveFor()) return@graphicsLayer
+                        val pose = resolvePose()
+                        if (pose.isRest) {
+                            scaleX = 1f
+                            scaleY = 1f
+                            translationX = 0f
+                            translationY = 0f
+                            alpha = 1f
+                            return@graphicsLayer
+                        }
+                        val w = size.width
+                        val h = size.height
+                        if (w <= 1f || h <= 1f) return@graphicsLayer
+                        val g = computeGeometry(w, h, pose)
+                        if (!g.hasTarget) {
+                            scaleX = 1f
+                            scaleY = 1f
+                            translationX = 0f
+                            translationY = 0f
+                            alpha = 1f
+                            return@graphicsLayer
+                        }
+                        if (!pose.closing) {
+                            // Open: true 1:1 crisp fade-in with whisper-subtle lift settle while the 4 hero covers glide out!
+                            val openProgress = (1f - pose.flight).coerceIn(0f, 1f)
+                            scaleX = 1f
+                            scaleY = 1f
+                            translationX = 0f
+                            translationY = (1f - openProgress).pow(1.4f) * subtleLiftPx
+                            alpha = ((openProgress - 0.16f) / 0.46f).coerceIn(0f, 1f)
+                        } else if (pose.previewStart > 0f) {
+                            // Predictive-back preview & release: match card preview scale centered on startRect
+                            val startScale = morphScale(g.contentFrame, g.startRect)
+                            scaleX = startScale
+                            scaleY = startScale
+                            translationX = g.startRect.center.x - w * 0.5f
+                            translationY = g.startRect.center.y - h * 0.5f
+                            alpha = if (pose.flight <= 0.002f) {
+                                1f
+                            } else {
+                                (1f - pose.flight / 0.48f).coerceIn(0f, 1f)
+                            }
+                        } else {
+                            // Button-back close: labels/chrome/leftovers dissolve cleanly BEFORE Albums fades back in
+                            scaleX = 1f
+                            scaleY = 1f
+                            translationX = 0f
+                            translationY = 0f
+                            alpha = (1f - pose.flight / 0.34f).coerceIn(0f, 1f)
+                        }
+                    }
             ) {
                 CompositionLocalProvider(
                     LocalNavScopeId provides entryId,
@@ -1902,17 +2136,19 @@ private fun CollagePerTileMorphOverlay(
         previews.map { preview ->
             if (preview.isLocal) {
                 val uri = preview.thumbnailLink ?: return@map null
+                val key = DriveConstants.stableThumbMemoryKey(preview.itemId)
                 ImageRequest.Builder(context)
                     .data(LocalThumbnailRequest(uri, preview.isVideo))
-                    .size(256)
+                    .size(360)
                     .scale(Scale.FILL)
                     .precision(Precision.INEXACT)
                     .allowRgb565(false)
-                    .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
-                    .placeholderMemoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                    .memoryCacheKey(key)
+                    .placeholderMemoryCacheKey(key)
                     .crossfade(false)
                     .build()
             } else {
+                val key = DriveConstants.stableThumbMemoryKey(preview.itemId)
                 ImageRequest.Builder(context)
                     .data(
                         com.luminagallery.drive.data.repository.DriveThumbnailRequest(
@@ -1921,15 +2157,15 @@ private fun CollagePerTileMorphOverlay(
                             isUnmeteredWifi = coverInfo.isUnmeteredWifi,
                             isVideo = preview.isVideo,
                             sizeBytes = preview.sizeBytes,
-                            requestedMaxPx = 280
+                            requestedMaxPx = 360
                         )
                     )
-                    .size(256)
+                    .size(360)
                     .scale(Scale.FILL)
                     .precision(Precision.INEXACT)
                     .allowRgb565(false)
-                    .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
-                    .placeholderMemoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                    .memoryCacheKey(key)
+                    .placeholderMemoryCacheKey(key)
                     .diskCacheKey(DriveConstants.stableThumbDiskKey(preview.itemId))
                     .crossfade(false)
                     .build()
@@ -2211,9 +2447,10 @@ private fun AlbumCoverMorphOverlay(
             val uriStr = preview.thumbnailLink ?: return@remember null
             ImageRequest.Builder(context)
                 .data(LocalThumbnailRequest(uriStr, preview.isVideo))
-                .size(420)
+                .size(360)
+                .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(false)
                 .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
                 .placeholderMemoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
                 .crossfade(false)
@@ -2227,12 +2464,13 @@ private fun AlbumCoverMorphOverlay(
                         isUnmeteredWifi = coverInfo.isUnmeteredWifi,
                         isVideo = preview.isVideo,
                         sizeBytes = preview.sizeBytes,
-                        requestedMaxPx = 420
+                        requestedMaxPx = 360
                     )
                 )
-                .size(420)
+                .size(360)
+                .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(false)
                 .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
                 .placeholderMemoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(preview.itemId))
@@ -2431,13 +2669,14 @@ fun prefetchDriveAlbumCovers(
                             isUnmeteredWifi = isUnmeteredWifi,
                             isVideo = preview.isVideo,
                             sizeBytes = preview.sizeBytes,
-                            requestedMaxPx = 280
+                            requestedMaxPx = 360
                         )
                     )
-                    .size(256)
+                    .size(360)
                     .precision(Precision.INEXACT)
-                    .allowRgb565(true)
+                    .allowRgb565(false)
                     .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                    .placeholderMemoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
                     .diskCacheKey(DriveConstants.stableThumbDiskKey(preview.itemId))
                     .crossfade(false)
                     .build()
@@ -2454,13 +2693,14 @@ fun prefetchDriveAlbumCovers(
                         isUnmeteredWifi = isUnmeteredWifi,
                         isVideo = folder.coverIsVideo,
                         sizeBytes = folder.coverSizeBytes,
-                        requestedMaxPx = 420
+                        requestedMaxPx = 360
                     )
                 )
-                .size(420)
+                .size(360)
                 .precision(Precision.INEXACT)
-                .allowRgb565(true)
+                .allowRgb565(false)
                 .memoryCacheKey(DriveConstants.stableThumbMemoryKey(coverId))
+                .placeholderMemoryCacheKey(DriveConstants.stableThumbMemoryKey(coverId))
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(coverId))
                 .crossfade(false)
                 .build()
@@ -2484,6 +2724,7 @@ fun prefetchCollectionChildCovers(
     val enqueued = HashSet<String>(maxCovers)
     fun enqueuePreview(preview: AlbumCoverPreview, targetPx: Int) {
         if (enqueued.size >= maxCovers || !enqueued.add(preview.itemId)) return
+        val key = DriveConstants.stableThumbMemoryKey(preview.itemId)
         val req = if (preview.isLocal) {
             val uri = preview.thumbnailLink ?: return
             ImageRequest.Builder(context)
@@ -2492,7 +2733,8 @@ fun prefetchCollectionChildCovers(
                 .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
                 .allowRgb565(false)
-                .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                .memoryCacheKey(key)
+                .placeholderMemoryCacheKey(key)
                 .crossfade(false)
                 .build()
         } else {
@@ -2511,7 +2753,8 @@ fun prefetchCollectionChildCovers(
                 .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
                 .allowRgb565(false)
-                .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                .memoryCacheKey(key)
+                .placeholderMemoryCacheKey(key)
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(preview.itemId))
                 .crossfade(false)
                 .build()
@@ -2526,7 +2769,7 @@ fun prefetchCollectionChildCovers(
                 val f = entry.folder
                 if (f.isLocked) continue
                 if (!f.isLocal && f.subfolderCount > 0 && f.previewCovers.size >= 2) {
-                    f.previewCovers.take(4).forEach { enqueuePreview(it, 256) }
+                    f.previewCovers.take(4).forEach { enqueuePreview(it, 360) }
                 } else {
                     val coverId = f.coverItemId ?: continue
                     enqueuePreview(
@@ -2537,12 +2780,12 @@ fun prefetchCollectionChildCovers(
                             isVideo = f.coverIsVideo,
                             sizeBytes = f.coverSizeBytes
                         ),
-                        420
+                        360
                     )
                 }
             }
             is com.luminagallery.drive.domain.model.AlbumGridItem.CollectionEntry -> {
-                entry.previewCovers.take(4).forEach { enqueuePreview(it, 256) }
+                entry.previewCovers.take(4).forEach { enqueuePreview(it, 360) }
             }
         }
     }

@@ -352,7 +352,7 @@ fun CollectionScreen(
                         showCloudBadges = uiState.showCloudBadges,
                         staggerState = leftoverStaggerState,
                         staggerSkipIds = expandingHeroIds,
-                        staggerInitialDelayMs = 45L,
+                        staggerInitialDelayMs = 75L,
                         gridState = gridState,
                         topDropZones = parentDropZones,
                         onDropOnTopZone = { dragged, zone ->

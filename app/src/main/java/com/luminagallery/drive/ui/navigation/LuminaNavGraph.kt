@@ -482,7 +482,7 @@ fun LuminaNavGraph(
                         toMorphRoute -> {
                             // Grid / album / people list stays perfectly still while the tapped card blooms open
                             // (exact HyperOS behaviour, keeps the recorded tile rects valid for the return trip).
-                            holdStillExit(OneUiMotion.MORPH_OPEN_MS)
+                            holdStillExit(OneUiMotion.MORPH_OPEN_HOLD_MS)
                         }
                         toInPlaceBloom -> {
                             holdStillExit(250)
@@ -536,7 +536,7 @@ fun LuminaNavGraph(
                         dimBackground = !isMorphExit,
                         mode = if (isMorphExit) PopTransitionMode.MORPH else PopTransitionMode.SLIDE_BUTTON
                     )
-                    holdStillExit(if (isMorphExit) OneUiMotion.MORPH_CLOSE_MS else OneUiMotion.PAGE_SLIDE_MS)
+                    holdStillExit(if (isMorphExit) OneUiMotion.MORPH_CLOSE_HOLD_MS else OneUiMotion.PAGE_SLIDE_MS)
                 }
             ) {
                 composable<HomeRoute> { backStackEntry ->
@@ -768,7 +768,7 @@ fun LuminaNavGraph(
                             targetState.destination.hasRoute<SearchRoute>()
                         originTracker.setMorphEnabled(initialState.id, useMorph)
                         originTracker.setPredictivePopEntry(initialState.id, false)
-                        if (useMorph) holdStillExit(OneUiMotion.MORPH_CLOSE_MS) else slideOutHorizontally(pageSlideSpec()) { it }
+                        if (useMorph) holdStillExit(OneUiMotion.MORPH_CLOSE_HOLD_MS) else slideOutHorizontally(pageSlideSpec()) { it }
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<PersonDetailRoute>()
@@ -789,7 +789,7 @@ fun LuminaNavGraph(
                         parentScopeId = parentScopeId,
                         circularTarget = true,
                         verticalCropBias = 0f,
-                        backdropMaxAlpha = 0.34f,
+                        backdropMaxAlpha = 0.78f,
                         fallbackToLastBounds = false,
                         midFlightCornerBump = 0.dp,
                         hideSourceWhileMorphing = true,
@@ -857,7 +857,7 @@ fun LuminaNavGraph(
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
                         originTracker.setPredictivePopEntry(initialState.id, false)
-                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
+                        holdStillExit(OneUiMotion.MORPH_CLOSE_HOLD_MS)
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<CollectionRoute>()
@@ -877,7 +877,7 @@ fun LuminaNavGraph(
                         parentScopeId = parentScopeId,
                         targetCornerRadius = 18.dp,
                         verticalCropBias = 0f,
-                        backdropMaxAlpha = 0.34f,
+                        backdropMaxAlpha = 0.78f,
                         fallbackToLastBounds = false,
                         midFlightCornerBump = 8.dp,
                         hideSourceWhileMorphing = true,
@@ -923,7 +923,7 @@ fun LuminaNavGraph(
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
                         originTracker.setPredictivePopEntry(initialState.id, false)
-                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
+                        holdStillExit(OneUiMotion.MORPH_CLOSE_HOLD_MS)
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<FolderRoute>()
@@ -953,7 +953,7 @@ fun LuminaNavGraph(
                         parentScopeId = parentScopeId,
                         targetCornerRadius = 18.dp,
                         verticalCropBias = 0f,
-                        backdropMaxAlpha = 0.34f,
+                        backdropMaxAlpha = 0.78f,
                         fallbackToLastBounds = false,
                         midFlightCornerBump = 8.dp,
                         hideSourceWhileMorphing = true,
@@ -1123,7 +1123,7 @@ fun LuminaNavGraph(
                     popExitTransition = {
                         originTracker.setMorphEnabled(initialState.id, true)
                         originTracker.setPredictivePopEntry(initialState.id, false)
-                        holdStillExit(OneUiMotion.MORPH_CLOSE_MS)
+                        holdStillExit(OneUiMotion.MORPH_CLOSE_HOLD_MS)
                     }
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<ViewerRoute>()

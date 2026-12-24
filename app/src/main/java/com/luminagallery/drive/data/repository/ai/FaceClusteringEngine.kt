@@ -2706,7 +2706,13 @@ object FaceClusteringEngine {
         if (decision.isPosedGroupMember) return false
         if (decision.sceneType == PhotoSceneType.COHERENT_GROUP && face.aiSubjectSaliency >= 0.45f) return false
         if (face.ageBand.isYouth) return false
-        if (face.box.width >= 0.056f) return false
+        val isLandmarkEdgeIncidentalCandidate = face.isLandmarkOrScenicNonPortraitScene &&
+            !face.inCameraSubjectArea &&
+            !face.isFrontCameraSelfie &&
+            face.box.width < 0.085f &&
+            (face.matchedPersonHeight <= 0f || face.matchedPersonHeight <= 0.28f) &&
+            (face.box.centerY >= 0.78f || face.box.centerX <= 0.20f || face.box.centerX >= 0.80f)
+        if (face.box.width >= 0.056f && !isLandmarkEdgeIncidentalCandidate) return false
         return face.isLandmarkOrScenicNonPortraitScene ||
             face.hasLargerNonFaceForegroundPerson ||
             (face.matchedPersonHeight in 0.001f..0.24f && face.scenePersonCount >= 4)
@@ -3923,6 +3929,17 @@ object FaceClusteringEngine {
                 relW < 0.062f &&
                 f.matchedPersonHeight in 0.001f..0.19f &&
                 (f.scenePersonCount >= 4 || f.isLandmarkOrScenicNonPortraitScene || f.aiSubjectSaliency in 0f..0.35f)
+            val bottomLandmarkCornerPhotobomber = f.isLandmarkOrScenicNonPortraitScene &&
+                !f.inCameraSubjectArea &&
+                !f.isFrontCameraSelfie &&
+                !isCoherentGroupScene &&
+                !isPosedMultiRowGroupPhoto &&
+                !f.ageBand.isYouth &&
+                f.box.centerY >= 0.82f &&
+                (f.box.centerX < 0.24f || f.box.centerX > 0.76f || f.box.centerY >= 0.88f) &&
+                relW < 0.082f &&
+                (f.matchedPersonHeight <= 0f || f.matchedPersonHeight <= 0.26f) &&
+                (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency < 0.65f)
             val farHorizontalBorder = f.box.centerX < 0.13f || f.box.centerX > 0.87f
             val farEdgeSmallVisitor = !f.inCameraSubjectArea &&
                 !f.isFrontCameraSelfie &&
@@ -4080,6 +4097,7 @@ object FaceClusteringEngine {
                 nonFaceSceneBystander ||
                 deepGroupEdgeBystander ||
                 dwarfedBehindNonFacePerson ||
+                bottomLandmarkCornerPhotobomber ||
                 (!isPosedMultiRowGroupPhoto && bottomCrowdStripHead))) ||
                 behindCrowd || anonymousCrowdPasserby ||
                 stagePerformerBystander ||
@@ -4122,6 +4140,7 @@ object FaceClusteringEngine {
             val depthConfirmedForeground = !distantBystander &&
                 !dwarfedBehindNonFacePerson &&
                 !bottomCrowdStripHead &&
+                !bottomLandmarkCornerPhotobomber &&
                 f.aiDepthScore >= 0.62f &&
                 (maxPhotoDepth <= 0f || (maxPhotoDepth - f.aiDepthScore) <= 0.20f) &&
                 (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.25f ||
@@ -4133,6 +4152,7 @@ object FaceClusteringEngine {
                     !depthContradictedBleed &&
                     !dwarfedBehindNonFacePerson &&
                     !bottomCrowdStripHead &&
+                    !bottomLandmarkCornerPhotobomber &&
                     f.aiSubjectSaliency >= 0.68f) ||
                 (depthConfirmedForeground && (relW >= 0.055f || (maxRelAxis >= 0.046f && f.matchedPersonHeight >= 0.24f))) ||
                 isSamePlaneForegroundPeer ||

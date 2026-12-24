@@ -383,13 +383,15 @@ fun FolderCoverArtwork(
             val uriStr = folder.coverThumbnailLink ?: return@remember null
             ImageRequest.Builder(context)
                 .data(LocalThumbnailRequest(uriStr, folder.coverIsVideo, retryAttempt = retryAttempt))
-                .size(420)
+                .size(360)
                 .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
                 .allowRgb565(false)
                 .apply {
                     if (retryAttempt == 0) {
-                        memoryCacheKey(DriveConstants.stableThumbMemoryKey(coverId))
+                        val key = DriveConstants.stableThumbMemoryKey(coverId)
+                        memoryCacheKey(key)
+                        placeholderMemoryCacheKey(key)
                     }
                 }
                 .crossfade(false)
@@ -403,17 +405,19 @@ fun FolderCoverArtwork(
                         isUnmeteredWifi = isUnmeteredWifi,
                         isVideo = folder.coverIsVideo,
                         sizeBytes = folder.coverSizeBytes,
-                        requestedMaxPx = 420,
+                        requestedMaxPx = 360,
                         retryAttempt = retryAttempt
                     )
                 )
-                .size(420)
+                .size(360)
                 .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
                 .allowRgb565(false)
                 .apply {
                     if (retryAttempt == 0) {
-                        memoryCacheKey(DriveConstants.stableThumbMemoryKey(coverId))
+                        val key = DriveConstants.stableThumbMemoryKey(coverId)
+                        memoryCacheKey(key)
+                        placeholderMemoryCacheKey(key)
                     }
                 }
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(coverId))

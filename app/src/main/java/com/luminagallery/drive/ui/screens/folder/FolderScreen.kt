@@ -1375,13 +1375,13 @@ fun FolderScreen(
                                                                             key = "sub_leftover_${folder.id}",
                                                                             index = leftoverWave,
                                                                             state = subfolderStaggerState,
-                                                                            initialDelayMs = 45L,
-                                                                            stepMs = 28L,
+                                                                            initialDelayMs = 75L,
+                                                                            stepMs = 32L,
                                                                             maxSteps = 5,
                                                                             maxAnimatedIndex = 12,
-                                                                            slideY = 10.dp,
-                                                                            startScale = 0.94f,
-                                                                            durationMs = 210
+                                                                            slideY = 12.dp,
+                                                                            startScale = 0.92f,
+                                                                            durationMs = 250
                                                                         )
                                                                     } else {
                                                                         Modifier

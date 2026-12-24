@@ -134,7 +134,7 @@ fun DraggableAlbumGrid(
     showCloudBadges: Boolean = true,
     staggerState: LuminaStaggerState? = null,
     staggerSkipIds: Set<String> = emptySet(),
-    staggerInitialDelayMs: Long = 45L,
+    staggerInitialDelayMs: Long = 55L,
     modifier: Modifier = Modifier,
     gridState: LazyGridState = rememberLazyGridState()
 ) {
@@ -516,12 +516,12 @@ fun DraggableAlbumGrid(
                         index = leftoverWave,
                         state = staggerState,
                         initialDelayMs = staggerInitialDelayMs,
-                        stepMs = 28L,
+                        stepMs = 32L,
                         maxSteps = 5,
                         maxAnimatedIndex = 12,
-                        slideY = 10.dp,
-                        startScale = 0.94f,
-                        durationMs = 210
+                        slideY = 12.dp,
+                        startScale = 0.92f,
+                        durationMs = 250
                     )
                 } else {
                     Modifier

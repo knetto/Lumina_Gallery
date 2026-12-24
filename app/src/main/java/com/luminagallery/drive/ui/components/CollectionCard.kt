@@ -477,13 +477,15 @@ private fun CollageTile(
             val uri = preview.thumbnailLink ?: return@remember null
             ImageRequest.Builder(context)
                 .data(LocalThumbnailRequest(uri, preview.isVideo, retryAttempt = retryAttempt))
-                .size(256)
+                .size(360)
                 .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
                 .allowRgb565(false)
                 .apply {
                     if (retryAttempt == 0) {
-                        memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                        val key = DriveConstants.stableThumbMemoryKey(preview.itemId)
+                        memoryCacheKey(key)
+                        placeholderMemoryCacheKey(key)
                     }
                 }
                 .crossfade(false)
@@ -497,17 +499,19 @@ private fun CollageTile(
                         isUnmeteredWifi = isUnmeteredWifi,
                         isVideo = preview.isVideo,
                         sizeBytes = preview.sizeBytes,
-                        requestedMaxPx = 280,
+                        requestedMaxPx = 360,
                         retryAttempt = retryAttempt
                     )
                 )
-                .size(256)
+                .size(360)
                 .scale(Scale.FILL)
                 .precision(Precision.INEXACT)
                 .allowRgb565(false)
                 .apply {
                     if (retryAttempt == 0) {
-                        memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                        val key = DriveConstants.stableThumbMemoryKey(preview.itemId)
+                        memoryCacheKey(key)
+                        placeholderMemoryCacheKey(key)
                     }
                 }
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(preview.itemId))

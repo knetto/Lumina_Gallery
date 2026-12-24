@@ -2942,9 +2942,118 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
+     * Zero-cost (`~0.01 ms`) check against the already-persisted whole-photo SigLIP 2 Int8
+     * embedding [semanticBlob] for zoo-enclosure or non-mimic wildlife presence (lemurs, monkeys,
+     * red pandas, raccoons, meerkats, otters, capybaras, bears, elephants, giraffes, zebras, etc.).
+     * Excludes breed-mimic species (wolf/fox for dogs, lynx/leopard/tiger for cats) so real Huskies,
+     * Shibas, Bengals, and Tabbies never falsely flip into `hasLivestockOrZooInScene`!
+     */
+    fun hasZooEnclosureOrWildlifeSceneFromBlob(semanticBlob: ByteArray?): Boolean {
+        if (!isAvailable || !isSigLip2Active || semanticBlob == null ||
+            semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
+            semanticBlob.size != embeddingDim
+        ) {
+            return false
+        }
+        ensureAllStaticPromptVectors()
+        val animals = cachedAnimalTaggerVecs ?: return false
+        val contrasts = cachedAnimalTaggerContrastVecs ?: return false
+        val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(semanticBlob)
+        if (invNorm <= 0f) return false
+
+        var bestDomesticCos = Float.NEGATIVE_INFINITY
+        var bestNonMimicWildCos = Float.NEGATIVE_INFINITY
+        for ((label, aVec) in animals) {
+            if (aVec.size != semanticBlob.size) continue
+            val cos = (SemanticEmbeddingCodec.dotQueryAgainstInt8(aVec, semanticBlob) * invNorm).coerceIn(-1f, 1f)
+            when {
+                label in HOUSEHOLD_PET_TAGGER_LABELS -> if (cos > bestDomesticCos) bestDomesticCos = cos
+                label !in WHOLE_SCENE_MIMIC_WILD_LABELS -> if (cos > bestNonMimicWildCos) bestNonMimicWildCos = cos
+            }
+        }
+        val wildlifeSceneSpec = cachedSmartSceneVecs?.firstOrNull { it.spec.id == "wildlife" }
+        val wildlifeSceneCos = if (wildlifeSceneSpec != null && wildlifeSceneSpec.vec.size == semanticBlob.size) {
+            (SemanticEmbeddingCodec.dotQueryAgainstInt8(wildlifeSceneSpec.vec, semanticBlob) * invNorm).coerceIn(-1f, 1f)
+        } else Float.NEGATIVE_INFINITY
+        if (wildlifeSceneCos.isFinite() && wildlifeSceneCos >= 0.095f &&
+            (!bestDomesticCos.isFinite() || (wildlifeSceneCos - bestDomesticCos) >= 0.012f)
+        ) {
+            return true
+        }
+        var maxContrastCos = Float.NEGATIVE_INFINITY
+        for (cVec in contrasts) {
+            if (cVec.size != semanticBlob.size) continue
+            val cos = (SemanticEmbeddingCodec.dotQueryAgainstInt8(cVec, semanticBlob) * invNorm).coerceIn(-1f, 1f)
+            if (cos > maxContrastCos) maxContrastCos = cos
+        }
+        return bestNonMimicWildCos.isFinite() &&
+            bestNonMimicWildCos >= 0.095f &&
+            (!maxContrastCos.isFinite() || (bestNonMimicWildCos - maxContrastCos) >= 0.010f) &&
+            (!bestDomesticCos.isFinite() || (bestNonMimicWildCos - bestDomesticCos) >= 0.008f)
+    }
+
+    private fun taggerLabelsForClaimedPet(species: PetRecognitionEngine.PetSpecies): Set<String> = when (species) {
+        PetRecognitionEngine.PetSpecies.DOG -> setOf("Dog")
+        PetRecognitionEngine.PetSpecies.CAT -> setOf("Cat")
+        PetRecognitionEngine.PetSpecies.RABBIT -> setOf("Rabbit")
+        PetRecognitionEngine.PetSpecies.GUINEA_PIG -> setOf("Guinea Pig")
+        PetRecognitionEngine.PetSpecies.SMALL_PET -> setOf("Hamster")
+        PetRecognitionEngine.PetSpecies.BIRD -> setOf("Parrot", "Budgie", "Cockatiel")
+        PetRecognitionEngine.PetSpecies.HORSE -> setOf("Horse")
+        PetRecognitionEngine.PetSpecies.REPTILE -> setOf("Turtle", "Lizard", "Snake")
+    }
+
+    private fun scoreSingleViewWildRival(
+        vec: FloatArray?,
+        claimedLabels: Set<String>
+    ): Triple<String?, Float, Float> {
+        if (vec == null) return Triple(null, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY)
+        val animals = cachedAnimalTaggerVecs ?: return Triple(null, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY)
+        var bestClaimed = Float.NEGATIVE_INFINITY
+        var bestRivalLabel: String? = null
+        var bestRivalCos = Float.NEGATIVE_INFINITY
+        for ((label, aVec) in animals) {
+            if (aVec.size != vec.size) continue
+            val cos = FaceClusteringEngine.cosineSimilarity(vec, aVec)
+            when {
+                label in claimedLabels -> if (cos > bestClaimed) bestClaimed = cos
+                label !in HOUSEHOLD_PET_TAGGER_LABELS -> if (cos > bestRivalCos) {
+                    bestRivalCos = cos
+                    bestRivalLabel = label
+                }
+            }
+        }
+        return Triple(bestRivalLabel, bestRivalCos, bestClaimed)
+    }
+
+    private fun scoreWildAnimalRivalForViews(
+        tightVec: FloatArray?,
+        wideVec: FloatArray?,
+        claimedSpecies: PetRecognitionEngine.PetSpecies
+    ): SubjectVerificationJury.WildRivalEvidence? {
+        if (claimedSpecies.isOptInByDefault) return null
+        if (tightVec == null && wideVec == null) return null
+        if (cachedAnimalTaggerVecs == null) return null
+        val claimedLabels = taggerLabelsForClaimedPet(claimedSpecies)
+        val (tLabel, tRival, tClaimed) = scoreSingleViewWildRival(tightVec, claimedLabels)
+        val (wLabel, wRival, wClaimed) = scoreSingleViewWildRival(wideVec, claimedLabels)
+        if (tLabel == null && wLabel == null) return null
+        return SubjectVerificationJury.WildRivalEvidence(
+            tightRivalLabel = tLabel,
+            tightRivalCos = tRival,
+            tightClaimedCos = tClaimed,
+            wideRivalLabel = wLabel,
+            wideRivalCos = wRival,
+            wideClaimedCos = wClaimed,
+            isSigLip2 = isSigLip2Active
+        )
+    }
+
+    /**
      * Multi-concept zero-shot AI Jury for candidate domestic pets: scores BOTH a tight `0.14x` crop
-     * AND a wide `0.85x` context crop against all 10 [SubjectVerificationJury.PetConcept]s so zoo
-     * monkeys, farm cows/livestock, wildlife, toys/statues, and people are rejected decisively.
+     * AND a wide `0.85x` context crop against all 15 [SubjectVerificationJury.PetConcept]s plus the
+     * 85+ species wild/zoo rival bank so zoo monkeys, lemurs, farm cows/livestock, wildlife,
+     * toys/statues, and people are rejected decisively.
      */
     fun verifyPetWithJury(
         source: Bitmap,
@@ -2973,10 +3082,12 @@ internal class SemanticSearchEngine(private val context: Context) {
         val tightVec = encodePaddedBoxCropFloat(source, petBox, padFraction = 0.14f)
         val tightScores = tightVec?.let { scoreConceptBank(it, bank, subBanks, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT) }
         val claimedConcept = SubjectVerificationJury.petConceptFor(claimedSpecies)
+        val tightWildRival = scoreWildAnimalRivalForViews(tightVec, wideVec = null, claimedSpecies = claimedSpecies)
         val skipWideCrop = allowTightFastPath &&
             !hasLivestockOrZooInScene &&
             !isOnPrintSurface &&
             !isDepthFlatPlane &&
+            !SubjectVerificationJury.shouldForceWideCropForWildRival(tightWildRival) &&
             SubjectVerificationJury.isTightPetUnmistakablyDomestic(tightScores, claimedConcept, temp)
         val wideVec = if (skipWideCrop) {
             null
@@ -2985,6 +3096,11 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
         val wideScores = wideVec?.let { scoreConceptBank(it, bank, subBanks, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT) }
         if (tightScores == null && wideScores == null) return null
+        val wildRival = if (wideVec != null) {
+            scoreWildAnimalRivalForViews(tightVec, wideVec, claimedSpecies)
+        } else {
+            tightWildRival
+        }
         // Zero-cost (`~0.01 ms`) printed/screen/cartoon pet check reusing the already-encoded
         // tight & wide vectors against the cached FaceConcept depiction prompts!
         val isPrintedOrScreenDepiction = evaluatePetDepictionFromVectors(
@@ -3003,7 +3119,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             temperature = temp,
             strongDualDetectorConfirmation = strongDualDetectorConfirmation,
             isPrintedOrScreenDepiction = isPrintedOrScreenDepiction,
-            isDepthFlatPlane = isDepthFlatPlane
+            isDepthFlatPlane = isDepthFlatPlane,
+            wildRival = wildRival
         )
     }
 
@@ -3055,6 +3172,7 @@ internal class SemanticSearchEngine(private val context: Context) {
                 reason = "masked-wild-printed-or-screen"
             )
         }
+        val maskedWildRival = scoreWildAnimalRivalForViews(maskedVec, wideVec = null, claimedSpecies = claimedSpecies)
         return SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
             maskedScores = maskedScores,
             claimed = SubjectVerificationJury.petConceptFor(claimedSpecies),
@@ -3062,7 +3180,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             hasLivestockOrZooInScene = hasLivestockOrZooInScene,
             temperature = temp,
             strongDualDetectorConfirmation = strongDualDetectorConfirmation,
-            isDepthFlatPlane = isDepthFlatPlane
+            isDepthFlatPlane = isDepthFlatPlane,
+            wildRival = maskedWildRival
         )
     }
 
@@ -3270,7 +3389,8 @@ internal class SemanticSearchEngine(private val context: Context) {
     /** Single-crop Pet Jury verifier for already-cropped avatar bitmaps during cleanup migration. */
     fun verifyPetAvatarCropWithJury(
         avatarCrop: Bitmap,
-        claimedSpecies: PetRecognitionEngine.PetSpecies
+        claimedSpecies: PetRecognitionEngine.PetSpecies,
+        hasLivestockOrZooInScene: Boolean = false
     ): SubjectVerificationJury.PetVerdict? {
         if (!isAvailable || avatarCrop.width < 32 || avatarCrop.height < 32) return null
         ensureAllStaticPromptVectors()
@@ -3280,12 +3400,14 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
         val bank = cachedPetJuryVecs ?: return null
         val scores = scoreConceptBank(cropVec, bank, cachedPetJurySubVecs, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT)
+        val wildRival = scoreWildAnimalRivalForViews(cropVec, wideVec = null, claimedSpecies = claimedSpecies)
         return SubjectVerificationJury.judgePet(
             tightScores = scores,
             wideScores = null,
             claimed = SubjectVerificationJury.petConceptFor(claimedSpecies),
-            hasLivestockOrZooInScene = false,
-            temperature = juryTemperature
+            hasLivestockOrZooInScene = hasLivestockOrZooInScene,
+            temperature = juryTemperature,
+            wildRival = wildRival
         )
     }
 
@@ -3319,12 +3441,14 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
         val bank = cachedPetJuryVecs ?: return null
         val scores = scoreConceptBank(pooled, bank, cachedPetJurySubVecs, useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT)
+        val wildRival = scoreWildAnimalRivalForViews(pooled, wideVec = null, claimedSpecies = claimedSpecies)
         return SubjectVerificationJury.judgePet(
             tightScores = scores,
             wideScores = null,
             claimed = SubjectVerificationJury.petConceptFor(claimedSpecies),
             hasLivestockOrZooInScene = false,
-            temperature = juryTemperature
+            temperature = juryTemperature,
+            wildRival = wildRival
         )
     }
 
@@ -4675,8 +4799,10 @@ internal class SemanticSearchEngine(private val context: Context) {
                 "this is a photo of a large bear in nature or a zoo"
             ),
             SubjectVerificationJury.PetConcept.MONKEY to listOf(
-                "this is a photo of a monkey, langur, macaque, lemur, baboon, chimpanzee, orangutan, gorilla, gibbon, or ape primate",
-                "this is a photo of wild monkeys or apes climbing on branches or in a zoo enclosure"
+                "this is a photo of a monkey, macaque, baboon, capuchin, marmoset, or langur",
+                "this is a photo of a lemur or ring-tailed lemur with a black and white striped tail",
+                "this is a photo of a gorilla, chimpanzee, orangutan, gibbon, or sifaka primate",
+                "this is a photo of a monkey, lemur, or primate resting in a zoo enclosure, wire mesh cage, or hammock"
             ),
             SubjectVerificationJury.PetConcept.FARM_ANIMAL to listOf(
                 "this is a photo of cows, cattle, or sheep grazing in a pasture",
@@ -4684,8 +4810,12 @@ internal class SemanticSearchEngine(private val context: Context) {
                 "this is a photo of a mountain goat, ibex, or horned goat on rocks or a hillside"
             ),
             SubjectVerificationJury.PetConcept.WILD_ZOO_ANIMAL to listOf(
-                "this is a photo of a wild wolf, fox, coyote, raccoon, squirrel, hedgehog, or otter in nature",
-                "this is a photo of a wild tiger, lion, leopard, lynx, deer, elephant, zebra, or giraffe in a zoo or nature"
+                "this is a photo of a wild wolf, fox, coyote, hyena, or african wild dog",
+                "this is a photo of a wild raccoon, red panda, meerkat, otter, ferret, coati, skunk, or badger",
+                "this is a photo of a wild squirrel, chipmunk, marmot, prairie dog, capybara, beaver, porcupine, or hedgehog",
+                "this is a photo of a wild tiger, lion, leopard, cheetah, lynx, bobcat, serval, caracal, or cougar",
+                "this is a photo of a zoo mammal such as a deer, elephant, zebra, giraffe, kangaroo, koala, sloth, wombat, or hippo",
+                "this is a photo of a wild animal inside a zoo wire mesh cage, fence enclosure, glass exhibit, or wildlife park"
             ),
             SubjectVerificationJury.PetConcept.TOY_OR_STATUE to listOf(
                 "this is a photo of a stuffed plush teddy bear or plush dog or cat toy",
@@ -4846,6 +4976,14 @@ internal class SemanticSearchEngine(private val context: Context) {
             return out
         }
 
+        private val HOUSEHOLD_PET_TAGGER_LABELS: Set<String> = setOf(
+            "Dog", "Cat", "Rabbit", "Guinea Pig", "Hamster", "Parrot", "Budgie", "Cockatiel"
+        )
+
+        private val WHOLE_SCENE_MIMIC_WILD_LABELS: Set<String> = setOf(
+            "Wolf", "Fox", "Hyena", "Lynx", "Leopard", "Tiger", "Lion", "Cheetah", "Cougar"
+        )
+
         private val ANIMAL_TAGGER_SPECS: List<Pair<String, String>> = listOf(
             "Dog" to "this is a photo of a dog or puppy",
             "Cat" to "this is a photo of a cat or kitten",
@@ -4893,16 +5031,27 @@ internal class SemanticSearchEngine(private val context: Context) {
             "Tiger" to "this is a photo of a tiger",
             "Leopard" to "this is a photo of a leopard or jaguar",
             "Cheetah" to "this is a photo of a cheetah",
+            "Lynx" to "this is a photo of a wild lynx, bobcat, caracal, serval, or ocelot wildcat",
+            "Cougar" to "this is a photo of a mountain lion, cougar, or puma wild cat",
             "Wolf" to "this is a photo of a wild wolf or coyote",
             "Fox" to "this is a photo of a fox",
-            "Monkey" to "this is a photo of a monkey, macaque, baboon, or lemur",
+            "Hyena" to "this is a photo of a spotted hyena or african wild dog",
+            "Monkey" to "this is a photo of a monkey, capuchin, marmoset, macaque, baboon, langur, gibbon, or sifaka",
+            "Lemur" to "this is a photo of a lemur or ring-tailed lemur with a striped tail",
             "Gorilla" to "this is a photo of a gorilla, chimpanzee, or orangutan ape",
+            "Red Panda" to "this is a photo of a red panda mammal",
             "Kangaroo" to "this is a photo of a kangaroo or wallaby",
             "Koala" to "this is a photo of a koala",
+            "Wombat" to "this is a photo of a wombat or quokka marsupial",
             "Sloth" to "this is a photo of a sloth",
+            "Tapir" to "this is a photo of a tapir or anteater zoo mammal",
             "Meerkat" to "this is a photo of a meerkat",
             "Otter" to "this is a photo of an otter",
             "Raccoon" to "this is a photo of a raccoon",
+            "Coati" to "this is a photo of a coati, mongoose, civet, or ringtail mammal",
+            "Skunk" to "this is a photo of a black and white striped skunk",
+            "Capybara" to "this is a photo of a capybara giant rodent",
+            "Prairie Dog" to "this is a photo of a prairie dog, marmot, or groundhog",
             "Squirrel" to "this is a photo of a squirrel or chipmunk",
             "Hedgehog" to "this is a photo of a hedgehog",
             "Beaver" to "this is a photo of a beaver or badger",
