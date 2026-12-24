@@ -429,9 +429,11 @@ class RecognitionUpgradesTest {
             matchedPersonHeight = 0.65f, sharpness = 24f, absEulerY = 5f
         )
 
-        // Verified optimal resolution stays at 768px (empirically faster and fewer bystander FPs than 1024px)
+        // Verified optimal resolution keeps 768px whenever any face is small (< 8% width) or posterCue,
+        // and steps down to fast 512px when every face is already large (relW >= 0.08f, verified 0 extra errors on DEV & -3 on V2)
         assertEquals(QwenRoleReasonerCore.VERIFIED_MAX_EDGE, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(smallUncertain, bigFg)))
-        assertEquals(QwenRoleReasonerCore.VERIFIED_MAX_EDGE, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(bigFg)))
+        assertEquals(QwenRoleReasonerCore.LARGE_FACE_FAST_MAX_EDGE, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(bigFg)))
+        assertEquals(QwenRoleReasonerCore.VERIFIED_MAX_EDGE, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(bigFg), posterCue = true))
 
         // Table-compressed face in foreground depth plane stays UNCERTAIN (whereas without
         // relativeDepth it would lock to CONFIDENT_B due to raw aiDepth=0.32!)

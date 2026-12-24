@@ -122,7 +122,29 @@ class AiClusterAuditExporterTest {
                 bgFaceCountsByItem = mapOf("i5" to 2),
                 mediaByItemId = media,
                 clusterCandidates = candidates,
-                rejectedPairs = emptySet()
+                rejectedPairs = emptySet(),
+                qwenReviewedRows = listOf(
+                    AiClusterAuditExporter.QwenReviewAuditEntry(
+                        itemId = "i5",
+                        updatedAtEpochMs = 1_700_000_500_000L,
+                        inferenceMs = 1280L,
+                        seededFromLibrary = true,
+                        posterCue = false,
+                        faces = listOf(
+                            AiClusterAuditExporter.QwenReviewFaceAudit(
+                                faceIndex = 0,
+                                somNumber = 1,
+                                gate = "UNCERTAIN",
+                                beforePrimary = false,
+                                relW = 0.14f,
+                                pSubject = 0.94f,
+                                appliedDecision = "RESCUE_TO_PRIMARY"
+                            )
+                        )
+                    )
+                ),
+                qwenPendingCount = 2,
+                qwenSkippedCount = 7
             )
         )
 
@@ -133,13 +155,16 @@ class AiClusterAuditExporterTest {
         for (key in listOf(
             "\"meta\"", "\"clusterSummary\"", "\"clusters\"", "\"mergePromptsAudit\"",
             "\"unclusteredSameOutingPairs\"", "\"petsAudit\"", "\"suspiciousPaintings\"",
-            "\"suspiciousCrowdBystanders\"", "\"potentialIgnoredFaces\""
+            "\"suspiciousCrowdBystanders\"", "\"potentialIgnoredFaces\"", "\"qwenReviewsAudit\""
         )) {
             assertTrue("Missing JSON section $key", json.contains(key))
         }
         assertTrue(json.contains("\"museum_1.jpg\""))
         assertTrue(json.contains("\"parade_2.jpg\""))
         assertTrue(json.contains("\"missed_selfie.jpg\""))
+        assertTrue(json.contains("\"totalRescued\":1"))
+        assertTrue(json.contains("\"medianInferenceMs\":1280"))
+        assertTrue(json.contains("\"RESCUE_TO_PRIMARY\""))
         assertFalse("Must never dump raw embedding blobs", json.contains("embeddingBlob"))
     }
 }

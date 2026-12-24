@@ -34,6 +34,7 @@ object AiClusterAuditExporter {
     private const val MAX_SUSPICIOUS_PAINTINGS = 100
     private const val MAX_SUSPICIOUS_CROWD_BYSTANDERS = 100
     private const val MAX_IGNORED_FACE_CANDIDATES = 120
+    private const val MAX_QWEN_REVIEWS_EXPORTED = 200
     private const val SAME_OUTING_WINDOW_MS = 30L * 60L * 1000L
 
     private val PAINTING_KEYWORDS = listOf(
@@ -58,6 +59,25 @@ object AiClusterAuditExporter {
         val parentId: String
     )
 
+    data class QwenReviewFaceAudit(
+        val faceIndex: Int,
+        val somNumber: Int,
+        val gate: String,
+        val beforePrimary: Boolean,
+        val relW: Float,
+        val pSubject: Float?,
+        val appliedDecision: String?
+    )
+
+    data class QwenReviewAuditEntry(
+        val itemId: String,
+        val updatedAtEpochMs: Long,
+        val inferenceMs: Long?,
+        val seededFromLibrary: Boolean,
+        val posterCue: Boolean,
+        val faces: List<QwenReviewFaceAudit>
+    )
+
     data class AuditExportInput(
         val exportedAtEpochMs: Long,
         val appVersionName: String,
@@ -80,7 +100,10 @@ object AiClusterAuditExporter {
         val bgFaceCountsByItem: Map<String, Int>,
         val mediaByItemId: Map<String, AuditMediaInfo>,
         val clusterCandidates: List<FaceClusteringEngine.ClusterCandidate>,
-        val rejectedPairs: Set<String>
+        val rejectedPairs: Set<String>,
+        val qwenReviewedRows: List<QwenReviewAuditEntry> = emptyList(),
+        val qwenPendingCount: Int = 0,
+        val qwenSkippedCount: Int = 0
     )
 
     data class AiClusterAuditExportResult(
@@ -711,7 +734,70 @@ object AiClusterAuditExporter {
             if (idx < ignoredCandidates.lastIndex) sb.append(',')
             sb.append('\n')
         }
-        sb.append("  ]\n")
+        sb.append("  ],\n")
+
+        // qwenReviewsAudit
+        val exportedReviews = input.qwenReviewedRows.take(MAX_QWEN_REVIEWS_EXPORTED)
+        var totalQwenRescued = 0
+        var totalQwenVetoed = 0
+        val timingsMs = ArrayList<Long>(exportedReviews.size)
+        for (rev in exportedReviews) {
+            rev.inferenceMs?.takeIf { it > 0L }?.let { timingsMs.add(it) }
+            for (rf in rev.faces) {
+                when (rf.appliedDecision) {
+                    QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY.name -> totalQwenRescued++
+                    QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER.name -> totalQwenVetoed++
+                }
+            }
+        }
+        timingsMs.sort()
+        val medianInfMs = if (timingsMs.isEmpty()) 0L else timingsMs[timingsMs.size / 2]
+        val meanInfMs = if (timingsMs.isEmpty()) 0L else timingsMs.sum() / timingsMs.size
+        sb.append("  \"qwenReviewsAudit\": {\"summary\":{")
+            .append("\"reviewedCount\":").append(input.qwenReviewedRows.size)
+            .append(",\"pendingCount\":").append(input.qwenPendingCount)
+            .append(",\"skippedCount\":").append(input.qwenSkippedCount)
+            .append(",\"totalRescued\":").append(totalQwenRescued)
+            .append(",\"totalVetoed\":").append(totalQwenVetoed)
+            .append(",\"medianInferenceMs\":").append(medianInfMs)
+            .append(",\"meanInferenceMs\":").append(meanInfMs)
+            .append("},\"reviews\":[\n")
+        exportedReviews.forEachIndexed { idx, rev ->
+            val m = input.mediaByItemId[rev.itemId]
+            val rescuedInPhoto = rev.faces.count {
+                it.appliedDecision == QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY.name
+            }
+            val vetoedInPhoto = rev.faces.count {
+                it.appliedDecision == QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER.name
+            }
+            sb.append("    {")
+                .append("\"itemId\":").append(q(rev.itemId))
+                .append(",\"fileName\":").append(q(m?.fileName.orEmpty()))
+                .append(",\"updatedAtEpochMs\":").append(rev.updatedAtEpochMs)
+                .append(",\"inferenceMs\":").append(rev.inferenceMs ?: -1L)
+                .append(",\"seededFromLibrary\":").append(rev.seededFromLibrary)
+                .append(",\"posterCue\":").append(rev.posterCue)
+                .append(",\"faceCount\":").append(rev.faces.size)
+                .append(",\"rescuedCount\":").append(rescuedInPhoto)
+                .append(",\"vetoedCount\":").append(vetoedInPhoto)
+                .append(",\"faces\":[")
+            rev.faces.forEachIndexed { fIdx, rf ->
+                sb.append('{')
+                    .append("\"faceIndex\":").append(rf.faceIndex)
+                    .append(",\"som\":").append(rf.somNumber)
+                    .append(",\"gate\":").append(q(rf.gate))
+                    .append(",\"beforePrimary\":").append(rf.beforePrimary)
+                    .append(",\"relW\":").append(f4(rf.relW))
+                    .append(",\"pSubject\":").append(rf.pSubject?.let { f4(it) } ?: "null")
+                    .append(",\"decision\":").append(rf.appliedDecision?.let { q(it) } ?: "null")
+                    .append('}')
+                if (fIdx < rev.faces.lastIndex) sb.append(',')
+            }
+            sb.append("]}")
+            if (idx < exportedReviews.lastIndex) sb.append(',')
+            sb.append('\n')
+        }
+        sb.append("  ]}\n")
         sb.append("}\n")
 
         return BuiltAuditPayload(

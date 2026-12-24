@@ -2537,15 +2537,22 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val pw = pb.width
                 val ph = pb.height
                 val isHorizontalPerson = pw > ph * 1.15f
+                val touchesOuterLeft = pb.left <= 0.025f
+                val touchesOuterRight = pb.right >= 0.975f
+                val touchesOuterBorder = touchesOuterLeft || touchesOuterRight
                 val headT = if (isHorizontalPerson) {
                     (pb.top - max(ph * 0.24f, pw * 0.14f)).coerceIn(0f, 1f)
                 } else {
                     (pb.top - ph * 0.08f).coerceIn(0f, 1f)
                 }
-                val headB = if (isHorizontalPerson) {
-                    (pb.bottom + max(ph * 0.24f, pw * 0.14f)).coerceIn(headT, 1f)
-                } else {
-                    min(
+                // Short head-and-shoulders / border-clipped YOLO person crops (`ph <= 0.32` or
+                // border-clipped `ph <= 0.40`) already frame ONLY the head+neck; chopping at
+                // `pb.top + max(ph*0.46, pw*0.92)` on tall portrait selfies slices off the mouth/chin!
+                val isShortHeadOnlyPerson = ph <= 0.32f || (touchesOuterBorder && ph <= 0.40f)
+                val headB = when {
+                    isHorizontalPerson -> (pb.bottom + max(ph * 0.24f, pw * 0.14f)).coerceIn(headT, 1f)
+                    isShortHeadOnlyPerson -> (pb.bottom + ph * 0.08f).coerceAtMost(1f)
+                    else -> min(
                         (pb.bottom + ph * 0.06f).coerceAtMost(1f),
                         (pb.top + max(ph * 0.46f, pw * 0.92f)).coerceAtMost(1f)
                     )
@@ -2554,11 +2561,16 @@ class SemanticSegmentationEngine(private val context: Context) {
                     fb.centerX in (pb.left - pw * 0.06f)..(pb.right + pw * 0.06f) &&
                         fb.centerY in headT..(headB + ph * 0.06f)
                 }
-                if (matchingFaces.isEmpty() || owners.none { it.person === p }) {
+                val needsOuterBorderHalfFaceTile =
+                    (touchesOuterLeft && matchingFaces.none { it.left <= 0.05f }) ||
+                        (touchesOuterRight && matchingFaces.none { it.right >= 0.95f })
+                if (matchingFaces.isEmpty() || owners.none { it.person === p } || needsOuterBorderHalfFaceTile) {
+                    val leftPad = if (touchesOuterLeft) pb.left else max(pw * 0.20f, if (touchesOuterBorder) 0.05f else 0f)
+                    val rightPad = if (touchesOuterRight) (1f - pb.right) else max(pw * 0.20f, if (touchesOuterBorder) 0.06f else 0f)
                     addTile(
-                        lNorm = pb.left - pw * 0.20f,
+                        lNorm = pb.left - leftPad,
                         tNorm = headT,
-                        rNorm = pb.right + pw * 0.20f,
+                        rNorm = pb.right + rightPad,
                         bNorm = headB
                     )
                 } else if (matchingFaces.size == 1 && pw >= 0.14f && (pw * imageWidth) >= (ph * imageHeight) * 0.46f) {

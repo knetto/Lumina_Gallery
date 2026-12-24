@@ -384,7 +384,7 @@ class QwenRoleReasonerTest {
         assertEquals(
             QwenRoleReasonerCore.VlmRunAllowance.PauseThermal,
             QwenRoleReasonerCore.VlmThermalPolicy.evaluate(
-                batteryTempTenthsC = 375,
+                batteryTempTenthsC = 385,
                 thermalStatus = 0,
                 isCharging = true,
                 batteryPercent = 90,
@@ -408,7 +408,20 @@ class QwenRoleReasonerTest {
             )
         )
         assertEquals(
-            QwenRoleReasonerCore.VlmRunAllowance.AllowPaced(2_200L),
+            QwenRoleReasonerCore.VlmRunAllowance.AllowPaced(1_200L),
+            QwenRoleReasonerCore.VlmThermalPolicy.evaluate(
+                batteryTempTenthsC = 375,
+                thermalStatus = 0,
+                isCharging = true,
+                batteryPercent = 90,
+                isPowerSaveMode = false,
+                requireCharging = true,
+                availMemBytes = 3_000_000_000L,
+                totalMemBytes = 8_000_000_000L
+            )
+        )
+        assertEquals(
+            QwenRoleReasonerCore.VlmRunAllowance.AllowPaced(500L),
             QwenRoleReasonerCore.VlmThermalPolicy.evaluate(
                 batteryTempTenthsC = 360,
                 thermalStatus = 0,
@@ -421,22 +434,9 @@ class QwenRoleReasonerTest {
             )
         )
         assertEquals(
-            QwenRoleReasonerCore.VlmRunAllowance.AllowPaced(1_200L),
-            QwenRoleReasonerCore.VlmThermalPolicy.evaluate(
-                batteryTempTenthsC = 345,
-                thermalStatus = 0,
-                isCharging = true,
-                batteryPercent = 90,
-                isPowerSaveMode = false,
-                requireCharging = true,
-                availMemBytes = 3_000_000_000L,
-                totalMemBytes = 8_000_000_000L
-            )
-        )
-        assertEquals(
             QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed,
             QwenRoleReasonerCore.VlmThermalPolicy.evaluate(
-                batteryTempTenthsC = 320,
+                batteryTempTenthsC = 350,
                 thermalStatus = 0,
                 isCharging = true,
                 batteryPercent = 90,
@@ -799,5 +799,125 @@ class QwenRoleReasonerTest {
             useVulkanGpu = false
         )
         assertTrue(cpuArgs.containsAll(listOf("-ngl", "0", "--device", "none", "-t", "3", "--port", "8082")))
+        assertFalse(cpuArgs.contains("--cont-batching"))
+
+        val np2Args = QwenRoleReasonerCore.buildServerCommandArgs(
+            serverPath = "/native/libllama_server.so",
+            modelPath = "/models/qwen.gguf",
+            mmprojPath = "/models/mmproj.gguf",
+            port = 8083,
+            threads = 4,
+            useVulkanGpu = true,
+            parallelSlots = 2
+        )
+        assertTrue(np2Args.containsAll(listOf("-np", "2", "-c", "6144", "--cont-batching", "--flash-attn", "auto")))
+        assertFalse(np2Args.contains("--kv-unified"))
+        assertFalse(np2Args.contains("-ctk"))
+    }
+
+    @Test
+    fun recommendedParallelSlots_onlyEnables2SlotsOnHighRamVulkanDevices() {
+        assertEquals(
+            2,
+            QwenRoleReasonerCore.recommendedParallelSlots(
+                totalMemBytes = 12_000_000_000L,
+                availMemBytes = 3_500_000_000L,
+                useVulkanGpu = true
+            )
+        )
+        assertEquals(
+            1,
+            QwenRoleReasonerCore.recommendedParallelSlots(
+                totalMemBytes = 8_000_000_000L,
+                availMemBytes = 3_500_000_000L,
+                useVulkanGpu = true
+            )
+        )
+        assertEquals(
+            1,
+            QwenRoleReasonerCore.recommendedParallelSlots(
+                totalMemBytes = 12_000_000_000L,
+                availMemBytes = 1_900_000_000L,
+                useVulkanGpu = true
+            )
+        )
+        assertEquals(
+            1,
+            QwenRoleReasonerCore.recommendedParallelSlots(
+                totalMemBytes = 12_000_000_000L,
+                availMemBytes = 4_000_000_000L,
+                useVulkanGpu = false
+            )
+        )
+    }
+
+    @Test
+    fun adaptiveResolutionForFaces_uses512OnlyWhenEveryFaceIsLargeAndNotPoster() {
+        val large1 = makeFaceEvidence(0, left = 0.10f, right = 0.25f) // relW = 0.15
+        val large2 = makeFaceEvidence(1, left = 0.50f, right = 0.59f) // relW = 0.09
+        val small = makeFaceEvidence(2, left = 0.70f, right = 0.76f)  // relW = 0.06 (< 0.08)
+
+        assertEquals(512, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, large2), posterCue = false))
+        assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, small), posterCue = false))
+        assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, large2), posterCue = true))
+        assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionForFaces(emptyList(), posterCue = false))
+    }
+
+    @Test
+    fun computeEffectiveReadyCount_breaksChargingSeedInfiniteLoop() {
+        // Real ready rows always take precedence
+        assertEquals(
+            5,
+            QwenRoleReasonerCore.computeEffectiveReadyCount(
+                readyRows = 5,
+                isCharging = true,
+                hasSeedableLibraryPhotos = true,
+                seededZeroThisPass = true
+            )
+        )
+        // Charging with genuinely seedable photos queues 1 continuation pass
+        assertEquals(
+            1,
+            QwenRoleReasonerCore.computeEffectiveReadyCount(
+                readyRows = 0,
+                isCharging = true,
+                hasSeedableLibraryPhotos = true,
+                seededZeroThisPass = false
+            )
+        )
+        // Circuit-breaker: once seeding already yielded 0 rows in this pass, NEVER synthesize ready=1!
+        assertEquals(
+            0,
+            QwenRoleReasonerCore.computeEffectiveReadyCount(
+                readyRows = 0,
+                isCharging = true,
+                hasSeedableLibraryPhotos = true,
+                seededZeroThisPass = true
+            )
+        )
+        // Unplugged -> never synthesize library backfill
+        assertEquals(
+            0,
+            QwenRoleReasonerCore.computeEffectiveReadyCount(
+                readyRows = 0,
+                isCharging = false,
+                hasSeedableLibraryPhotos = true,
+                seededZeroThisPass = false
+            )
+        )
+        assertEquals(0.045f, QwenRoleReasonerCore.SEEDED_MIN_LIBRARY_BACKFILL_REL_WIDTH, 1e-6f)
+    }
+
+    @Test
+    fun payloadSerialization_supportsOptionalInferenceMsBackwardsCompatibly() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacyJson = """{"itemId":"p1","totalFaces":1,"scenePersonCount":1,"hasNoFg":false,"posterCue":false,"faces":[]}"""
+        val decodedLegacy = json.decodeFromString(QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(), legacyJson)
+        assertEquals(null, decodedLegacy.inferenceMs)
+
+        val withMs = decodedLegacy.copy(inferenceMs = 1420L)
+        val encoded = json.encodeToString(QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(), withMs)
+        val roundTripped = json.decodeFromString(QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(), encoded)
+        assertEquals(1420L, roundTripped.inferenceMs)
     }
 }

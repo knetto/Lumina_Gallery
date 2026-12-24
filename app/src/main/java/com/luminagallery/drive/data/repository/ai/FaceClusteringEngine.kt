@@ -4449,6 +4449,28 @@ object FaceClusteringEngine {
         java.lang.Long.bitCount(hashA xor hashB)
 
     /**
+     * Transforms a 64-bit `9×8` horizontal-gradient dHash into the exact dHash of the
+     * horizontally mirrored image (reverses the 8 bits inside each row and inverts each
+     * `>` comparison). Zero allocations, ~10 ns.
+     */
+    fun mirrorHorizontalDHash64(hash: Long): Long {
+        var out = 0L
+        for (row in 0 until 8) {
+            val shift = row * 8
+            val rowBits = ((hash ushr shift) and 0xFFL).toInt()
+            var rev = 0
+            for (bit in 0 until 8) {
+                if ((rowBits and (1 shl bit)) != 0) {
+                    rev = rev or (1 shl (7 - bit))
+                }
+            }
+            val invRev = rev.inv() and 0xFF
+            out = out or (invRev.toLong() shl shift)
+        }
+        return out
+    }
+
+    /**
      * Builds a 3-point micro-window (`t - offset`, `t`, `t + offset`) clamped to `[0, durationMs]`
      * so video keyframe extraction can pick the sharpest non-motion-blurred frame around each
      * target timestamp before running face & pet recognition.
@@ -11078,6 +11100,60 @@ object FaceClusteringEngine {
     }
 
     /**
+     * True when [a] and [b] share a 1-to-1 duplicate or horizontally-mirrored re-save of the
+     * exact same photo (even when EXIF timestamps were stripped or shifted by WhatsApp/Snapchat).
+     * Verifies either perceptual `dHash64` (direct or horizontally mirrored, Hamming <= 6) OR
+     * near-identical SigLIP 2 whole-image scene similarity (`>= 0.96`), AND enforces matching (or
+     * horizontally-mirrored) face-box alignment whenever boxes are present so two siblings in a
+     * duplicated photo NEVER cross-match!
+     */
+    fun hasNearIdenticalPhotoOrMirrorMoment(
+        a: ClusterCandidate,
+        b: ClusterCandidate
+    ): Boolean {
+        if (a.recentMoments.isEmpty() || b.recentMoments.isEmpty()) return false
+        fun boxesAlign(ba: PersonMemoryEngine.FaceBox?, bb: PersonMemoryEngine.FaceBox?, mirrored: Boolean): Boolean {
+            if (ba == null || bb == null || !ba.isValidBox || !bb.isValidBox) return true
+            val ref = if (mirrored) {
+                PersonMemoryEngine.FaceBox(1f - ba.right, ba.top, 1f - ba.left, ba.bottom)
+            } else {
+                ba
+            }
+            return PersonMemoryEngine.computeIoU(ref, bb) >= 0.45f
+        }
+        for (ma in a.recentMoments) {
+            for (mb in b.recentMoments) {
+                val hasBothHash = ma.dHash64 != 0L && mb.dHash64 != 0L
+                if (hasBothHash) {
+                    val directDist = dHashHammingDistance(ma.dHash64, mb.dHash64)
+                    val mirrorDist = dHashHammingDistance(mirrorHorizontalDHash64(ma.dHash64), mb.dHash64)
+                    // Prefer the true orientation: an unflipped duplicate (`directDist <= 6` and
+                    // `directDist <= mirrorDist`) must ONLY match unflipped face boxes so two
+                    // siblings standing symmetrically on left/right NEVER cross-match!
+                    if (directDist <= 6 && directDist <= mirrorDist) {
+                        if (boxesAlign(ma.faceBox, mb.faceBox, mirrored = false)) return true
+                        continue
+                    }
+                    if (mirrorDist <= 6 && mirrorDist + 4 < directDist) {
+                        if (boxesAlign(ma.faceBox, mb.faceBox, mirrored = true)) return true
+                        continue
+                    }
+                }
+                val sa = ma.sceneEmbedding
+                val sb = mb.sceneEmbedding
+                if (sa != null && sb != null && computeSceneSimilarity(sa, sb) >= 0.96f) {
+                    if (boxesAlign(ma.faceBox, mb.faceBox, mirrored = false) ||
+                        boxesAlign(ma.faceBox, mb.faceBox, mirrored = true)
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /**
      * Checks whether [a] and [b] share a photo moment within [maxGapMs] (same outing / burst).
      * Falls back to short date-span overlap when either cluster lacks populated `recentMoments`.
      */
@@ -11637,12 +11713,25 @@ object FaceClusteringEngine {
         val isHuman = a.entityKind == PersonClusterEntity.KIND_HUMAN
         if (isHuman) {
             val arcFace = isArcFace512(a.centroid.size)
+            val exactDuplicateOrMirrorPhoto = arcFace && hasNearIdenticalPhotoOrMirrorMoment(a, b)
             // Protect babies/toddlers: block INFANT_OR_TODDLER <-> STANDARD, legacy low-dim, missing dates,
-            // and > 14-day spans while uniting obvious same-window 512-dim infant (or adjacent infant<->child flicker) splits!
+            // and > 14-day spans while uniting obvious same-window 512-dim infant (or adjacent infant<->child flicker),
+            // verified 1-to-1 / mirrored stripped-EXIF photo copies, and single-face 60s group-burst age flickers!
             if (a.ageBand == FaceAgeBand.INFANT_OR_TODDLER || b.ageBand == FaceAgeBand.INFANT_OR_TODDLER) {
+                if (exactDuplicateOrMirrorPhoto) return true
                 val bothInfant = a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER
                 val adjacentInfantChild = (a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.YOUNG_CHILD) ||
                     (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER)
+                // Ultra-strict STANDARD <-> INFANT_OR_TODDLER single-face burst flicker bridge
+                // (e.g. a cropped adult/teen mis-tagged INFANT_OR_TODDLER in a 3s group burst with
+                // >= 4 shared companions or matching deep body): NEVER allows multi-photo baby clusters!
+                val standardInfantSingleBurstFlicker = arcFace &&
+                    ((a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.STANDARD && a.sampleCount == 1 && b.sampleCount <= 2) ||
+                        (b.ageBand == FaceAgeBand.INFANT_OR_TODDLER && a.ageBand == FaceAgeBand.STANDARD && b.sampleCount == 1 && a.sampleCount <= 2)) &&
+                    a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
+                    hasSameOutingMomentOverlap(a, b, 60_000L, requireSceneConsistency = true) &&
+                    (countSharedCompanions(a, b) >= 4 || bestSameOutingDeepBodySimilarity(a, b) >= 0.74f)
+                if (standardInfantSingleBurstFlicker) return true
                 // Monotonic age check: a child who was already YOUNG_CHILD > 180d before an infant
                 // cluster's latest infant photo cannot merge backwards with a younger sibling's baby photos!
                 if (adjacentInfantChild && a.minPhotoEpochMs > 0L && b.minPhotoEpochMs > 0L) {
@@ -11674,13 +11763,14 @@ object FaceClusteringEngine {
                     a.minPhotoEpochMs > 0L && b.minPhotoEpochMs > 0L &&
                     (standardSpan || sameBurst || chronologicalInfantBridge)
             }
-            // Cross-band STANDARD <-> YOUNG_CHILD: allow user-linked youth prototypes, same-era
-            // (<= 180d) 512-dim ArcFace 1-photo singleton splits, same-outing (<= 2h) splits backed
-            // by scene-consistent moments, OR a single age-flicker singleton matching an established
-            // adult (n >= 10, gated at strict >= 0.605 AdaFace / 0.63 GlintR100 in threshold logic)!
+            // Cross-band STANDARD <-> YOUNG_CHILD: allow user-linked youth prototypes, verified 1-to-1 /
+            // mirrored duplicates, same-era (<= 180d) 512-dim ArcFace 1-photo singleton splits,
+            // same-outing (<= 2h) splits backed by scene-consistent moments, OR a 1-2 photo age-flicker
+            // matching an established adult (n >= 10, gated at strict >= 0.605..0.65 AdaFace in threshold logic)!
             if (a.ageBand != b.ageBand &&
                 (a.ageBand == FaceAgeBand.YOUNG_CHILD || b.ageBand == FaceAgeBand.YOUNG_CHILD)
             ) {
+                if (exactDuplicateOrMirrorPhoto) return true
                 val (stdCluster, childCluster) = if (a.ageBand == FaceAgeBand.STANDARD) a to b else b to a
                 val linkedChildProtos = stdCluster.prototypes.filter {
                     it.ageBand == FaceAgeBand.YOUNG_CHILD && it.embedding.isNotEmpty()
@@ -11696,9 +11786,9 @@ object FaceClusteringEngine {
                 }
                 val sameOutingOverlap = a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
                     hasSameOutingMomentOverlap(a, b, maxGapMs = 2L * 3_600_000L, requireSceneConsistency = true)
-                val establishedAdultSingleChildFlicker = stdCluster.sampleCount >= 10 && childCluster.sampleCount == 1
+                val establishedAdultSmallChildFlicker = stdCluster.sampleCount >= 10 && childCluster.sampleCount <= 2
                 return arcFace && (
-                    establishedAdultSingleChildFlicker ||
+                    establishedAdultSmallChildFlicker ||
                         (a.sampleCount == 1 && b.sampleCount == 1 &&
                             a.minPhotoEpochMs > 0L && b.minPhotoEpochMs > 0L &&
                             areClusterTimeSpansCompatible(
@@ -11711,8 +11801,9 @@ object FaceClusteringEngine {
             }
             // Young child clusters require compatible date spans so different-year siblings stay clean
             // (with a strictly guarded 180–270d chronological boundary bridge when BOTH parents match
-            // and the boundary-era prototypes agree crisply on ArcFace-512!).
+            // and a 1-to-1 / mirrored stripped-EXIF duplicate bypass!).
             if (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.YOUNG_CHILD &&
+                !exactDuplicateOrMirrorPhoto &&
                 !areClusterTimeSpansCompatible(
                     a.minPhotoEpochMs, a.maxPhotoEpochMs,
                     b.minPhotoEpochMs, b.maxPhotoEpochMs,
@@ -11759,13 +11850,20 @@ object FaceClusteringEngine {
         var maxChord = maxChordForThreshold(best)
         if (useChordPrune && dCent - maxRA - maxRB >= maxChord) return -1f
 
+        val exactDupOrMirrorArcFace = isArcFace512(a.centroid.size) && hasNearIdenticalPhotoOrMirrorMoment(a, b)
         val bothInfantArcFace = isArcFace512(a.centroid.size) &&
             a.ageBand == FaceAgeBand.INFANT_OR_TODDLER &&
             b.ageBand == FaceAgeBand.INFANT_OR_TODDLER
         val adjacentInfantChildArcFace = isArcFace512(a.centroid.size) &&
             ((a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.YOUNG_CHILD) ||
                 (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER))
-        val allowInfantProtoCross = bothInfantArcFace || adjacentInfantChildArcFace
+        val standardInfantBurstFlicker = isArcFace512(a.centroid.size) &&
+            ((a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.STANDARD && a.sampleCount == 1 && b.sampleCount <= 2) ||
+                (b.ageBand == FaceAgeBand.INFANT_OR_TODDLER && a.ageBand == FaceAgeBand.STANDARD && b.sampleCount == 1 && a.sampleCount <= 2)) &&
+            a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
+            hasSameOutingMomentOverlap(a, b, 60_000L, requireSceneConsistency = true) &&
+            (countSharedCompanions(a, b) >= 4 || bestSameOutingDeepBodySimilarity(a, b) >= 0.74f)
+        val allowInfantProtoCross = bothInfantArcFace || adjacentInfantChildArcFace || exactDupOrMirrorArcFace || standardInfantBurstFlicker
         val sameOutingCrossStandardChild = isArcFace512(a.centroid.size) &&
             a.ageBand != b.ageBand &&
             (a.ageBand == FaceAgeBand.YOUNG_CHILD || b.ageBand == FaceAgeBand.YOUNG_CHILD) &&
@@ -11773,15 +11871,17 @@ object FaceClusteringEngine {
             a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
             hasSameOutingMomentOverlap(a, b, 2L * 3_600_000L, requireSceneConsistency = true)
         val establishedAdultSingleChildFlicker = isArcFace512(a.centroid.size) &&
-            ((a.ageBand == FaceAgeBand.STANDARD && a.sampleCount >= 10 && b.ageBand == FaceAgeBand.YOUNG_CHILD && b.sampleCount == 1) ||
-                (b.ageBand == FaceAgeBand.STANDARD && b.sampleCount >= 10 && a.ageBand == FaceAgeBand.YOUNG_CHILD && a.sampleCount == 1))
+            ((a.ageBand == FaceAgeBand.STANDARD && a.sampleCount >= 10 && b.ageBand == FaceAgeBand.YOUNG_CHILD && b.sampleCount <= 2) ||
+                (b.ageBand == FaceAgeBand.STANDARD && b.sampleCount >= 10 && a.ageBand == FaceAgeBand.YOUNG_CHILD && a.sampleCount <= 2))
         val allowCrossStandardChild = (isArcFace512(a.centroid.size) &&
             a.sampleCount == 1 && b.sampleCount == 1 &&
             a.ageBand != b.ageBand &&
             (a.ageBand == FaceAgeBand.YOUNG_CHILD || b.ageBand == FaceAgeBand.YOUNG_CHILD) &&
             (a.ageBand == FaceAgeBand.STANDARD || b.ageBand == FaceAgeBand.STANDARD)) ||
             sameOutingCrossStandardChild ||
-            establishedAdultSingleChildFlicker
+            establishedAdultSingleChildFlicker ||
+            exactDupOrMirrorArcFace ||
+            standardInfantBurstFlicker
         val allowChildProtoMatch = adjacentInfantChildArcFace ||
             (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.YOUNG_CHILD) ||
             (a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.YOUNG_CHILD && a.prototypes.any { it.ageBand == FaceAgeBand.YOUNG_CHILD }) ||
@@ -12026,13 +12126,20 @@ object FaceClusteringEngine {
     private fun hasAnyCompatibleAutoConsolidationProtoPair(a: ClusterCandidate, b: ClusterCandidate): Boolean {
         val pa = if (a.prototypes.isNotEmpty()) a.prototypes else listOf(FacePrototype(a.centroid, a.ageBand))
         val pb = if (b.prototypes.isNotEmpty()) b.prototypes else listOf(FacePrototype(b.centroid, b.ageBand))
+        val exactDupOrMirrorArcFace = isArcFace512(a.centroid.size) && hasNearIdenticalPhotoOrMirrorMoment(a, b)
         val bothInfantArcFace = isArcFace512(a.centroid.size) &&
             a.ageBand == FaceAgeBand.INFANT_OR_TODDLER &&
             b.ageBand == FaceAgeBand.INFANT_OR_TODDLER
         val adjacentInfantChildArcFace = isArcFace512(a.centroid.size) &&
             ((a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.YOUNG_CHILD) ||
                 (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.INFANT_OR_TODDLER))
-        val allowInfantProtoCross = bothInfantArcFace || adjacentInfantChildArcFace
+        val standardInfantBurstFlicker = isArcFace512(a.centroid.size) &&
+            ((a.ageBand == FaceAgeBand.INFANT_OR_TODDLER && b.ageBand == FaceAgeBand.STANDARD && a.sampleCount == 1 && b.sampleCount <= 2) ||
+                (b.ageBand == FaceAgeBand.INFANT_OR_TODDLER && a.ageBand == FaceAgeBand.STANDARD && b.sampleCount == 1 && a.sampleCount <= 2)) &&
+            a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
+            hasSameOutingMomentOverlap(a, b, 60_000L, requireSceneConsistency = true) &&
+            (countSharedCompanions(a, b) >= 4 || bestSameOutingDeepBodySimilarity(a, b) >= 0.74f)
+        val allowInfantProtoCross = bothInfantArcFace || adjacentInfantChildArcFace || exactDupOrMirrorArcFace || standardInfantBurstFlicker
         val sameOutingCrossStandardChild = isArcFace512(a.centroid.size) &&
             a.ageBand != b.ageBand &&
             (a.ageBand == FaceAgeBand.YOUNG_CHILD || b.ageBand == FaceAgeBand.YOUNG_CHILD) &&
@@ -12040,15 +12147,17 @@ object FaceClusteringEngine {
             a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
             hasSameOutingMomentOverlap(a, b, 2L * 3_600_000L, requireSceneConsistency = true)
         val establishedAdultSingleChildFlicker = isArcFace512(a.centroid.size) &&
-            ((a.ageBand == FaceAgeBand.STANDARD && a.sampleCount >= 10 && b.ageBand == FaceAgeBand.YOUNG_CHILD && b.sampleCount == 1) ||
-                (b.ageBand == FaceAgeBand.STANDARD && b.sampleCount >= 10 && a.ageBand == FaceAgeBand.YOUNG_CHILD && a.sampleCount == 1))
+            ((a.ageBand == FaceAgeBand.STANDARD && a.sampleCount >= 10 && b.ageBand == FaceAgeBand.YOUNG_CHILD && b.sampleCount <= 2) ||
+                (b.ageBand == FaceAgeBand.STANDARD && b.sampleCount >= 10 && a.ageBand == FaceAgeBand.YOUNG_CHILD && a.sampleCount <= 2))
         val allowCrossStandardChild = (isArcFace512(a.centroid.size) &&
             a.sampleCount == 1 && b.sampleCount == 1 &&
             a.ageBand != b.ageBand &&
             (a.ageBand == FaceAgeBand.YOUNG_CHILD || b.ageBand == FaceAgeBand.YOUNG_CHILD) &&
             (a.ageBand == FaceAgeBand.STANDARD || b.ageBand == FaceAgeBand.STANDARD)) ||
             sameOutingCrossStandardChild ||
-            establishedAdultSingleChildFlicker
+            establishedAdultSingleChildFlicker ||
+            exactDupOrMirrorArcFace ||
+            standardInfantBurstFlicker
         val allowChildProtoMatch = adjacentInfantChildArcFace ||
             (a.ageBand == FaceAgeBand.YOUNG_CHILD && b.ageBand == FaceAgeBand.YOUNG_CHILD) ||
             (a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.YOUNG_CHILD && a.prototypes.any { it.ageBand == FaceAgeBand.YOUNG_CHILD }) ||
@@ -12162,11 +12271,28 @@ object FaceClusteringEngine {
                 val youthModelDelta = if (isHuman) {
                     pairYouthCosineDelta(target.centroid.size, target.embeddingModelVersion, source.embeddingModelVersion)
                 } else 0f
-                val threshold = when {
+                val exactDupOrMirrorPair = arcFace && hasNearIdenticalPhotoOrMirrorMoment(target, source)
+                val baseThreshold = when {
                     !isHuman -> PetRecognitionEngine.autoConsolidateThresholdFor(
                         target.centroid.size,
                         PetRecognitionEngine.PetSpecies.fromEntityKind(target.entityKind)
                     )
+                    (target.ageBand == FaceAgeBand.INFANT_OR_TODDLER && source.ageBand == FaceAgeBand.STANDARD) ||
+                        (source.ageBand == FaceAgeBand.INFANT_OR_TODDLER && target.ageBand == FaceAgeBand.STANDARD) -> {
+                        val isBurstFlicker =
+                            ((target.ageBand == FaceAgeBand.INFANT_OR_TODDLER && target.sampleCount == 1 && source.sampleCount <= 2) ||
+                                (source.ageBand == FaceAgeBand.INFANT_OR_TODDLER && source.sampleCount == 1 && target.sampleCount <= 2)) &&
+                                target.recentMoments.isNotEmpty() && source.recentMoments.isNotEmpty() &&
+                                hasSameOutingMomentOverlap(target, source, 60_000L, requireSceneConsistency = true) &&
+                                (countSharedCompanions(target, source) >= 4 || bestSameOutingDeepBodySimilarity(target, source) >= 0.74f)
+                        when {
+                            isBurstFlicker &&
+                                hasSameOutingMomentOverlap(target, source, 30_000L, requireSceneConsistency = true) &&
+                                countSharedCompanions(target, source) >= 5 -> 0.49f + youthModelDelta
+                            isBurstFlicker -> 0.56f + youthModelDelta
+                            else -> 0.74f + youthModelDelta
+                        }
+                    }
                     (target.ageBand == FaceAgeBand.INFANT_OR_TODDLER && source.ageBand == FaceAgeBand.INFANT_OR_TODDLER) ||
                         (target.ageBand == FaceAgeBand.INFANT_OR_TODDLER && source.ageBand == FaceAgeBand.YOUNG_CHILD) ||
                         (target.ageBand == FaceAgeBand.YOUNG_CHILD && source.ageBand == FaceAgeBand.INFANT_OR_TODDLER) ->
@@ -12174,6 +12300,8 @@ object FaceClusteringEngine {
                             hasSameOutingMomentOverlap(target, source, 30_000L, requireSceneConsistency = true)
                         ) {
                             0.58f + youthModelDelta
+                        } else if (exactDupOrMirrorPair) {
+                            0.74f + youthModelDelta
                         } else {
                             ARCFACE_AUTO_CONSOLIDATE_INFANT_SAME_WINDOW_THRESHOLD + youthModelDelta
                         }
@@ -12198,6 +12326,16 @@ object FaceClusteringEngine {
                             }
                             !hasLinkedChildProto && arcFace && stdC.sampleCount >= 10 && childC.sampleCount == 1 ->
                                 0.63f + youthModelDelta
+                            !hasLinkedChildProto && arcFace && stdC.sampleCount >= 10 && childC.sampleCount == 2 -> {
+                                val tightChildSpan = childC.minPhotoEpochMs > 0L && childC.maxPhotoEpochMs > 0L &&
+                                    (childC.maxPhotoEpochMs - childC.minPhotoEpochMs) <= 24L * 3_600_000L
+                                if (tightChildSpan || countSharedCompanions(target, source) >= 2) {
+                                    0.60f + youthModelDelta
+                                } else {
+                                    0.65f + youthModelDelta
+                                }
+                            }
+                            !hasLinkedChildProto && arcFace && exactDupOrMirrorPair -> 0.68f + youthModelDelta
                             !hasLinkedChildProto && arcFace -> ARCFACE_AUTO_CONSOLIDATE_ADULT_CHILD_SAME_ERA_THRESHOLD + youthModelDelta
                             arcFace && target.sampleCount >= 2 && source.sampleCount >= 2 -> ARCFACE_AUTO_CONSOLIDATE_CHILD_MULTI_THRESHOLD + youthModelDelta
                             arcFace -> ARCFACE_AUTO_CONSOLIDATE_CHILD_SINGLE_THRESHOLD + youthModelDelta
@@ -12223,6 +12361,18 @@ object FaceClusteringEngine {
                         if (arcFace) ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD + adultModelDelta else AUTO_CONSOLIDATE_MULTI_THRESHOLD
                     else ->
                         if (arcFace) ARCFACE_AUTO_CONSOLIDATE_SINGLE_THRESHOLD + adultModelDelta else AUTO_CONSOLIDATE_SINGLE_THRESHOLD
+                }
+                val threshold = if (isHuman && exactDupOrMirrorPair) {
+                    val dupCap = when {
+                        target.ageBand == FaceAgeBand.INFANT_OR_TODDLER || source.ageBand == FaceAgeBand.INFANT_OR_TODDLER ->
+                            0.74f + youthModelDelta
+                        target.ageBand.isYouth || source.ageBand.isYouth ->
+                            0.68f + youthModelDelta
+                        else -> ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD + adultModelDelta
+                    }
+                    min(baseThreshold, dupCap)
+                } else {
+                    baseThreshold
                 }
 
                 // If matching primarily via a sub-prototype (e.g. cosplay/glasses or pet pose prototype),

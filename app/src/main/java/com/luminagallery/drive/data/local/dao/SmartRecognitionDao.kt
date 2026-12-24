@@ -736,6 +736,12 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM pending_vlm_role_reviews WHERE status = 1 AND payloadJson LIKE '%\"appliedDecision\":\"%' ORDER BY updatedAtEpochMs DESC LIMIT :limit")
     suspend fun getVlmReviewsWithChanges(limit: Int): List<PendingVlmRoleReviewEntity>
 
+    @Query("SELECT * FROM pending_vlm_role_reviews WHERE status = 1 ORDER BY updatedAtEpochMs DESC LIMIT :limit")
+    suspend fun getReviewedVlmRowsForAudit(limit: Int): List<PendingVlmRoleReviewEntity>
+
+    @Query("SELECT COUNT(*) FROM pending_vlm_role_reviews WHERE status = :status")
+    suspend fun countVlmReviewsByStatus(status: Int): Int
+
     /** Indexed photos with a skipped background face that Qwen has never looked at, newest first.
      *  Includes `faceCount == 0` photos so cases where ALL true subjects were demoted still get reviewed! */
     @Query(

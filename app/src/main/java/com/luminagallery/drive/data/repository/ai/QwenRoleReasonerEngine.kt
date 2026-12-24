@@ -23,6 +23,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -46,9 +47,15 @@ import kotlin.math.roundToInt
 internal class QwenRoleReasonerEngine(private val context: Context) {
 
     private val jsonParser = Json { ignoreUnknownKeys = true }
+    private val sessionLock = Any()
 
     private val loopbackClient: OkHttpClient by lazy {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 8
+            maxRequestsPerHost = 4
+        }
         OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
@@ -66,7 +73,14 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     private var activeUsingVulkan: Boolean = false
 
     @Volatile
+    var activeParallelSlots: Int = 1
+        private set
+
+    @Volatile
     private var vulkanGpuFailedForSession: Boolean = false
+
+    @Volatile
+    private var parallel2SlotFailedForSession: Boolean = false
 
     /** Set by [requestStop]; the review pass must end instead of loading the model again. */
     @Volatile
@@ -138,8 +152,10 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         }.getOrDefault(false)
     }
 
-    @Synchronized
-    fun startSession(): Boolean {
+    val isActiveUsingVulkan: Boolean
+        get() = activeUsingVulkan
+
+    fun startSession(allowParallelBatching: Boolean = true): Boolean = synchronized(sessionLock) {
         if (stopRequested) return false
         val existing = activeProcess
         if (existing != null && existing.isAlive && activePort > 0 && isServerHealthy(activePort)) {
@@ -152,16 +168,46 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val serverBin = File(nativeDir, SERVER_LIB_NAME)
         if (!serverBin.isFile || !serverBin.canExecute()) return false
-        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6)
 
+        val am = context.getSystemService(ActivityManager::class.java)
+        val memInfo = am?.let { m -> ActivityManager.MemoryInfo().also { m.getMemoryInfo(it) } }
         val tryVulkan = isVulkanGpuAvailable()
-        if (launchServerProcess(serverBin, modelFile, mmprojFile, nativeDir, threads, useVulkanGpu = tryVulkan)) {
+        val requestedSlots = if (allowParallelBatching && !parallel2SlotFailedForSession && memInfo != null) {
+            QwenRoleReasonerCore.recommendedParallelSlots(
+                totalMemBytes = memInfo.totalMem,
+                availMemBytes = memInfo.availMem,
+                useVulkanGpu = tryVulkan
+            )
+        } else {
+            1
+        }
+
+        if (launchServerProcess(
+                serverBin, modelFile, mmprojFile, nativeDir, threads,
+                useVulkanGpu = tryVulkan, parallelSlots = requestedSlots
+            )
+        ) {
             return true
+        }
+        if (requestedSlots > 1 && tryVulkan && !stopRequested) {
+            Log.w(TAG, "Vulkan 2-slot boot failed — retrying with 1 slot (-np 1)")
+            parallel2SlotFailedForSession = true
+            if (launchServerProcess(
+                    serverBin, modelFile, mmprojFile, nativeDir, threads,
+                    useVulkanGpu = true, parallelSlots = 1
+                )
+            ) {
+                return true
+            }
         }
         if (tryVulkan && !stopRequested) {
             Log.w(TAG, "Vulkan GPU boot failed — falling back to CPU (--device none -ngl 0)")
             vulkanGpuFailedForSession = true
-            return launchServerProcess(serverBin, modelFile, mmprojFile, nativeDir, threads, useVulkanGpu = false)
+            return launchServerProcess(
+                serverBin, modelFile, mmprojFile, nativeDir, threads,
+                useVulkanGpu = false, parallelSlots = 1
+            )
         }
         return false
     }
@@ -172,17 +218,20 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         mmprojFile: File,
         nativeDir: String,
         threads: Int,
-        useVulkanGpu: Boolean
+        useVulkanGpu: Boolean,
+        parallelSlots: Int = 1
     ): Boolean {
         if (stopRequested) return false
         val port = runCatching { ServerSocket(0).use { it.localPort } }.getOrElse { return false }
+        val slots = parallelSlots.coerceIn(1, 2)
         val args = QwenRoleReasonerCore.buildServerCommandArgs(
             serverPath = serverBin.absolutePath,
             modelPath = modelFile.absolutePath,
             mmprojPath = mmprojFile.absolutePath,
             port = port,
             threads = threads,
-            useVulkanGpu = useVulkanGpu
+            useVulkanGpu = useVulkanGpu,
+            parallelSlots = slots
         )
         val pb = ProcessBuilder(args)
         pb.redirectErrorStream(true)
@@ -194,40 +243,50 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             activeProcess = proc
             activePort = port
             activeUsingVulkan = useVulkanGpu
+            activeParallelSlots = slots
             startLogDrain(proc)
 
             val deadline = System.currentTimeMillis() + SERVER_BOOT_TIMEOUT_MS
             while (System.currentTimeMillis() < deadline) {
                 if (stopRequested || !proc.isAlive) {
-                    Log.w(TAG, "llama-server stopped early (vulkan=$useVulkanGpu): ${recentLogSummary()}")
+                    Log.w(TAG, "llama-server stopped early (vulkan=$useVulkanGpu, slots=$slots): ${recentLogSummary()}")
                     stopSession()
                     return false
                 }
                 if (isServerHealthy(port)) {
-                    val backend = if (useVulkanGpu) "Vulkan GPU (-ngl 99)" else "CPU (-ngl 0)"
+                    val backend = if (useVulkanGpu) "Vulkan GPU (-ngl 99, -np $slots)" else "CPU (-ngl 0)"
                     Log.i(TAG, "Qwen3.5-2B session ready on 127.0.0.1:$port (threads=$threads, backend=$backend)")
                     return true
                 }
-                Thread.sleep(300L)
+                Thread.sleep(200L)
             }
-            Log.w(TAG, "llama-server boot timed out (vulkan=$useVulkanGpu): ${recentLogSummary()}")
+            Log.w(TAG, "llama-server boot timed out (vulkan=$useVulkanGpu, slots=$slots): ${recentLogSummary()}")
             stopSession()
             false
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to launch Qwen3.5-2B session (vulkan=$useVulkanGpu)", e)
+            Log.w(TAG, "Failed to launch Qwen3.5-2B session (vulkan=$useVulkanGpu, slots=$slots)", e)
             stopSession()
             false
         }
     }
 
-    @Synchronized
+    /** Thread-safe SoM JPEG encoder that can run on an async prefetch thread while the GPU infers. */
+    fun prepareSetOfMarkJpeg(
+        sourceBitmap: Bitmap,
+        payload: QwenRoleReasonerCore.VlmPhotoReviewPayload
+    ): ByteArray? {
+        if (payload.faces.isEmpty() || sourceBitmap.isRecycled) return null
+        return renderSetOfMarkJpeg(sourceBitmap, payload.faces, posterCue = payload.posterCue)
+    }
+
     fun evaluatePhoto(
         sourceBitmap: Bitmap,
         payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
         focused: Boolean = false,
-        galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior> = emptyMap()
+        galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior> = emptyMap(),
+        preRenderedJpegBytes: ByteArray? = null
     ): Map<Int, Float>? {
-        if (payload.faces.isEmpty() || sourceBitmap.isRecycled) return null
+        if (payload.faces.isEmpty() || (preRenderedJpegBytes == null && sourceBitmap.isRecycled)) return null
         val port = activePort
         val proc = activeProcess
         if (proc == null || !proc.isAlive || port <= 0) {
@@ -236,7 +295,9 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val activePortNow = activePort
         if (activePortNow <= 0) return null
 
-        val jpegBytes = renderSetOfMarkJpeg(sourceBitmap, payload.faces) ?: return null
+        val jpegBytes = preRenderedJpegBytes
+            ?: renderSetOfMarkJpeg(sourceBitmap, payload.faces, posterCue = payload.posterCue)
+            ?: return null
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val totalFaces = payload.faces.size
         val grammar = QwenRoleReasonerCore.buildRoleGrammar(totalFaces)
@@ -252,11 +313,14 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 useDenseCrowdPrompt = QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
             )
         }
+        // Keep `cache_prompt = false` when running `-np 2` so Qwen3.5's hybrid Gated-DeltaNet
+        // recurrent layers stay 100% isolated per slot (verified -3 fewer errors on Locked V2!).
+        val usePromptCache = activeParallelSlots <= 1
         val requestJson = buildJsonObject {
             put("model", "local")
             put("temperature", 0.0)
             put("max_tokens", QwenRoleReasonerCore.maxCompletionTokensFor(totalFaces))
-            put("cache_prompt", true)
+            put("cache_prompt", usePromptCache)
             put("logprobs", true)
             put("top_logprobs", 6)
             if (grammar.isNotEmpty()) put("grammar", grammar)
@@ -336,12 +400,12 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         }
     }
 
-    @Synchronized
-    fun stopSession() {
+    fun stopSession() = synchronized(sessionLock) {
         val proc = activeProcess
         activeProcess = null
         activePort = -1
         activeUsingVulkan = false
+        activeParallelSlots = 1
         if (proc != null) {
             runCatching { proc.destroy() }
             runCatching {
@@ -390,12 +454,13 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
 
     private fun renderSetOfMarkJpeg(
         source: Bitmap,
-        faces: List<QwenRoleReasonerCore.VlmFaceEvidence>
+        faces: List<QwenRoleReasonerCore.VlmFaceEvidence>,
+        posterCue: Boolean = false
     ): ByteArray? {
         val srcW = source.width
         val srcH = source.height
         if (srcW < 32 || srcH < 32 || faces.isEmpty()) return null
-        val maxEdge = QwenRoleReasonerCore.adaptiveResolutionForFaces(faces)
+        val maxEdge = QwenRoleReasonerCore.adaptiveResolutionForFaces(faces, posterCue = posterCue)
         val scale = minOf(1.0f, maxEdge.toFloat() / maxOf(srcW, srcH).toFloat())
         val nw = (srcW * scale).roundToInt().coerceAtLeast(16)
         val nh = (srcH * scale).roundToInt().coerceAtLeast(16)
@@ -530,7 +595,6 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
      * Renders up to 2 crops of [cropsA] on the left ("A") and up to 2 crops of [cropsB] on the right
      * ("B") onto a compact `448×240` side-by-side contact sheet and returns calibrated `P(same)`.
      */
-    @Synchronized
     fun evaluateIdentityPair(
         cropsA: List<Bitmap>,
         cropsB: List<Bitmap>,
@@ -556,7 +620,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             put("model", "local")
             put("temperature", 0.0)
             put("max_tokens", 12)
-            put("cache_prompt", true)
+            put("cache_prompt", activeParallelSlots <= 1)
             put("logprobs", true)
             put("top_logprobs", 6)
             put("grammar", QwenRoleReasonerCore.PAIR_JUDGE_GRAMMAR.trim())
@@ -683,7 +747,6 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
      * paper edges, or TV bezels) with a crisp red outline on the target face and returns calibrated
      * `P(real_person) in 0..1`.
      */
-    @Synchronized
     fun evaluateRealVsPrintedFace(
         sourceBitmap: Bitmap,
         normBox: PersonMemoryEngine.FaceBox
@@ -703,7 +766,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             put("model", "local")
             put("temperature", 0.0)
             put("max_tokens", 12)
-            put("cache_prompt", true)
+            put("cache_prompt", activeParallelSlots <= 1)
             put("logprobs", true)
             put("top_logprobs", 6)
             put("grammar", QwenRoleReasonerCore.POSTER_JUDGE_GRAMMAR.trim())

@@ -298,9 +298,11 @@ internal object SubjectVerificationJury {
         nonFaceObjectCos: Float,
         isSigLip2: Boolean,
         faceMeshConfirmed: Boolean,
-        isMaskedOrOccluded: Boolean = false
+        isMaskedOrOccluded: Boolean = false,
+        strongClearFaceCorroborated: Boolean = false
     ): Boolean {
         if (!realHumanCos.isFinite() || !nonFaceObjectCos.isFinite()) return false
+        if (strongClearFaceCorroborated) return false
         return if (isSigLip2) {
             (!isMaskedOrOccluded && !faceMeshConfirmed && nonFaceObjectCos >= realHumanCos - 0.002f) ||
                 (!isMaskedOrOccluded && nonFaceObjectCos >= realHumanCos + 0.002f && nonFaceObjectCos >= 0.095f) ||
@@ -1467,31 +1469,28 @@ internal object SubjectVerificationJury {
     }
 
     const val MIRROR_CROP_SIZE = 24
+    const val MIRROR_WIDE_CROP_SIZE = 32
 
-    /**
-     * A high face score alone could be siblings. Verify the actual reversed texture
-     * of the two portraits, allowing a small translation and different lighting.
-     * Require a better fit flipped than unflipped, even for near-identical faces.
-     */
-    internal fun isMirroredPortrait(a: IntArray, b: IntArray): Boolean {
-        val n = MIRROR_CROP_SIZE
-        if (a.size != n * n || b.size != n * n) return false
-        fun luminance(px: IntArray) = IntArray(px.size) { i ->
-            val c = px[i]
+    private fun mirrorCorrelationPair(a: IntArray, b: IntArray, n: Int, maxShift: Int): Pair<Double, Double> {
+        if (a.size != n * n || b.size != n * n || n <= maxShift * 2 + 2) return -1.0 to -1.0
+        val left = IntArray(a.size) { i ->
+            val c = a[i]
             (77 * (c shr 16 and 255) + 150 * (c shr 8 and 255) + 29 * (c and 255)) shr 8
         }
-        val left = luminance(a)
-        val right = luminance(b)
+        val right = IntArray(b.size) { i ->
+            val c = b[i]
+            (77 * (c shr 16 and 255) + 150 * (c shr 8 and 255) + 29 * (c and 255)) shr 8
+        }
         fun bestCorrelation(flip: Boolean): Double {
             var best = -1.0
-            for (dy in -2..2) for (dx in -2..2) {
+            for (dy in -maxShift..maxShift) for (dx in -maxShift..maxShift) {
                 var sx = 0.0
                 var sy = 0.0
                 var xx = 0.0
                 var yy = 0.0
                 var xy = 0.0
                 var count = 0
-                for (y in 2 until n - 2) for (x in 2 until n - 2) {
+                for (y in maxShift until n - maxShift) for (x in maxShift until n - maxShift) {
                     val u = left[y * n + x].toDouble()
                     val col = if (flip) n - 1 - x else x
                     val v = right[(y + dy) * n + col + dx].toDouble()
@@ -1502,6 +1501,7 @@ internal object SubjectVerificationJury {
                     xy += u * v
                     count++
                 }
+                if (count <= 0) continue
                 val vx = xx - sx * sx / count
                 val vy = yy - sy * sy / count
                 if (min(vx, vy) < count * 64.0) continue
@@ -1510,13 +1510,248 @@ internal object SubjectVerificationJury {
             }
             return best
         }
-        val reversed = bestCorrelation(true)
-        return reversed >= 0.80 && reversed >= bestCorrelation(false) + 0.08
+        return bestCorrelation(true) to bestCorrelation(false)
+    }
+
+    /**
+     * A high face score alone could be siblings. Verify the actual reversed texture
+     * of the two portraits, allowing a small translation and different lighting.
+     * Require a better fit flipped than unflipped, even for near-identical faces.
+     */
+    internal fun isMirroredPortrait(a: IntArray, b: IntArray): Boolean {
+        val (reversed, unflipped) = mirrorCorrelationPair(a, b, MIRROR_CROP_SIZE, maxShift = 2)
+        return reversed >= 0.80 && reversed >= unflipped + 0.08
+    }
+
+    /**
+     * Symmetric-frontal-safe and physical-mirror-capable verifier for attaching two separate faces
+     * in the SAME photo to the SAME person (Option A — keeps both face boxes under one person,
+     * zero duplicate unnamed cluster, zero bogus `cannotLink`).
+     *
+     * Fixes two real mirror misses while staying strictly twin-safe:
+     * 1. Symmetric straight-on frontal mirror filters: a frontal face is naturally left-right
+     *    symmetric (`unflipped ~ 0.85+`), so `reversed >= unflipped + 0.08` on the tight inner face
+     *    crop failed even on an exact mirror copy! Checking the wider `1.8×` head+hair+shoulders
+     *    crop (where hair part, collar, lighting, and background flip) cleanly verifies the mirror.
+     * 2. Real physical mirrors (bathroom/bedroom/gym/elevator mirror with slight angle/scale/lighting
+     *    difference): wider-crop flipped correlation cleanly beats unflipped (`>= +0.08`) together
+     *    with strong AdaFace identity (`>= 0.72` or `>= 0.68` + matching outfit `>= 0.74`).
+     * Identical twins standing side-by-side are NOT horizontally mirror-flipped versions of each
+     * other, so `wideReversed` fails to beat `wideUnflipped` and twins stay strictly separate!
+     */
+    internal fun isVerifiedMirrorFacePair(
+        innerA: IntArray?,
+        innerB: IntArray?,
+        wideA: IntArray?,
+        wideB: IntArray?,
+        sim: Float?,
+        torsoSim: Float = -1f
+    ): Boolean {
+        if (sim == null || sim < 0.68f) return false
+        val (innerRev, innerUnf) = if (innerA != null && innerB != null) {
+            mirrorCorrelationPair(innerA, innerB, MIRROR_CROP_SIZE, maxShift = 2)
+        } else {
+            -1.0 to -1.0
+        }
+        if (innerRev >= 0.80 && innerRev >= innerUnf + 0.08) return true
+        val (wideRev, wideUnf) = if (wideA != null && wideB != null) {
+            mirrorCorrelationPair(wideA, wideB, MIRROR_WIDE_CROP_SIZE, maxShift = 3)
+        } else {
+            -1.0 to -1.0
+        }
+        // Wider head+hair+shoulders+background mirror match (handles symmetric frontal mirror edits
+        // and crisp bathroom/elevator mirrors).
+        if (wideRev >= 0.74 && wideRev >= wideUnf + 0.06) return true
+        // Exact/near-exact symmetric mirror copy even against a plain solid wall.
+        if (sim >= 0.72f && wideRev >= 0.88 && wideRev >= wideUnf + 0.015) return true
+        if (sim >= 0.78f && innerRev >= 0.90 && innerRev >= innerUnf + 0.015) return true
+        // Real physical mirror reflection with slight angle/scale/lighting variation.
+        if (wideRev >= 0.62 && wideRev >= wideUnf + 0.08 &&
+            (sim >= 0.72f || (sim >= 0.68f && torsoSim >= 0.74f))
+        ) {
+            return true
+        }
+        return false
     }
 
     internal fun isMirrorCandidate(a: PersonMemoryEngine.FaceBox, b: PersonMemoryEngine.FaceBox, sim: Float?): Boolean =
         sim != null && sim >= 0.68f && a.isValidBox && b.isValidBox &&
             containmentOfSmaller(a, b) < 0.1f && min(a.area, b.area) >= max(a.area, b.area) * 0.09f
+
+    /**
+     * Pure-Kotlin seamless mirror / repeat 2-panel split detector (`<= 320px` ARGB pixels, `< 0.5 ms`):
+     * catches borderless side-by-side or top-bottom mirror-filter photos (`[Left | flipH(Left)]`,
+     * `[Top / flipV(Top)]`) and seamless 2-panel duplicate repeats (`[Left | Left]`, `[Top / Top]`)
+     * that have no solid white/black divider seam for [isPhotoCollageGrid].
+     *
+     * Twin-safe & horizon-safe: checks whole-half RGB channel correlation (`R, G, B`), luminance
+     * correlation, AND per-line orthogonal detrended residual correlation (subtracting each row's
+     * mean on horizontal splits / each column's mean on vertical splits so flat sky-over-ocean or
+     * wall-over-floor gradients NEVER trigger false positives!).
+     */
+    fun isPhotoMirrorOrRepeatSplit(argbPixels: IntArray, width: Int, height: Int): Boolean {
+        if (width < 64 || height < 64 || argbPixels.size < width * height) return false
+        // Symmetric box-averaging into an even-dimensioned `<= 80×80` grid preserves exact left<->right
+        // and top<->bottom mirror phase for EVERY aspect ratio/width (unlike strided `x * step`, which
+        // introduces a `(width - 1) % step` phase error on mirrored halves!) and suppresses JPEG noise.
+        val sw = (if (width > 80) 80 else width) and 1.inv()
+        val sh = (if (height > 80) 80 else height) and 1.inv()
+        if (sw < 32 || sh < 32) return false
+
+        val rGrid = IntArray(sw * sh)
+        val gGrid = IntArray(sw * sh)
+        val bGrid = IntArray(sw * sh)
+        val lGrid = IntArray(sw * sh)
+        for (gy in 0 until sh) {
+            val y0 = (gy * height) / sh
+            val y1 = (((gy + 1) * height) / sh).coerceAtLeast(y0 + 1).coerceAtMost(height)
+            val dstRow = gy * sw
+            for (gx in 0 until sw) {
+                val x0 = (gx * width) / sw
+                val x1 = (((gx + 1) * width) / sw).coerceAtLeast(x0 + 1).coerceAtMost(width)
+                var sr = 0; var sg = 0; var sb = 0; var cnt = 0
+                for (sy in y0 until y1) {
+                    val rowOff = sy * width
+                    for (sx in x0 until x1) {
+                        val px = argbPixels[rowOff + sx]
+                        sr += (px ushr 16) and 0xFF
+                        sg += (px ushr 8) and 0xFF
+                        sb += px and 0xFF
+                        cnt++
+                    }
+                }
+                val r = sr / cnt
+                val g = sg / cnt
+                val b = sb / cnt
+                rGrid[dstRow + gx] = r
+                gGrid[dstRow + gx] = g
+                bGrid[dstRow + gx] = b
+                lGrid[dstRow + gx] = (77 * r + 150 * g + 29 * b) shr 8
+            }
+        }
+
+        fun pearson(sx: Double, sy: Double, xx: Double, yy: Double, xy: Double, count: Int, minVarPerPx: Double): Double {
+            if (count <= 0) return -1.0
+            val vx = xx - sx * sx / count
+            val vy = yy - sy * sy / count
+            if (min(vx, vy) < count * minVarPerPx) return -1.0
+            return (xy - sx * sy / count) / kotlin.math.sqrt(vx * vy)
+        }
+
+        fun checkAxis(horizontalSplit: Boolean, mirrored: Boolean): Boolean {
+            // horizontalSplit == true: left half vs right half across vertical midline
+            // horizontalSplit == false: top half vs bottom half across horizontal midline
+            val splitAxisLen = if (horizontalSplit) sw else sh
+            val crossAxisLen = if (horizontalSplit) sh else sw
+            val halfBase = splitAxisLen / 2
+            val margin = 2
+            val minLumaCorr = if (mirrored) 0.84 else 0.89
+            val minRgbCorr = if (mirrored) 0.78 else 0.84
+            val minDetrendCorr = if (mirrored) 0.76 else 0.82
+
+            for (shift in -2..2) {
+                val splitPos = halfBase + shift
+                val half = if (mirrored) {
+                    min(splitPos, splitAxisLen - splitPos) - margin
+                } else {
+                    min(splitPos, splitAxisLen - splitPos) - margin * 2
+                }
+                if (half < 12) continue
+
+                var sLr = 0.0; var sLy = 0.0; var xxL = 0.0; var yyL = 0.0; var xyL = 0.0
+                var sRr = 0.0; var sRy = 0.0; var xxR = 0.0; var yyR = 0.0; var xyR = 0.0
+                var sGr = 0.0; var sGy = 0.0; var xxG = 0.0; var yyG = 0.0; var xyG = 0.0
+                var sBr = 0.0; var sBy = 0.0; var xxB = 0.0; var yyB = 0.0; var xyB = 0.0
+                var xxD = 0.0; var yyD = 0.0; var xyD = 0.0
+                var xxGrad = 0.0; var yyGrad = 0.0; var xyGrad = 0.0
+                var count = 0
+                var texSteps = 0
+
+                for (c in margin until crossAxisLen - margin) {
+                    var rowMeanA = 0.0
+                    var rowMeanB = 0.0
+                    for (k in 0 until half) {
+                        val aCoord = if (mirrored) splitPos - 1 - k else margin + k
+                        val bCoord = if (mirrored) splitPos + k else splitPos + margin + k
+                        val idxA = if (horizontalSplit) c * sw + aCoord else aCoord * sw + c
+                        val idxB = if (horizontalSplit) c * sw + bCoord else bCoord * sw + c
+                        rowMeanA += lGrid[idxA]
+                        rowMeanB += lGrid[idxB]
+                    }
+                    rowMeanA /= half
+                    rowMeanB /= half
+
+                    var prevLa = -1
+                    for (k in 0 until half) {
+                        val aCoord = if (mirrored) splitPos - 1 - k else margin + k
+                        val bCoord = if (mirrored) splitPos + k else splitPos + margin + k
+                        val idxA = if (horizontalSplit) c * sw + aCoord else aCoord * sw + c
+                        val idxB = if (horizontalSplit) c * sw + bCoord else bCoord * sw + c
+                        val la = lGrid[idxA].toDouble(); val lb = lGrid[idxB].toDouble()
+                        val ra = rGrid[idxA].toDouble(); val rb = rGrid[idxB].toDouble()
+                        val ga = gGrid[idxA].toDouble(); val gb = gGrid[idxB].toDouble()
+                        val ba = bGrid[idxA].toDouble(); val bb = bGrid[idxB].toDouble()
+
+                        sLr += la; sLy += lb; xxL += la * la; yyL += lb * lb; xyL += la * lb
+                        sRr += ra; sRy += rb; xxR += ra * ra; yyR += rb * rb; xyR += ra * rb
+                        sGr += ga; sGy += gb; xxG += ga * ga; yyG += gb * gb; xyG += ga * gb
+                        sBr += ba; sBy += bb; xxB += ba * ba; yyB += bb * bb; xyB += ba * bb
+
+                        val da = la - rowMeanA
+                        val db = lb - rowMeanB
+                        xxD += da * da; yyD += db * db; xyD += da * db
+
+                        // 2D gradient correlation (brightness-invariant & rejects centered single
+                        // subjects / symmetric document frames whose fine detail does NOT mirror!).
+                        if (k in 1 until half - 1) {
+                            val aPrev = if (horizontalSplit) c * sw + (aCoord - 1) else (aCoord - 1) * sw + c
+                            val bStep = if (mirrored) bCoord + 1 else bCoord - 1
+                            val bAdj = if (horizontalSplit) c * sw + bStep else bStep * sw + c
+                            val gSplitA = la - lGrid[aPrev].toDouble()
+                            val gSplitB = lb - lGrid[bAdj].toDouble()
+                            val aCrossP = if (horizontalSplit) (c + 1) * sw + aCoord else aCoord * sw + (c + 1)
+                            val aCrossM = if (horizontalSplit) (c - 1) * sw + aCoord else aCoord * sw + (c - 1)
+                            val bCrossP = if (horizontalSplit) (c + 1) * sw + bCoord else bCoord * sw + (c + 1)
+                            val bCrossM = if (horizontalSplit) (c - 1) * sw + bCoord else bCoord * sw + (c - 1)
+                            val gCrossA = (lGrid[aCrossP] - lGrid[aCrossM]) * 0.5
+                            val gCrossB = (lGrid[bCrossP] - lGrid[bCrossM]) * 0.5
+                            xxGrad += gSplitA * gSplitA + gCrossA * gCrossA
+                            yyGrad += gSplitB * gSplitB + gCrossB * gCrossB
+                            xyGrad += gSplitA * gSplitB + gCrossA * gCrossB
+                        }
+
+                        if (prevLa >= 0 && kotlin.math.abs(lGrid[idxA] - prevLa) >= 8) texSteps++
+                        prevLa = lGrid[idxA]
+                        count++
+                    }
+                }
+                if (count < 256) continue
+                val texFrac = texSteps.toDouble() / count
+                if (texFrac < 0.14) continue
+                val lumaCorr = pearson(sLr, sLy, xxL, yyL, xyL, count, minVarPerPx = 225.0)
+                if (lumaCorr < minLumaCorr) continue
+                val corrR = pearson(sRr, sRy, xxR, yyR, xyR, count, minVarPerPx = 144.0)
+                val corrG = pearson(sGr, sGy, xxG, yyG, xyG, count, minVarPerPx = 144.0)
+                val corrB = pearson(sBr, sBy, xxB, yyB, xyB, count, minVarPerPx = 144.0)
+                if (min(corrR, min(corrG, corrB)) < minRgbCorr) continue
+                // Per-line detrended residual correlation (already zero-mean per line -> sx=sy=0).
+                if (min(xxD, yyD) < count * 196.0) continue // residual std >= 14.0 on BOTH halves
+                val detrendCorr = xyD / kotlin.math.sqrt(xxD * yyD)
+                if (detrendCorr < minDetrendCorr) continue
+                // 2D edge/gradient correlation: rejects naturally symmetric centered portraits &
+                // white-page document screenshots while passing pixel-mirrored/repeated halves!
+                if (min(xxGrad, yyGrad) < count * 16.0) continue
+                val gradCorr = xyGrad / kotlin.math.sqrt(xxGrad * yyGrad)
+                if (gradCorr >= 0.60) return true
+            }
+            return false
+        }
+
+        return checkAxis(horizontalSplit = true, mirrored = true) ||
+            checkAxis(horizontalSplit = false, mirrored = true) ||
+            checkAxis(horizontalSplit = true, mirrored = false) ||
+            checkAxis(horizontalSplit = false, mirrored = false)
+    }
 
     /**
      * Greedy collapse of duplicate same-face detections inside one photo. Items are visited by

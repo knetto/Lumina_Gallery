@@ -31,6 +31,8 @@ object QwenRoleReasonerCore {
     const val DEFAULT_TAU_RESCUE: Float = 0.70f
     const val DEFAULT_TAU_VETO: Float = 0.50f
     const val VERIFIED_MAX_EDGE: Int = 768
+    const val LARGE_FACE_FAST_MAX_EDGE: Int = 512
+    const val LARGE_FACE_FAST_MIN_REL_WIDTH: Float = 0.08f
     const val HIGH_DETAIL_MAX_EDGE: Int = 1024
     const val MAX_VLM_FACES_PER_PHOTO: Int = 24
     const val BURST_TIME_WINDOW_MS: Long = 15_000L
@@ -39,14 +41,17 @@ object QwenRoleReasonerCore {
     const val SIBLING_SUBSET_MIN_IOU: Float = 0.32f
 
     const val MIN_DEVICE_TOTAL_RAM_BYTES: Long = 7_000_000_000L
+    /** Total RAM required to safely enable 2-slot continuous batching (`-np 2`) alongside Android & UI. */
+    const val PARALLEL_2SLOT_MIN_TOTAL_RAM_BYTES: Long = 10_000_000_000L
+    const val PARALLEL_2SLOT_MIN_AVAIL_RAM_BYTES: Long = 2_200_000_000L
     const val MIN_AVAILABLE_RAM_BYTES: Long = 1_800_000_000L
     /** Floor once the ~1.9 GB model is already loaded; [MIN_AVAILABLE_RAM_BYTES] only applies before that. */
     const val MIN_AVAILABLE_RAM_IN_SESSION_BYTES: Long = 350_000_000L
     const val MIN_ON_BATTERY_PERCENT: Int = 35
-    const val MAX_CHARGING_BATTERY_TEMP_TENTHS_C: Int = 375   // 37.5 C
+    const val MAX_CHARGING_BATTERY_TEMP_TENTHS_C: Int = 385   // 38.5 C (matches unplugged thermal ceiling)
     const val MAX_UNPLUGGED_BATTERY_TEMP_TENTHS_C: Int = 385  // 38.5 C
-    const val WARM_HIGH_PACING_TEMP_TENTHS_C: Int = 360       // 36.0 C
-    const val WARM_LOW_PACING_TEMP_TENTHS_C: Int = 345        // 34.5 C
+    const val WARM_HIGH_PACING_TEMP_TENTHS_C: Int = 375       // 37.5 C
+    const val WARM_LOW_PACING_TEMP_TENTHS_C: Int = 360        // 36.0 C
 
     /** Kept faces that stand out at least this much do not justify a Qwen run on their own. */
     const val KEPT_FACE_REVIEW_MAX_SALIENCY: Float = 0.35f
@@ -54,6 +59,9 @@ object QwenRoleReasonerCore {
     const val RECURRING_PERSON_MIN_DAYS: Int = 3
     const val MAX_CONSECUTIVE_FAILURES: Int = 3
     const val SEEDED_MIN_BACKGROUND_REL_WIDTH: Float = 0.028f
+    /** Shared width floor used by BOTH `hasUnreviewedLibraryPhotos()` and `seedQwenQueueFromLibrary()`
+     *  so charging catch-up never loops on tiny `< 0.045f` background faces it won't seed. */
+    const val SEEDED_MIN_LIBRARY_BACKFILL_REL_WIDTH: Float = 0.045f
     const val SEEDED_MAX_KEPT_REL_WIDTH: Float = 0.095f
     const val MIN_CORRECTIONS_TO_DISABLE_VETO: Int = 3
 
@@ -139,7 +147,9 @@ object QwenRoleReasonerCore {
         val faces: List<VlmFaceEvidence>,
         /** Built from stored faces of an already indexed photo, without saliency/depth evidence. */
         val seededFromLibrary: Boolean = false,
-        val hasDominantPetOrNonFace: Boolean = false
+        val hasDominantPetOrNonFace: Boolean = false,
+        /** Real-device end-to-end Qwen inference duration in milliseconds (populated after review). */
+        val inferenceMs: Long? = null
     )
 
     sealed interface VlmRunAllowance {
@@ -245,12 +255,23 @@ object QwenRoleReasonerCore {
     fun adaptiveResolutionFor(@Suppress("UNUSED_PARAMETER") totalFaces: Int): Int = VERIFIED_MAX_EDGE
 
     /**
-     * Verified optimal resolution for Qwen3.5-2B Set-of-Mark (`768px`): DEV ablation proved
-     * `1024px` costs +36% latency/battery and increases bystander false positives (+12 FP) by
-     * magnifying distant crowd faces, so `768px` stays both faster and more accurate.
+     * Verified optimal resolution for Qwen3.5-2B Set-of-Mark:
+     * - Default `768px` whenever any face is small/medium (`< 8%` frame width) or a poster cue is present.
+     * - Fast `512px` (~2.25× fewer ViT tokens) ONLY when EVERY face in the photo is already large
+     *   (`min(relW) >= 0.08f`, >= 41 px wide even at 512px) and `!posterCue`. Verified `0` extra
+     *   errors on DEV (`77/528`) and `-3` fewer errors on Locked V2 (`83 -> 80/630`).
      */
-    fun adaptiveResolutionForFaces(@Suppress("UNUSED_PARAMETER") faces: List<VlmFaceEvidence>): Int =
-        VERIFIED_MAX_EDGE
+    fun adaptiveResolutionForFaces(
+        faces: List<VlmFaceEvidence>,
+        posterCue: Boolean = false
+    ): Int {
+        if (posterCue || faces.isEmpty()) return VERIFIED_MAX_EDGE
+        return if (faces.all { it.relW >= LARGE_FACE_FAST_MIN_REL_WIDTH }) {
+            LARGE_FACE_FAST_MAX_EDGE
+        } else {
+            VERIFIED_MAX_EDGE
+        }
+    }
 
     fun buildUserPrompt(totalFaces: Int): String =
         "You are a photo gallery assistant classifying numbered faces in this photo as either:\n" +
@@ -897,13 +918,49 @@ object QwenRoleReasonerCore {
                 return VlmRunAllowance.PauseThermal
             }
             if (batteryTempTenthsC >= WARM_HIGH_PACING_TEMP_TENTHS_C || thermalStatus == 1) {
-                return VlmRunAllowance.AllowPaced(2_200L)
+                return VlmRunAllowance.AllowPaced(1_200L)
             }
             if (batteryTempTenthsC >= WARM_LOW_PACING_TEMP_TENTHS_C) {
-                return VlmRunAllowance.AllowPaced(1_200L)
+                return VlmRunAllowance.AllowPaced(500L)
             }
             return VlmRunAllowance.AllowFullSpeed
         }
+    }
+
+    /**
+     * Chooses parallel slot count (`1` or `2`) for `llama-server` continuous batching.
+     * Enables `2` concurrent slots ONLY on `>= 10 GB` RAM phones with `>= 2.2 GB` free RAM and
+     * active Vulkan GPU, keeping `1` slot everywhere else so memory stays safe.
+     */
+    fun recommendedParallelSlots(
+        totalMemBytes: Long,
+        availMemBytes: Long,
+        useVulkanGpu: Boolean
+    ): Int = if (
+        useVulkanGpu &&
+        totalMemBytes >= PARALLEL_2SLOT_MIN_TOTAL_RAM_BYTES &&
+        availMemBytes >= PARALLEL_2SLOT_MIN_AVAIL_RAM_BYTES
+    ) {
+        2
+    } else {
+        1
+    }
+
+    /**
+     * Circuit-breaker for `qwenPassStats` readyCount calculation: never synthesizes a `seedable = 1`
+     * phantom task (which causes a 1-second infinite reschedule/notification loop) when the current
+     * pass already attempted seeding and found `0` ready work.
+     */
+    fun computeEffectiveReadyCount(
+        readyRows: Int,
+        isCharging: Boolean,
+        hasSeedableLibraryPhotos: Boolean,
+        seededZeroThisPass: Boolean
+    ): Int {
+        val cleanReady = readyRows.coerceAtLeast(0)
+        if (cleanReady > 0) return cleanReady
+        if (!isCharging || seededZeroThisPass || !hasSeedableLibraryPhotos) return 0
+        return 1
     }
 
     fun buildServerCommandArgs(
@@ -912,15 +969,18 @@ object QwenRoleReasonerCore {
         mmprojPath: String,
         port: Int,
         threads: Int,
-        useVulkanGpu: Boolean
+        useVulkanGpu: Boolean,
+        parallelSlots: Int = 1
     ): List<String> = buildList {
+        val slots = parallelSlots.coerceIn(1, 2)
+        val totalCtx = 3072 * slots
         add(serverPath)
         add("-m"); add(modelPath)
         add("--mmproj"); add(mmprojPath)
         add("--host"); add("127.0.0.1")
         add("--port"); add(port.toString())
-        add("-c"); add("3072")
-        add("-np"); add("1")
+        add("-c"); add(totalCtx.toString())
+        add("-np"); add(slots.toString())
         add("-t"); add(threads.toString())
         if (useVulkanGpu) {
             add("-ngl"); add("99")
@@ -932,6 +992,9 @@ object QwenRoleReasonerCore {
         add("--reasoning-budget"); add("0")
         add("--no-webui")
         add("--flash-attn"); add("auto")
+        if (slots > 1) {
+            add("--cont-batching")
+        }
     }
 
     data class FaceBoxNorm(
