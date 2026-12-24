@@ -46,9 +46,27 @@ class AlbumOrganizationRepository(
     private val collectionDao = database.albumCollectionDao()
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val gridCacheByParent = ConcurrentHashMap<String, List<AlbumGridItem>>()
+    @Volatile private var latestCollectionsById: Map<String, AlbumCollectionEntity> = emptyMap()
 
     fun getCachedGridItems(parentCollectionId: String?): List<AlbumGridItem> =
         gridCacheByParent[parentCollectionId ?: ROOT_CACHE_KEY].orEmpty()
+
+    fun getCachedCollectionParentId(collectionId: String): String? =
+        latestCollectionsById[collectionId]?.parentCollectionId
+
+    fun getCachedCollectionBreadcrumbs(collectionId: String): List<BreadcrumbItem> {
+        val map = latestCollectionsById
+        if (map.isEmpty()) return emptyList()
+        val chain = mutableListOf<BreadcrumbItem>()
+        var currentId: String? = collectionId
+        var guard = 0
+        while (currentId != null && guard++ < 32) {
+            val col = map[currentId] ?: break
+            chain.add(BreadcrumbItem(col.id, col.name))
+            currentId = col.parentCollectionId
+        }
+        return chain.reversed()
+    }
 
     fun currentSidebarTree(): List<SidebarAlbumNode> = sharedSidebarTreeState.value
 
@@ -86,8 +104,8 @@ class AlbumOrganizationRepository(
         }
     }
 
-    private val albumSortModeFlow = preferencesManager.preferencesFlow
-        .map { it.albumSortMode }
+    private val albumSortAndColsFlow = preferencesManager.preferencesFlow
+        .map { it.albumSortMode to it.albumGridColumns }
         .distinctUntilChanged()
 
     fun observeGridItems(parentCollectionId: String?): Flow<List<AlbumGridItem>> = combine(
@@ -98,12 +116,13 @@ class AlbumOrganizationRepository(
         combine(
             extrasRepository.hiddenAlbumIdsFlow,
             extrasRepository.lockedAlbumIdsFlow,
-            albumSortModeFlow,
+            albumSortAndColsFlow,
             extrasRepository.customAlbumCoversFlow
-        ) { hidden, locked, sortMode, covers ->
-            GridFilterBundle(hidden, locked, sortMode, covers)
+        ) { hidden, locked, (sortMode, gridCols), covers ->
+            GridFilterBundle(hidden, locked, sortMode, gridCols, covers)
         }
     ) { localAlbums, driveRoots, collections, layouts, bundle ->
+        latestCollectionsById = collections.associateBy { it.id }
         val visibleLocal = applyCustomCovers(
             localAlbums.filterNot { it.id in bundle.hiddenIds },
             bundle.customCovers
@@ -118,7 +137,8 @@ class AlbumOrganizationRepository(
             driveRoots = visibleDrive,
             collections = collections,
             layouts = layouts,
-            sortMode = bundle.sortMode
+            sortMode = bundle.sortMode,
+            gridColumns = bundle.gridColumns
         ).also { gridCacheByParent[parentCollectionId ?: ROOT_CACHE_KEY] = it }
     }.flowOn(Dispatchers.Default)
 
@@ -138,12 +158,13 @@ class AlbumOrganizationRepository(
         combine(
             extrasRepository.hiddenAlbumIdsFlow,
             extrasRepository.lockedAlbumIdsFlow,
-            albumSortModeFlow,
+            albumSortAndColsFlow,
             extrasRepository.customAlbumCoversFlow
-        ) { hidden, locked, sortMode, covers ->
-            GridFilterBundle(hidden, locked, sortMode, covers)
+        ) { hidden, locked, (sortMode, gridCols), covers ->
+            GridFilterBundle(hidden, locked, sortMode, gridCols, covers)
         }
     ) { localAlbums, (driveRoots, driveByParent), collections, layouts, bundle ->
+        latestCollectionsById = collections.associateBy { it.id }
         val visibleLocal = applyCustomCovers(
             localAlbums.filterNot { it.id in bundle.hiddenIds },
             bundle.customCovers
@@ -178,7 +199,8 @@ class AlbumOrganizationRepository(
                 driveRoots = visibleDrive,
                 collections = collections,
                 layouts = layouts,
-                sortMode = bundle.sortMode
+                sortMode = bundle.sortMode,
+                gridColumns = bundle.gridColumns
             )
             // Warm collection grid cache alongside sidebar tree so opening any collection is 0ms!
             gridCacheByParent[parentId ?: ROOT_CACHE_KEY] = gridItems
@@ -419,14 +441,16 @@ class AlbumOrganizationRepository(
         driveRoots: List<DriveFolder>,
         collections: List<AlbumCollectionEntity>,
         layouts: List<AlbumLayoutEntity>,
-        sortMode: AlbumSortMode
+        sortMode: AlbumSortMode,
+        gridColumns: Int = 3
     ): List<AlbumGridItem> = computeGridForParent(
         targetParentId = targetParentId,
         localAlbums = localAlbums,
         driveRoots = driveRoots,
         collections = collections,
         layouts = layouts,
-        sortMode = sortMode
+        sortMode = sortMode,
+        gridColumns = gridColumns
     )
 
     companion object {
@@ -462,7 +486,8 @@ class AlbumOrganizationRepository(
             driveRoots: List<DriveFolder>,
             collections: List<AlbumCollectionEntity>,
             layouts: List<AlbumLayoutEntity>,
-            sortMode: AlbumSortMode
+            sortMode: AlbumSortMode,
+            gridColumns: Int = 3
         ): List<AlbumGridItem> {
             val layoutMap = layouts.associateBy { it.itemId }
             val collectionMap = collections.associateBy { it.id }
@@ -549,10 +574,11 @@ class AlbumOrganizationRepository(
                 }
 
                 val sortedChildren = sortGridEntries(directEntries, sortMode)
-                val covers = ArrayList<AlbumCoverPreview>(4)
-                for (child in sortedChildren) {
-                    if (covers.size >= 4) break
-                    val primary = when (child) {
+                val covers = com.luminagallery.drive.domain.model.AlbumCoverGridMath.selectSpatialCovers(
+                    items = sortedChildren,
+                    columns = gridColumns
+                ) { child ->
+                    when (child) {
                         is AlbumGridItem.AlbumEntry -> {
                             val album = child.folder
                             if (album.isLocked) {
@@ -591,7 +617,6 @@ class AlbumOrganizationRepository(
                             )
                         }
                     }
-                    if (primary != null) covers.add(primary)
                 }
 
                 visiting.remove(colId)
@@ -638,6 +663,7 @@ class AlbumOrganizationRepository(
         val hiddenIds: Set<String>,
         val lockedIds: Set<String>,
         val sortMode: AlbumSortMode,
+        val gridColumns: Int,
         val customCovers: Map<String, com.luminagallery.drive.data.local.entity.CustomAlbumCoverEntity>
     )
 }

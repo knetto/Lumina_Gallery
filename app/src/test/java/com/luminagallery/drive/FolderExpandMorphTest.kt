@@ -7,6 +7,7 @@ import com.luminagallery.drive.data.local.entity.AlbumCollectionEntity
 import com.luminagallery.drive.data.local.entity.AlbumLayoutEntity
 import com.luminagallery.drive.data.repository.AlbumOrganizationRepository
 import com.luminagallery.drive.data.repository.GalleryRepository
+import com.luminagallery.drive.domain.model.AlbumCoverGridMath
 import com.luminagallery.drive.domain.model.AlbumCoverPreview
 import com.luminagallery.drive.domain.model.AlbumGridItem
 import com.luminagallery.drive.domain.model.AlbumSortMode
@@ -166,10 +167,55 @@ class FolderExpandMorphTest {
         assertEquals(0L, LuminaStaggerMath.computeDelayMs(index = 0, stepMs = 22L, maxSteps = 7))
     }
 
-    // --- 4. Collection cover order matches inside order across all sort modes ---
+    // --- 4. 2D spatial grid selection & radial wave ---
 
     @Test
-    fun collectionCoverOrder_matchesInsideDisplayOrderAcrossAllSortModes() {
+    fun albumCoverGridMath_selectsVisualTopLeft2x2BlockWithoutXCrossing() {
+        assertEquals(emptyList<Int>(), AlbumCoverGridMath.selectSpatialCoverIndices(0, 3))
+        assertEquals(listOf(0), AlbumCoverGridMath.selectSpatialCoverIndices(1, 3))
+        assertEquals(listOf(0, 1), AlbumCoverGridMath.selectSpatialCoverIndices(2, 3))
+        assertEquals(listOf(0, 1, 2), AlbumCoverGridMath.selectSpatialCoverIndices(3, 3))
+        // Zomervakanties screenshot: 9 items in 3 columns -> [0, 1, 3, 4] (top-left 2x2!)
+        assertEquals(listOf(0, 1, 3, 4), AlbumCoverGridMath.selectSpatialCoverIndices(9, 3))
+        assertEquals(listOf(0, 1, 3, 4), AlbumCoverGridMath.selectSpatialCoverIndices(5, 3))
+        // 4 items in 3 columns: Row 0 Col 0/1 + Row 1 Col 0 straight, Col 2 fills BR
+        assertEquals(listOf(0, 1, 3, 2), AlbumCoverGridMath.selectSpatialCoverIndices(4, 3))
+        // 2-column grid -> [0, 1, 2, 3]
+        assertEquals(listOf(0, 1, 2, 3), AlbumCoverGridMath.selectSpatialCoverIndices(6, 2))
+        // 4-column grid -> [0, 1, 4, 5]
+        assertEquals(listOf(0, 1, 4, 5), AlbumCoverGridMath.selectSpatialCoverIndices(8, 4))
+
+        // Radial wave around the 2x2 hero block on a 3-column grid
+        assertEquals(0, AlbumCoverGridMath.computeLeftoverWaveIndex(gridIndex = 2, columns = 3)) // (0,2)
+        assertEquals(0, AlbumCoverGridMath.computeLeftoverWaveIndex(gridIndex = 6, columns = 3)) // (2,0)
+        assertEquals(1, AlbumCoverGridMath.computeLeftoverWaveIndex(gridIndex = 5, columns = 3)) // (1,2)
+        assertEquals(1, AlbumCoverGridMath.computeLeftoverWaveIndex(gridIndex = 7, columns = 3)) // (2,1)
+        assertEquals(2, AlbumCoverGridMath.computeLeftoverWaveIndex(gridIndex = 8, columns = 3)) // (2,2)
+    }
+
+    @Test
+    fun originTracker_drawPhaseHidePredicate_worksWithoutPerFrameStateMutation() {
+        val tracker = AlbumTransitionOriginTracker()
+        var hideNow = false
+        tracker.setActiveCollageChildren(
+            entryId = "col_entry",
+            scopeId = "col_screen",
+            keys = setOf("a", "b"),
+            drawPhaseHidePredicate = { key -> hideNow && key == "a" }
+        )
+        assertFalse(tracker.isSourceHidden("col_screen", "a"))
+        hideNow = true
+        assertTrue(tracker.isSourceHidden("col_screen", "a"))
+        assertFalse(tracker.isSourceHidden("col_screen", "b"))
+        assertFalse(tracker.isSourceHidden("other_screen", "a"))
+        tracker.clearActiveCollageChildren("col_entry")
+        assertFalse(tracker.isSourceHidden("col_screen", "a"))
+    }
+
+    // --- 5. Collection cover order matches visual 2x2 block across sort modes & column counts ---
+
+    @Test
+    fun collectionCoverOrder_matchesVisual2x2BlockAcrossAllSortModesAndColumnCounts() {
         val localAlbums = listOf(
             DriveFolder(
                 id = "loc_z", parentId = null, name = "Zoo", subfolderCount = 0, mediaCount = 10,
@@ -182,6 +228,14 @@ class FolderExpandMorphTest {
             DriveFolder(
                 id = "loc_b", parentId = null, name = "Beach", subfolderCount = 0, mediaCount = 50,
                 coverThumbnailLink = "u_beach", coverItemId = "img_beach", modifiedTimeEpochMs = 300L, isLocal = true
+            ),
+            DriveFolder(
+                id = "loc_c", parentId = null, name = "Camp", subfolderCount = 0, mediaCount = 30,
+                coverThumbnailLink = "u_camp", coverItemId = "img_camp", modifiedTimeEpochMs = 400L, isLocal = true
+            ),
+            DriveFolder(
+                id = "loc_d", parentId = null, name = "Dunes", subfolderCount = 0, mediaCount = 40,
+                coverThumbnailLink = "u_dunes", coverItemId = "img_dunes", modifiedTimeEpochMs = 600L, isLocal = true
             )
         )
         val driveAlbums = listOf(
@@ -208,57 +262,60 @@ class FolderExpandMorphTest {
             AlbumLayoutEntity("drv_m", AlbumGridItem.KIND_DRIVE, "col_root", sortOrder = 2),
             AlbumLayoutEntity("loc_locked", AlbumGridItem.KIND_LOCAL, "col_root", sortOrder = 3),
             AlbumLayoutEntity("loc_b", AlbumGridItem.KIND_LOCAL, "col_root", sortOrder = 4),
-            // Two albums inside nested sub-collection -> must contribute ONLY 1 cover to col_root!
+            AlbumLayoutEntity("loc_c", AlbumGridItem.KIND_LOCAL, "col_root", sortOrder = 5),
+            AlbumLayoutEntity("loc_d", AlbumGridItem.KIND_LOCAL, "col_root", sortOrder = 6),
             AlbumLayoutEntity("drv_a", AlbumGridItem.KIND_DRIVE, "col_sub", sortOrder = 0)
         )
 
-        for (mode in AlbumSortMode.entries) {
-            val rootGrid = AlbumOrganizationRepository.computeGridForParent(
-                targetParentId = null,
-                localAlbums = localAlbums,
-                driveRoots = driveAlbums,
-                collections = collections,
-                layouts = layouts,
-                sortMode = mode
-            )
-            val trips = rootGrid.filterIsInstance<AlbumGridItem.CollectionEntry>().single { it.id == "col_root" }
-            val insideGrid = AlbumOrganizationRepository.computeGridForParent(
-                targetParentId = "col_root",
-                localAlbums = localAlbums,
-                driveRoots = driveAlbums,
-                collections = collections,
-                layouts = layouts,
-                sortMode = mode
-            )
-            val expectedIds = insideGrid
-                .filterNot { it is AlbumGridItem.AlbumEntry && it.folder.isLocked }
-                .take(4)
-                .map { it.itemId }
+        for (cols in listOf(2, 3, 4)) {
+            for (mode in AlbumSortMode.entries) {
+                val rootGrid = AlbumOrganizationRepository.computeGridForParent(
+                    targetParentId = null,
+                    localAlbums = localAlbums,
+                    driveRoots = driveAlbums,
+                    collections = collections,
+                    layouts = layouts,
+                    sortMode = mode,
+                    gridColumns = cols
+                )
+                val trips = rootGrid.filterIsInstance<AlbumGridItem.CollectionEntry>().single { it.id == "col_root" }
+                val insideGrid = AlbumOrganizationRepository.computeGridForParent(
+                    targetParentId = "col_root",
+                    localAlbums = localAlbums,
+                    driveRoots = driveAlbums,
+                    collections = collections,
+                    layouts = layouts,
+                    sortMode = mode,
+                    gridColumns = cols
+                )
+                val expectedIds = AlbumCoverGridMath.selectSpatialCovers(insideGrid, cols) { entry ->
+                    if (entry is AlbumGridItem.AlbumEntry && entry.folder.isLocked) null
+                    else AlbumCoverPreview("id", null, isLocal = true, sourceAlbumId = entry.itemId)
+                }.map { it.sourceAlbumId }
 
-            assertEquals(
-                "Cover sourceAlbumId order mismatch for sortMode=$mode",
-                expectedIds,
-                trips.previewCovers.map { it.sourceAlbumId }
-            )
-            // Mountain (2 subfolders) must be flagged as nested collage
-            val mtnCover = trips.previewCovers.firstOrNull { it.sourceAlbumId == "drv_m" }
-            if (mtnCover != null) {
-                assertTrue("Expected drv_m cover to be marked isNestedCollage=true", mtnCover.isNestedCollage)
-                assertEquals("img_mtn_sub_a", mtnCover.itemId)
-            }
-            // col_sub has only 1 child album -> isNestedCollage must be false
-            val subCover = trips.previewCovers.firstOrNull { it.sourceAlbumId == "col_sub" }
-            if (subCover != null) {
-                assertFalse("Expected single-child col_sub cover to have isNestedCollage=false", subCover.isNestedCollage)
-                assertEquals("img_alps", subCover.itemId)
+                assertEquals(
+                    "Cover sourceAlbumId mismatch for cols=$cols sortMode=$mode",
+                    expectedIds,
+                    trips.previewCovers.map { it.sourceAlbumId }
+                )
+                val mtnCover = trips.previewCovers.firstOrNull { it.sourceAlbumId == "drv_m" }
+                if (mtnCover != null) {
+                    assertTrue("Expected drv_m cover to be marked isNestedCollage=true", mtnCover.isNestedCollage)
+                    assertEquals("img_mtn_sub_a", mtnCover.itemId)
+                }
+                val subCover = trips.previewCovers.firstOrNull { it.sourceAlbumId == "col_sub" }
+                if (subCover != null) {
+                    assertFalse("Expected single-child col_sub cover to have isNestedCollage=false", subCover.isNestedCollage)
+                    assertEquals("img_alps", subCover.itemId)
+                }
             }
         }
     }
 
-    // --- 5. Drive subfolder cover order matches alphabetical inside order (2, 3, and 6 subfolders) ---
+    // --- 6. Drive subfolder cover order matches visual 2x2 block in alphabetical order ---
 
     @Test
-    fun driveFolderRollups_matchesAlphabeticalOrderWithoutSubSubfolderPadding() {
+    fun driveFolderRollups_matchesVisual2x2BlockInAlphabeticalOrder() {
         val folders = listOf(
             // Case A: 2 direct subfolders (where Zulu is newest and Alpha has 2 nested sub-subfolders)
             LightFolderRow("root2", null, "Root2", 1L),
@@ -311,21 +368,28 @@ class FolderExpandMorphTest {
             summary("r6_a", 1000L)
         )
 
-        val rollups = GalleryRepository.computeFolderRollups(folders, summaries)
+        val rollups3 = GalleryRepository.computeFolderRollups(folders, summaries, gridColumns = 3)
+        val rollups2 = GalleryRepository.computeFolderRollups(folders, summaries, gridColumns = 2)
 
-        val r2 = rollups.getValue("root2")
+        val r2 = rollups3.getValue("root2")
         assertEquals(listOf("r2_a", "r2_z"), r2.previewCovers.map { it.sourceAlbumId })
         assertTrue(r2.previewCovers[0].isNestedCollage)
         assertEquals("img_r2_a_1", r2.previewCovers[0].itemId)
         assertFalse(r2.previewCovers[1].isNestedCollage)
         assertEquals("img_r2_z", r2.previewCovers[1].itemId)
 
-        val r3 = rollups.getValue("root3")
+        val r3 = rollups3.getValue("root3")
         assertEquals(3, r3.previewCovers.size)
         assertEquals(listOf("r3_a", "r3_b", "r3_c"), r3.previewCovers.map { it.sourceAlbumId })
 
-        val r6 = rollups.getValue("root6")
-        assertEquals(4, r6.previewCovers.size)
-        assertEquals(listOf("r6_a", "r6_b", "r6_c", "r6_d"), r6.previewCovers.map { it.sourceAlbumId })
+        // 3-column grid: top-left 2x2 block of [a, b, c, d, e, f] is [a, b, d, e] (indices 0, 1, 3, 4)
+        val r6Cols3 = rollups3.getValue("root6")
+        assertEquals(4, r6Cols3.previewCovers.size)
+        assertEquals(listOf("r6_a", "r6_b", "r6_d", "r6_e"), r6Cols3.previewCovers.map { it.sourceAlbumId })
+
+        // 2-column grid: top-left 2x2 block of [a, b, c, d, e, f] is [a, b, c, d]
+        val r6Cols2 = rollups2.getValue("root6")
+        assertEquals(4, r6Cols2.previewCovers.size)
+        assertEquals(listOf("r6_a", "r6_b", "r6_c", "r6_d"), r6Cols2.previewCovers.map { it.sourceAlbumId })
     }
 }

@@ -155,19 +155,19 @@ object OneUiMotion {
     const val PREDICTIVE_PAGE_POP_MS = 420
 
     /** Photo / album / person card bloom-out (thumbnail -> full screen): instant tactile lift, silky settle. */
-    val MorphOpenEasing = CubicBezierEasing(0.18f, 0.90f, 0.22f, 1f)
-    const val MORPH_OPEN_MS = 320
+    val MorphOpenEasing = CubicBezierEasing(0.16f, 0.94f, 0.24f, 1.0f)
+    const val MORPH_OPEN_MS = 330
 
     /**
      * Photo / album / person card fly-home (full screen -> thumbnail). Starts immediately on release with
      * spring-like velocity and lands cleanly right into the exact grid slot.
      */
-    val MorphCloseEasing = CubicBezierEasing(0.20f, 0.88f, 0.22f, 1f)
+    val MorphCloseEasing = CubicBezierEasing(0.18f, 0.90f, 0.24f, 1.0f)
 
     /**
      * Button-back / swipe-down close budget. Linear in NavHost; [MorphCloseEasing] is applied in the draw phase.
      */
-    const val MORPH_CLOSE_MS = 340
+    const val MORPH_CLOSE_MS = 310
 
     /**
      * Predictive-back close budget. Slightly taller than [MORPH_CLOSE_MS] so releasing a back swipe
@@ -411,32 +411,28 @@ internal object CollageMorphMath {
         openRadiusPx: Float = outerRadiusPx
     ): CornerRadiiPx {
         val p = openProgress.coerceIn(0f, 1f)
-        val outer = outerRadiusPx.coerceAtLeast(0f) + (openRadiusPx.coerceAtLeast(0f) - outerRadiusPx.coerceAtLeast(0f)) * p
-        val inner = openRadiusPx.coerceAtLeast(0f) * p.pow(0.75f)
-        val (tsOuter, teOuter, beOuter, bsOuter) = when {
-            count <= 1 -> listOf(true, true, true, true)
+        val oBase = outerRadiusPx.coerceAtLeast(0f)
+        val oTarget = openRadiusPx.coerceAtLeast(0f)
+        val outer = oBase + (oTarget - oBase) * p
+        val inner = oTarget * p.pow(0.75f)
+        return when {
+            count <= 1 -> CornerRadiiPx(outer, outer, outer, outer)
             count == 2 -> when (index) {
-                0 -> listOf(true, false, false, true)
-                else -> listOf(false, true, true, false)
+                0 -> CornerRadiiPx(outer, inner, inner, outer)
+                else -> CornerRadiiPx(inner, outer, outer, inner)
             }
             count == 3 -> when (index) {
-                0 -> listOf(true, false, false, true)
-                1 -> listOf(false, true, false, false)
-                else -> listOf(false, false, true, false)
+                0 -> CornerRadiiPx(outer, inner, inner, outer)
+                1 -> CornerRadiiPx(inner, outer, inner, inner)
+                else -> CornerRadiiPx(inner, inner, outer, inner)
             }
             else -> when (index) {
-                0 -> listOf(true, false, false, false)
-                1 -> listOf(false, true, false, false)
-                2 -> listOf(false, false, false, true)
-                else -> listOf(false, false, true, false)
+                0 -> CornerRadiiPx(outer, inner, inner, inner)
+                1 -> CornerRadiiPx(inner, outer, inner, inner)
+                2 -> CornerRadiiPx(inner, inner, inner, outer)
+                else -> CornerRadiiPx(inner, inner, outer, inner)
             }
         }
-        return CornerRadiiPx(
-            topStart = if (tsOuter) outer else inner,
-            topEnd = if (teOuter) outer else inner,
-            bottomEnd = if (beOuter) outer else inner,
-            bottomStart = if (bsOuter) outer else inner
-        )
     }
 
     /**
@@ -585,6 +581,7 @@ class AlbumTransitionOriginTracker {
     private var activeCollageChildOwnerEntryId: String? = null
     private var activeCollageChildScopeId by mutableStateOf<String?>(null)
     private var activeCollageChildKeys by mutableStateOf<Set<String>>(emptySet())
+    private var activeCollageChildPredicate: ((String) -> Boolean)? = null
 
     /**
      * Incremented ONLY when the actively watched morph target key's bounds are updated/cleared.
@@ -611,7 +608,8 @@ class AlbumTransitionOriginTracker {
             if (targetScope == null || scopeId == null || targetScope == scopeId) return true
         }
         if (scopeId != null && scopeId == activeCollageChildScopeId && key in activeCollageChildKeys) {
-            return true
+            val pred = activeCollageChildPredicate
+            return pred == null || pred(key)
         }
         return false
     }
@@ -630,13 +628,20 @@ class AlbumTransitionOriginTracker {
         }
     }
 
-    fun setActiveCollageChildren(entryId: String, scopeId: String?, keys: Set<String>) {
+    fun setActiveCollageChildren(
+        entryId: String,
+        scopeId: String?,
+        keys: Set<String>,
+        drawPhaseHidePredicate: ((String) -> Boolean)? = null
+    ) {
         if (keys.isNotEmpty() && scopeId != null) {
             activeCollageChildOwnerEntryId = entryId
+            activeCollageChildPredicate = drawPhaseHidePredicate
             if (activeCollageChildScopeId != scopeId) activeCollageChildScopeId = scopeId
             if (activeCollageChildKeys != keys) activeCollageChildKeys = keys
         } else if (activeCollageChildOwnerEntryId == entryId) {
             activeCollageChildOwnerEntryId = null
+            activeCollageChildPredicate = null
             if (activeCollageChildScopeId != null) activeCollageChildScopeId = null
             if (activeCollageChildKeys.isNotEmpty()) activeCollageChildKeys = emptySet()
         }
@@ -645,6 +650,7 @@ class AlbumTransitionOriginTracker {
     fun clearActiveCollageChildren(entryId: String) {
         if (activeCollageChildOwnerEntryId == entryId) {
             activeCollageChildOwnerEntryId = null
+            activeCollageChildPredicate = null
             if (activeCollageChildScopeId != null) activeCollageChildScopeId = null
             if (activeCollageChildKeys.isNotEmpty()) activeCollageChildKeys = emptySet()
         }
@@ -1293,6 +1299,11 @@ internal object HyperOsDepthStackMath {
 /** Extra time past the open duration before a morph that never settled is treated as finished. */
 private const val MORPH_STUCK_GRACE_MS = 650L
 
+/** Non-State container for frame pixel dimensions so `.onSizeChanged` never triggers Frame-1 recomposition. */
+private class FrameSizeHolder {
+    var value: IntSize = IntSize.Zero
+}
+
 /** Draw-phase pose of a rect morph. */
 private class MorphPose(
     /** Predictive-back "card preview" amount the card is shrunk by (0 = none). */
@@ -1439,6 +1450,13 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         collageCover?.previews?.mapNotNull { it.sourceAlbumId }?.take(4).orEmpty()
     }
     val collageChildIdSet = remember(collageChildIds) { collageChildIds.toSet() }
+    val nestedCollageChildIdSet = remember(collageCover) {
+        collageCover?.previews?.take(4)
+            ?.filter { it.isNestedCollage }
+            ?.mapNotNull { it.sourceAlbumId }
+            ?.toSet()
+            .orEmpty()
+    }
     val canAttemptPerTileCollage = collageCover != null &&
         collageCover.previews.size in 2..4 &&
         collageChildIds.size == collageCover.previews.size &&
@@ -1495,7 +1513,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     val pageMotion = remember(animTransition, pageFraction) {
         PageSlideMotion(animTransition, originTracker, pageFraction)
     }
-    val frameSize = remember { mutableStateOf(IntSize.Zero) }
+    val frameSizeRef = remember(entryId) { FrameSizeHolder() }
 
     fun resolvePose(): MorphPose {
         val raw = morphProgressState.value.coerceIn(0f, 1f)
@@ -1588,66 +1606,83 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         )
     }
 
-    fun resolveAllChildRects(w: Float, h: Float): List<Rect>? {
-        if (!canAttemptPerTileCollage || w <= 1f || h <= 1f) return null
-        val out = ArrayList<Rect>(collageChildIds.size)
-        for (childId in collageChildIds) {
-            val rect = originTracker.strictScopedBoundsFor(entryId, childId) ?: return null
+    fun areAllChildRectsValid(w: Float, h: Float): Boolean {
+        if (!canAttemptPerTileCollage || w <= 1f || h <= 1f) return false
+        for (i in collageChildIds.indices) {
+            val rect = originTracker.strictScopedBoundsFor(entryId, collageChildIds[i]) ?: return false
             if (!rect.left.isFinite() || !rect.top.isFinite() ||
                 !rect.right.isFinite() || !rect.bottom.isFinite() ||
                 rect.width < 16f || rect.height < 16f ||
                 rect.bottom <= 0f || rect.top >= h || rect.right <= 0f || rect.left >= w
             ) {
-                return null
+                return false
             }
-            out.add(rect)
         }
-        return out
+        return true
     }
 
-    val activeHiddenCollageChildren by remember(entryId, collageCover, canAttemptPerTileCollage, targetKey, parentScopeId, animTransition) {
-        derivedStateOf {
-            if (!canAttemptPerTileCollage || collageCover == null) return@derivedStateOf emptySet<String>()
-            if (!morphActiveFor() || !isTransitionActive) return@derivedStateOf emptySet<String>()
-            @Suppress("UNUSED_VARIABLE")
-            val rev = originTracker.boundsRevision
-            val s = frameSize.value
-            if (s.width <= 1 || s.height <= 1) return@derivedStateOf emptySet<String>()
-            val pose = resolvePose()
-            if (pose.flight <= 0.008f) return@derivedStateOf emptySet<String>()
-            val target = originTracker.boundsFor(
-                key = targetKey,
-                fallbackToLast = fallbackToLastBounds,
-                scopeId = parentScopeId
-            )?.takeIf {
-                it.width >= 16f && it.height >= 16f &&
-                    it.bottom > 0f && it.top < s.height && it.right > 0f && it.left < s.width
-            } ?: return@derivedStateOf emptySet<String>()
-            if (resolveAllChildRects(s.width.toFloat(), s.height.toFloat()) == null) {
-                return@derivedStateOf emptySet<String>()
-            }
-            @Suppress("UNUSED_VARIABLE")
-            val okTarget = target
-            buildSet {
-                for (preview in collageCover.previews.take(4)) {
-                    val childId = preview.sourceAlbumId ?: continue
-                    if (preview.isNestedCollage && pose.flight <= 0.28f) continue
-                    add(childId)
+    fun resolveChildRect(index: Int, w: Float, h: Float): Rect? {
+        if (!areAllChildRectsValid(w, h)) return null
+        val childId = collageChildIds.getOrNull(index) ?: return null
+        return originTracker.strictScopedBoundsFor(entryId, childId)
+    }
+
+    // Zero-recomposition draw-phase predicate registered ONCE per transition (never reads morphProgress in composition!).
+    val drawPhaseCollageHidePredicate: (String) -> Boolean = remember(
+        entryId,
+        targetKey,
+        parentScopeId,
+        collageChildIds,
+        nestedCollageChildIdSet,
+        canAttemptPerTileCollage
+    ) {
+        { childId ->
+            if (!canAttemptPerTileCollage || !morphActiveFor()) {
+                false
+            } else {
+                @Suppress("UNUSED_VARIABLE")
+                val rev = originTracker.boundsRevision
+                val s = frameSizeRef.value
+                if (s.width <= 1 || s.height <= 1) {
+                    false
+                } else {
+                    val pose = resolvePose()
+                    if (pose.flight <= 0.006f) {
+                        false
+                    } else if (childId in nestedCollageChildIdSet && pose.flight <= 0.28f) {
+                        false
+                    } else {
+                        val target = originTracker.boundsFor(
+                            key = targetKey,
+                            fallbackToLast = fallbackToLastBounds,
+                            scopeId = parentScopeId
+                        )
+                        val targetValid = target != null &&
+                            target.width >= 16f && target.height >= 16f &&
+                            target.bottom > 0f && target.top < s.height &&
+                            target.right > 0f && target.left < s.width
+                        targetValid && areAllChildRectsValid(s.width.toFloat(), s.height.toFloat())
+                    }
                 }
             }
         }
     }
 
     SideEffect {
-        if (activeHiddenCollageChildren.isNotEmpty()) {
-            originTracker.setActiveCollageChildren(entryId, entryId, activeHiddenCollageChildren)
+        if (isTransitionActive && canAttemptPerTileCollage) {
+            originTracker.setActiveCollageChildren(
+                entryId = entryId,
+                scopeId = entryId,
+                keys = collageChildIdSet,
+                drawPhaseHidePredicate = drawPhaseCollageHidePredicate
+            )
         } else {
             originTracker.clearActiveCollageChildren(entryId)
         }
     }
 
     val overlayGeometry: () -> MorphGeometry? = {
-        val s = frameSize.value
+        val s = frameSizeRef.value
         if (s.width <= 1 || s.height <= 1) {
             null
         } else {
@@ -1682,7 +1717,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onSizeChanged { frameSize.value = it }
+                .onSizeChanged { frameSizeRef.value = it }
                 .graphicsLayer {
                     if (!morphActiveFor()) return@graphicsLayer
                     val pose = resolvePose()
@@ -1727,7 +1762,12 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                     val localRadius = (visualCornerPx / uniformScale).coerceAtLeast(0f)
 
                     val previewShadowPx = maxShadowPx * 0.55f * pose.previewStart * (1f - e)
-                    shadowElevation = max(previewShadowPx, if (g.hasTarget) maxShadowPx * bell else 0f)
+                    // Avoid expensive full-screen Skia/HWUI shadow blur tessellation during per-tile collage flight
+                    shadowElevation = if (canAttemptPerTileCollage) {
+                        0f
+                    } else {
+                        max(previewShadowPx, if (g.hasTarget) maxShadowPx * bell else 0f)
+                    }
                     ambientShadowColor = Color.Black.copy(alpha = 0.36f)
                     spotShadowColor = Color.Black.copy(alpha = 0.45f)
 
@@ -1775,7 +1815,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                         geometry = overlayGeometry,
                         modifier = Modifier.align(Alignment.TopCenter)
                     )
-                    is AlbumCoverMorphInfo.Collage -> {
+                    is AlbumCoverMorphInfo.Collage -> if (!canAttemptPerTileCollage) {
                         val target = originTracker.boundsFor(targetKey, fallbackToLastBounds, scopeId = parentScopeId)
                         if (target != null && target.width >= 16f && target.height >= 16f) {
                             CollectionCoverArtwork(
@@ -1788,18 +1828,8 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                                     .align(AbsoluteAlignment.TopLeft)
                                     .size(with(density) { target.width.toDp() })
                                     .graphicsLayer {
-                                        @Suppress("UNUSED_VARIABLE")
-                                        val rev = originTracker.boundsRevision
                                         val g = overlayGeometry()
                                         if (g == null || size.width <= 0f || size.height <= 0f) {
-                                            alpha = 0f
-                                            return@graphicsLayer
-                                        }
-                                        val s = frameSize.value
-                                        if (canAttemptPerTileCollage && g.hasTarget &&
-                                            s.width > 1 && s.height > 1 &&
-                                            resolveAllChildRects(s.width.toFloat(), s.height.toFloat()) != null
-                                        ) {
                                             alpha = 0f
                                             return@graphicsLayer
                                         }
@@ -1812,8 +1842,6 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                                             morphScale(g.contentFrame, g.current),
                                             verticalCropBias.coerceIn(0f, 1f)
                                         )
-                                        // Draw the square at tile size, then scale it into the clip.
-                                        // The outer MorphRoundRectShape handles exact corner rounding cleanly!
                                         val scale = max(clip.width / size.width, clip.height / size.height)
                                         transformOrigin = TransformOrigin(0f, 0f)
                                         scaleX = scale
@@ -1834,8 +1862,9 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 coverInfo = collageCover,
                 originTracker = originTracker,
                 geometry = overlayGeometry,
-                resolveChildRects = { w, h -> resolveAllChildRects(w, h) },
-                frameSize = frameSize,
+                areChildRectsValid = { w, h -> areAllChildRectsValid(w, h) },
+                resolveChildRect = { idx, w, h -> resolveChildRect(idx, w, h) },
+                frameSizeRef = frameSizeRef,
                 targetCornerPx = targetCornerPx,
                 verticalCropBias = verticalCropBias
             )
@@ -1845,16 +1874,18 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
 
 /**
  * Draws each tile of a collapsed 2/3/4 split album cover in full-screen untransformed space
- * so every thumbnail flies smoothly, independently, and with uniform aspect-preserving cropping
- * straight onto its exact matching folder card inside the opened Collection or Drive folder.
+ * with ZERO dynamic shadow blurs, ZERO per-frame allocations, and uniform aspect-preserving
+ * cropping. Reuses the exact same 4 tiles for both per-tile flight AND packed-collage fallback
+ * so there are zero duplicate `AsyncImage` composables or flicker frames.
  */
 @Composable
 private fun CollagePerTileMorphOverlay(
     coverInfo: AlbumCoverMorphInfo.Collage,
     originTracker: AlbumTransitionOriginTracker,
     geometry: () -> MorphGeometry?,
-    resolveChildRects: (Float, Float) -> List<Rect>?,
-    frameSize: State<IntSize>,
+    areChildRectsValid: (Float, Float) -> Boolean,
+    resolveChildRect: (Int, Float, Float) -> Rect?,
+    frameSizeRef: FrameSizeHolder,
     targetCornerPx: Float,
     verticalCropBias: Float
 ) {
@@ -1862,13 +1893,10 @@ private fun CollagePerTileMorphOverlay(
     val imageLoader = LocalGalleryImageLoader.current
     val density = LocalDensity.current
     val gapPx = with(density) { 2.dp.toPx() }
-    val maxTileShadowPx = with(density) { 6.dp.toPx() }
     val previews = remember(coverInfo.previews) { coverInfo.previews.take(4) }
     val count = previews.size
-    val baseSidePx = remember(frameSize.value.width) {
-        (frameSize.value.width * 0.45f).coerceIn(180f, 520f)
-    }
-    val baseSideDp = with(density) { baseSidePx.toDp() }
+    // Fixed constant tile base size avoids Frame-1 re-measure/recomposition
+    val tileBaseDp = 156.dp
 
     val tileRequests = remember(previews, coverInfo.isUnmeteredWifi) {
         previews.map { preview ->
@@ -1916,12 +1944,12 @@ private fun CollagePerTileMorphOverlay(
             Box(
                 modifier = Modifier
                     .align(AbsoluteAlignment.TopLeft)
-                    .size(baseSideDp)
+                    .size(tileBaseDp)
                     .graphicsLayer {
                         @Suppress("UNUSED_VARIABLE")
                         val rev = originTracker.boundsRevision
                         val g = geometry()
-                        val s = frameSize.value
+                        val s = frameSizeRef.value
                         if (g == null || !g.hasTarget || g.flight <= 0.002f ||
                             s.width <= 1 || s.height <= 1 ||
                             size.width <= 0f || size.height <= 0f
@@ -1929,67 +1957,106 @@ private fun CollagePerTileMorphOverlay(
                             alpha = 0f
                             return@graphicsLayer
                         }
-                        val allChildRects = resolveChildRects(s.width.toFloat(), s.height.toFloat())
-                        if (allChildRects == null || idx !in allChildRects.indices) {
-                            alpha = 0f
-                            return@graphicsLayer
-                        }
-                        val settledChild = allChildRects[idx]
-                        val openRect = CollageMorphMath.projectLocalRectThroughMorph(
-                            localRect = settledChild,
-                            contentFrame = g.contentFrame,
-                            startFrame = g.startRect,
-                            cropBias = verticalCropBias.coerceIn(0f, 1f)
-                        )
-                        val collapsedRect = CollageMorphMath.tileSourceRect(
-                            collageRect = g.dstRect,
-                            index = idx,
-                            count = count,
-                            gapPx = gapPx
-                        )
-                        val cur = lerp(openRect, collapsedRect, g.flight)
+                        val sw = s.width.toFloat()
+                        val sh = s.height.toFloat()
+                        val settledChild = resolveChildRect(idx, sw, sh)
                         val baseFrame = Rect(0f, 0f, size.width, size.height)
-                        val uScale = morphScale(baseFrame, cur)
-                        val localClip = morphClipRect(baseFrame, cur, uScale, cropBias = 0.5f)
 
-                        transformOrigin = TransformOrigin(0.5f, 0.5f)
-                        scaleX = uScale
-                        scaleY = uScale
-                        translationX = cur.center.x - size.width * 0.5f
-                        translationY = cur.center.y - size.height * 0.5f
+                        if (settledChild != null) {
+                            val openRect = CollageMorphMath.projectLocalRectThroughMorph(
+                                localRect = settledChild,
+                                contentFrame = g.contentFrame,
+                                startFrame = g.startRect,
+                                cropBias = verticalCropBias.coerceIn(0f, 1f)
+                            )
+                            val collapsedRect = CollageMorphMath.tileSourceRect(
+                                collageRect = g.dstRect,
+                                index = idx,
+                                count = count,
+                                gapPx = gapPx
+                            )
+                            val cur = lerp(openRect, collapsedRect, g.flight)
+                            val uScale = morphScale(baseFrame, cur)
+                            val localClip = morphClipRect(baseFrame, cur, uScale, cropBias = 0.5f)
 
-                        val openScale = morphScale(g.contentFrame, g.startRect)
-                        val openCornerPx = targetCornerPx * openScale
-                        val corners = CollageMorphMath.tileCornersPx(
-                            index = idx,
-                            count = count,
-                            outerRadiusPx = targetCornerPx,
-                            openProgress = 1f - g.flight,
-                            openRadiusPx = openCornerPx
-                        )
-                        val maxCorner = min(cur.width, cur.height) * 0.5f
-                        val inv = 1f / uScale
-                        clip = true
-                        shape = MorphAsymmetricRoundRectShape(
-                            left = localClip.left,
-                            top = localClip.top,
-                            right = localClip.right,
-                            bottom = localClip.bottom,
-                            topStart = corners.topStart.coerceIn(0f, maxCorner) * inv,
-                            topEnd = corners.topEnd.coerceIn(0f, maxCorner) * inv,
-                            bottomEnd = corners.bottomEnd.coerceIn(0f, maxCorner) * inv,
-                            bottomStart = corners.bottomStart.coerceIn(0f, maxCorner) * inv
-                        )
+                            transformOrigin = TransformOrigin(0.5f, 0.5f)
+                            scaleX = uScale
+                            scaleY = uScale
+                            translationX = cur.center.x - size.width * 0.5f
+                            translationY = cur.center.y - size.height * 0.5f
 
-                        val bell = sin(g.flight * PI.toFloat()).coerceIn(0f, 1f)
-                        shadowElevation = maxTileShadowPx * bell
-                        ambientShadowColor = Color.Black.copy(alpha = 0.28f)
-                        spotShadowColor = Color.Black.copy(alpha = 0.34f)
-
-                        alpha = if (preview.isNestedCollage) {
-                            ((g.flight - 0.04f) / 0.24f).coerceIn(0f, 1f)
+                            val openScale = morphScale(g.contentFrame, g.startRect)
+                            val openCornerPx = targetCornerPx * openScale
+                            val corners = CollageMorphMath.tileCornersPx(
+                                index = idx,
+                                count = count,
+                                outerRadiusPx = targetCornerPx,
+                                openProgress = 1f - g.flight,
+                                openRadiusPx = openCornerPx
+                            )
+                            val maxCorner = min(cur.width, cur.height) * 0.5f
+                            val inv = 1f / uScale
+                            clip = true
+                            shape = MorphAsymmetricRoundRectShape(
+                                left = localClip.left,
+                                top = localClip.top,
+                                right = localClip.right,
+                                bottom = localClip.bottom,
+                                topStart = corners.topStart.coerceIn(0f, maxCorner) * inv,
+                                topEnd = corners.topEnd.coerceIn(0f, maxCorner) * inv,
+                                bottomEnd = corners.bottomEnd.coerceIn(0f, maxCorner) * inv,
+                                bottomStart = corners.bottomStart.coerceIn(0f, maxCorner) * inv
+                            )
+                            shadowElevation = 0f
+                            alpha = if (preview.isNestedCollage) {
+                                ((g.flight - 0.04f) / 0.24f).coerceIn(0f, 1f)
+                            } else {
+                                1f
+                            }
                         } else {
-                            1f
+                            // Seamless packed-collage fallback reusing the exact same 4 tiles
+                            val coverAlpha = albumCoverAlpha(g.flight)
+                            if (coverAlpha <= 0.002f) {
+                                alpha = 0f
+                                return@graphicsLayer
+                            }
+                            val gapScale = (g.current.width / g.dstRect.width.coerceAtLeast(1f)).coerceIn(0.5f, 2f)
+                            val cur = CollageMorphMath.tileSourceRect(
+                                collageRect = g.current,
+                                index = idx,
+                                count = count,
+                                gapPx = gapPx * gapScale
+                            )
+                            val uScale = morphScale(baseFrame, cur)
+                            val localClip = morphClipRect(baseFrame, cur, uScale, cropBias = 0.5f)
+                            transformOrigin = TransformOrigin(0.5f, 0.5f)
+                            scaleX = uScale
+                            scaleY = uScale
+                            translationX = cur.center.x - size.width * 0.5f
+                            translationY = cur.center.y - size.height * 0.5f
+
+                            val outerPx = (targetCornerPx * gapScale).coerceIn(0f, min(cur.width, cur.height) * 0.5f)
+                            val corners = CollageMorphMath.tileCornersPx(
+                                index = idx,
+                                count = count,
+                                outerRadiusPx = outerPx,
+                                openProgress = 0f,
+                                openRadiusPx = outerPx
+                            )
+                            val inv = 1f / uScale
+                            clip = true
+                            shape = MorphAsymmetricRoundRectShape(
+                                left = localClip.left,
+                                top = localClip.top,
+                                right = localClip.right,
+                                bottom = localClip.bottom,
+                                topStart = corners.topStart * inv,
+                                topEnd = corners.topEnd * inv,
+                                bottomEnd = corners.bottomEnd * inv,
+                                bottomStart = corners.bottomStart * inv
+                            )
+                            shadowElevation = 0f
+                            alpha = coverAlpha
                         }
                     }
                     .background(MaterialTheme.colorScheme.surfaceContainer)
@@ -2015,18 +2082,17 @@ private fun CollagePerTileMorphOverlay(
                         @Suppress("UNUSED_VARIABLE")
                         val rev = originTracker.boundsRevision
                         val g = geometry()
-                        val s = frameSize.value
-                        if (g == null || !g.hasTarget || s.width <= 1 || s.height <= 1 ||
-                            resolveChildRects(s.width.toFloat(), s.height.toFloat()) == null
-                        ) {
+                        val s = frameSizeRef.value
+                        if (g == null || !g.hasTarget || s.width <= 1 || s.height <= 1) {
                             alpha = 0f
                             return@graphicsLayer
                         }
                         val fade = ((g.flight - 0.72f) / 0.28f).coerceIn(0f, 1f)
                         alpha = fade
                         if (fade <= 0.002f) return@graphicsLayer
-                        translationX = g.dstRect.right - size.width - badgePaddingPx
-                        translationY = g.dstRect.top + badgePaddingPx
+                        val anchor = if (areChildRectsValid(s.width.toFloat(), s.height.toFloat())) g.dstRect else g.current
+                        translationX = anchor.right - size.width - badgePaddingPx
+                        translationY = anchor.top + badgePaddingPx
                     }
             ) {
                 GoogleDriveBadge(badgeSize = 22.dp)
@@ -2399,6 +2465,85 @@ fun prefetchDriveAlbumCovers(
                 .crossfade(false)
                 .build()
             imageLoader.enqueue(req)
+        }
+    }
+}
+
+/**
+ * Pre-warms child covers (local albums, Drive folders, and nested collection preview tiles)
+ * into Coil's memory cache right on collection tap so Frame 0 of the expand morph paints crisply.
+ */
+fun prefetchCollectionChildCovers(
+    context: Context,
+    imageLoader: ImageLoader,
+    items: List<com.luminagallery.drive.domain.model.AlbumGridItem>,
+    isUnmeteredWifi: Boolean,
+    maxCovers: Int = 16
+) {
+    if (items.isEmpty()) return
+    val enqueued = HashSet<String>(maxCovers)
+    fun enqueuePreview(preview: AlbumCoverPreview, targetPx: Int) {
+        if (enqueued.size >= maxCovers || !enqueued.add(preview.itemId)) return
+        val req = if (preview.isLocal) {
+            val uri = preview.thumbnailLink ?: return
+            ImageRequest.Builder(context)
+                .data(LocalThumbnailRequest(uri, preview.isVideo))
+                .size(targetPx)
+                .scale(Scale.FILL)
+                .precision(Precision.INEXACT)
+                .allowRgb565(false)
+                .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                .crossfade(false)
+                .build()
+        } else {
+            ImageRequest.Builder(context)
+                .data(
+                    com.luminagallery.drive.data.repository.DriveThumbnailRequest(
+                        fileId = preview.itemId,
+                        thumbnailLink = preview.thumbnailLink,
+                        isUnmeteredWifi = isUnmeteredWifi,
+                        isVideo = preview.isVideo,
+                        sizeBytes = preview.sizeBytes,
+                        requestedMaxPx = targetPx
+                    )
+                )
+                .size(targetPx)
+                .scale(Scale.FILL)
+                .precision(Precision.INEXACT)
+                .allowRgb565(false)
+                .memoryCacheKey(DriveConstants.stableThumbMemoryKey(preview.itemId))
+                .diskCacheKey(DriveConstants.stableThumbDiskKey(preview.itemId))
+                .crossfade(false)
+                .build()
+        }
+        imageLoader.enqueue(req)
+    }
+
+    for (entry in items) {
+        if (enqueued.size >= maxCovers) break
+        when (entry) {
+            is com.luminagallery.drive.domain.model.AlbumGridItem.AlbumEntry -> {
+                val f = entry.folder
+                if (f.isLocked) continue
+                if (!f.isLocal && f.subfolderCount > 0 && f.previewCovers.size >= 2) {
+                    f.previewCovers.take(4).forEach { enqueuePreview(it, 256) }
+                } else {
+                    val coverId = f.coverItemId ?: continue
+                    enqueuePreview(
+                        AlbumCoverPreview(
+                            itemId = coverId,
+                            thumbnailLink = f.coverThumbnailLink,
+                            isLocal = f.isLocal,
+                            isVideo = f.coverIsVideo,
+                            sizeBytes = f.coverSizeBytes
+                        ),
+                        420
+                    )
+                }
+            }
+            is com.luminagallery.drive.domain.model.AlbumGridItem.CollectionEntry -> {
+                entry.previewCovers.take(4).forEach { enqueuePreview(it, 256) }
+            }
         }
     }
 }

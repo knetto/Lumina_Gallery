@@ -90,7 +90,10 @@ class AppContainer(context: Context) {
     val galleryRepository: GalleryRepository = GalleryRepository(
         database = database,
         driveApi = driveApiService,
-        networkMonitor = networkMonitor
+        networkMonitor = networkMonitor,
+        albumGridColumnsFlow = preferencesManager.preferencesFlow
+            .map { it.albumGridColumns }
+            .distinctUntilChanged()
     )
 
     val galleryExtrasRepository: GalleryExtrasRepository = GalleryExtrasRepository(

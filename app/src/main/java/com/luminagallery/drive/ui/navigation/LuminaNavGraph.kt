@@ -64,6 +64,7 @@ import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PopTransitionMode
 import com.luminagallery.drive.ui.components.findActivity
 import com.luminagallery.drive.ui.components.prefetchAlbumThumbnails
+import com.luminagallery.drive.ui.components.prefetchCollectionChildCovers
 import com.luminagallery.drive.ui.components.prefetchDriveAlbumCovers
 import com.luminagallery.drive.ui.components.prefetchPersonAvatars
 import com.luminagallery.drive.ui.screens.cleanout.CleanOutScreen
@@ -440,6 +441,23 @@ fun LuminaNavGraph(
         }
     }
 
+    fun prewarmCollectionAndNavigate(collectionId: String, collectionName: String) {
+        backDebounceActive = false
+        val prefs = container.preferencesManager.latestPreferences
+        val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
+        val cachedChildren = container.albumOrganizationRepository.getCachedGridItems(collectionId)
+        if (cachedChildren.isNotEmpty()) {
+            prefetchCollectionChildCovers(
+                context = appContext,
+                imageLoader = imageLoader,
+                items = cachedChildren,
+                isUnmeteredWifi = highRes,
+                maxCovers = 16
+            )
+        }
+        navController.navigate(CollectionRoute(collectionId, collectionName))
+    }
+
     CompositionLocalProvider(LocalAlbumTransitionOrigin provides originTracker) {
         Box(
             modifier = Modifier
@@ -539,7 +557,7 @@ fun LuminaNavGraph(
                                 prewarmFolderAndNavigate(folderId, folderName)
                             },
                             onOpenCollection = { collectionId, collectionName ->
-                                navController.navigate(CollectionRoute(collectionId, collectionName))
+                                prewarmCollectionAndNavigate(collectionId, collectionName)
                             },
                             onOpenPictureViewer = { itemId ->
                                 navController.navigate(
@@ -878,7 +896,7 @@ fun LuminaNavGraph(
                                 prewarmFolderAndNavigate(folderId, folderName)
                             },
                             onOpenSubCollection = { subId, subName ->
-                                navController.navigate(CollectionRoute(subId, subName))
+                                prewarmCollectionAndNavigate(subId, subName)
                             },
                             onOpenBreadcrumbCollection = { ancestorId, ancestorName ->
                                 val popped = navController.popBackStack(

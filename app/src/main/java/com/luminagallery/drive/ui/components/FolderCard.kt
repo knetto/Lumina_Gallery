@@ -417,7 +417,7 @@ fun FolderCoverArtwork(
                     }
                 }
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(coverId))
-                .crossfade(80)
+                .crossfade(if (retryAttempt == 0) false else true)
                 .build()
         }
     }

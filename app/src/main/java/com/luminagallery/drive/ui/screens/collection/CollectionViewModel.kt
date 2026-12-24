@@ -49,9 +49,12 @@ class CollectionViewModel(
     networkMonitor: NetworkMonitor
 ) : ViewModel() {
 
+    private val initialParentId = organizationRepository.getCachedCollectionParentId(collectionId)
+    private val initialBreadcrumbs = organizationRepository.getCachedCollectionBreadcrumbs(collectionId)
+        .ifEmpty { listOf(BreadcrumbItem(collectionId, initialCollectionName)) }
     private val collectionNameFlow = MutableStateFlow(initialCollectionName)
-    private val parentIdFlow = MutableStateFlow<String?>(null)
-    private val breadcrumbsFlow = MutableStateFlow(listOf(BreadcrumbItem(collectionId, initialCollectionName)))
+    private val parentIdFlow = MutableStateFlow<String?>(initialParentId)
+    private val breadcrumbsFlow = MutableStateFlow(initialBreadcrumbs)
     private val selectedIdsFlow = MutableStateFlow<Set<String>>(emptySet())
     private val snackbarFlow = MutableStateFlow<String?>(null)
     private val ungroupedFlow = MutableStateFlow(false)
@@ -98,7 +101,8 @@ class CollectionViewModel(
         initialValue = CollectionUiState(
             collectionId = collectionId,
             collectionName = initialCollectionName,
-            breadcrumbs = listOf(BreadcrumbItem(collectionId, initialCollectionName)),
+            parentCollectionId = initialParentId,
+            breadcrumbs = initialBreadcrumbs,
             items = organizationRepository.getCachedGridItems(collectionId),
             albumGridColumns = preferencesManager.latestPreferences.albumGridColumns,
             showCloudBadges = preferencesManager.latestPreferences.showCloudBadges,
@@ -112,9 +116,12 @@ class CollectionViewModel(
 
     private fun refreshMetadata() {
         viewModelScope.launch {
-            parentIdFlow.value = organizationRepository.getCollectionParentId(collectionId)
+            val latestParentId = organizationRepository.getCollectionParentId(collectionId)
+            if (parentIdFlow.value != latestParentId) {
+                parentIdFlow.value = latestParentId
+            }
             val chain = organizationRepository.getCollectionBreadcrumbs(collectionId)
-            if (chain.isNotEmpty()) {
+            if (chain.isNotEmpty() && breadcrumbsFlow.value != chain) {
                 breadcrumbsFlow.value = chain
             }
         }

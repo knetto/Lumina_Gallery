@@ -134,7 +134,7 @@ fun DraggableAlbumGrid(
     showCloudBadges: Boolean = true,
     staggerState: LuminaStaggerState? = null,
     staggerSkipIds: Set<String> = emptySet(),
-    staggerInitialDelayMs: Long = 105L,
+    staggerInitialDelayMs: Long = 45L,
     modifier: Modifier = Modifier,
     gridState: LazyGridState = rememberLazyGridState()
 ) {
@@ -374,15 +374,21 @@ fun DraggableAlbumGrid(
         }
     }
 
-    val leftoverIndexById = remember(workingItems, staggerSkipIds, staggerState) {
+    val leftoverWaveById = remember(workingItems, staggerSkipIds, staggerState, safeColumns) {
         if (staggerState == null) {
             emptyMap()
         } else {
-            var idx = 0
             buildMap(workingItems.size) {
-                for (item in workingItems) {
+                for (gridIdx in workingItems.indices) {
+                    val item = workingItems[gridIdx]
                     if (item.itemId !in staggerSkipIds) {
-                        put(item.itemId, idx++)
+                        put(
+                            item.itemId,
+                            com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeLeftoverWaveIndex(
+                                gridIndex = gridIdx,
+                                columns = safeColumns
+                            )
+                        )
                     }
                 }
             }
@@ -503,19 +509,19 @@ fun DraggableAlbumGrid(
                 val isDraggedSource = entry.itemId == draggingItem?.itemId
                 val isMergeTarget = entry.itemId == mergeTargetId
                 val isSelected = entry.itemId in selectedIds
-                val leftoverIdx = leftoverIndexById[entry.itemId]
-                val staggerMod = if (staggerState != null && leftoverIdx != null) {
+                val leftoverWave = leftoverWaveById[entry.itemId]
+                val staggerMod = if (staggerState != null && leftoverWave != null) {
                     Modifier.luminaStaggeredReveal(
                         key = "album_leftover_${entry.itemId}",
-                        index = leftoverIdx,
+                        index = leftoverWave,
                         state = staggerState,
                         initialDelayMs = staggerInitialDelayMs,
-                        stepMs = 34L,
-                        maxSteps = 9,
-                        maxAnimatedIndex = 14,
-                        slideY = 16.dp,
-                        startScale = 0.92f,
-                        durationMs = 260
+                        stepMs = 28L,
+                        maxSteps = 5,
+                        maxAnimatedIndex = 12,
+                        slideY = 10.dp,
+                        startScale = 0.94f,
+                        durationMs = 210
                     )
                 } else {
                     Modifier

@@ -230,16 +230,23 @@ fun FolderScreen(
             ?.toSet()
             .orEmpty()
     }
-    val subfolderStaggerState = rememberLuminaStaggerState(uiState.folderId, windowMs = 700L)
-    val leftoverSubfolderIndexById = remember(uiState.subfolders, expandingHeroSubfolderIds) {
+    val subfolderStaggerState = rememberLuminaStaggerState(uiState.folderId, windowMs = 520L)
+    val leftoverSubfolderWaveById = remember(uiState.subfolders, expandingHeroSubfolderIds, uiState.albumGridColumns) {
         if (expandingHeroSubfolderIds.isEmpty()) {
             emptyMap()
         } else {
-            var idx = 0
+            val cols = uiState.albumGridColumns.coerceIn(2, 5)
             buildMap(uiState.subfolders.size) {
-                for (sub in uiState.subfolders) {
+                for (gridIdx in uiState.subfolders.indices) {
+                    val sub = uiState.subfolders[gridIdx]
                     if (sub.id !in expandingHeroSubfolderIds) {
-                        put(sub.id, idx++)
+                        put(
+                            sub.id,
+                            com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeLeftoverWaveIndex(
+                                gridIndex = gridIdx,
+                                columns = cols
+                            )
+                        )
                     }
                 }
             }
@@ -1362,19 +1369,19 @@ fun FolderScreen(
                                                             for (col in 0 until entry.rowColumns) {
                                                                 val folder = entry.folders.getOrNull(col)
                                                                 if (folder != null) {
-                                                                    val leftoverIdx = leftoverSubfolderIndexById[folder.id]
-                                                                    val subStaggerMod = if (expandingHeroSubfolderIds.isNotEmpty() && leftoverIdx != null) {
+                                                                    val leftoverWave = leftoverSubfolderWaveById[folder.id]
+                                                                    val subStaggerMod = if (expandingHeroSubfolderIds.isNotEmpty() && leftoverWave != null) {
                                                                         Modifier.luminaStaggeredReveal(
                                                                             key = "sub_leftover_${folder.id}",
-                                                                            index = leftoverIdx,
+                                                                            index = leftoverWave,
                                                                             state = subfolderStaggerState,
-                                                                            initialDelayMs = 105L,
-                                                                            stepMs = 34L,
-                                                                            maxSteps = 9,
-                                                                            maxAnimatedIndex = 14,
-                                                                            slideY = 16.dp,
-                                                                            startScale = 0.92f,
-                                                                            durationMs = 260
+                                                                            initialDelayMs = 45L,
+                                                                            stepMs = 28L,
+                                                                            maxSteps = 5,
+                                                                            maxAnimatedIndex = 12,
+                                                                            slideY = 10.dp,
+                                                                            startScale = 0.94f,
+                                                                            durationMs = 210
                                                                         )
                                                                     } else {
                                                                         Modifier

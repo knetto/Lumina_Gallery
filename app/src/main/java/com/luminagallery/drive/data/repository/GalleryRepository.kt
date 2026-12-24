@@ -61,7 +61,8 @@ import java.util.concurrent.atomic.AtomicInteger
 class GalleryRepository(
     private val database: GalleryDatabase,
     private val driveApi: DriveApiService,
-    private val networkMonitor: NetworkMonitor
+    private val networkMonitor: NetworkMonitor,
+    private val albumGridColumnsFlow: Flow<Int> = kotlinx.coroutines.flow.flowOf(3)
 ) {
     private val itemDao = database.driveItemDao()
     private val pinnedRootDao = database.pinnedRootDao()
@@ -309,12 +310,13 @@ class GalleryRepository(
 
     private val folderRollupsFlow: Flow<Map<String, FolderRollup>> = combine(
         itemDao.observeAllFoldersLight(),
-        itemDao.observeParentCoverSummaries()
-    ) { allFolders, mediaSummaries ->
+        itemDao.observeParentCoverSummaries(),
+        albumGridColumnsFlow
+    ) { allFolders, mediaSummaries, gridColumns ->
         val pMap = HashMap<String, String?>(allFolders.size)
         for (f in allFolders) pMap[f.id] = f.parentId
         latestFolderParentById = pMap
-        computeRecursiveRollups(allFolders, mediaSummaries)
+        computeRecursiveRollups(allFolders, mediaSummaries, gridColumns)
     }.flowOn(Dispatchers.Default).shareIn(
         scope = repoScope,
         started = SharingStarted.Lazily,
@@ -410,8 +412,9 @@ class GalleryRepository(
      */
     private fun computeRecursiveRollups(
         folders: List<LightFolderRow>,
-        mediaSummaries: List<ParentCoverSummaryRow>
-    ): Map<String, FolderRollup> = computeFolderRollups(folders, mediaSummaries)
+        mediaSummaries: List<ParentCoverSummaryRow>,
+        gridColumns: Int = 3
+    ): Map<String, FolderRollup> = computeFolderRollups(folders, mediaSummaries, gridColumns)
 
     fun observeMediaInFolder(parentId: String): Flow<List<MediaItem>> =
         sharedDriveMediaSnapshot
@@ -1355,7 +1358,8 @@ class GalleryRepository(
          */
         internal fun computeFolderRollups(
             folders: List<LightFolderRow>,
-            mediaSummaries: List<ParentCoverSummaryRow>
+            mediaSummaries: List<ParentCoverSummaryRow>,
+            gridColumns: Int = 3
         ): Map<String, FolderRollup> {
             val childrenByParent = HashMap<String, MutableList<String>>(folders.size)
             val folderNameById = HashMap<String, String>(folders.size)
@@ -1423,13 +1427,14 @@ class GalleryRepository(
                     }
                 }
 
-                // 1 cover per direct subfolder in exact alphabetical display order (matching FolderScreen!)
-                val previews = ArrayList<AlbumCoverPreview>(4)
-                for (childId in childFolders) {
-                    if (previews.size >= 4) break
-                    val childRollup = childRollupById[childId] ?: continue
+                // 1 cover per direct subfolder matched to the visual top-left 2x2 block of `gridColumns`
+                val previews = com.luminagallery.drive.domain.model.AlbumCoverGridMath.selectSpatialCovers(
+                    items = childFolders,
+                    columns = gridColumns
+                ) { childId ->
+                    val childRollup = childRollupById[childId] ?: return@selectSpatialCovers null
                     val childIsCollage = childRollup.directSubfolderCount > 0 && childRollup.previewCovers.size >= 2
-                    val primary = if (childIsCollage) {
+                    if (childIsCollage) {
                         childRollup.previewCovers.first().copy(
                             sourceAlbumId = childId,
                             isNestedCollage = true
@@ -1447,10 +1452,7 @@ class GalleryRepository(
                             )
                         }
                     }
-                    if (primary != null) {
-                        previews.add(primary)
-                    }
-                }
+                }.toMutableList()
                 // Only add direct folder cover when < 2 subfolder covers exist (keeps 2/3-subfolder splits exact!)
                 if (directPreview != null && previews.size < 2) {
                     if (previews.none { it.itemId == directPreview.itemId }) {

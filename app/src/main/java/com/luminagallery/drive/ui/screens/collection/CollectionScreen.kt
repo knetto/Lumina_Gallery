@@ -104,7 +104,7 @@ fun CollectionScreen(
             ?.toSet()
             .orEmpty()
     }
-    val leftoverStaggerState = rememberLuminaStaggerState(uiState.collectionId, windowMs = 700L)
+    val leftoverStaggerState = rememberLuminaStaggerState(uiState.collectionId, windowMs = 520L)
 
     LaunchedEffect(lastViewedAlbumId, uiState.items) {
         val targetAlbumId = lastViewedAlbumId ?: return@LaunchedEffect
@@ -352,7 +352,7 @@ fun CollectionScreen(
                         showCloudBadges = uiState.showCloudBadges,
                         staggerState = leftoverStaggerState,
                         staggerSkipIds = expandingHeroIds,
-                        staggerInitialDelayMs = 105L,
+                        staggerInitialDelayMs = 45L,
                         gridState = gridState,
                         topDropZones = parentDropZones,
                         onDropOnTopZone = { dragged, zone ->

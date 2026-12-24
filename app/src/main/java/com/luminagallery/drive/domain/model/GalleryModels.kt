@@ -418,6 +418,82 @@ data class AlbumCoverPreview(
     val isNestedCollage: Boolean = false
 )
 
+/**
+ * Pure-Kotlin 2D spatial layout math matching 1/2/3/4 split album/collection covers directly
+ * to the visual top-left block inside a `columns`-column grid (zero X-crossing!).
+ */
+internal object AlbumCoverGridMath {
+    /**
+     * Selects up to 4 item indices from a `columns`-column grid so a 1/2/3/4 split cover
+     * spatially matches the exact visual layout inside the opened folder:
+     *  - 1 item  -> [0]
+     *  - 2 items -> [0, 1]              (Row 0 Col 0, Row 0 Col 1)
+     *  - 3 items -> [0, 1, 2]           (all 3 items)
+     *  - >= C+2  -> [0, 1, C, C+1]      (exact top-left 2x2 visual block of the C-column grid!)
+     *  - == C+1  -> [0, 1, C, 2]        (C >= 3: Row 0 Col 0/1 + Row 1 Col 0 straight, Col 2 fills BR)
+     *  - == 4 (C >= 4) -> [0, 1, 2, 3]
+     */
+    fun selectSpatialCoverIndices(itemCount: Int, columns: Int): List<Int> {
+        if (itemCount <= 0) return emptyList()
+        val cols = columns.coerceIn(2, 5)
+        return when {
+            itemCount == 1 -> listOf(0)
+            itemCount == 2 -> listOf(0, 1)
+            itemCount == 3 -> listOf(0, 1, 2)
+            itemCount >= cols + 2 -> listOf(0, 1, cols, cols + 1)
+            itemCount == cols + 1 && cols >= 3 -> listOf(0, 1, cols, 2)
+            else -> listOf(0, 1, 2, 3)
+        }
+    }
+
+    /**
+     * Picks up to 4 covers aligned to the visual top-left 2x2 grid block. If a preferred grid
+     * slot is locked or coverless, backfills cleanly from the next remaining coverable item
+     * while preserving spatial order for all intact slots.
+     */
+    fun <T> selectSpatialCovers(
+        items: List<T>,
+        columns: Int,
+        coverOf: (T) -> AlbumCoverPreview?
+    ): List<AlbumCoverPreview> {
+        if (items.isEmpty()) return emptyList()
+        val preferred = selectSpatialCoverIndices(items.size, columns)
+        val out = ArrayList<AlbumCoverPreview>(4)
+        val usedIndices = HashSet<Int>(4)
+        for (idx in preferred) {
+            val cover = coverOf(items[idx])
+            if (cover != null) {
+                out.add(cover)
+                usedIndices.add(idx)
+            }
+        }
+        val desiredCount = preferred.size
+        if (out.size < desiredCount) {
+            for (idx in items.indices) {
+                if (out.size >= desiredCount) break
+                if (idx in usedIndices) continue
+                val cover = coverOf(items[idx])
+                if (cover != null) {
+                    out.add(cover)
+                    usedIndices.add(idx)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Computes radial diagonal wave index (`0, 1, 2, ...`) for leftover folders outside the
+     * expanding 2x2 hero block so they ripple outward smoothly around it.
+     */
+    fun computeLeftoverWaveIndex(gridIndex: Int, columns: Int): Int {
+        val cols = columns.coerceIn(2, 5)
+        val row = (gridIndex / cols).coerceAtLeast(0)
+        val col = (gridIndex % cols).coerceAtLeast(0)
+        return (row + col - 2).coerceAtLeast(0)
+    }
+}
+
 @Immutable
 sealed interface AlbumGridItem {
     val itemId: String

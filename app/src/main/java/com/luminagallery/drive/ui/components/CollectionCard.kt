@@ -511,7 +511,7 @@ private fun CollageTile(
                     }
                 }
                 .diskCacheKey(DriveConstants.stableThumbDiskKey(preview.itemId))
-                .crossfade(80)
+                .crossfade(if (retryAttempt == 0) false else true)
                 .build()
         }
     }
