@@ -47,9 +47,9 @@ class RoleClassifierReplay {
         Path inPath = Path.of(args[0]);
         String outPrefix = args[1];
         Map<String, Float> gazeByKey = new HashMap<>();
+        Map<String, Float> gazeYawByKey = new HashMap<>();
         if (args.length >= 3 && !args[2].isBlank()) {
             Path gazePath = Path.of(args[2]);
-            String datasetPrefix = args.length >= 4 ? args[3] : "";
             try (BufferedReader gbr = Files.newBufferedReader(gazePath, StandardCharsets.UTF_8)) {
                 String gline;
                 while ((gline = gbr.readLine()) != null) {
@@ -57,14 +57,26 @@ class RoleClassifierReplay {
                     String[] gc = gline.split("\t");
                     if (gc.length < 3) continue;
                     String key = gc[0] + ":" + gc[1];
-                    if (!datasetPrefix.isEmpty() && !key.startsWith(datasetPrefix)) {
-                        key = datasetPrefix + key;
-                    }
                     gazeByKey.put(key, Float.parseFloat(gc[2]));
+                    if (gc.length >= 4) {
+                        gazeYawByKey.put(key, Float.parseFloat(gc[3]));
+                    }
                 }
             }
         }
-        String gazeDatasetPrefix = args.length >= 4 ? args[3] : "";
+        Map<String, Float> poseByKey = new HashMap<>();
+        if (args.length >= 4 && !args[3].isBlank()) {
+            Path posePath = Path.of(args[3]);
+            try (BufferedReader pbr = Files.newBufferedReader(posePath, StandardCharsets.UTF_8)) {
+                String pline;
+                while ((pline = pbr.readLine()) != null) {
+                    if (pline.isBlank()) continue;
+                    String[] pc = pline.split("\t");
+                    if (pc.length < 3) continue;
+                    poseByKey.put(pc[0] + ":" + pc[1], Float.parseFloat(pc[2]));
+                }
+            }
+        }
 
         Map<String, List<Row>> byPhoto = new LinkedHashMap<>();
         try (BufferedReader br = Files.newBufferedReader(inPath, StandardCharsets.UTF_8)) {
@@ -123,8 +135,10 @@ class RoleClassifierReplay {
                 for (Row r : rows) {
                     PersonMemoryEngine.FaceBox box = new PersonMemoryEngine.FaceBox(r.left, r.top, r.right, r.bottom);
                     maxRelW = Math.max(maxRelW, box.getWidth());
-                    String gazeKey = gazeDatasetPrefix + r.photoId + ":" + r.faceIdx;
+                    String gazeKey = r.photoId + ":" + r.faceIdx;
                     float eyeContact = gazeByKey.getOrDefault(gazeKey, -1f);
+                    float gazeYaw = gazeYawByKey.getOrDefault(gazeKey, Float.NaN);
+                    float torsoEngagement = poseByKey.getOrDefault(gazeKey, -1f);
                     inputs.add(new FaceSalienceInput(
                         r.faceIdx,
                         box,
@@ -156,7 +170,11 @@ class RoleClassifierReplay {
                         false,
                         false,
                         false, false, false, // No crowd, exhibit or stage cue in the saved features.
-                        eyeContact
+                        eyeContact,
+                        gazeYaw,
+                        0,
+                        0f,
+                        torsoEngagement
                     ));
                 }
 
@@ -186,7 +204,7 @@ class RoleClassifierReplay {
                     FaceSalienceDecision dec = initial.get(idx);
                     if (inp == null || dec == null) continue;
                     SemanticGroupRoleAction action = FaceClusteringEngine.INSTANCE.evaluateSemanticGroupRoleTieBreaker$app(
-                        inp, dec, maxRelW, r.roleMargin
+                        inp, dec, maxRelW, r.roleMargin, inputs
                     );
                     if (action == SemanticGroupRoleAction.RESCUE_AS_PRIMARY) {
                         adjusted.put(idx, new FaceSalienceDecision(

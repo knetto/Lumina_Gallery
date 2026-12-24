@@ -1,0 +1,278 @@
+package com.luminagallery.drive.data.repository.ai
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.util.Log
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
+import kotlin.math.abs
+
+/**
+ * Pure-Kotlin upper-body / shoulder-orientation scoring helpers for MoveNet SinglePose Lightning
+ * INT8 (`pose_movenet_lightning_int8.tflite`). Kept Android/TFLite-free for deterministic JVM tests.
+ *
+ * Sign convention (verified empirically on real photos & 1,361 benchmark faces):
+ * - Anatomical `LEFT_SHOULDER (5)` appears on the viewer's RIGHT when the person faces the camera,
+ *   so `signedShoulderSpan = (leftShoulderX - rightShoulderX) / faceWidth` is:
+ *     - positive (`+1.2 .. +3.0`): open front-facing shoulders
+ *     - near zero (`+0.2 .. +1.0`): sideways / walking past profile
+ *     - negative (`< 0.0`): back-turned looking over the shoulder
+ */
+internal object BodyPoseOrientationScorer {
+
+    const val INPUT_SIZE: Int = 192
+    const val NUM_KEYPOINTS: Int = 17
+    const val KP_NOSE: Int = 0
+    const val KP_LEFT_SHOULDER: Int = 5
+    const val KP_RIGHT_SHOULDER: Int = 6
+
+    data class BodyPosePrediction(
+        val signedShoulderSpan: Float,
+        val shoulderConfidence: Float,
+        val torsoEngagementScore: Float
+    )
+
+    data class SquareCropSpec(
+        val x0: Int,
+        val y0: Int,
+        val x1: Int,
+        val y1: Int,
+        val side: Int,
+        val padLeft: Int,
+        val padTop: Int
+    )
+
+    /**
+     * Computes a centered square letterbox pixel crop focused on the face + upper torso / shoulders
+     * so MoveNet's `192×192` input preserves maximum shoulder resolution.
+     */
+    fun computeUpperBodyCrop(
+        faceBox: PersonMemoryEngine.FaceBox,
+        personBox: PersonMemoryEngine.FaceBox?,
+        imgW: Int,
+        imgH: Int
+    ): SquareCropSpec {
+        val safeW = imgW.coerceAtLeast(4)
+        val safeH = imgH.coerceAtLeast(4)
+        val fw = faceBox.width.coerceAtLeast(1e-4f)
+        val fh = faceBox.height.coerceAtLeast(1e-4f)
+        val fcx = faceBox.centerX
+
+        val cl: Float
+        val cr: Float
+        val ct: Float
+        val cb: Float
+        if (personBox != null && personBox.isValidBox) {
+            val pw = personBox.width.coerceAtLeast(1e-4f)
+            val ph = personBox.height.coerceAtLeast(1e-4f)
+            cl = minOf(faceBox.left - fw * 0.8f, personBox.left - pw * 0.12f)
+            cr = maxOf(faceBox.right + fw * 0.8f, personBox.right + pw * 0.12f)
+            ct = minOf(faceBox.top - fh * 0.45f, personBox.top - ph * 0.05f)
+            cb = minOf(personBox.bottom + ph * 0.08f, faceBox.bottom + fh * 4.2f)
+        } else {
+            cl = fcx - fw * 2.2f
+            cr = fcx + fw * 2.2f
+            ct = faceBox.top - fh * 0.55f
+            cb = faceBox.bottom + fh * 3.8f
+        }
+
+        val x0 = (cl * safeW).toInt().coerceIn(0, (safeW - 4).coerceAtLeast(0))
+        val y0 = (ct * safeH).toInt().coerceIn(0, (safeH - 4).coerceAtLeast(0))
+        val x1 = (cr * safeW).toInt().coerceIn(x0 + 4, safeW)
+        val y1 = (cb * safeH).toInt().coerceIn(y0 + 4, safeH)
+        val cw = (x1 - x0).coerceAtLeast(4)
+        val ch = (y1 - y0).coerceAtLeast(4)
+        val side = maxOf(cw, ch)
+        return SquareCropSpec(
+            x0 = x0,
+            y0 = y0,
+            x1 = x1,
+            y1 = y1,
+            side = side,
+            padLeft = (side - cw) / 2,
+            padTop = (side - ch) / 2
+        )
+    }
+
+    /**
+     * Scores torso openness & visibility into `[0f..1f]` from normalized image shoulder coordinates.
+     */
+    fun scoreTorsoEngagement(
+        leftShoulderX: Float,
+        leftShoulderY: Float,
+        leftConf: Float,
+        rightShoulderX: Float,
+        rightShoulderY: Float,
+        rightConf: Float,
+        faceBox: PersonMemoryEngine.FaceBox
+    ): BodyPosePrediction {
+        val fw = faceBox.width.coerceAtLeast(1e-4f)
+        val shConf = minOf(leftConf, rightConf).coerceIn(0f, 1f)
+        val signedSpan = (leftShoulderX - rightShoulderX) / fw
+        val shBelowFace = ((leftShoulderY + rightShoulderY) * 0.5f) > faceBox.centerY
+        val shOffset = abs(((leftShoulderX + rightShoulderX) * 0.5f) - faceBox.centerX) / fw
+
+        var vis = ((shConf - 0.12f) / 0.40f).coerceIn(0f, 1f)
+        if (!shBelowFace || shOffset > 1.8f) {
+            vis *= 0.35f
+        }
+        val orient = when {
+            shConf < 0.32f -> 0.70f
+            signedSpan >= 1.15f -> 1.0f
+            signedSpan >= 0.20f -> 0.45f + 0.55f * ((signedSpan - 0.20f) / 0.95f)
+            else -> 0.25f
+        }
+        return BodyPosePrediction(
+            signedShoulderSpan = signedSpan,
+            shoulderConfidence = shConf,
+            torsoEngagementScore = (vis * orient).coerceIn(0f, 1f)
+        )
+    }
+}
+
+/**
+ * Lazy on-device `MoveNet SinglePose Lightning INT8` estimator (`2.76 MB`, memory-mapped directly
+ * from APK assets, ~5–7 ms CPU/face). Invoked ONLY on borderline role/bystander candidates.
+ */
+internal class BodyPoseOrientationEngine(private val context: Context) {
+
+    @Volatile private var interpreter: Interpreter? = null
+    @Volatile private var initAttempted: Boolean = false
+    private var workBitmap: Bitmap? = null
+    private var workCanvas: Canvas? = null
+    private val workPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val srcRect = Rect()
+    private val dstRect = RectF()
+    private val pixels = IntArray(SIZE * SIZE)
+    private val inputBuffer: ByteBuffer =
+        ByteBuffer.allocateDirect(SIZE * SIZE * 3).order(ByteOrder.nativeOrder())
+    private val outputTensor = Array(1) { Array(1) { Array(BodyPoseOrientationScorer.NUM_KEYPOINTS) { FloatArray(3) } } }
+
+    private fun loadModelBuffer(): ByteBuffer? = runCatching {
+        context.assets.openFd(MODEL_ASSET_NAME).use { afd ->
+            FileInputStream(afd.fileDescriptor).use { fis ->
+                fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength) as MappedByteBuffer
+            }
+        }
+    }.getOrElse {
+        runCatching {
+            val bytes = context.assets.open(MODEL_ASSET_NAME).use { it.readBytes() }
+            ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).apply {
+                put(bytes)
+                rewind()
+            }
+        }.getOrNull()
+    }
+
+    private fun ensureInterpreter(): Interpreter? {
+        interpreter?.let { return it }
+        if (initAttempted) return null
+        initAttempted = true
+        return try {
+            val modelBuf = loadModelBuffer() ?: return null
+            val opts = Interpreter.Options()
+                .setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
+                .setUseXNNPACK(true)
+            Interpreter(modelBuf, opts).also { interpreter = it }
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "MoveNet Lightning OOM — skipping torso pose cue", oom)
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "MoveNet Lightning unavailable — skipping torso pose cue", e)
+            null
+        }
+    }
+
+    @Synchronized
+    fun estimateUpperBodyPose(
+        source: Bitmap,
+        faceBox: PersonMemoryEngine.FaceBox,
+        personBox: PersonMemoryEngine.FaceBox? = null
+    ): BodyPoseOrientationScorer.BodyPosePrediction? {
+        if (!faceBox.isValidBox || source.width < 16 || source.height < 16) return null
+        val interp = ensureInterpreter() ?: return null
+        return try {
+            val w = source.width
+            val h = source.height
+            val spec = BodyPoseOrientationScorer.computeUpperBodyCrop(faceBox, personBox, w, h)
+            val bmp = workBitmap?.takeIf { !it.isRecycled } ?: Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888).also {
+                workBitmap = it
+                workCanvas = Canvas(it)
+            }
+            val canvas = workCanvas ?: Canvas(bmp).also { workCanvas = it }
+            canvas.drawColor(Color.BLACK)
+            val scale = SIZE.toFloat() / spec.side.toFloat()
+            val cw = (spec.x1 - spec.x0).toFloat()
+            val ch = (spec.y1 - spec.y0).toFloat()
+            srcRect.set(spec.x0, spec.y0, spec.x1, spec.y1)
+            dstRect.set(
+                spec.padLeft * scale,
+                spec.padTop * scale,
+                (spec.padLeft + cw) * scale,
+                (spec.padTop + ch) * scale
+            )
+            canvas.drawBitmap(source, srcRect, dstRect, workPaint)
+
+            bmp.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+            inputBuffer.clear()
+            for (px in pixels) {
+                inputBuffer.put(((px ushr 16) and 0xFF).toByte())
+                inputBuffer.put(((px ushr 8) and 0xFF).toByte())
+                inputBuffer.put((px and 0xFF).toByte())
+            }
+            inputBuffer.rewind()
+            interp.run(inputBuffer, outputTensor)
+
+            val kp = outputTensor[0][0]
+            val ls = kp[BodyPoseOrientationScorer.KP_LEFT_SHOULDER]
+            val rs = kp[BodyPoseOrientationScorer.KP_RIGHT_SHOULDER]
+            val invW = 1f / w.toFloat()
+            val invH = 1f / h.toFloat()
+            val lsX = (spec.x0 + (ls[1] * spec.side - spec.padLeft)) * invW
+            val lsY = (spec.y0 + (ls[0] * spec.side - spec.padTop)) * invH
+            val rsX = (spec.x0 + (rs[1] * spec.side - spec.padLeft)) * invW
+            val rsY = (spec.y0 + (rs[0] * spec.side - spec.padTop)) * invH
+            if (!lsX.isFinite() || !lsY.isFinite() || !rsX.isFinite() || !rsY.isFinite()) return null
+            BodyPoseOrientationScorer.scoreTorsoEngagement(
+                leftShoulderX = lsX,
+                leftShoulderY = lsY,
+                leftConf = ls[2],
+                rightShoulderX = rsX,
+                rightShoulderY = rsY,
+                rightConf = rs[2],
+                faceBox = faceBox
+            )
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "MoveNet inference OOM", oom)
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "MoveNet inference error", e)
+            null
+        }
+    }
+
+    @Synchronized
+    fun close() {
+        runCatching { interpreter?.close() }
+        interpreter = null
+        initAttempted = false
+        workBitmap?.recycle()
+        workBitmap = null
+        workCanvas = null
+    }
+
+    companion object {
+        private const val TAG = "BodyPoseEngine"
+        const val MODEL_ASSET_NAME = "pose_movenet_lightning_int8.tflite"
+        private const val SIZE = BodyPoseOrientationScorer.INPUT_SIZE
+    }
+}

@@ -345,6 +345,7 @@ class SmartRecognitionManager(
     private val faceOutlineDetector = FaceOutlineDetector(context)
     private val subjectSaliencyEngine = SubjectSaliencyEngine(context)
     private val faceGazeEngine = FaceGazeEngine(context)
+    private val bodyPoseEngine = BodyPoseOrientationEngine(context)
     private val depthSubjectEngine = DepthSubjectEngine(context)
     private val subjectHighlightMaskEngine = SubjectHighlightMaskEngine(context)
     private val studioMattingEngine = StudioMattingEngine(context)
@@ -1677,6 +1678,7 @@ class SmartRecognitionManager(
         faceOutlineDetector.close()
         subjectSaliencyEngine.close()
         faceGazeEngine.close()
+        bodyPoseEngine.close()
         depthSubjectEngine.close()
         subjectHighlightMaskEngine.close()
         studioMattingEngine.close()
@@ -1706,6 +1708,7 @@ class SmartRecognitionManager(
         runCatching { faceOutlineDetector.close() }
         runCatching { subjectSaliencyEngine.close() }
         runCatching { faceGazeEngine.close() }
+        runCatching { bodyPoseEngine.close() }
         if (critical) {
             synchronized(exactDuplicateCacheLock) { exactDuplicateCache.clear() }
             runCatching { semanticSearchEngine.releaseVisionEncoder() }
@@ -1759,6 +1762,7 @@ class SmartRecognitionManager(
         runCatching { faceOutlineDetector.close() }
         runCatching { subjectSaliencyEngine.close() }
         runCatching { faceGazeEngine.close() }
+        runCatching { bodyPoseEngine.close() }
         runCatching { depthSubjectEngine.close() }
         runCatching { subjectHighlightMaskEngine.close() }
         runCatching { studioMattingEngine.close() }
@@ -11723,7 +11727,12 @@ class SmartRecognitionManager(
             stagedCrops = stagedCrops,
             semanticBlob = semanticBlob,
             exifSignals = exifSignals,
-            wholePhotoAnimal = wholePhotoAnimal
+            wholePhotoAnimal = wholePhotoAnimal,
+            clusters = clusters,
+            burstHistory = burstHistory,
+            photoDHash64 = photoDHash64,
+            photoCity = photoCity,
+            matchedPersonByFaceIdx = matchedPersonByFaceIdx.mapValues { it.value.person }
         ) ?: return emptyList()
 
         // Deferred torso/OSNet/DINOv2 extraction: run ONLY AFTER dedup & salience classification so
@@ -13922,7 +13931,12 @@ class SmartRecognitionManager(
         stagedCrops: MutableSet<String>?,
         semanticBlob: ByteArray = ByteArray(0),
         exifSignals: PhotoExifSignals = PhotoExifSignals.EMPTY,
-        wholePhotoAnimal: AnimalTaxonomy.Analysis? = null
+        wholePhotoAnimal: AnimalTaxonomy.Analysis? = null,
+        clusters: Map<String, MutableClusterState> = emptyMap(),
+        burstHistory: List<FaceClusteringEngine.BurstFrameSnapshot> = emptyList(),
+        photoDHash64: Long = 0L,
+        photoCity: String? = null,
+        matchedPersonByFaceIdx: Map<Int, SemanticSegmentationEngine.ScenePerson> = emptyMap()
     ): SalienceClassificationResult? {
 
         // Same-photo identity dedup: collapse ONLY overlapping detections of the SAME physical face
@@ -14134,8 +14148,43 @@ class SmartRecognitionManager(
         }
         val exifSubjectArea = exifSignals.subjectAreaBox
 
-        val neuralGazeScoreByFaceIdx = HashMap<Int, Float>(6)
+        val neuralGazeByFaceIdx = HashMap<Int, Pair<Float, Float>>(6)
+        val bodyPoseScoreByFaceIdx = HashMap<Int, Float>(6)
+        val companionPriorByFaceIdx = HashMap<Int, Float>(6)
         var neuralGazeEvalBudget = 0
+        var bodyPoseEvalBudget = 0
+        val effectiveDHash64 = if (photoDHash64 != 0L) photoDHash64 else if (burstHistory.isNotEmpty() && !item.isVideo) {
+            computeBitmapPerceptualDHash64(bitmap)
+        } else 0L
+        val photoEpochMs = item.createdTimeEpochMs
+
+        fun estimateCompanionPriorForFace(pf: PreparedPhotoFace): Float {
+            if (pf.positiveAnchor?.isUserAssigned == true) return 1.0f
+            if (clusters.isEmpty() || pf.embedding.isEmpty()) return 0f
+            val arcFace = FaceClusteringEngine.isArcFace512(pf.embedding.size)
+            val namedMinSim = if (arcFace) 0.50f else 0.64f
+            val tripMinSim = if (arcFace) 0.52f else 0.66f
+            var bestPrior = 0f
+            for (st in clusters.values) {
+                val e = st.entity
+                if (e.isPet || e.isHidden || st.centroid.size != pf.embedding.size) continue
+                val isNamedOrFav = e.name.isNotBlank() || e.isFavorite || e.memoryId != null
+                val hasRecurringSpan = e.sampleCount >= 2 &&
+                    e.maxPhotoEpochMs > 0L && e.minPhotoEpochMs > 0L &&
+                    (e.maxPhotoEpochMs - e.minPhotoEpochMs) >= FaceClusteringEngine.RECURRING_PERSON_MIN_SPAN_MS
+                val isTripOrRecurring = e.sampleCount >= 3 || (hasRecurringSpan && (
+                    (!photoCity.isNullOrBlank() && st.recurringLocations.isNotEmpty()) ||
+                        (photoEpochMs > 0L && e.maxPhotoEpochMs > 0L &&
+                            kotlin.math.abs(photoEpochMs - e.maxPhotoEpochMs) <= 7L * 24L * 60L * 60L * 1000L)
+                    ))
+                if (!isNamedOrFav && !isTripOrRecurring) continue
+                val sim = FaceClusteringEngine.cosineSimilarity(pf.embedding, st.centroid)
+                if (isNamedOrFav && sim >= namedMinSim) return 1.0f
+                if (isTripOrRecurring && sim >= tripMinSim && bestPrior < 0.75f) bestPrior = 0.75f
+            }
+            return bestPrior
+        }
+
         val salienceInputs = ArrayList<FaceClusteringEngine.FaceSalienceInput>(
             dedupedPrepared.size + preservedHumanFaces.size
         )
@@ -14149,15 +14198,16 @@ class SmartRecognitionManager(
                 (pf.box.centerX < 0.25f || pf.box.centerX > 0.75f || pf.box.centerY >= 0.88f) &&
                 pf.box.width < 0.085f &&
                 (pf.matchedPersonHeight <= 0f || pf.matchedPersonHeight <= 0.28f)
-            val initialEyeContact = if (isBottomCornerCandidate && neuralGazeEvalBudget < 6) {
+            val initialGaze: Pair<Float, Float> = if (isBottomCornerCandidate && neuralGazeEvalBudget < 6) {
                 neuralGazeEvalBudget++
                 val pred = faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb)
                 if (pred != null) {
-                    neuralGazeScoreByFaceIdx[pf.faceIndex] = pred.cameraEyeContactScore
+                    val pair = pred.cameraEyeContactScore to pred.yawDeg
+                    neuralGazeByFaceIdx[pf.faceIndex] = pair
                     emitTrace {
                         "PRE_SALIENCE_GAZE idx=${pf.faceIndex} yaw=${"%.1f".format(Locale.US, pred.yawDeg)} pitch=${"%.1f".format(Locale.US, pred.pitchDeg)} eyeContact=${"%.3f".format(Locale.US, pred.cameraEyeContactScore)}"
                     }
-                    pred.cameraEyeContactScore
+                    pair
                 } else {
                     FaceGazeScorer.estimateHeadLensEyeContact(
                         signedEulerY = pf.signedEulerY,
@@ -14166,7 +14216,7 @@ class SmartRecognitionManager(
                         centerX = pf.box.centerX,
                         centerY = pf.box.centerY,
                         eyeOpenProb = pf.eyeOpenProb
-                    )
+                    ) to Float.NaN
                 }
             } else {
                 FaceGazeScorer.estimateHeadLensEyeContact(
@@ -14176,8 +14226,21 @@ class SmartRecognitionManager(
                     centerX = pf.box.centerX,
                     centerY = pf.box.centerY,
                     eyeOpenProb = pf.eyeOpenProb
-                )
+                ) to Float.NaN
             }
+            val burstState = if (burstHistory.isNotEmpty() && !item.isVideo && effectiveDHash64 != 0L) {
+                FaceClusteringEngine.assessBurstFaceMotion(
+                    targetBox = pf.box,
+                    targetAbsEulerY = pf.absEulerY,
+                    targetAlbumId = item.parentId.orEmpty(),
+                    targetEpochMs = photoEpochMs,
+                    targetDHash64 = effectiveDHash64,
+                    history = burstHistory
+                ).burstMotionState
+            } else 0
+            val initialCompanionPrior = if (isBottomCornerCandidate) {
+                estimateCompanionPriorForFace(pf).also { companionPriorByFaceIdx[pf.faceIndex] = it }
+            } else 0f
             salienceInputs.add(
                 FaceClusteringEngine.FaceSalienceInput(
                     index = pf.faceIndex,
@@ -14212,7 +14275,10 @@ class SmartRecognitionManager(
                     isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
                     isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene,
                     isStagePerformerSceneCue = isStagePerformerSceneCue,
-                    cameraEyeContactScore = initialEyeContact
+                    cameraEyeContactScore = initialGaze.first,
+                    cameraGazeYawDeg = initialGaze.second,
+                    burstMotionState = burstState,
+                    knownCompanionPrior = initialCompanionPrior
                 )
             )
         }
@@ -14363,18 +14429,44 @@ class SmartRecognitionManager(
         val adjustedSalienceByFaceIdx = salienceByFaceIdx.toMutableMap()
         val semanticRescuedFaceIds = HashSet<Int>()
         val computedRoleMarginByFaceIdx = HashMap<Int, Float>(6)
-        fun resolveEyeContactInput(
+        val enrichedSalienceInputs = salienceInputs.toMutableList()
+        val enrichedIndexByFaceId = HashMap<Int, Int>(salienceInputs.size).apply {
+            salienceInputs.forEachIndexed { listIdx, inp -> put(inp.index, listIdx) }
+        }
+        fun resolveBorderlineSignals(
             pf: PreparedPhotoFace,
             baseInput: FaceClusteringEngine.FaceSalienceInput
         ): FaceClusteringEngine.FaceSalienceInput {
-            neuralGazeScoreByFaceIdx[pf.faceIndex]?.let { cached ->
-                return baseInput.copy(cameraEyeContactScore = cached)
+            val gazePair = neuralGazeByFaceIdx[pf.faceIndex] ?: run {
+                if (neuralGazeEvalBudget < 6 && !pf.isDepictedIdentityOnly) {
+                    neuralGazeEvalBudget++
+                    faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb)?.let { pred ->
+                        (pred.cameraEyeContactScore to pred.yawDeg).also { neuralGazeByFaceIdx[pf.faceIndex] = it }
+                    }
+                } else null
             }
-            if (neuralGazeEvalBudget >= 6 || pf.isDepictedIdentityOnly) return baseInput
-            neuralGazeEvalBudget++
-            val pred = faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb) ?: return baseInput
-            neuralGazeScoreByFaceIdx[pf.faceIndex] = pred.cameraEyeContactScore
-            return baseInput.copy(cameraEyeContactScore = pred.cameraEyeContactScore)
+            val poseScore = bodyPoseScoreByFaceIdx[pf.faceIndex] ?: run {
+                if (bodyPoseEvalBudget < 6 && !pf.isDepictedIdentityOnly) {
+                    bodyPoseEvalBudget++
+                    bodyPoseEngine.estimateUpperBodyPose(
+                        source = bitmap,
+                        faceBox = pf.box,
+                        personBox = matchedPersonByFaceIdx[pf.faceIndex]?.box
+                    )?.torsoEngagementScore?.also { bodyPoseScoreByFaceIdx[pf.faceIndex] = it }
+                } else null
+            } ?: baseInput.torsoEngagementScore
+            val compPrior = companionPriorByFaceIdx[pf.faceIndex]
+                ?: estimateCompanionPriorForFace(pf).also { companionPriorByFaceIdx[pf.faceIndex] = it }
+            val updated = baseInput.copy(
+                cameraEyeContactScore = gazePair?.first ?: baseInput.cameraEyeContactScore,
+                cameraGazeYawDeg = gazePair?.second ?: baseInput.cameraGazeYawDeg,
+                knownCompanionPrior = compPrior,
+                torsoEngagementScore = poseScore
+            )
+            enrichedIndexByFaceId[pf.faceIndex]?.let { listIdx ->
+                enrichedSalienceInputs[listIdx] = updated
+            }
+            return updated
         }
         if (!isNonCameraClutterPhoto && salienceInputs.isNotEmpty() && semanticSearchEngine.isSigLip2Active) {
             val salienceInputByIdx = salienceInputs.associateBy { it.index }
@@ -14415,12 +14507,13 @@ class SmartRecognitionManager(
                     rollDegrees = rollDeg
                 ) ?: continue
                 computedRoleMarginByFaceIdx[pf.faceIndex] = roleMargin
-                val gazeInput = resolveEyeContactInput(pf, input)
+                val enrichedInput = resolveBorderlineSignals(pf, input)
                 val action = FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
-                    face = gazeInput,
+                    face = enrichedInput,
                     decision = decision,
                     maxPhotoRelWidth = maxPreparedRelWidth,
-                    roleMargin = roleMargin
+                    roleMargin = roleMargin,
+                    allFaces = enrichedSalienceInputs
                 )
                 when (action) {
                     FaceClusteringEngine.SemanticGroupRoleAction.RESCUE_AS_PRIMARY -> if (canRescue) {
@@ -14439,7 +14532,7 @@ class SmartRecognitionManager(
                     FaceClusteringEngine.SemanticGroupRoleAction.NONE -> Unit
                 }
                 emitTrace {
-                    "ROLE_TIEBREAKER idx=${pf.faceIndex} margin=${"%.4f".format(Locale.US, roleMargin)} eyeContact=${"%.2f".format(Locale.US, gazeInput.cameraEyeContactScore)} action=$action incMargin=${incidentalSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} maxScenePH=${"%.2f".format(Locale.US, maxScenePersonHeight)} nonFaceFg=$hasLargerNonFaceForegroundPerson landmark=$isLandmarkOrScenicNonPortraitScene"
+                    "ROLE_TIEBREAKER idx=${pf.faceIndex} margin=${"%.4f".format(Locale.US, roleMargin)} gaze=${"%.2f".format(Locale.US, enrichedInput.cameraEyeContactScore)} pose=${"%.2f".format(Locale.US, enrichedInput.torsoEngagementScore)} burst=${enrichedInput.burstMotionState} comp=${"%.2f".format(Locale.US, enrichedInput.knownCompanionPrior)} action=$action incMargin=${incidentalSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} maxScenePH=${"%.2f".format(Locale.US, maxScenePersonHeight)} nonFaceFg=$hasLargerNonFaceForegroundPerson landmark=$isLandmarkOrScenicNonPortraitScene"
                 }
             }
         }
@@ -14471,14 +14564,14 @@ class SmartRecognitionManager(
                         0f
                     }
                 }
-                val gazeEv = resolveEyeContactInput(pf, ev)
-                if (FaceClusteringEngine.evaluateSetContextBystanderVeto(gazeEv, salienceInputs, curDec, roleMargin, incM, crowdM)) {
+                val enrichedEv = resolveBorderlineSignals(pf, ev)
+                if (FaceClusteringEngine.evaluateSetContextBystanderVeto(enrichedEv, enrichedSalienceInputs, curDec, roleMargin, incM, crowdM)) {
                     adjustedSalienceByFaceIdx[pf.faceIndex] = curDec.copy(
                         tier = FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
                         isDistantBystander = true
                     )
                     emitTrace {
-                        "SET_CONTEXT_BYSTANDER_VETO idx=${pf.faceIndex} baseLogit=${"%.3f".format(Locale.US, baseLogit)} roleMargin=${"%.4f".format(Locale.US, roleMargin)} eyeContact=${"%.2f".format(Locale.US, gazeEv.cameraEyeContactScore)}"
+                        "SET_CONTEXT_BYSTANDER_VETO idx=${pf.faceIndex} baseLogit=${"%.3f".format(Locale.US, baseLogit)} roleMargin=${"%.4f".format(Locale.US, roleMargin)} gaze=${"%.2f".format(Locale.US, enrichedEv.cameraEyeContactScore)} pose=${"%.2f".format(Locale.US, enrichedEv.torsoEngagementScore)} burst=${enrichedEv.burstMotionState} comp=${"%.2f".format(Locale.US, enrichedEv.knownCompanionPrior)}"
                     }
                 }
             }

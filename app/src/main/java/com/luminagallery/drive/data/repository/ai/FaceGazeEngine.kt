@@ -149,6 +149,36 @@ internal object FaceGazeScorer {
         }
         return score.coerceIn(0f, 1f)
     }
+
+    /**
+     * Detects when two nearby similar-scale faces BOTH look off-camera in the same horizontal
+     * direction (e.g., two tourists posing together for someone else's camera off to the right!).
+     * Never triggers on subjects looking inward toward each other or straight into this lens.
+     */
+    fun hasSharedOffCameraGazeConvergence(
+        faceIdx: Int,
+        box: PersonMemoryEngine.FaceBox,
+        eyeContactScore: Float,
+        gazeYawDeg: Float,
+        peers: List<FaceClusteringEngine.FaceSalienceInput>
+    ): Boolean {
+        if (eyeContactScore !in 0f..0.45f || !gazeYawDeg.isFinite() || abs(gazeYawDeg) < 10f) return false
+        val w = box.width.coerceAtLeast(1e-4f)
+        val cx = box.centerX
+        val cy = box.centerY
+        for (peer in peers) {
+            if (peer.index == faceIdx) continue
+            if (peer.cameraEyeContactScore !in 0f..0.45f || !peer.cameraGazeYawDeg.isFinite()) continue
+            val ratio = peer.box.width / w
+            if (ratio !in 0.55f..1.85f) continue
+            val dist = hypot((peer.box.centerX - cx).toDouble(), (peer.box.centerY - cy).toDouble()).toFloat()
+            if (dist > 0.30f) continue
+            if (peer.cameraGazeYawDeg * gazeYawDeg > 0f && abs(peer.cameraGazeYawDeg - gazeYawDeg) <= 24f) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 /**

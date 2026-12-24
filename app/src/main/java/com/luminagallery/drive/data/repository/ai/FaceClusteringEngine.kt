@@ -252,7 +252,11 @@ object FaceClusteringEngine {
         val isAnonymousCrowdSceneCue: Boolean = false,
         val isAnimalOrExhibitNonPortraitScene: Boolean = false,
         val isStagePerformerSceneCue: Boolean = false,
-        val cameraEyeContactScore: Float = -1f
+        val cameraEyeContactScore: Float = -1f,
+        val cameraGazeYawDeg: Float = Float.NaN,
+        val burstMotionState: Int = 0,
+        val knownCompanionPrior: Float = 0f,
+        val torsoEngagementScore: Float = -1f
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -2757,13 +2761,148 @@ object FaceClusteringEngine {
         }
     }
 
+    internal fun computeSoftGroupGazeContrastSetContextDelta(
+        face: FaceSalienceInput,
+        allFaces: List<FaceSalienceInput>,
+        allowNegative: Boolean
+    ): Float {
+        if (!allowNegative || !face.cameraEyeContactScore.isFinite() || face.cameraEyeContactScore < 0f) return 0f
+        val valid = allFaces.mapNotNull { f -> f.cameraEyeContactScore.takeIf { it.isFinite() && it >= 0f } }.sorted()
+        if (valid.size < 3) return 0f
+        val medianEc = if (valid.size % 2 == 1) valid[valid.size / 2] else (valid[valid.size / 2 - 1] + valid[valid.size / 2]) * 0.5f
+        if (medianEc < 0.35f) return 0f
+        val contrast = face.cameraEyeContactScore - medianEc
+        return if (contrast < -0.18f) (contrast * 0.80f).coerceAtLeast(-0.40f) else 0f
+    }
+
+    internal fun computeSoftGroupGazeContrastRoleMarginDelta(
+        face: FaceSalienceInput,
+        allFaces: List<FaceSalienceInput>
+    ): Float {
+        if (allFaces.size < 3 || !face.cameraEyeContactScore.isFinite() || face.cameraEyeContactScore < 0.70f) return 0f
+        val valid = allFaces.mapNotNull { f -> f.cameraEyeContactScore.takeIf { it.isFinite() && it >= 0f } }.sorted()
+        if (valid.size < 3) return 0f
+        val medianEc = if (valid.size % 2 == 1) valid[valid.size / 2] else (valid[valid.size / 2 - 1] + valid[valid.size / 2]) * 0.5f
+        return if (face.cameraEyeContactScore - medianEc >= 0.25f) 0.003f else 0f
+    }
+
+    internal fun computeSoftBurstMotionSetContextDelta(
+        burstMotionState: Int,
+        allowNegative: Boolean
+    ): Float = when (burstMotionState) {
+        -1 -> if (allowNegative) -0.45f else 0f
+        1 -> 0.25f
+        else -> 0f
+    }
+
+    internal fun computeSoftBurstMotionRoleMarginDelta(burstMotionState: Int): Float = when (burstMotionState) {
+        -1 -> -0.005f
+        1 -> 0.003f
+        else -> 0f
+    }
+
+    internal fun computeSoftSmileEyeContactSetContextBonus(
+        smilingProb: Float,
+        cameraEyeContactScore: Float
+    ): Float {
+        if (!smilingProb.isFinite() || !cameraEyeContactScore.isFinite()) return 0f
+        if (smilingProb < 0.65f || cameraEyeContactScore < 0.65f) return 0f
+        val strength = ((min(smilingProb, cameraEyeContactScore) - 0.65f) / 0.35f).coerceIn(0f, 1f)
+        return 0.10f + 0.12f * strength
+    }
+
+    internal fun computeSoftSmileEyeContactRoleMarginBonus(
+        smilingProb: Float,
+        cameraEyeContactScore: Float
+    ): Float {
+        if (!smilingProb.isFinite() || !cameraEyeContactScore.isFinite()) return 0f
+        if (smilingProb < 0.65f || cameraEyeContactScore < 0.65f) return 0f
+        val strength = ((min(smilingProb, cameraEyeContactScore) - 0.65f) / 0.35f).coerceIn(0f, 1f)
+        return 0.0015f + 0.0015f * strength
+    }
+
+    internal fun computeSoftPersonMaskCoverageSetContextDelta(
+        personMaskCoverage: Float,
+        allowNegative: Boolean
+    ): Float {
+        if (!personMaskCoverage.isFinite() || personMaskCoverage < 0f) return 0f
+        return when {
+            personMaskCoverage in 0.001f..0.30f -> if (allowNegative) -0.18f else 0f
+            personMaskCoverage >= 0.72f -> 0.10f
+            else -> 0f
+        }
+    }
+
+    internal fun computeSoftPersonMaskCoverageRoleMarginDelta(personMaskCoverage: Float): Float {
+        if (!personMaskCoverage.isFinite() || personMaskCoverage < 0f) return 0f
+        return when {
+            personMaskCoverage in 0.001f..0.30f -> -0.002f
+            personMaskCoverage >= 0.72f -> 0.0015f
+            else -> 0f
+        }
+    }
+
+    internal fun computeSoftOpticalFocusSetContextDelta(
+        face: FaceSalienceInput,
+        allFaces: List<FaceSalienceInput>,
+        allowNegative: Boolean
+    ): Float {
+        if (!allowNegative || allFaces.size < 2 || face.sharpnessScore <= 0f) return 0f
+        val maxSharp = allFaces.maxOfOrNull { it.sharpnessScore } ?: 0f
+        if (maxSharp < 25f) return 0f
+        val ratio = face.sharpnessScore / maxSharp
+        return if (ratio < 0.42f) (-0.55f * (0.42f - ratio)).coerceAtLeast(-0.23f) else 0f
+    }
+
+    internal fun computeSoftKnownCompanionSetContextDelta(knownCompanionPrior: Float): Float {
+        if (!knownCompanionPrior.isFinite() || knownCompanionPrior <= 0f) return 0f
+        return knownCompanionPrior.coerceIn(0f, 1f) * 0.35f
+    }
+
+    internal fun computeSoftKnownCompanionRoleMarginDelta(knownCompanionPrior: Float): Float {
+        if (!knownCompanionPrior.isFinite() || knownCompanionPrior <= 0f) return 0f
+        return knownCompanionPrior.coerceIn(0f, 1f) * 0.005f
+    }
+
+    internal fun computeSoftTorsoEngagementSetContextDelta(
+        torsoEngagementScore: Float,
+        allowNegative: Boolean,
+        allowPositive: Boolean = true
+    ): Float {
+        if (!torsoEngagementScore.isFinite() || torsoEngagementScore < 0f) return 0f
+        val clamped = torsoEngagementScore.coerceIn(0f, 1f)
+        return when {
+            clamped < 0.30f -> if (allowNegative) ((clamped - 0.30f) * 0.45f).coerceAtLeast(-0.135f) else 0f
+            clamped >= 0.75f -> if (allowPositive) ((clamped - 0.75f) * 0.40f).coerceAtMost(0.10f) else 0f
+            else -> 0f
+        }
+    }
+
+    internal fun computeSoftTorsoEngagementRoleMarginDelta(torsoEngagementScore: Float): Float {
+        if (!torsoEngagementScore.isFinite() || torsoEngagementScore < 0f) return 0f
+        val clamped = torsoEngagementScore.coerceIn(0f, 1f)
+        return when {
+            clamped < 0.30f -> -0.002f
+            clamped >= 0.75f -> 0.0015f
+            else -> 0f
+        }
+    }
+
     internal fun evaluateSemanticGroupRoleTieBreaker(
         face: FaceSalienceInput,
         decision: FaceSalienceDecision,
         maxPhotoRelWidth: Float,
-        roleMargin: Float
+        roleMargin: Float,
+        allFaces: List<FaceSalienceInput> = emptyList()
     ): SemanticGroupRoleAction {
-        val effectiveRoleMargin = roleMargin + computeSoftGazeRoleMarginDelta(face.cameraEyeContactScore)
+        val effectiveRoleMargin = roleMargin +
+            computeSoftGazeRoleMarginDelta(face.cameraEyeContactScore) +
+            computeSoftGroupGazeContrastRoleMarginDelta(face, allFaces) +
+            computeSoftBurstMotionRoleMarginDelta(face.burstMotionState) +
+            computeSoftSmileEyeContactRoleMarginBonus(face.smilingProb, face.cameraEyeContactScore) +
+            computeSoftPersonMaskCoverageRoleMarginDelta(face.personMaskCoverage) +
+            computeSoftKnownCompanionRoleMarginDelta(face.knownCompanionPrior) +
+            computeSoftTorsoEngagementRoleMarginDelta(face.torsoEngagementScore)
         return when {
             isSemanticGroupRoleRescueCandidate(face, decision, maxPhotoRelWidth) && effectiveRoleMargin >= 0.012f ->
                 SemanticGroupRoleAction.RESCUE_AS_PRIMARY
@@ -2783,7 +2922,7 @@ object FaceClusteringEngine {
      * `roleMargin` so callers can lazily evaluate SigLIP `roleMargin` ONLY when veto is reachable.
      */
     internal const val SET_CONTEXT_BYSTANDER_VETO_LOGIT_THRESHOLD: Float = -1.0459685f // ln(0.26 / 0.74)
-    internal const val SET_CONTEXT_BYSTANDER_LAZY_ROLE_MARGIN_GATE: Float = -0.10f
+    internal const val SET_CONTEXT_BYSTANDER_LAZY_ROLE_MARGIN_GATE: Float = 0.05f
     private const val SET_CONTEXT_ROLE_MARGIN_WEIGHT: Float = 3.422456f
     private const val SET_CONTEXT_GAZE_OFF_CAMERA_WEIGHT: Float = 0.55f
     private const val SET_CONTEXT_GAZE_EYE_CONTACT_WEIGHT: Float = 0.25f
@@ -2897,10 +3036,49 @@ object FaceClusteringEngine {
             (face.aiSubjectSaliency >= 0.70f && roleMargin > -0.008f) ||
                 (crowdMargin < 0.015f && incidentalMargin < 0f && roleMargin >= 0.005f)
             )
+        val allowNegativeSoftNudge = !isCorroboratedCandidSubject
         val gazeDelta = if (rawGazeDelta < 0f && isCorroboratedCandidSubject) 0f else rawGazeDelta
+        val groupGazeContrastDelta = computeSoftGroupGazeContrastSetContextDelta(
+            face, allFaces, allowNegative = allowNegativeSoftNudge
+        )
+        val sharedOffCameraDelta = if (allowNegativeSoftNudge &&
+            !decision.isPosedGroupMember &&
+            FaceGazeScorer.hasSharedOffCameraGazeConvergence(
+                faceIdx = face.index,
+                box = face.box,
+                eyeContactScore = face.cameraEyeContactScore,
+                gazeYawDeg = face.cameraGazeYawDeg,
+                peers = allFaces
+            )
+        ) {
+            -0.18f
+        } else {
+            0f
+        }
+        val allowNegativeBurst = !face.inCameraSubjectArea &&
+            !(isCorroboratedCandidSubject && face.aiSubjectSaliency >= 0.85f)
+        val burstDelta = computeSoftBurstMotionSetContextDelta(face.burstMotionState, allowNegativeBurst)
+        val smileEyeDelta = computeSoftSmileEyeContactSetContextBonus(face.smilingProb, face.cameraEyeContactScore)
+        val maskCovDelta = computeSoftPersonMaskCoverageSetContextDelta(face.personMaskCoverage, allowNegativeSoftNudge)
+        val opticalFocusDelta = computeSoftOpticalFocusSetContextDelta(face, allFaces, allowNegativeSoftNudge)
+        val companionDelta = computeSoftKnownCompanionSetContextDelta(face.knownCompanionPrior)
+        val allowPositiveTorso = face.aiSubjectSaliency >= 0.25f || face.cameraEyeContactScore >= 0.45f
+        val torsoPoseDelta = computeSoftTorsoEngagementSetContextDelta(
+            torsoEngagementScore = face.torsoEngagementScore,
+            allowNegative = allowNegativeSoftNudge,
+            allowPositive = allowPositiveTorso
+        )
         val totalLogit = baseLogit +
             SET_CONTEXT_ROLE_MARGIN_WEIGHT * (roleMargin * 10f) +
-            gazeDelta
+            gazeDelta +
+            groupGazeContrastDelta +
+            sharedOffCameraDelta +
+            burstDelta +
+            smileEyeDelta +
+            maskCovDelta +
+            opticalFocusDelta +
+            companionDelta +
+            torsoPoseDelta
         return totalLogit <= SET_CONTEXT_BYSTANDER_VETO_LOGIT_THRESHOLD
     }
 
@@ -2978,13 +3156,19 @@ object FaceClusteringEngine {
                 val depthOk = left.aiDepthScore < 0f || right.aiDepthScore < 0f ||
                     abs(left.aiDepthScore - right.aiDepthScore) <= 0.18f
                 if (!depthOk) continue
-                // Mutual facing: left person looks right (+yaw) and right person looks left (-yaw),
-                // OR one is near-frontal while the partner turns directly toward them at close range!
-                val mutualFacing = (left.signedEulerY in 12f..62f && right.signedEulerY in -62f..-12f) ||
+                // Mutual facing: left person looks right (+ML Kit yaw / -MobileOne gaze yaw) and
+                // right person looks left (-ML Kit yaw / +MobileOne gaze yaw), OR one is near-frontal
+                // while the partner turns directly toward them at close range!
+                val mutualHeadFacing = (left.signedEulerY in 12f..62f && right.signedEulerY in -62f..-12f) ||
                     (dx <= 0.28f && (
                         (left.signedEulerY in 18f..58f && abs(right.signedEulerY) <= 18f && right.aiSubjectSaliency >= 0.45f) ||
                             (right.signedEulerY in -58f..-18f && abs(left.signedEulerY) <= 18f && left.aiSubjectSaliency >= 0.45f)
                         ))
+                val mutualGazeFacing = left.cameraGazeYawDeg.isFinite() &&
+                    right.cameraGazeYawDeg.isFinite() &&
+                    left.cameraGazeYawDeg in -62f..-12f &&
+                    right.cameraGazeYawDeg in 12f..62f
+                val mutualFacing = mutualHeadFacing || mutualGazeFacing
                 if (mutualFacing && (max(left.aiSubjectSaliency, right.aiSubjectSaliency) < 0f ||
                         max(left.aiSubjectSaliency, right.aiSubjectSaliency) >= 0.35f)
                 ) {
@@ -3993,6 +4177,7 @@ object FaceClusteringEngine {
                 !isCoherentGroupScene &&
                 !isPosedMultiRowGroupPhoto &&
                 !f.ageBand.isYouth &&
+                f.knownCompanionPrior < 0.95f &&
                 f.box.centerY >= 0.82f &&
                 (f.box.centerX < 0.24f || f.box.centerX > 0.76f) &&
                 relW < 0.082f &&
@@ -6410,8 +6595,14 @@ object FaceClusteringEngine {
         pts.sortBy { it.epochMs }
 
         if (pts.size < 2) {
-            // Single-frame edge transient in a stationary multi-frame burst: leave neutral unless tiny
-            return BurstMotionAssessment(matchedFrames = 1)
+            // Single-frame edge/bottom transient across 3+ stationary frames of the same scene
+            val isEdgeTransient = stationary.size >= 2 &&
+                targetBox.width < 0.085f &&
+                (targetBox.left <= 0.14f || targetBox.right >= 0.86f || targetBox.centerY >= 0.78f)
+            return BurstMotionAssessment(
+                burstMotionState = if (isEdgeTransient) -1 else 0,
+                matchedFrames = 1
+            )
         }
         var totalDist = 0f
         var totalDt = 0f
