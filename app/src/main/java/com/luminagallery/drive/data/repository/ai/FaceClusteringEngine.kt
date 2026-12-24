@@ -2656,7 +2656,15 @@ object FaceClusteringEngine {
             return false
         }
         // Prevent 3.5× zoomed-in SigLIP crops (which crop out the landmark/scenery!) from rescuing
-        // a low-saliency bottom/corner incidental face.
+        // a bottom-corner scenic or off-camera photobomber (even at high foreground saliency).
+        if (face.box.centerY >= 0.80f &&
+            (face.box.centerX < 0.24f || face.box.centerX > 0.76f || face.box.centerY >= 0.88f) &&
+            (face.matchedPersonHeight <= 0f || face.matchedPersonHeight <= 0.26f) &&
+            (face.isLandmarkOrScenicNonPortraitScene || face.cameraEyeContactScore in 0f..0.42f)
+        ) {
+            return false
+        }
+        // Also block low-saliency bottom/edge incidental faces.
         if (face.aiSubjectSaliency in 0f..0.16f &&
             (face.box.centerY >= 0.78f || face.box.centerX < 0.20f || face.box.centerX > 0.80f) &&
             (face.matchedPersonHeight <= 0f || face.matchedPersonHeight <= 0.28f)
@@ -3979,7 +3987,20 @@ object FaceClusteringEngine {
                 (f.box.centerX < 0.24f || f.box.centerX > 0.76f || f.box.centerY >= 0.88f) &&
                 relW < 0.082f &&
                 (f.matchedPersonHeight <= 0f || f.matchedPersonHeight <= 0.26f) &&
-                (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency < 0.65f)
+                (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency < 0.65f || f.cameraEyeContactScore in 0f..0.45f)
+            val bottomCornerOffCameraPhotobomber = !f.inCameraSubjectArea &&
+                !f.isFrontCameraSelfie &&
+                !isCoherentGroupScene &&
+                !isPosedMultiRowGroupPhoto &&
+                !f.ageBand.isYouth &&
+                f.box.centerY >= 0.82f &&
+                (f.box.centerX < 0.24f || f.box.centerX > 0.76f) &&
+                relW < 0.082f &&
+                (f.matchedPersonHeight <= 0f || f.matchedPersonHeight <= 0.26f) &&
+                f.cameraEyeContactScore in 0f..0.38f &&
+                (f.isLandmarkOrScenicNonPortraitScene ||
+                    f.scenePersonCount >= 3 ||
+                    (f.aiDepthScore in 0f..0.48f && sceneForegroundDepth >= 0.65f))
             val farHorizontalBorder = f.box.centerX < 0.13f || f.box.centerX > 0.87f
             val farEdgeSmallVisitor = !f.inCameraSubjectArea &&
                 !f.isFrontCameraSelfie &&
@@ -4138,6 +4159,7 @@ object FaceClusteringEngine {
                 deepGroupEdgeBystander ||
                 dwarfedBehindNonFacePerson ||
                 bottomLandmarkCornerPhotobomber ||
+                bottomCornerOffCameraPhotobomber ||
                 (!isPosedMultiRowGroupPhoto && bottomCrowdStripHead))) ||
                 behindCrowd || anonymousCrowdPasserby ||
                 stagePerformerBystander ||

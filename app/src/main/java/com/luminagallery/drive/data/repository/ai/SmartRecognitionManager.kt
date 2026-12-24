@@ -14134,6 +14134,8 @@ class SmartRecognitionManager(
         }
         val exifSubjectArea = exifSignals.subjectAreaBox
 
+        val neuralGazeScoreByFaceIdx = HashMap<Int, Float>(6)
+        var neuralGazeEvalBudget = 0
         val salienceInputs = ArrayList<FaceClusteringEngine.FaceSalienceInput>(
             dedupedPrepared.size + preservedHumanFaces.size
         )
@@ -14143,6 +14145,39 @@ class SmartRecognitionManager(
                 PersonMemoryEngine.containsPoint(exifSubjectArea, pf.box.centerX, pf.box.centerY) ||
                     PersonMemoryEngine.computeIoU(exifSubjectArea, pf.box) >= 0.12f
                 )
+            val isBottomCornerCandidate = pf.box.centerY >= 0.80f &&
+                (pf.box.centerX < 0.25f || pf.box.centerX > 0.75f || pf.box.centerY >= 0.88f) &&
+                pf.box.width < 0.085f &&
+                (pf.matchedPersonHeight <= 0f || pf.matchedPersonHeight <= 0.28f)
+            val initialEyeContact = if (isBottomCornerCandidate && neuralGazeEvalBudget < 6) {
+                neuralGazeEvalBudget++
+                val pred = faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb)
+                if (pred != null) {
+                    neuralGazeScoreByFaceIdx[pf.faceIndex] = pred.cameraEyeContactScore
+                    emitTrace {
+                        "PRE_SALIENCE_GAZE idx=${pf.faceIndex} yaw=${"%.1f".format(Locale.US, pred.yawDeg)} pitch=${"%.1f".format(Locale.US, pred.pitchDeg)} eyeContact=${"%.3f".format(Locale.US, pred.cameraEyeContactScore)}"
+                    }
+                    pred.cameraEyeContactScore
+                } else {
+                    FaceGazeScorer.estimateHeadLensEyeContact(
+                        signedEulerY = pf.signedEulerY,
+                        absEulerY = pf.absEulerY,
+                        eulerX = pf.eulerX,
+                        centerX = pf.box.centerX,
+                        centerY = pf.box.centerY,
+                        eyeOpenProb = pf.eyeOpenProb
+                    )
+                }
+            } else {
+                FaceGazeScorer.estimateHeadLensEyeContact(
+                    signedEulerY = pf.signedEulerY,
+                    absEulerY = pf.absEulerY,
+                    eulerX = pf.eulerX,
+                    centerX = pf.box.centerX,
+                    centerY = pf.box.centerY,
+                    eyeOpenProb = pf.eyeOpenProb
+                )
+            }
             salienceInputs.add(
                 FaceClusteringEngine.FaceSalienceInput(
                     index = pf.faceIndex,
@@ -14177,14 +14212,7 @@ class SmartRecognitionManager(
                     isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
                     isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene,
                     isStagePerformerSceneCue = isStagePerformerSceneCue,
-                    cameraEyeContactScore = FaceGazeScorer.estimateHeadLensEyeContact(
-                        signedEulerY = pf.signedEulerY,
-                        absEulerY = pf.absEulerY,
-                        eulerX = pf.eulerX,
-                        centerX = pf.box.centerX,
-                        centerY = pf.box.centerY,
-                        eyeOpenProb = pf.eyeOpenProb
-                    )
+                    cameraEyeContactScore = initialEyeContact
                 )
             )
         }
@@ -14335,8 +14363,6 @@ class SmartRecognitionManager(
         val adjustedSalienceByFaceIdx = salienceByFaceIdx.toMutableMap()
         val semanticRescuedFaceIds = HashSet<Int>()
         val computedRoleMarginByFaceIdx = HashMap<Int, Float>(6)
-        val neuralGazeScoreByFaceIdx = HashMap<Int, Float>(6)
-        var neuralGazeEvalBudget = 0
         fun resolveEyeContactInput(
             pf: PreparedPhotoFace,
             baseInput: FaceClusteringEngine.FaceSalienceInput
@@ -28347,6 +28373,19 @@ class SmartRecognitionManager(
                 )
                 val originalPersons = inMemoryClusters.mapValues { it.value.entity }
                 val oldAffectedPersonIds = plan.replaceable.mapNotNullTo(LinkedHashSet()) { it.personId }
+                // Prevent dying unnamed bystander clusters (e.g., 2 tourist shots >30s apart) from
+                // still appearing "recurring" and self-reattaching during Rescan!
+                val replacedCountByPerson = plan.replaceable.groupingBy { it.personId }.eachCount()
+                for ((pid, count) in replacedCountByPerson) {
+                    if (pid == null) continue
+                    val st = inMemoryClusters[pid] ?: continue
+                    val adjusted = adjustedUnnamedClusterSampleCountForRescan(st.entity, count) ?: continue
+                    if (adjusted == 0) {
+                        inMemoryClusters.remove(pid)
+                    } else {
+                        st.entity = st.entity.copy(sampleCount = adjusted)
+                    }
+                }
                 // Stage under new IDs so detector order or a concurrent correction cannot overwrite a saved crop.
                 val scanSuffix = "_r${UUID.randomUUID()}"
                 val photoLoc = loadPhotoLocationInfoByItemIdMap()[item.id]
@@ -33461,6 +33500,18 @@ class SmartRecognitionManager(
             val activeHumanCount: Int,
             val activeCount: Int
         )
+
+        internal fun adjustedUnnamedClusterSampleCountForRescan(
+            entity: PersonClusterEntity,
+            replacedFacesInPhoto: Int
+        ): Int? {
+            if (replacedFacesInPhoto <= 0 || entity.isPet ||
+                entity.name.isNotBlank() || entity.isFavorite || entity.memoryId != null
+            ) {
+                return null
+            }
+            return (entity.sampleCount - replacedFacesInPhoto).coerceAtLeast(0)
+        }
 
         internal fun planDeepRescan(
             faces: List<DetectedFaceEntity>,

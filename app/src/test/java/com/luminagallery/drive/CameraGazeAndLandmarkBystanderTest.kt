@@ -1,5 +1,6 @@
 package com.luminagallery.drive
 
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceAgeBand
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceDecision
@@ -10,6 +11,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.SemanticG
 import com.luminagallery.drive.data.repository.ai.FaceGazeScorer
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -406,6 +408,114 @@ class CameraGazeAndLandmarkBystanderTest {
                 roleMargin = 0.010f
             )
         )
+    }
+
+    @Test
+    fun sagradaFamiliaOverlayFreeHighSaliency_filtersBothTouristsWithAndWithoutLandmarkCue() {
+        val woman = FaceSalienceInput(
+            index = 0,
+            box = PersonMemoryEngine.FaceBox(0.879f, 0.861f, 0.932f, 0.909f),
+            sharpnessScore = 18f,
+            ageBand = FaceAgeBand.STANDARD,
+            matchedPersonHeight = 0.155f,
+            absEulerY = 2.5f,
+            aiSubjectSaliency = 0.532f,
+            maskForegroundFraction = 0.0675f,
+            relMaxDim = 0.050f,
+            hasNoForegroundSubject = false,
+            scenePersonCount = 4,
+            aiDepthScore = 0.386f,
+            rawFeatureNorm = 24f,
+            yoloPersonScore = 0.883f,
+            sceneForegroundDepth = 0.999f,
+            maxScenePersonHeight = 0.196f,
+            isLandmarkOrScenicNonPortraitScene = true,
+            cameraEyeContactScore = 0.171f
+        )
+        val man = FaceSalienceInput(
+            index = 1,
+            box = PersonMemoryEngine.FaceBox(0.789f, 0.821f, 0.845f, 0.874f),
+            sharpnessScore = 20f,
+            ageBand = FaceAgeBand.STANDARD,
+            matchedPersonHeight = 0.196f,
+            absEulerY = 12.9f,
+            aiSubjectSaliency = 0.680f, // above legacy 0.65f ceiling!
+            maskForegroundFraction = 0.0675f,
+            relMaxDim = 0.054f,
+            hasNoForegroundSubject = false,
+            scenePersonCount = 4,
+            aiDepthScore = 0.330f,
+            rawFeatureNorm = 25f,
+            yoloPersonScore = 0.902f,
+            sceneForegroundDepth = 0.999f,
+            maxScenePersonHeight = 0.196f,
+            isLandmarkOrScenicNonPortraitScene = true,
+            cameraEyeContactScore = 0.217f
+        )
+
+        // Case A: Scenic landmark cue + high U2-Net-P saliency (0.68) + off-camera gaze (0.217)
+        val scenicDec = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(woman, man))
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, scenicDec[0]?.tier)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, scenicDec[1]?.tier)
+        assertTrue(scenicDec[1]?.isDistantBystander == true)
+        assertFalse(FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(man, scenicDec.getValue(1), 0.056f))
+        assertFalse(FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(woman, scenicDec.getValue(0), 0.056f))
+        assertEquals(
+            SemanticGroupRoleAction.NONE,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(man, scenicDec.getValue(1), 0.056f, roleMargin = 0.01884f)
+        )
+
+        // Case B: No SigLIP 2 landmark cue & no Depth (-1f) — bottomCornerOffCameraPhotobomber STILL catches both!
+        val noModelFaces = listOf(
+            woman.copy(isLandmarkOrScenicNonPortraitScene = false, aiDepthScore = -1f, scenePersonCount = 3),
+            man.copy(isLandmarkOrScenicNonPortraitScene = false, aiDepthScore = -1f, scenePersonCount = 3)
+        )
+        val noModelDec = FaceClusteringEngine.classifyFaceSalienceDetailed(noModelFaces)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, noModelDec[0]?.tier)
+        assertEquals(FaceSalienceTier.BACKGROUND_PASSERBY, noModelDec[1]?.tier)
+        assertTrue(noModelDec[1]?.isDistantBystander == true)
+        assertFalse(FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(noModelFaces[1], noModelDec.getValue(1), 0.056f))
+
+        // Case C (positive protection): Same bottom-corner geometry & sal=0.72, but looking directly into the lens!
+        val lookingAtCamera = man.copy(
+            aiSubjectSaliency = 0.72f,
+            isLandmarkOrScenicNonPortraitScene = false,
+            cameraEyeContactScore = 0.85f
+        )
+        val lensDec = FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(lookingAtCamera))
+        assertEquals(FaceSalienceTier.PRIMARY_SUBJECT, lensDec[1]?.tier)
+    }
+
+    @Test
+    fun rescanUnnamedClusterAdjustment_preventsBystanderSelfReattachment() {
+        fun mkCluster(
+            name: String = "",
+            sampleCount: Int = 2,
+            isFavorite: Boolean = false,
+            memoryId: String? = null,
+            entityKind: String = PersonClusterEntity.KIND_HUMAN
+        ) = PersonClusterEntity(
+            personId = "p1",
+            name = name,
+            isHidden = false,
+            isFavorite = isFavorite,
+            coverFaceId = "f1",
+            coverPhotoId = "img1",
+            coverCropPath = null,
+            centroidBlob = ByteArray(0),
+            sampleCount = sampleCount,
+            updatedAtEpochMs = 1L,
+            memoryId = memoryId,
+            entityKind = entityKind
+        )
+
+        assertEquals(0, SmartRecognitionManager.adjustedUnnamedClusterSampleCountForRescan(mkCluster(sampleCount = 1), 1))
+        assertEquals(1, SmartRecognitionManager.adjustedUnnamedClusterSampleCountForRescan(mkCluster(sampleCount = 2), 1))
+        assertEquals(null, SmartRecognitionManager.adjustedUnnamedClusterSampleCountForRescan(mkCluster(name = "Dad"), 1))
+        assertEquals(null, SmartRecognitionManager.adjustedUnnamedClusterSampleCountForRescan(mkCluster(isFavorite = true), 1))
+        assertEquals(null, SmartRecognitionManager.adjustedUnnamedClusterSampleCountForRescan(mkCluster(memoryId = "mem_1"), 1))
+        assertEquals(null, SmartRecognitionManager.adjustedUnnamedClusterSampleCountForRescan(mkCluster(entityKind = PersonClusterEntity.KIND_PET_CAT), 1))
+        assertEquals(null, SmartRecognitionManager.adjustedUnnamedClusterSampleCountForRescan(mkCluster(sampleCount = 2), 0))
     }
 
     @Test
