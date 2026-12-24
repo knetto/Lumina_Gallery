@@ -132,6 +132,9 @@ fun DraggableAlbumGrid(
     forceSelectionMode: Boolean = false,
     dragReorderEnabled: Boolean = true,
     showCloudBadges: Boolean = true,
+    staggerState: LuminaStaggerState? = null,
+    staggerSkipIds: Set<String> = emptySet(),
+    staggerInitialDelayMs: Long = 105L,
     modifier: Modifier = Modifier,
     gridState: LazyGridState = rememberLazyGridState()
 ) {
@@ -371,6 +374,21 @@ fun DraggableAlbumGrid(
         }
     }
 
+    val leftoverIndexById = remember(workingItems, staggerSkipIds, staggerState) {
+        if (staggerState == null) {
+            emptyMap()
+        } else {
+            var idx = 0
+            buildMap(workingItems.size) {
+                for (item in workingItems) {
+                    if (item.itemId !in staggerSkipIds) {
+                        put(item.itemId, idx++)
+                    }
+                }
+            }
+        }
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(safeColumns),
@@ -485,6 +503,23 @@ fun DraggableAlbumGrid(
                 val isDraggedSource = entry.itemId == draggingItem?.itemId
                 val isMergeTarget = entry.itemId == mergeTargetId
                 val isSelected = entry.itemId in selectedIds
+                val leftoverIdx = leftoverIndexById[entry.itemId]
+                val staggerMod = if (staggerState != null && leftoverIdx != null) {
+                    Modifier.luminaStaggeredReveal(
+                        key = "album_leftover_${entry.itemId}",
+                        index = leftoverIdx,
+                        state = staggerState,
+                        initialDelayMs = staggerInitialDelayMs,
+                        stepMs = 34L,
+                        maxSteps = 9,
+                        maxAnimatedIndex = 14,
+                        slideY = 16.dp,
+                        startScale = 0.92f,
+                        durationMs = 260
+                    )
+                } else {
+                    Modifier
+                }
 
                 val targetScale by animateFloatAsState(
                     targetValue = if (isMergeTarget) 1.07f else 1f,
@@ -503,6 +538,7 @@ fun DraggableAlbumGrid(
                                 stiffness = Spring.StiffnessMediumLow
                             )
                         )
+                        .then(staggerMod)
                         .alpha(if (isDraggedSource) 0.0f else 1f)
                         .graphicsLayer {
                             scaleX = targetScale

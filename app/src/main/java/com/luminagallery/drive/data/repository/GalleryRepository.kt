@@ -84,7 +84,7 @@ class GalleryRepository(
         )
     }
 
-    private data class FolderRollup(
+    internal data class FolderRollup(
         val directSubfolderCount: Int,
         val totalMediaCount: Int,
         val coverItemId: String?,
@@ -411,118 +411,7 @@ class GalleryRepository(
     private fun computeRecursiveRollups(
         folders: List<LightFolderRow>,
         mediaSummaries: List<ParentCoverSummaryRow>
-    ): Map<String, FolderRollup> {
-        val childrenByParent = HashMap<String, MutableList<String>>(folders.size)
-        val allFolderIds = HashSet<String>(folders.size + mediaSummaries.size)
-
-        for (folder in folders) {
-            allFolderIds.add(folder.id)
-            val p = folder.parentId
-            if (!p.isNullOrBlank()) {
-                allFolderIds.add(p)
-                childrenByParent.getOrPut(p) { mutableListOf() }.add(folder.id)
-            }
-        }
-
-        val directMediaByParent = HashMap<String, ParentCoverSummaryRow>(mediaSummaries.size)
-        for (summary in mediaSummaries) {
-            allFolderIds.add(summary.parentId)
-            directMediaByParent[summary.parentId] = summary
-        }
-
-        val memo = HashMap<String, FolderRollup>(allFolderIds.size)
-        val visiting = HashSet<String>()
-
-        fun dfs(folderId: String): FolderRollup {
-            memo[folderId]?.let { return it }
-            if (!visiting.add(folderId)) {
-                return FolderRollup(0, 0, null, null, false, 0L, Long.MIN_VALUE, emptyList())
-            }
-
-            val direct = directMediaByParent[folderId]
-            var totalMedia = direct?.mediaCount ?: 0
-            var bestCoverId = direct?.coverItemId
-            var bestCoverLink = direct?.coverThumbnailLink
-            var bestIsVideo = direct?.coverMediaType == MediaType.VIDEO.name
-            var bestSizeBytes = direct?.coverSizeBytes ?: 0L
-            var bestScore = direct?.latestEpochMs ?: Long.MIN_VALUE
-
-            val directPreview = direct?.coverItemId?.let { id ->
-                AlbumCoverPreview(
-                    itemId = id,
-                    thumbnailLink = direct.coverThumbnailLink,
-                    isLocal = false,
-                    isVideo = direct.coverMediaType == MediaType.VIDEO.name,
-                    sizeBytes = direct.coverSizeBytes
-                )
-            }
-
-            val childFolders = childrenByParent[folderId].orEmpty()
-            val childRollups = childFolders.map { childId -> dfs(childId) }
-                .sortedByDescending { it.coverScore }
-
-            for (childRollup in childRollups) {
-                totalMedia += childRollup.totalMediaCount
-                if (childRollup.coverItemId != null && childRollup.coverScore > bestScore) {
-                    bestScore = childRollup.coverScore
-                    bestCoverId = childRollup.coverItemId
-                    bestCoverLink = childRollup.coverThumbnailLink
-                    bestIsVideo = childRollup.coverIsVideo
-                    bestSizeBytes = childRollup.coverSizeBytes
-                }
-            }
-
-            // Build up to 4 distinct collage covers for folders containing subfolders (Samsung-style split!)
-            val previews = LinkedHashMap<String, AlbumCoverPreview>(4)
-            // First pass: 1 primary cover from each distinct child subfolder so the collage showcases different sub-albums
-            for (childRollup in childRollups) {
-                if (previews.size >= 4) break
-                val primary = childRollup.previewCovers.firstOrNull() ?: childRollup.coverItemId?.let { id ->
-                    AlbumCoverPreview(
-                        itemId = id,
-                        thumbnailLink = childRollup.coverThumbnailLink,
-                        isLocal = false,
-                        isVideo = childRollup.coverIsVideo,
-                        sizeBytes = childRollup.coverSizeBytes
-                    )
-                }
-                if (primary != null) {
-                    previews.putIfAbsent(primary.itemId, primary)
-                }
-            }
-            // Include direct folder media cover if present
-            if (directPreview != null && previews.size < 4) {
-                previews.putIfAbsent(directPreview.itemId, directPreview)
-            }
-            // Second pass: fill any remaining slots from nested sub-subfolders so 2x2 stays lush
-            if (previews.size < 4) {
-                for (childRollup in childRollups) {
-                    for (nested in childRollup.previewCovers) {
-                        if (previews.size >= 4) break
-                        previews.putIfAbsent(nested.itemId, nested)
-                    }
-                    if (previews.size >= 4) break
-                }
-            }
-
-            visiting.remove(folderId)
-            return FolderRollup(
-                directSubfolderCount = childFolders.size,
-                totalMediaCount = totalMedia,
-                coverItemId = bestCoverId,
-                coverThumbnailLink = bestCoverLink,
-                coverIsVideo = bestIsVideo,
-                coverSizeBytes = bestSizeBytes,
-                coverScore = bestScore,
-                previewCovers = previews.values.toList()
-            ).also { memo[folderId] = it }
-        }
-
-        for (id in allFolderIds) {
-            dfs(id)
-        }
-        return memo
-    }
+    ): Map<String, FolderRollup> = computeFolderRollups(folders, mediaSummaries)
 
     fun observeMediaInFolder(parentId: String): Flow<List<MediaItem>> =
         sharedDriveMediaSnapshot
@@ -1455,6 +1344,138 @@ class GalleryRepository(
         const val SQLITE_MAX_BIND_PARAMS = 450
         const val SILENT_FOLDER_SYNC_COOLDOWN_MS = 120_000L
         const val CONFIRMED_EMPTY_FOLDER_COOLDOWN_MS = 30L * 60L * 1000L
+
+        /**
+         * Computes deep recursive cover thumbnails, up-to-4 Samsung collage covers, & total media counts
+         * across arbitrary nested Drive folder depths in O(V+E) time.
+         *
+         * Collage tile order matches `sharedDriveSubfoldersByParent` (`name.lowercase()` ascending)
+         * 1-to-1, with at most 1 cover per direct subfolder so expanding tiles land straight onto
+         * their exact child folder cards inside `FolderScreen`.
+         */
+        internal fun computeFolderRollups(
+            folders: List<LightFolderRow>,
+            mediaSummaries: List<ParentCoverSummaryRow>
+        ): Map<String, FolderRollup> {
+            val childrenByParent = HashMap<String, MutableList<String>>(folders.size)
+            val folderNameById = HashMap<String, String>(folders.size)
+            val allFolderIds = HashSet<String>(folders.size + mediaSummaries.size)
+
+            for (folder in folders) {
+                allFolderIds.add(folder.id)
+                folderNameById[folder.id] = folder.name
+                val p = folder.parentId
+                if (!p.isNullOrBlank()) {
+                    allFolderIds.add(p)
+                    childrenByParent.getOrPut(p) { mutableListOf() }.add(folder.id)
+                }
+            }
+
+            val directMediaByParent = HashMap<String, ParentCoverSummaryRow>(mediaSummaries.size)
+            for (summary in mediaSummaries) {
+                allFolderIds.add(summary.parentId)
+                directMediaByParent[summary.parentId] = summary
+            }
+
+            val memo = HashMap<String, FolderRollup>(allFolderIds.size)
+            val visiting = HashSet<String>()
+
+            fun dfs(folderId: String): FolderRollup {
+                memo[folderId]?.let { return it }
+                if (!visiting.add(folderId)) {
+                    return FolderRollup(0, 0, null, null, false, 0L, Long.MIN_VALUE, emptyList())
+                }
+
+                val direct = directMediaByParent[folderId]
+                var totalMedia = direct?.mediaCount ?: 0
+                var bestCoverId = direct?.coverItemId
+                var bestCoverLink = direct?.coverThumbnailLink
+                var bestIsVideo = direct?.coverMediaType == MediaType.VIDEO.name
+                var bestSizeBytes = direct?.coverSizeBytes ?: 0L
+                var bestScore = direct?.latestEpochMs ?: Long.MIN_VALUE
+
+                val directPreview = direct?.coverItemId?.let { id ->
+                    AlbumCoverPreview(
+                        itemId = id,
+                        thumbnailLink = direct.coverThumbnailLink,
+                        isLocal = false,
+                        isVideo = direct.coverMediaType == MediaType.VIDEO.name,
+                        sizeBytes = direct.coverSizeBytes,
+                        sourceAlbumId = null,
+                        isNestedCollage = false
+                    )
+                }
+
+                val childFolders = childrenByParent[folderId].orEmpty()
+                    .sortedBy { folderNameById[it].orEmpty().lowercase() }
+                val childRollupById = HashMap<String, FolderRollup>(childFolders.size)
+
+                for (childId in childFolders) {
+                    val childRollup = dfs(childId)
+                    childRollupById[childId] = childRollup
+                    totalMedia += childRollup.totalMediaCount
+                    if (childRollup.coverItemId != null && childRollup.coverScore > bestScore) {
+                        bestScore = childRollup.coverScore
+                        bestCoverId = childRollup.coverItemId
+                        bestCoverLink = childRollup.coverThumbnailLink
+                        bestIsVideo = childRollup.coverIsVideo
+                        bestSizeBytes = childRollup.coverSizeBytes
+                    }
+                }
+
+                // 1 cover per direct subfolder in exact alphabetical display order (matching FolderScreen!)
+                val previews = ArrayList<AlbumCoverPreview>(4)
+                for (childId in childFolders) {
+                    if (previews.size >= 4) break
+                    val childRollup = childRollupById[childId] ?: continue
+                    val childIsCollage = childRollup.directSubfolderCount > 0 && childRollup.previewCovers.size >= 2
+                    val primary = if (childIsCollage) {
+                        childRollup.previewCovers.first().copy(
+                            sourceAlbumId = childId,
+                            isNestedCollage = true
+                        )
+                    } else {
+                        childRollup.coverItemId?.let { id ->
+                            AlbumCoverPreview(
+                                itemId = id,
+                                thumbnailLink = childRollup.coverThumbnailLink,
+                                isLocal = false,
+                                isVideo = childRollup.coverIsVideo,
+                                sizeBytes = childRollup.coverSizeBytes,
+                                sourceAlbumId = childId,
+                                isNestedCollage = false
+                            )
+                        }
+                    }
+                    if (primary != null) {
+                        previews.add(primary)
+                    }
+                }
+                // Only add direct folder cover when < 2 subfolder covers exist (keeps 2/3-subfolder splits exact!)
+                if (directPreview != null && previews.size < 2) {
+                    if (previews.none { it.itemId == directPreview.itemId }) {
+                        previews.add(directPreview)
+                    }
+                }
+
+                visiting.remove(folderId)
+                return FolderRollup(
+                    directSubfolderCount = childFolders.size,
+                    totalMediaCount = totalMedia,
+                    coverItemId = bestCoverId,
+                    coverThumbnailLink = bestCoverLink,
+                    coverIsVideo = bestIsVideo,
+                    coverSizeBytes = bestSizeBytes,
+                    coverScore = bestScore,
+                    previewCovers = previews
+                ).also { memo[folderId] = it }
+            }
+
+            for (id in allFolderIds) {
+                dfs(id)
+            }
+            return memo
+        }
 
         internal fun isTransientDriveError(error: Throwable?): Boolean {
             if (error == null) return false

@@ -1,0 +1,331 @@
+package com.luminagallery.drive
+
+import androidx.compose.ui.geometry.Rect
+import com.luminagallery.drive.data.local.dao.LightFolderRow
+import com.luminagallery.drive.data.local.dao.ParentCoverSummaryRow
+import com.luminagallery.drive.data.local.entity.AlbumCollectionEntity
+import com.luminagallery.drive.data.local.entity.AlbumLayoutEntity
+import com.luminagallery.drive.data.repository.AlbumOrganizationRepository
+import com.luminagallery.drive.data.repository.GalleryRepository
+import com.luminagallery.drive.domain.model.AlbumCoverPreview
+import com.luminagallery.drive.domain.model.AlbumGridItem
+import com.luminagallery.drive.domain.model.AlbumSortMode
+import com.luminagallery.drive.domain.model.DriveFolder
+import com.luminagallery.drive.domain.model.MediaType
+import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
+import com.luminagallery.drive.ui.components.CollageMorphMath
+import com.luminagallery.drive.ui.components.LuminaStaggerMath
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FolderExpandMorphTest {
+
+    // --- 1. CollageMorphMath geometry ---
+
+    @Test
+    fun collageMorphMath_tileSourceRect_matchesSplitLayoutsWithGap() {
+        val box = Rect(100f, 200f, 304f, 404f) // 204x204 square
+        val gap = 4f
+
+        // 1-tile fills the entire cover
+        assertEquals(box, CollageMorphMath.tileSourceRect(box, index = 0, count = 1, gapPx = gap))
+
+        // 2-tile: 50/50 vertical split with 4px gap
+        val t2a = CollageMorphMath.tileSourceRect(box, index = 0, count = 2, gapPx = gap)
+        val t2b = CollageMorphMath.tileSourceRect(box, index = 1, count = 2, gapPx = gap)
+        assertEquals(100f, t2a.left, 0.01f)
+        assertEquals(200f, t2a.right, 0.01f)
+        assertEquals(204f, t2b.left, 0.01f)
+        assertEquals(304f, t2b.right, 0.01f)
+        assertEquals(box.top, t2a.top, 0.01f)
+        assertEquals(box.bottom, t2a.bottom, 0.01f)
+        assertEquals(gap, t2b.left - t2a.right, 0.01f)
+
+        // 3-tile: left full-height + right top/bottom stack
+        val t3a = CollageMorphMath.tileSourceRect(box, index = 0, count = 3, gapPx = gap)
+        val t3b = CollageMorphMath.tileSourceRect(box, index = 1, count = 3, gapPx = gap)
+        val t3c = CollageMorphMath.tileSourceRect(box, index = 2, count = 3, gapPx = gap)
+        assertEquals(box.height, t3a.height, 0.01f)
+        assertEquals(100f, t3b.height, 0.01f)
+        assertEquals(100f, t3c.height, 0.01f)
+        assertEquals(gap, t3b.left - t3a.right, 0.01f)
+        assertEquals(gap, t3c.top - t3b.bottom, 0.01f)
+
+        // 4-tile: exact 2x2 grid
+        val q0 = CollageMorphMath.tileSourceRect(box, index = 0, count = 4, gapPx = gap)
+        val q1 = CollageMorphMath.tileSourceRect(box, index = 1, count = 4, gapPx = gap)
+        val q2 = CollageMorphMath.tileSourceRect(box, index = 2, count = 4, gapPx = gap)
+        val q3 = CollageMorphMath.tileSourceRect(box, index = 3, count = 4, gapPx = gap)
+        assertEquals(100f, q0.width, 0.01f)
+        assertEquals(100f, q0.height, 0.01f)
+        assertEquals(gap, q1.left - q0.right, 0.01f)
+        assertEquals(gap, q2.top - q0.bottom, 0.01f)
+        assertEquals(q1.left, q3.left, 0.01f)
+        assertEquals(q2.top, q3.top, 0.01f)
+    }
+
+    @Test
+    fun collageMorphMath_tileCornersPx_interpolatesOuterAndInnerSeams() {
+        // 4-tile collapsed (openProgress = 0): only outer corners rounded
+        val tl0 = CollageMorphMath.tileCornersPx(0, 4, outerRadiusPx = 54f, openProgress = 0f, openRadiusPx = 54f)
+        assertEquals(54f, tl0.topStart, 0.01f)
+        assertEquals(0f, tl0.topEnd, 0.01f)
+        assertEquals(0f, tl0.bottomEnd, 0.01f)
+        assertEquals(0f, tl0.bottomStart, 0.01f)
+
+        val br0 = CollageMorphMath.tileCornersPx(3, 4, outerRadiusPx = 54f, openProgress = 0f, openRadiusPx = 54f)
+        assertEquals(0f, br0.topStart, 0.01f)
+        assertEquals(54f, br0.bottomEnd, 0.01f)
+
+        // 4-tile open (openProgress = 1): all 4 corners smoothly rounded to openRadiusPx
+        val tl1 = CollageMorphMath.tileCornersPx(0, 4, outerRadiusPx = 54f, openProgress = 1f, openRadiusPx = 48f)
+        assertEquals(48f, tl1.topStart, 0.01f)
+        assertEquals(48f, tl1.topEnd, 0.01f)
+        assertEquals(48f, tl1.bottomEnd, 0.01f)
+        assertEquals(48f, tl1.bottomStart, 0.01f)
+
+        // 2-tile left collapsed: left corners rounded, right seam flat
+        val l2 = CollageMorphMath.tileCornersPx(0, 2, outerRadiusPx = 40f, openProgress = 0f, openRadiusPx = 40f)
+        assertEquals(40f, l2.topStart, 0.01f)
+        assertEquals(0f, l2.topEnd, 0.01f)
+        assertEquals(0f, l2.bottomEnd, 0.01f)
+        assertEquals(40f, l2.bottomStart, 0.01f)
+
+        // 3-tile top-right collapsed: only top-right outer corner rounded
+        val r3 = CollageMorphMath.tileCornersPx(1, 3, outerRadiusPx = 40f, openProgress = 0f, openRadiusPx = 40f)
+        assertEquals(0f, r3.topStart, 0.01f)
+        assertEquals(40f, r3.topEnd, 0.01f)
+        assertEquals(0f, r3.bottomEnd, 0.01f)
+        assertEquals(0f, r3.bottomStart, 0.01f)
+    }
+
+    @Test
+    fun collageMorphMath_projectLocalRectThroughMorph_identityAndScaledPreview() {
+        val full = Rect(0f, 0f, 1080f, 2400f)
+        val child = Rect(48f, 320f, 360f, 632f)
+
+        // Normal open/button-back: startFrame == contentFrame -> exact identity
+        val id = CollageMorphMath.projectLocalRectThroughMorph(child, full, full, cropBias = 0f)
+        assertEquals(child.left, id.left, 0.01f)
+        assertEquals(child.top, id.top, 0.01f)
+        assertEquals(child.right, id.right, 0.01f)
+        assertEquals(child.bottom, id.bottom, 0.01f)
+
+        // Shrunk predictive-back card preview (0.84x centered)
+        val shrunk = Rect(86.4f, 192f, 993.6f, 2208f)
+        val proj = CollageMorphMath.projectLocalRectThroughMorph(child, full, shrunk, cropBias = 0f)
+        assertEquals(child.width * 0.84f, proj.width, 0.5f)
+        assertEquals(child.height * 0.84f, proj.height, 0.5f)
+        assertEquals(shrunk.left + child.left * 0.84f, proj.left, 0.5f)
+        assertEquals(shrunk.top + child.top * 0.84f, proj.top, 0.5f)
+    }
+
+    // --- 2. AlbumTransitionOriginTracker strict bounds & child hiding ---
+
+    @Test
+    fun originTracker_strictScopedBoundsAndCollageChildHiding_areStrictlyScoped() {
+        val tracker = AlbumTransitionOriginTracker()
+        val childRect = Rect(40f, 250f, 340f, 550f)
+        val otherRect = Rect(500f, 250f, 800f, 550f)
+
+        // Record child inside screen A only
+        val tokA = tracker.allocateBoundsToken()
+        tracker.recordBounds("sub_1", childRect, 1080f, 2400f, scopeId = "screen_a", token = tokA)
+        // Strict lookup on screen B returns null (never leaks screen A!)
+        assertNull(tracker.strictScopedBoundsFor("screen_b", "sub_1"))
+        assertEquals(childRect, tracker.strictScopedBoundsFor("screen_a", "sub_1"))
+
+        // Watching child keys bumps boundsRevision only for matching (scope, key)
+        val rev0 = tracker.boundsRevision
+        tracker.watchChildKeys("col_entry", "screen_b", setOf("sub_1", "sub_2"))
+        tracker.recordBounds("sub_1", otherRect, 1080f, 2400f, scopeId = "screen_a", token = tokA + 1)
+        assertEquals(rev0, tracker.boundsRevision)
+        tracker.recordBounds("sub_1", otherRect, 1080f, 2400f, scopeId = "screen_b", token = tokA + 2)
+        assertEquals(rev0 + 1, tracker.boundsRevision)
+
+        // Active collage child hiding is strictly scoped to the child screen
+        tracker.setActiveCollageChildren("col_entry", "screen_b", setOf("sub_1", "sub_2"))
+        assertTrue(tracker.isSourceHidden("screen_b", "sub_1"))
+        assertFalse(tracker.isSourceHidden("screen_a", "sub_1"))
+        assertFalse(tracker.isSourceHidden("screen_b", "sub_3"))
+
+        tracker.clearActiveCollageChildren("col_entry")
+        assertFalse(tracker.isSourceHidden("screen_b", "sub_1"))
+    }
+
+    // --- 3. LuminaStaggerMath initialDelayMs ---
+
+    @Test
+    fun staggerMath_appliesInitialDelayAndStepDelay() {
+        assertEquals(105L, LuminaStaggerMath.computeDelayMs(index = 0, stepMs = 34L, maxSteps = 9, initialDelayMs = 105L))
+        assertEquals(139L, LuminaStaggerMath.computeDelayMs(index = 1, stepMs = 34L, maxSteps = 9, initialDelayMs = 105L))
+        assertEquals(411L, LuminaStaggerMath.computeDelayMs(index = 15, stepMs = 34L, maxSteps = 9, initialDelayMs = 105L))
+        assertEquals(0L, LuminaStaggerMath.computeDelayMs(index = 0, stepMs = 22L, maxSteps = 7))
+    }
+
+    // --- 4. Collection cover order matches inside order across all sort modes ---
+
+    @Test
+    fun collectionCoverOrder_matchesInsideDisplayOrderAcrossAllSortModes() {
+        val localAlbums = listOf(
+            DriveFolder(
+                id = "loc_z", parentId = null, name = "Zoo", subfolderCount = 0, mediaCount = 10,
+                coverThumbnailLink = "u_zoo", coverItemId = "img_zoo", modifiedTimeEpochMs = 100L, isLocal = true
+            ),
+            DriveFolder(
+                id = "loc_locked", parentId = null, name = "Aaa Locked", subfolderCount = 0, mediaCount = 999,
+                coverThumbnailLink = "u_lock", coverItemId = "img_lock", modifiedTimeEpochMs = 9999L, isLocal = true, isLocked = true
+            ),
+            DriveFolder(
+                id = "loc_b", parentId = null, name = "Beach", subfolderCount = 0, mediaCount = 50,
+                coverThumbnailLink = "u_beach", coverItemId = "img_beach", modifiedTimeEpochMs = 300L, isLocal = true
+            )
+        )
+        val driveAlbums = listOf(
+            DriveFolder(
+                id = "drv_m", parentId = null, name = "Mountain", subfolderCount = 2, mediaCount = 25,
+                coverThumbnailLink = "u_mtn_new", coverItemId = "img_mtn_new", modifiedTimeEpochMs = 500L, isLocal = false,
+                previewCovers = listOf(
+                    AlbumCoverPreview("img_mtn_sub_a", "u_mtn_a", isLocal = false, sourceAlbumId = "sub_a"),
+                    AlbumCoverPreview("img_mtn_sub_b", "u_mtn_b", isLocal = false, sourceAlbumId = "sub_b")
+                )
+            ),
+            DriveFolder(
+                id = "drv_a", parentId = null, name = "Alps", subfolderCount = 0, mediaCount = 5,
+                coverThumbnailLink = "u_alps", coverItemId = "img_alps", modifiedTimeEpochMs = 200L, isLocal = false
+            )
+        )
+        val collections = listOf(
+            AlbumCollectionEntity(id = "col_root", name = "Trips", parentCollectionId = null, createdAtEpochMs = 1L),
+            AlbumCollectionEntity(id = "col_sub", name = "City", parentCollectionId = "col_root", createdAtEpochMs = 2L)
+        )
+        val layouts = listOf(
+            AlbumLayoutEntity("loc_z", AlbumGridItem.KIND_LOCAL, "col_root", sortOrder = 0),
+            AlbumLayoutEntity("col_sub", AlbumGridItem.KIND_COLLECTION, "col_root", sortOrder = 1),
+            AlbumLayoutEntity("drv_m", AlbumGridItem.KIND_DRIVE, "col_root", sortOrder = 2),
+            AlbumLayoutEntity("loc_locked", AlbumGridItem.KIND_LOCAL, "col_root", sortOrder = 3),
+            AlbumLayoutEntity("loc_b", AlbumGridItem.KIND_LOCAL, "col_root", sortOrder = 4),
+            // Two albums inside nested sub-collection -> must contribute ONLY 1 cover to col_root!
+            AlbumLayoutEntity("drv_a", AlbumGridItem.KIND_DRIVE, "col_sub", sortOrder = 0)
+        )
+
+        for (mode in AlbumSortMode.entries) {
+            val rootGrid = AlbumOrganizationRepository.computeGridForParent(
+                targetParentId = null,
+                localAlbums = localAlbums,
+                driveRoots = driveAlbums,
+                collections = collections,
+                layouts = layouts,
+                sortMode = mode
+            )
+            val trips = rootGrid.filterIsInstance<AlbumGridItem.CollectionEntry>().single { it.id == "col_root" }
+            val insideGrid = AlbumOrganizationRepository.computeGridForParent(
+                targetParentId = "col_root",
+                localAlbums = localAlbums,
+                driveRoots = driveAlbums,
+                collections = collections,
+                layouts = layouts,
+                sortMode = mode
+            )
+            val expectedIds = insideGrid
+                .filterNot { it is AlbumGridItem.AlbumEntry && it.folder.isLocked }
+                .take(4)
+                .map { it.itemId }
+
+            assertEquals(
+                "Cover sourceAlbumId order mismatch for sortMode=$mode",
+                expectedIds,
+                trips.previewCovers.map { it.sourceAlbumId }
+            )
+            // Mountain (2 subfolders) must be flagged as nested collage
+            val mtnCover = trips.previewCovers.firstOrNull { it.sourceAlbumId == "drv_m" }
+            if (mtnCover != null) {
+                assertTrue("Expected drv_m cover to be marked isNestedCollage=true", mtnCover.isNestedCollage)
+                assertEquals("img_mtn_sub_a", mtnCover.itemId)
+            }
+            // col_sub has only 1 child album -> isNestedCollage must be false
+            val subCover = trips.previewCovers.firstOrNull { it.sourceAlbumId == "col_sub" }
+            if (subCover != null) {
+                assertFalse("Expected single-child col_sub cover to have isNestedCollage=false", subCover.isNestedCollage)
+                assertEquals("img_alps", subCover.itemId)
+            }
+        }
+    }
+
+    // --- 5. Drive subfolder cover order matches alphabetical inside order (2, 3, and 6 subfolders) ---
+
+    @Test
+    fun driveFolderRollups_matchesAlphabeticalOrderWithoutSubSubfolderPadding() {
+        val folders = listOf(
+            // Case A: 2 direct subfolders (where Zulu is newest and Alpha has 2 nested sub-subfolders)
+            LightFolderRow("root2", null, "Root2", 1L),
+            LightFolderRow("r2_z", "root2", "Zulu", 9000L),
+            LightFolderRow("r2_a", "root2", "Alpha", 100L),
+            LightFolderRow("r2_a_1", "r2_a", "Sub1", 200L),
+            LightFolderRow("r2_a_2", "r2_a", "Sub2", 300L),
+
+            // Case B: 3 direct subfolders (must keep EXACTLY 3 tiles — never padded to 4!)
+            LightFolderRow("root3", null, "Root3", 1L),
+            LightFolderRow("r3_c", "root3", "Charlie", 9000L),
+            LightFolderRow("r3_a", "root3", "Alpha", 100L),
+            LightFolderRow("r3_b", "root3", "Bravo", 500L),
+            LightFolderRow("r3_a_1", "r3_a", "Deep1", 10L),
+            LightFolderRow("r3_a_2", "r3_a", "Deep2", 20L),
+
+            // Case C: 6 direct subfolders (must pick first 4 alphabetically: a, b, c, d)
+            LightFolderRow("root6", null, "Root6", 1L),
+            LightFolderRow("r6_f", "root6", "Foxtrot", 6000L),
+            LightFolderRow("r6_e", "root6", "Echo", 5000L),
+            LightFolderRow("r6_d", "root6", "Delta", 4000L),
+            LightFolderRow("r6_c", "root6", "Charlie", 3000L),
+            LightFolderRow("r6_b", "root6", "Bravo", 2000L),
+            LightFolderRow("r6_a", "root6", "Alpha", 1000L)
+        )
+        fun summary(id: String, epoch: Long) = ParentCoverSummaryRow(
+            parentId = id,
+            mediaCount = 5,
+            coverItemId = "img_$id",
+            coverThumbnailLink = "link_$id",
+            coverMediaType = MediaType.PHOTO.name,
+            coverSizeBytes = 1024L,
+            latestEpochMs = epoch
+        )
+        val summaries = listOf(
+            summary("root2", 50L), // Direct media on 2-subfolder root must NOT overwrite/pad collage!
+            summary("r2_z", 9000L),
+            summary("r2_a_1", 200L),
+            summary("r2_a_2", 300L),
+            summary("root3", 50L),
+            summary("r3_c", 9000L),
+            summary("r3_b", 500L),
+            summary("r3_a_1", 10L),
+            summary("r3_a_2", 20L),
+            summary("r6_f", 6000L),
+            summary("r6_e", 5000L),
+            summary("r6_d", 4000L),
+            summary("r6_c", 3000L),
+            summary("r6_b", 2000L),
+            summary("r6_a", 1000L)
+        )
+
+        val rollups = GalleryRepository.computeFolderRollups(folders, summaries)
+
+        val r2 = rollups.getValue("root2")
+        assertEquals(listOf("r2_a", "r2_z"), r2.previewCovers.map { it.sourceAlbumId })
+        assertTrue(r2.previewCovers[0].isNestedCollage)
+        assertEquals("img_r2_a_1", r2.previewCovers[0].itemId)
+        assertFalse(r2.previewCovers[1].isNestedCollage)
+        assertEquals("img_r2_z", r2.previewCovers[1].itemId)
+
+        val r3 = rollups.getValue("root3")
+        assertEquals(3, r3.previewCovers.size)
+        assertEquals(listOf("r3_a", "r3_b", "r3_c"), r3.previewCovers.map { it.sourceAlbumId })
+
+        val r6 = rollups.getValue("root6")
+        assertEquals(4, r6.previewCovers.size)
+        assertEquals(listOf("r6_a", "r6_b", "r6_c", "r6_d"), r6.previewCovers.map { it.sourceAlbumId })
+    }
+}

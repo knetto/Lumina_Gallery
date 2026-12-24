@@ -420,148 +420,218 @@ class AlbumOrganizationRepository(
         collections: List<AlbumCollectionEntity>,
         layouts: List<AlbumLayoutEntity>,
         sortMode: AlbumSortMode
-    ): List<AlbumGridItem> {
-        val layoutMap = layouts.associateBy { it.itemId }
-        val collectionMap = collections.associateBy { it.id }
-
-        // Effective parent lookup (falls back to root if referenced parent collection was deleted)
-        fun effectiveParentOf(itemId: String, fallbackParent: String? = null): String? {
-            val stored = layoutMap[itemId]?.parentCollectionId ?: fallbackParent
-            return if (stored != null && stored in collectionMap) stored else null
-        }
-
-        val allAlbumsById = LinkedHashMap<String, DriveFolder>(localAlbums.size + driveRoots.size)
-        localAlbums.forEach { allAlbumsById[it.id] = it }
-        driveRoots.forEach { allAlbumsById[it.id] = it }
-
-        // Build adjacency of collection -> direct child item IDs
-        val childCollectionsByParent = HashMap<String?, MutableList<AlbumCollectionEntity>>()
-        for (col in collections) {
-            val parent = effectiveParentOf(col.id, col.parentCollectionId)
-            childCollectionsByParent.getOrPut(parent) { mutableListOf() }.add(col)
-        }
-
-        val childAlbumsByParent = HashMap<String?, MutableList<DriveFolder>>()
-        for (album in allAlbumsById.values) {
-            val parent = effectiveParentOf(album.id)
-            childAlbumsByParent.getOrPut(parent) { mutableListOf() }.add(album)
-        }
-
-        // Recursive stats & up to 4 collage cover previews for any collection
-        data class CollectionSummary(
-            val directChildCount: Int,
-            val totalMediaCount: Int,
-            val covers: List<AlbumCoverPreview>,
-            val hasDriveChild: Boolean
-        )
-
-        val summaryMemo = HashMap<String, CollectionSummary>()
-        val visiting = HashSet<String>()
-
-        fun summarizeCollection(colId: String): CollectionSummary {
-            summaryMemo[colId]?.let { return it }
-            if (!visiting.add(colId)) return CollectionSummary(0, 0, emptyList(), false)
-
-            val directAlbums = childAlbumsByParent[colId].orEmpty()
-                .sortedBy { layoutMap[it.id]?.sortOrder ?: Int.MAX_VALUE }
-            val directSubCols = childCollectionsByParent[colId].orEmpty()
-                .sortedBy { layoutMap[it.id]?.sortOrder ?: Int.MAX_VALUE }
-
-            var totalMedia = 0
-            var hasDrive = false
-            val covers = mutableListOf<AlbumCoverPreview>()
-
-            for (album in directAlbums) {
-                totalMedia += album.mediaCount
-                if (!album.isLocal) hasDrive = true
-                if (!album.isLocked && covers.size < 4) {
-                    val primary = album.previewCovers.firstOrNull() ?: album.coverItemId?.let { id ->
-                        AlbumCoverPreview(
-                            itemId = id,
-                            thumbnailLink = album.coverThumbnailLink,
-                            isLocal = album.isLocal,
-                            isVideo = album.coverIsVideo,
-                            sizeBytes = album.coverSizeBytes
-                        )
-                    }
-                    if (primary != null) covers.add(primary)
-                }
-            }
-
-            for (subCol in directSubCols) {
-                val subSummary = summarizeCollection(subCol.id)
-                totalMedia += subSummary.totalMediaCount
-                if (subSummary.hasDriveChild) hasDrive = true
-                for (c in subSummary.covers) {
-                    if (covers.size < 4) covers.add(c)
-                }
-            }
-
-            visiting.remove(colId)
-            return CollectionSummary(
-                directChildCount = directAlbums.size + directSubCols.size,
-                totalMediaCount = totalMedia,
-                covers = covers,
-                hasDriveChild = hasDrive
-            ).also { summaryMemo[colId] = it }
-        }
-
-        // Assemble the items for `targetParentId`
-        val items = mutableListOf<Pair<AlbumGridItem, Int>>()
-
-        // Default order indices for unsorted items: Local albums first, then Drive albums, then Collections
-        val defaultRankMap = HashMap<String, Int>()
-        var rank = 0
-        localAlbums.forEach { defaultRankMap[it.id] = rank++ }
-        driveRoots.forEach { defaultRankMap[it.id] = rank++ }
-        collections.forEach { defaultRankMap[it.id] = rank++ }
-
-        childAlbumsByParent[targetParentId].orEmpty().forEach { album ->
-            val explicitOrder = layoutMap[album.id]?.sortOrder
-            val sortKey = explicitOrder ?: (100_000 + (defaultRankMap[album.id] ?: 0))
-            items.add(AlbumGridItem.AlbumEntry(album, sortKey) to sortKey)
-        }
-
-        childCollectionsByParent[targetParentId].orEmpty().forEach { col ->
-            val summary = summarizeCollection(col.id)
-            val explicitOrder = layoutMap[col.id]?.sortOrder
-            val sortKey = explicitOrder ?: (100_000 + (defaultRankMap[col.id] ?: 0))
-            items.add(
-                AlbumGridItem.CollectionEntry(
-                    id = col.id,
-                    name = col.name,
-                    parentCollectionId = targetParentId,
-                    childCount = summary.directChildCount,
-                    totalMediaCount = summary.totalMediaCount,
-                    previewCovers = summary.covers,
-                    hasDriveChild = summary.hasDriveChild,
-                    sortOrder = sortKey
-                ) to sortKey
-            )
-        }
-
-        val baseOrdered = items.sortedBy { it.second }.map { it.first }
-        return when (sortMode) {
-            AlbumSortMode.CUSTOM -> baseOrdered
-            AlbumSortMode.NAME_ASC -> baseOrdered.sortedBy { it.displayName.lowercase() }
-            AlbumSortMode.COUNT_DESC -> baseOrdered.sortedByDescending { entry ->
-                when (entry) {
-                    is AlbumGridItem.AlbumEntry -> entry.folder.mediaCount
-                    is AlbumGridItem.CollectionEntry -> entry.totalMediaCount
-                }
-            }
-            AlbumSortMode.DATE_DESC -> baseOrdered.sortedByDescending { entry ->
-                when (entry) {
-                    is AlbumGridItem.AlbumEntry -> entry.folder.modifiedTimeEpochMs
-                    is AlbumGridItem.CollectionEntry -> Long.MAX_VALUE
-                }
-            }
-        }
-    }
+    ): List<AlbumGridItem> = computeGridForParent(
+        targetParentId = targetParentId,
+        localAlbums = localAlbums,
+        driveRoots = driveRoots,
+        collections = collections,
+        layouts = layouts,
+        sortMode = sortMode
+    )
 
     companion object {
         const val COLLECTION_PREFIX = "col_"
         private const val ROOT_CACHE_KEY = "__root__"
+
+        internal fun sortGridEntries(
+            entries: List<Pair<AlbumGridItem, Int>>,
+            sortMode: AlbumSortMode
+        ): List<AlbumGridItem> {
+            val baseOrdered = entries.sortedBy { it.second }.map { it.first }
+            return when (sortMode) {
+                AlbumSortMode.CUSTOM -> baseOrdered
+                AlbumSortMode.NAME_ASC -> baseOrdered.sortedBy { it.displayName.lowercase() }
+                AlbumSortMode.COUNT_DESC -> baseOrdered.sortedByDescending { entry ->
+                    when (entry) {
+                        is AlbumGridItem.AlbumEntry -> entry.folder.mediaCount
+                        is AlbumGridItem.CollectionEntry -> entry.totalMediaCount
+                    }
+                }
+                AlbumSortMode.DATE_DESC -> baseOrdered.sortedByDescending { entry ->
+                    when (entry) {
+                        is AlbumGridItem.AlbumEntry -> entry.folder.modifiedTimeEpochMs
+                        is AlbumGridItem.CollectionEntry -> Long.MAX_VALUE
+                    }
+                }
+            }
+        }
+
+        internal fun computeGridForParent(
+            targetParentId: String?,
+            localAlbums: List<DriveFolder>,
+            driveRoots: List<DriveFolder>,
+            collections: List<AlbumCollectionEntity>,
+            layouts: List<AlbumLayoutEntity>,
+            sortMode: AlbumSortMode
+        ): List<AlbumGridItem> {
+            val layoutMap = layouts.associateBy { it.itemId }
+            val collectionMap = collections.associateBy { it.id }
+
+            // Effective parent lookup (falls back to root if referenced parent collection was deleted)
+            fun effectiveParentOf(itemId: String, fallbackParent: String? = null): String? {
+                val stored = layoutMap[itemId]?.parentCollectionId ?: fallbackParent
+                return if (stored != null && stored in collectionMap) stored else null
+            }
+
+            val allAlbumsById = LinkedHashMap<String, DriveFolder>(localAlbums.size + driveRoots.size)
+            localAlbums.forEach { allAlbumsById[it.id] = it }
+            driveRoots.forEach { allAlbumsById[it.id] = it }
+
+            // Build adjacency of collection -> direct child item IDs
+            val childCollectionsByParent = HashMap<String?, MutableList<AlbumCollectionEntity>>()
+            for (col in collections) {
+                val parent = effectiveParentOf(col.id, col.parentCollectionId)
+                childCollectionsByParent.getOrPut(parent) { mutableListOf() }.add(col)
+            }
+
+            val childAlbumsByParent = HashMap<String?, MutableList<DriveFolder>>()
+            for (album in allAlbumsById.values) {
+                val parent = effectiveParentOf(album.id)
+                childAlbumsByParent.getOrPut(parent) { mutableListOf() }.add(album)
+            }
+
+            // Default order indices shared across parent and nested collections:
+            // Local albums first, then Drive albums, then Collections.
+            val defaultRankMap = HashMap<String, Int>()
+            var rank = 0
+            localAlbums.forEach { defaultRankMap[it.id] = rank++ }
+            driveRoots.forEach { defaultRankMap[it.id] = rank++ }
+            collections.forEach { defaultRankMap[it.id] = rank++ }
+
+            // Recursive stats & up to 4 collage cover previews matching exact inside display order
+            data class CollectionSummary(
+                val directChildCount: Int,
+                val totalMediaCount: Int,
+                val covers: List<AlbumCoverPreview>,
+                val hasDriveChild: Boolean
+            )
+
+            val summaryMemo = HashMap<String, CollectionSummary>()
+            val visiting = HashSet<String>()
+
+            fun summarizeCollection(colId: String): CollectionSummary {
+                summaryMemo[colId]?.let { return it }
+                if (!visiting.add(colId)) return CollectionSummary(0, 0, emptyList(), false)
+
+                val directAlbums = childAlbumsByParent[colId].orEmpty()
+                val directSubCols = childCollectionsByParent[colId].orEmpty()
+                val subSummaries = HashMap<String, CollectionSummary>(directSubCols.size)
+
+                var totalMedia = 0
+                var hasDrive = false
+                val directEntries = ArrayList<Pair<AlbumGridItem, Int>>(directAlbums.size + directSubCols.size)
+
+                for (album in directAlbums) {
+                    totalMedia += album.mediaCount
+                    if (!album.isLocal) hasDrive = true
+                    val sortKey = layoutMap[album.id]?.sortOrder ?: (100_000 + (defaultRankMap[album.id] ?: 0))
+                    directEntries.add(AlbumGridItem.AlbumEntry(album, sortKey) to sortKey)
+                }
+
+                for (subCol in directSubCols) {
+                    val subSummary = summarizeCollection(subCol.id)
+                    subSummaries[subCol.id] = subSummary
+                    totalMedia += subSummary.totalMediaCount
+                    if (subSummary.hasDriveChild) hasDrive = true
+                    val sortKey = layoutMap[subCol.id]?.sortOrder ?: (100_000 + (defaultRankMap[subCol.id] ?: 0))
+                    directEntries.add(
+                        AlbumGridItem.CollectionEntry(
+                            id = subCol.id,
+                            name = subCol.name,
+                            parentCollectionId = colId,
+                            childCount = subSummary.directChildCount,
+                            totalMediaCount = subSummary.totalMediaCount,
+                            previewCovers = subSummary.covers,
+                            hasDriveChild = subSummary.hasDriveChild,
+                            sortOrder = sortKey
+                        ) to sortKey
+                    )
+                }
+
+                val sortedChildren = sortGridEntries(directEntries, sortMode)
+                val covers = ArrayList<AlbumCoverPreview>(4)
+                for (child in sortedChildren) {
+                    if (covers.size >= 4) break
+                    val primary = when (child) {
+                        is AlbumGridItem.AlbumEntry -> {
+                            val album = child.folder
+                            if (album.isLocked) {
+                                null
+                            } else {
+                                val childIsCollage = !album.isLocal && album.subfolderCount > 0 && album.previewCovers.size >= 2
+                                if (childIsCollage) {
+                                    album.previewCovers.first().copy(
+                                        sourceAlbumId = album.id,
+                                        isNestedCollage = true
+                                    )
+                                } else if (!album.coverItemId.isNullOrBlank()) {
+                                    AlbumCoverPreview(
+                                        itemId = album.coverItemId,
+                                        thumbnailLink = album.coverThumbnailLink,
+                                        isLocal = album.isLocal,
+                                        isVideo = album.coverIsVideo,
+                                        sizeBytes = album.coverSizeBytes,
+                                        sourceAlbumId = album.id,
+                                        isNestedCollage = false
+                                    )
+                                } else {
+                                    album.previewCovers.firstOrNull()?.copy(
+                                        sourceAlbumId = album.id,
+                                        isNestedCollage = false
+                                    )
+                                }
+                            }
+                        }
+
+                        is AlbumGridItem.CollectionEntry -> {
+                            val subSummary = subSummaries[child.id]
+                            subSummary?.covers?.firstOrNull()?.copy(
+                                sourceAlbumId = child.id,
+                                isNestedCollage = subSummary.covers.size >= 2
+                            )
+                        }
+                    }
+                    if (primary != null) covers.add(primary)
+                }
+
+                visiting.remove(colId)
+                return CollectionSummary(
+                    directChildCount = directAlbums.size + directSubCols.size,
+                    totalMediaCount = totalMedia,
+                    covers = covers,
+                    hasDriveChild = hasDrive
+                ).also { summaryMemo[colId] = it }
+            }
+
+            // Assemble the items for `targetParentId`
+            val items = mutableListOf<Pair<AlbumGridItem, Int>>()
+
+            childAlbumsByParent[targetParentId].orEmpty().forEach { album ->
+                val explicitOrder = layoutMap[album.id]?.sortOrder
+                val sortKey = explicitOrder ?: (100_000 + (defaultRankMap[album.id] ?: 0))
+                items.add(AlbumGridItem.AlbumEntry(album, sortKey) to sortKey)
+            }
+
+            childCollectionsByParent[targetParentId].orEmpty().forEach { col ->
+                val summary = summarizeCollection(col.id)
+                val explicitOrder = layoutMap[col.id]?.sortOrder
+                val sortKey = explicitOrder ?: (100_000 + (defaultRankMap[col.id] ?: 0))
+                items.add(
+                    AlbumGridItem.CollectionEntry(
+                        id = col.id,
+                        name = col.name,
+                        parentCollectionId = targetParentId,
+                        childCount = summary.directChildCount,
+                        totalMediaCount = summary.totalMediaCount,
+                        previewCovers = summary.covers,
+                        hasDriveChild = summary.hasDriveChild,
+                        sortOrder = sortKey
+                    ) to sortKey
+                )
+            }
+
+            return sortGridEntries(items, sortMode)
+        }
     }
 
     private data class GridFilterBundle(

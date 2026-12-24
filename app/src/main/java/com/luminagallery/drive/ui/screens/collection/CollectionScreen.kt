@@ -67,14 +67,17 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.domain.model.AlbumGridItem
+import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.AlbumOperationRequest
 import com.luminagallery.drive.ui.components.AlbumOperationsHost
 import com.luminagallery.drive.ui.components.AlbumParentDropZone
 import com.luminagallery.drive.ui.components.AlbumSelectionActionBar
 import com.luminagallery.drive.ui.components.AlbumSelectionCapabilities
 import com.luminagallery.drive.ui.components.DraggableAlbumGrid
+import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
+import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 import com.luminagallery.drive.ui.components.revealItemForReturnMorph
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -92,7 +95,16 @@ fun CollectionScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val gridState = rememberLazyGridState()
+    val originTracker = LocalAlbumTransitionOrigin.current
     val returnMorphMarginPx = with(LocalDensity.current) { 12.dp.roundToPx() }
+    val expandingHeroIds = remember(uiState.collectionId) {
+        (originTracker.albumCoverFor(uiState.collectionId) as? AlbumCoverMorphInfo.Collage)
+            ?.previews
+            ?.mapNotNull { it.sourceAlbumId }
+            ?.toSet()
+            .orEmpty()
+    }
+    val leftoverStaggerState = rememberLuminaStaggerState(uiState.collectionId, windowMs = 700L)
 
     LaunchedEffect(lastViewedAlbumId, uiState.items) {
         val targetAlbumId = lastViewedAlbumId ?: return@LaunchedEffect
@@ -338,6 +350,9 @@ fun CollectionScreen(
                         selectedIds = uiState.selectedIds,
                         columns = uiState.albumGridColumns,
                         showCloudBadges = uiState.showCloudBadges,
+                        staggerState = leftoverStaggerState,
+                        staggerSkipIds = expandingHeroIds,
+                        staggerInitialDelayMs = 105L,
                         gridState = gridState,
                         topDropZones = parentDropZones,
                         onDropOnTopZone = { dragged, zone ->

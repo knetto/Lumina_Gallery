@@ -156,7 +156,9 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.luminagallery.drive.ui.components.AlbumOperationRequest
 import com.luminagallery.drive.ui.components.AlbumOperationsHost
+import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.AlbumQuickActionsSheet
+import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
 import com.luminagallery.drive.ui.components.BiometricLockHelper
 import com.luminagallery.drive.ui.components.CollagePdfBottomSheet
 import com.luminagallery.drive.ui.components.CollectionCoverArtwork
@@ -220,6 +222,29 @@ fun FolderScreen(
     val imageLoader = LocalGalleryImageLoader.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    val originTracker = LocalAlbumTransitionOrigin.current
+    val expandingHeroSubfolderIds = remember(uiState.folderId) {
+        (originTracker.albumCoverFor(uiState.folderId) as? AlbumCoverMorphInfo.Collage)
+            ?.previews
+            ?.mapNotNull { it.sourceAlbumId }
+            ?.toSet()
+            .orEmpty()
+    }
+    val subfolderStaggerState = rememberLuminaStaggerState(uiState.folderId, windowMs = 700L)
+    val leftoverSubfolderIndexById = remember(uiState.subfolders, expandingHeroSubfolderIds) {
+        if (expandingHeroSubfolderIds.isEmpty()) {
+            emptyMap()
+        } else {
+            var idx = 0
+            buildMap(uiState.subfolders.size) {
+                for (sub in uiState.subfolders) {
+                    if (sub.id !in expandingHeroSubfolderIds) {
+                        put(sub.id, idx++)
+                    }
+                }
+            }
+        }
+    }
     val gridStatesByFolder = remember { mutableMapOf<String, LazyGridState>() }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -1337,6 +1362,23 @@ fun FolderScreen(
                                                             for (col in 0 until entry.rowColumns) {
                                                                 val folder = entry.folders.getOrNull(col)
                                                                 if (folder != null) {
+                                                                    val leftoverIdx = leftoverSubfolderIndexById[folder.id]
+                                                                    val subStaggerMod = if (expandingHeroSubfolderIds.isNotEmpty() && leftoverIdx != null) {
+                                                                        Modifier.luminaStaggeredReveal(
+                                                                            key = "sub_leftover_${folder.id}",
+                                                                            index = leftoverIdx,
+                                                                            state = subfolderStaggerState,
+                                                                            initialDelayMs = 105L,
+                                                                            stepMs = 34L,
+                                                                            maxSteps = 9,
+                                                                            maxAnimatedIndex = 14,
+                                                                            slideY = 16.dp,
+                                                                            startScale = 0.92f,
+                                                                            durationMs = 260
+                                                                        )
+                                                                    } else {
+                                                                        Modifier
+                                                                    }
                                                                     FolderCard(
                                                                         folder = folder,
                                                                         isUnmeteredWifi = uiState.isUnmeteredWifi,
@@ -1347,7 +1389,9 @@ fun FolderScreen(
                                                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                                             quickActionsTarget = AlbumGridItem.AlbumEntry(folder, sortOrder = 0)
                                                                         },
-                                                                        modifier = Modifier.weight(1f)
+                                                                        modifier = Modifier
+                                                                            .weight(1f)
+                                                                            .then(subStaggerMod)
                                                                     )
                                                                 } else {
                                                                     Spacer(Modifier.weight(1f))
