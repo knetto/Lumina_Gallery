@@ -10037,6 +10037,9 @@ object FaceClusteringEngine {
                         faceQuality = face.qualityScore,
                         context = effectiveCtx,
                         candidate = candidate,
+                        calibrations = calibrations,
+                        queryInvNormPrecomputed = qInv
+                    )
                     if (checkClique && candidate.personId in outingCliqueIds && !eval.wasNegativeVeto) {
                         if (eval.rawSim >= cliqueViableFloor) cliqueViableCount++
                         if (eval.rawSim > cliqueBestRaw) {
