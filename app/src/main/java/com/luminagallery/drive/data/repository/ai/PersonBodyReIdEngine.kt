@@ -46,6 +46,9 @@ internal class PersonBodyReIdEngine(private val context: Context) {
     val isUsingWebGpu: Boolean
         get() = OnnxRuntimeSupport.isWebGpuActiveFor(ASSET_NAME)
 
+    val isUsingQnnNpu: Boolean
+        get() = OnnxRuntimeSupport.isQnnHtpActiveFor(ASSET_NAME)
+
     private fun ensureSession(): OrtSession? {
         session?.let { return it }
         synchronized(inferenceLock) {
@@ -71,6 +74,42 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                     enableWebGpu = true,
                     context = context,
                     modelKey = ASSET_NAME,
+                    enableQnnHtp = true,
+                    qnnSymbolicDims = mapOf("batch" to 2L),
+                    qnnVerifier = { qnnSess ->
+                        val verifyIn = qnnSess.inputNames.firstOrNull() ?: "crops"
+                        val inInfo = qnnSess.inputInfo[verifyIn]?.info as? TensorInfo
+                        val shape = inInfo?.shape
+                        val vh = shape?.getOrNull(2)?.toInt()?.takeIf { it >= 64 } ?: DEFAULT_INPUT_HEIGHT
+                        val vw = shape?.getOrNull(3)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_WIDTH
+                        val singleCount = 3 * vh * vw
+                        val buf = ByteBuffer.allocateDirect(2 * singleCount * Float.SIZE_BYTES)
+                            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                        val probeArr = FloatArray(2 * singleCount) { i -> ((i % 23) - 11) * 0.07f }
+                        buf.put(probeArr)
+                        buf.rewind()
+                        val shape2 = longArrayOf(2L, 3L, vh.toLong(), vw.toLong())
+                        OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                            env = env,
+                            modelPath = modelFile.absolutePath,
+                            accelSession = qnnSess,
+                            isQuantizedInt8 = false,
+                            extractVector = { s ->
+                                val inN = s.inputNames.firstOrNull() ?: verifyIn
+                                buf.rewind()
+                                OnnxTensor.createTensor(env, buf, shape2).use { t ->
+                                    s.run(mapOf(inN to t)).use { res ->
+                                        val rows = extractBatchFloats(res.firstOrNull()?.value, expectedRows = 2)
+                                            ?: return@use null
+                                        fuseNormalizedPair(rows[0], rows[1])
+                                    }
+                                }
+                            },
+                            minCosine = 0.995f,
+                            maxNormRelDiff = 0.03f,
+                            maxSpeedRatio = 0.90
+                        )
+                    },
                     gpuVerifier = { sess ->
                         val verifyIn = sess.inputNames.firstOrNull() ?: "crops"
                         val inInfo = sess.inputInfo[verifyIn]?.info as? TensorInfo
@@ -112,6 +151,9 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                 inputName = firstIn
                 inputHeight = h
                 inputWidth = w
+                if (OnnxRuntimeSupport.isQnnHtpActiveFor(ASSET_NAME)) {
+                    supportsBatch2 = true
+                }
                 session = created
             }.onFailure { err ->
                 Log.w(TAG, "Failed to initialize $ASSET_NAME: ${err.message}")
@@ -160,7 +202,8 @@ internal class PersonBodyReIdEngine(private val context: Context) {
             scaled.getPixels(pixels, 0, w, 0, 0, w, h)
 
             val singleSize = 3 * plane
-            val useFlipTta = supportsBatch2 != false
+            val qnnActive = isUsingQnnNpu
+            val useFlipTta = qnnActive || supportsBatch2 != false
             val batch = if (useFlipTta) 2 else 1
             val bufSize = batch * singleSize
             val inputBuf = reusableInputBuffer?.takeIf { it.capacity() >= bufSize }
@@ -225,6 +268,7 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                     supportsBatch2 = true
                     return@synchronized ttaResult
                 }
+                if (qnnActive) return@synchronized null
                 supportsBatch2 = false
                 inputBuf.clear()
                 inputBuf.limit(singleSize)

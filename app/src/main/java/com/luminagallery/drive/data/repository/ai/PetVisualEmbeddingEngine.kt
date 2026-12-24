@@ -798,7 +798,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     data class VisualBodyAndHeadEmbedding(
         val bodyEmbedding: FloatArray,
         val headEmbedding: FloatArray? = null,
-        val headConfidence: Float = 0f
+        val headConfidence: Float = 0f,
+        val viewpoint: PetFaceAlignmentEngine.PetViewpoint = PetFaceAlignmentEngine.PetViewpoint.UNKNOWN
     )
 
     /**
@@ -868,11 +869,13 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 var headAgreementFloor = 0.20f
                 var headFusionWeight = ALIGNED_PET_HEAD_FUSION_WEIGHT
                 var rtmRanAndConfirmedHiddenFace = false
+                var detectedViewpoint = PetFaceAlignmentEngine.PetViewpoint.UNKNOWN
                 if (extractSeparateHead && allowPetFaceAlignment &&
                     petCrop.width >= 64 && petCrop.height >= 64 &&
                     landmarkEngine.isInstalled
                 ) {
                     val outcome = landmarkEngine.detectAndAlignFaceWithStatus(petCrop, outSize = w)
+                    detectedViewpoint = outcome.viewpoint
                     val alignedFace = outcome.face
                     if (alignedFace != null) {
                         try {
@@ -1060,7 +1063,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 return@synchronized VisualBodyAndHeadEmbedding(
                     bodyEmbedding = finalVisual,
                     headEmbedding = separateHeadOn,
-                    headConfidence = headConf
+                    headConfidence = headConf,
+                    viewpoint = detectedViewpoint
                 )
             } finally {
                 if (bodyPrep.ownsBitmap) bodyPrep.bitmap.recycle()

@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.util.Log
+import com.qualcomm.qti.QnnDelegate
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -16,7 +17,11 @@ import java.nio.channels.FileChannel
 /** MediaPipe's face oval in mesh order, projected from the selected face back to the original photo. */
 internal class FaceOutlineDetector(private val context: Context) {
     private var interpreter: Interpreter? = null
+    private var qnnDelegate: QnnDelegate? = null
     private var unavailable = false
+
+    val isUsingQnnNpu: Boolean
+        get() = qnnDelegate != null
     private var reusableCrop: Bitmap? = null
     private val pixels = IntArray(SIZE * SIZE)
     private val input by lazy { ByteBuffer.allocateDirect(pixels.size * 12).order(ByteOrder.nativeOrder()) }
@@ -55,11 +60,17 @@ internal class FaceOutlineDetector(private val context: Context) {
             val detector = interpreter ?: context.assets.openFd("face_landmark.tflite").use { fd ->
                 FileInputStream(fd.fileDescriptor).use { stream ->
                     val model = stream.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.length)
-                    val opts = Interpreter.Options().apply {
-                        setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
-                        setUseXNNPACK(true)
-                    }
-                    Interpreter(model, opts).also { interpreter = it }
+                    val verified = QnnLiteRtSupport.createInterpreterWithQnnFallback(
+                        context = context,
+                        modelBuffer = model,
+                        modelKey = "face_landmark.tflite",
+                        modelSizeBytes = model.capacity().toLong(),
+                        quantizedInt8 = false,
+                        cpuFallbackThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                        probeOutputVector = { interp -> probeMeshOutput(interp) }
+                    )
+                    qnnDelegate = verified.qnnDelegate
+                    verified.interpreter.also { interpreter = it }
                 }
             }
             crop.eraseColor(Color.BLACK)
@@ -125,10 +136,28 @@ internal class FaceOutlineDetector(private val context: Context) {
         }
     }
 
+    private fun probeMeshOutput(interp: Interpreter): FloatArray? {
+        val probeIn = ByteBuffer.allocateDirect(SIZE * SIZE * 12).order(ByteOrder.nativeOrder())
+        for (i in 0 until SIZE * SIZE * 3) probeIn.putFloat(((i % 29) - 14) * 0.03f + 0.5f)
+        probeIn.rewind()
+        val probeLm = ByteBuffer.allocateDirect(468 * 3 * 4).order(ByteOrder.nativeOrder())
+        val probePres = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
+        interp.runForMultipleInputsOutputs(arrayOf(probeIn), mapOf(0 to probeLm, 1 to probePres))
+        val out = FloatArray(OVAL.size * 2 + 1)
+        for ((i, vertex) in OVAL.withIndex()) {
+            out[2 * i] = probeLm.getFloat(vertex * 12)
+            out[2 * i + 1] = probeLm.getFloat(vertex * 12 + 4)
+        }
+        out[OVAL.size * 2] = probePres.getFloat(0)
+        return out.takeIf { it.all { v -> v.isFinite() } }
+    }
+
     @Synchronized
     fun close() {
-        interpreter?.close()
+        runCatching { interpreter?.close() }
+        runCatching { qnnDelegate?.close() }
         interpreter = null
+        qnnDelegate = null
         reusableCrop?.recycle()
         reusableCrop = null
         unavailable = false

@@ -86,7 +86,8 @@ class SemanticSegmentationEngine(private val context: Context) {
     data class SceneOverview(
         val persons: List<ScenePerson>,
         val animals: List<SceneAnimal>,
-        val teddyBears: List<ScenePerson> = emptyList()
+        val teddyBears: List<ScenePerson> = emptyList(),
+        val petHeads: List<SceneAnimal> = emptyList()
     )
 
     data class SemanticAnimalRegion(
@@ -162,7 +163,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val animals: List<RawInstance>,
         val persons: List<RawInstance>,
         val teddyBears: List<RawInstance> = emptyList(),
-        val printSurfaces: List<RawInstance> = emptyList()
+        val printSurfaces: List<RawInstance> = emptyList(),
+        val petHeads: List<RawInstance> = emptyList()
     )
 
     private val inferenceLock = Any()
@@ -302,7 +304,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     when {
                         shape.size == 4 && shape[3] == MASK_PROTO_CHANNELS -> protosSpec = spec
                         shape.size == 3 && shape[1] == 4 -> boxesSpec = spec
-                        shape.size == 3 && shape[1] == COCO_CLASS_COUNT -> scoresSpec = spec
+                        shape.size == 3 && shape[1] >= COCO_CLASS_COUNT && shape[1] <= MAX_YOLOE_CLASS_COUNT -> scoresSpec = spec
                         shape.size == 3 && shape[1] == MASK_PROTO_CHANNELS -> maskCoefsSpec = spec
                     }
                 }
@@ -544,6 +546,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val rawPersons = ArrayList<RawInstance>(16)
         val rawTeddys = ArrayList<RawInstance>(4)
         val rawSurfaces = ArrayList<RawInstance>(8)
+        val rawPetHeads = ArrayList<RawInstance>(8)
+        val totalClassCount = sSpec.shape[1]
 
         val invDrawW = 1f / drawW.toFloat().coerceAtLeast(1f)
         val invDrawH = 1f / drawH.toFloat().coerceAtLeast(1f)
@@ -639,6 +643,29 @@ class SemanticSegmentationEngine(private val context: Context) {
                     decodeAnchor(a, COCO_CLASS_TEDDY_BEAR, ts)?.let(rawTeddys::add)
                 }
             }
+            // Forward-compatible YOLOE-11m-seg extended offline-baked classes (80..85):
+            // rabbit, guinea pig, hamster, pet_head, plush_toy, statue.
+            if (totalClassCount > COCO_CLASS_COUNT) {
+                val extLimit = min(totalClassCount, YOLOE_CLASS_STATUE + 1)
+                for (cls in COCO_CLASS_COUNT until extLimit) {
+                    val off = cls * numAnchors + a
+                    val minFloor = when {
+                        isExtendedAnimalClass(cls) -> animalRawFloor
+                        isExtendedFakeOrToyClass(cls) -> teddyRawFloor
+                        else -> animalRawFloor
+                    }
+                    if (isInt8Scores && scoresBuf.get(off).toInt() < minFloor) continue
+                    val sc = readDequantized(scoresBuf, sSpec, off)
+                    when {
+                        cls == YOLOE_CLASS_PET_HEAD && sc >= storeMinAnimal ->
+                            decodeAnchor(a, cls, sc)?.let(rawPetHeads::add)
+                        isExtendedAnimalClass(cls) && sc >= storeMinAnimal ->
+                            decodeAnchor(a, cls, sc)?.let(rawAnimals::add)
+                        isExtendedFakeOrToyClass(cls) && sc >= storeMinTeddy ->
+                            decodeAnchor(a, cls, sc)?.let(rawTeddys::add)
+                    }
+                }
+            }
         }
         for (cls in PRINT_SURFACE_CLASSES) {
             val base = cls * numAnchors
@@ -662,6 +689,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         )
         val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 32)
         val keptTeddys = nmsInstances(rawTeddys, iouThreshold = 0.48f, maxKeep = 8)
+        val keptPetHeads = nmsInstances(rawPetHeads, iouThreshold = 0.45f, maxKeep = 12)
 
         val snap = InferenceSnapshot(
             padX = padX,
@@ -677,7 +705,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             animals = keptAnimals,
             persons = keptPersons,
             teddyBears = keptTeddys,
-            printSurfaces = nmsInstances(rawSurfaces, iouThreshold = 0.50f, maxKeep = 8)
+            printSurfaces = nmsInstances(rawSurfaces, iouThreshold = 0.50f, maxKeep = 8),
+            petHeads = keptPetHeads
         )
         val slot = cachedSlots[writeSlotIdx]
         slot.bitmapRef = java.lang.ref.WeakReference(bitmap)
@@ -1536,7 +1565,8 @@ class SemanticSegmentationEngine(private val context: Context) {
                     )
                 },
                 animals = snap.animals.map { SceneAnimal(it.origBox, it.score, it.classId) },
-                teddyBears = snap.teddyBears.map { ScenePerson(it.origBox, it.score) }
+                teddyBears = snap.teddyBears.map { ScenePerson(it.origBox, it.score) },
+                petHeads = snap.petHeads.map { SceneAnimal(it.origBox, it.score, it.classId) }
             )
         }
     }
@@ -2152,11 +2182,13 @@ class SemanticSegmentationEngine(private val context: Context) {
                 other.height in (target.height * 0.50f)..(target.height * 2.0f)
             } >= 4
         }
+        const val YOLOE_MODEL_ASSET_NAME = "yoloe11m-seg-int8.tflite"
         const val FLAGSHIP_MODEL_ASSET_NAME = "yolo11m-seg-int8.tflite"
         const val MODEL_ASSET_NAME = "yolo11s-seg-int8.tflite"
-        private val CANDIDATE_MODEL_ASSETS = listOf(FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
+        private val CANDIDATE_MODEL_ASSETS = listOf(YOLOE_MODEL_ASSET_NAME, FLAGSHIP_MODEL_ASSET_NAME, MODEL_ASSET_NAME)
         private const val DEFAULT_INPUT_SIZE = 640
         private const val COCO_CLASS_COUNT = 80
+        private const val MAX_YOLOE_CLASS_COUNT = 128
         private const val MASK_PROTO_CHANNELS = 32
 
         const val COCO_CLASS_PERSON = 0
@@ -2171,6 +2203,83 @@ class SemanticSegmentationEngine(private val context: Context) {
         const val COCO_CLASS_ZEBRA = 22
         const val COCO_CLASS_GIRAFFE = 23
         const val COCO_CLASS_TEDDY_BEAR = 77
+
+        // Forward-compatible offline-baked YOLOE-11m-seg extended class indices
+        const val YOLOE_CLASS_RABBIT = 80
+        const val YOLOE_CLASS_GUINEA_PIG = 81
+        const val YOLOE_CLASS_HAMSTER = 82
+        const val YOLOE_CLASS_PET_HEAD = 83
+        const val YOLOE_CLASS_PLUSH_TOY = 84
+        const val YOLOE_CLASS_STATUE = 85
+
+        internal fun isExtendedAnimalClass(classId: Int): Boolean =
+            classId == YOLOE_CLASS_RABBIT ||
+                classId == YOLOE_CLASS_GUINEA_PIG ||
+                classId == YOLOE_CLASS_HAMSTER
+
+        internal fun isExtendedFakeOrToyClass(classId: Int): Boolean =
+            classId == YOLOE_CLASS_PLUSH_TOY || classId == YOLOE_CLASS_STATUE
+
+        /**
+         * Detects bimodal horizontal two-lobe masks where two cuddling cats or dogs merged into
+         * one wide COCO instance mask (`width >= height * 1.35`, `area >= 0.08`, valley `< 0.35`
+         * of the shorter lobe's peak vertical foreground density).
+         */
+        internal fun detectMergedTwoLobePetSplit(
+            mask: FloatArray,
+            maskW: Int,
+            maskH: Int,
+            box: PersonMemoryEngine.FaceBox
+        ): Pair<PersonMemoryEngine.FaceBox, PersonMemoryEngine.FaceBox>? {
+            if (maskW < 12 || maskH < 8 || mask.size < maskW * maskH || !box.isValidBox) return null
+            if (box.area < 0.08f || box.width < box.height * 1.35f) return null
+            val colDensity = FloatArray(maskW)
+            for (x in 0 until maskW) {
+                var fg = 0f
+                for (y in 0 until maskH) {
+                    if (mask[y * maskW + x] >= 0.48f) fg += 1f
+                }
+                colDensity[x] = fg / maskH.toFloat()
+            }
+            val start = (maskW * 0.25f).toInt().coerceAtLeast(2)
+            val end = (maskW * 0.75f).toInt().coerceAtMost(maskW - 3)
+            if (end <= start) return null
+            var valleyX = -1
+            var valleyVal = Float.MAX_VALUE
+            for (x in start..end) {
+                val smooth = (colDensity[x - 1] + colDensity[x] + colDensity[x + 1]) / 3f
+                if (smooth < valleyVal) {
+                    valleyVal = smooth
+                    valleyX = x
+                }
+            }
+            if (valleyX < 0) return null
+            var leftPeak = 0f
+            for (x in 0 until valleyX) if (colDensity[x] > leftPeak) leftPeak = colDensity[x]
+            var rightPeak = 0f
+            for (x in (valleyX + 1) until maskW) if (colDensity[x] > rightPeak) rightPeak = colDensity[x]
+            val minPeak = min(leftPeak, rightPeak)
+            if (minPeak < 0.35f || valleyVal > minPeak * 0.35f) return null
+            val splitNormX = box.left + (valleyX.toFloat() / maskW.toFloat()) * box.width
+            val padX = box.width * 0.03f
+            val leftBox = PersonMemoryEngine.FaceBox(
+                left = box.left,
+                top = box.top,
+                right = (splitNormX + padX).coerceAtMost(box.right),
+                bottom = box.bottom
+            )
+            val rightBox = PersonMemoryEngine.FaceBox(
+                left = (splitNormX - padX).coerceAtLeast(box.left),
+                top = box.top,
+                right = box.right,
+                bottom = box.bottom
+            )
+            return if (leftBox.isValidBox && rightBox.isValidBox && leftBox.width >= 0.08f && rightBox.width >= 0.08f) {
+                leftBox to rightBox
+            } else {
+                null
+            }
+        }
 
         internal val COCO_ANIMAL_CLASSES = intArrayOf(
             COCO_CLASS_BIRD,

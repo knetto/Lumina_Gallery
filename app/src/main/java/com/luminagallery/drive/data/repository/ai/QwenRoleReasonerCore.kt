@@ -120,7 +120,9 @@ object QwenRoleReasonerCore {
         val inForegroundDepthPlane: Boolean = true,
         /** Scene-wide peak foreground 3D depth (`0..1`) & edge/turned-away blind-spot cue. */
         val sceneForegroundDepth: Float = -1f,
-        val edgeOrProfileDegraded: Boolean = false
+        val edgeOrProfileDegraded: Boolean = false,
+        /** 3-frame stationary burst motion cue: -1 walking passerby, 0 neutral, +1 steady subject. */
+        val burstMotionState: Int = 0
     )
 
     /**
@@ -134,7 +136,9 @@ object QwenRoleReasonerCore {
         val distinctDays: Int = 0,
         val isOutingCompanion: Boolean = false,
         val burstAppearances: Int = 1,
-        val burstTotalFrames: Int = 1
+        val burstTotalFrames: Int = 1,
+        /** 3-frame stationary burst motion cue: -1 walking passerby, 0 neutral, +1 steady subject. */
+        val burstMotionState: Int = 0
     )
 
     @Serializable
@@ -198,9 +202,22 @@ object QwenRoleReasonerCore {
         sceneForegroundDepth: Float = -1f,
         hasDominantPetOrNonFace: Boolean = false,
         edgeOrProfileDegraded: Boolean = false,
-        isSparseCrowd: Boolean = false
+        isSparseCrowd: Boolean = false,
+        setTransformerProb: Float = -1f
     ): VlmFaceGate {
         if (posterCue || hasDominantPetOrNonFace) return VlmFaceGate.UNCERTAIN
+        // Fast-skip via calibrated < 1 ms Permutation-Equivariant Set-Transformer when it strongly
+        // agrees with Pass-1 (and no blind-spot contradiction exists).
+        if (setTransformerProb in 0f..1f && !edgeOrProfileDegraded && !isSparseCrowd) {
+            if (beforePrimary && setTransformerProb >= SceneRoleSetTransformer.tauHigh && !hasNoFg) {
+                return VlmFaceGate.CONFIDENT_S
+            }
+            if (!beforePrimary && setTransformerProb <= SceneRoleSetTransformer.tauLow &&
+                !(relativeDepth >= 0.65f && inForegroundDepthPlane && sharpness >= 14.0f && !hasNoFg)
+            ) {
+                return VlmFaceGate.CONFIDENT_B
+            }
+        }
         if (beforePrimary && isSparseCrowd && relW < 0.12f) return VlmFaceGate.UNCERTAIN
         if (beforePrimary && aiSaliency >= 0.35f && aiDepth in 0.0f..0.42f &&
             sceneForegroundDepth >= aiDepth + 0.25f
@@ -584,7 +601,7 @@ object QwenRoleReasonerCore {
      */
     fun galleryPriorLogitShift(prior: FaceGalleryPrior?): Float {
         if (prior == null) return 0f
-        return when {
+        val base = when {
             prior.isNamedOrFavorite -> 0.45f
             prior.distinctDays >= RECURRING_PERSON_MIN_DAYS || prior.knownPhotoCount >= 4 -> 0.30f
             prior.isOutingCompanion -> 0.20f
@@ -592,6 +609,13 @@ object QwenRoleReasonerCore {
                 !prior.isNamedOrFavorite && prior.knownPhotoCount <= 1 -> -0.35f
             else -> 0f
         }
+        val motionShift = when {
+            prior.isNamedOrFavorite -> 0f
+            prior.burstMotionState < 0 -> -0.40f
+            prior.burstMotionState > 0 -> 0.25f
+            else -> 0f
+        }
+        return (base + motionShift).coerceIn(-0.65f, 0.55f)
     }
 
     /**

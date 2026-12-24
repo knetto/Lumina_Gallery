@@ -473,12 +473,26 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
     private var outputNames: List<String> = emptyList()
     private var unavailable = false
     private var loadedModelName: String? = null
+    private var qnnStatic640Session: OrtSession? = null
+    private var qnnStatic640InputName: String = "input.1"
+    private var qnnStatic640OutputNames: List<String> = emptyList()
+    private var qnnStatic640InitAttempted = false
+    private var qnnStatic640ModelName: String? = null
 
     val activeModelAssetName: String
         get() = if (compactOnly) MODEL_ASSET_NAME else CANDIDATE_MODEL_ASSETS.firstOrNull { hasAsset(it) } ?: MODEL_ASSET_NAME
 
+    val isUsingQnnNpu: Boolean
+        get() {
+            val model = qnnStatic640ModelName ?: activeModelAssetName
+            return !compactOnly && OnnxRuntimeSupport.isQnnHtpActiveFor("${model}#qnn640")
+        }
+
     val isUsingWebGpu: Boolean
         get() = !compactOnly && OnnxRuntimeSupport.isWebGpuActiveFor(loadedModelName ?: activeModelAssetName)
+
+    val isHardwareAccelerated: Boolean
+        get() = isUsingQnnNpu || isUsingWebGpu
 
     fun hasModelFile(): Boolean = hasAsset(activeModelAssetName)
 
@@ -493,8 +507,16 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
                 session = null
                 loadedModelName = null
             }
+            if (qnnStatic640Session != null && qnnStatic640ModelName != desired) {
+                runCatching { qnnStatic640Session?.close() }
+                qnnStatic640Session = null
+                qnnStatic640ModelName = null
+            }
             if (session == null) {
                 unavailable = false
+            }
+            if (qnnStatic640Session == null) {
+                qnnStatic640InitAttempted = false
             }
         }
     }
@@ -617,6 +639,113 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         return true
     }
 
+    private fun ensureQnnStatic640Session(): OrtSession? {
+        if (compactOnly) return null
+        qnnStatic640Session?.let { return it }
+        if (qnnStatic640InitAttempted) return null
+        qnnStatic640InitAttempted = true
+        if (!OnnxRuntimeSupport.isQualcommSnapdragonDevice(context)) return null
+        val file = materializeModelFile() ?: return null
+        if (file.name != FLAGSHIP_MODEL_ASSET_NAME) return null
+        val qnnKey = "${file.name}#qnn640"
+        return runCatching {
+            val created = OnnxRuntimeSupport.createSessionWithFallback(
+                env = env,
+                modelPath = file.absolutePath,
+                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                enableXnnpack = false,
+                enableNnapi = false,
+                isQuantizedInt8 = false,
+                hasStaticShape = true,
+                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                enableWebGpu = false,
+                context = context,
+                modelKey = qnnKey,
+                enableQnnHtp = true,
+                // SCRFD-10G uses symbolic dim_param "?" for both H and W -> lock strictly to 640x640
+                qnnSymbolicDims = mapOf("?" to SIZE.toLong()),
+                qnnVerifier = { qnnSess -> verifyScrfdQnn640Session(file.absolutePath, qnnSess) }
+            )
+            if (OnnxRuntimeSupport.isQnnHtpActiveFor(qnnKey)) {
+                qnnStatic640InputName = created.inputNames.firstOrNull() ?: "input.1"
+                qnnStatic640OutputNames = created.outputNames.toList()
+                qnnStatic640ModelName = file.name
+                qnnStatic640Session = created
+                created
+            } else {
+                // QNN fell back to CPU; close redundant duplicate session and use standard dynamic session
+                runCatching { created.close() }
+                null
+            }
+        }.onFailure { err ->
+            Log.d("ScrfdFace", "SCRFD static 640 QNN unavailable: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun verifyScrfdQnn640Session(modelPath: String, qnnSess: OrtSession): Boolean {
+        if (qnnSess.outputNames.size < 9) return false
+        val s8Rows = (SIZE / 8) * (SIZE / 8) * 2
+        val s16Rows = (SIZE / 16) * (SIZE / 16) * 2
+        val s32Rows = (SIZE / 32) * (SIZE / 32) * 2
+        val expectedRows = setOf(s8Rows, s16Rows, s32Rows)
+        val count = 3 * SIZE * SIZE
+        val buf: FloatBuffer = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        for (i in 0 until count) buf.put((i % 29 - 14) * 0.06f)
+        return OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+            env = env,
+            modelPath = modelPath,
+            accelSession = qnnSess,
+            isQuantizedInt8 = false,
+            extractVector = { sess ->
+                val inKey = sess.inputNames.firstOrNull() ?: "input.1"
+                buf.rewind()
+                OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, SIZE.toLong(), SIZE.toLong())).use { t ->
+                    sess.run(mapOf(inKey to t)).use { result ->
+                        val seenCols = HashMap<Int, MutableSet<Int>>(3)
+                        val scoreBuffers = HashMap<Int, FloatArray>(3)
+                        for ((_, rawVal) in result) {
+                            val onnxTensor = rawVal as? OnnxTensor ?: continue
+                            val shape = onnxTensor.info.shape
+                            if (shape.size < 2) return@use null
+                            val rows = shape[0].toInt()
+                            val cols = shape[1].toInt()
+                            if (rows !in expectedRows || (cols != 1 && cols != 4 && cols != 10)) return@use null
+                            val fb = onnxTensor.floatBuffer
+                            if (cols == 1) {
+                                val arr = FloatArray(minOf(fb.remaining(), rows))
+                                fb.get(arr)
+                                if (!arr.all { it.isFinite() }) return@use null
+                                scoreBuffers[rows] = arr
+                            } else {
+                                val checkLen = minOf(fb.remaining(), 256)
+                                for (i in 0 until checkLen) {
+                                    if (!fb.get(i).isFinite()) return@use null
+                                }
+                            }
+                            seenCols.getOrPut(rows) { HashSet() }.add(cols)
+                        }
+                        if (!expectedRows.all { r -> seenCols[r]?.containsAll(listOf(1, 4, 10)) == true }) {
+                            return@use null
+                        }
+                        val total = s8Rows + s16Rows + s32Rows
+                        val combined = FloatArray(total)
+                        var off = 0
+                        for (r in intArrayOf(s8Rows, s16Rows, s32Rows)) {
+                            val part = scoreBuffers[r] ?: return@use null
+                            System.arraycopy(part, 0, combined, off, part.size)
+                            off += part.size
+                        }
+                        combined
+                    }
+                }
+            },
+            minCosine = 0.995f,
+            maxNormRelDiff = 0.03f,
+            maxSpeedRatio = 0.90
+        )
+    }
+
     /** Null denotes an unavailable detector; an empty list denotes a clean negative. */
     @Synchronized
     fun detect(
@@ -626,13 +755,19 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         sourceTileScale: Float = 1f,
         inputSize: Int = SIZE
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
-        val detector = ensureSession() ?: return null
-        if (outputNames.size < 9) return null
         val effInputSize = when {
             inputSize == HALF_INPUT_SIZE -> HALF_INPUT_SIZE
             inputSize == GROUP_SIZE -> GROUP_SIZE
             else -> SIZE
         }
+        // Route 640x640 strictly to verified static Hexagon HTP NPU session on Snapdragon when active;
+        // 320x320 and 960x960 always stay on the dynamic WebGPU/CPU session.
+        val useQnn640 = effInputSize == SIZE && !compactOnly && ensureQnnStatic640Session() != null
+        val detector = if (useQnn640) qnnStatic640Session else ensureSession()
+        if (detector == null) return null
+        val activeInputName = if (useQnn640) qnnStatic640InputName else inputName
+        val activeOutputNames = if (useQnn640) qnnStatic640OutputNames else outputNames
+        if (activeOutputNames.size < 9) return null
         val effContentSize = contentSize.coerceIn(1, effInputSize)
         return try {
             val work = buffersForSize(effInputSize)
@@ -684,7 +819,7 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
             val s16Rows = (effInputSize / 16) * (effInputSize / 16) * 2
             val s32Rows = (effInputSize / 32) * (effInputSize / 32) * 2
             OnnxTensor.createTensor(env, work.channels, longArrayOf(1, 3, effInputSize.toLong(), effInputSize.toLong())).use { tensor ->
-                detector.run(mapOf(inputName to tensor)).use { result ->
+                detector.run(mapOf(activeInputName to tensor)).use { result ->
                     val scoresByStride = HashMap<Int, FloatBuffer>(3)
                     val bboxesByStride = HashMap<Int, FloatBuffer>(3)
                     val kpsByStride = HashMap<Int, FloatBuffer>(3)
@@ -803,6 +938,10 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
     fun close() {
         runCatching { session?.close() }
         session = null
+        runCatching { qnnStatic640Session?.close() }
+        qnnStatic640Session = null
+        qnnStatic640InitAttempted = false
+        qnnStatic640ModelName = null
         unavailable = false
         inputBuffers640?.bitmap?.recycle()
         inputBuffers640 = null

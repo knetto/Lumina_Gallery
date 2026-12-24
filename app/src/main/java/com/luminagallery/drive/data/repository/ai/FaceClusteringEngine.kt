@@ -308,6 +308,7 @@ object FaceClusteringEngine {
 
     private const val PROTOTYPE_BLOB_MAGIC: Int = 0x4C505231 // "LPR1"
     private const val PROTOTYPE_BLOB_MAGIC_V2: Int = 0x4C505232 // "LPR2" (persists isUserConfirmed)
+    private const val PROTOTYPE_BLOB_MAGIC_V3: Int = 0x4C505233 // "LPR3" (persists viewpointCode + qualityWeight)
     private const val NEGATIVE_PROTOTYPE_BLOB_MAGIC: Int = 0x4C4E4731 // "LNG1"
 
     /** Chronological era buckets for automatic multi-prototype age progression. */
@@ -630,7 +631,9 @@ object FaceClusteringEngine {
         val minEpochMs: Long = 0L,
         val maxEpochMs: Long = 0L,
         val sampleCount: Int = 1,
-        val isUserConfirmed: Boolean = false
+        val isUserConfirmed: Boolean = false,
+        val viewpointCode: Int = 0,
+        val qualityWeight: Float = 1.0f
     ) {
         internal val invNorm: Float = computeInvNorm(embedding)
         internal val dogProjection: DogProfileMetric.VectorProjection by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -648,7 +651,9 @@ object FaceClusteringEngine {
                 minEpochMs == other.minEpochMs &&
                 maxEpochMs == other.maxEpochMs &&
                 sampleCount == other.sampleCount &&
-                isUserConfirmed == other.isUserConfirmed
+                isUserConfirmed == other.isUserConfirmed &&
+                viewpointCode == other.viewpointCode &&
+                qualityWeight == other.qualityWeight
         }
 
         override fun hashCode(): Int {
@@ -658,6 +663,8 @@ object FaceClusteringEngine {
             result = 31 * result + maxEpochMs.hashCode()
             result = 31 * result + sampleCount
             result = 31 * result + isUserConfirmed.hashCode()
+            result = 31 * result + viewpointCode
+            result = 31 * result + qualityWeight.hashCode()
             return result
         }
     }
@@ -667,7 +674,9 @@ object FaceClusteringEngine {
         val ageBand: FaceAgeBand = FaceAgeBand.STANDARD,
         val photoEpochMs: Long = 0L,
         val qualityScore: Float = 0.6f,
-        val isUserConfirmed: Boolean = false
+        val isUserConfirmed: Boolean = false,
+        val viewpointCode: Int = 0,
+        val precisionWeight: Float = 1.0f
     )
 
     data class PhotoMatchContext @JvmOverloads constructor(
@@ -688,7 +697,8 @@ object FaceClusteringEngine {
         val suppressHeadShouldersBonus: Boolean = false,
         val isFrontCameraSelfie: Boolean = false,
         val primarySelfieOwnerId: String? = null,
-        val suppressHomeResidentBonus: Boolean = false
+        val suppressHomeResidentBonus: Boolean = false,
+        val petViewpointCode: Int = 0
     ) {
         internal val normalizedAlbumId: String? = albumId?.takeIf { it.isNotBlank() }
         internal val normalizedCity: String? = city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -6161,6 +6171,197 @@ object FaceClusteringEngine {
         return if (faceAgeBand.isYouth && existingSampleCount >= 2) combined * 0.75f else combined
     }
 
+    /**
+     * Uncertainty-aware quality precision weight `[0.25..1.0]` combining neural feature norm
+     * `||z||`, head yaw, image sharpness, occlusion state, and face pixel size. Prevents blurry,
+     * masked, or profile shots from pulling clean frontal centroids off-center!
+     */
+    fun computeFaceQualityPrecisionWeight(
+        rawFeatureNorm: Float,
+        absEulerY: Float,
+        sharpness: Float,
+        isOccluded: Boolean,
+        faceWidthPx: Float
+    ): Float {
+        val normFactor = if (rawFeatureNorm > 0f && rawFeatureNorm.isFinite()) {
+            ((rawFeatureNorm - 14f) / 10f).coerceIn(0.30f, 1.0f)
+        } else {
+            0.85f
+        }
+        val yawFactor = when {
+            absEulerY <= 18f -> 1.0f
+            absEulerY <= 38f -> 0.85f
+            absEulerY <= 58f -> 0.65f
+            else -> 0.45f
+        }
+        val sharpFactor = when {
+            sharpness <= 0f -> 0.80f
+            sharpness >= 18f -> 1.0f
+            sharpness >= 10f -> 0.78f
+            else -> 0.50f
+        }
+        val sizeFactor = when {
+            faceWidthPx <= 0f -> 0.85f
+            faceWidthPx >= 88f -> 1.0f
+            faceWidthPx >= 48f -> 0.80f
+            else -> 0.55f
+        }
+        val occFactor = if (isOccluded) 0.55f else 1.0f
+        return (normFactor * yawFactor * sharpFactor * sizeFactor * occFactor).coerceIn(0.25f, 1.0f)
+    }
+
+    /** Precision-weighted centroid update combining sample count and embedding precision weight. */
+    fun updateCentroidWithPrecisionWeight(
+        currentCentroid: FloatArray,
+        sampleCount: Int,
+        newEmbedding: FloatArray,
+        precisionWeight: Float
+    ): FloatArray = updateRunningCentroid(
+        oldCentroid = currentCentroid,
+        oldCount = sampleCount,
+        newEmbedding = newEmbedding,
+        sampleWeight = precisionWeight.coerceIn(0.25f, 1.0f)
+    )
+
+    /**
+     * Chronological era-proximal trajectory bonus for multi-year people (`>= 3 yr` adult span or
+     * growing youth clusters). Strictly bounded and never fires below [visualFloor].
+     */
+    fun computeEraTrajectoryBonus(
+        queryEpochMs: Long,
+        protoMinEpochMs: Long,
+        protoMaxEpochMs: Long,
+        clusterMinEpochMs: Long,
+        clusterMaxEpochMs: Long,
+        ageBand: FaceAgeBand,
+        rawSim: Float,
+        visualFloor: Float
+    ): Float {
+        if (queryEpochMs <= 0L || protoMinEpochMs <= 0L || rawSim < visualFloor) return 0f
+        val lo = min(protoMinEpochMs, if (protoMaxEpochMs > 0L) protoMaxEpochMs else protoMinEpochMs)
+        val hi = max(protoMinEpochMs, if (protoMaxEpochMs > 0L) protoMaxEpochMs else protoMinEpochMs)
+        val distMs = when {
+            queryEpochMs < lo -> lo - queryEpochMs
+            queryEpochMs > hi -> queryEpochMs - hi
+            else -> 0L
+        }
+        val dayMs = 86_400_000L
+        return if (ageBand.isYouth) {
+            if (distMs <= 120L * dayMs) 0.012f else 0f
+        } else {
+            val cSpanMs = if (clusterMinEpochMs > 0L && clusterMaxEpochMs > 0L) {
+                abs(clusterMaxEpochMs - clusterMinEpochMs)
+            } else 0L
+            if (cSpanMs >= 3L * 365L * dayMs && distMs <= 365L * dayMs) 0.015f else 0f
+        }
+    }
+
+    /** Rolling stationary burst frame snapshot for 3-frame bystander displacement cue. */
+    data class BurstFrameSnapshot(
+        val albumId: String,
+        val epochMs: Long,
+        val dHash64: Long,
+        val faceBoxes: List<PersonMemoryEngine.FaceBox>,
+        val absEulerY: List<Float>
+    )
+
+    /**
+     * Result of analyzing a face's displacement across up to 3 stationary burst frames:
+     *  - `burstMotionState = -1`: linear walking passerby (translates across frame, turned away/edge).
+     *  - `burstMotionState = 0`: neutral/insufficient burst evidence (never penalizes!).
+     *  - `burstMotionState = +1`: steady posed burst subject (holds position across frames).
+     */
+    data class BurstMotionAssessment(
+        val burstMotionState: Int = 0,
+        val matchedFrames: Int = 1,
+        val meanSpeedNormPerSec: Float = 0f,
+        val directionConsistency: Float = 0f
+    )
+
+    /**
+     * Detects walking passersby vs steady posed subjects across up to 3 stationary burst frames
+     * (same album, `<= 8 s`, `dHash Hamming <= 12`). Immune to camera pans and never flags large
+     * foreground subjects (`relW >= 0.14`).
+     */
+    fun assessBurstFaceMotion(
+        targetBox: PersonMemoryEngine.FaceBox,
+        targetAbsEulerY: Float,
+        targetAlbumId: String,
+        targetEpochMs: Long,
+        targetDHash64: Long,
+        history: List<BurstFrameSnapshot>
+    ): BurstMotionAssessment {
+        if (!targetBox.isValidBox || targetAlbumId.isBlank() || targetEpochMs <= 0L || targetDHash64 == 0L) {
+            return BurstMotionAssessment()
+        }
+        val stationary = history.filter { snap ->
+            snap.albumId == targetAlbumId &&
+                snap.epochMs > 0L &&
+                abs(targetEpochMs - snap.epochMs) in 150L..8_000L &&
+                java.lang.Long.bitCount(snap.dHash64 xor targetDHash64) <= 12
+        }.sortedBy { it.epochMs }
+        if (stationary.isEmpty()) return BurstMotionAssessment()
+
+        data class TrackPt(val epochMs: Long, val cx: Float, val cy: Float, val yaw: Float)
+        val pts = ArrayList<TrackPt>(stationary.size + 1)
+        for (snap in stationary.takeLast(2)) {
+            var bestBox: PersonMemoryEngine.FaceBox? = null
+            var bestYaw = 0f
+            var bestDist = 0.18f
+            for (i in snap.faceBoxes.indices) {
+                val b = snap.faceBoxes[i]
+                if (!b.isValidBox) continue
+                val ratio = b.width / targetBox.width.coerceAtLeast(1e-4f)
+                if (ratio !in 0.55f..1.80f) continue
+                val d = hypot((b.centerX - targetBox.centerX).toDouble(), (b.centerY - targetBox.centerY).toDouble()).toFloat()
+                if (d < bestDist) {
+                    bestDist = d
+                    bestBox = b
+                    bestYaw = snap.absEulerY.getOrElse(i) { 0f }
+                }
+            }
+            if (bestBox != null) {
+                pts.add(TrackPt(snap.epochMs, bestBox.centerX, bestBox.centerY, bestYaw))
+            }
+        }
+        pts.add(TrackPt(targetEpochMs, targetBox.centerX, targetBox.centerY, targetAbsEulerY))
+        pts.sortBy { it.epochMs }
+
+        if (pts.size < 2) {
+            // Single-frame edge transient in a stationary multi-frame burst: leave neutral unless tiny
+            return BurstMotionAssessment(matchedFrames = 1)
+        }
+        var totalDist = 0f
+        var totalDt = 0f
+        var dispVecX = 0f
+        var dispVecY = 0f
+        for (i in 1 until pts.size) {
+            val dx = pts[i].cx - pts[i - 1].cx
+            val dy = pts[i].cy - pts[i - 1].cy
+            val dt = ((pts[i].epochMs - pts[i - 1].epochMs).coerceAtLeast(100L)) / 1000f
+            val d = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            totalDist += d
+            totalDt += dt
+            dispVecX += dx
+            dispVecY += dy
+        }
+        val netDisp = hypot(dispVecX.toDouble(), dispVecY.toDouble()).toFloat()
+        val consistency = if (totalDist > 1e-4f) (netDisp / totalDist).coerceIn(0f, 1f) else 0f
+        val meanSpeed = if (totalDt > 1e-3f) totalDist / totalDt else 0f
+        val state = when {
+            targetBox.width < 0.14f && meanSpeed >= 0.035f && consistency >= 0.75f &&
+                (targetAbsEulerY >= 28f || targetBox.left <= 0.08f || targetBox.right >= 0.92f) -> -1
+            meanSpeed <= 0.015f && targetAbsEulerY <= 28f -> 1
+            else -> 0
+        }
+        return BurstMotionAssessment(
+            burstMotionState = state,
+            matchedFrames = pts.size,
+            meanSpeedNormPerSec = meanSpeed,
+            directionConsistency = consistency
+        )
+    }
+
     fun updateRunningCentroid(
         oldCentroid: FloatArray,
         oldCount: Int,
@@ -6222,18 +6423,18 @@ object FaceClusteringEngine {
     }
 
     /**
-     * Compact binary serialization for a person's multi-age [FacePrototype] bank (`LPR2` header,
-     * backward-compatible with `LPR1`).
+     * Compact binary serialization for a person's multi-age [FacePrototype] bank (`LPR3` header
+     * persisting `viewpointCode` + `qualityWeight`, backward-compatible with `LPR1` and `LPR2`).
      */
     fun encodePrototypes(prototypes: List<FacePrototype>): ByteArray {
         val valid = prototypes.filter { it.embedding.isNotEmpty() }.take(MAX_PROTOTYPES_PER_PERSON)
         if (valid.isEmpty()) return ByteArray(0)
         var totalBytes = 8 // magic + count
         for (p in valid) {
-            totalBytes += 1 + 8 + 8 + 4 + 1 + 4 + p.embedding.size * 4
+            totalBytes += 1 + 8 + 8 + 4 + 1 + 1 + 4 + 4 + p.embedding.size * 4
         }
         val buf = ByteBuffer.allocate(totalBytes).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putInt(PROTOTYPE_BLOB_MAGIC_V2)
+        buf.putInt(PROTOTYPE_BLOB_MAGIC_V3)
         buf.putInt(valid.size)
         for (p in valid) {
             buf.put(p.ageBand.ordinal.toByte())
@@ -6241,6 +6442,8 @@ object FaceClusteringEngine {
             buf.putLong(p.maxEpochMs)
             buf.putInt(p.sampleCount.coerceAtLeast(1))
             buf.put(if (p.isUserConfirmed) 1.toByte() else 0.toByte())
+            buf.put(p.viewpointCode.coerceIn(0, 127).toByte())
+            buf.putFloat(p.qualityWeight.coerceIn(0.1f, 1.0f))
             buf.putInt(p.embedding.size)
             for (v in p.embedding) buf.putFloat(v)
         }
@@ -6256,12 +6459,13 @@ object FaceClusteringEngine {
         if (blob.size < 8) return false
         val buf = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
         val magic = buf.getInt()
-        val isV2 = when (magic) {
-            PROTOTYPE_BLOB_MAGIC_V2 -> true
-            PROTOTYPE_BLOB_MAGIC -> false
+        val headerSkipAfterBand = when (magic) {
+            PROTOTYPE_BLOB_MAGIC_V3 -> 26
+            PROTOTYPE_BLOB_MAGIC_V2 -> 21
+            PROTOTYPE_BLOB_MAGIC -> 20
             else -> return false
         }
-        val minHeaderBytes = if (isV2) 26 else 25
+        val minHeaderBytes = 1 + headerSkipAfterBand + 4
         val count = buf.getInt().coerceIn(0, MAX_PROTOTYPES_PER_PERSON * 2)
         if (count < 2) return false
         val maxBandOrd = FaceAgeBand.entries.lastIndex
@@ -6270,7 +6474,7 @@ object FaceClusteringEngine {
         repeat(count) {
             if (buf.remaining() < minHeaderBytes) return false
             val bandOrd = buf.get().toInt().coerceIn(0, maxBandOrd)
-            buf.position(buf.position() + if (isV2) 21 else 20)
+            buf.position(buf.position() + headerSkipAfterBand)
             val dim = buf.getInt()
             val vecBytes = dim * 4
             if (dim <= 0 || dim > 2048 || buf.remaining() < vecBytes) return false
@@ -6291,12 +6495,17 @@ object FaceClusteringEngine {
         return runCatching {
             val buf = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
             val magic = buf.getInt()
-            val isV2 = when (magic) {
-                PROTOTYPE_BLOB_MAGIC_V2 -> true
-                PROTOTYPE_BLOB_MAGIC -> false
+            val version = when (magic) {
+                PROTOTYPE_BLOB_MAGIC_V3 -> 3
+                PROTOTYPE_BLOB_MAGIC_V2 -> 2
+                PROTOTYPE_BLOB_MAGIC -> 1
                 else -> return emptyList()
             }
-            val minHeaderBytes = if (isV2) 26 else 25
+            val minHeaderBytes = when (version) {
+                3 -> 31
+                2 -> 26
+                else -> 25
+            }
             val count = buf.getInt().coerceIn(0, MAX_PROTOTYPES_PER_PERSON * 2)
             val result = ArrayList<FacePrototype>(count)
             val bands = FaceAgeBand.entries
@@ -6306,7 +6515,12 @@ object FaceClusteringEngine {
                 val minE = buf.getLong()
                 val maxE = buf.getLong()
                 val sampleCount = buf.getInt().coerceAtLeast(1)
-                val confirmed = if (isV2) (buf.get().toInt() and 1) != 0 else false
+                val confirmed = if (version >= 2) (buf.get().toInt() and 1) != 0 else false
+                val vpCode = if (version >= 3) (buf.get().toInt() and 0x7F) else 0
+                val qWeight = if (version >= 3) {
+                    val raw = buf.getFloat()
+                    if (raw.isFinite()) raw.coerceIn(0.1f, 1.0f) else 1.0f
+                } else 1.0f
                 val dim = buf.getInt()
                 val vecBytes = dim * 4
                 if (dim <= 0 || dim > 2048 || buf.remaining() < vecBytes) return result
@@ -6320,7 +6534,9 @@ object FaceClusteringEngine {
                         minEpochMs = minE,
                         maxEpochMs = maxE,
                         sampleCount = sampleCount,
-                        isUserConfirmed = confirmed
+                        isUserConfirmed = confirmed,
+                        viewpointCode = vpCode,
+                        qualityWeight = qWeight
                     )
                 )
             }
@@ -7125,7 +7341,8 @@ object FaceClusteringEngine {
         sampleWeight: Float = 1f,
         maxPrototypes: Int = MAX_PROTOTYPES_PER_PERSON,
         isPet: Boolean = false,
-        isUserConfirmed: Boolean = false
+        isUserConfirmed: Boolean = false,
+        viewpointCode: Int = 0
     ): List<FacePrototype> {
         if (newEmbedding.isEmpty()) return existing
         if (!sampleWeight.isFinite()) return existing
@@ -7134,6 +7351,7 @@ object FaceClusteringEngine {
         if (sampleWeight <= 0f && existing.isNotEmpty() && !isUserConfirmed) return existing
         val normalizedNew = l2Normalize(newEmbedding)
         val validEpoch = photoEpochMs.coerceAtLeast(0L)
+        val clampedQuality = sampleWeight.coerceIn(0.1f, 1.0f)
         // Strip stale-dimension prototypes from older embedding backbones (matches updateNegativePrototypeBank)
         val sameDimExisting = existing.filter { it.embedding.size == normalizedNew.size }
         if (sameDimExisting.isEmpty()) {
@@ -7144,7 +7362,9 @@ object FaceClusteringEngine {
                     minEpochMs = validEpoch,
                     maxEpochMs = validEpoch,
                     sampleCount = 1,
-                    isUserConfirmed = isUserConfirmed
+                    isUserConfirmed = isUserConfirmed,
+                    viewpointCode = viewpointCode,
+                    qualityWeight = clampedQuality
                 )
             )
         }
@@ -7206,7 +7426,9 @@ object FaceClusteringEngine {
                 minEpochMs = mergeMinTimestamp(target.minEpochMs, validEpoch),
                 maxEpochMs = mergeMaxTimestamp(target.maxEpochMs, validEpoch),
                 sampleCount = target.sampleCount + 1,
-                isUserConfirmed = target.isUserConfirmed || isUserConfirmed
+                isUserConfirmed = target.isUserConfirmed || isUserConfirmed,
+                viewpointCode = if (target.viewpointCode > 0) target.viewpointCode else viewpointCode,
+                qualityWeight = ((target.qualityWeight * target.sampleCount + clampedQuality) / (target.sampleCount + 1)).coerceIn(0.1f, 1.0f)
             )
             return mutable
         }
@@ -7235,7 +7457,9 @@ object FaceClusteringEngine {
             minEpochMs = validEpoch,
             maxEpochMs = validEpoch,
             sampleCount = 1,
-            isUserConfirmed = isUserConfirmed
+            isUserConfirmed = isUserConfirmed,
+            viewpointCode = viewpointCode,
+            qualityWeight = clampedQuality
         )
         if (mutable.size < maxPrototypes) {
             mutable.add(fresh)
@@ -7274,7 +7498,13 @@ object FaceClusteringEngine {
                     // Mild protection for established multi-photo cores and user-confirmed prototypes
                     val corePenalty = (if (a.sampleCount >= 3 && b.sampleCount >= 3) 0.08f else 0f) +
                         (if (a.isUserConfirmed || b.isUserConfirmed) 0.15f else 0f)
-                    val score = sim + sameEraBonus - crossEraPenalty - corePenalty
+                    // Pet viewpoint diversity guard: reserve >= 2 slots per distinct canonical pose
+                    // (front, left_flank, right_flank, dorsal_curled) so abundant front shots never
+                    // evict rare flank or curled-up prototypes!
+                    val viewpointPenalty = if (isPet && a.viewpointCode != b.viewpointCode &&
+                        (a.viewpointCode > 0 || b.viewpointCode > 0)
+                    ) 0.35f else 0f
+                    val score = sim + sameEraBonus - crossEraPenalty - corePenalty - viewpointPenalty
                     if (score > bestPairScore) {
                         bestPairScore = score
                         mergeA = i
@@ -9186,6 +9416,8 @@ object FaceClusteringEngine {
         val compatConfirmed = BooleanArray(maxCompat)
         val compatIsCentroid = BooleanArray(maxCompat)
         val compatSamples = IntArray(maxCompat)
+        val compatEraBonus = FloatArray(maxCompat)
+        val eraVisualFloor = if (arcFace512) 0.44f else 0.56f
         var compatCount = 0
 
         val bandSims0 = FloatArray(maxCompat)
@@ -9224,6 +9456,18 @@ object FaceClusteringEngine {
                 compatConfirmed[compatCount] = proto.isUserConfirmed
                 compatIsCentroid[compatCount] = false
                 compatSamples[compatCount] = proto.sampleCount
+                compatEraBonus[compatCount] = if (rawSim >= eraVisualFloor) {
+                    computeEraTrajectoryBonus(
+                        queryEpochMs = context.photoEpochMs,
+                        protoMinEpochMs = proto.minEpochMs,
+                        protoMaxEpochMs = proto.maxEpochMs,
+                        clusterMinEpochMs = candidate.minPhotoEpochMs,
+                        clusterMaxEpochMs = candidate.maxPhotoEpochMs,
+                        ageBand = effectiveTargetBand,
+                        rawSim = rawSim,
+                        visualFloor = eraVisualFloor
+                    )
+                } else 0f
                 compatCount++
 
                 val bOrd = effectiveTargetBand.ordinal
@@ -9642,8 +9886,9 @@ object FaceClusteringEngine {
                 isPet = false,
                 isInfant = isInfantMatch
             )
+            val eraBonus = if (rawSim >= baseMinAllowed) compatEraBonus[idx] else 0f
             val maxBoost = if (isYouthMatch && arcFace512) 0.048f else 0.082f
-            val boundedBoost = (contextBonus + consensusBonus).coerceAtMost(maxBoost)
+            val boundedBoost = (contextBonus + consensusBonus + eraBonus).coerceAtMost(maxBoost)
             val effSim = (rawSim + boundedBoost - protoRepulsion.penalty).coerceIn(-1f, 1f)
 
             if (effSim > highestOverallEff) {
@@ -11688,7 +11933,7 @@ object FaceClusteringEngine {
         return true
     }
 
-    private fun isAutoConsolidationPairEligible(
+    internal fun isAutoConsolidationPairEligible(
         a: ClusterCandidate,
         b: ClusterCandidate,
         rejectedPairs: Set<String>
@@ -11925,7 +12170,7 @@ object FaceClusteringEngine {
     }
 
     /** Reuse one comparison across scoring, coat compatibility and head verification. */
-    private class PetPairEvidence(
+    internal class PetPairEvidence(
         a: ClusterCandidate,
         b: ClusterCandidate,
         precomputedCentroidSim: Float = Float.NaN,
@@ -11944,7 +12189,7 @@ object FaceClusteringEngine {
     }
 
     /** Combines centroid and prototype scores while respecting age restrictions. */
-    private fun combinedAutoConsolidationSim(
+    internal fun combinedAutoConsolidationSim(
         a: ClusterCandidate,
         b: ClusterCandidate,
         isHuman: Boolean,
@@ -15105,7 +15350,7 @@ object FaceClusteringEngine {
         }
     }
 
-    private fun graphPairThresholds(
+    internal fun graphPairThresholds(
         a: ClusterCandidate,
         b: ClusterCandidate,
         isHuman: Boolean,
@@ -15226,7 +15471,7 @@ object FaceClusteringEngine {
         return Triple(base, exFloor, crossFloor)
     }
 
-    private fun isGraphNegativeVetoed(a: ClusterCandidate, b: ClusterCandidate, sim: Float, isHuman: Boolean): Boolean =
+    internal fun isGraphNegativeVetoed(a: ClusterCandidate, b: ClusterCandidate, sim: Float, isHuman: Boolean): Boolean =
         evaluateNegativeRepulsionFast(b.centroid, b.centroidInvNorm, sim, a.negativePrototypes, a.negativeInvNorms, isPet = !isHuman).isHardVeto ||
             evaluateNegativeRepulsionFast(a.centroid, a.centroidInvNorm, sim, b.negativePrototypes, b.negativeInvNorms, isPet = !isHuman).isHardVeto ||
             (a.negativePrototypes.isNotEmpty() && b.prototypes.any {
@@ -15968,17 +16213,20 @@ object FaceClusteringEngine {
 
         for ((entityKind, rawKindClusters) in byKind) {
             if (rawKindClusters.size < 2) continue
-            // Bound O(N^2) pairwise matrices strictly (<= 850^2) so 30k+ photo libraries NEVER OOM,
-            // AND run a linear Stage 0 anchor-to-tail pass over any remaining singletons beyond nodeCap!
-            val sortedRaw = if (rawKindClusters.size > nodeCap) {
-                rawKindClusters.sortedWith(
-                    compareByDescending<ClusterCandidate> { it.isNamed }
-                        .thenByDescending { it.sampleCount }
-                        .thenByDescending { it.maxPhotoEpochMs }
+            // When cluster count exceeds the legacy dense O(N^2) matrix cliff (850), switch cleanly
+            // to Uncapped Sparse k-NN Graph Consolidation (`SparseKnnClusterIndex`, O(N * K)) so
+            // 10k-50k+ photo galleries reunite ALL tail fragments with zero truncation!
+            if (rawKindClusters.size > nodeCap) {
+                result.addAll(
+                    SparseKnnClusterIndex.findUncappedConsolidationGroups(
+                        rawKindClusters = rawKindClusters,
+                        entityKind = entityKind,
+                        rejectedPairs = rejectedPairs
+                    )
                 )
-            } else {
-                rawKindClusters
+                continue
             }
+            val sortedRaw = rawKindClusters
             val kindClusters = if (sortedRaw.size > nodeCap) sortedRaw.take(nodeCap) else sortedRaw
             val tailClusters = if (sortedRaw.size > nodeCap) sortedRaw.subList(nodeCap, sortedRaw.size) else emptyList()
             val isHuman = entityKind == PersonClusterEntity.KIND_HUMAN
@@ -17840,15 +18088,7 @@ object FaceClusteringEngine {
                 it.centroid.size == ARCFACE_EMBEDDING_DIM &&
                 !it.ageBand.isYouth
         }
-        val humans = if (rawHumans.size <= MAX_GLOBAL_GRAPH_NODES_PER_KIND) {
-            rawHumans
-        } else {
-            rawHumans.sortedWith(
-                compareByDescending<ClusterCandidate> { focusPersonId != null && it.personId == focusPersonId }
-                    .thenByDescending { it.isNamed || it.isFavorite }
-                    .thenByDescending { it.sampleCount }
-            ).take(MAX_GLOBAL_GRAPH_NODES_PER_KIND)
-        }
+        val humans = rawHumans
         val n = humans.size
         if (n < 2 || maxCandidates <= 0) return emptyList()
         val partner = IntArray(n) { -1 }
@@ -17889,6 +18129,19 @@ object FaceClusteringEngine {
                     if (k == pIdx) continue
                     val score = if (k == focusIdx) best[focusIdx] else exactPairScore(p, humans[k], runnerUp[pIdx])
                     record(pIdx, k, score)
+                }
+            }
+        } else if (n > MAX_GLOBAL_GRAPH_NODES_PER_KIND) {
+            val knn = SparseKnnClusterIndex.buildIndex(humans, topK = SparseKnnClusterIndex.DEFAULT_TOP_K)
+            for (i in humans.indices) {
+                val a = humans[i]
+                val nb = knn.neighbors[i]
+                for (k in 0 until nb.count) {
+                    val j = nb.indices[k]
+                    if (j <= i) continue
+                    val score = exactPairScore(a, humans[j], min(runnerUp[i], runnerUp[j]))
+                    record(i, j, score)
+                    record(j, i, score)
                 }
             }
         } else {
@@ -18042,15 +18295,7 @@ object FaceClusteringEngine {
                 it.centroid.size == ARCFACE_EMBEDDING_DIM
         }
         val rawYouth = allHumans.filter { it.ageBand.isYouth }
-        val youth = if (rawYouth.size <= MAX_GLOBAL_GRAPH_NODES_PER_KIND) {
-            rawYouth
-        } else {
-            rawYouth.sortedWith(
-                compareByDescending<ClusterCandidate> { focusPersonId != null && it.personId == focusPersonId }
-                    .thenByDescending { it.isNamed || it.isFavorite }
-                    .thenByDescending { it.sampleCount }
-            ).take(MAX_GLOBAL_GRAPH_NODES_PER_KIND)
-        }
+        val youth = rawYouth
         val n = youth.size
         if (n < 2 || maxCandidates <= 0) return emptyList()
         val nonYouthHumans = allHumans.filter { !it.ageBand.isYouth }
@@ -18067,7 +18312,30 @@ object FaceClusteringEngine {
                 runnerUp[i] = score
             }
         }
-        for (i in youth.indices) {
+        if (n > MAX_GLOBAL_GRAPH_NODES_PER_KIND) {
+            val knn = SparseKnnClusterIndex.buildIndex(youth, topK = SparseKnnClusterIndex.DEFAULT_TOP_K)
+            for (i in youth.indices) {
+                val a = youth[i]
+                val nb = knn.neighbors[i]
+                for (k in 0 until nb.count) {
+                    val j = nb.indices[k]
+                    if (j <= i) continue
+                    val b = youth[j]
+                    val centroid = fastCosineSimilarity(a.centroid, a.centroidInvNorm, b.centroid, b.centroidInvNorm)
+                    val pruneFloor = max(centroid, min(runnerUp[i], runnerUp[j]))
+                    val sim = combinedAutoConsolidationSim(
+                        a = a,
+                        b = b,
+                        isHuman = true,
+                        precomputedCentroidSim = centroid,
+                        minThreshold = pruneFloor
+                    ).second
+                    val score = max(centroid, sim)
+                    record(i, j, score)
+                    record(j, i, score)
+                }
+            }
+        } else for (i in youth.indices) {
             val a = youth[i]
             for (j in i + 1 until n) {
                 val b = youth[j]

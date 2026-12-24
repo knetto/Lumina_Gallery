@@ -4303,6 +4303,50 @@ object PetRecognitionEngine {
         return 0f
     }
 
+    /**
+     * Household Closed-World Bayesian Pet Prior: when a photo is taken at a recurring household
+     * pet's home location (`<= 250 m`) or with its established co-occurring adult owner, apply a
+     * small bounded tie-break (`+0.022f` dog/small-pet, `+0.012f` cat) ONLY when coat passes,
+     * zero negative-prototype conflict exists, and raw similarity clears the visual floor.
+     */
+    internal fun computeHouseholdPetPriorBonus(
+        species: PetSpecies?,
+        context: FaceClusteringEngine.PhotoMatchContext,
+        candidate: FaceClusteringEngine.ClusterCandidate,
+        rawSim: Float,
+        embeddingDim: Int,
+        coatCompatible: Boolean
+    ): Float {
+        if (!coatCompatible || candidate.negativePrototypes.isNotEmpty() || candidate.sampleCount < 4) {
+            return 0f
+        }
+        val floor = when {
+            isPetV2HybridEmbedding(embeddingDim) -> if (species == PetSpecies.CAT) 0.39f else 0.40f
+            isPetV2DogEmbedding(embeddingDim) -> if (species == PetSpecies.CAT) 0.45f else 0.50f
+            isHybridPetEmbedding(embeddingDim) -> if (species == PetSpecies.CAT) 0.65f else 0.58f
+            isDinoPetEmbedding(embeddingDim) -> PET_DINOV2_CONTEXT_VISUAL_FLOOR
+            isDeepPetEmbedding(embeddingDim) -> PET_DEEP_CONTEXT_VISUAL_FLOOR
+            else -> PET_CONTEXT_VISUAL_FLOOR
+        }
+        if (rawSim < floor) return 0f
+        val hasOwnerCoOccur = context.coOccurringAdultIds.any { aid ->
+            (candidate.companionAdultCounts[aid] ?: 0) >= 2
+        }
+        val hasHomeGps = context.hasValidGps && (
+            FaceClusteringEngine.isPointNearRecurringHome(
+                context.latitude, context.longitude, candidate
+            ) || candidate.recentMoments.count { m ->
+                FaceClusteringEngine.isSameGpsVenue(context, m)
+            } >= 3
+        )
+        if (!hasOwnerCoOccur && !hasHomeGps) return 0f
+        return when (species) {
+            PetSpecies.CAT -> 0.012f
+            PetSpecies.DOG, PetSpecies.RABBIT, PetSpecies.GUINEA_PIG, PetSpecies.SMALL_PET -> 0.022f
+            else -> 0.010f
+        }
+    }
+
     internal fun evaluatePetAgainstCandidate(
         embedding: FloatArray,
         context: FaceClusteringEngine.PhotoMatchContext,
@@ -4596,7 +4640,25 @@ object PetRecognitionEngine {
                 FaceClusteringEngine.cosineSimilarity(qHeadVec, candidate.petHeadCentroid) >= coreSupportMinHead) &&
             candidate.negativePrototypes.isEmpty()
         ) (centroidSim - bestCandRaw).coerceIn(0f, 0.02f) else 0f
-        val support = maxOf(contextBonus + consensusBonus + coatAgreedBonus, markingBonus, maxOf(dualHeadBonus, coreSupport))
+        val sameViewpointBonus = if (!catWeakHeadSuppress &&
+            centroidCoatOk &&
+            context.petViewpointCode > 0 &&
+            bestMatchingProtoObj?.viewpointCode == context.petViewpointCode &&
+            bestCandRaw >= clusterThresholdFor(embedding.size, species) - 0.03f
+        ) 0.015f else 0f
+        val householdPriorBonus = computeHouseholdPetPriorBonus(
+            species = species,
+            context = context,
+            candidate = candidate,
+            rawSim = bestCandRaw,
+            embeddingDim = embedding.size,
+            coatCompatible = centroidCoatOk && !catWeakHeadSuppress
+        )
+        val support = maxOf(
+            contextBonus + consensusBonus + coatAgreedBonus + householdPriorBonus,
+            markingBonus + sameViewpointBonus,
+            maxOf(dualHeadBonus, coreSupport)
+        )
         val profileAdjustment = if (species == PetSpecies.DOG && embedding.size == PET_DINOV2_EMBEDDING_DIM &&
             centroidCoatOk && bestMatchingProto != null
         ) {

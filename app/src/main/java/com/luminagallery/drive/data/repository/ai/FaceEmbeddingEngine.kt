@@ -65,9 +65,12 @@ class FaceEmbeddingEngine(private val context: Context) {
     val isUsingWebGpu: Boolean
         get() = OnnxRuntimeSupport.isWebGpuActiveFor(loadedModelName ?: activeModelAssetName)
 
+    val isUsingQnnNpu: Boolean
+        get() = OnnxRuntimeSupport.isQnnHtpActiveFor(loadedModelName ?: activeModelAssetName)
+
     /** True when WebGPU Vulkan EP + dynamic batching are active so multi-face group chunks run in 1 dispatch. */
     val isMultiFaceBatchPreferred: Boolean
-        get() = isUsingWebGpu && supportsDynamicBatch
+        get() = isUsingWebGpu && supportsDynamicBatch && !isUsingQnnNpu
 
     val isFlagshipR50Active: Boolean
         get() {
@@ -128,8 +131,10 @@ class FaceEmbeddingEngine(private val context: Context) {
             for (candidateAsset in CANDIDATE_MODEL_ASSETS) {
                 val modelFile = materializeModelFile(candidateAsset) ?: continue
                 val opened = runCatching {
-                    // Dynamic batch ('None' -> batch 1, 2, or 4) + PRelu/BN layers run natively on ARM64
-                    // MLAS FP16/FP32 without XNNPACK NCHW<->NHWC transposes or weight-repack RSS bloat.
+                    val tryQnn = candidateAsset == ADAFACE_101_ASSET_NAME ||
+                        candidateAsset == FLAGSHIP_R100_QUANT_ASSET_NAME
+                    // Dynamic batch ('None' -> batch 1, 2, or 4) + PRelu/BN layers run on Hexagon HTP
+                    // (static batch=2), verified WebGPU Vulkan GPU, or ARM64 MLAS CPU without XNNPACK bloat.
                     val session = OnnxRuntimeSupport.createSessionWithFallback(
                         env = env,
                         modelPath = modelFile.absolutePath,
@@ -142,6 +147,45 @@ class FaceEmbeddingEngine(private val context: Context) {
                         enableWebGpu = true,
                         context = context,
                         modelKey = modelFile.name,
+                        enableQnnHtp = tryQnn,
+                        qnnSymbolicDims = if (tryQnn) mapOf("batch_size" to 2L) else emptyMap(),
+                        qnnVerifier = if (tryQnn) {
+                            { qnnSess ->
+                                val verifyIn = qnnSess.inputNames.firstOrNull() ?: "input"
+                                val inInfo = qnnSess.inputInfo[verifyIn]?.info as? TensorInfo
+                                val shape = inInfo?.shape
+                                val vh = shape?.getOrNull(2)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_SIZE
+                                val vw = shape?.getOrNull(3)?.toInt()?.takeIf { it >= 32 } ?: DEFAULT_INPUT_SIZE
+                                val count = 2 * 3 * vh * vw
+                                val buf = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
+                                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                                for (i in 0 until count) buf.put((i % 19 - 9) * 0.08f)
+                                OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                                    env = env,
+                                    modelPath = modelFile.absolutePath,
+                                    accelSession = qnnSess,
+                                    isQuantizedInt8 = false,
+                                    extractVector = { sess ->
+                                        val inKey = sess.inputNames.firstOrNull() ?: verifyIn
+                                        buf.rewind()
+                                        OnnxTensor.createTensor(env, buf, longArrayOf(2L, 3L, vh.toLong(), vw.toLong())).use { t ->
+                                            sess.run(mapOf(inKey to t)).use { res ->
+                                                val rows = res[0].value as? Array<*> ?: return@use null
+                                                val r0 = rows.getOrNull(0) as? FloatArray ?: return@use null
+                                                val r1 = rows.getOrNull(1) as? FloatArray ?: return@use null
+                                                if (r0.size < 32 || r1.size != r0.size || !r0.all { it.isFinite() } || !r1.all { it.isFinite() }) {
+                                                    return@use null
+                                                }
+                                                FloatArray(r0.size * 2) { idx -> if (idx < r0.size) r0[idx] else r1[idx - r0.size] }
+                                            }
+                                        }
+                                    },
+                                    minCosine = 0.995f,
+                                    maxNormRelDiff = 0.03f,
+                                    maxSpeedRatio = 0.90
+                                )
+                            }
+                        } else null,
                         gpuVerifier = { gpuSess ->
                             val verifyIn = gpuSess.inputNames.firstOrNull() ?: "input.1"
                             val inInfo = gpuSess.inputInfo[verifyIn]?.info as? TensorInfo
@@ -201,7 +245,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                         val info = session.inputInfo[firstIn]?.info as? TensorInfo
                         val shape = info?.shape
                         if (shape != null && shape.size >= 4) {
-                            supportsDynamicBatch = shape[0] <= 0L
+                            supportsDynamicBatch = !OnnxRuntimeSupport.isQnnHtpActiveFor(modelFile.name) && shape[0] <= 0L
                             val h = shape[2].toInt()
                             val w = shape[3].toInt()
                             if (h >= 32) inputHeight = h
@@ -1071,7 +1115,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val arr2 = ensureNchwArray(pairSize)
                 writeFaceViewsToArray(pixels, w, h, arr2, 0, includeFlip = true, bgr = isAdaFace101Active)
 
-                if (supportsDynamicBatch) {
+                if (supportsDynamicBatch || isUsingQnnNpu) {
                     val batched = ensureDirectFloatBuffer(reusableNchw2, pairSize).also { reusableNchw2 = it }
                     batched.put(arr2, 0, pairSize)
                     batched.position(0)
@@ -1095,7 +1139,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                             }
                         }
                     }.getOrDefault(false)
-                    if (batchOk) return@runCatching
+                    if (batchOk || isUsingQnnNpu) return@runCatching
                     supportsDynamicBatch = false
                 }
 

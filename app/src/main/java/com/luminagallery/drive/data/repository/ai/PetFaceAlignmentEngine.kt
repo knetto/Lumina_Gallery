@@ -33,6 +33,24 @@ import kotlin.math.roundToInt
  */
 class PetFaceAlignmentEngine(private val context: Context) {
 
+    enum class PetViewpoint(val code: Int) {
+        UNKNOWN(0),
+        FRONT_FACE(1),
+        LEFT_PROFILE(2),
+        RIGHT_PROFILE(3),
+        DORSAL_CURLED(4);
+
+        companion object {
+            fun fromCode(code: Int): PetViewpoint = when (code) {
+                1 -> FRONT_FACE
+                2 -> LEFT_PROFILE
+                3 -> RIGHT_PROFILE
+                4 -> DORSAL_CURLED
+                else -> UNKNOWN
+            }
+        }
+    }
+
     data class PetLandmarkPoint(
         val x: Float,
         val y: Float,
@@ -43,7 +61,8 @@ class PetFaceAlignmentEngine(private val context: Context) {
         val leftEye: PetLandmarkPoint,
         val rightEye: PetLandmarkPoint,
         val nose: PetLandmarkPoint,
-        val neck: PetLandmarkPoint
+        val neck: PetLandmarkPoint,
+        val allKeypoints: List<PetLandmarkPoint> = emptyList()
     )
 
     data class AlignedPetFaceTransform(
@@ -69,7 +88,8 @@ class PetFaceAlignmentEngine(private val context: Context) {
 
     data class AlignedPetFaceOutcome(
         val face: AlignedPetFace?,
-        val modelRan: Boolean
+        val modelRan: Boolean,
+        val viewpoint: PetViewpoint = PetViewpoint.UNKNOWN
     )
 
     private val lock = Any()
@@ -236,7 +256,10 @@ class PetFaceAlignmentEngine(private val context: Context) {
                             android.util.Log.w("PetFaceAlign", "RTMPose-AP10K unexpected output shape: ${shapeX.contentToString()} / ${shapeY.contentToString()}")
                             return@runCatching null
                         }
-                        val needed = 4 * binsX
+                        // Read all AP-10K keypoints (up to 17) at zero extra neural pass so we get
+                        // free viewpoint classification (FRONT / LEFT_FLANK / RIGHT_FLANK / DORSAL_CURLED).
+                        val kpsToRead = minOf(numKps, AP10K_KEYPOINT_COUNT)
+                        val needed = kpsToRead * binsX
                         val fbX = outX.floatBuffer
                         val fbY = outY.floatBuffer
                         if (fbX.remaining() < needed || fbY.remaining() < needed) return@runCatching null
@@ -253,7 +276,8 @@ class PetFaceAlignmentEngine(private val context: Context) {
                             bins = binsX,
                             scale = scale,
                             dx = dx,
-                            dy = dy
+                            dy = dy,
+                            keypointCount = kpsToRead
                         )
                     }
                 }
@@ -262,14 +286,15 @@ class PetFaceAlignmentEngine(private val context: Context) {
             }.getOrNull()
         } ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = inferenceSucceeded)
 
+        val viewpoint = classifyPetViewpoint(landmarks.allKeypoints)
         val transform = computeAlignedFaceTransform(
             landmarks = landmarks,
             imageWidth = sw,
             imageHeight = sh
-        ) ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = true)
+        ) ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = true, viewpoint = viewpoint)
 
         val rendered = renderAlignedPetFace(petCrop, transform, outSize)
-            ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = true)
+            ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = true, viewpoint = viewpoint)
         AlignedPetFaceOutcome(
             face = AlignedPetFace(
                 bitmap = rendered,
@@ -277,7 +302,8 @@ class PetFaceAlignmentEngine(private val context: Context) {
                 angleDegrees = Math.toDegrees(transform.angleRad.toDouble()).toFloat(),
                 isProfileFallback = transform.isProfileFallback
             ),
-            modelRan = true
+            modelRan = true,
+            viewpoint = viewpoint
         )
     }
 
@@ -307,6 +333,7 @@ class PetFaceAlignmentEngine(private val context: Context) {
         private const val MIN_CROP_SIDE = 48
         private const val PAD_GRAY = 128
 
+        internal const val AP10K_KEYPOINT_COUNT = 17
         internal const val DEFAULT_CONF_THRESHOLD = 0.48f
         internal const val DEFAULT_EYE_SPAN_RATIO = 0.32f
         internal const val DEFAULT_EYE_Y_RATIO = 0.45f
@@ -319,8 +346,9 @@ class PetFaceAlignmentEngine(private val context: Context) {
         private const val INV_STD_B = 1f / 57.375f
 
         /**
-         * Pure-Kotlin SimCC argmax decoder for AP-10K facial/neck keypoints:
-         * `0 = Left Eye`, `1 = Right Eye`, `2 = Nose`, `3 = Neck`.
+         * Pure-Kotlin SimCC argmax decoder for AP-10K keypoints:
+         * `0 = Left Eye`, `1 = Right Eye`, `2 = Nose`, `3 = Neck`, `4 = Root of Tail`,
+         * `5 = L Shoulder`, `8 = R Shoulder`, `11 = L Hip`, `14 = R Hip`.
          * Maps sub-pixel SimCC coordinates back to original crop pixel space.
          */
         internal fun decodeSimCcLandmarks(
@@ -329,11 +357,14 @@ class PetFaceAlignmentEngine(private val context: Context) {
             bins: Int,
             scale: Float,
             dx: Int,
-            dy: Int
+            dy: Int,
+            keypointCount: Int = 4
         ): PetFaceLandmarks? {
+            val count = keypointCount.coerceAtLeast(4)
             if (bins <= 0 || scale <= 1e-6f || simccX.size < 4 * bins || simccY.size < 4 * bins) {
                 return null
             }
+            val actualCount = minOf(count, simccX.size / bins, simccY.size / bins)
             fun decodeOne(kpIndex: Int): PetLandmarkPoint {
                 val off = kpIndex * bins
                 var bestX = 0
@@ -357,12 +388,72 @@ class PetFaceAlignmentEngine(private val context: Context) {
                 val conf = 0.5f * (maxX + maxY)
                 return PetLandmarkPoint(x = x, y = y, confidence = conf)
             }
+            val all = ArrayList<PetLandmarkPoint>(actualCount)
+            for (k in 0 until actualCount) all.add(decodeOne(k))
             return PetFaceLandmarks(
-                leftEye = decodeOne(0),
-                rightEye = decodeOne(1),
-                nose = decodeOne(2),
-                neck = decodeOne(3)
+                leftEye = all[0],
+                rightEye = all[1],
+                nose = all[2],
+                neck = all[3],
+                allKeypoints = all
             )
+        }
+
+        /**
+         * Classifies a pet's canonical viewpoint from AP-10K 17-point skeleton predictions
+         * (`0 ms` extra neural inference!) so prototype banks never evict rare flank or curled-up
+         * poses and frontal asymmetric markings stay preserved.
+         */
+        internal fun classifyPetViewpoint(
+            keypoints: List<PetLandmarkPoint>,
+            confThreshold: Float = DEFAULT_CONF_THRESHOLD
+        ): PetViewpoint {
+            if (keypoints.size < 4) return PetViewpoint.UNKNOWN
+            fun isVis(idx: Int): Boolean =
+                idx < keypoints.size && keypoints[idx].confidence.isFinite() && keypoints[idx].confidence >= confThreshold
+            val hasLe = isVis(0)
+            val hasRe = isVis(1)
+            val hasNose = isVis(2)
+            val hasNeck = isVis(3)
+
+            if (hasLe && hasRe && hasNose) {
+                val le = keypoints[0]
+                val re = keypoints[1]
+                val nose = keypoints[2]
+                val iod = hypot((le.x - re.x).toDouble(), (le.y - re.y).toDouble()).toFloat()
+                if (iod > 1e-3f) {
+                    val eyeCx = 0.5f * (le.x + re.x)
+                    val eyeCy = 0.5f * (le.y + re.y)
+                    val eyeNose = hypot((nose.x - eyeCx).toDouble(), (nose.y - eyeCy).toDouble()).toFloat()
+                    // Strong sideways offset relative to inter-ocular axis indicates 3/4 profile
+                    val ex = (le.x - re.x) / iod
+                    val ey = (le.y - re.y) / iod
+                    val lateral = (nose.x - eyeCx) * ex + (nose.y - eyeCy) * ey
+                    if (abs(lateral) > iod * 0.65f && eyeNose > iod * 0.6f) {
+                        val refX = if (hasNeck) keypoints[3].x else eyeCx
+                        return if (nose.x < refX) PetViewpoint.LEFT_PROFILE else PetViewpoint.RIGHT_PROFILE
+                    }
+                    if (iod >= eyeNose * 0.48f) return PetViewpoint.FRONT_FACE
+                }
+            }
+            if ((hasLe || hasRe) && hasNose) {
+                val eye = if (hasLe) keypoints[0] else keypoints[1]
+                val nose = keypoints[2]
+                val refX = when {
+                    hasNeck -> keypoints[3].x
+                    isVis(4) -> keypoints[4].x // root of tail
+                    isVis(5) && isVis(8) -> 0.5f * (keypoints[5].x + keypoints[8].x)
+                    else -> eye.x
+                }
+                return if (nose.x < refX) PetViewpoint.LEFT_PROFILE else PetViewpoint.RIGHT_PROFILE
+            }
+            if (!hasLe && !hasRe && !hasNose) {
+                val torsoIndices = intArrayOf(3, 4, 5, 8, 11, 14)
+                var visTorso = 0
+                for (ti in torsoIndices) if (isVis(ti)) visTorso++
+                if (visTorso >= 2) return PetViewpoint.DORSAL_CURLED
+            }
+            return PetViewpoint.UNKNOWN
         }
 
         /**
