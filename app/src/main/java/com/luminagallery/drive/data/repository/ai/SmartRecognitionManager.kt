@@ -14212,7 +14212,14 @@ class SmartRecognitionManager(
         // lets eye-contact inform back-row posed protection, adjacent photobomber break-out, and
         // dark-bar peripheral filtering instead of running only after hard locks fired.
         if (mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
-            dedupedPrepared.size in 2..16
+            (dedupedPrepared.size in 2..16 ||
+                (dedupedPrepared.size == 1 && maskFgCoverage >= 0.04f && dedupedPrepared[0].let { pf ->
+                    !pf.isDepictedIdentityOnly &&
+                        pf.aiSubjectSaliency in 0f..0.24f &&
+                        pf.matchedPersonHeight >= 0.38f &&
+                        pf.box.width >= 0.046f &&
+                        pf.absEulerY <= 14f
+                }))
         ) {
             val eagerCandidates = dedupedPrepared
                 .filter { !it.isDepictedIdentityOnly }
@@ -14559,7 +14566,8 @@ class SmartRecognitionManager(
                     }
                     val input = salienceInputByIdx[pf.faceIndex] ?: return@mapNotNull null
                     val decision = salienceByFaceIdx[pf.faceIndex] ?: return@mapNotNull null
-                    val canRescue = salienceInputs.size >= 2 &&
+                    val canRescue = (salienceInputs.size >= 2 ||
+                        decision.sceneType == FaceClusteringEngine.PhotoSceneType.NON_FACE_MAIN_SUBJECT) &&
                         FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(
                             input,
                             decision,

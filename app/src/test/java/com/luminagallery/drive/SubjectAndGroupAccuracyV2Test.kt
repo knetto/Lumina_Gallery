@@ -259,4 +259,122 @@ class SubjectAndGroupAccuracyV2Test {
         )
         assertFalse(RecognitionRecovery.isolatedBackgroundFace(target, groupPeers))
     }
+
+    @Test
+    fun denseLargeIndoorGroup_partialSaliency_keepsAllPosedMembers() {
+        val faces = ArrayList<FaceSalienceInput>(47)
+        for (i in 0 until 47) {
+            val row = i / 12
+            val col = i % 12
+            val isEdgeSalient = i < 8
+            val cx = 0.08f + col * 0.075f
+            val cy = 0.40f + row * 0.085f
+            val w = if (isEdgeSalient) 0.028f else 0.020f
+            val h = w * 1.48f
+            val yaw = if (i < 42) 6f else 36f
+            val norm = when {
+                i == 46 -> 11.5f
+                i % 3 == 0 -> 19.5f
+                else -> 15.8f
+            }
+            faces.add(
+                FaceSalienceInput(
+                    index = i,
+                    box = box(cx, cy, w, h),
+                    sharpnessScore = 22f,
+                    absEulerY = yaw,
+                    aiSubjectSaliency = if (isEdgeSalient) 0.72f else 0.01f,
+                    aiDepthScore = 0.14f + row * 0.09f,
+                    matchedPersonHeight = if (isEdgeSalient) 0.36f else 0.18f,
+                    yoloPersonScore = if (isEdgeSalient) 0.80f else 0.35f,
+                    rawFeatureNorm = norm,
+                    scenePersonCount = 20
+                )
+            )
+        }
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(faces)
+        assertEquals(PhotoSceneType.COHERENT_GROUP, decisions[0]?.sceneType)
+        val kept = decisions.values.count { it.tier == FaceSalienceTier.PRIMARY_SUBJECT && it.isPosedGroupMember }
+        assertTrue("Expected >= 45/47 posed indoor group members kept, got $kept", kept >= 45)
+    }
+
+    @Test
+    fun denseUnposedLowSaliencyCrowd_doesNotTriggerDenseLargePosedGroup() {
+        val faces = (0 until 22).map { i ->
+            val row = i / 11
+            val col = i % 11
+            val w = 0.017f + (i % 3) * 0.004f
+            FaceSalienceInput(
+                index = i,
+                box = box(0.08f + col * 0.08f, 0.38f + row * 0.12f, w, w * 1.45f),
+                sharpnessScore = 18f,
+                absEulerY = if (i < 12) 15f else 48f,
+                aiSubjectSaliency = if (i == 0) 0.35f else 0.04f,
+                aiDepthScore = 0.25f + row * 0.08f,
+                rawFeatureNorm = 19.0f,
+                scenePersonCount = 22
+            )
+        }
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(faces)
+        assertTrue(
+            "Unposed low-saliency crowd must NOT become COHERENT_GROUP",
+            decisions[0]?.sceneType != PhotoSceneType.COHERENT_GROUP
+        )
+    }
+
+    @Test
+    fun dominantPosingCosplayerBesideGiantProp_rescuedWhileBystandersStayDropped() {
+        val cosplayer = FaceSalienceInput(
+            index = 1,
+            box = box(0.33f, 0.48f, 0.051f, 0.046f),
+            sharpnessScore = 34f,
+            absEulerY = 1.6f,
+            aiSubjectSaliency = 0.01f,
+            maskForegroundFraction = 0.15f,
+            aiDepthScore = 0.42f,
+            sceneForegroundDepth = 0.94f,
+            matchedPersonHeight = 0.43f,
+            yoloPersonScore = 0.77f,
+            rawFeatureNorm = 22.6f,
+            scenePersonCount = 8,
+            cameraEyeContactScore = 0.84f
+        )
+        val bystanders = listOf(
+            FaceSalienceInput(0, box(0.19f, 0.57f, 0.019f, 0.016f), 24f, absEulerY = 5.6f, aiSubjectSaliency = 0.00f, maskForegroundFraction = 0.15f, aiDepthScore = 0.27f, sceneForegroundDepth = 0.94f, matchedPersonHeight = 0.10f, yoloPersonScore = 0.77f, rawFeatureNorm = 17.6f, scenePersonCount = 8, cameraEyeContactScore = 0.16f),
+            FaceSalienceInput(2, box(0.82f, 0.45f, 0.012f, 0.012f), 53f, absEulerY = 2.4f, aiSubjectSaliency = 0.01f, maskForegroundFraction = 0.15f, aiDepthScore = 0.05f, sceneForegroundDepth = 0.94f, matchedPersonHeight = 0.11f, yoloPersonScore = 0.73f, rawFeatureNorm = 16.0f, scenePersonCount = 8, cameraEyeContactScore = 0.79f),
+            FaceSalienceInput(3, box(0.95f, 0.47f, 0.015f, 0.015f), 33f, absEulerY = 65f, aiSubjectSaliency = 0.00f, maskForegroundFraction = 0.15f, aiDepthScore = 0.00f, sceneForegroundDepth = 0.94f, matchedPersonHeight = 0.08f, yoloPersonScore = 0.65f, rawFeatureNorm = 11.3f, scenePersonCount = 8, cameraEyeContactScore = 0.10f)
+        )
+        val allFaces = listOf(bystanders[0], cosplayer, bystanders[1], bystanders[2])
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(allFaces)
+        assertEquals(PhotoSceneType.NON_FACE_MAIN_SUBJECT, decisions[1]?.sceneType)
+        val maxW = allFaces.maxOf { it.box.width }
+
+        assertTrue(FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(cosplayer, decisions[1]!!, maxW))
+        assertEquals(
+            FaceClusteringEngine.SemanticGroupRoleAction.RESCUE_AS_PRIMARY,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(cosplayer, decisions[1]!!, maxW, 0.016f, allFaces)
+        )
+
+        for (b in bystanders) {
+            assertFalse(
+                "Bystander ${b.index} must NOT be rescue-eligible",
+                FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(b, decisions[b.index]!!, maxW)
+            )
+            assertEquals(
+                FaceClusteringEngine.SemanticGroupRoleAction.NONE,
+                FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(b, decisions[b.index]!!, maxW, 0.020f, allFaces)
+            )
+        }
+
+        val offCameraPropFace = cosplayer.copy(cameraEyeContactScore = 0.25f)
+        assertFalse(
+            "Off-camera face beside non-face prop must NOT be rescue-eligible",
+            FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(offCameraPropFace, decisions[1]!!, maxW)
+        )
+        val nonDominantPropFace = cosplayer.copy(box = box(0.33f, 0.48f, 0.044f, 0.046f))
+        assertFalse(
+            "Non-dominant face beside non-face prop must NOT be rescue-eligible",
+            FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(nonDominantPropFace, decisions[1]!!, maxW)
+        )
+    }
 }

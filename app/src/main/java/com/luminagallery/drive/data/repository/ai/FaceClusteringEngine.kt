@@ -2654,7 +2654,29 @@ object FaceClusteringEngine {
             !strongFrontalEyeContact &&
             (decision.isAnonymousCrowd || face.isAnonymousCrowdSceneCue || face.isStagePerformerSceneCue)
         ) return false
-        if (decision.sceneType == PhotoSceneType.NON_FACE_MAIN_SUBJECT) return false
+        // A giant high-contrast prop/statue/mascot beside a posing human (e.g. cosplayer next to
+        // a giant inflatable Totoro or landmark statue) can capture 100% of U2-Net-P saliency
+        // (`NON_FACE_MAIN_SUBJECT`). Still allow SigLIP role rescue for the single dominant,
+        // centered, full-body, razor-sharp, dead-frontal face making strong eye contact!
+        val isDominantPosingSubjectBesideProp =
+            !face.isLandmarkOrScenicNonPortraitScene &&
+                !face.isAnonymousCrowdSceneCue &&
+                !face.isStagePerformerSceneCue &&
+                !face.isAnimalOrExhibitNonPortraitScene &&
+                !face.hasLargerNonFaceForegroundPerson &&
+                face.box.width >= 0.046f &&
+                face.box.width >= maxPhotoRelWidth * 0.90f &&
+                face.box.centerX in 0.18f..0.82f &&
+                face.matchedPersonHeight >= 0.38f &&
+                face.yoloPersonScore >= 0.72f &&
+                face.absEulerY <= 14f &&
+                face.cameraEyeContactScore >= 0.60f &&
+                face.aiDepthScore >= 0.35f &&
+                face.rawFeatureNorm >= 22.0f &&
+                (face.sharpnessScore <= 0f || face.sharpnessScore >= 16f)
+        if (decision.sceneType == PhotoSceneType.NON_FACE_MAIN_SUBJECT && !isDominantPosingSubjectBesideProp) {
+            return false
+        }
         if (face.hasNoForegroundSubject) return false
         if (face.box.width < 0.030f || face.box.width < maxPhotoRelWidth * 0.24f) return false
         if (face.absEulerY > 26f) return false
@@ -3573,7 +3595,7 @@ object FaceClusteringEngine {
                 geomScaleOf(it.box) >= 0.022f &&
                 isInFocusForGroup(it, minSharp = 9.5f)
         }
-        val clusteredFaceCount = if (faces.size in 5..64) {
+        val clusteredFaceCount = if (faces.size in 5..80) {
             faces.count { f ->
                 val maxNeighborDist = max(0.18f, max(f.box.width, f.box.height) * 3.2f)
                 faces.any { other ->
@@ -3585,7 +3607,7 @@ object FaceClusteringEngine {
                 }
             }
         } else 0
-        val allGeomScalesSorted = if (faces.size in 5..64) faces.map { geomScaleOf(it.box) }.sorted() else emptyList()
+        val allGeomScalesSorted = if (faces.size in 5..80) faces.map { geomScaleOf(it.box) }.sorted() else emptyList()
         val preMedianGeomScale = if (allGeomScalesSorted.isNotEmpty()) allGeomScalesSorted[allGeomScalesSorted.size / 2] else 0f
         val similarScaleCount = if (preMedianGeomScale > 0f) {
             faces.count { geomScaleOf(it.box) >= preMedianGeomScale * 0.45f }
@@ -3675,6 +3697,33 @@ object FaceClusteringEngine {
             salientWideCameraFacingCount.toFloat() / faces.size.toFloat() >= 0.65f &&
             clusteredFaceCount.toFloat() / faces.size.toFloat() >= 0.70f &&
             similarScaleCount.toFloat() / faces.size.toFloat() >= 0.70f
+        val denseFrontalInFocusCount = if (faces.size in 20..80) {
+            faces.count {
+                !isBimodalFarPlaneCrowdFace(it) &&
+                    it.absEulerY <= 30f &&
+                    geomScaleOf(it.box) >= 0.016f &&
+                    (it.sharpnessScore <= 0f || it.sharpnessScore >= 8.0f) &&
+                    (it.rawFeatureNorm <= 0f || it.rawFeatureNorm >= 13.0f)
+            }
+        } else 0
+        val isDenseUniformLargePosedGroup = faces.size in 20..80 &&
+            !anyHasNoForegroundSubject &&
+            !anyAnonymousCrowdCue &&
+            faces.none {
+                it.isLandmarkOrScenicNonPortraitScene ||
+                    it.isAnimalOrExhibitNonPortraitScene ||
+                    it.isStagePerformerSceneCue ||
+                    it.hasLargerNonFaceForegroundPerson
+            } &&
+            maxPhotoSaliency >= 0.45f &&
+            maxRelWidth < 0.065f &&
+            maxGeomScale >= 0.034f &&
+            preMedianGeomScale >= 0.018f &&
+            tightDepthBandInDenseGroup &&
+            denseFrontalInFocusCount >= 18 &&
+            denseFrontalInFocusCount.toFloat() / faces.size.toFloat() >= 0.78f &&
+            clusteredFaceCount.toFloat() / faces.size.toFloat() >= 0.85f &&
+            similarScaleCount.toFloat() / faces.size.toFloat() >= 0.85f
         // Sole-subject uniform side-profile row (e.g., 7 alphorn players / procession / row of
         // foreground people all turned sideways together with NO frontal hero competing against them).
         val isUniformSoleSubjectProfileRow = faces.size in 3..12 &&
@@ -3696,7 +3745,8 @@ object FaceClusteringEngine {
             faces.any { it.isPrivateIndoorGatheringScene } &&
             !anyAnonymousCrowdCue &&
             !anyHasNoForegroundSubject
-        val isWideHuddledPosedGroup = isCoherentClusteredPosedGroup || isBodyBackedGroupPhoto || isSalientWidePosedGroup || (
+        val isWideHuddledPosedGroup = isCoherentClusteredPosedGroup || isBodyBackedGroupPhoto ||
+            isSalientWidePosedGroup || isDenseUniformLargePosedGroup || (
             faces.size in 6..64 &&
                 !anyHasNoForegroundSubject &&
                 !crowdBlocksWeakGroup &&
@@ -3730,11 +3780,12 @@ object FaceClusteringEngine {
         val medianGroupRelHeight = if (sortedGroupRelHeights.isNotEmpty()) sortedGroupRelHeights[sortedGroupRelHeights.size / 2] else 0f
         val sortedGroupSharpness = if (isPosedMultiRowGroupPhoto) faces.map { it.sharpnessScore }.filter { it > 0f }.sorted() else emptyList()
         val medianGroupSharpness = if (sortedGroupSharpness.isNotEmpty()) sortedGroupSharpness[sortedGroupSharpness.size / 2] else 0f
+        val minLargeGroupCoreNorm = if (isDenseUniformLargePosedGroup) 13.5f else 17.5f
         val frontalGroupCoreCount = if (isPosedMultiRowGroupPhoto && faces.size >= 12 && medianGroupRelWidth > 0f) {
             faces.count {
                 it.absEulerY <= 34f &&
                     it.box.width >= medianGroupRelWidth * 0.55f &&
-                    (it.rawFeatureNorm <= 0f || it.rawFeatureNorm >= 17.5f)
+                    (it.rawFeatureNorm <= 0f || it.rawFeatureNorm >= minLargeGroupCoreNorm)
             }
         } else 0
         // Confirmed Large Posed Group Photo mode: separates true large multi-row posed group portraits
@@ -4343,6 +4394,9 @@ object FaceClusteringEngine {
             val matchesLargePosedGroupScale = relW >= medianGroupRelWidth * 0.58f ||
                 (medianGroupRelHeight > 0f && relH >= medianGroupRelHeight * 0.72f && relW >= medianGroupRelWidth * 0.52f)
             val effPeerScaleW = max(relW, relH * 0.62f)
+            val minFormationNorm = if (isDenseUniformLargePosedGroup) 12.5f else 15.5f
+            val minFormationFrontalNorm = if (isDenseUniformLargePosedGroup) 12.0f else 15.0f
+            val minFormationPeerNorm = if (isDenseUniformLargePosedGroup) 13.5f else 17.5f
             val inConfirmedLargePosedGroupFormation = isConfirmedLargePosedGroup &&
                 !behindCrowd &&
                 !anonymousCrowdPasserby &&
@@ -4352,15 +4406,15 @@ object FaceClusteringEngine {
                 matchesLargePosedGroupScale &&
                 (medianGroupGeomScale <= 0f || geomScale >= medianGroupGeomScale * 0.58f) &&
                 f.absEulerY <= 64f &&
-                (f.rawFeatureNorm <= 0f || f.rawFeatureNorm >= 15.5f ||
-                    (f.absEulerY <= 28f && f.rawFeatureNorm >= 15.0f)) &&
+                (f.rawFeatureNorm <= 0f || f.rawFeatureNorm >= minFormationNorm ||
+                    (f.absEulerY <= 28f && f.rawFeatureNorm >= minFormationFrontalNorm)) &&
                 (f.rawFeatureNorm <= 0f || f.absEulerY <= 52f || f.sharpnessScore >= 10f || f.rawFeatureNorm >= 18.0f) &&
                 (f.sharpnessScore <= 0f || f.sharpnessScore >= max(1.8f, medianGroupSharpness * 0.25f)) &&
                 (
                     faces.count { peer ->
                         peer.index != f.index &&
                             peer.absEulerY <= 34f &&
-                            (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= 17.5f) &&
+                            (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= minFormationPeerNorm) &&
                             peer.box.width in (effPeerScaleW * 0.60f)..(effPeerScaleW * 1.65f) &&
                             abs(peer.box.centerY - f.box.centerY) <= max(0.08f, relH * 2.5f) &&
                             hypot(
@@ -4382,7 +4436,7 @@ object FaceClusteringEngine {
                         faces.any { peer ->
                             peer.index != f.index &&
                                 peer.absEulerY <= 34f &&
-                                (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= 17.5f) &&
+                                (peer.rawFeatureNorm <= 0f || peer.rawFeatureNorm >= minFormationPeerNorm) &&
                                 peer.box.width in (effPeerScaleW * 0.68f)..(effPeerScaleW * 1.50f) &&
                                 abs(peer.box.centerX - f.box.centerX) <= medianGroupRelWidth * 3.2f &&
                                 abs(peer.box.centerY - f.box.centerY) <= relH * 2.0f &&

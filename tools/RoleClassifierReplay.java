@@ -223,7 +223,7 @@ class RoleClassifierReplay {
                     FaceSalienceInput inp = inputs.get(k);
                     FaceSalienceDecision dec = initial.get(r.faceIdx);
                     if (dec == null) continue;
-                    boolean canRescue = rows.size() >= 2
+                    boolean canRescue = (rows.size() >= 2 || dec.getSceneType() == PhotoSceneType.NON_FACE_MAIN_SUBJECT)
                         && FaceClusteringEngine.INSTANCE.isSemanticGroupRoleRescueCandidate$app(inp, dec, maxRelW)
                         && r.scrfdScore >= 0.68f;
                     boolean canVeto = FaceClusteringEngine.INSTANCE.isSemanticGroupRoleVetoCandidate$app(inp, dec, maxRelW);
