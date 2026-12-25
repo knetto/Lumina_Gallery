@@ -73,6 +73,7 @@ import com.luminagallery.drive.ui.components.AlbumOperationsHost
 import com.luminagallery.drive.ui.components.AlbumParentDropZone
 import com.luminagallery.drive.ui.components.AlbumSelectionActionBar
 import com.luminagallery.drive.ui.components.AlbumSelectionCapabilities
+import com.luminagallery.drive.ui.components.CollageMorphMath
 import com.luminagallery.drive.ui.components.DraggableAlbumGrid
 import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
@@ -97,15 +98,22 @@ fun CollectionScreen(
     val gridState = rememberLazyGridState()
     val originTracker = LocalAlbumTransitionOrigin.current
     val returnMorphMarginPx = with(LocalDensity.current) { 12.dp.roundToPx() }
-    val expandingHeroIds = remember(uiState.collectionId) {
-        (originTracker.albumCoverFor(uiState.collectionId) as? AlbumCoverMorphInfo.Collage)
-            ?.previews
-            ?.mapNotNull { it.sourceAlbumId }
-            ?.toSet()
-            .orEmpty()
-    }
     val openOrigin = remember(uiState.collectionId) {
         originTracker.originFor(uiState.collectionId)
+    }
+    val usePerTileCollageOpen = remember(openOrigin) {
+        CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
+    }
+    val expandingHeroIds = remember(uiState.collectionId, usePerTileCollageOpen) {
+        if (!usePerTileCollageOpen) {
+            emptySet()
+        } else {
+            (originTracker.albumCoverFor(uiState.collectionId) as? AlbumCoverMorphInfo.Collage)
+                ?.previews
+                ?.mapNotNull { it.sourceAlbumId }
+                ?.toSet()
+                .orEmpty()
+        }
     }
     val leftoverStaggerState = rememberLuminaStaggerState(uiState.collectionId, windowMs = 520L)
 
@@ -353,7 +361,7 @@ fun CollectionScreen(
                         selectedIds = uiState.selectedIds,
                         columns = uiState.albumGridColumns,
                         showCloudBadges = uiState.showCloudBadges,
-                        staggerState = leftoverStaggerState,
+                        staggerState = if (usePerTileCollageOpen) leftoverStaggerState else null,
                         staggerSkipIds = expandingHeroIds,
                         staggerInitialDelayMs = 45L,
                         staggerOrigin = openOrigin,

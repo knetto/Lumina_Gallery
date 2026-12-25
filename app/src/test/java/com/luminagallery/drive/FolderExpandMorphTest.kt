@@ -639,30 +639,41 @@ class FolderExpandMorphTest {
     }
 
     @Test
+    fun collageMorphMath_isPerTileCollageWithinReach_usesContainerMorphForBottomCorners() {
+        // Upper / center folders stay crisp in 1:1 per-tile collage flight
+        assertTrue(CollageMorphMath.isPerTileCollageWithinReach(0.18f, 0.18f))
+        assertTrue(CollageMorphMath.isPerTileCollageWithinReach(0.50f, 0.36f))
+        assertTrue(CollageMorphMath.isPerTileCollageWithinReach(0.50f, 0.50f))
+        assertTrue(CollageMorphMath.isPerTileCollageWithinReach(0.82f, 0.36f))
+
+        // Bottom-row / bottom-corner folders switch to cohesive decoupled container morph
+        assertFalse(CollageMorphMath.isPerTileCollageWithinReach(0.18f, 0.72f))
+        assertFalse(CollageMorphMath.isPerTileCollageWithinReach(0.50f, 0.75f))
+        assertFalse(CollageMorphMath.isPerTileCollageWithinReach(0.82f, 0.72f))
+        assertFalse(CollageMorphMath.isPerTileCollageWithinReach(0.85f, 0.88f))
+        assertFalse(CollageMorphMath.isPerTileCollageWithinReach(0.85f, 0.58f))
+    }
+
+    @Test
     fun sidebarStaggerMath_syncsDelayWaveAndDirectionToOriginCorner() {
         val leftDelay = SidebarStaggerMath.initialDelayMs(0.1f)
         val centerDelay = SidebarStaggerMath.initialDelayMs(0.5f)
         val rightDelay = SidebarStaggerMath.initialDelayMs(0.9f)
-        assertTrue("left < center < right delay", leftDelay < centerDelay && centerDelay < rightDelay)
+        assertTrue("initialDelayMs must stay crisp in 35..60ms", leftDelay in 35L..60L && rightDelay in 35L..60L)
+        assertTrue("left <= center <= right delay", leftDelay <= centerDelay && centerDelay <= rightDelay)
 
-        // Top origin (0.18f): waves 0,1,2,3,4,5 and unified upward slide (< 0f) for ALL slots
-        val topWaves = (0..5).map { SidebarStaggerMath.visibleWaveIndex(it, estimatedVisibleSlots = 6, originY = 0.18f) }
-        assertEquals(listOf(0, 1, 2, 3, 4, 5), topWaves)
-        for (slot in 0..5) {
-            assertTrue(
-                "top origin slot $slot must slide uniformly from above (< 0f)",
-                SidebarStaggerMath.slideYDp(slot, estimatedVisibleSlots = 6, originY = 0.18f) < 0f
-            )
-        }
-
-        // Bottom origin (0.82f): waves 5,4,3,2,1,0 and unified downward slide (> 0f) for ALL slots
-        val bottomWaves = (0..5).map { SidebarStaggerMath.visibleWaveIndex(it, estimatedVisibleSlots = 6, originY = 0.82f) }
-        assertEquals(listOf(5, 4, 3, 2, 1, 0), bottomWaves)
-        for (slot in 0..5) {
-            assertTrue(
-                "bottom origin slot $slot must slide uniformly from below (> 0f)",
-                SidebarStaggerMath.slideYDp(slot, estimatedVisibleSlots = 6, originY = 0.82f) > 0f
-            )
+        // Both top (0.18f) and bottom (0.82f) origins MUST cascade strictly top-down and fall from above (< 0f)
+        for (originY in listOf(0.18f, 0.82f)) {
+            val waves = (0..5).map { SidebarStaggerMath.visibleWaveIndex(it, estimatedVisibleSlots = 6, originY = originY) }
+            assertEquals("originY=$originY must cascade top-down", listOf(0, 1, 2, 3, 4, 5), waves)
+            for (slot in 0..5) {
+                assertEquals(
+                    "originY=$originY slot=$slot must fall downward from above (-14f)",
+                    -14f,
+                    SidebarStaggerMath.slideYDp(slot, estimatedVisibleSlots = 6, originY = originY),
+                    0.001f
+                )
+            }
         }
     }
 

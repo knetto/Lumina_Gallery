@@ -6,6 +6,7 @@ import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Transition
 import androidx.compose.animation.core.animateFloat
@@ -159,6 +160,9 @@ object OneUiMotion {
     /** Photo / album / person card bloom-out (thumbnail -> full screen): Apple iOS / HyperOS fluid curve. */
     val MorphOpenEasing = CubicBezierEasing(0.32f, 0.72f, 0.0f, 1.0f)
     const val MORPH_OPEN_MS = 320
+
+    /** Velvety top-down cascade easing for sidebar rail & list waterfall entrances. */
+    val WaterfallEasing = CubicBezierEasing(0.16f, 0.88f, 0.22f, 1.0f)
 
     /** NavHost transition hold budget on open so parent stays rendered through compose stall + full bloom. */
     const val MORPH_OPEN_HOLD_MS = 460
@@ -461,6 +465,23 @@ internal object CollageMorphMath {
         val hw = localRect.width * uScale * 0.5f
         val hh = localRect.height * uScale * 0.5f
         return Rect(cx - hw, cy - hh, cx + hw, cy + hh)
+    }
+
+    /**
+     * Returns true when a tapped folder card's normalized screen center `(originX, originY)` is
+     * close enough to the top-left 2x2 child grid anchor `(0.36, 0.30)` that 1:1 per-tile collage
+     * flight looks crisp and natural. Bottom-row / bottom-corner cards (`originY > 0.60` or weighted
+     * travel distance `> 0.34`) use the cohesive decoupled container morph instead so tiles never
+     * streak diagonally across the whole screen on open or close.
+     */
+    fun isPerTileCollageWithinReach(originX: Float, originY: Float): Boolean {
+        val ox = originX.coerceIn(0f, 1f)
+        val oy = originY.coerceIn(0f, 1f)
+        if (oy > 0.60f) return false
+        val dx = (ox - 0.36f) * 0.45f
+        val dy = oy - 0.30f
+        val travel = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        return travel <= 0.34f
     }
 }
 
@@ -1542,14 +1563,22 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
             ?.toSet()
             .orEmpty()
     }
+    val targetOrigin = remember(entryId, targetKey, animTransition.targetState) {
+        originTracker.originFor(targetKey)
+    }
+    val collageWithinReach = CollageMorphMath.isPerTileCollageWithinReach(
+        originX = targetOrigin.pivotFractionX,
+        originY = targetOrigin.pivotFractionY
+    )
     val canAttemptPerTileCollage = collageCover != null &&
+        collageWithinReach &&
         collageCover.previews.size in 2..4 &&
         collageChildIds.size == collageCover.previews.size &&
         collageChildIdSet.size == collageChildIds.size
     val isDecoupledAlbumCardMorph = useAlbumCoverCrossfade &&
         !canAttemptPerTileCollage &&
         !circularTarget &&
-        albumCoverInfo is AlbumCoverMorphInfo.Single
+        (albumCoverInfo is AlbumCoverMorphInfo.Single || albumCoverInfo is AlbumCoverMorphInfo.Collage)
 
     fun hasValidTargetRect(w: Float, h: Float): Boolean {
         if (w <= 1f || h <= 1f) return false
@@ -2219,11 +2248,11 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                         if (isDecoupledAlbumCardMorph && pose.previewStart <= 0f) {
                             // Subtle Apple-style liquid zoom & center drift so corner-clipped single-album
                             // morphs glide smoothly with the card instead of guillotining a rigid edge.
-                            val s = 1f - 0.10f * pose.flight
+                            val s = 1f - 0.08f * pose.flight
                             scaleX = s
                             scaleY = s
-                            translationX = (g.current.center.x - w * 0.5f) * 0.24f
-                            translationY = (g.current.center.y - h * 0.5f) * 0.20f
+                            translationX = (g.current.center.x - w * 0.5f) * 0.18f
+                            translationY = (g.current.center.y - h * 0.5f) * 0.16f
                             alpha = HyperOsAlbumMorphMath.contentAlpha(pose.flight, pose.closing)
                             return@graphicsLayer
                         }
@@ -2234,7 +2263,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                             scaleY = 1f
                             translationX = 0f
                             translationY = (1f - openProgress).pow(1.4f) * subtleLiftPx
-                            alpha = ((openProgress - 0.16f) / 0.46f).coerceIn(0f, 1f)
+                            alpha = ((openProgress - 0.22f) / 0.44f).coerceIn(0f, 1f)
                         } else if (pose.previewStart > 0f) {
                             // Predictive-back preview & release: match card preview scale centered on startRect
                             val startScale = morphScale(g.contentFrame, g.startRect)
@@ -2284,38 +2313,24 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                     )
                     is AlbumCoverMorphInfo.Collage -> if (!canAttemptPerTileCollage) {
                         val target = originTracker.boundsFor(targetKey, fallbackToLastBounds, scopeId = parentScopeId)
-                        if (target != null && target.width >= 16f && target.height >= 16f) {
-                            CollectionCoverArtwork(
-                                previewCovers = albumCoverInfo.previews,
-                                hasDriveChild = albumCoverInfo.showDriveBadge,
-                                isUnmeteredWifi = albumCoverInfo.isUnmeteredWifi,
-                                cornerRadius = 0.dp,
-                                showBorder = false,
-                                modifier = Modifier
-                                    .align(AbsoluteAlignment.TopLeft)
-                                    .size(with(density) { target.width.toDp() })
-                                    .graphicsLayer {
-                                        val g = overlayGeometry()
-                                        if (g == null || size.width <= 0f || size.height <= 0f) {
-                                            alpha = 0f
-                                            return@graphicsLayer
-                                        }
-                                        alpha = albumCoverAlpha(g.flight)
-                                        if (alpha <= 0f) return@graphicsLayer
-
-                                        val clip = morphClipRect(
-                                            g.contentFrame,
-                                            g.current,
-                                            morphScale(g.contentFrame, g.current),
-                                            verticalCropBias.coerceIn(0f, 1f)
-                                        )
-                                        val scale = max(clip.width / size.width, clip.height / size.height)
-                                        transformOrigin = TransformOrigin(0f, 0f)
-                                        scaleX = scale
-                                        scaleY = scale
-                                        translationX = clip.center.x - size.width * scale * 0.5f
-                                        translationY = clip.center.y - size.height * scale * 0.5f
-                                    }
+                        if (isDecoupledAlbumCardMorph || (target != null && target.width >= 16f && target.height >= 16f)) {
+                            DecoupledCollageCoverMorphOverlay(
+                                coverInfo = albumCoverInfo,
+                                geometry = overlayGeometry,
+                                isDecoupledContainer = isDecoupledAlbumCardMorph,
+                                isClosingProvider = { animTransition.targetState == EnterExitState.PostExit },
+                                isPredictiveProvider = {
+                                    originTracker.backGestureActive ||
+                                        originTracker.isPredictivePopEntry(entryId) ||
+                                        seekHandoff.releaseProgress >= 0f
+                                },
+                                verticalCropBias = verticalCropBias,
+                                fallbackTargetWidthDp = if (target != null && target.width >= 16f) {
+                                    with(density) { target.width.toDp() }
+                                } else {
+                                    156.dp
+                                },
+                                modifier = Modifier.align(AbsoluteAlignment.TopLeft)
                             )
                         }
                     }
@@ -2770,6 +2785,85 @@ private fun AlbumCoverMorphOverlay(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
         )
+    }
+}
+
+@Composable
+private fun DecoupledCollageCoverMorphOverlay(
+    coverInfo: AlbumCoverMorphInfo.Collage,
+    geometry: () -> MorphGeometry?,
+    isDecoupledContainer: Boolean,
+    isClosingProvider: () -> Boolean,
+    isPredictiveProvider: () -> Boolean,
+    verticalCropBias: Float,
+    fallbackTargetWidthDp: Dp,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val useDecoupled = isDecoupledContainer && !isPredictiveProvider()
+    val sizeDp = if (useDecoupled) 156.dp else fallbackTargetWidthDp
+    CollectionCoverArtwork(
+        previewCovers = coverInfo.previews,
+        hasDriveChild = if (useDecoupled) false else coverInfo.showDriveBadge,
+        isUnmeteredWifi = coverInfo.isUnmeteredWifi,
+        cornerRadius = 0.dp,
+        showBorder = false,
+        modifier = modifier
+            .size(sizeDp)
+            .graphicsLayer {
+                val g = geometry()
+                if (g == null || size.width <= 1f || size.height <= 1f) {
+                    alpha = 0f
+                    return@graphicsLayer
+                }
+                if (useDecoupled) {
+                    val coverAlpha = HyperOsAlbumMorphMath.coverAlpha(g.flight, isClosingProvider())
+                    alpha = coverAlpha
+                    if (coverAlpha <= 0.002f) return@graphicsLayer
+                    val baseFrame = Rect(0f, 0f, size.width, size.height)
+                    val uScale = morphScale(baseFrame, g.current)
+                    transformOrigin = TransformOrigin(0.5f, 0.5f)
+                    scaleX = uScale
+                    scaleY = uScale
+                    translationX = g.current.center.x - size.width * 0.5f
+                    translationY = g.current.center.y - size.height * 0.5f
+                    return@graphicsLayer
+                }
+                alpha = albumCoverAlpha(g.flight)
+                if (alpha <= 0f) return@graphicsLayer
+
+                val clip = morphClipRect(
+                    g.contentFrame,
+                    g.current,
+                    morphScale(g.contentFrame, g.current),
+                    verticalCropBias.coerceIn(0f, 1f)
+                )
+                val scale = max(clip.width / size.width, clip.height / size.height)
+                transformOrigin = TransformOrigin(0f, 0f)
+                scaleX = scale
+                scaleY = scale
+                translationX = clip.center.x - size.width * scale * 0.5f
+                translationY = clip.center.y - size.height * scale * 0.5f
+            }
+    )
+    if (useDecoupled && coverInfo.showDriveBadge) {
+        val badgePaddingPx = with(density) { 6.dp.toPx() }
+        Box(
+            modifier = modifier.graphicsLayer {
+                val g = geometry()
+                if (g == null || !g.hasTarget) {
+                    alpha = 0f
+                    return@graphicsLayer
+                }
+                val fade = ((g.flight - 0.65f) / 0.35f).coerceIn(0f, 1f)
+                alpha = fade
+                if (fade <= 0.002f) return@graphicsLayer
+                translationX = g.current.right - size.width - badgePaddingPx
+                translationY = g.current.top + badgePaddingPx
+            }
+        ) {
+            GoogleDriveBadge(badgeSize = 22.dp)
+        }
     }
 }
 
@@ -3316,7 +3410,9 @@ fun Modifier.luminaStaggeredReveal(
     slideY: Dp = 12.dp,
     slideX: Dp = 0.dp,
     startScale: Float = 0.97f,
-    durationMs: Int = 250
+    durationMs: Int = 250,
+    easing: Easing = OneUiMotion.MorphOpenEasing,
+    fadeFraction: Float = 1f
 ): Modifier = composed {
     val shouldAnimate = remember(state, key) {
         state.claimEntrance(
@@ -3345,14 +3441,20 @@ fun Modifier.luminaStaggeredReveal(
         if (delayMs > 0L) delay(delayMs)
         progress.animateTo(
             targetValue = 1f,
-            animationSpec = tween(durationMillis = durationMs, easing = OneUiMotion.MorphOpenEasing)
+            animationSpec = tween(durationMillis = durationMs, easing = easing)
         )
     }
 
     this.graphicsLayer {
         val p = progress.value.coerceIn(0f, 1f)
         val inv = 1f - p
-        alpha = p
+        val safeFade = fadeFraction.coerceIn(0.25f, 1f)
+        alpha = if (safeFade >= 0.999f) {
+            p
+        } else {
+            val t = (p / safeFade).coerceIn(0f, 1f)
+            t * t * (3f - 2f * t)
+        }
         translationY = slideYPx * inv
         translationX = slideXPx * inv
         val s = startScale + (1f - startScale) * p
