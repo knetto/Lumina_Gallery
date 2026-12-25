@@ -385,11 +385,12 @@ class FaceEmbeddingEngine(private val context: Context) {
                 if (dist > 0.26f) shiftedEuclidCount++
                 if (dist > 0.38f) stronglyShiftedCount++
             }
+            var eyeMidDist = -1f
             if (leftEye != null && rightEye != null && other.leftEye != null && other.rightEye != null) {
-                compare(
-                    (leftEye.x + rightEye.x - other.leftEye.x - other.rightEye.x) * 0.5f,
-                    (leftEye.y + rightEye.y - other.leftEye.y - other.rightEye.y) * 0.5f
-                )
+                val edx = (leftEye.x + rightEye.x - other.leftEye.x - other.rightEye.x) * 0.5f
+                val edy = (leftEye.y + rightEye.y - other.leftEye.y - other.rightEye.y) * 0.5f
+                eyeMidDist = kotlin.math.hypot((edx / w).toDouble(), (edy / h).toDouble()).toFloat()
+                compare(edx, edy)
             }
             if (nose != null && other.nose != null) compare(nose.x - other.nose.x, nose.y - other.nose.y)
             val mouth = primaryMouthPoint
@@ -400,12 +401,30 @@ class FaceEmbeddingEngine(private val context: Context) {
             // unless >= 2 compared facial landmarks strongly contradict (> 38% normalized shift),
             // while keeping smaller heads peeking behind foreground subjects (IoU ~0.42, sr >= 2.1) separate.
             if (iou >= 0.52f && containment >= 0.85f && sizeRatio <= 1.85f && stronglyShiftedCount < 2) return true
+            // Cross-detector vertical framing duplicate (e.g. ML Kit NOSE_BASE/MOUTH_BOTTOM vs SCRFD
+            // pronasale/mouthCenter on the exact same eyes): when BOTH detectors place the eye midpoint
+            // on the exact same physical eyes (<= 0.16), nose/mouth schema offsets cannot split one face.
+            val crossDetectorSchema = hasScrfdGeometry != other.hasScrfdGeometry || detectedByMlKit != other.detectedByMlKit
+            if (crossDetectorSchema && eyeMidDist in 0f..0.16f && iou >= 0.45f && containment >= 0.68f &&
+                sizeRatio <= 1.65f && stronglyShiftedCount < 2
+            ) {
+                return true
+            }
             if (compared >= 2) {
                 val meanDist = euclidSum / compared.toFloat()
                 return kotlin.math.abs(shiftedX) < 2 &&
                     kotlin.math.abs(shiftedY) < 2 &&
                     shiftedEuclidCount < 2 &&
                     meanDist <= 0.28f
+            }
+            // With limited landmarks, fuse unmistakably dead-aligned same-size vertical framing shifts
+            // (IoU >= 0.56, containment >= 0.72, centerX <= 8%, centerY <= 28%), leaving wider offsets for
+            // the embedding check.
+            if (iou >= 0.56f && containment >= 0.72f && sizeRatio <= 1.35f &&
+                kotlin.math.abs(centerX - other.centerX) <= w * 0.08f &&
+                kotlin.math.abs(centerY - other.centerY) <= h * 0.28f
+            ) {
+                return true
             }
             // With limited landmarks, leave offset candidates for the embedding check.
             return kotlin.math.abs(centerX - other.centerX) <= w * 0.20f &&

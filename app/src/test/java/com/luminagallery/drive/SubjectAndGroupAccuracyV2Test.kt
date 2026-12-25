@@ -6,10 +6,12 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceAgeBa
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceInput
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalienceTier
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoSceneType
+import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.FaceGazeScorer
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine
 import com.luminagallery.drive.data.repository.ai.RecognitionRecovery
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -375,6 +377,96 @@ class SubjectAndGroupAccuracyV2Test {
         assertFalse(
             "Non-dominant face beside non-face prop must NOT be rescue-eligible",
             FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(nonDominantPropFace, decisions[1]!!, maxW)
+        )
+    }
+
+    @Test
+    fun equalSizedDeadAlignedVerticalFramingDuplicateCollapsesAcrossAllStages() {
+        val lower = PersonMemoryEngine.FaceBox(0.1346f, 0.6427f, 0.1689f, 0.6972f)
+        val upper = PersonMemoryEngine.FaceBox(0.1349f, 0.6296f, 0.1686f, 0.6835f)
+        for (sim in listOf(null, 0.42f, 0.46f, 0.85f)) {
+            assertTrue(
+                "GROUP55 grey-sweatshirt vertical framing duplicate must collapse for sim=$sim",
+                SubjectVerificationJury.isSameFaceInPhoto(lower, upper, embeddingSimilarity = sim)
+            )
+            assertTrue(
+                "Symmetric check must collapse for sim=$sim",
+                SubjectVerificationJury.isSameFaceInPhoto(upper, lower, embeddingSimilarity = sim)
+            )
+        }
+        assertFalse(
+            "Unrelated low-similarity face must remain separate",
+            SubjectVerificationJury.isSameFaceInPhoto(lower, upper, embeddingSimilarity = 0.10f)
+        )
+
+        val scrfdCand = FaceEmbeddingEngine.DetectedFaceCandidate(
+            left = 215.4f, top = 771.2f, right = 270.2f, bottom = 836.6f,
+            eulerY = 0f, eulerZ = 0f, eulerX = 0f,
+            leftEye = FaceClusteringEngine.Point2D(232f, 794f),
+            rightEye = FaceClusteringEngine.Point2D(254f, 794f),
+            nose = FaceClusteringEngine.Point2D(243f, 809f),
+            mouthLeft = FaceClusteringEngine.Point2D(234f, 819f),
+            mouthRight = FaceClusteringEngine.Point2D(252f, 819f),
+            mouthBottom = null,
+            leftEyeOpenProb = null, rightEyeOpenProb = null, smilingProb = null,
+            detectedByMlKit = false, scrfdConfidence = 0.91f
+        )
+        val mlKitSameEyes = scrfdCand.copy(
+            left = 215.8f, top = 755.5f, right = 269.8f, bottom = 820.2f,
+            leftEye = FaceClusteringEngine.Point2D(232f, 793f),
+            rightEye = FaceClusteringEngine.Point2D(254f, 793f),
+            nose = FaceClusteringEngine.Point2D(243f, 824f),
+            mouthLeft = null, mouthRight = null,
+            mouthBottom = FaceClusteringEngine.Point2D(243f, 834f),
+            detectedByMlKit = true, scrfdConfidence = null
+        )
+        assertTrue(
+            "Cross-detector ML Kit vs SCRFD on the exact same eyes must fuse despite nose/mouth schema shift",
+            scrfdCand.canShareFaceLocation(mlKitSameEyes)
+        )
+
+        val limitedScrfd = scrfdCand.copy(nose = null, mouthLeft = null, mouthRight = null, mouthBottom = null)
+        val limitedUpper = mlKitSameEyes.copy(nose = null, mouthLeft = null, mouthRight = null, mouthBottom = null)
+        assertTrue(
+            "Limited-landmark dead-aligned vertical framing shift must fuse",
+            limitedScrfd.canShareFaceLocation(limitedUpper)
+        )
+    }
+
+    @Test
+    fun stackedDistinctBackRowHeadsRemainSeparateFromVerticalDuplicateFix() {
+        // Distinct vertically stacked back-row head (IoU=0.538, cont=0.700, offsetY=0.300)
+        val front = PersonMemoryEngine.FaceBox(0.300f, 0.300f, 0.400f, 0.400f)
+        val back = PersonMemoryEngine.FaceBox(0.300f, 0.270f, 0.400f, 0.370f)
+        assertFalse(
+            "Stacked distinct back-row head must stay separate in isSameFaceInPhoto at sim=0.47",
+            SubjectVerificationJury.isSameFaceInPhoto(front, back, embeddingSimilarity = 0.47f)
+        )
+
+        val frontCand = FaceEmbeddingEngine.DetectedFaceCandidate(
+            left = 300f, top = 300f, right = 400f, bottom = 400f,
+            eulerY = 0f, eulerZ = 0f, eulerX = 0f,
+            leftEye = FaceClusteringEngine.Point2D(330f, 335f),
+            rightEye = FaceClusteringEngine.Point2D(370f, 335f),
+            nose = FaceClusteringEngine.Point2D(350f, 355f),
+            mouthLeft = FaceClusteringEngine.Point2D(335f, 378f),
+            mouthRight = FaceClusteringEngine.Point2D(365f, 378f),
+            mouthBottom = null,
+            leftEyeOpenProb = null, rightEyeOpenProb = null, smilingProb = null,
+            detectedByMlKit = false, scrfdConfidence = 0.94f
+        )
+        val backCand = frontCand.copy(
+            top = 270f, bottom = 370f,
+            leftEye = FaceClusteringEngine.Point2D(330f, 305f),
+            rightEye = FaceClusteringEngine.Point2D(370f, 305f),
+            nose = FaceClusteringEngine.Point2D(350f, 325f),
+            mouthLeft = FaceClusteringEngine.Point2D(335f, 348f),
+            mouthRight = FaceClusteringEngine.Point2D(365f, 348f),
+            scrfdConfidence = 0.84f
+        )
+        assertFalse(
+            "Stacked distinct same-detector back-row head with shifted eyes must remain separate",
+            frontCand.canShareFaceLocation(backCand)
         )
     }
 }

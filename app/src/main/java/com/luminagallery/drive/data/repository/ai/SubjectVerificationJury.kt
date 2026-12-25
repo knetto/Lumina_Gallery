@@ -1621,16 +1621,29 @@ internal object SubjectVerificationJury {
         ) {
             return true
         }
-        // Same-height horizontal half-face sub-crop (e.g. an AR filter or partial cheek/eye detection
-        // sitting directly inside a wider box of matching vertical span: IoU >= 0.30, containment >= 0.68,
-        // nearly identical top/bottom edges, tiny vertical center shift <= 0.12), while keeping stacked
-        // heads behind foreground subjects (heightRatio >= 1.45, offsetY >= 0.28) and adjacent neighbors
-        // (centerInside == false) separate.
+        val widthRatio = max(a.width, b.width) / min(a.width, b.width).coerceAtLeast(1e-6f)
         val verticalOverlap = (min(a.bottom, b.bottom) - max(a.top, b.top)).coerceAtLeast(0f)
         val minH = min(a.height, b.height).coerceAtLeast(1e-6f)
         val maxH = max(a.height, b.height)
         val heightRatio = maxH / minH
         val verticalContainment = verticalOverlap / minH
+        // Equal-sized dead-aligned vertical detector framing duplicate (e.g. ML Kit forehead->mouth
+        // vs SCRFD eyebrows->chin on the exact same person: offsetX <= 0.08, offsetY <= 0.28,
+        // IoU >= 0.56, containment >= 0.72, sizeRatio <= 1.35). Equal-sized boxes shifted vertically
+        // by ~25% are mathematically capped at containment <= 0.75 < 0.80, while distinct stacked
+        // back-row heads sit higher (offsetY >= 0.30, IoU <= 0.54, containment <= 0.70).
+        if (centerInside && iou >= 0.56f && containment >= 0.72f &&
+            sizeRatio <= 1.35f && widthRatio <= 1.20f && heightRatio <= 1.20f &&
+            offsetX <= 0.08f && offsetY <= 0.28f &&
+            (embeddingSimilarity == null || embeddingSimilarity >= 0.25f)
+        ) {
+            return true
+        }
+        // Same-height horizontal half-face sub-crop (e.g. an AR filter or partial cheek/eye detection
+        // sitting directly inside a wider box of matching vertical span: IoU >= 0.30, containment >= 0.68,
+        // nearly identical top/bottom edges, tiny vertical center shift <= 0.12), while keeping stacked
+        // heads behind foreground subjects (heightRatio >= 1.45, offsetY >= 0.28) and adjacent neighbors
+        // (centerInside == false) separate.
         val offsetXLarger = kotlin.math.abs(a.centerX - b.centerX) / larger.width.coerceAtLeast(1e-6f)
         if (centerInside && containment >= 0.68f && iou >= 0.30f && sizeRatio <= 2.15f &&
             heightRatio <= 1.20f && verticalContainment >= 0.88f && offsetXLarger <= 0.42f && offsetY <= 0.12f &&
@@ -1652,6 +1665,12 @@ internal object SubjectVerificationJury {
             // with IoU >= 0.36, containment >= 0.55, offset <= 0.36) confirmed by matching embeddings:
             if (sizeRatio <= 1.65f && iou >= 0.36f && containment >= 0.55f && offset <= 0.36f &&
                 embeddingSimilarity >= 0.55f
+            ) {
+                return true
+            }
+            if (sizeRatio <= 1.35f && widthRatio <= 1.20f && heightRatio <= 1.20f &&
+                offsetX <= 0.10f && offsetY <= 0.34f &&
+                iou >= 0.48f && containment >= 0.66f && embeddingSimilarity >= 0.50f
             ) {
                 return true
             }

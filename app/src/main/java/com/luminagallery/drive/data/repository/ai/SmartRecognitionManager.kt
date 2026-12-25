@@ -14026,8 +14026,20 @@ class SmartRecognitionManager(
                     PersonMemoryEngine.computeIoU(personA.box, personB.box) < 0.72f
                 val xOverlap = (minOf(a.box.right, b.box.right) - maxOf(a.box.left, b.box.left)).coerceAtLeast(0f)
                 val minW = minOf(a.box.width, b.box.width).coerceAtLeast(1e-4f)
+                val maxW = maxOf(a.box.width, b.box.width).coerceAtLeast(1e-4f)
+                val minH = minOf(a.box.height, b.box.height).coerceAtLeast(1e-4f)
                 val maxH = maxOf(a.box.height, b.box.height).coerceAtLeast(1e-4f)
+                val centerDx = kotlin.math.abs(a.box.centerX - b.box.centerX)
                 val centerDy = kotlin.math.abs(a.box.centerY - b.box.centerY)
+                val sizeRatio = maxOf(a.box.area, b.box.area) / minOf(a.box.area, b.box.area).coerceAtLeast(1e-6f)
+                val deadAlignedSameFaceDup = overlapIoU >= 0.56f &&
+                    overlapContain >= 0.72f &&
+                    sizeRatio <= 1.35f &&
+                    (maxW / minW) <= 1.20f &&
+                    (maxH / minH) <= 1.20f &&
+                    centerDx <= minW * 0.08f &&
+                    centerDy <= minH * 0.28f &&
+                    (pairEmbSim < 0f || pairEmbSim >= 0.25f)
                 val samePersonVerticalShiftDup = !distinctScenePersons &&
                     (xOverlap / minW) >= 0.68f &&
                     overlapIoU >= 0.28f &&
@@ -14036,6 +14048,7 @@ class SmartRecognitionManager(
                     distinctAnchors -> false
                     overlapContain < 0.1f -> false
                     overlapIoU >= 0.55f && overlapContain >= 0.85f -> true
+                    deadAlignedSameFaceDup -> true
                     distinctScenePersons -> pairEmbSim >= 0.55f
                     samePersonVerticalShiftDup -> true
                     overlapIoU >= 0.36f && overlapContain >= 0.55f -> true
