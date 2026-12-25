@@ -1848,11 +1848,23 @@ object FaceClusteringEngine {
         if (!isFlagshipR50OrR100) return false
         if (scenePersonCount !in 1..4) return false
         if (absEulerY !in 45f..68f) return false
-        if ((rawFeatureNorm > 0f && rawFeatureNorm < 13.5f) || sharpnessScore < 8.5f || edgeAcuityScore < 20.0f) return false
+        val strongBacklitProfileConsensus = !hasCloserPrimaryFace &&
+            (maxRelWidth <= 0f || relWidth >= maxRelWidth * 0.52f) &&
+            scrfdConfidence >= 0.76f &&
+            minSidePx >= 56f &&
+            relWidth >= 0.044f &&
+            yoloPersonScore >= 0.85f &&
+            matchedPersonHeight >= 0.25f &&
+            juryRealHumanProb >= 0.90f &&
+            (rawFeatureNorm <= 0f || rawFeatureNorm >= 19.0f) &&
+            sharpnessScore >= 11.5f
+        val minEdgeAcuity = if (strongBacklitProfileConsensus) 13.5f else 20.0f
+        if ((rawFeatureNorm > 0f && rawFeatureNorm < 13.5f) || sharpnessScore < 8.5f || edgeAcuityScore < minEdgeAcuity) return false
+        val minBodyFallbackPx = if (matchedPersonHeight >= 0.45f && yoloPersonScore >= 0.88f) 36f else 44f
         val strongForegroundBodyFallback = !hasCloserPrimaryFace &&
             (maxRelWidth <= 0f || relWidth >= maxRelWidth * 0.52f) &&
             scrfdConfidence >= 0.72f &&
-            minSidePx >= 44f &&
+            minSidePx >= minBodyFallbackPx &&
             relWidth >= 0.040f &&
             yoloPersonScore >= 0.85f &&
             matchedPersonHeight >= 0.25f &&
@@ -18253,7 +18265,8 @@ object FaceClusteringEngine {
         val photoActiveFaceCount: Int = 1,
         val isCrowdOrStageOrVenueScene: Boolean = false,
         val isDegradedNoDrift: Boolean = false,
-        val photoMaxFaceRelWidth: Float = 0f
+        val photoMaxFaceRelWidth: Float = 0f,
+        val isVlmRescuedSubject: Boolean = false
     )
 
     /**
@@ -18264,6 +18277,10 @@ object FaceClusteringEngine {
      * blurred/degraded faces, and border-clipped slivers return `false` and are deleted cleanly.
      */
     fun shouldKeepDemotedGroupFaceVisibleInViewer(c: SingleShotBystanderCandidate): Boolean {
+        if (c.isVlmRescuedSubject && !c.isCrowdOrStageOrVenueScene) {
+            val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
+            if (relW >= 0.025f) return true
+        }
         if (c.photoActiveFaceCount < 3) return false
         val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
         val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f

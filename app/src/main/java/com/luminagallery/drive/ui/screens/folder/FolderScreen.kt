@@ -113,6 +113,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -154,6 +155,7 @@ import com.luminagallery.drive.domain.model.SidebarAlbumNode
 import com.luminagallery.drive.domain.model.StoryCategory
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import com.luminagallery.drive.ui.components.AlbumOperationRequest
 import com.luminagallery.drive.ui.components.AlbumOperationsHost
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
@@ -230,24 +232,35 @@ fun FolderScreen(
             ?.toSet()
             .orEmpty()
     }
+    val openOrigin = remember(uiState.folderId) {
+        originTracker.originFor(uiState.folderId)
+    }
     val subfolderStaggerState = rememberLuminaStaggerState(uiState.folderId, windowMs = 520L)
-    val leftoverSubfolderWaveById = remember(uiState.subfolders, expandingHeroSubfolderIds, uiState.albumGridColumns) {
+    val leftoverSubfolderWaveById = remember(uiState.subfolders, expandingHeroSubfolderIds, uiState.albumGridColumns, openOrigin) {
         if (expandingHeroSubfolderIds.isEmpty()) {
             emptyMap()
         } else {
             val cols = uiState.albumGridColumns.coerceIn(2, 5)
-            buildMap(uiState.subfolders.size) {
-                for (gridIdx in uiState.subfolders.indices) {
+            val leftoverIndices = uiState.subfolders.indices.filter { uiState.subfolders[it].id !in expandingHeroSubfolderIds }
+            val wavesByIdx = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareLeftoverWaves(
+                leftoverGridIndices = leftoverIndices,
+                columns = cols,
+                totalItems = uiState.subfolders.size,
+                originX = openOrigin.pivotFractionX,
+                originY = openOrigin.pivotFractionY
+            )
+            buildMap(leftoverIndices.size) {
+                for (gridIdx in leftoverIndices) {
                     val sub = uiState.subfolders[gridIdx]
-                    if (sub.id !in expandingHeroSubfolderIds) {
-                        put(
-                            sub.id,
-                            com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeLeftoverWaveIndex(
-                                gridIndex = gridIdx,
-                                columns = cols
-                            )
-                        )
-                    }
+                    val slide = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareSlideDp(
+                        gridIndex = gridIdx,
+                        columns = cols,
+                        totalItems = uiState.subfolders.size,
+                        originX = openOrigin.pivotFractionX,
+                        originY = openOrigin.pivotFractionY,
+                        maxSlideDp = 6f
+                    )
+                    put(sub.id, (wavesByIdx[gridIdx] ?: 0) to slide)
                 }
             }
         }
@@ -1055,6 +1068,7 @@ fun FolderScreen(
                             SamsungAlbumSidebarRail(
                                 nodes = uiState.sidebarNodes,
                                 activeFolderId = uiState.folderId,
+                                openOrigin = openOrigin,
                                 isUnmeteredWifi = uiState.isUnmeteredWifi,
                                 isPhotoDragActive = activePhotoDrag != null,
                                 hoveredDropFolderId = hoveredPhotoDropTargetKey,
@@ -1377,19 +1391,21 @@ fun FolderScreen(
                                                             for (col in 0 until entry.rowColumns) {
                                                                 val folder = entry.folders.getOrNull(col)
                                                                 if (folder != null) {
-                                                                    val leftoverWave = leftoverSubfolderWaveById[folder.id]
-                                                                    val subStaggerMod = if (expandingHeroSubfolderIds.isNotEmpty() && leftoverWave != null) {
+                                                                    val leftoverInfo = leftoverSubfolderWaveById[folder.id]
+                                                                    val subStaggerMod = if (expandingHeroSubfolderIds.isNotEmpty() && leftoverInfo != null) {
+                                                                        val (leftoverWave, slide) = leftoverInfo
                                                                         Modifier.luminaStaggeredReveal(
                                                                             key = "sub_leftover_${folder.id}",
                                                                             index = leftoverWave,
                                                                             state = subfolderStaggerState,
-                                                                            initialDelayMs = 75L,
-                                                                            stepMs = 32L,
-                                                                            maxSteps = 5,
+                                                                            initialDelayMs = 45L,
+                                                                            stepMs = 20L,
+                                                                            maxSteps = 6,
                                                                             maxAnimatedIndex = 12,
-                                                                            slideY = 12.dp,
-                                                                            startScale = 0.92f,
-                                                                            durationMs = 250
+                                                                            slideX = slide.xDp.dp,
+                                                                            slideY = slide.yDp.dp,
+                                                                            startScale = 0.96f,
+                                                                            durationMs = 240
                                                                         )
                                                                     } else {
                                                                         Modifier
@@ -2535,10 +2551,40 @@ private val SidebarTabularStyle = TextStyle(fontFeatureSettings = "tnum")
  *    above the active album's level.
  *  - Full live drag-and-drop support with spring-loaded folder drill-in and `‹ Back` step-up.
  */
+internal object SidebarStaggerMath {
+    fun initialDelayMs(originX: Float): Long =
+        (60f + originX.coerceIn(0f, 1f) * 70f).roundToLong()
+
+    fun visibleWaveIndex(
+        visibleSlot: Int,
+        estimatedVisibleSlots: Int = 6,
+        originY: Float
+    ): Int {
+        val slots = estimatedVisibleSlots.coerceAtLeast(1)
+        val clampedSlot = visibleSlot.coerceAtLeast(0)
+        return if (originY.coerceIn(0f, 1f) < 0.55f) {
+            clampedSlot.coerceIn(0, 6)
+        } else {
+            ((slots - 1) - clampedSlot).coerceIn(0, 6)
+        }
+    }
+
+    fun slideYDp(
+        visibleSlot: Int,
+        estimatedVisibleSlots: Int = 6,
+        originY: Float,
+        maxSlideDp: Float = 6.5f
+    ): Float {
+        val safeMax = maxSlideDp.coerceAtLeast(0f)
+        return if (originY.coerceIn(0f, 1f) < 0.55f) -safeMax else safeMax
+    }
+}
+
 @Composable
 private fun SamsungAlbumSidebarRail(
     nodes: List<SidebarAlbumNode>,
     activeFolderId: String,
+    openOrigin: TransformOrigin = TransformOrigin.Center,
     isUnmeteredWifi: Boolean,
     isPhotoDragActive: Boolean,
     hoveredDropFolderId: String?,
@@ -2590,6 +2636,9 @@ private fun SamsungAlbumSidebarRail(
         resolvedLevel.pathNodes.map { it.gridItem.itemId }
     }
     val initialPathKey = remember { pathKey }
+    val sidebarDelayMs = remember(openOrigin) {
+        SidebarStaggerMath.initialDelayMs(openOrigin.pivotFractionX)
+    }
     val railHeaderStagger = rememberLuminaStaggerState("sidebar_header_$initialPathKey")
 
     Row(
@@ -2624,15 +2673,15 @@ private fun SamsungAlbumSidebarRail(
                             .fillMaxWidth()
                             .luminaStaggeredReveal(
                                 key = "sidebar_header_albums",
-                                index = 0,
+                                index = SidebarStaggerMath.visibleWaveIndex(visibleSlot = 0, originY = openOrigin.pivotFractionY),
                                 state = railHeaderStagger,
-                                initialDelayMs = 65L,
-                                stepMs = 20L,
-                                maxSteps = 2,
-                                maxAnimatedIndex = 2,
-                                slideY = 8.dp,
-                                startScale = 0.94f,
-                                durationMs = 200
+                                initialDelayMs = sidebarDelayMs,
+                                stepMs = 22L,
+                                maxSteps = 6,
+                                maxAnimatedIndex = 6,
+                                slideY = SidebarStaggerMath.slideYDp(visibleSlot = 0, originY = openOrigin.pivotFractionY, maxSlideDp = 5f).dp,
+                                startScale = 0.97f,
+                                durationMs = 210
                             )
                             .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2821,7 +2870,7 @@ private fun SamsungAlbumSidebarRail(
                 }
                 val levelListState = rememberLazyListState(initialFirstVisibleItemIndex = initialScrollIdx)
                 val levelStagger = rememberLuminaStaggerState(animatedPath, windowMs = 520L)
-                val staggerInitialDelayMs = if (animatedPath == initialPathKey) 85L else 0L
+                val staggerInitialDelayMs = if (animatedPath == initialPathKey) sidebarDelayMs else 0L
                 var hasSettledInitialScroll by remember(animatedPath) { mutableStateOf(false) }
                 var lastSyncedActiveId by remember(animatedPath) { mutableStateOf(activeFolderId) }
 
@@ -2890,15 +2939,21 @@ private fun SamsungAlbumSidebarRail(
                                 },
                                 modifier = Modifier.luminaStaggeredReveal(
                                     key = "self_${selfEntry.folder.id}",
-                                    index = (0 - initialScrollIdx).coerceAtLeast(0),
+                                    index = SidebarStaggerMath.visibleWaveIndex(
+                                        visibleSlot = (0 - initialScrollIdx).coerceAtLeast(0),
+                                        originY = openOrigin.pivotFractionY
+                                    ),
                                     state = levelStagger,
                                     initialDelayMs = staggerInitialDelayMs,
-                                    stepMs = 24L,
-                                    maxSteps = 7,
+                                    stepMs = 22L,
+                                    maxSteps = 6,
                                     maxAnimatedIndex = 9,
-                                    slideY = 12.dp,
-                                    startScale = 0.90f,
-                                    durationMs = 220
+                                    slideY = SidebarStaggerMath.slideYDp(
+                                        visibleSlot = (0 - initialScrollIdx).coerceAtLeast(0),
+                                        originY = openOrigin.pivotFractionY
+                                    ).dp,
+                                    startScale = 0.96f,
+                                    durationMs = 230
                                 )
                             )
                         }
@@ -2908,18 +2963,24 @@ private fun SamsungAlbumSidebarRail(
                         items = levelData.items,
                         key = { _, it -> it.gridItem.itemId }
                     ) { idx, node ->
-                        val visibleWaveIdx = (idx + selfOffset - initialScrollIdx).coerceAtLeast(0)
+                        val visibleSlot = (idx + selfOffset - initialScrollIdx).coerceAtLeast(0)
                         val staggerMod = Modifier.luminaStaggeredReveal(
                             key = node.gridItem.itemId,
-                            index = visibleWaveIdx,
+                            index = SidebarStaggerMath.visibleWaveIndex(
+                                visibleSlot = visibleSlot,
+                                originY = openOrigin.pivotFractionY
+                            ),
                             state = levelStagger,
                             initialDelayMs = staggerInitialDelayMs,
-                            stepMs = 24L,
-                            maxSteps = 7,
+                            stepMs = 22L,
+                            maxSteps = 6,
                             maxAnimatedIndex = 9,
-                            slideY = 12.dp,
-                            startScale = 0.90f,
-                            durationMs = 220
+                            slideY = SidebarStaggerMath.slideYDp(
+                                visibleSlot = visibleSlot,
+                                originY = openOrigin.pivotFractionY
+                            ).dp,
+                            startScale = 0.96f,
+                            durationMs = 230
                         )
                         if (node.children.isEmpty()) {
                             val entry = node.gridItem as? AlbumGridItem.AlbumEntry ?: return@itemsIndexed

@@ -1380,8 +1380,25 @@ fun PersonDetailScreen(
     // Unified AI-Ranked "Combine with…" Bottom Sheet (high-to-low match likelihood + multi-age linking!)
     if (showCombineSheet && person != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val combineListState = rememberLazyListState()
+        val isUsingRankedCandidates = uiState.combineCandidates.isNotEmpty()
         var pickedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
         var searchQuery by remember { mutableStateOf("") }
+        var hasResetForRanked by remember { mutableStateOf(false) }
+
+        LaunchedEffect(isUsingRankedCandidates) {
+            if (isUsingRankedCandidates && !hasResetForRanked) {
+                hasResetForRanked = true
+                if (!combineListState.isScrollInProgress) {
+                    combineListState.scrollToItem(0, 0)
+                }
+            }
+        }
+        LaunchedEffect(searchQuery) {
+            if (!combineListState.isScrollInProgress) {
+                combineListState.scrollToItem(0, 0)
+            }
+        }
 
         val unifiedCombineCandidates = remember(uiState.combineCandidates, sameKindOtherPersons) {
             if (uiState.combineCandidates.isNotEmpty()) {
@@ -1549,6 +1566,7 @@ fun PersonDetailScreen(
                     }
                 } else {
                     LazyColumn(
+                        state = combineListState,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1609,7 +1627,7 @@ fun PersonDetailScreen(
 
                         lazyRowItems(
                             items = otherCandidates,
-                            key = { "oth_${it.person.personId}" }
+                            key = { if (isUsingRankedCandidates) "oth_${it.person.personId}" else "fb_${it.person.personId}" }
                         ) { cand ->
                             CombineCandidateRowCard(
                                 cand = cand,

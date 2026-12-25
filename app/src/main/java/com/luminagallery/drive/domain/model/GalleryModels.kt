@@ -1,6 +1,7 @@
 package com.luminagallery.drive.domain.model
 
 import androidx.compose.runtime.Immutable
+import kotlin.math.hypot
 
 enum class MediaType {
     PHOTO,
@@ -491,6 +492,80 @@ internal object AlbumCoverGridMath {
         val row = (gridIndex / cols).coerceAtLeast(0)
         val col = (gridIndex % cols).coerceAtLeast(0)
         return (row + col - 2).coerceAtLeast(0)
+    }
+
+    data class OriginSlideDp(
+        val xDp: Float,
+        val yDp: Float
+    )
+
+    /**
+     * Computes origin-aware radial wave indices for leftover cards outside an expanding collage
+     * hero block so cards nearest the tapped screen corner arrive first and equidistant peers
+     * settle together cleanly.
+     */
+    fun computeOriginAwareLeftoverWaves(
+        leftoverGridIndices: List<Int>,
+        columns: Int,
+        totalItems: Int,
+        originX: Float,
+        originY: Float,
+        groupEps: Float = 0.14f
+    ): Map<Int, Int> {
+        if (leftoverGridIndices.isEmpty()) return emptyMap()
+        val cols = columns.coerceIn(2, 5)
+        val rows = ((totalItems.coerceAtLeast(1) + cols - 1) / cols).coerceAtLeast(1)
+        val ox = originX.coerceIn(0f, 1f)
+        val oy = originY.coerceIn(0f, 1f)
+        val safeEps = groupEps.coerceAtLeast(0f)
+
+        val entries = leftoverGridIndices.map { gridIdx ->
+            val row = (gridIdx / cols).coerceAtLeast(0)
+            val col = (gridIdx % cols).coerceAtLeast(0)
+            val nx = if (cols > 1) col.toFloat() / (cols - 1).toFloat() else 0.5f
+            val ny = if (rows > 1) row.toFloat() / (rows - 1).toFloat() else 0.5f
+            val dist = hypot((nx - ox).toDouble(), (ny - oy).toDouble()).toFloat()
+            gridIdx to dist
+        }.sortedWith(compareBy<Pair<Int, Float>> { it.second }.thenBy { it.first })
+
+        val out = LinkedHashMap<Int, Int>(entries.size)
+        var wave = 0
+        var anchorDist = entries.first().second
+        for ((gridIdx, dist) in entries) {
+            if (dist - anchorDist > safeEps) {
+                wave++
+                anchorDist = dist
+            }
+            out[gridIdx] = wave
+        }
+        return out
+    }
+
+    /**
+     * Subtle directional slide vector (in dp) pointing from a leftover card toward the tapped
+     * origin corner so cards glide outward in physical harmony with the expanding folder.
+     */
+    fun computeOriginAwareSlideDp(
+        gridIndex: Int,
+        columns: Int,
+        totalItems: Int,
+        originX: Float,
+        originY: Float,
+        maxSlideDp: Float = 8f
+    ): OriginSlideDp {
+        val cols = columns.coerceIn(2, 5)
+        val rows = ((totalItems.coerceAtLeast(1) + cols - 1) / cols).coerceAtLeast(1)
+        val ox = originX.coerceIn(0f, 1f)
+        val oy = originY.coerceIn(0f, 1f)
+        val row = (gridIndex / cols).coerceAtLeast(0)
+        val col = (gridIndex % cols).coerceAtLeast(0)
+        val nx = if (cols > 1) col.toFloat() / (cols - 1).toFloat() else 0.5f
+        val ny = if (rows > 1) row.toFloat() / (rows - 1).toFloat() else 0.5f
+        val safeMax = maxSlideDp.coerceAtLeast(0f)
+        return OriginSlideDp(
+            xDp = ((ox - nx) * safeMax).coerceIn(-safeMax, safeMax),
+            yDp = ((oy - ny) * safeMax).coerceIn(-safeMax, safeMax)
+        )
     }
 }
 

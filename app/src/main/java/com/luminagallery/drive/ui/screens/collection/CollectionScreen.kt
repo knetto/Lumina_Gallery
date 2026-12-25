@@ -104,6 +104,9 @@ fun CollectionScreen(
             ?.toSet()
             .orEmpty()
     }
+    val openOrigin = remember(uiState.collectionId) {
+        originTracker.originFor(uiState.collectionId)
+    }
     val leftoverStaggerState = rememberLuminaStaggerState(uiState.collectionId, windowMs = 520L)
 
     LaunchedEffect(lastViewedAlbumId, uiState.items) {
@@ -352,7 +355,8 @@ fun CollectionScreen(
                         showCloudBadges = uiState.showCloudBadges,
                         staggerState = leftoverStaggerState,
                         staggerSkipIds = expandingHeroIds,
-                        staggerInitialDelayMs = 75L,
+                        staggerInitialDelayMs = 45L,
+                        staggerOrigin = openOrigin,
                         gridState = gridState,
                         topDropZones = parentDropZones,
                         onDropOnTopZone = { dragged, zone ->

@@ -26258,7 +26258,8 @@ class SmartRecognitionManager(
                 photoActiveFaceCount = activeHumanCountByItem[f.itemId] ?: 1,
                 isCrowdOrStageOrVenueScene = isCrowdVenue,
                 isDegradedNoDrift = f.isNoDrift && !isBodyOnlyFaceId(f.faceId),
-                photoMaxFaceRelWidth = maxFaceRelWidthByItem[f.itemId] ?: 0f
+                photoMaxFaceRelWidth = maxFaceRelWidthByItem[f.itemId] ?: 0f,
+                isVlmRescuedSubject = f.faceId.contains("_vlmr_")
             )
         }
         if (candidates.isEmpty()) return 0

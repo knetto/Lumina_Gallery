@@ -21,6 +21,7 @@ import com.luminagallery.drive.ui.components.shouldBlockInvisibleOpenMorphClicks
 import com.luminagallery.drive.ui.components.shouldBypassMorphContentHitTest
 import com.luminagallery.drive.ui.navigation.isNavigationSourceRouteActive
 import com.luminagallery.drive.ui.screens.folder.SidebarNavigationMath
+import com.luminagallery.drive.ui.screens.folder.SidebarStaggerMath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -419,19 +420,36 @@ class FolderExpandMorphTest {
                 closeAnimDone = false, closeAnimFlight = 0f, morphProgress = 0f, predictiveReleaseProgress = -1f
             )
         )
-        // Button-back collage stays interactive until alpha hits 0 at flight >= 0.34f
+        // Button-back collage stays interactive until dissolve finishes at flight >= 0.48f
         assertFalse(
             shouldBypassMorphContentHitTest(
                 isPostExit = true, morphEnabled = true, isPredictiveClose = false,
                 backGestureActive = false, canAttemptPerTileCollage = true,
-                closeAnimDone = false, closeAnimFlight = 0.25f, morphProgress = 0.25f, predictiveReleaseProgress = -1f
+                closeAnimDone = false, closeAnimFlight = 0.47f, morphProgress = 0.47f, predictiveReleaseProgress = -1f
             )
         )
         assertTrue(
             shouldBypassMorphContentHitTest(
                 isPostExit = true, morphEnabled = true, isPredictiveClose = false,
                 backGestureActive = false, canAttemptPerTileCollage = true,
-                closeAnimDone = false, closeAnimFlight = 0.34f, morphProgress = 0.34f, predictiveReleaseProgress = -1f
+                closeAnimDone = false, closeAnimFlight = 0.48f, morphProgress = 0.48f, predictiveReleaseProgress = -1f
+            )
+        )
+        // Button-back decoupled single-album stays interactive until flight >= 0.66f
+        assertFalse(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = false,
+                backGestureActive = false, canAttemptPerTileCollage = false,
+                closeAnimDone = false, closeAnimFlight = 0.65f, morphProgress = 0.65f, predictiveReleaseProgress = -1f,
+                isDecoupledAlbumCardMorph = true
+            )
+        )
+        assertTrue(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = false,
+                backGestureActive = false, canAttemptPerTileCollage = false,
+                closeAnimDone = false, closeAnimFlight = 0.66f, morphProgress = 0.66f, predictiveReleaseProgress = -1f,
+                isDecoupledAlbumCardMorph = true
             )
         )
         // Button-back non-collage waits until closeAnimDone
@@ -567,6 +585,85 @@ class FolderExpandMorphTest {
         assertEquals(1f, HyperOsAlbumMorphMath.contentAlpha(flight = 0f, closing = true), 0.001f)
         assertEquals(1f, HyperOsAlbumMorphMath.coverAlpha(flight = 1f, closing = true), 0.001f)
         assertEquals(0f, HyperOsAlbumMorphMath.contentAlpha(flight = 1f, closing = true), 0.001f)
+        // Zero mid-flight dark dip on BOTH open and close (sampled every 0.02 step)
+        for (closing in listOf(false, true)) {
+            for (step in 0..50) {
+                val f = step / 50f
+                val cov = HyperOsAlbumMorphMath.coverAlpha(flight = f, closing = closing)
+                val cnt = HyperOsAlbumMorphMath.contentAlpha(flight = f, closing = closing)
+                val combined = 1f - (1f - cov) * (1f - cnt)
+                assertTrue(
+                    "Combined opacity dipped at closing=$closing flight=$f (cov=$cov cnt=$cnt combined=$combined)",
+                    combined >= 0.90f
+                )
+            }
+        }
+    }
+
+    @Test
+    fun albumCoverGridMath_originAwareWavesAndSlidesMatchAllFourCorners() {
+        val cols = 3
+        val total = 9
+        // Leftover indices outside the top-left 2x2 hero block [0, 1, 3, 4]
+        val leftovers = listOf(2, 5, 6, 7, 8)
+
+        // Top-left (0,0): idx 2 (0,2) and idx 6 (2,0) arrive before idx 8 (2,2)
+        val wTL = AlbumCoverGridMath.computeOriginAwareLeftoverWaves(leftovers, cols, total, 0f, 0f)
+        assertTrue(wTL.getValue(2) < wTL.getValue(8))
+        assertTrue(wTL.getValue(6) < wTL.getValue(8))
+        assertTrue(wTL.getValue(5) < wTL.getValue(8))
+        val sTL8 = AlbumCoverGridMath.computeOriginAwareSlideDp(8, cols, total, 0f, 0f)
+        assertTrue("bottom-right card must glide from top-left origin", sTL8.xDp < 0f && sTL8.yDp < 0f)
+
+        // Top-right (1,0): idx 2 (0,2) arrives strictly first!
+        val wTR = AlbumCoverGridMath.computeOriginAwareLeftoverWaves(leftovers, cols, total, 1f, 0f)
+        assertEquals(0, wTR.getValue(2))
+        assertTrue(wTR.getValue(2) < wTR.getValue(6))
+        val sTR6 = AlbumCoverGridMath.computeOriginAwareSlideDp(6, cols, total, 1f, 0f)
+        assertTrue("bottom-left card must glide from top-right origin", sTR6.xDp > 0f && sTR6.yDp < 0f)
+
+        // Bottom-left (0,1): idx 6 (2,0) arrives strictly first!
+        val wBL = AlbumCoverGridMath.computeOriginAwareLeftoverWaves(leftovers, cols, total, 0f, 1f)
+        assertEquals(0, wBL.getValue(6))
+        assertTrue(wBL.getValue(6) < wBL.getValue(2))
+        val sBL2 = AlbumCoverGridMath.computeOriginAwareSlideDp(2, cols, total, 0f, 1f)
+        assertTrue("top-right card must glide from bottom-left origin", sBL2.xDp < 0f && sBL2.yDp > 0f)
+
+        // Bottom-right (1,1): idx 8 (2,2) arrives strictly first!
+        val wBR = AlbumCoverGridMath.computeOriginAwareLeftoverWaves(leftovers, cols, total, 1f, 1f)
+        assertEquals(0, wBR.getValue(8))
+        assertTrue(wBR.getValue(8) < wBR.getValue(2))
+        assertTrue(wBR.getValue(8) < wBR.getValue(6))
+        val sBR2 = AlbumCoverGridMath.computeOriginAwareSlideDp(2, cols, total, 1f, 1f)
+        assertTrue("top-right card must glide from bottom-right origin", sBR2.xDp >= 0f && sBR2.yDp > 0f)
+    }
+
+    @Test
+    fun sidebarStaggerMath_syncsDelayWaveAndDirectionToOriginCorner() {
+        val leftDelay = SidebarStaggerMath.initialDelayMs(0.1f)
+        val centerDelay = SidebarStaggerMath.initialDelayMs(0.5f)
+        val rightDelay = SidebarStaggerMath.initialDelayMs(0.9f)
+        assertTrue("left < center < right delay", leftDelay < centerDelay && centerDelay < rightDelay)
+
+        // Top origin (0.18f): waves 0,1,2,3,4,5 and unified upward slide (< 0f) for ALL slots
+        val topWaves = (0..5).map { SidebarStaggerMath.visibleWaveIndex(it, estimatedVisibleSlots = 6, originY = 0.18f) }
+        assertEquals(listOf(0, 1, 2, 3, 4, 5), topWaves)
+        for (slot in 0..5) {
+            assertTrue(
+                "top origin slot $slot must slide uniformly from above (< 0f)",
+                SidebarStaggerMath.slideYDp(slot, estimatedVisibleSlots = 6, originY = 0.18f) < 0f
+            )
+        }
+
+        // Bottom origin (0.82f): waves 5,4,3,2,1,0 and unified downward slide (> 0f) for ALL slots
+        val bottomWaves = (0..5).map { SidebarStaggerMath.visibleWaveIndex(it, estimatedVisibleSlots = 6, originY = 0.82f) }
+        assertEquals(listOf(5, 4, 3, 2, 1, 0), bottomWaves)
+        for (slot in 0..5) {
+            assertTrue(
+                "bottom origin slot $slot must slide uniformly from below (> 0f)",
+                SidebarStaggerMath.slideYDp(slot, estimatedVisibleSlots = 6, originY = 0.82f) > 0f
+            )
+        }
     }
 
     @Test

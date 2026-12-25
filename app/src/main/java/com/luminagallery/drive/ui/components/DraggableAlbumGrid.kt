@@ -57,6 +57,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -134,7 +135,8 @@ fun DraggableAlbumGrid(
     showCloudBadges: Boolean = true,
     staggerState: LuminaStaggerState? = null,
     staggerSkipIds: Set<String> = emptySet(),
-    staggerInitialDelayMs: Long = 55L,
+    staggerInitialDelayMs: Long = 45L,
+    staggerOrigin: TransformOrigin = TransformOrigin.Center,
     modifier: Modifier = Modifier,
     gridState: LazyGridState = rememberLazyGridState()
 ) {
@@ -374,22 +376,30 @@ fun DraggableAlbumGrid(
         }
     }
 
-    val leftoverWaveById = remember(workingItems, staggerSkipIds, staggerState, safeColumns) {
+    val leftoverWaveById = remember(workingItems, staggerSkipIds, staggerState, safeColumns, staggerOrigin) {
         if (staggerState == null) {
             emptyMap()
         } else {
-            buildMap(workingItems.size) {
-                for (gridIdx in workingItems.indices) {
+            val leftoverIndices = workingItems.indices.filter { workingItems[it].itemId !in staggerSkipIds }
+            val wavesByIdx = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareLeftoverWaves(
+                leftoverGridIndices = leftoverIndices,
+                columns = safeColumns,
+                totalItems = workingItems.size,
+                originX = staggerOrigin.pivotFractionX,
+                originY = staggerOrigin.pivotFractionY
+            )
+            buildMap(leftoverIndices.size) {
+                for (gridIdx in leftoverIndices) {
                     val item = workingItems[gridIdx]
-                    if (item.itemId !in staggerSkipIds) {
-                        put(
-                            item.itemId,
-                            com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeLeftoverWaveIndex(
-                                gridIndex = gridIdx,
-                                columns = safeColumns
-                            )
-                        )
-                    }
+                    val slide = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareSlideDp(
+                        gridIndex = gridIdx,
+                        columns = safeColumns,
+                        totalItems = workingItems.size,
+                        originX = staggerOrigin.pivotFractionX,
+                        originY = staggerOrigin.pivotFractionY,
+                        maxSlideDp = 6f
+                    )
+                    put(item.itemId, (wavesByIdx[gridIdx] ?: 0) to slide)
                 }
             }
         }
@@ -509,19 +519,21 @@ fun DraggableAlbumGrid(
                 val isDraggedSource = entry.itemId == draggingItem?.itemId
                 val isMergeTarget = entry.itemId == mergeTargetId
                 val isSelected = entry.itemId in selectedIds
-                val leftoverWave = leftoverWaveById[entry.itemId]
-                val staggerMod = if (staggerState != null && leftoverWave != null) {
+                val leftoverInfo = leftoverWaveById[entry.itemId]
+                val staggerMod = if (staggerState != null && leftoverInfo != null) {
+                    val (leftoverWave, slide) = leftoverInfo
                     Modifier.luminaStaggeredReveal(
                         key = "album_leftover_${entry.itemId}",
                         index = leftoverWave,
                         state = staggerState,
                         initialDelayMs = staggerInitialDelayMs,
-                        stepMs = 32L,
-                        maxSteps = 5,
+                        stepMs = 20L,
+                        maxSteps = 6,
                         maxAnimatedIndex = 12,
-                        slideY = 12.dp,
-                        startScale = 0.92f,
-                        durationMs = 250
+                        slideX = slide.xDp.dp,
+                        slideY = slide.yDp.dp,
+                        startScale = 0.96f,
+                        durationMs = 240
                     )
                 } else {
                     Modifier

@@ -930,7 +930,7 @@ fun LuminaNavGraph(
                         verticalCropBias = 0f,
                         backdropMaxAlpha = 0.36f,
                         fallbackToLastBounds = false,
-                        midFlightCornerBump = 8.dp,
+                        midFlightCornerBump = 0.dp,
                         hideSourceWhileMorphing = true,
                         useAlbumCoverCrossfade = true,
                         previewMinScale = 0.84f

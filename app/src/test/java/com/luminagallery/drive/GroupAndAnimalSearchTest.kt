@@ -1622,6 +1622,185 @@ class GroupAndAnimalSearchTest {
     }
 
     @Test
+    fun backlitForegroundSideProfileAndDriveThumbnailRecoverWithoutRelaxingBystanders() {
+        // Soft backlit blond 60 deg profile (edge=15.5, sharp=14.3, norm=21.1, real=0.97, yolo=0.95, pH=0.31)
+        for (passerby in listOf(false, true)) {
+            assertTrue(
+                "Strong backlit foreground profile (isBackgroundPasserby=$passerby) must recover cleanly",
+                FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                    absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                    yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.97f,
+                    aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 21.1f,
+                    sharpnessScore = 14.3f, edgeAcuityScore = 15.5f, scenePersonCount = 2,
+                    isBackgroundPasserby = passerby, isUnclearBlurryOnly = false,
+                    isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                    maxRelWidth = 0.061f, hasCloserPrimaryFace = false
+                )
+            )
+        }
+        // Negative guards at edge=15.5f
+        assertFalse(
+            "Soft sharpness (8.0) must stay rejected at edge=15.5",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.97f,
+                aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 21.1f,
+                sharpnessScore = 8.0f, edgeAcuityScore = 15.5f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false
+            )
+        )
+        assertFalse(
+            "Low feature norm (15.0) must stay rejected at edge=15.5",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.97f,
+                aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 15.0f,
+                sharpnessScore = 14.3f, edgeAcuityScore = 15.5f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false
+            )
+        )
+        assertFalse(
+            "Lower SigLIP jury (0.72) must stay rejected at edge=15.5",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.72f,
+                aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 21.1f,
+                sharpnessScore = 14.3f, edgeAcuityScore = 15.5f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false
+            )
+        )
+        assertFalse(
+            "Closer primary face must block backlit edge relaxation",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.97f,
+                aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 21.1f,
+                sharpnessScore = 14.3f, edgeAcuityScore = 15.5f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.14f, hasCloserPrimaryFace = true
+            )
+        )
+        assertFalse(
+            "isDistantBystander must block backlit edge relaxation",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.97f,
+                aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 21.1f,
+                sharpnessScore = 14.3f, edgeAcuityScore = 15.5f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false, isDistantBystander = true
+            )
+        )
+        assertFalse(
+            "Crowd count (scenePersonCount=6) must block backlit edge relaxation",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.97f,
+                aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 21.1f,
+                sharpnessScore = 14.3f, edgeAcuityScore = 15.5f, scenePersonCount = 6,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false
+            )
+        )
+        assertFalse(
+            "isCrowdOrStageScene must block backlit edge relaxation",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.97f,
+                aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 21.1f,
+                sharpnessScore = 14.3f, edgeAcuityScore = 15.5f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false, isCrowdOrStageScene = true
+            )
+        )
+        assertFalse(
+            "isLandmarkOrScenicNonPortraitScene must block backlit edge relaxation",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 60.1f, relWidth = 0.061f, minSidePx = 88f, scrfdConfidence = 0.79f,
+                yoloPersonScore = 0.95f, matchedPersonHeight = 0.31f, juryRealHumanProb = 0.97f,
+                aiSubjectSaliency = 0.01f, aiDepthScore = 0.14f, rawFeatureNorm = 21.1f,
+                sharpnessScore = 14.3f, edgeAcuityScore = 15.5f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = true, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false
+            )
+        )
+        // Standing full-body profile on Drive thumbnail (minSidePx=40, pH=0.56, yolo=0.92, edge=46, relW=0.044)
+        assertTrue(
+            "Standing full-body profile on 1280px Drive thumbnail must recover cleanly",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 59.7f, relWidth = 0.044f, minSidePx = 40f, scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.92f, matchedPersonHeight = 0.56f, juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.08f, aiDepthScore = 0.12f, rawFeatureNorm = 16.5f,
+                sharpnessScore = 18.7f, edgeAcuityScore = 46.0f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false
+            )
+        )
+        // Tiny bystander stays blocked
+        assertFalse(
+            "Tiny bystander (minSidePx=30, pH=0.16) must stay rejected",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 59.7f, relWidth = 0.044f, minSidePx = 30f, scrfdConfidence = 0.78f,
+                yoloPersonScore = 0.92f, matchedPersonHeight = 0.16f, juryRealHumanProb = 0.85f,
+                aiSubjectSaliency = 0.08f, aiDepthScore = 0.12f, rawFeatureNorm = 16.5f,
+                sharpnessScore = 18.7f, edgeAcuityScore = 46.0f, scenePersonCount = 2,
+                isBackgroundPasserby = false, isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false, isFlagshipR50OrR100 = true,
+                maxRelWidth = 0.061f, hasCloserPrimaryFace = false
+            )
+        )
+    }
+
+    @Test
+    fun qwenRescuedSubjectStaysVisibleInViewerWhenDemotedFromTwoPersonPhoto() {
+        val dummyEmb = FloatArray(512) { if (it == 0) 1f else 0f }
+        val base = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "p1",
+            faceId = "item1_vlmr_0_abc123",
+            itemId = "item1",
+            embedding = dummyEmb,
+            bboxLeft = 0.235f,
+            bboxTop = 0.402f,
+            bboxRight = 0.296f,
+            bboxBottom = 0.456f,
+            qualityScore = 0.50f,
+            photoActiveFaceCount = 2,
+            isCrowdOrStageOrVenueScene = false,
+            isDegradedNoDrift = true,
+            photoMaxFaceRelWidth = 0.061f,
+            isVlmRescuedSubject = true
+        )
+        assertTrue(
+            "Qwen-rescued subject in 2-person non-crowd photo must stay visible as _bg_unlinked",
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(base)
+        )
+        assertFalse(
+            "Non-VLM-rescued 2-person singleton must not be kept visible",
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(base.copy(isVlmRescuedSubject = false))
+        )
+        assertFalse(
+            "VLM-rescued face in crowd/stage/venue scene must not override crowd suppression",
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(base.copy(isCrowdOrStageOrVenueScene = true))
+        )
+        assertFalse(
+            "Tiny VLM-rescued speck (relW=0.018) must not be kept visible",
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(base.copy(bboxRight = 0.253f))
+        )
+    }
+
+    @Test
     fun backlitSoftBackRowMemberInCoherentGroupStaysPrimaryWhileFarRightWalkersRemainBystanders() {
         fun member(
             idx: Int,

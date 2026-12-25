@@ -68,6 +68,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -4348,7 +4349,25 @@ private fun CombineTargetPickerPanel(
                                 .padding(vertical = 12.dp)
                         )
                     } else {
+                        val pickerListState = rememberLazyListState()
+                        var hadCandidates by remember { mutableStateOf(candidates.isNotEmpty()) }
+                        LaunchedEffect(candidates.isNotEmpty()) {
+                            if (candidates.isNotEmpty() && !hadCandidates) {
+                                hadCandidates = true
+                                if (!pickerListState.isScrollInProgress) {
+                                    pickerListState.scrollToItem(0, 0)
+                                }
+                            } else if (candidates.isEmpty()) {
+                                hadCandidates = false
+                            }
+                        }
+                        LaunchedEffect(searchQuery) {
+                            if (!pickerListState.isScrollInProgress) {
+                                pickerListState.scrollToItem(0, 0)
+                            }
+                        }
                         LazyColumn(
+                            state = pickerListState,
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
