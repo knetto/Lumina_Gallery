@@ -11201,7 +11201,8 @@ class SmartRecognitionManager(
         val smallFaceJuryCorroborated: Boolean = false,
         val usedSmallFaceJuryRecovery: Boolean = false,
         val isBackOfHeadHair: Boolean = false,
-        val isMaskedOrHeavilyOccluded: Boolean = false
+        val isMaskedOrHeavilyOccluded: Boolean = false,
+        val occlusionDominantProb: Float = 0f
     )
 
     private data class FaceEmbedGateResult(
@@ -12152,6 +12153,7 @@ class SmartRecognitionManager(
         var juryTopNonHumanProb = 0f
         var faceIsOnFlatSurface = false
         var isMaskedOrHeavilyOccluded = false
+        var juryOcclusionDominantProb = 0f
         var siglipAgeAssessment: SubjectVerificationJury.FaceAgeAssessment? = null
         val sharpnessScore: Float
         val edgeAcuityScore: Float
@@ -12725,6 +12727,7 @@ class SmartRecognitionManager(
                     smallFaceJuryCorroborated = juryGate.smallFaceJuryCorroborated
                     usedSmallFaceJuryRecovery = juryGate.usedSmallFaceJuryRecovery
                     isMaskedOrHeavilyOccluded = juryGate.isMaskedOrHeavilyOccluded
+                    juryOcclusionDominantProb = juryGate.occlusionDominantProb
                 }
 
                 // Pixel-level drawing / stencil / line-art / cel-shaded illustration / vinyl figurine veto.
@@ -12862,6 +12865,20 @@ class SmartRecognitionManager(
                 rawFeatureNorm = embedGate.rawFeatureNorm
                 isFlagshipR50 = embedGate.isFlagshipR50
                 isUnclearBlurryOnly = embedGate.isUnclearBlurryOnly
+                if (isMaskedOrHeavilyOccluded &&
+                    hasGroupEvidence &&
+                    detectedBox.width < 0.065f &&
+                    confirmedFace &&
+                    (cand.scrfdConfidence ?: 0f) >= 0.80f &&
+                    cand.landmarkCompletenessCount >= 4 &&
+                    juryRealHumanProb >= 0.74f &&
+                    kotlin.math.abs(cand.eulerY) <= 28f &&
+                    isFlagshipR50 &&
+                    rawFeatureNorm >= 20.0f &&
+                    juryOcclusionDominantProb < 0.65f
+                ) {
+                    isMaskedOrHeavilyOccluded = false
+                }
                 recoveredGroupBlur = embedGate.recoveredGroupBlur
                 salientHighNormGroupRecovery = embedGate.salientHighNormGroupRecovery
                 isViewerOnlyRecovery = embedGate.isViewerOnlyRecovery
@@ -13689,8 +13706,15 @@ class SmartRecognitionManager(
             cand.meshConfirmed || faceOutlineDetector.contour(bitmap, detectedBox, uprightJuryRollDeg) != null
         } else true
         val clearFaceOccProb = juryEval.occlusionAssessment?.clearFaceProb ?: 0f
+        val tinyGroupSkipNoMeshOcc = minOf(cand.width, cand.height) < 64f &&
+            confirmedHumanGroupScene &&
+            (cand.scrfdConfidence ?: 0f) >= 0.80f &&
+            cand.landmarkCompletenessCount >= 4 &&
+            verdict.realHumanProb >= 0.76f &&
+            dominantOccProb < 0.55f
         val isMaskedOrHeavilyOccluded = juryEval.occlusionAssessment?.isMaskedOrHeavilyOccluded == true ||
-            (!nonFaceMeshConfirmed &&
+            (!tinyGroupSkipNoMeshOcc &&
+                !nonFaceMeshConfirmed &&
                 occlusionProb >= SubjectVerificationJury.FACE_OCCLUSION_NO_MESH_MIN_PROB &&
                 dominantOccProb >= SubjectVerificationJury.FACE_OCCLUSION_NO_MESH_MIN_DOMINANT_PROB &&
                 dominantOccProb >= clearFaceOccProb * 0.85f)
@@ -13851,7 +13875,8 @@ class SmartRecognitionManager(
             smallFaceJuryCorroborated = smallFaceJuryCorroborated,
             usedSmallFaceJuryRecovery = usedSmallFaceJuryRecovery,
             isBackOfHeadHair = juryEval.isBackOfHeadHair,
-            isMaskedOrHeavilyOccluded = isMaskedOrHeavilyOccluded
+            isMaskedOrHeavilyOccluded = isMaskedOrHeavilyOccluded,
+            occlusionDominantProb = dominantOccProb
         )
     }
 
@@ -14039,7 +14064,15 @@ class SmartRecognitionManager(
                     (maxH / minH) <= 1.20f &&
                     centerDx <= minW * 0.08f &&
                     centerDy <= minH * 0.28f &&
-                    (pairEmbSim < 0f || pairEmbSim >= 0.25f)
+                    (pairEmbSim < 0f || pairEmbSim >= 0.05f)
+                val yOverlap = (minOf(a.box.bottom, b.box.bottom) - maxOf(a.box.top, b.box.top)).coerceAtLeast(0f)
+                val samePersonGiantHorizontalShiftDup = !distinctScenePersons &&
+                    maxW >= 0.22f && maxH >= 0.16f &&
+                    (yOverlap / minH) >= 0.90f &&
+                    (maxH / minH) <= 1.20f &&
+                    centerDy <= minH * 0.12f &&
+                    overlapIoU >= 0.30f &&
+                    overlapContain >= 0.52f
                 val samePersonVerticalShiftDup = !distinctScenePersons &&
                     (xOverlap / minW) >= 0.68f &&
                     overlapIoU >= 0.28f &&
@@ -14049,6 +14082,7 @@ class SmartRecognitionManager(
                     overlapContain < 0.1f -> false
                     overlapIoU >= 0.55f && overlapContain >= 0.85f -> true
                     deadAlignedSameFaceDup -> true
+                    samePersonGiantHorizontalShiftDup -> true
                     distinctScenePersons -> pairEmbSim >= 0.55f
                     samePersonVerticalShiftDup -> true
                     overlapIoU >= 0.36f && overlapContain >= 0.55f -> true
@@ -14160,10 +14194,11 @@ class SmartRecognitionManager(
             (socialSetting.homeRoom - socialSetting.publicVenue) >= 0.024f &&
             (crowdSceneMargin == null || crowdSceneMargin <= 0.005f) &&
             (incidentalSceneMargin == null || incidentalSceneMargin <= 0.0f)
-        val isDarkNightlifeBarScene = socialSetting != null &&
+        val photoMeanLuma = estimateMeanLuma(bitmap)
+        val isDarkNightlifeBarScene = photoMeanLuma <= 82f &&
+            socialSetting != null &&
             socialSetting.nightBar >= 0.102f &&
             (socialSetting.nightBar - socialSetting.homeRoom) >= 0.030f
-        val photoMeanLuma = estimateMeanLuma(bitmap)
         emitTrace {
             "SCENE_CUES inc=${incidentalSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} crowd=${crowdSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} stage=${stageSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} privHome=$isPrivateIndoorGatheringScene darkBar=$isDarkNightlifeBarScene luma=${"%.0f".format(Locale.US, photoMeanLuma)} anon=$isAnonymousCrowdSceneCue stageCue=$isStagePerformerSceneCue grpEv=$hasGroupEvidence"
         }
@@ -14845,7 +14880,8 @@ class SmartRecognitionManager(
                     isFlagshipR50OrR100 = pf.isFlagshipR50OrR100,
                     maxRelWidth = maxPreparedRelWidth,
                     hasCloserPrimaryFace = hasCloserPrimaryFace,
-                    isCrowdOrStageScene = isAnonymousCrowdSceneCue || isStagePerformerSceneCue
+                    isCrowdOrStageScene = isAnonymousCrowdSceneCue || isStagePerformerSceneCue,
+                    isDistantBystander = decision?.isDistantBystander == true
                 )
             // A well-resolved foreground face may seed a profile even when the head is turned.
             // Keep the no-drift restriction on subsequent matches.

@@ -1435,8 +1435,8 @@ object FaceClusteringEngine {
         val clippedBottom = allowClippedBorder && imageHeightPx > 0f && bboxBottom >= imageHeightPx * 0.98f
         val marginLeft = w * if (clippedLeft) 0.62f else 0.14f
         val marginRight = w * if (clippedRight) 0.62f else 0.14f
-        val marginTop = h * if (clippedTop) 0.30f else 0.14f
-        val marginBottom = h * if (clippedBottom) 0.30f else 0.14f
+        val marginTop = h * if (clippedTop) (if (isSidewaysBox) 0.62f else 0.30f) else 0.14f
+        val marginBottom = h * if (clippedBottom) (if (isSidewaysBox) 0.62f else 0.30f) else 0.14f
         fun inBox(p: Point2D): Boolean =
             p.x in (bboxLeft - marginLeft)..(bboxRight + marginRight) &&
                 p.y in (bboxTop - marginTop)..(bboxBottom + marginBottom)
@@ -1509,9 +1509,10 @@ object FaceClusteringEngine {
         if (eyeDist < 4f) return false
         val ux = ex / eyeDist
         val uy = ey / eyeDist
+        val touchesEyeAxisBorder = if (isSidewaysBox) touchesVerticalBorder else touchesHorizontalBorder
         val maxEyeDistRatio = when {
-            borderClippedFace -> 1.15f
-            isGiantCloseup && touchesHorizontalBorder -> 0.80f
+            borderClippedFace || (isSidewaysBox && touchesVerticalBorder && isGiantCloseup && hasAllFourLandmarks) -> 1.15f
+            isGiantCloseup && touchesEyeAxisBorder -> 0.80f
             else -> 0.68f
         }
         if (eyeDist < boxSpanAlongEyes * 0.19f || eyeDist > boxSpanAlongEyes * maxEyeDistRatio) return false
@@ -1676,6 +1677,7 @@ object FaceClusteringEngine {
         eyeB: Point2D?,
         isSidewaysOrDiagonal: Boolean
     ): Boolean {
+        if (isSidewaysOrDiagonal) return false
         if (imageHeightPx <= 0f || bboxTop > imageHeightPx * 0.015f) return false
         val presentEyeYs = listOfNotNull(eyeA?.y, eyeB?.y)
         if (presentEyeYs.isEmpty()) {
@@ -1839,9 +1841,10 @@ object FaceClusteringEngine {
         isFlagshipR50OrR100: Boolean,
         maxRelWidth: Float = 0f,
         hasCloserPrimaryFace: Boolean = false,
-        isCrowdOrStageScene: Boolean = false
+        isCrowdOrStageScene: Boolean = false,
+        isDistantBystander: Boolean = false
     ): Boolean {
-        if (isLandmarkOrScenicNonPortraitScene || isCrowdOrStageScene) return false
+        if (isDistantBystander || isLandmarkOrScenicNonPortraitScene || isCrowdOrStageScene) return false
         if (!isFlagshipR50OrR100) return false
         if (scenePersonCount !in 1..4) return false
         if (absEulerY !in 45f..68f) return false
@@ -4504,7 +4507,34 @@ object FaceClusteringEngine {
                     (f.absEulerY >= 45f && f.cameraEyeContactScore in 0f..0.25f) ||
                         (f.box.centerX !in 0.22f..0.76f && f.cameraEyeContactScore in 0f..0.15f && f.absEulerY >= 14f)
                     )
-            val distantBystander = isAdjacentOffCameraSelfiePhotobomber ||
+            val nearestPeerCenterDist = faces.minOfOrNull { peer ->
+                if (peer.index == f.index) Float.POSITIVE_INFINITY
+                else hypot(
+                    (peer.box.centerX - f.box.centerX).toDouble(),
+                    (peer.box.centerY - f.box.centerY).toDouble()
+                ).toFloat()
+            } ?: Float.POSITIVE_INFINITY
+            val salientFrontalGroupPeerCount = faces.count { peer ->
+                peer.index != f.index &&
+                    peer.aiSubjectSaliency >= 0.65f &&
+                    peer.absEulerY <= 24f
+            }
+            val isolatedFarEdgeOffCameraBystander = !isPrivateHomeGathering &&
+                !isUniformSoleSubjectProfileRow &&
+                !isConfirmedLargePosedGroup &&
+                !f.inCameraSubjectArea &&
+                !f.isFrontCameraSelfie &&
+                !f.ageBand.isYouth &&
+                f.knownCompanionPrior < 0.85f &&
+                f.index !in fFormationMemberIds &&
+                (f.box.centerX < 0.12f || f.box.centerX > 0.88f) &&
+                relW < 0.085f &&
+                nearestPeerCenterDist >= max(0.22f, max(relW, relH) * 4.0f) &&
+                salientFrontalGroupPeerCount >= (if (faces.size <= 2) 1 else 2) &&
+                f.aiSubjectSaliency in 0f..0.42f &&
+                (f.absEulerY >= 38f || f.cameraEyeContactScore in 0f..0.28f)
+            val distantBystander = isolatedFarEdgeOffCameraBystander ||
+                isAdjacentOffCameraSelfiePhotobomber ||
                 isDarkBarPeripheralOffCameraBystander || (
                     !isUniformSoleSubjectProfileRow &&
                         !protectedPrivateHomeMember &&

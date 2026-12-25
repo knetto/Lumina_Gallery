@@ -1635,7 +1635,7 @@ internal object SubjectVerificationJury {
         if (centerInside && iou >= 0.56f && containment >= 0.72f &&
             sizeRatio <= 1.35f && widthRatio <= 1.20f && heightRatio <= 1.20f &&
             offsetX <= 0.08f && offsetY <= 0.28f &&
-            (embeddingSimilarity == null || embeddingSimilarity >= 0.25f)
+            (embeddingSimilarity == null || embeddingSimilarity >= 0.05f)
         ) {
             return true
         }
@@ -1645,9 +1645,20 @@ internal object SubjectVerificationJury {
         // heads behind foreground subjects (heightRatio >= 1.45, offsetY >= 0.28) and adjacent neighbors
         // (centerInside == false) separate.
         val offsetXLarger = kotlin.math.abs(a.centerX - b.centerX) / larger.width.coerceAtLeast(1e-6f)
-        if (centerInside && containment >= 0.68f && iou >= 0.30f && sizeRatio <= 2.15f &&
+        val subcropSizeOk = sizeRatio <= 2.15f || (containment >= 0.80f && verticalContainment >= 0.90f && sizeRatio <= 2.85f)
+        if (centerInside && containment >= 0.68f && iou >= 0.30f && subcropSizeOk &&
             heightRatio <= 1.20f && verticalContainment >= 0.88f && offsetXLarger <= 0.42f && offsetY <= 0.12f &&
             (embeddingSimilarity == null || embeddingSimilarity >= -0.05f)
+        ) {
+            return true
+        }
+        // Giant foreground 90°-rotated horizontal framing-shift duplicate (e.g. sideways selfie
+        // split into overlapping left/right boxes sharing identical vertical span).
+        if (centerInside && larger.width >= 0.22f && larger.height >= 0.16f &&
+            containment >= 0.52f && iou >= 0.30f && sizeRatio <= 1.85f &&
+            heightRatio <= 1.15f && verticalContainment >= 0.92f &&
+            offsetY <= 0.08f && offsetXLarger <= 0.46f &&
+            (embeddingSimilarity == null || embeddingSimilarity >= 0.15f)
         ) {
             return true
         }

@@ -394,9 +394,13 @@ class SubjectAndGroupAccuracyV2Test {
                 SubjectVerificationJury.isSameFaceInPhoto(upper, lower, embeddingSimilarity = sim)
             )
         }
+        assertTrue(
+            "Shifted hairline crop with degraded similarity (0.08) must still collapse",
+            SubjectVerificationJury.isSameFaceInPhoto(lower, upper, embeddingSimilarity = 0.08f)
+        )
         assertFalse(
             "Unrelated low-similarity face must remain separate",
-            SubjectVerificationJury.isSameFaceInPhoto(lower, upper, embeddingSimilarity = 0.10f)
+            SubjectVerificationJury.isSameFaceInPhoto(lower, upper, embeddingSimilarity = -0.05f)
         )
 
         val scrfdCand = FaceEmbeddingEngine.DetectedFaceCandidate(
@@ -410,6 +414,21 @@ class SubjectAndGroupAccuracyV2Test {
             mouthBottom = null,
             leftEyeOpenProb = null, rightEyeOpenProb = null, smilingProb = null,
             detectedByMlKit = false, scrfdConfidence = 0.91f
+        )
+        // Same-detector shifted hairline duplicate (real GROUP55 2560px idx=2 vs idx=63:
+        // IoU=0.580, cont=0.765, dx=0.012, dy=0.258) with >= 2 landmarks shifted > 20%.
+        val shiftedHairlineSameDetector = scrfdCand.copy(
+            left = 216.0f, top = 755.5f, right = 270.0f, bottom = 820.2f,
+            leftEye = FaceClusteringEngine.Point2D(232f, 777f),
+            rightEye = FaceClusteringEngine.Point2D(254f, 777f),
+            nose = FaceClusteringEngine.Point2D(243f, 792f),
+            mouthLeft = FaceClusteringEngine.Point2D(234f, 802f),
+            mouthRight = FaceClusteringEngine.Point2D(252f, 802f),
+            detectedByMlKit = false, scrfdConfidence = 0.78f
+        )
+        assertTrue(
+            "Same-detector dead-aligned vertical framing shift must fuse even with >=2 shifted landmarks",
+            scrfdCand.canShareFaceLocation(shiftedHairlineSameDetector)
         )
         val mlKitSameEyes = scrfdCand.copy(
             left = 215.8f, top = 755.5f, right = 269.8f, bottom = 820.2f,
@@ -430,6 +449,125 @@ class SubjectAndGroupAccuracyV2Test {
         assertTrue(
             "Limited-landmark dead-aligned vertical framing shift must fuse",
             limitedScrfd.canShareFaceLocation(limitedUpper)
+        )
+    }
+
+    @Test
+    fun beRealSidewaysTopEdgeBoyPassesAndBottomGirlHorizontalDuplicateCollapses() {
+        // Real BeReal (1451x2000, stored 90° sideways) top-right smiling boy idx=5:
+        // box=[0.7325, 0.0067, 0.9931, 0.1185], px=378x223, roll=-102.6° (eyes stacked vertically!)
+        val boyValid = FaceClusteringEngine.isHumanFaceGeometryValid(
+            bboxLeft = 1063f, bboxTop = 13f, bboxRight = 1441f, bboxBottom = 237f,
+            imageWidthPx = 1451f, imageHeightPx = 2000f,
+            eulerY = 1.2f, eulerX = -18.9f,
+            eyeA = FaceClusteringEngine.Point2D(1210f, 55f),
+            eyeB = FaceClusteringEngine.Point2D(1208f, 180f),
+            nose = FaceClusteringEngine.Point2D(1285f, 118f),
+            mouth = FaceClusteringEngine.Point2D(1352f, 118f),
+            hasClassification = true,
+            minFacePx = 14f,
+            isGroupPhoto = true,
+            allowPartialForegroundLandmarks = true,
+            allowLargeRoll = true,
+            allowNeuralProfileGeometry = true
+        )
+        assertTrue("Sideways top-right BeReal boy (roll=-102.6°) must pass Gate 1", boyValid)
+
+        // Real BeReal bottom foreground girl idx=0:
+        // box=[0.1767, 0.7613, 0.8535, 0.9994], px=981x476, roll=-97° (eyes stacked vertically!)
+        val girlFullValid = FaceClusteringEngine.isHumanFaceGeometryValid(
+            bboxLeft = 256f, bboxTop = 1523f, bboxRight = 1238f, bboxBottom = 1999f,
+            imageWidthPx = 1451f, imageHeightPx = 2000f,
+            eulerY = -6.7f, eulerX = -7.4f,
+            eyeA = FaceClusteringEngine.Point2D(590f, 1640f),
+            eyeB = FaceClusteringEngine.Point2D(595f, 1920f),
+            nose = FaceClusteringEngine.Point2D(720f, 1785f),
+            mouth = FaceClusteringEngine.Point2D(860f, 1785f),
+            hasClassification = true,
+            minFacePx = 14f,
+            isGroupPhoto = true,
+            allowPartialForegroundLandmarks = true,
+            allowLargeRoll = true,
+            allowNeuralProfileGeometry = true
+        )
+        assertTrue("Sideways bottom-edge BeReal girl (roll=-97°) must pass Gate 1", girlFullValid)
+
+        // BeReal white vs blue horizontal framing-shift duplicate on bottom foreground girl
+        val whiteBox = PersonMemoryEngine.FaceBox(0.2884f, 0.7577f, 0.5682f, 1.0000f)
+        val blueBox = PersonMemoryEngine.FaceBox(0.4043f, 0.7577f, 0.7717f, 1.0000f)
+        val idx0Full = PersonMemoryEngine.FaceBox(0.1767f, 0.7613f, 0.8535f, 0.9994f)
+        assertTrue(
+            "BeReal white vs blue horizontal framing shift must collapse at sim=0.35",
+            SubjectVerificationJury.isSameFaceInPhoto(whiteBox, blueBox, embeddingSimilarity = 0.35f)
+        )
+        assertTrue(
+            "BeReal white vs blue horizontal framing shift must collapse at sim=null",
+            SubjectVerificationJury.isSameFaceInPhoto(whiteBox, blueBox, embeddingSimilarity = null)
+        )
+        assertTrue(
+            "BeReal idx=6 sub-crop inside idx=0 full box must collapse",
+            SubjectVerificationJury.isSameFaceInPhoto(idx0Full, whiteBox, embeddingSimilarity = 0.30f)
+        )
+        // Distinct side-by-side giant cheeks must stay separate (centerInside == false)
+        val leftCheek = PersonMemoryEngine.FaceBox(0.15f, 0.70f, 0.45f, 0.95f)
+        val rightCheek = PersonMemoryEngine.FaceBox(0.42f, 0.70f, 0.72f, 0.95f)
+        assertFalse(
+            "Distinct side-by-side giant faces must stay separate",
+            SubjectVerificationJury.isSameFaceInPhoto(leftCheek, rightCheek, embeddingSimilarity = 0.30f)
+        )
+    }
+
+    @Test
+    fun acropolisFarLeftIsolatedOffCameraTouristIsDroppedWhileBenchGroupStays() {
+        val faces = listOf(
+            FaceSalienceInput(0, box(0.571f, 0.339f, 0.053f, 0.051f), 21.9f, absEulerY = 6.5f, aiSubjectSaliency = 0.98f, aiDepthScore = 0.44f, matchedPersonHeight = 0.38f, yoloPersonScore = 0.93f, rawFeatureNorm = 24.5f, scenePersonCount = 10, cameraEyeContactScore = 0.90f),
+            FaceSalienceInput(1, box(0.425f, 0.337f, 0.048f, 0.041f), 15.0f, absEulerY = 5.4f, aiSubjectSaliency = 1.00f, aiDepthScore = 0.37f, matchedPersonHeight = 0.18f, yoloPersonScore = 0.60f, rawFeatureNorm = 24.2f, scenePersonCount = 10, cameraEyeContactScore = 0.92f),
+            FaceSalienceInput(2, box(0.366f, 0.352f, 0.050f, 0.046f), 22.7f, absEulerY = 6.4f, aiSubjectSaliency = 0.99f, aiDepthScore = 0.37f, matchedPersonHeight = 0.37f, yoloPersonScore = 0.92f, rawFeatureNorm = 25.0f, scenePersonCount = 10, cameraEyeContactScore = 0.91f),
+            FaceSalienceInput(3, box(0.487f, 0.351f, 0.046f, 0.043f), 18.7f, absEulerY = 8.6f, aiSubjectSaliency = 1.00f, aiDepthScore = 0.39f, matchedPersonHeight = 0.32f, yoloPersonScore = 0.84f, rawFeatureNorm = 26.7f, scenePersonCount = 10, cameraEyeContactScore = 0.93f),
+            FaceSalienceInput(4, box(0.958f, 0.153f, 0.031f, 0.031f), 11.2f, absEulerY = 45.3f, aiSubjectSaliency = 0.00f, aiDepthScore = 0.17f, matchedPersonHeight = 0.27f, yoloPersonScore = 0.93f, rawFeatureNorm = 23.6f, scenePersonCount = 10, cameraEyeContactScore = 0.05f),
+            FaceSalienceInput(5, box(0.035f, 0.282f, 0.037f, 0.039f), 16.1f, absEulerY = 54.2f, aiSubjectSaliency = 0.35f, aiDepthScore = 0.35f, matchedPersonHeight = 0.42f, yoloPersonScore = 0.86f, rawFeatureNorm = 24.0f, scenePersonCount = 10, cameraEyeContactScore = 0.08f)
+        )
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(faces)
+        for (idx in 0..3) {
+            assertEquals(
+                "Bench subject $idx must stay PRIMARY_SUBJECT",
+                FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+                decisions[idx]?.tier
+            )
+        }
+        for (idx in listOf(4, 5)) {
+            assertEquals(
+                "Isolated edge tourist $idx must be BACKGROUND_PASSERBY",
+                FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+                decisions[idx]?.tier
+            )
+            assertTrue(
+                "Isolated edge tourist $idx must be marked isDistantBystander=true",
+                decisions[idx]?.isDistantBystander == true
+            )
+        }
+        assertFalse(
+            "shouldShowForegroundSubjectProfile must respect isDistantBystander=true",
+            FaceClusteringEngine.shouldShowForegroundSubjectProfile(
+                absEulerY = 54.2f,
+                relWidth = 0.042f,
+                minSidePx = 56f,
+                scrfdConfidence = 0.89f,
+                yoloPersonScore = 0.90f,
+                matchedPersonHeight = 0.42f,
+                juryRealHumanProb = 0.92f,
+                aiSubjectSaliency = 0.35f,
+                aiDepthScore = 0.35f,
+                rawFeatureNorm = 24.0f,
+                sharpnessScore = 16.1f,
+                edgeAcuityScore = 47.9f,
+                scenePersonCount = 3,
+                isBackgroundPasserby = true,
+                isUnclearBlurryOnly = false,
+                isLandmarkOrScenicNonPortraitScene = false,
+                isFlagshipR50OrR100 = true,
+                isDistantBystander = true
+            )
         )
     }
 

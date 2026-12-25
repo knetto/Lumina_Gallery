@@ -410,21 +410,44 @@ class FaceEmbeddingEngine(private val context: Context) {
             ) {
                 return true
             }
+            val widthRatio = max(width, other.width) / w
+            val heightRatio = max(height, other.height) / h
+            val verticalContainment = interH / h
+            val smallerCenterX = if (areaA <= areaB) centerX else other.centerX
+            val smallerCenterY = if (areaA <= areaB) centerY else other.centerY
+            val largerLeft = if (areaA <= areaB) other.left else left
+            val largerRight = if (areaA <= areaB) other.right else right
+            val largerTop = if (areaA <= areaB) other.top else top
+            val largerBottom = if (areaA <= areaB) other.bottom else bottom
+            val smallerCenterInside = smallerCenterX in largerLeft..largerRight && smallerCenterY in largerTop..largerBottom
+            // Dead-aligned equal-sized vertical framing duplicate (e.g. shifted hairline/forehead crop
+            // on the exact same person: IoU >= 0.56, containment >= 0.72, centerX <= 8%, centerY <= 28%)
+            // must fuse even when the shifted crop drags >= 2 landmarks off!
+            if (iou >= 0.56f && containment >= 0.72f &&
+                sizeRatio <= 1.35f && widthRatio <= 1.20f && heightRatio <= 1.20f &&
+                kotlin.math.abs(centerX - other.centerX) <= w * 0.08f &&
+                kotlin.math.abs(centerY - other.centerY) <= h * 0.28f
+            ) {
+                return true
+            }
+            // Same-height sideways / giant-closeup horizontal framing-shift fusion (e.g. 90°-rotated
+            // foreground selfie split into overlapping left/right sub-boxes along the face axis).
+            val sameHeightHorizSubcrop = smallerCenterInside &&
+                verticalContainment >= 0.90f &&
+                heightRatio <= 1.20f &&
+                kotlin.math.abs(centerY - other.centerY) <= h * 0.12f && (
+                    (containment >= 0.80f && iou >= 0.30f && sizeRatio <= 2.85f) ||
+                        (max(width, other.width) >= 220f && max(height, other.height) >= 160f &&
+                            containment >= 0.52f && iou >= 0.30f && sizeRatio <= 1.85f &&
+                            kotlin.math.abs(centerY - other.centerY) <= h * 0.08f)
+                )
+            if (sameHeightHorizSubcrop) return true
             if (compared >= 2) {
                 val meanDist = euclidSum / compared.toFloat()
                 return kotlin.math.abs(shiftedX) < 2 &&
                     kotlin.math.abs(shiftedY) < 2 &&
                     shiftedEuclidCount < 2 &&
                     meanDist <= 0.28f
-            }
-            // With limited landmarks, fuse unmistakably dead-aligned same-size vertical framing shifts
-            // (IoU >= 0.56, containment >= 0.72, centerX <= 8%, centerY <= 28%), leaving wider offsets for
-            // the embedding check.
-            if (iou >= 0.56f && containment >= 0.72f && sizeRatio <= 1.35f &&
-                kotlin.math.abs(centerX - other.centerX) <= w * 0.08f &&
-                kotlin.math.abs(centerY - other.centerY) <= h * 0.28f
-            ) {
-                return true
             }
             // With limited landmarks, leave offset candidates for the embedding check.
             return kotlin.math.abs(centerX - other.centerX) <= w * 0.20f &&
